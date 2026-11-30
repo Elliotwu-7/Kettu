@@ -50,6 +50,8 @@ import { Checkbox } from '@renderer/components/ui/checkbox'
 import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
 import { RadioGroup, RadioGroupItem } from '@renderer/components/ui/radio-group'
 import { AgentStateLine } from '@renderer/features/agents/agent-state'
+import { AntigravityAccountsCard } from '@renderer/features/agents/antigravity-account-switcher'
+import { AntigravityProxyCard } from '@renderer/features/agents/antigravity-proxy-card'
 import { programCopy } from '@renderer/features/agents/harness-problem'
 import { readiness, type AgentReadiness } from '@renderer/features/agents/readiness'
 import { agentSignInEnd, signInEndValue } from '@renderer/features/agents/sign-in-end'
@@ -1082,6 +1084,24 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
         status.account?.kind === 'api_key' ||
         dshAccount ? null : (
           <UsageGroup status={status} reading={reading} running={running} />
+        )}
+
+        {status.harnessId === 'antigravity' && (
+          <AntigravityAccountsCard
+            hostId={hostId}
+            currentAgentId={status.id}
+            onSetDefault={
+              hostId === null
+                ? (nextId) => {
+                    void window.kettu?.settings?.update({ general: { defaultAgent: nextId } })
+                  }
+                : undefined
+            }
+          />
+        )}
+
+        {status.harnessId === 'antigravity' && (
+          <AntigravityProxyCard hostId={hostId} currentAgentId={status.id} />
         )}
 
         <FavoriteModelsGroup key={status.id} status={status} />

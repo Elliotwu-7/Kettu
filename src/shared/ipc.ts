@@ -48,6 +48,7 @@ import type { DirectAddress } from './remote/protocol'
 import type { RemoteStatus } from './remote/status'
 import type { OwnRelayCheck, OwnRelayInput } from './remote/own-relay'
 import type { AgentColor, SettingsFile, SettingsPatch } from './settings'
+import type { AntigravitySyncResult } from './antigravity-accounts'
 import type {
   BroughtSite,
   SignInChoice,
@@ -301,6 +302,7 @@ export interface IpcInvokeContract {
     args: [harnessId: HarnessId, name: string, folder: string | null]
     result: AgentId
   }
+  'settings:sync-antigravity-accounts': { args: []; result: AntigravitySyncResult }
   'settings:rename-agent': { args: [agentId: AgentId, name: string]; result: void }
   'settings:set-agent-color': { args: [agentId: AgentId, color: AgentColor]; result: void }
   // `trash`: move the folder Kettu made for the agent to the trash.
@@ -991,6 +993,8 @@ export interface KettuApi {
     onChanged(listener: (settings: SettingsFile) => void): () => void
     /** Adds an agent to Claude Code or Codex, in a folder from `chooseAgentFolder` or a new one. */
     addAgent(harnessId: HarnessId, name: string, folder: string | null): Promise<AgentId>
+    /** Discovers isolated Antigravity accounts (such as T3 profiles) and registers missing ones. */
+    syncAntigravityAccounts(): Promise<AntigravitySyncResult>
     renameAgent(agentId: AgentId, name: string): Promise<void>
     /** The dot on an added agent's mark. */
     setAgentColor(agentId: AgentId, color: AgentColor): Promise<void>

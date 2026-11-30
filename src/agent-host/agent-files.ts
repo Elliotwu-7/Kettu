@@ -11,7 +11,9 @@ import { HostError, invalidParams, notFound } from './errors'
 import { t } from './i18n'
 import { isAbsolutePath, isInside } from './paths'
 import {
+  agyGeminiDir,
   DEFAULT_AGY_APP_DATA_DIR,
+  defaultAgyAppDataDir,
   isSafeAgyAppDataDir,
   resolveAgyAppDataDirSync,
 } from './acp/agy-store'
@@ -25,15 +27,17 @@ export function agentFolder(
   agentSessionId: string,
   homeDir: string,
   platform: Platform,
-  appDataDir = DEFAULT_AGY_APP_DATA_DIR,
+  appDataDir?: string,
 ): string | null {
   if (!SESSION_SEGMENT.test(agentSessionId)) return null
   const paths = platform === 'win32' ? path.win32 : path.posix
   switch (harnessOf(agentId)) {
     // agy 1.5.9 keeps a session's plan, walkthrough and notes in its brain folder.
     case 'antigravity': {
-      const dir = isSafeAgyAppDataDir(appDataDir) ? appDataDir : DEFAULT_AGY_APP_DATA_DIR
-      return paths.join(homeDir, '.gemini', dir, 'brain', agentSessionId)
+      const dir = isSafeAgyAppDataDir(appDataDir)
+        ? appDataDir
+        : defaultAgyAppDataDir(homeDir, platform)
+      return paths.join(agyGeminiDir(homeDir, platform), dir, 'brain', agentSessionId)
     }
     default:
       return null
@@ -65,7 +69,8 @@ export class AgentFiles {
     const baseHome = session.configDir ?? this.deps.homeDir
     const appDataDir =
       harnessOf(session.agentId) === 'antigravity'
-        ? (resolveAgyAppDataDirSync(session.agentSessionId, baseHome) ?? DEFAULT_AGY_APP_DATA_DIR)
+        ? (resolveAgyAppDataDirSync(session.agentSessionId, baseHome) ??
+          defaultAgyAppDataDir(baseHome, this.deps.platform))
         : DEFAULT_AGY_APP_DATA_DIR
     return agentFolder(
       session.agentId,

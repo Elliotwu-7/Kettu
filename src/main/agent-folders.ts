@@ -3,12 +3,14 @@
 // on a device. A folder belongs to one agent, and an agent keeps its folder; only main, or the
 // daemon, writes the paths into the settings.
 
-import { cp, mkdir, realpath, rename, rm, stat } from 'node:fs/promises'
+import { cp, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import { join, relative, isAbsolute } from 'node:path'
-import type { AddedAgent } from '@shared/settings'
+import type { AntigravitySyncResult } from '@shared/antigravity-accounts'
+import { AGENT_NAME_CHARS, type AddedAgent } from '@shared/settings'
 import {
   addedAgentId,
+  harnessOf,
   isAgentId,
   isHarnessId,
   MULTI_AGENT_HARNESSES,
@@ -123,6 +125,9 @@ export class AgentFolders {
     }
     const agent: AddedAgent = { id, name: shown, configDir, created }
     this.settings.addAgent(agent)
+    if (harness === 'antigravity') {
+      await this.retireBareDefaultAntigravity()
+    }
     return id
   }
 
@@ -177,4 +182,166 @@ export class AgentFolders {
       throw new SettingsError(t('agents.folderTaken', { agent: 'Google Antigravity' }))
     }
   }
+
+  /**
+   * Discovers isolated Google Antigravity account homes under `~/.gemini-agy-t3/*` (and optional
+   * display names from `~/.t3/userdata/settings.json`) and registers any missing ones as isolated
+   * Antigravity agents in Kettu settings.
+   */
+  async syncAntigravityAccounts(
+    homeDir = os.homedir(),
+    env: Record<string, string | undefined> = process.env,
+  ): Promise<AntigravitySyncResult> {
+    const baseCandidates = [
+      join(homeDir, '.gemini-agy-t3'),
+      env.APPDATA ? join(env.APPDATA, 'gemini-agy-t3') : null,
+      env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'gemini-agy-t3') : null,
+    ].filter((dir): dir is string => Boolean(dir))
+
+    const displayNames = new Map<string, string>()
+    const t3SettingsPaths = [
+      env.T3_USERDATA_DIR ? join(env.T3_USERDATA_DIR, 'settings.json') : null,
+      join(homeDir, '.t3', 'userdata', 'settings.json'),
+      env.APPDATA ? join(env.APPDATA, 't3code-v2', 'userdata', 'settings.json') : null,
+      env.APPDATA ? join(env.APPDATA, 't3code', 'userdata', 'settings.json') : null,
+      env.APPDATA ? join(env.APPDATA, 'T3 Code', 'userdata', 'settings.json') : null,
+      env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 't3code-v2', 'userdata', 'settings.json') : null,
+      env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 't3code', 'userdata', 'settings.json') : null,
+    ].filter((p): p is string => Boolean(p))
+
+    for (const settingsPath of t3SettingsPaths) {
+      try {
+        const t3Raw = JSON.parse(await readFile(settingsPath, 'utf8')) as {
+          providerInstances?: Record<string, { driver?: unknown; displayName?: unknown }>
+        }
+        for (const [id, entry] of Object.entries(t3Raw.providerInstances ?? {})) {
+          if (!entry || entry.driver !== 'antigravity') continue
+          const match = /^antigravity[_-]([a-z0-9-]+)$/i.exec(id)
+          if (!match) continue
+          const alias = match[1]!.toLowerCase()
+          if (
+            !displayNames.has(alias) &&
+            typeof entry.displayName === 'string' &&
+            entry.displayName.trim()
+          ) {
+            displayNames.set(alias, entry.displayName.trim())
+          }
+        }
+      } catch {
+        // Optional T3 settings enrichment.
+      }
+    }
+
+    const existingByDir = new Map<string, { id: AgentId; name: string }>()
+    for (const agent of this.settings.get().addedAgents) {
+      existingByDir.set(await resolved(agent.configDir), { id: agent.id, name: agent.name })
+    }
+
+    const added: AgentId[] = []
+    const accounts: AntigravitySyncResult['accounts'] = []
+    const seenAliases = new Set<string>()
+
+    for (const base of baseCandidates) {
+      let entries: string[]
+      try {
+        entries = await readdir(base)
+      } catch {
+        continue
+      }
+
+      for (const name of entries.sort()) {
+        const alias = name.toLowerCase()
+        if (seenAliases.has(alias)) continue
+        const folder = join(base, name)
+        if (!(await exists(folder))) continue
+        const acpDir = join(folder, 'antigravity-acp')
+        const hasToken =
+          ((await stat(join(acpDir, 'acp_token.json')).catch(() => null))?.isFile() ?? false) ||
+          ((await stat(join(acpDir, 'antigravity-oauth-token')).catch(() => null))?.isFile() ??
+            false)
+        if (!hasToken) continue
+
+        seenAliases.add(alias)
+        const norm = await resolved(folder)
+        const already = existingByDir.get(norm)
+        if (already) {
+          accounts.push({ alias, agentId: already.id, name: already.name })
+          continue
+        }
+
+        const rawName = (displayNames.get(alias) ?? `Antigravity · ${name}`)
+          .replace(/\s*\([^)]*@[^)]*\)\s*/g, ' ')
+          .replace(/[\r\n]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+        const bounded = [...rawName].slice(0, AGENT_NAME_CHARS).join('').trim()
+        const shown = agentName(bounded || `Antigravity ${name}`.slice(0, AGENT_NAME_CHARS))
+        const currentIds = this.settings.get().addedAgents.map((agent) => agent.id)
+        const id = addedAgentId('antigravity', shown, currentIds)
+        const agent: AddedAgent = { id, name: shown, configDir: folder, created: false }
+        this.settings.addAgent(agent)
+        existingByDir.set(norm, { id, name: shown })
+        added.push(id)
+        accounts.push({ alias, agentId: id, name: shown })
+      }
+    }
+
+    if (accounts.length > 0) {
+      await this.retireBareDefaultAntigravity(homeDir)
+    }
+
+    return { added, accounts }
+  }
+
+  /**
+   * Once isolated Antigravity accounts exist, unregisters the bare built-in `antigravity` default
+   * agent when it has no distinct OAuth login of its own, and promotes the first isolated account
+   * to `defaultAgent` if `defaultAgent` was still pointing at the bare default.
+   */
+  async retireBareDefaultAntigravity(homeDir = os.homedir()): Promise<boolean> {
+    const current = this.settings.get()
+    const isolated = current.addedAgents.filter((agent) => harnessOf(agent.id) === 'antigravity')
+    if (isolated.length === 0) return false
+    const defaultCfg = current.agents.antigravity
+    if (defaultCfg?.enabled === false || defaultCfg?.uninstalled === true) return false
+    const builtInEmail = await readBuiltInAntigravityEmail(defaultCfg?.configDir ?? null, homeDir)
+    if (builtInEmail !== null) return false
+
+    const wasDefault = current.general.defaultAgent === 'antigravity'
+    try {
+      this.settings.removeAgent('antigravity')
+    } catch {
+      return false
+    }
+    if (wasDefault) {
+      this.settings.update({ general: { defaultAgent: isolated[0]!.id } })
+    }
+    return true
+  }
+}
+
+async function readBuiltInAntigravityEmail(
+  configDir: string | null,
+  homeDir: string,
+): Promise<string | null> {
+  const candidates = configDir
+    ? [
+        join(configDir, 'antigravity-acp', 'antigravity-oauth-token'),
+        join(configDir, '.gemini', 'antigravity-acp', 'antigravity-oauth-token'),
+      ]
+    : [join(homeDir, '.gemini', 'antigravity-acp', 'antigravity-oauth-token')]
+  for (const tokenPath of candidates) {
+    try {
+      const parsed = JSON.parse(await readFile(tokenPath, 'utf8')) as {
+        id_token_email?: unknown
+        token?: { access_token?: unknown }
+      }
+      if (typeof parsed.id_token_email === 'string' && parsed.id_token_email.includes('@')) {
+        return parsed.id_token_email.trim()
+      }
+    } catch {
+      // Missing or unreadable token file means bare/unauthenticated built-in default.
+    }
+  }
+  return null
 }

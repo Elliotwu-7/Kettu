@@ -1406,6 +1406,7 @@ async function start(): Promise<void> {
     (message) => log.warn(message),
   )
   await agentFolders.moveCreatedAgents(join(userDataPath, 'agent-config'))
+  await agentFolders.retireBareDefaultAntigravity()
   const reportsFolder = join(userDataPath, 'reports')
   const reports = new Reports(
     {

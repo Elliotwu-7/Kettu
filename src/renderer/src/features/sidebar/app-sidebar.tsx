@@ -1,9 +1,15 @@
-import { useMemo, useState, type KeyboardEvent } from 'react'
-import { Add01Icon, ArrowRight01Icon, MoreHorizontalIcon } from '@hugeicons/core-free-icons'
+import { useEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import {
+  Add01Icon,
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  MoreHorizontalIcon,
+} from '@hugeicons/core-free-icons'
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { Project } from '@shared/agent-host'
+import { COLLAPSE_OLDER_SESSION_DAYS, DEFAULT_SETTINGS } from '@shared/settings'
 import { newSession } from '@renderer/app/actions'
 import { retryHostState } from '@renderer/app/bootstrap'
 import {
@@ -68,17 +74,20 @@ import {
   useSessionsStore,
 } from '@renderer/stores/sessions'
 import { listedTasks, pinnedTasks, useTasksStore } from '@renderer/stores/tasks'
+import { useSettingsStore } from '@renderer/stores/settings'
 import {
   openSettings,
   PINNED_GROUP,
   showAllRows,
   THIS_COMPUTER,
+  toggleOlderRows,
   useViewStore,
 } from '@renderer/stores/view'
 import { StarCard } from '@renderer/features/github-star/star-prompts'
 import { projectNameHints } from '@renderer/features/session/project-names'
 import { ActivityView } from './activity-view'
 import { AddProjectButton } from './add-project'
+import { ExternalImportButton } from './external-import-dialog'
 import { ArchiveProjectDialog } from './archive-project'
 import { EditProjectDialog } from './edit-project'
 import { BotsGroup } from './bot-group'
@@ -96,7 +105,13 @@ import { RemoveProjectDialog } from './remove-project'
 import { GroupRenameHints } from './rename-hints'
 import { RenameScope } from './rename-scope'
 import { collapsedFolderStatus, folderStatusText } from './folder-status'
-import { limitRows, rowInSight, ROWS_SHOWN } from './row-limit'
+import {
+  limitRows,
+  partitionRowsByAge,
+  rowInSight,
+  ROWS_SHOWN,
+  sortProjectsByLatestCompleted,
+} from './row-limit'
 import { RowEnd, SessionIndicator } from './session-indicator'
 import { SessionRow } from './session-row'
 import { SortableGroup, SortableList } from './sortable-list'
@@ -248,7 +263,10 @@ export function SidebarList() {
             <div className="ui-as-side__group" role="group" aria-label={t('nav.projects')}>
               <div className="ui-as-side__label kettu-projects-label">
                 <span>{t('nav.projects')}</span>
-                <AddProjectButton />
+                <span className="flex items-center gap-0.5">
+                  <ExternalImportButton hostId={null} />
+                  <AddProjectButton />
+                </span>
               </div>
               {visibleProjects.length === 0 && !scratch && (
                 <span className="ui-as-side__empty">{t('nav.empty')}</span>
@@ -344,8 +362,21 @@ function ProjectList({
   hostId?: string | null
   away?: boolean
 }) {
-  const shown = projects.filter((project) => project.pinnedAt == null)
-  const movable = !away && shown.length > 1 && shown.every((p) => p.order !== undefined)
+  const sortByLatest = useSettingsStore(
+    (s) =>
+      s.settings.general.sortProjectsByLatestCompleted ??
+      DEFAULT_SETTINGS.general.sortProjectsByLatestCompleted,
+  )
+  const allProjects = useProjectsStore((s) => s.projects)
+  const sessionsById = useSessionsStore((s) => s.byId)
+  const shown = useMemo(() => {
+    const unpinned = projects.filter((project) => project.pinnedAt == null)
+    return sortByLatest
+      ? sortProjectsByLatestCompleted(unpinned, sessionsById, allProjects)
+      : unpinned
+  }, [projects, sortByLatest, sessionsById, allProjects])
+  const movable =
+    !sortByLatest && !away && shown.length > 1 && shown.every((p) => p.order !== undefined)
   const move = (from: number, to: number) => {
     const order = shown.map((project) => project.path)
     const [path] = order.splice(from, 1)
@@ -426,7 +457,12 @@ function HostSection({
               onToggle={() => toggleGroup(key)}
               handleRef={handleRef}
             />
-            {!away && <AddProjectButton hostId={hostId} />}
+            {!away && (
+              <span className="flex items-center gap-0.5">
+                <ExternalImportButton hostId={hostId} />
+                <AddProjectButton hostId={hostId} />
+              </span>
+            )}
           </div>
           {open && (
             <>
@@ -502,6 +538,18 @@ function ProjectGroup({
   const hostName = useHostLabel(hostId)
   const open = useViewStore((s) => !s.collapsedProjects[key])
   const allShown = useViewStore((s) => !!s.allRowsShown[key])
+  const olderOpen = useViewStore((s) => !!s.olderRowsExpanded[key])
+  const collapseOlder = useSettingsStore(
+    (s) =>
+      s.settings.general.collapseOlderSessions ?? DEFAULT_SETTINGS.general.collapseOlderSessions,
+  )
+  const collapseDays = COLLAPSE_OLDER_SESSION_DAYS[collapseOlder]
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (collapseDays === null) return
+    const timer = window.setInterval(() => setNow(Date.now()), 10 * 60_000)
+    return () => window.clearInterval(timer)
+  }, [collapseDays])
   const shownId = useViewStore((s) =>
     s.main.kind === 'session' ? s.main.sessionId : s.main.kind === 'task' ? s.main.taskId : null,
   )
@@ -535,7 +583,10 @@ function ProjectGroup({
   )
   const folderLabel = folderSummary ? folderStatusText(t, folderSummary.counts) : undefined
   if (!project && tree.length === 0) return null
-  const limited = limitRows(rows, allShown, (row) => rowInSight(row, shownId))
+  const { recent, older } = partitionRowsByAge(rows, collapseDays, now, (row) =>
+    rowInSight(row, shownId),
+  )
+  const limited = limitRows(recent, allShown, (row) => rowInSight(row, shownId))
   const local = hostId === null
 
   const toggle = () => toggleGroup(key)
@@ -744,7 +795,7 @@ function ProjectGroup({
               ))}
             </AnimatePresence>
           </RenameScope>
-          {(limited.hidden > 0 || allShown) && rows.length > ROWS_SHOWN && (
+          {(limited.hidden > 0 || allShown) && recent.length > ROWS_SHOWN && (
             <li className="flex">
               <button
                 type="button"
@@ -758,6 +809,38 @@ function ProjectGroup({
                 </span>
               </button>
             </li>
+          )}
+          {older.length > 0 && (
+            <>
+              <li className="flex">
+                <button
+                  type="button"
+                  data-sidebar-row=""
+                  tabIndex={-1}
+                  aria-expanded={olderOpen}
+                  onClick={() => toggleOlderRows(key)}
+                  className="ui-as-side__item kettu-side-more"
+                >
+                  <Glyph
+                    icon={olderOpen ? ArrowDown01Icon : ArrowRight01Icon}
+                    size={12}
+                    className="shrink-0 text-tertiary"
+                  />
+                  <span className="ui-as-side__text">
+                    {t('list.olderThanDays', { days: collapseDays, count: older.length })}
+                  </span>
+                </button>
+              </li>
+              {olderOpen && (
+                <RenameScope value={key}>
+                  <AnimatePresence initial={false}>
+                    {older.map((row) => (
+                      <GroupRow key={row.id} row={row} tabStopId={tabStopId} indent />
+                    ))}
+                  </AnimatePresence>
+                </RenameScope>
+              )}
+            </>
           )}
           <GroupRenameHints scope={key} />
         </ul>

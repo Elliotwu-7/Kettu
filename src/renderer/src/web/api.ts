@@ -507,6 +507,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       renameAgent: (agentId, name) => done(admin('settings.renameAgent', { agentId, name })),
       setAgentColor: (agentId, color) => done(admin('settings.setAgentColor', { agentId, color })),
       removeAgent: (agentId, trash) => done(admin('settings.removeAgent', { agentId, trash })),
+      syncAntigravityAccounts: () => unsupported('sync Antigravity accounts'),
     },
     themes: webThemes({
       admin,

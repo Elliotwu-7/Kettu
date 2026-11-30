@@ -2,7 +2,9 @@
 // session is a Codex thread under the thread's own id; its settings live here and go with each
 // turn, since app-server keeps none between them that Kettu could read back.
 
+import { readFile } from 'node:fs/promises'
 import os from 'node:os'
+import path from 'node:path'
 import type { AgentAccount, PlanLimit } from '@shared/agent-host'
 import type { ContextEstimates } from '@shared/context'
 import type { Platform } from '@shared/platform'
@@ -301,10 +303,29 @@ function sandboxMode(policy: SandboxPolicy): SandboxMode {
  * Default mode, where Codex otherwise asks in plain text; and with Kettu's memory Codex's own off,
  * so it neither reads its memories nor makes them from it.
  */
+/** Reads top-level `[mcp_servers.<name>]` names from Codex's `config.toml` so title sessions can disable them. */
+async function readConfiguredMcpServers(codexHome: string | null): Promise<string[]> {
+  const file = path.join(codexHome ?? path.join(os.homedir(), '.codex'), 'config.toml')
+  try {
+    const text = await readFile(file, 'utf8')
+    const names = new Set<string>()
+    const re = /^\s*\[mcp_servers\.([^\].\s]+)\]/gm
+    let match: RegExpExecArray | null
+    while ((match = re.exec(text)) !== null) {
+      const name = match[1]?.trim().replace(/^["']|["']$/g, '')
+      if (name) names.add(name)
+    }
+    return [...names]
+  } catch {
+    return []
+  }
+}
+
 function sessionConfig(
   cwd: string,
   options: SessionOptions,
   folders: readonly string[] = [cwd],
+  disableMcpServers: readonly string[] = [],
 ): Record<string, JsonValue> {
   const trust_level = options.projectTrusted ? 'trusted' : 'untrusted'
   const features: Record<string, JsonValue> = { default_mode_request_user_input: true }
@@ -329,12 +350,16 @@ function sessionConfig(
   const off = [
     ...(options.mcpServers ?? []).flatMap((server) => server.replaces ?? []),
     ...(options.projectServers ?? []),
+    ...disableMcpServers,
   ].filter((name) => !given.has(name))
   for (const name of new Set(off)) entries.push([name, { enabled: false }])
   if (entries.length > 0) config.mcp_servers = Object.fromEntries(entries)
-  if (options.memory) {
+  if (options.memory || options.hidden === 'titles') {
     features.memories = false
     config.memories = { use_memories: false, generate_memories: false }
+  }
+  if (options.hidden === 'titles') {
+    config.model_reasoning_effort = 'low'
   }
   return config
 }
@@ -389,6 +414,12 @@ export function sideStep(item: ThreadItem): SideChatStep | null {
 function developerInstructions(
   options: SessionOptions,
 ): { developerInstructions: string } | Record<string, never> {
+  if (options.hidden === 'titles') {
+    return {
+      developerInstructions:
+        'You are a fast, concise title generator. Answer directly with only the requested JSON. Never call tools, read files, or run commands.',
+    }
+  }
   const prompts = [
     ...(options.mcpServers ?? []).flatMap((server) =>
       server.type === 'stdio' ? [] : (server.prompt ?? []),
@@ -839,13 +870,15 @@ export class CodexConnection implements AgentConnection {
     if (options.hidden === 'options') await this.readModels()
     const mode = modeOf(DEFAULT_MODE)!
     const hidden = options.hidden !== undefined
+    const disableMcp =
+      options.hidden === 'titles' ? await readConfiguredMcpServers(this.codexHome) : []
     await this.setSkillRoots(options.skillRoots)
     const response = await this.call<ThreadResponse>('thread/start', {
       cwd,
       approvalPolicy: mode.approvalPolicy,
       approvalsReviewer: mode.approvalsReviewer,
       sandbox: sandboxMode(mode.sandbox),
-      config: sessionConfig(cwd, options, await this.trustRoots(cwd, options)),
+      config: sessionConfig(cwd, options, await this.trustRoots(cwd, options), disableMcp),
       ...developerInstructions(options),
       ephemeral: hidden,
       experimentalRawEvents: false,

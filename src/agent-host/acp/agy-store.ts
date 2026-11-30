@@ -7,7 +7,7 @@
 // another store. Resolving which app_data_dir owns a session lets Kettu spawn that session's worker
 // with `--app-data-dir <dir>` without changing new sessions away from the default CLI store.
 
-import { statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -16,12 +16,14 @@ import { parsePbtxtTitle } from './agy-proto'
 import { withAgySqliteReadOnly } from './agy-sqlite'
 
 export const DEFAULT_AGY_APP_DATA_DIR = 'antigravity-cli'
+export const ACP_AGY_APP_DATA_DIR = 'antigravity-acp'
 export const IDE_AGY_APP_DATA_DIR = 'antigravity'
 export const AGY_IDE_APP_DATA_DIR = 'antigravity-ide'
 export const AGY_IDEA_APP_DATA_DIR = 'antigravity-idea'
-/** Antigravity 各端默认数据目录，按 CLI → 桌面端 → IDE → JetBrains 顺序探测。 */
+/** Antigravity 各端默认数据目录，按 CLI → ACP 隔离目录 → 桌面端 → IDE → JetBrains 顺序探测。 */
 export const AGY_APP_DATA_DIRS = [
   DEFAULT_AGY_APP_DATA_DIR,
+  ACP_AGY_APP_DATA_DIR,
   IDE_AGY_APP_DATA_DIR,
   AGY_IDE_APP_DATA_DIR,
   AGY_IDEA_APP_DATA_DIR,
@@ -63,24 +65,51 @@ export function offersSessionArg(meta: unknown, flag: string): boolean {
   return Array.isArray(listed) && listed.includes(flag)
 }
 
-/** The `.gemini` root under `home`, using platform-appropriate path semantics when given. */
-export function agyGeminiDir(home = os.homedir(), platform?: Platform): string {
+/**
+ * Resolves the active Gemini root directory and default `app_data_dir` for `home`.
+ * T3-style isolated Antigravity folders store `antigravity-acp` directly under `home` instead of
+ * `<home>/.gemini/antigravity-cli`.
+ */
+export function resolveAgyLayout(
+  home = os.homedir(),
+  platform?: Platform,
+): { geminiDir: string; defaultAppDataDir: string; direct: boolean } {
   const paths = platform === 'win32' ? path.win32 : platform ? path.posix : path
-  return paths.join(home, '.gemini')
+  if (!platform || platform === process.platform) {
+    if (existsSync(paths.join(home, ACP_AGY_APP_DATA_DIR))) {
+      return { geminiDir: home, defaultAppDataDir: ACP_AGY_APP_DATA_DIR, direct: true }
+    }
+    if (existsSync(paths.join(home, DEFAULT_AGY_APP_DATA_DIR))) {
+      return { geminiDir: home, defaultAppDataDir: DEFAULT_AGY_APP_DATA_DIR, direct: true }
+    }
+  }
+  return {
+    geminiDir: paths.join(home, '.gemini'),
+    defaultAppDataDir: DEFAULT_AGY_APP_DATA_DIR,
+    direct: false,
+  }
+}
+
+/** The default `app_data_dir` under `home` (`antigravity-acp` for T3 isolated folders, else `antigravity-cli`). */
+export function defaultAgyAppDataDir(home = os.homedir(), platform?: Platform): string {
+  return resolveAgyLayout(home, platform).defaultAppDataDir
+}
+
+/** The `.gemini` (or direct isolated) root under `home`, using platform-appropriate path semantics. */
+export function agyGeminiDir(home = os.homedir(), platform?: Platform): string {
+  return resolveAgyLayout(home, platform).geminiDir
 }
 
 /** Path to agy's `conversation_summaries.db` for a given `home` and `appDataDir`. */
-export function agySummariesDbFile(
-  home = os.homedir(),
-  appDataDir = DEFAULT_AGY_APP_DATA_DIR,
-): string {
-  const dir = isSafeAgyAppDataDir(appDataDir) ? appDataDir : DEFAULT_AGY_APP_DATA_DIR
-  return path.join(home, '.gemini', dir, 'conversation_summaries.db')
+export function agySummariesDbFile(home = os.homedir(), appDataDir?: string): string {
+  const layout = resolveAgyLayout(home)
+  const dir = isSafeAgyAppDataDir(appDataDir) ? appDataDir : layout.defaultAppDataDir
+  return path.join(layout.geminiDir, dir, 'conversation_summaries.db')
 }
 
 function trajectoryPaths(sessionId: string, appDataDir: string, home: string): string[] {
   if (!isSafeAgySessionId(sessionId) || !isSafeAgyAppDataDir(appDataDir)) return []
-  const dir = path.join(home, '.gemini', appDataDir, 'conversations')
+  const dir = path.join(agyGeminiDir(home), appDataDir, 'conversations')
   return TRAJECTORY_EXTENSIONS.map((ext) => path.join(dir, `${sessionId}${ext}`))
 }
 
@@ -136,10 +165,12 @@ function parseMetaRow(row: Record<string, unknown> | undefined): AgyConversation
 export function agyConversationDbFile(
   sessionId: string,
   home = os.homedir(),
-  appDataDir = DEFAULT_AGY_APP_DATA_DIR,
+  appDataDir?: string,
 ): string | null {
-  if (!isSafeAgySessionId(sessionId) || !isSafeAgyAppDataDir(appDataDir)) return null
-  return path.join(home, '.gemini', appDataDir, 'conversations', `${sessionId}.db`)
+  const layout = resolveAgyLayout(home)
+  const dir = appDataDir === undefined ? layout.defaultAppDataDir : appDataDir
+  if (!isSafeAgySessionId(sessionId) || !isSafeAgyAppDataDir(dir)) return null
+  return path.join(layout.geminiDir, dir, 'conversations', `${sessionId}.db`)
 }
 
 /** 读取 `annotations/<sessionId>.pbtxt` 中记录的会话标题，不存在或解析失败时返回 null。 */
@@ -149,9 +180,16 @@ export async function readAgyAnnotationTitle(
   appDataDir?: string,
 ): Promise<string | null> {
   if (!isSafeAgySessionId(sessionId)) return null
-  const dirs = appDataDir && isSafeAgyAppDataDir(appDataDir) ? [appDataDir] : [...AGY_APP_DATA_DIRS]
+  const layout = resolveAgyLayout(home)
+  const dirs =
+    appDataDir && isSafeAgyAppDataDir(appDataDir)
+      ? [appDataDir]
+      : [
+          layout.defaultAppDataDir,
+          ...AGY_APP_DATA_DIRS.filter((d) => d !== layout.defaultAppDataDir),
+        ]
   for (const dir of dirs) {
-    const file = path.join(home, '.gemini', dir, 'annotations', `${sessionId}.pbtxt`)
+    const file = path.join(layout.geminiDir, dir, 'annotations', `${sessionId}.pbtxt`)
     try {
       const title = parsePbtxtTitle(await readFile(file, 'utf8'))
       if (title) return title
@@ -164,7 +202,7 @@ export async function readAgyAnnotationTitle(
 
 /**
  * Reads `app_data_dir` and `step_count` for `sessionId` from agy's CLI summary database
- * (`<home>/.gemini/antigravity-cli/conversation_summaries.db`) in read-only mode.
+ * (`<geminiDir>/<defaultAppDataDir>/conversation_summaries.db`) in read-only mode.
  * Returns null when the file, table, column, or row is absent or unreadable.
  */
 export async function readAgyConversationMeta(
@@ -172,7 +210,7 @@ export async function readAgyConversationMeta(
   home = os.homedir(),
 ): Promise<AgyConversationMeta | null> {
   if (!isSafeAgySessionId(sessionId)) return null
-  const file = agySummariesDbFile(home, DEFAULT_AGY_APP_DATA_DIR)
+  const file = agySummariesDbFile(home)
   try {
     return await withAgySqliteReadOnly(file, (db) => {
       const row = db
@@ -241,6 +279,7 @@ export async function agyAppDataDirOverride(
   home = os.homedir(),
 ): Promise<string | null> {
   const resolved = await resolveAgyAppDataDir(sessionId, home)
-  if (resolved === null || resolved === DEFAULT_AGY_APP_DATA_DIR) return null
+  const fallbackDefault = defaultAgyAppDataDir(home)
+  if (resolved === null || resolved === fallbackDefault) return null
   return isSafeAgyAppDataDir(resolved) ? resolved : null
 }

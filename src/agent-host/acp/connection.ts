@@ -144,7 +144,7 @@ import {
 } from './agy-subagents'
 import {
   AGY_APP_DATA_DIR_FLAG,
-  DEFAULT_AGY_APP_DATA_DIR,
+  defaultAgyAppDataDir,
   isSafeAgyAppDataDir,
   offersSessionArg,
   resolveAgyAppDataDir,
@@ -845,7 +845,7 @@ export class AcpConnection implements AgentConnection {
           (this.hooks.agyAppDataDir
             ? await this.hooks.agyAppDataDir(sessionId)
             : await resolveAgyAppDataDir(sessionId, hooks.home)) ??
-          DEFAULT_AGY_APP_DATA_DIR
+          defaultAgyAppDataDir(hooks.home)
         return readAgyContextBreakdown(sessionId, hooks.home, appDataDir)
       }
       this.readContextEstimates = (sessionId, cwd) => {
@@ -1561,7 +1561,7 @@ export class AcpConnection implements AgentConnection {
     if (
       !this.agyAppDataDirRouting ||
       !dir ||
-      dir === DEFAULT_AGY_APP_DATA_DIR ||
+      dir === defaultAgyAppDataDir(this.hooks.home) ||
       !isSafeAgyAppDataDir(dir)
     ) {
       return undefined

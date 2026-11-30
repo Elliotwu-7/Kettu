@@ -1,4 +1,6 @@
 import type { McpImportChoice } from '@shared/mcp-discovery'
+import { EXTERNAL_IMPORT_SOURCES, type ExternalImportSource } from '@shared/external-import'
+import type { AntigravityProxyMode, AntigravityProxySaveInput } from '@shared/antigravity-proxy'
 // Hand-written guards for every request on the agent host port. A validator returns a fresh
 // params object with only the known fields, or throws `invalid_params` before anything runs.
 
@@ -2983,6 +2985,31 @@ export function createValidators(platform: Platform): Validators {
         ...(o.summarize === true ? { summarize: true } : {}),
       }
     },
+    'sessions.handOverAgent': (params) => {
+      const o = fields(params)
+      if (o.summarize !== undefined && typeof o.summarize !== 'boolean') {
+        throw invalidParams('summarize must be a boolean')
+      }
+      if (o.resume !== undefined && typeof o.resume !== 'boolean') {
+        throw invalidParams('resume must be a boolean')
+      }
+      const options = o.options === undefined ? undefined : configValues(o.options)
+      return {
+        sessionId: sessionId(o),
+        agentId: agentId(o),
+        ...(options !== undefined ? { options } : {}),
+        ...(o.summarize === true ? { summarize: true } : {}),
+        ...(o.resume === true ? { resume: true } : {}),
+      }
+    },
+    'sessions.attachWorktree': (params) => {
+      const o = fields(params)
+      return {
+        sessionId: sessionId(o),
+        worktreePath: absolutePath(o, 'worktreePath', platform),
+        branch: refName(o, 'branch'),
+      }
+    },
     'sessions.delegateAgents': session,
     'sessions.delegate': (params) => {
       const o = fields(params)
@@ -3111,6 +3138,7 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       return { sessionId: sessionId(o), title: o.title === null ? null : string(o, 'title', 200) }
     },
+    'sessions.generateTitle': session,
     'sessions.close': session,
     'sessions.pin': (params) => {
       const o = fields(params)
@@ -4431,6 +4459,196 @@ export function createValidators(platform: Platform): Validators {
     'computer.declineSetup': (params) => {
       const o = fields(params)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ID_CHARS) }
+    },
+    'antigravity.accounts': (params) => {
+      if (params === undefined || params === null) return {}
+      const o = fields(params)
+      const refresh = optionalFlag(o, 'refresh')
+      return refresh === undefined ? {} : { refresh }
+    },
+    'antigravity.failover.save': (params) => {
+      const o = fields(params)
+      if (typeof o.enabled !== 'boolean') {
+        throw invalidParams('enabled must be a boolean')
+      }
+      if (!Array.isArray(o.order)) {
+        throw invalidParams('order must be an array')
+      }
+      if (o.order.length > 64) {
+        throw invalidParams('order must have at most 64 items')
+      }
+      const order: AgentId[] = []
+      for (const item of o.order) {
+        order.push(agentId({ agentId: item }))
+      }
+      return { enabled: o.enabled, order }
+    },
+    'antigravity.login.start': (params) => ({ agentId: agentId(fields(params)) }),
+    'antigravity.login.cancel': (params) => ({ agentId: agentId(fields(params)) }),
+    'antigravity.login.status': (params) => ({ agentId: agentId(fields(params)) }),
+    'antigravity.login.submit': (params) => {
+      const o = fields(params)
+      return { agentId: agentId(o), codeOrUrl: string(o, 'codeOrUrl', 4096) }
+    },
+    'antigravity.proxy.status': () => ({}),
+    'antigravity.proxy.probe': () => ({}),
+    'antigravity.proxy.installCore': () => ({}),
+    'antigravity.proxy.refreshSubscription': (params) => {
+      if (params === undefined || params === null) return {}
+      const o = fields(params)
+      if (o.subscriptionUrl === undefined) return {}
+      if (typeof o.subscriptionUrl !== 'string' || o.subscriptionUrl.length > 65_536) {
+        throw invalidParams('subscriptionUrl must be a string of at most 65536 characters')
+      }
+      return { subscriptionUrl: o.subscriptionUrl }
+    },
+    'antigravity.proxy.selectNode': (params) => {
+      const o = fields(params)
+      return { nodeName: string(o, 'nodeName', 512) }
+    },
+    'antigravity.proxy.save': (params) => {
+      const o = fields(params)
+      const out: AntigravityProxySaveInput = {}
+      if (o.mode !== undefined) {
+        if (o.mode !== 'inherit' && o.mode !== 'custom' && o.mode !== 'subscription') {
+          throw invalidParams('mode must be one of "inherit", "custom", "subscription"')
+        }
+        out.mode = o.mode as AntigravityProxyMode
+      }
+      if (o.customUrl !== undefined) {
+        if (typeof o.customUrl !== 'string' || o.customUrl.length > 2048) {
+          throw invalidParams('customUrl must be a string of at most 2048 characters')
+        }
+        const trimmed = o.customUrl.trim()
+        if (trimmed) {
+          const parsed = URL.parse(trimmed)
+          if (
+            !parsed ||
+            !['http:', 'https:', 'socks5:', 'socks5h:', 'socks:'].includes(parsed.protocol) ||
+            !parsed.hostname
+          ) {
+            throw invalidParams('customUrl must be a valid http(s) or socks5 proxy URL')
+          }
+        }
+        out.customUrl = trimmed
+      }
+      if (o.noProxy !== undefined) {
+        if (typeof o.noProxy !== 'string' || o.noProxy.length > 2048) {
+          throw invalidParams('noProxy must be a string of at most 2048 characters')
+        }
+        out.noProxy = o.noProxy
+      }
+      if (o.subscriptionUrl !== undefined) {
+        if (typeof o.subscriptionUrl !== 'string' || o.subscriptionUrl.length > 65_536) {
+          throw invalidParams('subscriptionUrl must be a string of at most 65536 characters')
+        }
+        out.subscriptionUrl = o.subscriptionUrl
+      }
+      if (o.selectedNode !== undefined) {
+        if (
+          o.selectedNode !== null &&
+          (typeof o.selectedNode !== 'string' || o.selectedNode.length > 512)
+        ) {
+          throw invalidParams('selectedNode must be null or a string of at most 512 characters')
+        }
+        out.selectedNode = o.selectedNode
+      }
+      if (o.localPort !== undefined) {
+        if (
+          typeof o.localPort !== 'number' ||
+          !Number.isInteger(o.localPort) ||
+          o.localPort < 1024 ||
+          o.localPort > 65535
+        ) {
+          throw invalidParams('localPort must be an integer between 1024 and 65535')
+        }
+        out.localPort = o.localPort
+      }
+      if (o.accountProxies !== undefined) {
+        if (
+          typeof o.accountProxies !== 'object' ||
+          o.accountProxies === null ||
+          Array.isArray(o.accountProxies)
+        ) {
+          throw invalidParams('accountProxies must be an object')
+        }
+        const entries = Object.entries(o.accountProxies as Record<string, unknown>)
+        if (entries.length > 64) {
+          throw invalidParams('accountProxies may contain at most 64 entries')
+        }
+        const map: Record<string, string> = {}
+        for (const [k, v] of entries) {
+          if (typeof v !== 'string' || v.length > 2048) {
+            throw invalidParams(`accountProxies.${k} must be a string of at most 2048 characters`)
+          }
+          const trimmed = v.trim()
+          if (trimmed) {
+            const parsed = URL.parse(trimmed)
+            if (
+              !parsed ||
+              !['http:', 'https:', 'socks5:', 'socks5h:', 'socks:'].includes(parsed.protocol) ||
+              !parsed.hostname
+            ) {
+              throw invalidParams(`accountProxies.${k} must be a valid proxy URL`)
+            }
+          }
+          map[k] = trimmed
+        }
+        out.accountProxies = map
+      }
+      return out
+    },
+    'externalImport.scan': (params) => {
+      if (params === undefined || params === null) return {}
+      const o = fields(params)
+      if (o.sources === undefined) return {}
+      if (!Array.isArray(o.sources) || o.sources.length > EXTERNAL_IMPORT_SOURCES.length) {
+        throw invalidParams('sources must be a list of known external sources')
+      }
+      const allowed = new Set<string>(EXTERNAL_IMPORT_SOURCES)
+      const sources: ExternalImportSource[] = []
+      for (const item of o.sources) {
+        if (typeof item !== 'string' || !allowed.has(item)) {
+          throw invalidParams(`Unknown external import source "${String(item)}"`)
+        }
+        sources.push(item as ExternalImportSource)
+      }
+      return { sources }
+    },
+    'externalImport.run': (params) => {
+      const o = fields(params)
+      if (!Array.isArray(o.projectPaths) || o.projectPaths.length > 500) {
+        throw invalidParams('projectPaths must be an array of at most 500 paths')
+      }
+      if (!Array.isArray(o.sessionIds) || o.sessionIds.length > 2_000) {
+        throw invalidParams('sessionIds must be an array of at most 2000 session ids')
+      }
+      const projectPaths = o.projectPaths.map((item, idx) =>
+        absolutePath({ [`projectPaths[${idx}]`]: item }, `projectPaths[${idx}]`, platform),
+      )
+      const sessionIds = o.sessionIds.map((item, idx) =>
+        string({ [`sessionIds[${idx}]`]: item }, `sessionIds[${idx}]`, ACP_ID_CHARS),
+      )
+      let agentOverrides: Record<string, AgentId> | undefined
+      if (o.agentOverrides !== undefined) {
+        const raw = fields(o.agentOverrides)
+        const entries = Object.entries(raw)
+        if (entries.length > 2_000) {
+          throw invalidParams('agentOverrides holds too many entries')
+        }
+        agentOverrides = {}
+        for (const [key, value] of entries) {
+          if (key.length === 0 || key.length > ACP_ID_CHARS) {
+            throw invalidParams('An agentOverrides session key is invalid')
+          }
+          agentOverrides[key] = agentId({ value }, 'value')
+        }
+      }
+      return {
+        projectPaths,
+        sessionIds,
+        ...(agentOverrides ? { agentOverrides } : {}),
+      }
     },
   }
 }

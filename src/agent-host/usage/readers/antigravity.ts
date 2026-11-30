@@ -21,6 +21,7 @@ import {
 } from '../../acp/agy-sqlite'
 import {
   AGY_APP_DATA_DIRS,
+  agyGeminiDir,
   DEFAULT_AGY_APP_DATA_DIR,
   IDE_AGY_APP_DATA_DIR,
 } from '../../acp/agy-store'
@@ -66,7 +67,7 @@ function pathModule(platform: Platform): path.PlatformPath {
 function geminiBaseDir(env: ScanContext['env'], home: string, platform: Platform): string {
   const custom = env.ANTIGRAVITY_GEMINI_DIR?.trim()
   if (custom) return custom
-  return pathModule(platform).join(home, '.gemini')
+  return agyGeminiDir(home, platform)
 }
 
 function productRoots(env: ScanContext['env'], home: string, platform: Platform): string[] {

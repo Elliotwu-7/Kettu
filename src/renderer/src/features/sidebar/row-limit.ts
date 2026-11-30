@@ -1,7 +1,72 @@
-import type { SessionNode, SidebarRow } from '@renderer/stores/sessions'
+import type { Project, SessionSummary } from '@shared/agent-host'
+import {
+  nodeSortTime,
+  projectGroupSummaries,
+  sessionSortTime,
+  type SessionNode,
+  type SidebarRow,
+} from '@renderer/stores/sessions'
 
 /** How many of a project's sessions show before "Show N more". */
 export const ROWS_SHOWN = 5
+const DAY_MS = 24 * 60 * 60 * 1000
+
+/** Most recent completion/activity timestamp for a sidebar row. */
+export function rowSortTime(row: SidebarRow): number {
+  return row.kind === 'session'
+    ? nodeSortTime(row.node)
+    : Math.max(row.task.updatedAt, row.origin ? nodeSortTime(row.origin) : 0)
+}
+
+/**
+ * Splits a project's rows into recent rows and older rows past `olderThanDays`.
+ * Rows that must stay in sight (running, waiting for approval, or currently open) always remain
+ * in `recent` regardless of age.
+ */
+export function partitionRowsByAge(
+  rows: readonly SidebarRow[],
+  olderThanDays: number,
+  now: number,
+  keep: (row: SidebarRow) => boolean,
+): { recent: SidebarRow[]; older: SidebarRow[] } {
+  if (olderThanDays <= 0) return { recent: [...rows], older: [] }
+  const cutoff = now - olderThanDays * DAY_MS
+  const recent: SidebarRow[] = []
+  const older: SidebarRow[] = []
+  for (const row of rows) {
+    if (rowSortTime(row) >= cutoff || keep(row)) recent.push(row)
+    else older.push(row)
+  }
+  return { recent, older }
+}
+
+/**
+ * Sorts projects so those with the most recently completed non-archived session appear first,
+ * preserving manual order for ties or projects with no sessions yet.
+ */
+export function sortProjectsByLatestCompleted(
+  projects: readonly Project[],
+  byId: Record<string, SessionSummary>,
+  allProjects?: readonly Project[],
+): Project[] {
+  const indexOf = new Map<string, number>()
+  const latestOf = new Map<string, number>()
+  projects.forEach((project, idx) => {
+    indexOf.set(project.path, idx)
+    let latest = 0
+    for (const s of projectGroupSummaries(byId, project, null, allProjects)) {
+      if (s.archivedAt != null) continue
+      const t = sessionSortTime(s)
+      if (t > latest) latest = t
+    }
+    latestOf.set(project.path, latest)
+  })
+  return [...projects].sort((a, b) => {
+    const diff = (latestOf.get(b.path) ?? 0) - (latestOf.get(a.path) ?? 0)
+    if (diff !== 0) return diff
+    return (indexOf.get(a.path) ?? 0) - (indexOf.get(b.path) ?? 0)
+  })
+}
 
 /**
  * A group's rows: the first few, and past them any that must stay in sight, such as one waiting

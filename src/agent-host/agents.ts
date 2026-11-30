@@ -64,6 +64,7 @@ import {
   antigravitySignInMethod,
 } from './vendor-usage/antigravity'
 import { savedGoogleSignIn } from './antigravity-sign-in'
+import { ensureFreshAntigravityToken, resolveAntigravityLaunchLayout } from './antigravity-accounts'
 import { signsInWithKeyOnly } from '@shared/agents'
 import { takesAutoCompact } from '@shared/auto-compact'
 import type { AgentProcess, NodeRuntime } from '@shared/host-control'
@@ -1028,6 +1029,11 @@ export class AgentManager {
     return !!slot && (!!slot.added || registeredByDefault(slot.def.id, this.deps.settings().agents))
   }
 
+  /** Whether the built-in harness exists in this host's catalog (even if not yet added to settings). */
+  hasHarness(harnessId: HarnessId): boolean {
+    return this.harnesses.has(harnessId)
+  }
+
   private registeredSlot(agentId: AgentId): Slot {
     if (!this.has(agentId)) throw new HostError('agent_unavailable', t('agent.removed'))
     return this.slot(agentId)
@@ -1600,7 +1606,16 @@ export class AgentManager {
     // Kettu's sessions, which hands the server itself.
     const base = { ...this.deps.env.agentEnv(slot.id), KETTU_MCP_SESSION: '1' }
     const launchEnv = this.deps.launchEnv?.(slot.id, base) ?? base
-    return slot.added && slot.def.addedEnv ? { ...launchEnv, ...slot.def.addedEnv } : launchEnv
+    const withAdded =
+      slot.added && slot.def.addedEnv ? { ...launchEnv, ...slot.def.addedEnv } : launchEnv
+    if (slot.def.id === 'antigravity') {
+      const home = this.ownHome(slot)
+      if (home) {
+        const layout = resolveAntigravityLaunchLayout(home, this.deps.platform)
+        return { ...withAdded, GEMINI_HOME: layout.geminiDir }
+      }
+    }
+    return withAdded
   }
 
   private async launch(slot: Slot, spec: LaunchSpec): Promise<AgentRuntime> {
@@ -1612,6 +1627,13 @@ export class AgentManager {
       await slot.h.binaryVersionAsked
     }
     const baseEnv = this.startEnv(slot)
+    if (slot.def.id === 'antigravity') {
+      const home = this.ownHome(slot)
+      if (home) {
+        const agyNet = proxyFetch(() => baseEnv, this.deps.platform)
+        await ensureFreshAntigravityToken(home, agyNet)
+      }
+    }
     const env =
       protocolFor(slot.def, this.deps, slot.protocol) === 'codex-app-server'
         ? await withCodexOriginator(baseEnv, {
@@ -5724,8 +5746,70 @@ export class AgentManager {
     const home = this.ownHome(slot)
     const flag = slot.def.configFlag
     if (!home || !flag) return []
+    if (slot.def.id === 'antigravity') {
+      const layout = resolveAntigravityLaunchLayout(home, this.deps.platform)
+      return layout.appDataDir
+        ? [flag.flag, layout.geminiDir, '--app-data-dir', layout.appDataDir]
+        : [flag.flag, layout.geminiDir]
+    }
     const paths = this.deps.platform === 'win32' ? path.win32 : path.posix
     return [flag.flag, paths.join(home, flag.under)]
+  }
+
+  /** Known account email/label snapshots across all registered agent slots. */
+  accountSnapshots(): Map<AgentId, { email: string | null; label: string | null }> {
+    const out = new Map<AgentId, { email: string | null; label: string | null }>()
+    for (const slot of this.slots.values()) {
+      if (slot.account && slot.account.kind !== 'none') {
+        out.set(slot.id, { email: slot.account.email, label: slot.account.label })
+      }
+    }
+    return out
+  }
+
+  /** Resolves command, isolated folder args, and dedicated-proxy env for T3-style `agy --login`. */
+  async antigravityLoginTarget(agentId: AgentId): Promise<{
+    command: string
+    args: string[]
+    env: Env
+    homeDir: string | null
+    isolated: boolean
+  }> {
+    await this.detectAll()
+    const slot = this.registeredSlot(agentId)
+    if (slot.def.id !== 'antigravity') {
+      throw invalidParams(`Agent "${agentId}" is not a Google Antigravity agent`)
+    }
+    const display = this.display(slot)
+    const folder = this.folderArgs(slot)
+    const env = { ...this.startEnv(slot), ...(display.env ?? {}) }
+    const homeDir = this.ownHome(slot)
+    return {
+      command: display.command,
+      args: [...display.args, ...folder],
+      env,
+      homeDir,
+      isolated: homeDir !== null,
+    }
+  }
+
+  /** Refreshes slot state after a completed T3-style Antigravity OAuth sign-in. */
+  async afterAntigravityLogin(agentId: AgentId, email: string | null): Promise<void> {
+    const slot = this.slots.get(agentId)
+    if (!slot || slot.def.id !== 'antigravity') return
+    await this.stopProcess(slot).catch(() => {})
+    slot.signIn = 'signed-in'
+    slot.signInChecked = null
+    slot.answeredSignIn = 'oauth-personal'
+    if (email) {
+      slot.account = {
+        kind: 'account',
+        email,
+        label: slot.account?.label ?? email,
+      }
+    }
+    this.emit(slot)
+    await Promise.resolve(this.hooks.accountChanged(agentId)).catch(() => {})
   }
 
   /** Whether Kettu's MCP server is on for this agent, from the settings. */

@@ -2202,5 +2202,31 @@
   "extensionUi": {
     "statusLabel": "扩展状态",
     "widgetsLabel": "扩展部件"
+  },
+  "antigravityAccounts": {
+    "switcherTitle": "Antigravity 账户",
+    "switcherHint": "对话中随时立即切换 Google Antigravity 账户，自动接力上下文。",
+    "switcherRunningHint": "当前正在生成：选择其他账户将中止本轮并立即切号继续。",
+    "autoFailoverBadge": "自动切号",
+    "syncT3": "同步 T3 账户",
+    "syncing": "同步中…",
+    "synced": "已同步 {{added}} 个新账户（共 {{total}} 个隔离账户）",
+    "syncedNone": "所有 T3 隔离账户均已同步",
+    "switched": "已切换 Antigravity 账户为 {{name}}",
+    "switchedSession": "下一条消息将切换至 {{name}} 继续",
+    "switchedSessionNow": "已切换至 {{name}}，下条消息将自动携带当前上下文",
+    "switchedSessionResumed": "已中止当前轮次并切换至 {{name}} 继续",
+    "refresh": "刷新用量",
+    "manage": "在设置中管理账户",
+    "loading": "正在读取账户与配额…",
+    "empty": "未发现其他 Antigravity 账户",
+    "sourceDefault": "默认",
+    "sourceT3": "T3 隔离",
+    "sourceKettu": "独立目录",
+    "unregistered": "点击同步并切换",
+    "quotaGemini": "Gemini",
+    "quotaFlash": "Flash",
+    "quotaClaude": "Claude",
+    "quotaGpt": "GPT"
   }
 }

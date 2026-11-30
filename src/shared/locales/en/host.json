@@ -257,6 +257,14 @@
       "title": "Resumed after update restart",
       "description": "This session was interrupted when Kettu restarted to update, so Kettu continued it automatically."
     },
+    "restartResumed": {
+      "title": "Resumed after restart",
+      "description": "This session was still running when Kettu closed, so Kettu continued it automatically after relaunch."
+    },
+    "restartResumeBlocked": {
+      "title": "Could not resume automatically after restart",
+      "awaitingUser": "This session was waiting for your approval or input before Kettu closed. Review the pending step or continue manually."
+    },
     "updateResumeBlocked": {
       "title": "Could not resume automatically after update",
       "archived": "This session is archived. Restore it and continue manually when ready.",

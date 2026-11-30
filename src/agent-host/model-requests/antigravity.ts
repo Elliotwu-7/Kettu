@@ -26,11 +26,7 @@ import {
   type AgyProtoRetryInfo,
 } from '../acp/agy-proto'
 import { withAgySqliteReadOnly } from '../acp/agy-sqlite'
-import {
-  agyConversationDbFile,
-  DEFAULT_AGY_APP_DATA_DIR,
-  resolveAgyAppDataDir,
-} from '../acp/agy-store'
+import { agyConversationDbFile, defaultAgyAppDataDir, resolveAgyAppDataDir } from '../acp/agy-store'
 import { t } from '../i18n'
 import { eachLine, fileSource, openLog } from '../usage/lines'
 import { withoutKettu } from './acp-messages'
@@ -647,12 +643,13 @@ export function antigravityModelRequests(deps: {
     target: RequestsTarget,
   ): Promise<{ file: string; appDataDir: string } | null> => {
     const baseHome = home(target)
-    const defaultFile = agyTranscriptFile(target.acpSessionId, baseHome, DEFAULT_AGY_APP_DATA_DIR)
+    const primaryDir = defaultAgyAppDataDir(baseHome)
+    const defaultFile = agyTranscriptFile(target.acpSessionId, baseHome, primaryDir)
     if (defaultFile && (await stat(defaultFile).catch(() => null))?.isFile()) {
-      return { file: defaultFile, appDataDir: DEFAULT_AGY_APP_DATA_DIR }
+      return { file: defaultFile, appDataDir: primaryDir }
     }
     const appDataDir = await resolveAgyAppDataDir(target.acpSessionId, baseHome)
-    if (!appDataDir || appDataDir === DEFAULT_AGY_APP_DATA_DIR) return null
+    if (!appDataDir || appDataDir === primaryDir) return null
     const altFile = agyTranscriptFile(target.acpSessionId, baseHome, appDataDir)
     if (altFile && (await stat(altFile).catch(() => null))?.isFile()) {
       return { file: altFile, appDataDir }

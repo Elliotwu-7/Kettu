@@ -501,6 +501,8 @@ export interface SessionRecord {
   branchLeafId?: string | null
   /** Brought into Kettu via `sessions.import`, so its history comes from the agent on first open. */
   imported?: true
+  /** Deduplication key for sessions imported from external tools (T3 Code, Paseo, Codex, Claude). */
+  externalKey?: string
   /** True once the session has recorded at least one conversation message or dispatch card. */
   hasMessages?: true
 }
@@ -1397,6 +1399,9 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         ? { branchLeafId: item.branchLeafId }
         : {}),
       ...(item.imported === true ? { imported: true as const } : {}),
+      ...(isString(item.externalKey) && item.externalKey !== ''
+        ? { externalKey: item.externalKey }
+        : {}),
       ...(item.hasMessages === true ? { hasMessages: true as const } : {}),
     })
   }

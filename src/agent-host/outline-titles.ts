@@ -25,6 +25,23 @@ const INSTRUCTION =
 const modelOption = (config: readonly ConfigOption[]): ConfigOption | undefined =>
   config.find((option) => option.category === 'model' && option.type === 'select')
 
+const THOUGHT_LEVEL_PREFERENCE = ['none', 'off', 'minimal', 'low'] as const
+
+/** Picks the lowest/fastest reasoning effort choice exposed by an agent, for quick helper tasks. */
+export function pickLowestThoughtLevel(
+  config: readonly ConfigOption[],
+): { id: string; value: string; current: string } | null {
+  const option = config.find((item) => item.category === 'thought_level' && item.type === 'select')
+  const choices = option?.choices ?? []
+  if (!option || choices.length === 0) return null
+  for (const wanted of THOUGHT_LEVEL_PREFERENCE) {
+    const match = choices.find((choice) => choice.value.toLowerCase() === wanted)
+    if (match) return { id: option.id, value: match.value, current: String(option.value) }
+  }
+  const first = choices[0]
+  return first ? { id: option.id, value: first.value, current: String(option.value) } : null
+}
+
 /**
  * Which model a hidden session asks: the first of the agent's small models when `small`, else
  * `model`, null keeping the agent's own. A `pinned` model is the user's pick, so an agent that no
@@ -40,10 +57,14 @@ export interface ModelPick {
 export function pickModel(config: readonly ConfigOption[], pick: ModelPick): string | null {
   const choices = modelOption(config)?.choices ?? []
   if (pick.pinned) {
-    if (!choices.some((choice) => choice.value === pick.model)) {
-      throw new LocalizedError({ key: 'light.noModel', params: { model: pick.model ?? '' } })
+    if (choices.some((choice) => choice.value === pick.model)) return pick.model
+    // Hidden sessions on Claude Code may omit context-window suffixes like `[1m]` from the model
+    // catalog; match the base model name cleanly when available.
+    const base = pick.model ? pick.model.replace(/\[\d+[km]\]$/i, '') : null
+    if (base && base !== pick.model && choices.some((choice) => choice.value === base)) {
+      return base
     }
-    return pick.model
+    throw new LocalizedError({ key: 'light.noModel', params: { model: pick.model ?? '' } })
   }
   if (!pick.small) return pick.model
   const small = choices.find(
@@ -153,10 +174,18 @@ export async function askSmallModel(
   const work = async (): Promise<string[]> => {
     const setup = await opening
     sessionId = setup.sessionId
-    const option = modelOption(setup.config)
-    const model = pickModel(setup.config, request.model)
+    let activeConfig = setup.config
+    const option = modelOption(activeConfig)
+    const model = pickModel(activeConfig, request.model)
     if (option && model !== null && model !== option.value) {
-      await connection.setConfigOption(setup.sessionId, option.id, model)
+      const updated = await connection.setConfigOption(setup.sessionId, option.id, model)
+      if (Array.isArray(updated) && updated.length > 0) activeConfig = updated
+    }
+    // Helper tasks (titles, branch names, outlines) never benefit from deep reasoning; lowering
+    // thought_level / reasoning_effort to minimal/low avoids 10-20s extended thinking delays.
+    const thought = pickLowestThoughtLevel(activeConfig)
+    if (thought && thought.value !== thought.current) {
+      await connection.setConfigOption(setup.sessionId, thought.id, thought.value).catch(() => {})
     }
     return connection.collect(setup.sessionId, request.prompt)
   }
@@ -174,7 +203,9 @@ export async function askSmallModel(
     ])
   } finally {
     if (timer) clearTimeout(timer)
-    if (sessionId) await remove(sessionId)
+    // Remove the temporary hidden session in the background so returning the title is not delayed
+    // by teardown RPCs.
+    if (sessionId) void remove(sessionId)
     // One that opens after the timeout goes the same way.
     else
       void opening.then(

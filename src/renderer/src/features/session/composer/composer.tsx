@@ -40,6 +40,7 @@ import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
 import { taskFrom, useTasksStore } from '@renderer/stores/tasks'
 import { useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
+import { AntigravityAccountSwitcher } from '@renderer/features/agents/antigravity-account-switcher'
 import { AgentMenu } from '@renderer/features/session/new-session/agent-menu'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
 import { startConfig } from '@renderer/features/session/new-session/start-options'
@@ -286,6 +287,7 @@ export function Composer({
   const delegateDisabled =
     agentsLoaded && delegatableCount === 0 ? t('delegation.noAgents') : undefined
   const [delegating, setDelegating] = useState(false)
+  const [switchingAccount, setSwitchingAccount] = useState(false)
   const accountStatus = useAccountStore((s) => s.status)
   const hostsStatus = useHostsStore((s) => s.status)
   const selfName = t('place.thisComputer', isMac ? { context: 'mac' } : {})
@@ -339,7 +341,11 @@ export function Composer({
   const can = (holds: boolean, blocked: AttachmentsBlock | null) => ({
     canDelegateSend:
       activeDelegate !== null && !starting && !heldOutside && !delegating && holds && !blocked,
-    canSend: idle && holds && !blocked && (!mustSwitch || pending !== null),
+    canSend:
+      (idle || (status === 'auth_required' && pending !== null && !heldOutside)) &&
+      holds &&
+      !blocked &&
+      (!mustSwitch || pending !== null),
     // During an active turn the primary shortcut queues or steers by setting; while idle-waiting
     // on background work, follow-ups go straight into the session via `sessions.queue`.
     canQueue:
@@ -690,6 +696,37 @@ export function Composer({
       values: modelId && modelValue !== null ? { [modelId]: modelValue } : {},
       summarize: pending?.summarize ?? false,
     })
+  }
+
+  // Immediately hands an Antigravity conversation over to another account (even mid-turn or after
+  // quota/auth failure), carrying conversation context cleanly without waiting for a new message.
+  const switchAntigravityAccountNow = async (nextId: AgentId, nextName?: string) => {
+    if (switchingAccount || starting || heldOutside) return
+    setSwitchingAccount(true)
+    setError(null)
+    try {
+      const res = await host('sessions.handOverAgent', {
+        sessionId,
+        agentId: nextId,
+        resume: activeRunning,
+      })
+      setPendingSwitch(sessionId, null)
+      const label =
+        nextName ?? agentsOn(useAgentsStore.getState(), hostId).byId[nextId]?.name ?? nextId
+      if (res.switched) {
+        toast(
+          res.cancelledRunning
+            ? t('session:antigravityAccounts.switchedSessionResumed', { name: label })
+            : t('session:antigravityAccounts.switchedSessionNow', { name: label }),
+        )
+      }
+    } catch (reason: unknown) {
+      const msg = errorMessage(reason)
+      setError(msg)
+      toast(msg)
+    } finally {
+      setSwitchingAccount(false)
+    }
   }
 
   /** With `shown`, the session is free, so the message shows in the thread as it goes. */
@@ -1198,7 +1235,7 @@ export function Composer({
               outOfCredit={!!outOfCredit}
               source={agent?.version ? `${agent.harnessName} ${agent.version}` : null}
               onSwitchAgent={() => setChoosingAgent(true)}
-              canSwitchAgent={idle}
+              canSwitchAgent={idle || status === 'auth_required'}
             />
           ))
         }
@@ -1218,12 +1255,22 @@ export function Composer({
         foot={
           <div className="ui-as-composer__tray kettu-tray">
             <TrayStyles />
-            {!hideTrayPlace && (
-              <span className="kettu-tray__group">
-                <SessionPlace sessionId={sessionId} projectPath={session.projectPath} />
-                <BranchTrayLink projectPath={folder} sessionId={sessionId} />
-              </span>
-            )}
+            <span className="kettu-tray__group">
+              {!hideTrayPlace && (
+                <>
+                  <SessionPlace sessionId={sessionId} projectPath={session.projectPath} />
+                  <BranchTrayLink projectPath={folder} sessionId={sessionId} />
+                </>
+              )}
+              <AntigravityAccountSwitcher
+                agentId={pending?.agentId ?? session.agentId}
+                hostId={hostId}
+                mode="session"
+                running={activeRunning}
+                disabled={starting || switchingAccount || heldOutside}
+                onSwitchAgent={(nextId, nextName) => switchAntigravityAccountNow(nextId, nextName)}
+              />
+            </span>
             {shownError && (
               <p className="kettu-tray__error" role="alert" title={shownError}>
                 {shownError}

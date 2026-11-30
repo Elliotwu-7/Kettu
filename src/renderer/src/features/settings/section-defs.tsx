@@ -144,6 +144,7 @@ import {
   ClearBrowsingData,
   CloseSidePanelWithLastTab,
   CodeSize,
+  CollapseOlderSessionsChoice,
   ColorMode,
   ConfirmLinks,
   ConversationWidth,
@@ -255,6 +256,23 @@ export function useGeneralSection(): SectionDef {
         group: sessions,
         render: () => (
           <GeneralSwitch field="restoreLastSession" label={t('general.restore.name')} />
+        ),
+      },
+      {
+        id: 'collapse-older-sessions',
+        setting: 'general.collapse-older-sessions',
+        group: sessions,
+        render: () => <CollapseOlderSessionsChoice />,
+      },
+      {
+        id: 'sort-projects-by-latest-completed',
+        setting: 'general.sort-projects-by-latest-completed',
+        group: sessions,
+        render: () => (
+          <GeneralSwitch
+            field="sortProjectsByLatestCompleted"
+            label={t('general.sortProjectsByLatestCompleted.name')}
+          />
         ),
       },
       {

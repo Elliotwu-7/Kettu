@@ -257,6 +257,7 @@ const api: KettuApi = {
     update: (patch) => invoke('settings:update', patch),
     onChanged: onSettingsChanged,
     addAgent: (harnessId, name, folder) => invoke('settings:add-agent', harnessId, name, folder),
+    syncAntigravityAccounts: () => invoke('settings:sync-antigravity-accounts'),
     renameAgent: (agentId, name) => invoke('settings:rename-agent', agentId, name),
     setAgentColor: (agentId, color) => invoke('settings:set-agent-color', agentId, color),
     removeAgent: (agentId, trash) => invoke('settings:remove-agent', agentId, trash),

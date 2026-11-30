@@ -256,6 +256,14 @@
       "title": "更新重启后已自动继续",
       "description": "此会话因 Kettu 更新重启而被中断，重启后已自动继续执行。"
     },
+    "restartResumed": {
+      "title": "重启后已自动继续",
+      "description": "此会话在 Kettu 关闭前尚未完成，重新启动后已自动继续执行。"
+    },
+    "restartResumeBlocked": {
+      "title": "重启后未能自动继续",
+      "awaitingUser": "关闭前该会话正在等待你的审批或回复，未自动继续。请确认后手动继续。"
+    },
     "updateResumeBlocked": {
       "title": "更新重启后未能自动继续",
       "archived": "此会话已归档，请取消归档后再手动继续。",

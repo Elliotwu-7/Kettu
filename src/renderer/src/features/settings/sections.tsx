@@ -24,6 +24,7 @@ import {
   AUTO_EXPAND_DEPTHS,
   AUTO_EXPAND_TOOLS,
   CODE_SIZES,
+  COLLAPSE_OLDER_SESSIONS,
   DEFAULT_SETTINGS,
   NEW_SESSION_LISTS,
   RUNNING_SENDS,
@@ -203,6 +204,27 @@ export function NewSessionListChoice() {
   )
 }
 
+export function CollapseOlderSessionsChoice() {
+  const { t } = useTranslation('settings')
+  const value =
+    useSettings().general.collapseOlderSessions ?? DEFAULT_SETTINGS.general.collapseOlderSessions
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSelect
+        label={t('general.collapseOlderSessions.name')}
+        value={value}
+        options={COLLAPSE_OLDER_SESSIONS.map((age) => ({
+          value: age,
+          label: t(`general.collapseOlderSessions.${age}`),
+        }))}
+        onChange={(v) => apply({ general: { collapseOlderSessions: v } })}
+      />
+    </>
+  )
+}
+
 export function GeneralSwitch({
   field,
   label,
@@ -210,6 +232,7 @@ export function GeneralSwitch({
 }: {
   field:
     | 'restoreLastSession'
+    | 'sortProjectsByLatestCompleted'
     | 'confirmQuitWhileRunning'
     | 'sessionTitles'
     | 'continueAfterLimit'

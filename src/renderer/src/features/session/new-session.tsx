@@ -14,6 +14,7 @@ import { Button } from '@renderer/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { FIX_URLS, reasonLabel } from '@renderer/features/agents/harness-problem'
 import { FixButton } from '@renderer/features/agents/fix-button'
+import { AntigravityAccountSwitcher } from '@renderer/features/agents/antigravity-account-switcher'
 import { openInstall } from '@renderer/features/settings/harness-install'
 import { HostChip } from '@renderer/features/session/composer/host-chip'
 import { useModeControl } from '@renderer/features/session/composer/mode-control'
@@ -834,6 +835,12 @@ function DraftComposer({
                   onChoose={choose}
                   onChooseRole={chooseRole}
                   hostId={hostId}
+                />
+                <AntigravityAccountSwitcher
+                  agentId={agentId}
+                  hostId={hostId}
+                  mode="new-session"
+                  onSwitchAgent={choose}
                 />
                 {taskPath && (
                   <WorkflowMenu

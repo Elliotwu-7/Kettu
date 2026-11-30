@@ -285,6 +285,8 @@
     "subSessions_other": "{{count}} sub-sessions",
     "rename": "Rename…",
     "renameTitle": "Rename session",
+    "aiGenerateTitle": "Generate title with AI",
+    "aiGeneratingTitle": "Generating title with AI…",
     "newSubSession": "New sub-session",
     "subagents": "Sub-agents",
     "delete": "Delete",
@@ -628,7 +630,9 @@
   "list": {
     "showMore_one": "Show {{count}} more",
     "showMore_other": "Show {{count}} more",
-    "showLess": "Show less"
+    "showLess": "Show less",
+    "olderThanDays_one": "Older than {{days}} days ({{count}})",
+    "olderThanDays_other": "Older than {{days}} days ({{count}})"
   },
   "card": {
     "cache": "Prompt cache",
@@ -737,5 +741,41 @@
       "desktop": "other computer",
       "daemon": "other computer"
     }
+  },
+  "externalImport": {
+    "button": "Import projects & conversations…",
+    "title": "Import from external tools",
+    "description": "Scan local projects and conversations from T3 Code, Paseo, Codex CLI, and Claude Code into Kettu.",
+    "refresh": "Rescan",
+    "scanning": "Scanning local projects and conversations…",
+    "scanFailed": "Scan failed: {{error}}",
+    "allSources": "All sources",
+    "sources": {
+      "t3": "T3 Code",
+      "paseo": "Paseo",
+      "codex": "Codex",
+      "claude": "Claude Code"
+    },
+    "tabs": {
+      "projects": "Projects ({{count}})",
+      "sessions": "Conversations ({{count}})"
+    },
+    "searchPlaceholder": "Filter by title, path, or account…",
+    "selectAllNew": "Select all new",
+    "clearSelection": "Clear",
+    "alreadyInKettu": "In Kettu",
+    "alreadyImported": "Imported",
+    "missingFolder": "Missing folder",
+    "agentNotEnabled": "{{harness}} disabled",
+    "includeProjectSessions": "Also import conversations in selected projects",
+    "sessionsCount": "{{count}} conversations",
+    "noProjects": "No projects found.",
+    "noSessions": "No conversations found.",
+    "selectedSummary": "{{projects}} projects · {{sessions}} conversations selected",
+    "importAction": "Import selected",
+    "importing": "Importing…",
+    "done": "Imported {{projects}} projects and {{sessions}} conversations",
+    "doneWithSkipped": "Imported {{projects}} projects and {{sessions}} conversations ({{skipped}} skipped)",
+    "failedCount": "{{count}} failed"
   }
 }

@@ -154,6 +154,7 @@ export function BranchTrayLink({
       </Popover>
       <BranchSwitcher
         status={status}
+        sessionId={sessionId}
         open={open === 'switch'}
         anchor={trigger}
         onOpenChange={(next) => setOpen(next ? 'switch' : null)}

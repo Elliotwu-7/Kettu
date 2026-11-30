@@ -330,6 +330,11 @@ import { ComputerDriver, probePermissions } from './computer/driver'
 import { ComputerUse } from './computer/service'
 import { SessionFiles } from './session-files'
 import { SessionManager, type SessionTimings } from './sessions'
+import { listAntigravityAccounts } from './antigravity-accounts'
+import { AntigravityFailoverStore } from './antigravity-failover'
+import { AntigravityLoginManager } from './antigravity-login'
+import { AntigravityProxyService } from './antigravity-proxy'
+import { ExternalImporter } from './external-import'
 import { EnvironmentService, type EnvironmentServiceDeps } from './shell-env'
 import {
   agentProcessesFile,
@@ -356,6 +361,7 @@ import type { ImageMode } from './threads/model'
 import { ThreadStore, type ThreadWorkerFactory } from './threads/store'
 import { UsageManager, type UsageTimings } from './usage/manager'
 import type { LogReader } from './usage/model'
+import { consumeRestartResume, type RestartResumeFile } from './restart-resume'
 import { consumeUpdateResume } from './update-resume'
 import type { UpdateResumeFile } from '@shared/update-resume'
 import { LimitNotices, limitNoticeText, type LimitNotice } from './limit-notices'
@@ -624,6 +630,10 @@ export class AgentHost {
   /** The agent processes and what they leave behind, until seen gone. */
   private readonly trees: AgentTrees
   readonly sessions: SessionManager
+  private readonly antigravityProxy: AntigravityProxyService
+  private readonly antigravityFailover: AntigravityFailoverStore
+  private readonly antigravityLogin: AntigravityLoginManager
+  private externalImporter: ExternalImporter | null = null
   /** When idle Claude Code sessions let their agent go, by the setting and the system's memory. */
   private readonly idleRelease: IdleRelease
   /** The computer's load, read only while a client watches it. */
@@ -995,6 +1005,15 @@ export class AgentHost {
     this.env.setConfigFolders(configFolders(catalog, options.settings))
     this.execRunner = createExec(() => this.env.agentEnv() as NodeJS.ProcessEnv)
     const net = proxyFetch(() => this.env.agentEnv(), platform)
+    this.antigravityProxy = new AntigravityProxyService({
+      dataDir: options.userDataPath,
+      platform,
+      homeDir: options.homeDir,
+      env: () => this.env.agentEnv(),
+      net,
+      log,
+    })
+    void this.antigravityProxy.init()
     this.pluginTransport = createHttpsTransport({
       env: () => this.env.agentEnv(),
       platform,
@@ -1857,12 +1876,22 @@ export class AgentHost {
       rememberRegistry: (file) => this.registryListing.save(file),
       rememberManifest: (file) => this.harnessManifest.save(file),
       ...(options.userAgent ? { userAgent: options.userAgent } : {}),
-      launchEnv: (agentId, env) => ({
-        ...this.marketSkills.launchEnv(agentId, env),
-        ...(this.agentEnvKeys[agentId] ?? {}),
-      }),
+      launchEnv: (agentId, env) =>
+        this.antigravityProxy.applyLaunchEnv(agentId, {
+          ...this.marketSkills.launchEnv(agentId, env),
+          ...(this.agentEnvKeys[agentId] ?? {}),
+        }),
       envKeyIsSet: (agentId, variable) =>
         typeof this.agentEnvKeys[agentId]?.[variable] === 'string',
+    })
+    this.antigravityFailover = new AntigravityFailoverStore(options.userDataPath)
+    void this.antigravityFailover.load()
+    this.antigravityLogin = new AntigravityLoginManager({
+      platform,
+      homeDir: options.homeDir,
+      resolveTarget: (agentId) => this.agents.antigravityLoginTarget(agentId),
+      onSignedIn: (agentId, email) => this.agents.afterAntigravityLogin(agentId, email),
+      log,
     })
     const routineHooks: RoutineSessionHooksRef = { current: null }
     const taskHooks: TaskSessionHooksRef = { current: null }
@@ -1931,6 +1960,48 @@ export class AgentHost {
       projects: this.projects,
       scratch: this.scratch,
       worktrees: this.worktrees,
+      restartResumeDir: options.userDataPath,
+      antigravityFailover: {
+        enabled: () => this.antigravityFailover.enabled(),
+        markExhausted: (agentId) => this.antigravityFailover.markExhausted(agentId),
+        clearExhausted: (agentId) => this.antigravityFailover.clearExhausted(agentId),
+        pickNext: async (currentAgentId, triedAgentIds, model) => {
+          await this.antigravityFailover.load()
+          const registeredAgentIds = this.agents
+            .statuses()
+            .filter(
+              (s) =>
+                harnessOf(s.id) === 'antigravity' &&
+                s.disabled !== true &&
+                !s.hidden &&
+                !s.uninstalled &&
+                s.registered !== false,
+            )
+            .map((s) => s.id)
+          const snapshot = await listAntigravityAccounts({
+            settings: this.settings,
+            agentAccounts: this.agents.accountSnapshots(),
+            homeDir: this.options.homeDir,
+            platform: this.options.platform,
+            failover: this.antigravityFailover.current(),
+          }).catch(() => null)
+          const activeSnapshotIds = snapshot
+            ? new Set(
+                snapshot.accounts.map((a) => a.agentId).filter((id): id is AgentId => id !== null),
+              )
+            : null
+          const failoverPool = activeSnapshotIds
+            ? registeredAgentIds.filter((id) => activeSnapshotIds.has(id))
+            : registeredAgentIds
+          return this.antigravityFailover.pickNext({
+            currentAgentId,
+            registeredAgentIds: failoverPool,
+            triedAgentIds,
+            accounts: snapshot?.accounts,
+            model,
+          })
+        },
+      },
       artifactAccount: () => this.artifacts.account(),
       file: sessionsFile(options.userDataPath, log),
       returned: returnedFile(options.userDataPath, log),
@@ -2800,6 +2871,7 @@ export class AgentHost {
       ,
       ,
       pendingUpdateResume,
+      pendingRestartResume,
     ] = await Promise.all([
       host.scratch.ready(),
       host.projects.load(),
@@ -2824,6 +2896,11 @@ export class AgentHost {
       // Atomically consume update-resume.json before host:ready so a crash or restart can never
       // trigger post-update recovery more than once.
       consumeUpdateResume(options.userDataPath, {
+        log: (level, message) => writeLog(level, 'host', message),
+      }),
+      // Atomically consume restart-resume.json so unfinished conversations from before close or
+      // crash automatically continue once on relaunch.
+      consumeRestartResume(options.userDataPath, {
         log: (level, message) => writeLog(level, 'host', message),
       }),
     ])
@@ -2875,8 +2952,13 @@ export class AgentHost {
       host.agents.scheduleRegistryReads()
       host.firstStart()
     })
-    if (pendingUpdateResume) {
-      host.scheduleUpdateResume(pendingUpdateResume, worktreesChecked, agentsDetected)
+    if (pendingUpdateResume || pendingRestartResume) {
+      host.scheduleStartupResume(
+        pendingUpdateResume,
+        pendingRestartResume,
+        worktreesChecked,
+        agentsDetected,
+      )
     }
     return host
   }
@@ -4490,23 +4572,42 @@ export class AgentHost {
     return this.updateResumePromise
   }
 
-  private scheduleUpdateResume(
-    pending: UpdateResumeFile,
+  private scheduleStartupResume(
+    pendingUpdate: UpdateResumeFile | null,
+    pendingRestart: RestartResumeFile | null,
     worktreesChecked: Promise<void>,
     agentsDetected: Promise<void>,
   ): void {
-    writeLog(
-      'info',
-      'host',
-      `Resuming ${pending.sessions.length} session(s) interrupted by update from ${pending.fromVersion}`,
+    const updateIds = new Set((pendingUpdate?.sessions ?? []).map((item) => item.sessionId))
+    const restartOnly = (pendingRestart?.sessions ?? []).filter(
+      (item) => !updateIds.has(item.sessionId),
     )
+    if (pendingUpdate && pendingUpdate.sessions.length > 0) {
+      writeLog(
+        'info',
+        'host',
+        `Resuming ${pendingUpdate.sessions.length} session(s) interrupted by update from ${pendingUpdate.fromVersion}`,
+      )
+    }
+    if (restartOnly.length > 0) {
+      writeLog(
+        'info',
+        'host',
+        `Auto-continuing ${restartOnly.length} unfinished session(s) from before restart`,
+      )
+    }
     this.updateResumePromise = Promise.all([
       worktreesChecked.catch(() => {}),
       agentsDetected.catch(() => {}),
     ])
-      .then(() => {
+      .then(async () => {
         if (this.stopping) return
-        return this.sessions.resumeAfterUpdate(pending.sessions)
+        if (pendingUpdate && pendingUpdate.sessions.length > 0) {
+          await this.sessions.resumeAfterUpdate(pendingUpdate.sessions, 'update')
+        }
+        if (restartOnly.length > 0 && !this.stopping) {
+          await this.sessions.resumeAfterUpdate(restartOnly, 'restart')
+        }
       })
       .catch((error: unknown) => {
         writeLog('warn', 'host', `Post-update session recovery failed: ${String(error)}`)
@@ -5472,6 +5573,8 @@ export class AgentHost {
       await this.autofix.dispose()
       await Promise.all([
         this.artifactService.stop(),
+        this.antigravityProxy.stop(),
+        this.antigravityLogin.stopAll(),
         this.htmlPreviews.stop(),
         this.computer?.shutdown(),
         this.projects.flush(),
@@ -5611,10 +5714,57 @@ export class AgentHost {
     }
   }
 
+  private getExternalImporter(): ExternalImporter {
+    this.externalImporter ??= new ExternalImporter({
+      projects: this.projects,
+      sessions: this.sessions,
+      settings: () => this.settings,
+      hasAgent: (id) => this.agents.has(id),
+      hasHarness: (id) => this.agents.hasHarness(id),
+      isAgentEnabled: (id) => this.agents.has(id) && !this.agents.isDisabled(id),
+      platform: this.options.platform,
+      homeDir: this.options.homeDir,
+      log: (level, message) => this.diagnostics.log(level, message),
+    })
+    return this.externalImporter
+  }
+
   private handlers(): Handlers {
     const { agents, sessions, projects, artifacts, routines, memory } = this
     return {
       'agents.list': () => agents.list(),
+      'antigravity.accounts': async () =>
+        listAntigravityAccounts({
+          settings: this.settings,
+          agentAccounts: agents.accountSnapshots(),
+          homeDir: this.options.homeDir,
+          platform: this.options.platform,
+          failover: await this.antigravityFailover.load(),
+        }),
+      'antigravity.failover.save': async (params) => {
+        const failover = await this.antigravityFailover.save(params)
+        return listAntigravityAccounts({
+          settings: this.settings,
+          agentAccounts: agents.accountSnapshots(),
+          homeDir: this.options.homeDir,
+          platform: this.options.platform,
+          failover,
+        })
+      },
+      'antigravity.login.start': ({ agentId }) => this.antigravityLogin.start(agentId),
+      'antigravity.login.submit': ({ agentId, codeOrUrl }) =>
+        this.antigravityLogin.submit(agentId, codeOrUrl),
+      'antigravity.login.cancel': ({ agentId }) => this.antigravityLogin.cancel(agentId),
+      'antigravity.login.status': ({ agentId }) => this.antigravityLogin.status(agentId),
+      'antigravity.proxy.status': () => this.antigravityProxy.status(),
+      'antigravity.proxy.save': (params) => this.antigravityProxy.save(params),
+      'antigravity.proxy.refreshSubscription': (params) =>
+        this.antigravityProxy.refreshSubscription(params?.subscriptionUrl),
+      'antigravity.proxy.selectNode': (params) => this.antigravityProxy.selectNode(params.nodeName),
+      'antigravity.proxy.probe': () => this.antigravityProxy.probe(),
+      'antigravity.proxy.installCore': () => this.antigravityProxy.installMihomoCore(),
+      'externalImport.scan': (params) => this.getExternalImporter().scan(params?.sources),
+      'externalImport.run': (params) => this.getExternalImporter().run(params),
       'agents.check': ({ agentId }) => agents.check(agentId),
       'agents.reloadEnvironment': async () => {
         const result = await agents.reloadEnvironment()
@@ -5984,6 +6134,13 @@ export class AgentHost {
         this.shareSurfaces(params.sessionId, params.content)
         return sessions.switchAgent(params, portId, fromDevice(device))
       },
+      'sessions.handOverAgent': (params, { portId, device }) =>
+        sessions.handOverAgent(params, portId, fromDevice(device)),
+      'sessions.attachWorktree': async (params) => {
+        const summary = await sessions.attachWorktree(params)
+        this.sendFolders()
+        return summary
+      },
       'sessions.delegateAgents': ({ sessionId }) =>
         sessions.delegateAgents(sessionId, this.agents.statuses(), (agentId, callerId) =>
           this.agents.defaultMode(agentId, sessions.workFolder(callerId)),
@@ -6015,6 +6172,7 @@ export class AgentHost {
       'sessions.mcpServer': ({ sessionId, serverId, action }) =>
         this.sessionMcpServer(sessionId, serverId, action),
       'sessions.rename': ({ sessionId, title }) => sessions.rename(sessionId, title),
+      'sessions.generateTitle': ({ sessionId }) => sessions.generateTitle(sessionId),
       'sessions.close': ({ sessionId }) => sessions.close(sessionId),
       'sessions.pin': ({ sessionId, pinned }) => sessions.pin(sessionId, pinned),
       'sessions.archive': ({ sessionId, subSessions }) =>

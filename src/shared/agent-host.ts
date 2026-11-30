@@ -11,6 +11,48 @@ import type {
 // The contract between the renderer and the agent host, over the agent host port.
 
 import type { CodebuddyShellOverride, CodebuddySite, PromptCacheTtl } from './agents'
+import type {
+  AntigravityAccountsSnapshot,
+  AntigravityFailoverSettings,
+  AntigravityLoginState,
+} from './antigravity-accounts'
+export type {
+  AntigravityAccountInfo,
+  AntigravityAccountsSnapshot,
+  AntigravityFailoverSettings,
+  AntigravityFamilyQuota,
+  AntigravityLoginPhase,
+  AntigravityLoginState,
+  AntigravityModelFamily,
+  AntigravityModelQuota,
+  AntigravitySyncResult,
+} from './antigravity-accounts'
+import type { AntigravityProxySaveInput, AntigravityProxyStatus } from './antigravity-proxy'
+export type {
+  AntigravityProxyConfig,
+  AntigravityProxyMode,
+  AntigravityProxyNode,
+  AntigravityProxyProbe,
+  AntigravityProxySaveInput,
+  AntigravityProxyStatus,
+  MihomoCoreSource,
+} from './antigravity-proxy'
+import type {
+  ExternalImportRunInput,
+  ExternalImportRunResult,
+  ExternalImportScan,
+  ExternalImportSource,
+} from './external-import'
+export type {
+  ExternalImportFailure,
+  ExternalImportProject,
+  ExternalImportRunInput,
+  ExternalImportRunResult,
+  ExternalImportScan,
+  ExternalImportSession,
+  ExternalImportSource,
+  ExternalImportSourceSummary,
+} from './external-import'
 import type { CompactUnit } from './auto-compact'
 import type {
   AutoFixRetryParams,
@@ -2064,6 +2106,62 @@ export interface HostContract {
     params: { agentId: AgentId; projectPath: string; acpSessionId: string; fork?: boolean }
     result: SessionSummary
   }
+  'externalImport.scan': {
+    params: { sources?: ExternalImportSource[] }
+    result: ExternalImportScan
+  }
+  'externalImport.run': {
+    params: ExternalImportRunInput
+    result: ExternalImportRunResult
+  }
+  'antigravity.accounts': {
+    params: { refresh?: boolean }
+    result: AntigravityAccountsSnapshot
+  }
+  'antigravity.failover.save': {
+    params: AntigravityFailoverSettings
+    result: AntigravityAccountsSnapshot
+  }
+  'antigravity.login.start': {
+    params: { agentId: AgentId }
+    result: AntigravityLoginState
+  }
+  'antigravity.login.submit': {
+    params: { agentId: AgentId; codeOrUrl: string }
+    result: AntigravityLoginState
+  }
+  'antigravity.login.cancel': {
+    params: { agentId: AgentId }
+    result: AntigravityLoginState
+  }
+  'antigravity.login.status': {
+    params: { agentId: AgentId }
+    result: AntigravityLoginState
+  }
+  'antigravity.proxy.status': {
+    params: Record<string, never>
+    result: AntigravityProxyStatus
+  }
+  'antigravity.proxy.save': {
+    params: AntigravityProxySaveInput
+    result: AntigravityProxyStatus
+  }
+  'antigravity.proxy.refreshSubscription': {
+    params: { subscriptionUrl?: string }
+    result: AntigravityProxyStatus
+  }
+  'antigravity.proxy.selectNode': {
+    params: { nodeName: string }
+    result: AntigravityProxyStatus
+  }
+  'antigravity.proxy.probe': {
+    params: Record<string, never>
+    result: AntigravityProxyStatus
+  }
+  'antigravity.proxy.installCore': {
+    params: Record<string, never>
+    result: AntigravityProxyStatus
+  }
   'sessions.open': {
     params: { sessionId: string }
     result: SessionSnapshot
@@ -2260,6 +2358,28 @@ export interface HostContract {
     }
     result: void
   }
+  // Immediately hands the session over to another agent (cancelling an active turn first if
+  // needed), preserving full conversation carry-over, and optionally resumes immediately.
+  'sessions.handOverAgent': {
+    params: {
+      sessionId: string
+      agentId: AgentId
+      options?: Record<string, string | boolean>
+      summarize?: boolean
+      resume?: boolean
+    }
+    result: { switched: boolean; cancelledRunning: boolean }
+  }
+  // Rebinds a session to an existing linked git worktree (or back to its project's main folder)
+  // so picking a branch already checked out in a worktree works directly inside the conversation.
+  'sessions.attachWorktree': {
+    params: {
+      sessionId: string
+      worktreePath: string
+      branch: string
+    }
+    result: SessionSummary
+  }
   // Lists agents on this host that the user can manually delegate a task to from `sessionId`,
   // along with each target's #2727 effective permission mode and ceiling.
   'sessions.delegateAgents': {
@@ -2327,6 +2447,7 @@ export interface HostContract {
   }
   // title null: back to the agent's title.
   'sessions.rename': { params: { sessionId: string; title: string | null }; result: void }
+  'sessions.generateTitle': { params: { sessionId: string }; result: { title: string } }
   'sessions.close': { params: { sessionId: string }; result: void }
   'sessions.pin': { params: { sessionId: string; pinned: boolean }; result: void }
   /**
@@ -3020,6 +3141,20 @@ export const HOST_METHODS = [
   'sessions.prepare',
   'sessions.discard',
   'sessions.import',
+  'externalImport.scan',
+  'externalImport.run',
+  'antigravity.accounts',
+  'antigravity.failover.save',
+  'antigravity.login.start',
+  'antigravity.login.submit',
+  'antigravity.login.cancel',
+  'antigravity.login.status',
+  'antigravity.proxy.status',
+  'antigravity.proxy.save',
+  'antigravity.proxy.refreshSubscription',
+  'antigravity.proxy.selectNode',
+  'antigravity.proxy.probe',
+  'antigravity.proxy.installCore',
   'sessions.open',
   'sessions.snapshot',
   'sessions.page',
@@ -3067,6 +3202,8 @@ export const HOST_METHODS = [
   'worktrees.setupLog',
   'worktrees.addRepository',
   'sessions.switchAgent',
+  'sessions.handOverAgent',
+  'sessions.attachWorktree',
   'sessions.delegateAgents',
   'sessions.delegate',
   'sessions.recordRemoteDelegation',
@@ -3085,6 +3222,7 @@ export const HOST_METHODS = [
   'sessions.mcpServers',
   'sessions.mcpServer',
   'sessions.rename',
+  'sessions.generateTitle',
   'sessions.close',
   'sessions.pin',
   'sessions.archive',

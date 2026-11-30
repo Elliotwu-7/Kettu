@@ -2,6 +2,7 @@
 // session lifecycle, sub-sessions, and the session index.
 
 import type { DeviceAccessAnswer, DeviceAccessDecision } from '@shared/device-agent'
+import { isAntigravityQuotaError } from './antigravity-failover'
 import type {
   GenUiAnswer,
   GenUiCreateRequest,
@@ -440,7 +441,15 @@ import {
   type SessionWorkspace,
 } from './session-workspace'
 import { ToolActivity } from './session-activity'
-import { listedTitle, titleMessageText, writeBranchSlug, writeSessionTitle } from './session-titles'
+import {
+  buildConversationTitleExcerpt,
+  listedTitle,
+  titleMessageText,
+  writeBranchSlug,
+  writeConversationTitle,
+  writeSessionTitle,
+} from './session-titles'
+import { saveRestartResumeSync, writeRestartResume } from './restart-resume'
 import {
   addTokenTotals,
   firstUserMessage,
@@ -457,6 +466,7 @@ import {
 } from './session-updates'
 import {
   changesStored,
+  EMPTY_SESSION,
   imageBlobs,
   opensTurn,
   pageStart,
@@ -811,6 +821,19 @@ export interface SessionManagerDeps {
   memory?: SessionMemoryDeps
   /** The prepared sessions not yet adopted or removed, kept for the host after a crash. */
   prepared?: PreparedRecords
+  /** Automatic Google Antigravity quota-exhaustion failover hook. */
+  antigravityFailover?: {
+    enabled(): boolean
+    markExhausted(agentId: AgentId): void
+    clearExhausted(agentId: AgentId): void
+    pickNext(
+      currentAgentId: AgentId,
+      triedAgentIds: ReadonlySet<AgentId>,
+      model: string | null,
+    ): Promise<AgentId | null>
+  }
+  /** Directory where `restart-resume.json` tracks unfinished turns across restarts. */
+  restartResumeDir?: string
   /** What to watch for changes to the agent's options in a folder; without it nothing is. */
   settingsTargets?: (agentId: AgentId, folder: string) => WatchTarget[]
   /** The host's settings, read as a turn starts for whether a title is to be written. */
@@ -1269,6 +1292,10 @@ const CONTINUE_PROMPT =
 /** What a session is sent when Kettu automatically resumes it after an update restart. */
 const UPDATE_RESUME_PROMPT =
   'The Kettu desktop app restarted to install an update while you were working. Continue the task from where you left off.'
+
+/** What a session is sent when Kettu automatically resumes an unfinished conversation after restart. */
+const RESTART_RESUME_PROMPT =
+  'The Kettu app was closed and restarted while you were still working on this task. Continue the work from where you left off.'
 
 /** When the session's prompt cache expires, from its main thread's latest request, if any. */
 function cacheExpiresAt(live: Live): number | null {
@@ -1777,6 +1804,11 @@ export class SessionManager {
   private readonly autoFixTurnTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Active headless AutoFix sessions whose out-of-scope permission requests auto-deny instead of hanging. */
   private readonly autoFixSessions = new Set<string>()
+  /** Accounts already tried during an automatic Antigravity failover chain, by session id. */
+  private readonly failoverTried = new Map<string, Set<AgentId>>()
+  /** Frozen once shutdown snapshots unfinished turns so exit cleanup never clears restart-resume. */
+  private restartResumeFrozen = false
+  private restartResumeChain: Promise<void> = Promise.resolve()
   /** Bot main sessions whose role/target config changed and need refreshed hidden wire context once. */
   private readonly dirtyBotContextSessions = new Set<string>()
   /** Blocking GenUI cards waiting for a user submission or dismissal, indexed by entry id. */
@@ -5643,7 +5675,7 @@ export class SessionManager {
     read: (store: ThreadStore) => Promise<ThreadPage | null>,
   ): Promise<ThreadPage | null> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || (!record.acpSessionId && !record.carry)) return null
     let page: ThreadPage | null
     try {
       page = await read(store)
@@ -5669,7 +5701,7 @@ export class SessionManager {
 
   private async readThread(record: SessionRecord): Promise<StoredThread | null> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || (!record.acpSessionId && !record.carry)) return null
     let thread: StoredThread | null
     try {
       thread = await store.load(record.id)
@@ -7404,7 +7436,7 @@ export class SessionManager {
             ? 'awaiting_permission'
             : 'running'
         changes.error = null
-        changes.updatedAt = now
+        if (!child.replaying) changes.updatedAt = now
         break
       case 'idle': {
         const startedAt = child.childStartedAt
@@ -7412,7 +7444,7 @@ export class SessionManager {
         child.childStartedAt = null
         info.stateKnown = true
         info.stopReason = state.stopReason
-        changes.updatedAt = now
+        if (!child.replaying) changes.updatedAt = now
         if (state.error) {
           changes.status = 'failed'
           changes.error = state.error
@@ -10634,7 +10666,11 @@ export class SessionManager {
     targetMode?: string,
     options?: { recoverMissingHistory?: boolean },
   ): Promise<AgentConnection> {
-    if (live.connection) return Promise.resolve(live.connection)
+    if (live.connection && live.record.acpSessionId !== '') return Promise.resolve(live.connection)
+    if (live.connection && live.record.acpSessionId === '') {
+      live.connection = null
+      this.syncIdleRelease()
+    }
     live.attaching ??= (async () => {
       if (live.detaching) await live.detaching.catch(() => {})
       return this.attachStored(live, targetMode, options)
@@ -10658,8 +10694,12 @@ export class SessionManager {
     options?: { recoverMissingHistory?: boolean },
   ): Promise<AgentConnection> {
     const { record } = live
+    const startAgentId = record.agentId
+    const gone = (): boolean =>
+      live.closing || this.live.get(live.id) !== live || live.record.agentId !== startAgentId
     const own = live.thread.session.config
-    const runtime = await this.deps.agents.ensureReady(record.agentId)
+    const runtime = await this.deps.agents.ensureReady(startAgentId)
+    if (gone()) throw new HostError('busy', t('session.openFirst'))
     const caps = runtime.init.capabilities
     const { connection } = runtime
     // A takeover's agent opens its own session at the values chosen for it, not the session's.
@@ -10755,7 +10795,6 @@ export class SessionManager {
         t('session.cannotLoad', { agent: this.deps.agents.name(record.agentId) }),
       )
     }
-    const gone = (): boolean => live.closing || this.live.get(live.id) !== live
     const desiredOwn =
       !takeover && targetMode !== undefined
         ? own.map((option) =>
@@ -10779,6 +10818,9 @@ export class SessionManager {
       throw new HostError('busy', t('session.openFirst'))
     }
     if (connection.isClosed) throw new AgentRequestError('closed', 'The agent connection closed')
+    if (record.acpSessionId === '') {
+      throw new AgentRequestError('closed', 'The session was reset before attaching')
+    }
     this.attach(live, connection)
     this.attachedOn(live, version, resumed)
     this.checkRewind(live, connection)
@@ -11460,7 +11502,9 @@ export class SessionManager {
     const hydrated = this.hydrate(params.content)
     const live = await this.revive(sessionId)
     const { status } = live.thread.session
-    if (!canSend(status) || live.turn || waitingCount(live) > 0) throw busyError(status)
+    if ((!canSend(status) && status !== 'auth_required') || live.turn || waitingCount(live) > 0) {
+      throw busyError(status)
+    }
     // The agent it had keeps its session cut where the edit went back to, should it come back.
     if (live.record.agentId !== agentId && live.record.rewound) {
       await this.applyRewind(live).catch((error: unknown) => {
@@ -11470,7 +11514,133 @@ export class SessionManager {
     if (live.record.agentId !== agentId || live.record.carry) {
       await this.handOver(live, agentId, params.options ?? {}, params.summarize === true)
     }
+    if (harnessOf(agentId) === 'antigravity') {
+      this.failoverTried.delete(live.id)
+      this.deps.antigravityFailover?.clearExhausted(agentId)
+    }
     this.sendPrompt(live, hydrated, undefined, portId, device)
+  }
+
+  /**
+   * Immediately hands a session over to another agent during an active conversation (even while a
+   * turn is running, awaiting permission, or stuck in `auth_required`), keeping full conversation
+   * carry-over for the new agent. When `resume` is true, immediately prompts the new agent to
+   * continue (re-using the interrupted prompt if the previous agent had emitted nothing yet).
+   */
+  async handOverAgent(
+    params: {
+      sessionId: string
+      agentId: AgentId
+      options?: Record<string, string | boolean>
+      summarize?: boolean
+      resume?: boolean
+    },
+    portId?: string,
+    device?: FromDevice,
+  ): Promise<{ switched: boolean; cancelledRunning: boolean }> {
+    const { sessionId, agentId } = params
+    if (this.recordOf(sessionId).origin === 'subagent') {
+      throw new HostError('restricted', t('session.subagent.noPrompt'))
+    }
+    this.refuseIfCannotSend(sessionId)
+    if (!this.deps.agents.has(agentId)) throw invalidParams(t('agent.unknown', { agent: agentId }))
+    this.deps.agents.assertEnabled(agentId)
+    this.reportsSent.delete(sessionId)
+    const live = await this.revive(sessionId)
+    if (live.thread.session.status === 'starting') throw busyError('starting')
+    if (live.record.agentId === agentId && !live.record.carry) {
+      return { switched: false, cancelledRunning: false }
+    }
+    const activeTurn = live.turn && !live.turn.ended ? live.turn : null
+    const cancelledRunning = activeTurn !== null
+    const interruptedContent: UserContent[] | null =
+      activeTurn && !activeTurn.byAgent && agentAddedNothing(live.thread, activeTurn.entryId)
+        ? activeTurn.content
+        : null
+    if (
+      cancelledRunning ||
+      live.thread.session.status === 'running' ||
+      live.thread.session.status === 'awaiting_permission' ||
+      waitingCount(live) > 0
+    ) {
+      await this.stopForRewind(live)
+    }
+    if (live.record.agentId !== agentId && live.record.rewound) {
+      await this.applyRewind(live).catch((error: unknown) => {
+        throw agentError(error)
+      })
+    }
+    live.failure = null
+    await this.handOver(live, agentId, params.options ?? {}, params.summarize === true)
+    if (harnessOf(agentId) === 'antigravity') {
+      this.failoverTried.delete(live.id)
+      this.deps.antigravityFailover?.clearExhausted(agentId)
+    }
+    if (params.resume === true) {
+      const resumeContent: UserContent[] = interruptedContent ?? [
+        { type: 'text', text: CONTINUE_PROMPT },
+      ]
+      this.sendPrompt(live, this.hydrate(resumeContent), undefined, portId, device)
+    }
+    return { switched: true, cancelledRunning }
+  }
+
+  /**
+   * Rebinds a session to an existing linked git worktree (or back to its project's main folder
+   * when `worktreePath` matches `projectPath`), allowing the user to switch directly onto a branch
+   * that git already has checked out in another worktree.
+   */
+  async attachWorktree(params: {
+    sessionId: string
+    worktreePath: string
+    branch: string
+  }): Promise<SessionSummary> {
+    const record = this.recordOf(params.sessionId)
+    if (record.origin === 'subagent') {
+      throw new HostError('restricted', t('session.subagent.noPrompt'))
+    }
+    if (this.isArchived(record)) {
+      throw new HostError('restricted', t('rewind.archived'))
+    }
+    const resolved = await this.deps.projects.resolveDirectory(params.worktreePath)
+    const branch = params.branch.trim()
+    const targetIsMain = samePath(resolved, record.projectPath, this.deps.platform)
+    const prevDir = workDir(record)
+    const dirChanged = !samePath(prevDir, resolved, this.deps.platform)
+    const live = this.live.get(record.id)
+    if (dirChanged && live) {
+      if (live.turn && !live.turn.ended) throw busyError('running')
+      if (live.attaching) await live.attaching.catch(() => {})
+      await this.letGo(live)
+      if (live.detaching) await live.detaching.catch(() => {})
+    }
+    if (targetIsMain) {
+      delete record.worktree
+    } else {
+      record.worktree = {
+        path: resolved,
+        branch: branch || 'HEAD',
+        base: branch || 'HEAD',
+        baseOid: '',
+      }
+    }
+    record.branch = branch || null
+    if (dirChanged && record.acpSessionId !== '') {
+      record.acpSessionId = ''
+      if (!record.carry) record.carry = { entryId: RECOVERED_CARRY_ID, fromTurn: 1 }
+    }
+    if (live) {
+      this.update(live, {
+        acpSessionId: record.acpSessionId,
+        ...(dirChanged ? { status: 'closed' } : {}),
+      })
+      this.save(live)
+    } else {
+      this.saveIndex()
+    }
+    this.writeIndexNow()
+    this.touch(record.id)
+    return this.summary(record.id)
   }
 
   /**
@@ -11485,8 +11655,10 @@ export class SessionManager {
   ): Promise<void> {
     const { record } = live
     const from = record.agentId
+    if (live.attaching) await live.attaching.catch(() => {})
     await this.closeAll(this.descendants(live.id, 'subagent'), true)
     await this.letGo(live)
+    if (live.detaching) await live.detaching.catch(() => {})
     delete record.carried
     delete record.noRewind
     // A takeover whose turn never went keeps its line in the thread, now for this agent.
@@ -12389,7 +12561,7 @@ export class SessionManager {
       live.routineTurnStarted = true
       this.deps.routine?.current?.turnStarted(live.id)
     }
-    this.maybeWriteTitle(live)
+    this.maybeWriteTitle(live, content)
     void this.runTurn(live, turn)
   }
 
@@ -12444,6 +12616,7 @@ export class SessionManager {
     live.turn = turn
     live.cutNoticeId = null
     this.stopSuggesting(live.id)
+    this.syncRestartResume()
     live.sender =
       portId === null ? null : { portId, device: this.deps.portDevice?.(portId) ?? null }
     live.scope = newTurnScope()
@@ -12513,11 +12686,12 @@ export class SessionManager {
   }
 
   /**
-   * Starts a written title for the message that gave the session its first title, when a turn of
-   * it starts: once, and again on a later turn only after the last try failed 5 minutes ago.
+   * Starts an AI-written title in the background while the AI is working on a turn, when the
+   * `sessionTitles` toggle is enabled and the session has not yet been explicitly or AI titled.
    */
-  private maybeWriteTitle(live: Live): void {
-    const message = live.titlePrompt
+  private maybeWriteTitle(live: Live, fallbackContent?: UserContent[]): void {
+    const message =
+      live.titlePrompt ?? (fallbackContent && fallbackContent.length > 0 ? fallbackContent : null)
     if (this.stopped || !message || live.titleWriting) return
     if (!this.deps.settings().sessionTitles) return
     if (live.record.origin !== 'user' || live.record.titleSource !== undefined) return
@@ -12530,38 +12704,138 @@ export class SessionManager {
     void this.writeTitle(live, message)
   }
 
-  /** Asks the agent's hidden session for a title and applies it, unless another came meanwhile. */
+  /** Asks the configured lightweight model for a title while the AI works, and applies it. */
   private async writeTitle(live: Live, message: UserContent[]): Promise<void> {
     const { agentId } = live.record
-    const target = lightTarget(
-      this.deps.settings().lightModel,
-      agentId,
-      modelOf(live.thread.session.config),
-    )
-    const name = this.deps.agents.name(target.agentId)
-    try {
-      const runtime = await this.deps.agents.ensureReady(agentId)
-      if (this.stopped) return
-      // Only an agent that titles none has Kettu pay for one.
-      if (runtime.init.capabilities.ownTitles !== null) {
-        live.titlePrompt = null
-        return
+    const lightModel = this.deps.settings().lightModel
+    const primary = lightTarget(lightModel, agentId, modelOf(live.thread.session.config))
+    const candidates: Array<{ agentId: AgentId; model: LightTarget['model'] }> = [primary]
+    if (lightModel.mode !== 'pinned' && typeof this.deps.agents.statuses === 'function') {
+      const seen = new Set<AgentId>([primary.agentId])
+      for (const status of this.deps.agents.statuses()) {
+        if (seen.has(status.id)) continue
+        if (status.disabled || status.uninstalled || status.registered === false) continue
+        if (UNUSABLE_STATES.has(status.state) || status.signIn === 'required') continue
+        seen.add(status.id)
+        candidates.push({ agentId: status.id, model: { small: true, model: null } })
       }
-      const writer =
-        target.agentId === agentId ? runtime : await this.deps.agents.ensureReady(target.agentId)
-      if (this.stopped) return
-      const title = await this.askTitle(writer, target.model, message)
-      if (this.stopped) return
-      this.applyWrittenTitle(live, title)
-    } catch (error) {
-      live.titleFailedAt = this.now()
-      this.deps.diagnostics.log(
-        'warn',
-        `${name}: could not title session ${live.id}: ${logText(error)}`,
-      )
+    }
+    let lastError: unknown = null
+    let lastName = this.deps.agents.name(primary.agentId)
+    try {
+      // Agents that natively stream titles during a turn (e.g. Claude Code's own title generator)
+      // handle titling themselves unless the user explicitly pinned a custom lightModel.
+      if (lightModel.mode !== 'pinned') {
+        const sessionRuntime = await this.deps.agents.ensureReady(agentId)
+        if (this.stopped) return
+        if (sessionRuntime.init.capabilities.ownTitles === 'sent') {
+          live.titlePrompt = null
+          return
+        }
+      }
+      for (const candidate of candidates) {
+        if (this.stopped) return
+        if (
+          (typeof this.deps.agents.has === 'function' &&
+            !this.deps.agents.has(candidate.agentId)) ||
+          (typeof this.deps.agents.isDisabled === 'function' &&
+            this.deps.agents.isDisabled(candidate.agentId))
+        ) {
+          continue
+        }
+        lastName = this.deps.agents.name(candidate.agentId)
+        try {
+          const writer = await this.deps.agents.ensureReady(candidate.agentId)
+          if (this.stopped) return
+          if (!writer.connection.hiddenSessions) continue
+          const title = await this.askTitle(writer, candidate.model, message)
+          if (this.stopped) return
+          this.applyWrittenTitle(live, title)
+          return
+        } catch (error) {
+          lastError = error
+        }
+      }
+      if (lastError) {
+        live.titleFailedAt = this.now()
+        this.deps.diagnostics.log(
+          'warn',
+          `${lastName}: could not title session ${live.id}: ${logText(lastError)}`,
+        )
+      }
     } finally {
       live.titleWriting = false
     }
+  }
+
+  /**
+   * Generates a concise AI-written title for an existing conversation (used by the Rename UI).
+   * Respects the configured Light Model, falling back to another ready agent with hidden-session
+   * support if the session's own agent cannot write titles.
+   */
+  async generateTitle(sessionId: string): Promise<{ title: string }> {
+    const record = this.recordOf(sessionId)
+    const live = this.live.get(sessionId)
+    let entries: readonly ThreadEntry[] = []
+    if (live) {
+      entries = live.thread.order
+        .map((id) => live.thread.byId[id])
+        .filter((e): e is ThreadEntry => e !== undefined)
+    } else {
+      const stored = await this.readThread(record).catch(() => null)
+      if (stored) {
+        entries = stored.entries.map((item) => item.entry)
+      }
+    }
+    const excerpt = buildConversationTitleExcerpt(entries, record.customTitle ?? record.title)
+    if (!excerpt.trim()) {
+      throw invalidParams('当前会话还没有可用于生成标题的对话内容')
+    }
+    const activeModel = live
+      ? (modelOf(live.thread.session.config) ?? record.model ?? null)
+      : (record.model ?? null)
+    const lightModel = this.deps.settings().lightModel
+    const primary = lightTarget(lightModel, record.agentId, activeModel)
+    const candidates: Array<{ agentId: AgentId; model: LightTarget['model'] }> = [primary]
+    if (lightModel.mode !== 'pinned' && typeof this.deps.agents.statuses === 'function') {
+      const seen = new Set<AgentId>([primary.agentId])
+      for (const status of this.deps.agents.statuses()) {
+        if (seen.has(status.id)) continue
+        if (status.disabled || status.uninstalled || status.registered === false) continue
+        if (UNUSABLE_STATES.has(status.state) || status.signIn === 'required') continue
+        seen.add(status.id)
+        candidates.push({ agentId: status.id, model: { small: true, model: null } })
+      }
+    }
+    await mkdir(this.deps.reportsDir, { recursive: true })
+    let lastError: unknown = null
+    for (const candidate of candidates) {
+      if (
+        (typeof this.deps.agents.has === 'function' && !this.deps.agents.has(candidate.agentId)) ||
+        (typeof this.deps.agents.isDisabled === 'function' &&
+          this.deps.agents.isDisabled(candidate.agentId))
+      ) {
+        continue
+      }
+      try {
+        const writer = await this.deps.agents.ensureReady(candidate.agentId)
+        if (!writer.connection.hiddenSessions) continue
+        const title = await writeConversationTitle(writer, {
+          dir: this.deps.reportsDir,
+          model: candidate.model,
+          excerpt,
+          log: (line) => this.deps.diagnostics.log('warn', line),
+        })
+        return { title }
+      } catch (error) {
+        lastError = error
+        this.deps.diagnostics.log(
+          'warn',
+          `${this.deps.agents.name(candidate.agentId)}: could not AI-generate title for ${sessionId}: ${logText(error)}`,
+        )
+      }
+    }
+    throw agentError(lastError ?? new Error('No available agent could generate a session title'))
   }
 
   /** Uses the same title writer for a requirement and falls back to its source session. */
@@ -13448,6 +13722,7 @@ export class SessionManager {
     if (turn.fallback) clearTimeout(turn.fallback)
     turn.fallback = null
     if (live.turn === turn) live.turn = null
+    this.syncRestartResume()
     live.sendNext = false
     live.sendNextInterSession = false
     if (turn.attachments.length > 0) void this.deps.attachments?.release(turn.attachments)
@@ -13779,6 +14054,12 @@ export class SessionManager {
           model: usageModel,
         }),
       )
+    }
+    if (stopReason === 'end_turn') {
+      this.failoverTried.delete(live.id)
+      if (harnessOf(live.record.agentId) === 'antigravity') {
+        this.deps.antigravityFailover?.clearExhausted(live.record.agentId)
+      }
     }
     if (stopReason !== 'cancelled') {
       const currentSample = turnCacheSample(turn, live.thread.session, tokens, models, now)
@@ -14344,10 +14625,20 @@ export class SessionManager {
         error: { message: mapped.message },
       })
     }
+    const canAutoFailover =
+      !turn.cancelRequested &&
+      !turn.byAgent &&
+      harnessOf(live.record.agentId) === 'antigravity' &&
+      Boolean(this.deps.antigravityFailover?.enabled()) &&
+      (isOutOfCredit(mapped) || isAntigravityQuotaError(failureText))
     this.pauseQueue(live)
     this.persist(live)
     this.touch(live.id)
-    if (givenBack) this.giveBack(live, turn)
+    if (canAutoFailover) {
+      void this.runAntigravityFailover(live, turn, givenBack)
+    } else if (givenBack) {
+      this.giveBack(live, turn)
+    }
     const runError = cutNotice
       ? {
           message: cutNotice.title,
@@ -14418,6 +14709,81 @@ export class SessionManager {
     this.reportRun(live, { stopReason: null, error: failure, usage: null, turn })
     this.persist(live)
     this.checkpoint(live)
+    if (
+      !turn.cancelRequested &&
+      !turn.byAgent &&
+      harnessOf(live.record.agentId) === 'antigravity' &&
+      Boolean(this.deps.antigravityFailover?.enabled()) &&
+      isAntigravityQuotaError(failure.message)
+    ) {
+      void this.runAntigravityFailover(live, turn, false)
+    }
+  }
+
+  /**
+   * Attempts to automatically fail over a quota-exhausted Antigravity turn to the next available
+   * account in the user's configured priority order, carrying full conversation context across.
+   */
+  private async runAntigravityFailover(
+    live: Live,
+    turn: Turn,
+    restoreOnExhausted: boolean,
+  ): Promise<void> {
+    const failover = this.deps.antigravityFailover
+    if (!failover || !failover.enabled()) {
+      if (restoreOnExhausted) this.giveBack(live, turn)
+      return
+    }
+    const fromId = live.record.agentId
+    if (harnessOf(fromId) !== 'antigravity') {
+      if (restoreOnExhausted) this.giveBack(live, turn)
+      return
+    }
+    failover.markExhausted(fromId)
+    let tried = this.failoverTried.get(live.id)
+    if (!tried) {
+      tried = new Set<AgentId>()
+      this.failoverTried.set(live.id, tried)
+    }
+    tried.add(fromId)
+    const model = usageModelOf(live.thread.session.config)
+    const nextAgentId = await failover.pickNext(fromId, tried, model).catch(() => null)
+    if (this.stopped || this.live.get(live.id) !== live || live.closing) return
+    if (!nextAgentId || !this.deps.agents.has(nextAgentId)) {
+      this.failoverTried.delete(live.id)
+      if (restoreOnExhausted) this.giveBack(live, turn)
+      return
+    }
+    const fromName = this.deps.agents.name(fromId)
+    const toName = this.deps.agents.name(nextAgentId)
+    this.emit(live, [
+      {
+        op: 'entry.add',
+        entry: {
+          kind: 'notice',
+          id: this.nextId(live),
+          severity: 'info',
+          title: `已自动切换 Antigravity 账户 (${toName})`,
+          description: `${fromName} 已达额度上限，已按自定义顺序自动切换至 ${toName} 并携带上下文继续。`,
+          after: agentEntryBefore(live.thread),
+        },
+      },
+    ])
+    try {
+      live.failure = null
+      await this.handOver(live, nextAgentId, {}, false)
+      const retryContent: UserContent[] = agentAddedNothing(live.thread, turn.entryId)
+        ? turn.content
+        : [{ type: 'text', text: CONTINUE_PROMPT }]
+      this.sendPrompt(live, this.hydrate(retryContent))
+    } catch (error) {
+      this.deps.diagnostics.log(
+        'warn',
+        `Antigravity auto-failover ${fromId} -> ${nextAgentId} failed for ${live.id}: ${(error as Error).message}`,
+      )
+      this.failoverTried.delete(live.id)
+      if (restoreOnExhausted) this.giveBack(live, turn)
+    }
   }
 
   // Edit from a message: the turns from it leave the thread at once and are set aside, kept on
@@ -14552,6 +14918,7 @@ export class SessionManager {
       await ended
     }
     this.clearPermissions(live, 'cancelled')
+    if (live.attaching) await live.attaching.catch(() => {})
     await this.closeAll(this.descendants(live.id, 'subagent'), true)
     await this.letGo(live)
     if (live.detaching) await live.detaching.catch(() => {})
@@ -19083,6 +19450,121 @@ export class SessionManager {
     return this.summary(record.id)
   }
 
+  /** Checks whether a session from an external tool (T3/Paseo/Codex/Claude) is already in Kettu. */
+  hasExternalSession(agentId: AgentId, acpSessionId: string | null, externalKey: string): boolean {
+    if (
+      acpSessionId &&
+      (this.findByAcp(agentId, acpSessionId) || this.takenEarlier(agentId, acpSessionId))
+    ) {
+      return true
+    }
+    const matchesKey = (record: SessionRecord): boolean => record.externalKey === externalKey
+    for (const live of this.live.values()) {
+      if (matchesKey(live.record)) return true
+    }
+    for (const record of this.records.values()) {
+      if (matchesKey(record)) return true
+    }
+    return false
+  }
+
+  /**
+   * Imports a conversation discovered from an external tool (T3 Code, Paseo, Codex CLI, or Claude
+   * Code) without requiring the target agent to be running first.
+   */
+  async importExternalSession(params: {
+    agentId: AgentId
+    projectPath: string
+    acpSessionId: string
+    title: string | null
+    createdAt: number
+    updatedAt: number
+    externalKey: string
+    worktreePath?: string | null
+    branch?: string | null
+    seedEntries?: ThreadEntry[]
+  }): Promise<{ imported: boolean }> {
+    const isKnownHarness = this.deps.agents.hasHarness(params.agentId as HarnessId)
+    if (!this.deps.agents.has(params.agentId) && !isKnownHarness) {
+      throw invalidParams(t('agent.unknown', { agent: params.agentId }))
+    }
+    this.deps.agents.assertEnabled(params.agentId)
+    const projectPath = await this.deps.projects.resolveDirectory(params.projectPath)
+    if (this.hasExternalSession(params.agentId, params.acpSessionId || null, params.externalKey)) {
+      return { imported: false }
+    }
+    await this.deps.projects.add(projectPath)
+    let worktree: WorktreeRecord | undefined
+    if (params.worktreePath) {
+      const resolvedWorktree = await this.deps.projects
+        .resolveDirectory(params.worktreePath)
+        .catch(() => null)
+      if (resolvedWorktree && !samePath(resolvedWorktree, projectPath, this.deps.platform)) {
+        const branchName = params.branch?.trim() || 'HEAD'
+        worktree = {
+          path: resolvedWorktree,
+          branch: branchName,
+          base: branchName,
+          baseOid: '',
+        }
+      }
+    }
+    const projectOwner = this.projectOwnerOf(projectPath)
+    const now = this.now()
+    const createdAt = Number.isFinite(params.createdAt) ? params.createdAt : now
+    const updatedAt = Number.isFinite(params.updatedAt) ? params.updatedAt : createdAt
+    const claude = harnessOf(params.agentId) === 'claude-code'
+    const hasSeed = (params.seedEntries?.length ?? 0) > 0
+    const carryMarkerId = 'ext-imported-carry'
+    const record: SessionRecord = {
+      id: randomUUID(),
+      agentId: params.agentId,
+      acpSessionId: params.acpSessionId,
+      projectPath,
+      ...(worktree ? { worktree } : {}),
+      ...(projectOwner ? { projectOwner } : {}),
+      title: params.title,
+      ...(params.title ? { titleSource: 'given' as const } : {}),
+      createdAt,
+      updatedAt,
+      lastViewedAt: updatedAt,
+      parentId: null,
+      origin: 'user',
+      description: null,
+      branch: params.branch?.trim() || null,
+      ...(claude ? { instructionsAhead: true as const } : {}),
+      imported: true,
+      externalKey: params.externalKey,
+      ...(hasSeed ? { hasMessages: true as const } : {}),
+      ...(hasSeed && params.acpSessionId === ''
+        ? { carry: { entryId: carryMarkerId, fromTurn: 1 } }
+        : {}),
+    }
+    if (hasSeed && params.acpSessionId === '' && this.deps.threads) {
+      const seededEntries: ThreadEntry[] = [
+        ...params.seedEntries!,
+        {
+          kind: 'notice',
+          id: carryMarkerId,
+          severity: 'info',
+          title: 'Imported conversation history',
+        },
+      ]
+      await this.deps.threads.write(record.id, {
+        head: { agentId: record.agentId, acpSessionId: '' },
+        session: { ...EMPTY_SESSION, title: record.title },
+        entries: seededEntries.map((entry, pos) => ({ pos, entry })),
+        replace: true,
+      })
+    }
+    this.stampConfig(record)
+    this.records.set(record.id, record)
+    this.saveIndex()
+    this.writeIndexNow()
+    this.touch(record.id)
+    return { imported: true }
+  }
+
   /**
    * Fails unless the agent lists the session. Agents that can list across folders accept sessions
    * from moved or worktree paths as well as the target project folder.
@@ -19317,26 +19799,82 @@ export class SessionManager {
   }
 
   /**
-   * Resumes user sessions interrupted by the preceding update restart. Each session is evaluated
-   * independently in parallel; sessions that cannot safely auto-resume receive a status notice
-   * with a manual Continue action instead.
+   * Captures user sessions with active unfinished work (including sessions still starting their
+   * first turn) so closing and relaunching Kettu automatically continues them.
    */
-  async resumeAfterUpdate(items: readonly UpdateResumeSession[]): Promise<void> {
+  interruptedByRestart(): UpdateResumeSession[] {
+    const out = this.interruptedByUpdate()
+    const seen = new Set(out.map((item) => item.sessionId))
+    for (const live of this.live.values()) {
+      if (seen.has(live.id)) continue
+      if (
+        live.record.origin !== 'user' ||
+        live.prepared !== null ||
+        live.closing ||
+        live.removing ||
+        this.isArchived(live.record) ||
+        this.isProjectArchived(live.record)
+      ) {
+        continue
+      }
+      if (
+        live.thread.session.status === 'starting' &&
+        (live.first !== null || live.turn !== null)
+      ) {
+        out.push({ sessionId: live.id, waitingForUser: false })
+      }
+    }
+    return out
+  }
+
+  private syncRestartResume(sync = false): void {
+    const dir = this.deps.restartResumeDir
+    if (!dir || this.restartResumeFrozen) return
+    const items = this.interruptedByRestart()
+    if (sync) {
+      this.restartResumeFrozen = true
+      saveRestartResumeSync(dir, items, this.now())
+      return
+    }
+    const now = this.now()
+    this.restartResumeChain = this.restartResumeChain
+      .then(() => {
+        if (this.restartResumeFrozen) return
+        return writeRestartResume(dir, items, now)
+      })
+      .catch(() => {})
+  }
+
+  /**
+   * Resumes user sessions interrupted by the preceding update or app restart. Each session is
+   * evaluated independently in parallel; sessions that cannot safely auto-resume receive a status
+   * notice with a manual Continue action instead.
+   */
+  async resumeAfterUpdate(
+    items: readonly UpdateResumeSession[],
+    reason: 'update' | 'restart' = 'update',
+  ): Promise<void> {
     if (this.stopped) return
     const deduped = normalizeUpdateResumeSessions(items)
     if (deduped.length === 0) return
-    await Promise.allSettled(deduped.map((item) => this.resumeOneAfterUpdate(item)))
+    await Promise.allSettled(deduped.map((item) => this.resumeOneAfterUpdate(item, reason)))
   }
 
-  private async resumeOneAfterUpdate(item: UpdateResumeSession): Promise<void> {
+  private async resumeOneAfterUpdate(
+    item: UpdateResumeSession,
+    reason: 'update' | 'restart' = 'update',
+  ): Promise<void> {
     if (this.stopped || !this.has(item.sessionId)) return
     const record = this.recordOf(item.sessionId)
     if (record.origin !== 'user') return
 
+    const isRestart = reason === 'restart'
     const block = (description: string): Promise<void> =>
       this.appendUpdateNotice(record, {
         severity: 'warning',
-        title: t('notice.updateResumeBlocked.title'),
+        title: t(
+          isRestart ? 'notice.restartResumeBlocked.title' : 'notice.updateResumeBlocked.title',
+        ),
         description,
         cause: 'update_resume_blocked',
       })
@@ -19350,7 +19888,13 @@ export class SessionManager {
       return
     }
     if (item.waitingForUser) {
-      await block(t('notice.updateResumeBlocked.awaitingUser'))
+      await block(
+        t(
+          isRestart
+            ? 'notice.restartResumeBlocked.awaitingUser'
+            : 'notice.updateResumeBlocked.awaitingUser',
+        ),
+      )
       return
     }
     if (!(await isFolder(record.projectPath))) {
@@ -19412,12 +19956,24 @@ export class SessionManager {
     // Respect manual user activity that already started after relaunch.
     if (!canSend(status) || live.turn !== null || (queue.length > 0 && !queuePaused)) return
 
+    // When a brand-new session closed before its first message ever started, `holdFirst` moved that
+    // message into the paused queue: resuming the queue delivers the original prompt directly.
+    if (isRestart && live.record.acpSessionId === '' && queue.length > 0 && queuePaused) {
+      await this.resumeQueue(live.id).catch((error: unknown) => {
+        this.deps.diagnostics.log(
+          'warn',
+          `Could not resume queued first turn for ${item.sessionId}: ${(error as Error).message}`,
+        )
+      })
+      return
+    }
+
     try {
-      await this.attachClosed(live, undefined, { recoverMissingHistory: false })
+      await this.attachClosed(live, undefined, { recoverMissingHistory: isRestart })
     } catch (error) {
       this.deps.diagnostics.log(
         'warn',
-        `Could not resume session ${item.sessionId} after update: ${(error as Error).message}`,
+        `Could not resume session ${item.sessionId} after ${reason}: ${(error as Error).message}`,
       )
       await block(t('notice.updateResumeBlocked.failed', { reason: agentError(error).message }))
       return
@@ -19432,8 +19988,10 @@ export class SessionManager {
           kind: 'notice',
           id: this.nextId(live),
           severity: 'info',
-          title: t('notice.updateResumed.title'),
-          description: t('notice.updateResumed.description'),
+          title: t(isRestart ? 'notice.restartResumed.title' : 'notice.updateResumed.title'),
+          description: t(
+            isRestart ? 'notice.restartResumed.description' : 'notice.updateResumed.description',
+          ),
           cause: 'update_resumed',
           after: agentEntryBefore(live.thread),
         },
@@ -19443,7 +20001,7 @@ export class SessionManager {
     this.touch(live.id)
     this.sendPrompt(
       live,
-      [{ type: 'text', text: UPDATE_RESUME_PROMPT }],
+      [{ type: 'text', text: isRestart ? RESTART_RESUME_PROMPT : UPDATE_RESUME_PROMPT }],
       undefined,
       undefined,
       undefined,
@@ -19509,6 +20067,7 @@ export class SessionManager {
    * follows.
    */
   shutdown(): void {
+    this.syncRestartResume(true)
     this.stopped = true
     for (const live of this.live.values()) {
       this.holdFirst(live)

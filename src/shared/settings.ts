@@ -29,6 +29,18 @@ export interface OnboardingState {
 export const NEW_SESSION_LISTS = ['sessions', 'artifacts', 'off'] as const
 export type NewSessionList = (typeof NEW_SESSION_LISTS)[number]
 
+/** Age threshold beyond which sidebar sessions collapse into an "Older sessions" group. */
+export const COLLAPSE_OLDER_SESSIONS = ['off', '1d', '3d', '7d', '14d', '30d'] as const
+export type CollapseOlderSessions = (typeof COLLAPSE_OLDER_SESSIONS)[number]
+export const COLLAPSE_OLDER_SESSION_DAYS: Record<CollapseOlderSessions, number> = {
+  off: 0,
+  '1d': 1,
+  '3d': 3,
+  '7d': 7,
+  '14d': 14,
+  '30d': 30,
+}
+
 /** What sending while a turn runs does by default: queue it, or steer into the turn. */
 export const RUNNING_SENDS = ['queue', 'steer'] as const
 export type RunningSend = (typeof RUNNING_SENDS)[number]
@@ -69,6 +81,8 @@ export interface SettingsFile {
     runningSend: RunningSend // what sending while a turn runs does; the other shortcut flips it
     restoreLastSession: boolean
     newSessionList: NewSessionList // what New session lists under the input
+    collapseOlderSessions: CollapseOlderSessions // fold sidebar sessions older than this threshold
+    sortProjectsByLatestCompleted: boolean // sort sidebar projects with most recently completed first
     confirmQuitWhileRunning: boolean
     openAtLogin: boolean // start at login, so routines keep their schedule
     background: boolean // keep running with the tray icon after the last window closes
@@ -386,6 +400,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     runningSend: 'queue',
     restoreLastSession: true,
     newSessionList: 'sessions',
+    collapseOlderSessions: '7d',
+    sortProjectsByLatestCompleted: true,
     confirmQuitWhileRunning: true,
     openAtLogin: false,
     background: false,

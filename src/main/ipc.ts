@@ -553,6 +553,7 @@ export function registerIpcHandlers({
   handle('settings:add-agent', 3, (_, harness, name, folder) =>
     agentFolders.add(harness, name, folder),
   )
+  handle('settings:sync-antigravity-accounts', 0, () => agentFolders.syncAntigravityAccounts())
   handle('settings:rename-agent', 2, (_, id, name) => agentFolders.rename(id, name))
   handle('settings:set-agent-color', 2, (_, id, color) => {
     settings.colorAgent(id, color)

@@ -2301,5 +2301,31 @@
   "extensionUi": {
     "statusLabel": "Extension status",
     "widgetsLabel": "Extension widgets"
+  },
+  "antigravityAccounts": {
+    "switcherTitle": "Antigravity accounts",
+    "switcherHint": "Switch Google Antigravity accounts anytime during a conversation with automatic context carry-over.",
+    "switcherRunningHint": "Turn in progress: picking another account will stop this turn and continue on it.",
+    "autoFailoverBadge": "Auto-failover",
+    "syncT3": "Sync T3 accounts",
+    "syncing": "Syncing…",
+    "synced": "Synced {{added}} new accounts ({{total}} isolated total)",
+    "syncedNone": "All T3 isolated accounts are already synced",
+    "switched": "Switched Antigravity account to {{name}}",
+    "switchedSession": "Next message will continue on {{name}}",
+    "switchedSessionNow": "Switched to {{name}} with full conversation context",
+    "switchedSessionResumed": "Stopped current turn and continued on {{name}}",
+    "refresh": "Refresh quotas",
+    "manage": "Manage accounts in Settings",
+    "loading": "Loading accounts and quotas…",
+    "empty": "No other Antigravity accounts found",
+    "sourceDefault": "Default",
+    "sourceT3": "T3 isolated",
+    "sourceKettu": "Isolated",
+    "unregistered": "Click to sync & switch",
+    "quotaGemini": "Gemini",
+    "quotaFlash": "Flash",
+    "quotaClaude": "Claude",
+    "quotaGpt": "GPT"
   }
 }

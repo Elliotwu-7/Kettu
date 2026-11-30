@@ -9,6 +9,7 @@ import { newTurnScope } from '../session-updates'
 import {
   AgyMetrics,
   agyFullTranscriptFile,
+  agyStepReader,
   agyTranscriptFile,
   parseAgyPlannerStep,
   readLatestAgyStep,
@@ -415,5 +416,46 @@ describe('AgyMetrics', () => {
 
     expect(session().speed?.session.requests).toBe(1)
     expect(session().lastRequest?.output).toBe(3_000)
+  })
+
+  it('reads transcript.jsonl directly from T3-style isolated <home>/antigravity-acp folders', async () => {
+    const t3Home = await mkdtemp(path.join(os.tmpdir(), 'agy-t3-home-'))
+    try {
+      const logsDir = path.join(
+        t3Home,
+        'antigravity-acp',
+        'brain',
+        'sess_t3_1',
+        '.system_generated',
+        'logs',
+      )
+      await mkdir(logsDir, { recursive: true })
+      const file = path.join(logsDir, 'transcript.jsonl')
+      await writeFile(
+        file,
+        `${JSON.stringify({
+          step_index: 5,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon',
+          created_at: '2026-11-30T10:00:00Z',
+          input_tokens: 1200,
+          cache_read_tokens: 4800,
+          output_tokens: 600,
+        })}\n`,
+      )
+
+      expect(agyTranscriptFile('sess_t3_1', t3Home)).toBe(file)
+      const reader = agyStepReader(t3Home)
+      const step = await reader('sess_t3_1')
+      expect(step).toMatchObject({
+        stepIndex: 5,
+        model: 'gemini-4-neon',
+        input: 1200,
+        cacheRead: 4800,
+        output: 600,
+      })
+    } finally {
+      await rm(t3Home, { recursive: true, force: true })
+    }
   })
 })

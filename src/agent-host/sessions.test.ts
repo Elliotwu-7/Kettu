@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -6109,5 +6109,217 @@ describe('in-place failure notice upgrade', () => {
         description: 'Your AI credits balance is too low to continue.',
       })
     })
+  })
+
+  it('waits for an in-flight attach during handOverAgent so the new account never prompts with an empty acpSessionId', async () => {
+    const repo = path.join(dir, 'repo-handover-race')
+    await mkdir(repo, { recursive: true })
+    const db = ThreadDb.open(path.join(dir, 'handover-race-threads.db'), log)
+    try {
+      let resumeEntered!: () => void
+      const enteredPromise = new Promise<void>((resolve) => {
+        resumeEntered = resolve
+      })
+      let releaseOldAttach!: () => void
+      const oldAttachGate = new Promise<void>((resolve) => {
+        releaseOldAttach = resolve
+      })
+      const prompted: Array<{ agent: string; acpId: string }> = []
+      const makeConn = (agent: string, waitOnResume = false) => ({
+        isClosed: false,
+        closed: new Promise<void>(() => {}),
+        register: () => {},
+        unregister: () => {},
+        reopen: () => {},
+        newSession: async () => ({ sessionId: `${agent}-fresh-1`, config: [] }),
+        resumeSession: async () => {
+          if (waitOnResume) {
+            resumeEntered()
+            await oldAttachGate
+          }
+          return { config: [] }
+        },
+        closeSession: async () => {},
+        prompt: async (acpId: string) => {
+          prompted.push({ agent, acpId })
+          if (!acpId) throw new AgentRequestError('agent_error', 'Unknown session ', -32602)
+          return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+        },
+        cancel: async () => {},
+      })
+      const oldConn = makeConn('antigravity', true)
+      const newConn = makeConn('antigravity~thao', false)
+      const caps = {
+        resumeSession: true,
+        loadSession: false,
+        closeSession: true,
+        prompt: { image: false, audio: false, embeddedContext: false },
+      }
+      const oldRuntime = {
+        agentId: 'antigravity' as const,
+        init: { capabilities: caps },
+        connection: oldConn,
+      }
+      const newRuntime = {
+        agentId: 'antigravity~thao' as const,
+        init: { capabilities: caps },
+        connection: newConn,
+      }
+      const threads: Partial<ThreadStore> = {
+        load: async (id) => db.load(id),
+        write: async (id, change) => {
+          db.write(id, change)
+        },
+        remove: async (ids) => {
+          db.remove(ids)
+        },
+      }
+      const { sessions } = manager(
+        {},
+        {
+          threads,
+          agents: {
+            name: (id: string) => id,
+            has: () => true,
+            hasHarness: () => true,
+            assertEnabled: () => {},
+            isDisabled: () => false,
+            status: () => ({ state: 'ready', capabilities: caps, limits: [] }),
+            runtime: (id: string) => (id === 'antigravity' ? oldRuntime : newRuntime),
+            ensureReady: async (id: string) => (id === 'antigravity' ? oldRuntime : newRuntime),
+            runningConfig: () => ({ folder: null, chosen: null }),
+            environmentConfig: () => null,
+            signedIn: () => {},
+            sessionsChanged: () => {},
+            restoreConfig: (_agentId: string, config: unknown) => config,
+          },
+        },
+      )
+      await sessions.load()
+      const imported = await sessions.importExternalSession({
+        agentId: 'antigravity',
+        projectPath: repo,
+        acpSessionId: 'old-acp-1',
+        title: 'Race test',
+        createdAt: 1000,
+        updatedAt: 2000,
+        externalKey: 't3:race-1',
+      })
+      expect(imported.imported).toBe(true)
+      const sid = sessions.list()[0]!.id
+      // Seed stored thread so `revive` restores in `closed` state and `prompt` enters `connect()`.
+      db.write(sid, {
+        head: { agentId: 'antigravity', acpSessionId: 'old-acp-1' },
+        session: {
+          title: 'Race test',
+          config: [],
+          commands: [],
+          usage: null,
+          subagent: null,
+          context: null,
+          sideChat: null,
+        },
+        entries: [
+          {
+            pos: 0,
+            entry: {
+              kind: 'user',
+              id: 'seed-u1',
+              content: [{ type: 'text', text: 'prior' }],
+              at: 1000,
+            },
+          },
+        ],
+        replace: true,
+      })
+
+      // Start a prompt on old agent whose attachStored/resumeSession blocks in flight.
+      await sessions.prompt(sid, [{ type: 'text', text: 'first' }])
+      await enteredPromise
+
+      // Hand over mid-attach, then unblock old attach shortly after.
+      const handoverPromise = sessions.handOverAgent({
+        sessionId: sid,
+        agentId: 'antigravity~thao',
+        resume: true,
+      })
+      setTimeout(() => releaseOldAttach(), 20)
+      await handoverPromise
+
+      await vi.waitFor(async () => {
+        const snap = await sessions.open(sid)
+        expect(snap.session.status).toBe('ready')
+        expect(snap.session.agentId).toBe('antigravity~thao')
+        expect(snap.session.acpSessionId).toBe('antigravity~thao-fresh-1')
+      })
+      // Follow-up prompt on the new account must also succeed with the non-empty acpSessionId.
+      await sessions.prompt(sid, [{ type: 'text', text: 'second' }])
+      await vi.waitFor(async () => {
+        const snap = await sessions.open(sid)
+        expect(snap.session.status).toBe('ready')
+        expect(prompted.filter((p) => p.agent === 'antigravity~thao')).toHaveLength(2)
+      })
+      expect(prompted.every((p) => p.acpId !== '')).toBe(true)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('rebinds a session to an existing linked worktree and back to the main repo via attachWorktree', async () => {
+    const repo = path.join(dir, 'repo-main')
+    const wt = path.join(dir, 'repo-wt-mina')
+    await mkdir(repo, { recursive: true })
+    await mkdir(wt, { recursive: true })
+    const caps = {
+      resumeSession: false,
+      loadSession: false,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Antigravity',
+          has: () => true,
+          hasHarness: () => true,
+          assertEnabled: () => {},
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: caps, limits: [] }),
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+    await sessions.importExternalSession({
+      agentId: 'antigravity',
+      projectPath: repo,
+      acpSessionId: '',
+      title: 'MINA check',
+      createdAt: 1000,
+      updatedAt: 2000,
+      externalKey: 't3:mina-1',
+    })
+    const sid = sessions.list()[0]!.id
+
+    const bound = await sessions.attachWorktree({
+      sessionId: sid,
+      worktreePath: wt,
+      branch: 'MINA',
+    })
+    expect(bound.worktree?.path).toBe(await realpath(wt))
+    expect(bound.worktree?.branch).toBe('MINA')
+    expect(bound.branch).toBe('MINA')
+
+    const backToMain = await sessions.attachWorktree({
+      sessionId: sid,
+      worktreePath: repo,
+      branch: 'main',
+    })
+    expect(backToMain.worktree).toBeUndefined()
+    expect(backToMain.branch).toBe('main')
   })
 })

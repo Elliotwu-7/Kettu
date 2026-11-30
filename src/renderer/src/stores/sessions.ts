@@ -624,6 +624,25 @@ export function hostOfSession(summary: Pick<SessionSummary, 'projectPath'>): str
  * and archived sessions are listed elsewhere, with their sub-sessions. Routine runs keep their own
  * lists.
  */
+/**
+ * Sort timestamp for a session so the most recently completed conversation stays at the top.
+ * Uses `lastTurn.endedAt` when present, combined with `updatedAt`.
+ */
+export function sessionSortTime(summary: SessionSummary): number {
+  return Math.max(summary.lastTurn?.endedAt ?? 0, summary.updatedAt)
+}
+
+/** Latest completion/activity timestamp across a session node and its non-archived sub-sessions. */
+export function nodeSortTime(node: SessionNode): number {
+  let latest = sessionSortTime(node.summary)
+  for (const child of node.children) {
+    if (child.summary.archivedAt != null) continue
+    const childTime = nodeSortTime(child)
+    if (childTime > latest) latest = childTime
+  }
+  return latest
+}
+
 export function sessionTree(
   byId: Record<string, SessionSummary>,
   projectPath: string | null,
@@ -638,7 +657,7 @@ export function sessionTree(
         index.scratchByHost.get(hostId) ?? EMPTY_SUMMARIES,
         (s) => listedOrigin(s) && s.scratch && hostOfSession(s) === hostId,
         (s) => !s.pinnedAt && !s.archivedAt,
-      ).sort((a, b) => b.summary.updatedAt - a.summary.updatedAt)
+      ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
       index.scratchTrees.set(hostId, cached)
     }
     return cached
@@ -650,7 +669,7 @@ export function sessionTree(
       index.byProject.get(projectPath) ?? EMPTY_SUMMARIES,
       (s) => listedOrigin(s) && s.projectPath === projectPath,
       (s) => !s.pinnedAt && !s.archivedAt,
-    ).sort((a, b) => b.summary.updatedAt - a.summary.updatedAt)
+    ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
     index.projectTrees.set(projectPath, cached)
   }
   return cached
@@ -684,7 +703,7 @@ export function projectSessionTree(
             (findProjectForPath(allProjects, s.projectPath)?.path ?? project.path) ===
               project.path))),
     (s) => !s.pinnedAt && !s.archivedAt,
-  ).sort((a, b) => b.summary.updatedAt - a.summary.updatedAt)
+  ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
 }
 
 /** The pinned sessions across the projects as trees, in the order they were pinned. */
@@ -937,11 +956,11 @@ export function sidebarRows(
   ].sort((a, b) => order(a) - order(b))
 }
 
-/** Latest activity first, as a project's group lists its rows; a task counts its conversation's. */
+/** Most recently completed conversation first, as a project's group lists its rows. */
 export const byActivity = (row: SidebarRow): number =>
   -(row.kind === 'session'
-    ? row.node.summary.updatedAt
-    : Math.max(row.task.updatedAt, row.origin?.summary.updatedAt ?? 0))
+    ? nodeSortTime(row.node)
+    : Math.max(row.task.updatedAt, row.origin ? nodeSortTime(row.origin) : 0))
 
 /** In the order they were pinned, as Pinned lists its rows. */
 export const byPin = (row: SidebarRow): number =>

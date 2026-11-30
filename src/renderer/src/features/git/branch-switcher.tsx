@@ -28,7 +28,7 @@ import { shortAgo } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath, onHost } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
-import { openGitDialog } from '@renderer/stores/git'
+import { openGitDialog, refreshGitProject } from '@renderer/stores/git'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { openSession } from '@renderer/stores/view'
 import { runStep } from './steps'
@@ -53,11 +53,13 @@ type Loaded = { list: BranchList; error: null } | { list: null; error: string } 
  */
 export function BranchSwitcher({
   status,
+  sessionId,
   open,
   anchor,
   onOpenChange,
 }: {
   status: GitStatus
+  sessionId?: string
   open: boolean
   anchor: RefObject<HTMLElement | null>
   onOpenChange: (open: boolean) => void
@@ -117,7 +119,11 @@ export function BranchSwitcher({
     if (value === current) return
     const branch = byName.get(value)
     if (branch?.worktree) {
-      openWorktree(branch, projectPath, t)
+      if (sessionId) {
+        void attachWorktree(sessionId, branch, projectPath)
+      } else {
+        openWorktree(branch, projectPath, t)
+      }
       return
     }
     void runStep(projectPath, { kind: 'switch', branch: value, create: false })
@@ -247,6 +253,26 @@ export function BranchSwitcher({
 }
 
 const ITEM = 'h-7.5 gap-2.25 px-2 pr-2 text-control'
+
+/** Rebinds the current session to the linked worktree that already has `branch` checked out. */
+async function attachWorktree(
+  sessionId: string,
+  branch: BranchInfo,
+  projectPath: string,
+): Promise<void> {
+  const folder = branch.worktree!
+  const hostId = hostOfPath(projectPath)
+  try {
+    await host('sessions.attachWorktree', {
+      sessionId,
+      worktreePath: folder,
+      branch: branch.name,
+    })
+    refreshGitProject(onHost(hostId, folder))
+  } catch (error) {
+    toast(errorMessage(error), undefined, { tone: 'info' })
+  }
+}
 
 /** Opens the latest session in the worktree that has the branch, or says where it is. */
 function openWorktree(branch: BranchInfo, projectPath: string, t: TFunction<'git'>): void {

@@ -626,6 +626,12 @@ export async function renameSession(sessionId: string, title: string | null): Pr
   await host('sessions.rename', { sessionId, title })
 }
 
+/** Asks the host to AI-generate a concise title for the conversation. */
+export async function generateSessionTitle(sessionId: string): Promise<string> {
+  const { title } = await host('sessions.generateTitle', { sessionId })
+  return title
+}
+
 /**
  * Deletes the session and its descendants. Its row leaves at once, and its view with it through
  * `followShownSession`; the host deletes it behind, and a failure brings it back.

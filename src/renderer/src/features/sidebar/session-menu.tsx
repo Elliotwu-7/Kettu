@@ -20,6 +20,7 @@ import {
   SidebarBottomIcon,
   SidebarRightIcon,
   SlidersHorizontalIcon,
+  SparklesIcon,
   StopCircleIcon,
   ViewIcon,
 } from '@hugeicons/core-free-icons'
@@ -32,6 +33,7 @@ import {
   deleteSession,
   descendantCount,
   forkSession,
+  generateSessionTitle,
   leaveSession,
   markSessionUnread,
   pinSession,
@@ -52,6 +54,7 @@ import {
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
 import { Button } from '@renderer/components/ui/button'
+import { Spinner } from '@renderer/components/ui/spinner'
 import {
   DropdownMenuGroup,
   DropdownMenuItem,
@@ -911,9 +914,9 @@ function OpenInSplitItem({
 }
 
 /**
- * The session's title as a text field. Enter or a blur saves, Esc cancels, and an empty title
- * returns to the agent's. The field stays until the host has the new title, so the old one never
- * flashes back.
+ * The session's title as a text field with an inline AI-generate trigger. Enter or a blur saves,
+ * Esc cancels, and an empty title returns to the agent's. The field stays until the host has the
+ * new title, so the old one never flashes back.
  */
 export function SessionTitleField({
   summary,
@@ -929,9 +932,13 @@ export function SessionTitleField({
   const { t } = useTranslation('sidebar')
   const current = sessionTitle(summary)
   const [error, setError] = useState<string | null>(null)
+  const [generating, setGenerating] = useState(true)
   const field = useRef<HTMLInputElement>(null)
   // Enter, Esc and the blur that follows can all land on one edit; only the first counts.
   const settled = useRef(false)
+  const generatingRef = useRef(false)
+  const userEditedRef = useRef(false)
+  const mountedRef = useRef(true)
 
   const finish = async (value: string | null, restoreFocus: boolean) => {
     if (settled.current) return
@@ -948,34 +955,104 @@ export function SessionTitleField({
     }
   }
 
-  return (
-    <input
-      ref={field}
-      autoFocus
-      aria-label={t('row.renameTitle')}
-      aria-invalid={error !== null}
-      title={error ?? undefined}
-      defaultValue={current}
-      maxLength={200}
-      autoComplete="off"
-      spellCheck={false}
-      className={cn('min-w-0 outline-none', className)}
-      style={style}
-      onFocus={(event) => event.currentTarget.select()}
-      onChange={() => setError(null)}
-      // Leaving a field that failed to save gives up instead of trying again.
-      onBlur={(event) => void finish(error ? null : event.currentTarget.value, false)}
-      onKeyDown={(event) => {
-        if (event.nativeEvent.isComposing || event.keyCode === 229) return
-        if (event.key === 'Enter') {
-          event.preventDefault()
-          void finish(event.currentTarget.value, true)
-        } else if (event.key === 'Escape') {
-          event.preventDefault()
-          void finish(null, true)
+  const runGenerate = async () => {
+    if (settled.current || generatingRef.current) return
+    userEditedRef.current = false
+    generatingRef.current = true
+    setGenerating(true)
+    setError(null)
+    try {
+      const generated = await generateSessionTitle(summary.id)
+      if (!mountedRef.current || settled.current) return
+      if (field.current) {
+        field.current.value = generated
+        field.current.focus()
+        field.current.select()
+      }
+    } catch (err) {
+      if (!mountedRef.current || settled.current) return
+      const msg = errorMessage(err)
+      setError(msg)
+      toast(msg)
+      field.current?.focus()
+    } finally {
+      generatingRef.current = false
+      if (mountedRef.current) setGenerating(false)
+    }
+  }
+
+  // Automatically generate an AI title when entering rename mode so the user can accept or tweak it.
+  useEffect(() => {
+    mountedRef.current = true
+    let cancelled = false
+    generatingRef.current = true
+    void generateSessionTitle(summary.id)
+      .then((generated) => {
+        // Never clobber manual edits the user started typing while auto-generation was in flight.
+        if (cancelled || !mountedRef.current || settled.current || userEditedRef.current) return
+        if (field.current) {
+          field.current.value = generated
+          field.current.focus()
+          field.current.select()
         }
-      }}
-    />
+      })
+      .catch(() => {
+        // Auto-generation on mount fails silently so manual renaming is never disrupted.
+      })
+      .finally(() => {
+        generatingRef.current = false
+        if (!cancelled && mountedRef.current) setGenerating(false)
+      })
+    return () => {
+      cancelled = true
+      mountedRef.current = false
+    }
+  }, [summary.id])
+
+  return (
+    <span className="inline-flex min-w-0 flex-1 items-center gap-1">
+      <input
+        ref={field}
+        autoFocus
+        aria-label={t('row.renameTitle')}
+        aria-invalid={error !== null}
+        title={error ?? undefined}
+        defaultValue={current}
+        maxLength={200}
+        autoComplete="off"
+        spellCheck={false}
+        className={cn('min-w-0 outline-none', className)}
+        style={style}
+        onFocus={(event) => event.currentTarget.select()}
+        onChange={() => {
+          userEditedRef.current = true
+          setError(null)
+        }}
+        // Leaving a field that failed to save gives up instead of trying again.
+        onBlur={(event) => void finish(error ? null : event.currentTarget.value, false)}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            void finish(event.currentTarget.value, true)
+          } else if (event.key === 'Escape') {
+            event.preventDefault()
+            void finish(null, true)
+          }
+        }}
+      />
+      <button
+        type="button"
+        disabled={generating}
+        title={generating ? t('row.aiGeneratingTitle') : t('row.aiGenerateTitle')}
+        aria-label={t('row.aiGenerateTitle')}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => void runGenerate()}
+        className="inline-flex size-5 shrink-0 items-center justify-center rounded text-tertiary transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-60"
+      >
+        {generating ? <Spinner className="size-3" /> : <Glyph icon={SparklesIcon} size={13} />}
+      </button>
+    </span>
   )
 }
 

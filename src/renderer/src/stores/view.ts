@@ -305,6 +305,8 @@ interface ViewStore {
   expandedParents: Record<string, boolean>
   /** Groups whose every row shows, past the first few; by the group's key. Not persisted. */
   allRowsShown: Record<string, true>
+  /** Project groups whose older-than-threshold session bucket is currently expanded. */
+  olderRowsExpanded: Record<string, true>
   /** Whether a session's sub-agents list and count the finished ones too, not only running ones. */
   showFinishedSubagents: boolean
   /**
@@ -402,6 +404,7 @@ export const useViewStore = create<ViewStore>()(() => ({
     : [],
   expandedParents: saved.expandedParents ?? {},
   allRowsShown: {},
+  olderRowsExpanded: {},
   showFinishedSubagents: saved.showFinishedSubagents === true,
   renamingIn: null,
   ...savedPanels(saved),
@@ -1375,6 +1378,15 @@ export function showAllRows(key: string, shown: boolean): void {
     if (shown) allRowsShown[key] = true
     else delete allRowsShown[key]
     return { allRowsShown }
+  })
+}
+
+export function toggleOlderRows(key: string): void {
+  useViewStore.setState((s) => {
+    const olderRowsExpanded = { ...s.olderRowsExpanded }
+    if (olderRowsExpanded[key]) delete olderRowsExpanded[key]
+    else olderRowsExpanded[key] = true
+    return { olderRowsExpanded }
   })
 }
 

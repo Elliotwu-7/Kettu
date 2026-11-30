@@ -190,17 +190,22 @@ import type {
   ChangedFile,
   CommitDetails,
   FileDiff,
+  GitCloneResult,
+  GitForgeKind,
   GitOperation,
   GitStatus,
   GitTools,
   IssueLookup,
   LogCommit,
+  PreparedProjectTransfer,
+  ProjectTransferFormat,
   PullRequest,
   PullRequestStackLookup,
   PullRequestState,
   ProjectWorktreeSettings,
   ReferenceLookup,
   ProjectRepositorySource,
+  RemoteRepository,
   RepositoryReferenceSearchResult,
   RepositorySummary,
   RepositoryVisibility,
@@ -2496,7 +2501,12 @@ export interface HostContract {
     result: GitOperation
   }
   'git.publish': {
-    params: { projectPath: string; name: string; visibility: RepositoryVisibility }
+    params: {
+      projectPath: string
+      name: string
+      visibility: RepositoryVisibility
+      forge?: GitForgeKind
+    }
     result: GitOperation
   }
   'git.createPullRequest': {
@@ -2558,6 +2568,43 @@ export interface HostContract {
   'git.avatarUrl': { params: { login: string }; result: string | null }
   'git.currentPullRequest': { params: { projectPath: string }; result: PullRequest | null }
   'git.tools': { params: void; result: GitTools }
+  'git.setGiteeToken': { params: { token: string }; result: GitTools }
+  'git.clearGiteeToken': { params: void; result: GitTools }
+  'git.remoteRepos': {
+    params: { forge: GitForgeKind; query?: string }
+    result: RemoteRepository[]
+  }
+  'git.clone': {
+    params: { url: string; targetDir: string; branch?: string; forge?: GitForgeKind }
+    result: GitCloneResult
+  }
+  'git.prepareTransfer': {
+    params: { projectPath: string; mode?: 'auto' | 'git-bundle' | 'archive' }
+    result: PreparedProjectTransfer
+  }
+  'git.readTransferChunk': {
+    params: { transferId: string; offset: number; length: number }
+    result: { data: Uint8Array; eof: boolean }
+  }
+  'git.finishTransfer': { params: { transferId: string }; result: void }
+  'git.receiveTransferStart': {
+    params: {
+      targetDir: string
+      format: ProjectTransferFormat
+      headBranch?: string | null
+      remotes?: Array<{ name: string; url: string }>
+    }
+    result: { receiveId: string }
+  }
+  'git.receiveTransferChunk': {
+    params: { receiveId: string; data: Uint8Array }
+    result: void
+  }
+  'git.receiveTransferFinish': {
+    params: { receiveId: string }
+    result: GitCloneResult
+  }
+  'git.receiveTransferCancel': { params: { receiveId: string }; result: void }
   'autofix.toggle': { params: AutoFixToggleParams; result: AutoFixWatch }
   'autofix.retry': { params: AutoFixRetryParams; result: AutoFixWatch }
   'autofix.snapshot': { params: AutoFixSnapshotParams | void; result: AutoFixWatch[] }
@@ -3349,6 +3396,17 @@ export const HOST_METHODS = [
   'git.avatarUrl',
   'git.currentPullRequest',
   'git.tools',
+  'git.setGiteeToken',
+  'git.clearGiteeToken',
+  'git.remoteRepos',
+  'git.clone',
+  'git.prepareTransfer',
+  'git.readTransferChunk',
+  'git.finishTransfer',
+  'git.receiveTransferStart',
+  'git.receiveTransferChunk',
+  'git.receiveTransferFinish',
+  'git.receiveTransferCancel',
   'autofix.toggle',
   'autofix.retry',
   'autofix.snapshot',

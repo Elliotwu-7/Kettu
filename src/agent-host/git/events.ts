@@ -23,8 +23,10 @@ const MAX_LISTED_COMMITS = 3
 const NEW_COMMIT_LIMIT = 200
 const SCANNED_OUTPUT_LIMIT = 1024 * 1024
 const MAX_PARSE_DEPTH = 4
-const PULL_REQUEST_IN_TEXT = /(?<![\w/])https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g
-const EXACT_PULL_REQUEST_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/
+const PULL_REQUEST_IN_TEXT =
+  /(?<![\w/])https:\/\/(?:github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)|gitee\.com\/([\w.-]+)\/([\w.-]+)\/pulls\/(\d+))/g
+const EXACT_PULL_REQUEST_URL =
+  /^https:\/\/(?:github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)|gitee\.com\/([\w.-]+)\/([\w.-]+)\/pulls\/(\d+))$/
 
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=.*$/
 const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:\\/

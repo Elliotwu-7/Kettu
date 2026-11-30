@@ -499,6 +499,28 @@
       "signedIn": "已登录",
       "ready": "就绪"
     },
+    "gitee": {
+      "name": "Gitee 账号",
+      "description": "直接登录 Gitee（支持微信扫码、手机号或账号密码），用于克隆私有仓库、推送代码、发布新仓库及创建/查看 PR。",
+      "keywords": "gitee 码云 登录 token 令牌 pull request pr 克隆",
+      "signIn": "登录 Gitee",
+      "signingIn": "等待登录…",
+      "switchAccount": "切换账号",
+      "signOut": "退出登录",
+      "useToken": "使用私人令牌",
+      "signedInToast": "已登录 Gitee：{{account}}",
+      "placeholder": "粘贴 Gitee 私人令牌",
+      "save": "保存",
+      "saving": "验证中…",
+      "change": "更换",
+      "clear": "清除",
+      "cancel": "取消",
+      "createToken": "生成令牌",
+      "signedInAs": "已登录为 {{account}}",
+      "signedIn": "已登录",
+      "ready": "就绪",
+      "invalid": "登录已失效或令牌过期"
+    },
     "fetch": {
       "name": "在后台抓取",
       "description": "每 5 分钟一次，让领先和落后的提交数保持最新。"

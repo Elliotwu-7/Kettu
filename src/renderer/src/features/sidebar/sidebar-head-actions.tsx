@@ -81,6 +81,7 @@ export function SidebarHeadActions() {
                 'pointer-events-none absolute top-1.25 right-1.25 size-1.5 rounded-full shadow-[0_0_0_1.5px_var(--bg-sidebar)]',
                 tone === 'waiting' && 'bg-attention-dot',
                 tone === 'running' && 'bg-(--thread-fox) motion-safe:animate-pulse',
+                tone === 'completed' && 'bg-(--accent)',
                 tone === 'background' && 'bg-(--muted)',
               )}
             />

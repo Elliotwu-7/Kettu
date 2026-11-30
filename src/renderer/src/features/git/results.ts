@@ -1,7 +1,7 @@
 // What a finished git write says in its toast, and the next step it offers. Pure, so the wording
 // rules are tested on their own; `steps.ts` shows them.
 
-import type { GitStatus } from '@shared/git'
+import { forgeOf, type GitStatus } from '@shared/git'
 import type { ToastTone } from '@renderer/components/ui/toast'
 import type { GitOperationRequest } from '@renderer/stores/git'
 import { failureOf, lastLine, type FailureKind } from './sync'
@@ -51,11 +51,11 @@ function upstreamBranch(status: GitStatus): string | null {
     : upstream.name
 }
 
-/** Whether a pull request is the step after a push: a GitHub branch other than the default. */
+/** Whether a pull request is the step after a push: a GitHub or Gitee branch other than the default. */
 export function offersPullRequest(status: GitStatus, hasPr: boolean): boolean {
   return (
     !hasPr &&
-    !!status.remote?.github &&
+    !!forgeOf(status.remote) &&
     status.head.branch !== null &&
     status.head.branch !== status.defaultBranch
   )

@@ -86,7 +86,7 @@ import {
 import { StarCard } from '@renderer/features/github-star/star-prompts'
 import { projectNameHints } from '@renderer/features/session/project-names'
 import { ActivityView } from './activity-view'
-import { AddProjectButton } from './add-project'
+import { AddProjectButton, CloneProjectButton } from './add-project'
 import { ExternalImportButton } from './external-import-dialog'
 import { ArchiveProjectDialog } from './archive-project'
 import { EditProjectDialog } from './edit-project'
@@ -264,6 +264,7 @@ export function SidebarList() {
               <div className="ui-as-side__label kettu-projects-label">
                 <span>{t('nav.projects')}</span>
                 <span className="flex items-center gap-0.5">
+                  <CloneProjectButton hostId={null} />
                   <ExternalImportButton hostId={null} />
                   <AddProjectButton />
                 </span>
@@ -459,6 +460,7 @@ function HostSection({
             />
             {!away && (
               <span className="flex items-center gap-0.5">
+                <CloneProjectButton hostId={hostId} />
                 <ExternalImportButton hostId={hostId} />
                 <AddProjectButton hostId={hostId} />
               </span>

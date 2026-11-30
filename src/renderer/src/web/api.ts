@@ -707,6 +707,13 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       offer: async () => null,
       onChanged: never,
     },
+    gitee: {
+      signIn: async () => ({
+        ok: false,
+        error: 'Direct Gitee sign-in is only available in the desktop app; paste a personal access token instead.',
+      }),
+      signOut: async () => {},
+    },
     attachments: {
       // The page picks and reads files itself and sends their bytes.
       pick: async () => [],

@@ -10,8 +10,9 @@ import type {
   VersionMoveReason,
 } from '@shared/agent-host'
 import {
-  GITHUB_PULL_REQUEST_URL,
   githubReferenceOf,
+  isPullRequestUrl,
+  pullRequestReferenceOf,
   type ProjectWorktreeSettings,
   type WorktreeRepositoryRecord,
 } from '@shared/git'
@@ -1738,20 +1739,20 @@ function pullRequestsOf(value: unknown): { pullRequests?: string[] } {
   if (!Array.isArray(value)) return {}
   const urls = [
     ...new Set(
-      value.filter((url): url is string => isString(url) && GITHUB_PULL_REQUEST_URL.test(url)),
+      value.filter((url): url is string => isString(url) && isPullRequestUrl(url)),
     ),
   ].slice(-MAX_SESSION_PULL_REQUESTS)
   return urls.length > 0 ? { pullRequests: urls } : {}
 }
 
-/** GitHub references detached from a session; invalid URLs and repeats are dropped. */
+/** GitHub or Gitee references detached from a session; invalid URLs and repeats are dropped. */
 function dismissedReferencesOf(value: unknown): { dismissedReferences?: string[] } {
   if (!Array.isArray(value)) return {}
   const seen = new Set<string>()
   const urls: string[] = []
   for (const raw of value) {
     if (!isString(raw)) continue
-    const ref = githubReferenceOf(raw)
+    const ref = githubReferenceOf(raw) ?? pullRequestReferenceOf(raw)
     if (!ref) continue
     const key =
       `${ref.kind === 'stack' ? 'stack:' : ''}${ref.owner}/${ref.repo}#${ref.number}`.toLowerCase()

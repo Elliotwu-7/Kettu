@@ -1,6 +1,11 @@
 import { useMemo, useState } from 'react'
 import { Combobox as ComboboxPrimitive } from '@base-ui/react/combobox'
-import { ComputerIcon, FolderOpenIcon, Search01Icon } from '@hugeicons/core-free-icons'
+import {
+  ComputerIcon,
+  Download04Icon,
+  FolderOpenIcon,
+  Search01Icon,
+} from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { Project } from '@shared/agent-host'
 import { addProjectFromDialog } from '@renderer/app/actions'
@@ -30,11 +35,13 @@ import { isAway, useOtherHost, useOtherHosts, type OtherHost } from '@renderer/s
 import { activeProjects, projectFolders, useProjectsStore } from '@renderer/stores/projects'
 import { chooseNewSessionProject } from '@renderer/stores/view'
 import { projectNameHints } from '../project-names'
+import { CloneProjectDialog } from './clone-project-dialog'
 import { HostFolderDialog } from './host-folder-dialog'
 
-// The values of the No project and Open project… items, which no project's path can take.
+// The values of the No project, Open project…, and Clone… items, which no project's path can take.
 const NO_PROJECT = '\0no-project'
 const OPEN_PROJECT = '\0open-project'
+const CLONE_PROJECT = '\0clone-project'
 // Open project on <host>..., followed by the host's id.
 const OPEN_ON = '\0open-on:'
 
@@ -64,7 +71,12 @@ function projectGroups(
       },
       {
         value: 'open',
-        items: scope === null ? [OPEN_PROJECT] : online ? [`${OPEN_ON}${scope}`] : [],
+        items:
+          scope === null
+            ? [OPEN_PROJECT, CLONE_PROJECT]
+            : online
+              ? [`${OPEN_ON}${scope}`, CLONE_PROJECT]
+              : [],
       },
     ]
     return scoped.filter((group) => group.items.length > 0)
@@ -73,7 +85,7 @@ function projectGroups(
     return [
       { value: 'none', items: [NO_PROJECT] },
       { value: 'recent', items: projects.map((p) => p.path) },
-      { value: 'open', items: [OPEN_PROJECT] },
+      { value: 'open', items: [OPEN_PROJECT, CLONE_PROJECT] },
     ]
   }
   const of = (hostId: string | null) =>
@@ -89,6 +101,7 @@ function projectGroups(
       value: 'open',
       items: [
         OPEN_PROJECT,
+        CLONE_PROJECT,
         ...hosts.filter((h) => h.connection.state === 'online').map((h) => `${OPEN_ON}${h.id}`),
       ],
     },
@@ -140,6 +153,7 @@ export function ProjectMenu({
     !hosts.some((h) => h.id === host && h.connection.state === 'online')
   const Trigger = chip ? ComboboxPrimitive.Trigger : ComboboxTrigger
   const [browsing, setBrowsing] = useState<{ hostId: string; open: boolean } | null>(null)
+  const [cloning, setCloning] = useState(false)
   const hostName = (hostId: string | null) =>
     hostId === null
       ? t('newSession.thisComputer')
@@ -154,11 +168,13 @@ export function ProjectMenu({
               ? 'newSession.openProjectHere'
               : 'newSession.openProject',
           )
-        : value.startsWith(OPEN_ON)
-          ? host === undefined
-            ? t('newSession.openProjectOn', { host: hostName(value.slice(OPEN_ON.length)) })
-            : t('newSession.openProject')
-          : (byPath.get(value)?.name ?? value)
+        : value === CLONE_PROJECT
+          ? t('newSession.cloneProject')
+          : value.startsWith(OPEN_ON)
+            ? host === undefined
+              ? t('newSession.openProjectOn', { host: hostName(value.slice(OPEN_ON.length)) })
+              : t('newSession.openProject')
+            : (byPath.get(value)?.name ?? value)
   const add = async () => {
     onError(null)
     try {
@@ -175,7 +191,10 @@ export function ProjectMenu({
       value={noProject ? NO_PROJECT : (project?.path ?? null)}
       onValueChange={(value: string | null) => {
         if (value === OPEN_PROJECT) void add()
-        else if (value?.startsWith(OPEN_ON)) {
+        else if (value === CLONE_PROJECT) {
+          onError(null)
+          setCloning(true)
+        } else if (value?.startsWith(OPEN_ON)) {
           onError(null)
           setBrowsing({ hostId: value.slice(OPEN_ON.length), open: true })
         } else if (value === NO_PROJECT) choose(null)
@@ -183,7 +202,8 @@ export function ProjectMenu({
       }}
       itemToStringLabel={label}
       filter={(value: string, query: string) => {
-        if (value === OPEN_PROJECT || value.startsWith(OPEN_ON)) return true
+        if (value === OPEN_PROJECT || value === CLONE_PROJECT || value.startsWith(OPEN_ON))
+          return true
         const item = byPath.get(value)
         const paths = item ? projectFolders(item).map(hostPath).join(' ') : ''
         return contains(
@@ -334,7 +354,10 @@ export function ProjectMenu({
                 <ComboboxCollection>
                   {(value: string) => (
                     <ComboboxItem key={value} value={value} className="pr-2">
-                      <Glyph icon={FolderOpenIcon} className="kettu-menu-mark" />
+                      <Glyph
+                        icon={value === CLONE_PROJECT ? Download04Icon : FolderOpenIcon}
+                        className="kettu-menu-mark"
+                      />
                       {label(value)}
                       {value === OPEN_PROJECT && (
                         <span className="ml-auto pl-4 text-xs text-muted-foreground tabular">
@@ -363,6 +386,15 @@ export function ProjectMenu({
         onOpenChange={(open) => setBrowsing((b) => (b ? { ...b, open } : b))}
         onOpened={(path) => {
           setBrowsing((b) => (b ? { ...b, open: false } : b))
+          choose(path)
+        }}
+      />
+      <CloneProjectDialog
+        open={cloning}
+        onOpenChange={setCloning}
+        targetHostId={host ?? null}
+        onCloned={(path) => {
+          setCloning(false)
           choose(path)
         }}
       />

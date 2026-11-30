@@ -1,7 +1,7 @@
 // What the branch popover leads with: how far the branch is on its way to a merge, and the one
 // step to take next. Pure, so the order of the steps is tested on its own.
 
-import type { GitStatus, GitTools, PullRequest } from '@shared/git'
+import { forgeCompareUrl, forgeOf, type GitStatus, type GitTools, type PullRequest } from '@shared/git'
 import { planSync, pullRequestHead, pushTargetOf, type SyncReason } from './sync'
 
 type Gh = GitTools['gh']['state'] | null
@@ -127,13 +127,16 @@ export function continueCommand(status: GitStatus): string | null {
   return status.operation ? CONTINUE_COMMAND[status.operation.kind] : null
 }
 
-/** GitHub's page for opening a pull request from the branch, or null when it is not on GitHub. */
+/** GitHub or Gitee page for opening a pull request from the branch, or null when unsupported. */
 export function compareUrl(status: GitStatus): string | null {
-  const github = status.remote?.github
+  const forge = forgeOf(status.remote)
   const head = pullRequestHead(status)
-  if (!github || head === null || status.defaultBranch === null) return null
+  if (!forge || head === null || status.defaultBranch === null) return null
   const branch = head.split(':').map(encodeURIComponent).join(':')
-  return `https://github.com/${github.owner}/${github.repo}/compare/${encodeURIComponent(status.defaultBranch)}...${branch}?expand=1`
+  if (forge.forge === 'gitee') {
+    return forgeCompareUrl(forge, status.defaultBranch, head)
+  }
+  return `https://github.com/${forge.owner}/${forge.repo}/compare/${encodeURIComponent(status.defaultBranch)}...${branch}?expand=1`
 }
 
 /** Files with changes in the working tree, conflicts included. */
@@ -336,8 +339,8 @@ function afterSync(status: GitStatus, pr: PullRequest | null, gh: Gh): NextStep 
     })
   }
 
-  const github = status.remote?.github
-  if (github && pullRequestHead(status) !== null && status.defaultBranch) {
+  const forge = forgeOf(status.remote)
+  if (forge && pullRequestHead(status) !== null && status.defaultBranch) {
     const values = { base: status.defaultBranch }
     if (gh === 'ready') {
       return next('createPr', 'primary', button('createPr'), button('openCompare'), { values })
@@ -457,7 +460,7 @@ export function nextStepOf(status: GitStatus, pr: PullRequest | null, gh: Gh): N
   if (upstream && upstream.ahead > 0) {
     const offerPr =
       !pr &&
-      !!status.remote?.github &&
+      !!forgeOf(status.remote) &&
       gh === 'ready' &&
       status.defaultBranch !== null &&
       head.branch !== status.defaultBranch

@@ -131,6 +131,7 @@
     "more": "更多",
     "copyBranch": "复制分支名",
     "openRepository": "在 GitHub 上打开仓库",
+    "openRepositoryOn": "在 {{provider}} 上打开仓库",
     "notRepoTitle": "不是 Git 仓库",
     "notRepoText": "在这个文件夹里初始化 Git 后，这里会显示它的更改、提交和 PR。",
     "stale": "刚才没能刷新，下面是上一次读到的状态。",
@@ -192,7 +193,7 @@
       "pushed": "已推送"
     },
     "pr": {
-      "notGitHub": "这个仓库的远程不在 GitHub 上，没有 PR 页面。",
+      "notGitHub": "这个仓库的远程不在 GitHub 或 Gitee 上，没有 PR 页面。",
       "checks": "检查",
       "checkState": {
         "passing": "通过",
@@ -220,11 +221,14 @@
     "copyId": "复制提交 ID",
     "copyMessage": "复制提交信息",
     "openOnGitHub": "在 GitHub 上打开",
+    "openOnProvider": "在 {{provider}} 上打开",
     "more": "还有 {{count}} 个"
   },
   "prPart": {
     "installGh": "安装 <cli>GitHub CLI</cli> 后即可查看和创建 PR。",
     "signInGh": "登录 GitHub CLI 后即可查看 PR：",
+    "signInGitee": "登录 Gitee 后即可查看或创建 Gitee PR、发布或克隆私有仓库。",
+    "configureGitee": "前往登录 Gitee",
     "copyCommand": "复制命令",
     "create": "创建 PR…",
     "blocked": {
@@ -307,16 +311,19 @@
       "action": "推送到 {{branch}}"
     },
     "publish": {
-      "title": "发布到 GitHub",
-      "description": "在 GitHub 上创建仓库，添加为 origin，并推送此分支。",
+      "title": "发布仓库",
+      "description": "创建远程仓库，添加为 origin，并推送此分支。",
+      "platform": "托管平台",
       "name": "仓库名称",
       "nameInvalid": "只能使用字母、数字、“.”、“-”和“_”，最多 100 个字符。",
       "visibility": "可见性",
       "private": "私有",
       "public": "公开",
-      "account": "仓库将创建在 GitHub 账号 {{account}} 下。",
+      "account": "仓库将创建在账号 {{account}} 下。",
       "ghMissing": "发布需要 <cli>GitHub CLI</cli>。请先安装，再运行 gh auth login 登录。",
       "ghSignedOut": "发布需要 GitHub CLI。请先登录：",
+      "signInGitee": "登录 Gitee",
+      "signingInGitee": "等待登录…",
       "action": "发布"
     },
     "createPr": {

@@ -5,12 +5,14 @@
 import {
   GITHUB_PULL_REQUEST_URL,
   isRepositoryName,
+  pullRequestReferenceOf,
   type ChangedFile,
   type PullRequest,
   type RepositoryVisibility,
 } from '@shared/git'
 import { t } from '../i18n'
 import { failureText, type Exec, type ExecResult } from './exec'
+import { sanitizeGiteeLog } from './gitee'
 
 export const SYNC_TIMEOUT_MS = 60_000
 export const PUBLISH_TIMEOUT_MS = 120_000
@@ -36,7 +38,7 @@ async function run(
   timeoutMs: number,
 ): Promise<string> {
   const result = await exec(file, args, { cwd, timeoutMs })
-  const log = logOf(result)
+  const log = sanitizeGiteeLog(logOf(result))
   if (result.failure === 'timeout') {
     const command = args.find((arg) => !arg.startsWith('-'))
     throw new Error(`${file} ${command} timed out after ${timeoutMs / 1000} s\n${log}`.trim())
@@ -46,8 +48,8 @@ async function run(
 }
 
 /** `git pull`, fast-forward only, so a branch that needs a merge fails instead. */
-export function pull(exec: Exec, cwd: string): Promise<string> {
-  return run(exec, cwd, 'git', ['pull', '--ff-only', '--no-rebase'], SYNC_TIMEOUT_MS)
+export function pull(exec: Exec, cwd: string, extraGitArgs: string[] = []): Promise<string> {
+  return run(exec, cwd, 'git', [...extraGitArgs, 'pull', '--ff-only', '--no-rebase'], SYNC_TIMEOUT_MS)
 }
 
 function checkRemoteName(remote: string): string {
@@ -87,12 +89,19 @@ export interface PushTo {
  * Pushes the local branch, not HEAD, to the branch the status named, so neither a checkout since
  * then nor `push.default` can send it somewhere else.
  */
-export function push(exec: Exec, cwd: string, branch: string, to: PushTo): Promise<string> {
+export function push(
+  exec: Exec,
+  cwd: string,
+  branch: string,
+  to: PushTo,
+  extraGitArgs: string[] = [],
+): Promise<string> {
   return run(
     exec,
     cwd,
     'git',
     [
+      ...extraGitArgs,
       'push',
       '--porcelain',
       ...(to.setUpstream ? ['--set-upstream'] : []),
@@ -276,20 +285,40 @@ export async function createPullRequest(
   return { url, log }
 }
 
-/** What a new pull request is known to be before gh can describe it. */
+/** Adds a newly created Gitee repository as `origin` and pushes the current branch. */
+export async function publishGiteeRemote(
+  exec: Exec,
+  root: string,
+  cloneUrl: string,
+  branch: string,
+  extraGitArgs: string[] = [],
+): Promise<string> {
+  const added = await run(exec, root, 'git', ['remote', 'add', 'origin', cloneUrl], SYNC_TIMEOUT_MS)
+  // Keep the newly added remote visible even if push fails so the user can retry push directly.
+  const pushed = await push(
+    exec,
+    root,
+    branch,
+    { remote: 'origin', branch, setUpstream: true },
+    extraGitArgs,
+  )
+  return [added, pushed].filter(Boolean).join('\n')
+}
+
+/** What a new pull request is known to be before the forge API can describe it. */
 export function createdPullRequest(
   url: string,
   head: string,
   draft: { title: string; base: string; draft: boolean },
   at: number,
 ): PullRequest {
-  const match = GITHUB_PULL_REQUEST_URL.exec(url)
-  if (!match) throw new Error(t('git.notPullRequestUrl', { url }))
+  const ref = pullRequestReferenceOf(url)
+  if (!ref) throw new Error(t('git.notPullRequestUrl', { url }))
   return {
     url,
-    owner: match[1]!,
-    repo: match[2]!,
-    number: Number(match[3]),
+    owner: ref.owner,
+    repo: ref.repo,
+    number: ref.number,
     title: draft.title,
     state: draft.draft ? 'draft' : 'open',
     head,

@@ -16,6 +16,7 @@
     "searchField": "搜索…",
     "projects": "项目",
     "openProject": "打开项目…",
+    "cloneProject": "克隆项目（GitHub / Gitee / 设备）…",
     "resize": "调整侧边栏宽度",
     "openSidebar": "打开侧边栏",
     "hidePage": "从侧边栏隐藏",
@@ -505,12 +506,14 @@
     "title": "活动",
     "waiting": "等你处理",
     "running": "运行中",
+    "completed": "已完成",
     "waitingCount_other": "{{count}} 个等你处理",
     "runningCount_other": "{{count}} 个运行中",
     "backgroundCount_other": "{{count}} 个后台运行",
+    "completedCount_other": "{{count}} 个已完成",
     "separator": " · ",
     "emptyTitle": "当前没有活跃会话",
-    "emptyBody": "运行中、等待回复或等待批准的会话会集中显示在这里。",
+    "emptyBody": "运行中、等待处理或已完成待查看的会话会保留在这里，点击查看后返回项目列表。",
     "backToProjects": "回到项目列表"
   },
   "hosts": {

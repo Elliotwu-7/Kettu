@@ -6,7 +6,11 @@ import { readBody } from './theme-catalog'
 
 const log = createLogger('avatars')
 
-const AVATAR_HOST = 'avatars.githubusercontent.com'
+const AVATAR_HOSTS: ReadonlySet<string> = new Set([
+  'avatars.githubusercontent.com',
+  'foruda.gitee.com',
+  'portrait.gitee.com',
+])
 // The card draws a 20 px avatar, so 64 px is sharp at 3x.
 const AVATAR_SIZE = '64'
 const MAX_BYTES = 100 * 1024
@@ -16,7 +20,7 @@ const TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/gi
 
 export type AvatarFetch = (url: string, init: RequestInit) => Promise<Response>
 
-/** What main fetches for an avatar URL, at 64 px; null when it is not on GitHub's avatar host. */
+/** What main fetches for an avatar URL, at 64 px; null when it is not on an allowed avatar host. */
 export function avatarRequestUrl(raw: string): string | null {
   let url: URL
   try {
@@ -24,10 +28,12 @@ export function avatarRequestUrl(raw: string): string | null {
   } catch {
     return null
   }
-  if (url.protocol !== 'https:' || url.host !== AVATAR_HOST || url.username || url.password) {
+  if (url.protocol !== 'https:' || !AVATAR_HOSTS.has(url.host) || url.username || url.password) {
     return null
   }
-  url.searchParams.set('s', AVATAR_SIZE)
+  if (url.host === 'avatars.githubusercontent.com') {
+    url.searchParams.set('s', AVATAR_SIZE)
+  }
   return url.href
 }
 

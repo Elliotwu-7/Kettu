@@ -131,6 +131,7 @@
     "more": "More",
     "copyBranch": "Copy branch name",
     "openRepository": "Open repository on GitHub",
+    "openRepositoryOn": "Open repository on {{provider}}",
     "notRepoTitle": "Not a Git repository",
     "notRepoText": "Initialize Git in this folder to see its changes, commits and pull request here.",
     "stale": "Couldn’t refresh just now. This is the last state Kettu read.",
@@ -192,7 +193,7 @@
       "pushed": "Pushed"
     },
     "pr": {
-      "notGitHub": "This repository’s remote isn’t on GitHub, so there is no pull request page.",
+      "notGitHub": "This repository’s remote isn’t on GitHub or Gitee, so there is no pull request page.",
       "checks": "Checks",
       "checkState": {
         "passing": "Passing",
@@ -221,11 +222,14 @@
     "copyId": "Copy commit id",
     "copyMessage": "Copy message",
     "openOnGitHub": "Open on GitHub",
+    "openOnProvider": "Open on {{provider}}",
     "more": "{{count}} more"
   },
   "prPart": {
     "installGh": "Install the <cli>GitHub CLI</cli> to see and create pull requests.",
     "signInGh": "Sign in to the GitHub CLI to see pull requests:",
+    "signInGitee": "Sign in to Gitee to view or create Gitee pull requests and publish repositories.",
+    "configureGitee": "Sign in to Gitee",
     "copyCommand": "Copy command",
     "create": "Create pull request…",
     "blocked": {
@@ -309,16 +313,19 @@
       "action": "Push to {{branch}}"
     },
     "publish": {
-      "title": "Publish to GitHub",
-      "description": "Creates a GitHub repository, adds it as origin and pushes this branch.",
+      "title": "Publish repository",
+      "description": "Creates a remote repository, adds it as origin and pushes this branch.",
+      "platform": "Platform",
       "name": "Repository name",
       "nameInvalid": "Use letters, digits, \".\", \"-\" and \"_\", up to 100 characters.",
       "visibility": "Visibility",
       "private": "Private",
       "public": "Public",
-      "account": "It goes to {{account}} on GitHub.",
+      "account": "It goes to {{account}}.",
       "ghMissing": "Publishing uses the <cli>GitHub CLI</cli>. Install it, then sign in with gh auth login.",
       "ghSignedOut": "Publishing uses the GitHub CLI. Sign in first:",
+      "signInGitee": "Sign in to Gitee",
+      "signingInGitee": "Signing in…",
       "action": "Publish"
     },
     "createPr": {

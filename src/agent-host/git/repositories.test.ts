@@ -59,6 +59,7 @@ describe('readRepositorySummary and createRepositorySummaries', () => {
       behind: 0,
       changed: 2,
       github: { owner: 'acme', repo: 'widgets' },
+      forge: { forge: 'github', owner: 'acme', repo: 'widgets' },
     })
 
     const failed = await readRepositorySummary(exec, plain)
@@ -119,6 +120,7 @@ describe('readRepositorySummary and createRepositorySummaries', () => {
       behind: 1,
       changed: 0,
       github: { owner: 'acme', repo: 'demo' },
+      forge: { forge: 'github', owner: 'acme', repo: 'demo' },
     })
     expect(maxInFlight).toBeLessThanOrEqual(4)
     expect(statusCalls).toBe(8)

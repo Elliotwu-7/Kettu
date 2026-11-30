@@ -6,6 +6,7 @@ import type {
   Issue,
   PullRequest,
   PullRequestStackLookup,
+  RemoteRepository,
   RepositoryReferenceSearchResult,
   RepositoryReferenceUnavailableReason,
   StackUnavailableReason,
@@ -294,6 +295,78 @@ export async function probeTools(exec: Exec, cwd: string): Promise<GitTools> {
     git,
     gh: { state: 'ready', version, account: parseGhAccount(`${auth.stdout}\n${auth.stderr}`) },
   }
+}
+
+/** Lists repositories accessible to the signed-in GitHub user via `gh repo list`. */
+export async function listGitHubRepositories(
+  exec: Exec,
+  cwd: string,
+  query?: string,
+): Promise<RemoteRepository[]> {
+  const result = await exec(
+    'gh',
+    [
+      'repo',
+      'list',
+      '--limit',
+      '100',
+      '--json',
+      'nameWithOwner,description,isPrivate,url,sshUrl,defaultBranchRef,updatedAt',
+    ],
+    { cwd, timeoutMs: GH_TIMEOUT_MS },
+  )
+  if (result.failure !== null || result.code !== 0) {
+    throw new Error(describeFailure(result))
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    throw new Error('gh returned unreadable repository JSON')
+  }
+  if (!Array.isArray(parsed)) return []
+  const needle = query?.trim().toLowerCase() ?? ''
+  const repos: RemoteRepository[] = []
+  for (const row of parsed) {
+    if (typeof row !== 'object' || row === null) continue
+    const item = row as Record<string, unknown>
+    const fullName = typeof item.nameWithOwner === 'string' ? item.nameWithOwner : ''
+    const [owner, repo] = fullName.includes('/') ? fullName.split('/') : []
+    if (!owner || !repo) continue
+    const description =
+      typeof item.description === 'string' && item.description.trim()
+        ? item.description.trim()
+        : null
+    if (
+      needle &&
+      !fullName.toLowerCase().includes(needle) &&
+      !(description?.toLowerCase().includes(needle) ?? false)
+    ) {
+      continue
+    }
+    const htmlUrl =
+      typeof item.url === 'string' && item.url ? item.url : `https://github.com/${owner}/${repo}`
+    const sshUrl = typeof item.sshUrl === 'string' && item.sshUrl ? item.sshUrl : null
+    const branchRef =
+      typeof item.defaultBranchRef === 'object' && item.defaultBranchRef !== null
+        ? (item.defaultBranchRef as { name?: unknown }).name
+        : null
+    const updatedMs = typeof item.updatedAt === 'string' ? Date.parse(item.updatedAt) : Number.NaN
+    repos.push({
+      forge: 'github',
+      owner,
+      repo,
+      fullName,
+      description,
+      private: item.isPrivate === true,
+      cloneUrl: `${htmlUrl}.git`,
+      sshUrl,
+      htmlUrl,
+      defaultBranch: typeof branchRef === 'string' && branchRef ? branchRef : null,
+      updatedAt: Number.isFinite(updatedMs) ? updatedMs : null,
+    })
+  }
+  return repos
 }
 
 /** Reads and classifies `--log-failed` for a failing check run URL; degrades gracefully when unavailable. */

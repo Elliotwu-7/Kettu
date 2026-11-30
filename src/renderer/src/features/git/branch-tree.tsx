@@ -6,7 +6,7 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { CommitSummary, GitStatus } from '@shared/git'
+import { forgeCommitUrl, forgeLabel, forgeOf, type CommitSummary, type GitStatus } from '@shared/git'
 import { Button } from '@renderer/components/ui/button'
 import {
   ContextMenu,
@@ -26,7 +26,7 @@ import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMod } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { ghStateOf, useGitStore } from '@renderer/stores/git'
+import { forgeToolStateOf, useGitStore } from '@renderer/stores/git'
 import { CopyButton } from './copy-button'
 import { disclosureKeys } from './popover-keys'
 import { ChangeRow, Count, ErrorRow, LineCounts, LoadingRows, PartHead, ROW } from './rows'
@@ -107,7 +107,7 @@ export function TreeLine({
  */
 export function BranchTree({ status, onClose }: { status: GitStatus; onClose: () => void }) {
   const { t } = useTranslation('git')
-  const gh = useGitStore((s) => ghStateOf(s, hostOfPath(status.projectPath)))
+  const gh = useGitStore((s) => forgeToolStateOf(s, hostOfPath(status.projectPath), status))
   const running = useGitStore((s) => s.running[status.projectPath] ?? null)
   const cards = useCommitCards()
   const [all, setAll] = useState(false)
@@ -341,7 +341,7 @@ export function CommitRow({
   const open = cards.open.has(commit.oid)
   const toggle = cards.toggle(commit.oid)
   const details = useCommit(status.projectPath, commit.oid, open || pane)
-  const github = status.remote?.github
+  const forge = forgeOf(status.remote)
   const copy = (text: string) => void navigator.clipboard.writeText(text)
   const copyId = (): void => {
     copy(commit.oid)
@@ -451,22 +451,22 @@ export function CommitRow({
             <Glyph icon={Copy01Icon} />
             {t('timeline.copyMessage')}
           </ContextMenuItem>
-          {github && commit.pushed && (
+          {forge && commit.pushed && (
             <>
               <ContextMenuSeparator />
               <ContextMenuItem
                 render={
                   <a
-                    {...sessionLinkProps(
-                      `https://github.com/${github.owner}/${github.repo}/commit/${commit.oid}`,
-                      sessionId,
-                      { onOpen: onOpened },
-                    )}
+                    {...sessionLinkProps(forgeCommitUrl(forge, commit.oid), sessionId, {
+                      onOpen: onOpened,
+                    })}
                   />
                 }
               >
                 <Glyph icon={LinkSquare02Icon} />
-                {t('timeline.openOnGitHub')}
+                {forge.forge === 'gitee'
+                  ? t('timeline.openOnProvider', { provider: forgeLabel(forge.forge) })
+                  : t('timeline.openOnGitHub')}
               </ContextMenuItem>
             </>
           )}

@@ -1,9 +1,45 @@
 import { useState } from 'react'
-import { FolderAddIcon } from '@hugeicons/core-free-icons'
+import { Download04Icon, FolderAddIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { newSession, openProjectDialog } from '@renderer/app/actions'
+import { CloneProjectDialog } from '@renderer/features/session/new-session/clone-project-dialog'
 import { HostFolderDialog } from '@renderer/features/session/new-session/host-folder-dialog'
 import { Glyph } from '@renderer/features/shell/glyph'
+
+/**
+ * Clone a repository from GitHub, Gitee, or another paired device directly into this host
+ * and open it in a new session.
+ */
+export function CloneProjectButton({ hostId = null }: { hostId?: string | null }) {
+  const { t } = useTranslation('sidebar')
+  const [open, setOpen] = useState<boolean | null>(null)
+  const label = t('nav.cloneProject')
+  return (
+    <>
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={label}
+        title={label}
+        onClick={() => setOpen(true)}
+        className="ui-as-chat-row__tool kettu-clone-project"
+      >
+        <Glyph icon={Download04Icon} size={15} />
+      </button>
+      {open !== null && (
+        <CloneProjectDialog
+          open={open}
+          onOpenChange={setOpen}
+          targetHostId={hostId}
+          onCloned={(path) => {
+            setOpen(false)
+            newSession(path)
+          }}
+        />
+      )}
+    </>
+  )
+}
 
 /**
  * Open project at the end of a group's title: this computer's asks for a folder in the system's

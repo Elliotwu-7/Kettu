@@ -12,7 +12,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import { Trans, useTranslation } from 'react-i18next'
-import type { CheckRun, GitStatus, GitTools, PullRequest } from '@shared/git'
+import { forgeOf, type CheckRun, type GitStatus, type GitTools, type PullRequest } from '@shared/git'
 import { Button, buttonVariants } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Spinner } from '@renderer/components/ui/spinner'
@@ -21,6 +21,7 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { longAgo, shortDuration } from '@renderer/lib/format'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { openSettings } from '@renderer/stores/view'
 import { CopyButton } from '../copy-button'
 import { handOffText } from '../hand-off'
 import { readyToMerge, waitingVariant } from '../next-step'
@@ -49,7 +50,8 @@ export function PullRequestPage({
   onHandOff: (text: string) => void
 }) {
   const { t } = useTranslation('git')
-  if (!status.remote?.github) {
+  const forge = forgeOf(status.remote)
+  if (!forge) {
     return (
       <div className={PAGE_PAD}>
         <Note icon={Alert02Icon}>{t('pane.pr.notGitHub')}</Note>
@@ -58,6 +60,26 @@ export function PullRequestPage({
   }
   if (pr) return <PullRequestView status={status} pr={pr} onHandOff={onHandOff} />
   if (gh === null) return <Loading />
+  if (forge.forge === 'gitee') {
+    if (gh !== 'ready') {
+      return (
+        <div className={PAGE_PAD}>
+          <Note
+            icon={Alert02Icon}
+            tone="warn"
+            actions={
+              <Button variant="outline" size="xs" onClick={() => openSettings('git')}>
+                {t('prPart.configureGitee')}
+              </Button>
+            }
+          >
+            {t('prPart.signInGitee')}
+          </Note>
+        </div>
+      )
+    }
+    return <CreatePullRequest status={status} panel={panel} />
+  }
   if (gh === 'not-installed') {
     return (
       <div className={PAGE_PAD}>

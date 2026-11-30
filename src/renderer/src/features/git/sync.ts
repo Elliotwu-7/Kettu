@@ -1,7 +1,7 @@
 // What the branch popover's Pull and Push buttons offer for a repository's state, and how a
 // failed operation is said in the user's terms. Pure, so the rules are tested on their own.
 
-import type { GitStatus, GitTools, PushTarget } from '@shared/git'
+import { forgeOf, type GitStatus, type GitTools, type PushTarget } from '@shared/git'
 import { hostPath } from '@renderer/lib/host-paths'
 
 export type OperationKind = 'fetch' | 'pull' | 'push' | 'publishBranch' | 'publishRepo'
@@ -166,16 +166,19 @@ export function commandOf(status: GitStatus, kind: OperationKind): string {
 }
 
 /**
- * The pull request's head as gh and GitHub name it, `owner:branch` from a fork, or null when the
- * branch is not on GitHub yet or is the base itself.
+ * The pull request's head as GitHub/Gitee name it, `owner:branch` from a fork, or null when the
+ * branch is not on a supported forge yet or is the base itself.
  */
 export function pullRequestHead(status: GitStatus): string | null {
-  const base = status.remote?.github
+  const base = forgeOf(status.remote)
   const target = pushTargetOf(status)
-  if (!base || !target || target.setUpstream || !target.github) return null
-  const sameRepo = target.github.owner === base.owner && target.github.repo === base.repo
+  const targetForge = target ? forgeOf(target) : null
+  if (!base || !target || target.setUpstream || !targetForge || targetForge.forge !== base.forge) {
+    return null
+  }
+  const sameRepo = targetForge.owner === base.owner && targetForge.repo === base.repo
   if (sameRepo && target.branch === status.defaultBranch) return null
-  return sameRepo ? target.branch : `${target.github.owner}:${target.branch}`
+  return sameRepo ? target.branch : `${targetForge.owner}:${target.branch}`
 }
 
 export type FailureKind =

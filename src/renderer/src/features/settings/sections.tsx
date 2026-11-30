@@ -71,7 +71,8 @@ import { harnessReason, shortLabel } from '@renderer/features/agents/harness-pro
 import { splitChoiceName } from '@renderer/features/session/composer/model-list'
 import { forgetSite } from '@renderer/features/session/link-open'
 import { terminalFontStack } from '@renderer/features/terminal/font-stack'
-import { errorMessage } from '@renderer/lib/host'
+import { errorMessage, hostAt } from '@renderer/lib/host'
+import { receiveGitTools } from '@renderer/stores/git'
 import { systemLocale } from '@renderer/lib/i18n'
 import { basename } from '@renderer/lib/format'
 import { formatShortcut, hostPlatform, isMac, isWeb, isWindows } from '@renderer/lib/platform'
@@ -1041,6 +1042,172 @@ export function GhTool() {
       </span>
       <Pill tone="success">{t('git.gh.ready')}</Pill>
     </>
+  )
+}
+
+export function GiteeTool() {
+  const { t } = useTranslation('settings')
+  const { hostId, useGitStore } = useHostScope()
+  const tools = useGitStore((s) => s.tools)
+  const [manualMode, setManualMode] = useState(false)
+  const [token, setToken] = useState('')
+  const [signingIn, setSigningIn] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  if (!tools) return <ToolsPending />
+  const gitee = tools.gitee ?? { state: 'not-configured' as const, account: null }
+  const ready = gitee.state === 'ready'
+  const busy = signingIn || saving
+
+  const directSignIn = async (switchAccount = false): Promise<void> => {
+    if (busy || isWeb) return
+    setSigningIn(true)
+    setError(null)
+    try {
+      if (switchAccount) {
+        await window.kettu.gitee.signOut().catch(() => {})
+      }
+      const res = await window.kettu.gitee.signIn()
+      if (!res.ok) {
+        if (!res.cancelled && res.error) setError(res.error)
+        return
+      }
+      const next = await hostAt(hostId, 'git.setGiteeToken', { token: res.token })
+      receiveGitTools(hostId, next)
+      setManualMode(false)
+      setToken('')
+      toast(t('git.gitee.signedInToast', { account: res.login }), undefined, { tone: 'success' })
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setSigningIn(false)
+    }
+  }
+
+  const save = async (): Promise<void> => {
+    const trimmed = token.trim()
+    if (!trimmed || busy) return
+    setSaving(true)
+    setError(null)
+    try {
+      const next = await hostAt(hostId, 'git.setGiteeToken', { token: trimmed })
+      receiveGitTools(hostId, next)
+      setToken('')
+      setManualMode(false)
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const clear = async (): Promise<void> => {
+    if (busy) return
+    setSaving(true)
+    setError(null)
+    try {
+      const next = await hostAt(hostId, 'git.clearGiteeToken', undefined)
+      if (!isWeb) await window.kettu.gitee.signOut().catch(() => {})
+      receiveGitTools(hostId, next)
+      setToken('')
+      setManualMode(false)
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (ready && !manualMode) {
+    const [before = '', after = ''] = gitee.account
+      ? t('git.gitee.signedInAs', { account: SLOT }).split(SLOT)
+      : [t('git.gitee.signedIn')]
+    return (
+      <>
+        <ControlError error={error} />
+        <span className="k-value">
+          {before}
+          {gitee.account && <Masked>{gitee.account}</Masked>}
+          {after}
+        </span>
+        <Pill tone="success">{t('git.gitee.ready')}</Pill>
+        {!isWeb ? (
+          <SetButton loading={signingIn} disabled={busy} onClick={() => void directSignIn(true)}>
+            {t('git.gitee.switchAccount')}
+          </SetButton>
+        ) : (
+          <SetButton disabled={busy} onClick={() => setManualMode(true)}>
+            {t('git.gitee.change')}
+          </SetButton>
+        )}
+        <SetButton variant="ghost" disabled={busy} onClick={() => void clear()}>
+          {t('git.gitee.signOut')}
+        </SetButton>
+      </>
+    )
+  }
+
+  if (!isWeb && !manualMode) {
+    return (
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <ControlError
+          error={error ?? (gitee.state === 'invalid' ? (gitee.error ?? t('git.gitee.invalid')) : null)}
+        />
+        <SetButton loading={signingIn} disabled={busy} onClick={() => void directSignIn(false)}>
+          {signingIn ? t('git.gitee.signingIn') : t('git.gitee.signIn')}
+        </SetButton>
+        <SetButton variant="ghost" disabled={busy} onClick={() => setManualMode(true)}>
+          {t('git.gitee.useToken')}
+        </SetButton>
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      <ControlError
+        error={error ?? (gitee.state === 'invalid' ? (gitee.error ?? t('git.gitee.invalid')) : null)}
+      />
+      <SetInput
+        type="password"
+        value={token}
+        placeholder={t('git.gitee.placeholder')}
+        aria-label={t('git.gitee.name')}
+        onChange={(e) => setToken(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            void save()
+          }
+        }}
+        className="w-52"
+      />
+      <SetButton disabled={!token.trim() || busy} onClick={() => void save()}>
+        {saving ? t('git.gitee.saving') : t('git.gitee.save')}
+      </SetButton>
+      {(!isWeb || ready) && (
+        <SetButton
+          variant="ghost"
+          disabled={busy}
+          onClick={() => {
+            setManualMode(false)
+            setToken('')
+            setError(null)
+          }}
+        >
+          {t('git.gitee.cancel')}
+        </SetButton>
+      )}
+      <a
+        href="https://gitee.com/profile/personal_access_tokens"
+        target="_blank"
+        rel="noreferrer"
+        className="k-link"
+      >
+        {t('git.gitee.createToken')}
+      </a>
+    </div>
   )
 }
 

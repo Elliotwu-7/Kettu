@@ -7,7 +7,7 @@ import { Count, PartHead } from '../rows'
 import { pushNow, runStep } from '../steps'
 import { planSync, pushTargetOf, PUSH_LABEL, PUSHING } from '../sync'
 import { hostOfPath } from '@renderer/lib/host-paths'
-import { ghStateOf, useGitStore } from '@renderer/stores/git'
+import { forgeToolStateOf, useGitStore } from '@renderer/stores/git'
 import { ActionBtn } from './pane-ui'
 
 /** The branch's commits as a tree: those only this computer has, the push line, the pushed ones. */
@@ -20,7 +20,7 @@ export function CommitsPage({
 }) {
   const { t } = useTranslation('git')
   const { projectPath, upstream, defaultBranch, head, commits } = status
-  const gh = useGitStore((s) => ghStateOf(s, hostOfPath(projectPath)))
+  const gh = useGitStore((s) => forgeToolStateOf(s, hostOfPath(projectPath), status))
   const running = useGitStore((s) => s.running[projectPath] ?? null)
   const cards = useCommitCards()
   const behind = upstream?.behind ?? 0

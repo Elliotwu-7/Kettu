@@ -78,6 +78,7 @@ export const SessionRow = memo(function SessionRow({
   tabStopId,
   showHost = false,
   context,
+  onOpen,
   indent = false,
   branch,
 }: {
@@ -88,6 +89,8 @@ export const SessionRow = memo(function SessionRow({
   showHost?: boolean
   /** Secondary context line under the title (such as project and host in the Activity view). */
   context?: string
+  /** Optional callback invoked when the row is clicked to open the session (not multi-selected). */
+  onOpen?: () => void
   /** In a project's folder, so the row lines up with the folder's name. */
   indent?: boolean
   /** A sub-session's place under its parent, which the tree line follows. */
@@ -291,7 +294,11 @@ export const SessionRow = memo(function SessionRow({
       aria-current={current ? 'page' : undefined}
       aria-expanded={hasChildren ? expanded : undefined}
       data-multi-selected={marked ? '' : undefined}
-      onClick={(event) => pick(event) || openSession(summary.id, summary.projectPath)}
+      onClick={(event) => {
+        if (pick(event)) return
+        onOpen?.()
+        openSession(summary.id, summary.projectPath)
+      }}
       onDoubleClick={rename.start}
       onKeyDown={(event) => {
         if (event.key === 'Escape') {

@@ -178,12 +178,15 @@ vi.mock('./session-row', () => ({
     node,
     tabStopId,
     context,
+    onOpen: onOpenProp,
   }: {
     node: { summary: SessionSummary }
     tabStopId: string | null
     context?: string
+    onOpen?: () => void
   }) => {
     const onOpen = () => {
+      onOpenProp?.()
       openSession(node.summary.id, node.summary.projectPath)
     }
     recordedRows.push({
@@ -221,6 +224,7 @@ import { useSessionsStore } from '@renderer/stores/sessions'
 import { openSession, setSidebarView, showSearch, useViewStore } from '@renderer/stores/view'
 import { SidebarList } from './app-sidebar'
 import { SidebarHeadActions } from './sidebar-head-actions'
+import { useActivityDismissStore } from './use-activity-sessions'
 
 function fakeProject(path: string, name: string): Project {
   return { path, name, missing: false, lastOpenedAt: 1, pinnedAt: null, archivedAt: null }
@@ -260,6 +264,7 @@ beforeEach(() => {
   recordedButtons.length = 0
   recordedRows.length = 0
   useSessionsStore.setState({ byId: {}, loaded: true, error: null })
+  useActivityDismissStore.setState({ dismissed: {} })
   useProjectsStore.setState({ projects: [], noProjects: {}, loaded: true, error: null })
   useHostsStore.setState({ status: null, kept: [] })
   useViewStore.setState({
@@ -383,6 +388,40 @@ describe('SidebarList Activity view rendering and interactions (#2563)', () => {
     expect(useViewStore.getState().main).toEqual({ kind: 'session', sessionId: 'run' })
     // Activity view stays active until the user toggles back to projects.
     expect(useViewStore.getState().sidebarView).toBe('activity')
+  })
+
+  it('keeps completed sessions in Activity and dismisses them once clicked', () => {
+    useProjectsStore.setState({
+      projects: [fakeProject('/work/kettu', 'Kettu')],
+      loaded: true,
+    })
+    useSessionsStore.setState({
+      byId: {
+        done: fakeSession('done', {
+          title: 'Finished task',
+          projectPath: '/work/kettu',
+          status: 'ready',
+          attention: 'unread',
+          updatedAt: 500,
+        }),
+      },
+      loaded: true,
+    })
+    setSidebarView('activity')
+
+    const html = renderToStaticMarkup(createElement(SidebarList))
+    expect(html).toContain('Completed')
+    expect(html).toContain('Finished task')
+    expect(recordedRows.map((r) => r.sessionId)).toEqual(['done'])
+
+    // Clicking opens the session and removes it from Activity.
+    recordedRows[0]!.onOpen()
+    expect(useViewStore.getState().main).toEqual({ kind: 'session', sessionId: 'done' })
+
+    recordedRows.length = 0
+    const afterHtml = renderToStaticMarkup(createElement(SidebarList))
+    expect(afterHtml).toContain('data-activity-empty=""')
+    expect(recordedRows).toHaveLength(0)
   })
 
   it('renders an empty state with a Back to projects action when no sessions are active', () => {

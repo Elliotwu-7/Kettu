@@ -6,7 +6,7 @@ import { mapLimit } from '../map-limit'
 import { GIT_TIMEOUT_MS, type Exec, type ExecResult } from './exec'
 import {
   parseConfigEntries,
-  parseGithubRemote,
+  parseForgeRemote,
   parsePorcelainEntries,
   parsePorcelainStatus,
   pickRemote,
@@ -60,13 +60,15 @@ export async function readRepositorySummary(exec: Exec, root: string): Promise<G
     config && config.failure === null && config.code === 0
       ? pickRemote(parseConfigEntries(config.stdout), branch)
       : null
+  const forge = remote ? parseForgeRemote(remote.url) : null
   return {
     branch,
     upstream: published ? parsed.upstream : null,
     ahead: published ? (parsed.ahead ?? 0) : 0,
     behind: published ? parsed.behind : 0,
     changed: entries.paths.length + entries.untrackedPaths.length + entries.folders.length,
-    github: remote ? parseGithubRemote(remote.url) : null,
+    github: forge?.forge === 'github' ? { owner: forge.owner, repo: forge.repo } : null,
+    forge,
     ...(unborn ? { unborn: true as const } : {}),
   }
 }

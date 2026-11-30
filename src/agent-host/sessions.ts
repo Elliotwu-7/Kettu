@@ -298,8 +298,9 @@ import { roleBlock } from './roles/format'
 import type { FoundRole } from './roles/service'
 import { logText } from './localized-error'
 import {
-  GITHUB_PULL_REQUEST_URL,
   githubReferenceOf,
+  isPullRequestUrl,
+  pullRequestReferenceOf,
   type SessionWorktree,
   type WorktreeFailure,
   type WorktreeKeptRepository,
@@ -1727,10 +1728,11 @@ const CONNECTED: ReadonlySet<SessionStatus> = new Set([
 type FinishedTool = ToolEntry & { status: 'completed' | 'failed' }
 
 function githubReferenceKey(url: string): string | null {
-  const ref = githubReferenceOf(url)
+  const ref = githubReferenceOf(url) ?? pullRequestReferenceOf(url)
   if (!ref) return null
   const scope = ref.kind === 'stack' ? 'stack:' : ''
-  return `${scope}${ref.owner}/${ref.repo}#${ref.number}`.toLowerCase()
+  const forgePrefix = 'forge' in ref && ref.forge === 'gitee' ? 'gitee:' : ''
+  return `${forgePrefix}${scope}${ref.owner}/${ref.repo}#${ref.number}`.toLowerCase()
 }
 
 function dismissedReferenceKeys(record: Pick<SessionRecord, 'dismissedReferences'>): Set<string> {
@@ -1752,8 +1754,8 @@ function sessionPullRequests(
   const urls = [...(record.pullRequests ?? [])].reverse()
   if (branchUrl && !urls.includes(branchUrl)) urls.push(branchUrl)
   return urls.flatMap((url) => {
-    const ref = githubReferenceOf(url)
-    if (ref?.kind !== 'pull') return []
+    const ref = pullRequestReferenceOf(url)
+    if (!ref) return []
     const key = githubReferenceKey(url)
     if (key && dismissed.has(key)) return []
     const known = git?.knownPullRequest(url) ?? null
@@ -17308,6 +17310,136 @@ export class SessionManager {
     return latestTurnReply(stored.entries.map((item) => item.entry))
   }
 
+  /** Read-only snapshot of a session's user/assistant turns without spawning its agent. */
+  async readConversationMessages(
+    sessionId: string,
+    limit = 16,
+  ): Promise<{
+    session: SessionSummary
+    messages: { role: 'user' | 'assistant'; text: string; runId: string; at: number | null }[]
+    itemCount: number
+    turnCount: number
+  } | null> {
+    const live = this.live.get(sessionId)
+    const record = live?.record ?? this.records.get(sessionId)
+    if (!record) return null
+    let entries: readonly ThreadEntry[] = []
+    if (live) {
+      this.flushPatches(live)
+      entries = threadEntries(live.thread)
+    } else {
+      const stored = await this.readThread(record)
+      if (stored) entries = stored.entries.map((item) => item.entry)
+    }
+    const all: { role: 'user' | 'assistant'; text: string; runId: string; at: number | null }[] = []
+    let turnOrd = 0
+    for (const entry of entries) {
+      if (entry.kind === 'user') {
+        if (entry.approval) continue
+        turnOrd += 1
+        const text = entry.content
+          .map((part) => (part.type === 'text' ? part.text : ''))
+          .filter((part) => part.length > 0)
+          .join('\n')
+          .trim()
+        if (text) {
+          all.push({
+            role: 'user',
+            text,
+            runId: `${sessionId}:ordinal:${turnOrd}`,
+            at: entry.at ?? null,
+          })
+        }
+        continue
+      }
+      if (entry.kind === 'agent') {
+        const text = entry.markdown.trim()
+        if (text) {
+          all.push({
+            role: 'assistant',
+            text,
+            runId: `${sessionId}:ordinal:${Math.max(1, turnOrd)}`,
+            at: entry.at ?? null,
+          })
+        }
+      }
+    }
+    const capped = limit > 0 ? all.slice(-limit) : all
+    return {
+      session: this.summary(sessionId),
+      messages: capped,
+      itemCount: all.length,
+      turnCount: turnOrd,
+    }
+  }
+
+  /** Starts a real session from the local loopback control API with explicit model/mode options. */
+  async startLocalSession(params: {
+    projectPath: string | null
+    agentId: AgentId
+    model?: string
+    mode?: string
+    title?: string
+    prompt: string
+  }): Promise<{ session: SessionSummary; runId: string }> {
+    const options: Record<string, string | boolean> = {}
+    if (params.model) options.model = params.model
+    const optionId = modeOptionId(params.agentId)
+    if (optionId !== null) {
+      const harness = harnessOf(params.agentId)
+      const requested = params.mode ?? 'full-access'
+      if (requested === 'full-access') {
+        if (harness === 'antigravity') options[optionId] = 'dangerously-skip-permissions'
+        else if (harness === 'claude-code') options[optionId] = 'bypassPermissions'
+        else if (harness === 'codex') options[optionId] = 'agent-full-access'
+        else if (harness === 'deepseek') options[optionId] = 'auto'
+      } else if (requested === 'read-only') {
+        options[optionId] = harness === 'codex' ? 'read-only' : 'default'
+      } else {
+        options[optionId] = requested
+      }
+    }
+    const summary = await this.create({
+      agentId: params.agentId,
+      projectPath: params.projectPath,
+      options,
+      prompt: [{ type: 'text', text: params.prompt }],
+      ...(params.title === undefined ? {} : { title: params.title }),
+    })
+    return { session: summary, runId: `${summary.id}:ordinal:1` }
+  }
+
+  /** Sends or queues a follow-up prompt from the local loopback control API. */
+  async sendLocalMessage(
+    sessionId: string,
+    text: string,
+    now = false,
+  ): Promise<{
+    sessionId: string
+    delivered: 'sent' | 'queued' | 'steered' | 'interrupted'
+    runId: string
+    reason?: string
+  }> {
+    const before = await this.readConversationMessages(sessionId, 1)
+    if (!before) throw notFound(t('session.notFound'))
+    const result = await this.sendFromTool(sessionId, text, undefined, now)
+    const after = await this.readConversationMessages(sessionId, 1)
+    const afterTurns = after?.turnCount ?? before.turnCount
+    let ordinal = afterTurns
+    if (result.delivered === 'queued') {
+      const pendingCount = this.pendingInterSessionOf(sessionId).length
+      ordinal = Math.max(before.turnCount + 1, afterTurns + pendingCount)
+    } else if (ordinal <= before.turnCount) {
+      ordinal = before.turnCount + 1
+    }
+    return {
+      sessionId,
+      delivered: result.delivered,
+      runId: `${sessionId}:ordinal:${ordinal}`,
+      ...(result.reason ? { reason: result.reason } : {}),
+    }
+  }
+
   /** A session's agent's display name, for the notice an archive leaves. */
   agentName(sessionId: string): string {
     const record = this.live.get(sessionId)?.record ?? this.records.get(sessionId)
@@ -19732,7 +19864,7 @@ export class SessionManager {
       drafts.map((draft) => gitPatch(live.thread, draft, () => this.nextId(live, 'g'))),
     )
     const opened = drafts.flatMap((draft) =>
-      draft.event === 'pull_request' && GITHUB_PULL_REQUEST_URL.test(draft.url) ? [draft.url] : [],
+      draft.event === 'pull_request' && isPullRequestUrl(draft.url) ? [draft.url] : [],
     )
     const dismissed = dismissedReferenceKeys(live.record)
     const known = live.record.pullRequests ?? []

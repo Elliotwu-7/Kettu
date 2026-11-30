@@ -4,11 +4,14 @@ import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
 import type { AutoFixContext } from '@shared/autofix'
 import {
+  forgeOf,
+  GITEE_PULL_REQUEST_URL,
   GITHUB_ISSUE_URL,
   GITHUB_LOGIN,
   GITHUB_PULL_REQUEST_URL,
   GITHUB_STACK_URL,
   githubReferenceOf,
+  isPullRequestUrl,
   isRepositoryName,
   type ChangedFile,
   type GitOperation,
@@ -44,6 +47,7 @@ import {
   fetchFailedRunLog,
   fetchPullRequestReviewContext,
   listBranchPullRequests,
+  listGitHubRepositories,
   probeTools,
   searchRepositoryReferences,
   viewAvatarUrl,
@@ -54,11 +58,28 @@ import {
 } from './gh'
 import { nextPollDelayMs } from './github'
 import {
+  clearGiteeAuth,
+  createGiteePullRequest,
+  createGiteeRepository,
+  giteeGitAuthArgs,
+  listGiteePullRequests,
+  listGiteeRepositories,
+  probeGiteeTool,
+  readGiteeAuth,
+  sanitizeGiteeLog,
+  saveGiteeAuth,
+  verifyGiteeToken,
+  viewGiteePullRequestByUrl,
+  type GiteeAuthInfo,
+} from './gitee'
+import { cloneRepository, createProjectTransferManager } from './clone-transfer'
+import {
   commitFiles,
   createdPullRequest,
   createPullRequest,
   discardFiles,
   logOf,
+  publishGiteeRemote,
   publishRepository,
   pull,
   push,
@@ -201,6 +222,8 @@ export function createGitService(
   const runner = options.exec ? { exec: options.exec, killAll() {} } : createExec(() => env)
   const exec = runner.exec
   const log = deps.log
+  const stateDir = deps.stateDir
+  const transfers = createProjectTransferManager(exec)
   const reportListenerError = (error: unknown): void =>
     log('error', `A git service listener threw: ${messageOf(error)}`)
 
@@ -232,7 +255,7 @@ export function createGitService(
   const references = createReferenceWatcher({
     now,
     cached(url) {
-      if (GITHUB_PULL_REQUEST_URL.test(url)) {
+      if (isPullRequestUrl(url)) {
         const entry = pullRequestCache.get(url)
         return (
           entry && {
@@ -263,7 +286,7 @@ export function createGitService(
       }
     },
     read: (url, fresh = false) =>
-      GITHUB_PULL_REQUEST_URL.test(url)
+      isPullRequestUrl(url)
         ? api.pullRequest(url, fresh)
         : GITHUB_STACK_URL.test(url)
           ? api.stack(url, fresh)
@@ -274,6 +297,7 @@ export function createGitService(
   let backgroundFetching = false
   let toolsPromise: Promise<GitTools> | null = null
   let currentTools: GitTools | null = null
+  let giteeAuth: GiteeAuthInfo | null = null
 
   const changed = createEmitter<[GitStatus]>(reportListenerError)
   const pullRequestChanged = createEmitter<[string, PullRequest | null]>(reportListenerError)
@@ -308,12 +332,14 @@ export function createGitService(
   }
 
   function syncWatchedPullRequestStates(nextPr: PullRequest): void {
+    const nextForge = GITEE_PULL_REQUEST_URL.test(nextPr.url) ? 'gitee' : 'github'
     for (const state of uniqueStates()) {
-      const github = state.status?.remote?.github ?? null
+      const repo = forgeOf(state.status?.remote)
       const sameRepo =
-        github !== null &&
-        github.owner.toLowerCase() === nextPr.owner.toLowerCase() &&
-        github.repo.toLowerCase() === nextPr.repo.toLowerCase()
+        repo !== null &&
+        repo.forge === nextForge &&
+        repo.owner.toLowerCase() === nextPr.owner.toLowerCase() &&
+        repo.repo.toLowerCase() === nextPr.repo.toLowerCase()
       const exactMatch = state.pullRequest?.value?.url === nextPr.url
       const currentLive =
         state.pullRequest?.value != null && isLivePullRequest(state.pullRequest.value)
@@ -574,9 +600,24 @@ export function createGitService(
 
   // Tools
 
+  async function probeAllTools(): Promise<GitTools> {
+    const [base, gitee] = await Promise.all([
+      probeTools(exec, homedir()),
+      probeGiteeTool(stateDir, env),
+    ])
+    giteeAuth = gitee.auth
+    return { ...base, gitee: gitee.status }
+  }
+
+  async function currentGiteeAuth(): Promise<GiteeAuthInfo | null> {
+    if (giteeAuth) return giteeAuth
+    giteeAuth = await readGiteeAuth(stateDir, env)
+    return giteeAuth
+  }
+
   function getTools(): Promise<GitTools> {
     if (toolsPromise) return toolsPromise
-    const probe = probeTools(exec, homedir()).then((tools) => {
+    const probe = probeAllTools().then((tools) => {
       // A probe outdated by a new environment while it ran keeps out of the newer one's way.
       if (toolsPromise === probe) currentTools = tools
       return tools
@@ -736,14 +777,14 @@ export function createGitService(
     next: GitStatus,
   ): void {
     const branchChanged = previous !== null && previous.head.branch !== next.head.branch
-    const githubChanged =
-      previous !== null && !sameJson(previous.remote?.github ?? null, next.remote?.github ?? null)
-    if (branchChanged || githubChanged) resetPullRequest(state)
+    const forgeChanged =
+      previous !== null && !sameJson(forgeOf(previous.remote), forgeOf(next.remote))
+    if (branchChanged || forgeChanged) resetPullRequest(state)
     const pushed =
       previous?.upstream != null &&
       next.upstream?.name === previous.upstream.name &&
       next.upstream.ahead < previous.upstream.ahead
-    if (previous === null || branchChanged || githubChanged || pushed) {
+    if (previous === null || branchChanged || forgeChanged || pushed) {
       background(requestPoll(state, true))
     }
   }
@@ -758,34 +799,54 @@ export function createGitService(
   async function runPoll(state: ProjectState): Promise<void> {
     state.lastPollAt = now()
     const status = state.status
-    const github = status?.remote?.github
-    if (!status?.repo || !github) {
+    const forge = forgeOf(status?.remote)
+    if (!status?.repo || !forge) {
       clearPullRequests(state)
       return
     }
     const tools = await getTools()
-    if (tools.gh.state !== 'ready' || disposed) return
-
-    const branch = status.head.branch
-    const [view, list] = await Promise.all([
-      branch === null ? null : viewCurrentPullRequest(exec, state.projectPath),
-      listBranchPullRequests(exec, state.projectPath),
-    ])
     if (disposed) return
 
-    const sameBranch = state.status?.head.branch === branch
-    if (branch === null) {
-      applyCurrentPullRequest(state, null, null)
-    } else if (view?.ok && sameBranch) {
-      applyCurrentPullRequest(state, branch, view.value)
-    }
-    if (view?.ok === false) noteGhFailure(state, 'pr view', view)
-    else if (view) logChange(state, 'gh pr view', 'warn', null)
-    if (list.ok) {
-      logChange(state, 'gh pr list', 'warn', null)
-      setBranchPullRequests(state, list.value)
+    const branch = status.head.branch
+    if (forge.forge === 'gitee') {
+      const auth = await currentGiteeAuth()
+      if (!auth || tools.gitee?.state !== 'ready') return
+      try {
+        const result = await listGiteePullRequests(forge, branch, auth.token)
+        if (disposed) return
+        const sameBranch = state.status?.head.branch === branch
+        if (branch === null) {
+          applyCurrentPullRequest(state, null, null)
+        } else if (sameBranch) {
+          applyCurrentPullRequest(state, branch, result.current)
+        }
+        setBranchPullRequests(state, result.byBranch)
+        logChange(state, 'gitee pr list', 'warn', null)
+      } catch (error) {
+        logChange(state, 'gitee pr list', 'warn', `Gitee PR poll failed: ${messageOf(error)}`)
+      }
     } else {
-      noteGhFailure(state, 'pr list', list)
+      if (tools.gh.state !== 'ready') return
+      const [view, list] = await Promise.all([
+        branch === null ? null : viewCurrentPullRequest(exec, state.projectPath),
+        listBranchPullRequests(exec, state.projectPath),
+      ])
+      if (disposed) return
+
+      const sameBranch = state.status?.head.branch === branch
+      if (branch === null) {
+        applyCurrentPullRequest(state, null, null)
+      } else if (view?.ok && sameBranch) {
+        applyCurrentPullRequest(state, branch, view.value)
+      }
+      if (view?.ok === false) noteGhFailure(state, 'pr view', view)
+      else if (view) logChange(state, 'gh pr view', 'warn', null)
+      if (list.ok) {
+        logChange(state, 'gh pr list', 'warn', null)
+        setBranchPullRequests(state, list.value)
+      } else {
+        noteGhFailure(state, 'pr list', list)
+      }
     }
 
     if (isLive(state)) {
@@ -846,21 +907,28 @@ export function createGitService(
   }
 
   async function loadPullRequest(url: string): Promise<PullRequest> {
-    const tools = await getTools()
-    if (tools.gh.state === 'not-installed') throw new Error(t('git.ghMissing'))
-    if (tools.gh.state === 'signed-out') {
-      throw new Error(t('git.ghSignedOut'))
+    let pr: PullRequest
+    if (GITEE_PULL_REQUEST_URL.test(url)) {
+      const auth = await currentGiteeAuth()
+      pr = await viewGiteePullRequestByUrl(url, auth?.token ?? null)
+    } else {
+      const tools = await getTools()
+      if (tools.gh.state === 'not-installed') throw new Error(t('git.ghMissing'))
+      if (tools.gh.state === 'signed-out') {
+        throw new Error(t('git.ghSignedOut'))
+      }
+      const outcome = await viewPullRequestByUrl(exec, url, homedir())
+      if (!outcome.ok) throw new Error(outcome.message)
+      pr = outcome.value
     }
-    const outcome = await viewPullRequestByUrl(exec, url, homedir())
-    if (!outcome.ok) throw new Error(outcome.message)
     const previous = pullRequestCache.get(url)?.value
-    pullRequestCache.set(url, { at: now(), value: outcome.value })
+    pullRequestCache.set(url, { at: now(), value: pr })
     trimCache(pullRequestCache)
-    if (!previous || !sameJson(previous, outcome.value)) {
-      referenceChanged.emit(url, { kind: 'pull', pullRequest: outcome.value })
-      syncWatchedPullRequestStates(outcome.value)
+    if (!previous || !sameJson(previous, pr)) {
+      referenceChanged.emit(url, { kind: 'pull', pullRequest: pr })
+      syncWatchedPullRequestStates(pr)
     }
-    return outcome.value
+    return pr
   }
 
   async function loadIssue(url: string, fresh = false): Promise<IssueLookup> {
@@ -1008,7 +1076,9 @@ export function createGitService(
 
   async function runFetch(state: ProjectState): Promise<GitOperation> {
     const active = resolveState(state)
-    const result = await exec('git', ['fetch', '--prune'], {
+    const auth = active.status?.remote?.url ? await currentGiteeAuth() : null
+    const extraArgs = giteeGitAuthArgs(active.status?.remote?.url, auth)
+    const result = await exec('git', [...extraArgs, 'fetch', '--prune'], {
       cwd: active.projectPath,
       timeoutMs: FETCH_TIMEOUT_MS,
     })
@@ -1016,10 +1086,13 @@ export function createGitService(
       throw new Error(
         result.failure === 'timeout'
           ? `git fetch timed out after ${FETCH_TIMEOUT_MS / 1000} s`
-          : result.stderr.trim() || failureText(result),
+          : sanitizeGiteeLog(result.stderr.trim() || failureText(result), auth?.token),
       )
     }
-    return { status: (await requestRefresh(active)).status, log: logOf(result) }
+    return {
+      status: (await requestRefresh(active)).status,
+      log: sanitizeGiteeLog(logOf(result), auth?.token),
+    }
   }
 
   // Writes
@@ -1288,7 +1361,7 @@ export function createGitService(
       const filterUrls = (list: readonly string[]) =>
         list.filter(
           (url) =>
-            GITHUB_PULL_REQUEST_URL.test(url) ||
+            isPullRequestUrl(url) ||
             GITHUB_ISSUE_URL.test(url) ||
             GITHUB_STACK_URL.test(url),
         )
@@ -1405,18 +1478,19 @@ export function createGitService(
     },
 
     pull(projectPath) {
-      return exclusive(projectFor(projectPath), projectPath, (status) => {
+      return exclusive(projectFor(projectPath), projectPath, async (status) => {
         checkBranch(status)
         if (!status.upstream) throw new Error(t('git.noUpstream'))
         if (status.upstream.ahead > 0 && status.upstream.behind > 0) {
           throw new Error(t('git.diverged', { upstream: status.upstream.name }))
         }
-        return pull(exec, status.projectPath)
+        const auth = status.remote?.url ? await currentGiteeAuth() : null
+        return pull(exec, status.projectPath, giteeGitAuthArgs(status.remote?.url, auth))
       })
     },
 
     push(projectPath, expected) {
-      return exclusive(projectFor(projectPath), projectPath, (status) => {
+      return exclusive(projectFor(projectPath), projectPath, async (status) => {
         const branch = checkBranch(status)
         const to = pushTarget(status)
         if (to.remote !== expected.remote || to.branch !== expected.branch) {
@@ -1429,14 +1503,34 @@ export function createGitService(
             t(upstream.ahead > 0 ? 'git.diverged' : 'git.pullFirst', { upstream: upstream.name }),
           )
         }
-        return push(exec, status.projectPath, branch, to)
+        const auth = status.remote?.url ? await currentGiteeAuth() : null
+        const targetRemote =
+          status.remote?.name === to.remote
+            ? status.remote.url
+            : (await readRemotes(exec, status.projectPath)).find((r) => r.name === to.remote)?.url
+        return push(exec, status.projectPath, branch, to, giteeGitAuthArgs(targetRemote, auth))
       })
     },
 
-    publish(projectPath, name, visibility) {
+    publish(projectPath, name, visibility, forge = 'github') {
       return exclusive(projectFor(projectPath), projectPath, async (status) => {
-        checkBranch(status)
+        const branch = checkBranch(status)
         if (status.push?.kind !== 'noRemote') throw new Error(t('git.remoteExists'))
+        if (forge === 'gitee') {
+          const tools = await getTools()
+          const auth = await currentGiteeAuth()
+          if (!auth || tools.gitee?.state !== 'ready') {
+            throw new Error('Gitee personal access token is not configured in Settings › Git')
+          }
+          const created = await createGiteeRepository(name, visibility, auth.token)
+          return publishGiteeRemote(
+            exec,
+            status.repo!.root,
+            created.cloneUrl,
+            branch,
+            giteeGitAuthArgs(created.cloneUrl, auth),
+          )
+        }
         await requireGh()
         return publishRepository(exec, status.repo!.root, name, visibility)
       })
@@ -1456,10 +1550,18 @@ export function createGitService(
           throw new Error(t('git.alreadyPublished', { upstream: status.upstream.name }))
         }
         const remotes = await readRemotes(exec, status.projectPath)
-        if (!remotes.some((known) => known.name === remote)) {
+        const target = remotes.find((known) => known.name === remote)
+        if (!target) {
           throw new Error(t('git.remoteNotFound', { remote }))
         }
-        return push(exec, status.projectPath, branch, { remote, branch, setUpstream: true })
+        const auth = await currentGiteeAuth()
+        return push(
+          exec,
+          status.projectPath,
+          branch,
+          { remote, branch, setUpstream: true },
+          giteeGitAuthArgs(target.url, auth),
+        )
       })
     },
 
@@ -1480,22 +1582,44 @@ export function createGitService(
     async createPullRequest(projectPath, draft) {
       const state = projectFor(projectPath)
       const { value } = await locked(state, projectPath, async (status) => {
-        await requireGh()
         checkBranch(status)
-        const base = status.remote?.github
+        const base = forgeOf(status.remote)
         const to = status.push
-        if (!base || to?.kind !== 'remote' || to.setUpstream || !to.github) {
+        const toForge = to?.kind === 'remote' ? forgeOf(to) : null
+        if (!base || to?.kind !== 'remote' || to.setUpstream || !toForge || toForge.forge !== base.forge) {
           throw new Error(t('git.notOnGithub'))
         }
-        const sameRepo = to.github.owner === base.owner && to.github.repo === base.repo
+        const sameRepo = toForge.owner === base.owner && toForge.repo === base.repo
         if (sameRepo && to.branch === draft.base) throw new Error(t('git.sameBranch'))
+        const head = sameRepo ? to.branch : `${toForge.owner}:${to.branch}`
+        if (base.forge === 'gitee') {
+          const tools = await getTools()
+          const auth = await currentGiteeAuth()
+          if (!auth || tools.gitee?.state !== 'ready') {
+            throw new Error('Gitee personal access token is not configured in Settings › Git')
+          }
+          const pr = await createGiteePullRequest(
+            base,
+            { ...draft, repo: `${base.owner}/${base.repo}`, head },
+            auth.token,
+          )
+          return { url: pr.url, head: to.branch, pr }
+        }
+        await requireGh()
         const created = await createPullRequest(exec, resolveState(state).projectPath, {
           ...draft,
           repo: `${base.owner}/${base.repo}`,
-          head: sameRepo ? to.branch : `${to.github.owner}:${to.branch}`,
+          head,
         })
-        return { url: created.url, head: to.branch }
+        return { url: created.url, head: to.branch, pr: null as PullRequest | null }
       })
+      if (value.pr) {
+        pullRequestCache.set(value.pr.url, { at: now(), value: value.pr })
+        trimCache(pullRequestCache)
+        referenceChanged.emit(value.pr.url, { kind: 'pull', pullRequest: value.pr })
+        syncWatchedPullRequestStates(value.pr)
+        return value.pr
+      }
       try {
         return await api.pullRequest(value.url)
       } catch (error) {
@@ -1580,7 +1704,7 @@ export function createGitService(
 
     async pullRequest(url, fresh = false) {
       if (disposed) throw new Error('The git service is disposed')
-      if (!GITHUB_PULL_REQUEST_URL.test(url)) throw new Error('Not a GitHub pull request URL')
+      if (!isPullRequestUrl(url)) throw new Error('Not a GitHub or Gitee pull request URL')
       const cached = pullRequestCache.get(url)
       if (!fresh && cached && now() - cached.at < PULL_REQUEST_CACHE_MS) return cached.value
       let load = pullRequestLoads.get(url)
@@ -1703,7 +1827,7 @@ export function createGitService(
     star: () => track(starRepository(exec, homedir())),
 
     async reloadTools() {
-      const tools = await track(probeTools(exec, homedir()))
+      const tools = await track(probeAllTools())
       if (!disposed) {
         setTools(tools)
         for (const [url, entry] of stackCache) {
@@ -1728,6 +1852,52 @@ export function createGitService(
       }
       return tools
     },
+
+    async setGiteeToken(token) {
+      const trimmed = token.trim()
+      if (!trimmed) throw new Error('Gitee token must not be blank')
+      const user = await verifyGiteeToken(trimmed)
+      if (stateDir) {
+        await saveGiteeAuth(stateDir, trimmed, user.login)
+      }
+      giteeAuth = { token: trimmed, account: user.login, source: 'stored' }
+      return api.reloadTools()
+    },
+
+    async clearGiteeToken() {
+      await clearGiteeAuth(stateDir)
+      giteeAuth = null
+      return api.reloadTools()
+    },
+
+    async remoteRepos(forge, query) {
+      if (disposed) throw new Error('The git service is disposed')
+      if (forge === 'gitee') {
+        const tools = await getTools()
+        const auth = await currentGiteeAuth()
+        if (!auth || tools.gitee?.state !== 'ready') {
+          throw new Error('Gitee personal access token is not configured in Settings › Git')
+        }
+        return track(listGiteeRepositories(auth.token, query))
+      }
+      await requireGh()
+      return track(listGitHubRepositories(exec, homedir(), query))
+    },
+
+    async clone(params) {
+      if (disposed) throw new Error('The git service is disposed')
+      const auth = await currentGiteeAuth()
+      return track(cloneRepository(exec, { ...params, giteeAuth: auth }))
+    },
+
+    prepareTransfer: (projectPath, mode) => track(transfers.prepareTransfer(projectPath, mode)),
+    readTransferChunk: (transferId, offset, length) =>
+      track(transfers.readTransferChunk(transferId, offset, length)),
+    finishTransfer: (transferId) => track(transfers.finishTransfer(transferId)),
+    receiveTransferStart: (params) => track(transfers.receiveTransferStart(params)),
+    receiveTransferChunk: (receiveId, data) => track(transfers.receiveTransferChunk(receiveId, data)),
+    receiveTransferFinish: (receiveId) => track(transfers.receiveTransferFinish(receiveId)),
+    receiveTransferCancel: (receiveId) => track(transfers.receiveTransferCancel(receiveId)),
 
     setEnvironment(next) {
       const changed = !sameJson(env, next)
@@ -1829,6 +1999,7 @@ export function createGitService(
         stopLive(state)
       }
       runner.killAll()
+      await transfers.dispose()
       await Promise.allSettled([...pending])
     },
   }

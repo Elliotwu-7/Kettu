@@ -7,15 +7,20 @@ import type {
   ChangedFile,
   CommitDetails,
   FileDiff,
+  GitCloneResult,
+  GitForgeKind,
   GitOperation,
   GitStatus,
   GitTools,
   IssueLookup,
   LogCommit,
+  PreparedProjectTransfer,
+  ProjectTransferFormat,
   PullRequest,
   PullRequestStackLookup,
   PullRequestState,
   ReferenceLookup,
+  RemoteRepository,
   RepositoryReferenceSearchResult,
   RepositorySummary,
   RepositoryVisibility,
@@ -50,6 +55,8 @@ export interface BranchPullRequest {
 export interface GitServiceDeps {
   /** The resolved agent environment, so git and gh are found as the agents find them. */
   env: NodeJS.ProcessEnv
+  /** State directory where credentials such as the Gitee token are persisted (0600). */
+  stateDir?: string
   log(level: 'info' | 'warn' | 'error', message: string): void
 }
 
@@ -72,11 +79,12 @@ export interface GitServiceApi {
    * the interface showed and asked about.
    */
   push(projectPath: string, expected: { remote: string; branch: string }): Promise<GitOperation>
-  /** Creates a GitHub repository for a folder that has no remote, and pushes to it. */
+  /** Creates a GitHub or Gitee repository for a folder that has no remote, and pushes to it. */
   publish(
     projectPath: string,
     name: string,
     visibility: RepositoryVisibility,
+    forge?: GitForgeKind,
   ): Promise<GitOperation>
   /** `git switch` to a local branch, or a new one from HEAD; refused amid a merge or conflict. */
   switchBranch(projectPath: string, branch: string, create: boolean): Promise<GitOperation>
@@ -168,6 +176,34 @@ export interface GitServiceApi {
   repositories(targets: readonly RepositoryTarget[]): Promise<RepositorySummary[]>
   tools(): Promise<GitTools>
   reloadTools(): Promise<GitTools>
+  setGiteeToken(token: string): Promise<GitTools>
+  clearGiteeToken(): Promise<GitTools>
+  remoteRepos(forge: GitForgeKind, query?: string): Promise<RemoteRepository[]>
+  clone(params: {
+    url: string
+    targetDir: string
+    branch?: string
+    forge?: GitForgeKind
+  }): Promise<GitCloneResult>
+  prepareTransfer(
+    projectPath: string,
+    mode?: 'auto' | 'git-bundle' | 'archive',
+  ): Promise<PreparedProjectTransfer>
+  readTransferChunk(
+    transferId: string,
+    offset: number,
+    length: number,
+  ): Promise<{ data: Uint8Array; eof: boolean }>
+  finishTransfer(transferId: string): Promise<void>
+  receiveTransferStart(params: {
+    targetDir: string
+    format: ProjectTransferFormat
+    headBranch?: string | null
+    remotes?: Array<{ name: string; url: string }>
+  }): Promise<{ receiveId: string }>
+  receiveTransferChunk(receiveId: string, data: Uint8Array): Promise<void>
+  receiveTransferFinish(receiveId: string): Promise<GitCloneResult>
+  receiveTransferCancel(receiveId: string): Promise<void>
   /** Whether the user starred Kettu's own repository, through their gh. */
   starred(): Promise<StarCheck>
   /** Stars Kettu's own repository through the user's gh; false when gh could not. */

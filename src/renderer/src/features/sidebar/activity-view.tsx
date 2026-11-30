@@ -10,14 +10,16 @@ import { useHostLabel } from './host-label'
 import { GroupRenameHints } from './rename-hints'
 import { RenameScope } from './rename-scope'
 import { SessionRow } from './session-row'
-import { useActivitySessions } from './use-activity-sessions'
+import { dismissActivityCompleted, useActivitySessions } from './use-activity-sessions'
 
 const ACTIVITY_WAITING_GROUP = 'activity:waiting'
 const ACTIVITY_RUNNING_GROUP = 'activity:running'
+const ACTIVITY_COMPLETED_GROUP = 'activity:completed'
 
 /**
- * Focused sidebar list showing non-archived sessions that need attention or are actively running,
- * ordered with waiting approvals/replies pinned above running and background sessions.
+ * Focused sidebar list showing non-archived sessions that need attention, are actively running,
+ * or recently finished and are waiting to be opened. Clicking a completed item opens it and
+ * returns it to its project list.
  */
 export function ActivityView() {
   const { t } = useTranslation('sidebar')
@@ -27,7 +29,11 @@ export function ActivityView() {
   )
 
   const waiting = useMemo(() => items.filter((item) => item.bucket === 'waiting'), [items])
-  const running = useMemo(() => items.filter((item) => item.bucket !== 'waiting'), [items])
+  const running = useMemo(
+    () => items.filter((item) => item.bucket === 'running' || item.bucket === 'background'),
+    [items],
+  )
+  const completed = useMemo(() => items.filter((item) => item.bucket === 'completed'), [items])
 
   const tabStopId = useMemo(() => {
     if (items.length === 0) return null
@@ -87,6 +93,15 @@ export function ActivityView() {
               scope={ACTIVITY_RUNNING_GROUP}
               label={t('activity.running')}
               items={running}
+              tabStopId={tabStopId}
+              showHost={showHost}
+            />
+          )}
+          {completed.length > 0 && (
+            <ActivitySection
+              scope={ACTIVITY_COMPLETED_GROUP}
+              label={t('activity.completed')}
+              items={completed}
               tabStopId={tabStopId}
               showHost={showHost}
             />
@@ -152,5 +167,16 @@ function ActivitySessionItem({
     showHost,
     separator: t('activity.separator'),
   })
-  return <SessionRow node={item.node} tabStopId={tabStopId} context={context} />
+  return (
+    <SessionRow
+      node={item.node}
+      tabStopId={tabStopId}
+      context={context}
+      onOpen={
+        item.bucket === 'completed'
+          ? () => dismissActivityCompleted(item.node.summary.id, item.updatedAt)
+          : undefined
+      }
+    />
+  )
 }

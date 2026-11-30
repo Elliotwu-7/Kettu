@@ -1739,6 +1739,16 @@ const ENTRIES = {
     part: 'host',
     kind: 'info',
   },
+  'git.gitee': {
+    section: 'git',
+    row: 'gitee',
+    group: 'git.groups.tools',
+    name: 'git.gitee.name',
+    description: 'git.gitee.description',
+    keywords: 'git.gitee.keywords',
+    part: 'host',
+    kind: 'info',
+  },
   'git.fetch': {
     section: 'git',
     row: 'fetch',

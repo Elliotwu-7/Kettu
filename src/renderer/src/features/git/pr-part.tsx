@@ -6,7 +6,7 @@ import {
   MagicWand01Icon,
 } from '@hugeicons/core-free-icons'
 import { Trans, useTranslation } from 'react-i18next'
-import type { CheckRun, GitStatus, PullRequest } from '@shared/git'
+import { forgeOf, type CheckRun, type GitStatus, type PullRequest } from '@shared/git'
 import { Button, buttonVariants } from '@renderer/components/ui/button'
 import { sessionLinkProps, useLinkSessionId } from '@renderer/features/session/open-link'
 import { Glyph } from '@renderer/features/shell/glyph'
@@ -14,7 +14,8 @@ import { longAgo, shortDuration } from '@renderer/lib/format'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { ghStateOf, useGitStore } from '@renderer/stores/git'
+import { forgeToolStateOf, useGitStore } from '@renderer/stores/git'
+import { openSettings } from '@renderer/stores/view'
 import { CopyButton } from './copy-button'
 import { PrIcon } from './pr-icon'
 import { BADGE, prStateText, REVIEW_BADGE, REVIEW_KEY } from './pr-text'
@@ -39,9 +40,35 @@ export function PullRequestPart({
 }) {
   const { t } = useTranslation('git')
   const sessionId = useLinkSessionId()
-  const gh = useGitStore((s) => ghStateOf(s, hostOfPath(status.projectPath)))
-  if (!status.remote?.github) return null
+  const gh = useGitStore((s) => forgeToolStateOf(s, hostOfPath(status.projectPath), status))
+  const forge = forgeOf(status.remote)
+  if (!forge) return null
   if (pr) return <PullRequestCard pr={pr} onOpen={onClose} onFix={onFix} />
+
+  if (forge.forge === 'gitee') {
+    if (gh !== 'ready') {
+      return (
+        <Note
+          action={
+            <Button
+              variant="outline"
+              size="xs"
+              className="mt-2 text-hint"
+              onClick={() => {
+                onClose()
+                openSettings('git')
+              }}
+            >
+              {t('prPart.configureGitee')}
+            </Button>
+          }
+        >
+          {t('prPart.signInGitee')}
+        </Note>
+      )
+    }
+    return null
+  }
 
   if (gh === 'not-installed') {
     // The next-step card already offers GitHub's page when it is the way to a pull request.

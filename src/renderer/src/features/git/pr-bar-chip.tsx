@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import { githubReferenceOf } from '@shared/git'
+import { pullRequestReferenceOf } from '@shared/git'
 import { sessionLinkProps, useLinkSessionId } from '@renderer/features/session/open-link'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useGitStore } from '@renderer/stores/git'
@@ -29,7 +29,7 @@ export function PrBarChip({
   const state =
     live && pr.checks.state !== 'none' ? t(CHECKS_KEY[pr.checks.state]) : prStateText(pr.state)
   const label = t('status.pullRequestState', { number: pr.number, state })
-  const reference = githubReferenceOf(pr.url)
+  const reference = pullRequestReferenceOf(pr.url)
   const chip = (
     <a
       {...sessionLinkProps(pr.url, resolvedSessionId)}

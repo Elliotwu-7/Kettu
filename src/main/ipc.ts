@@ -106,6 +106,7 @@ import { saveCapture } from './device-captures'
 import type { DeviceHost } from './device-host'
 import { exportThemeFile, installThemeFile, revealThemeFile } from './theme-dialogs'
 import { exportConversationFile } from './conversation-export'
+import { signInGitee, signOutGitee } from './gitee-auth'
 import type { ThemeStore } from './themes'
 import type { Updater } from './updater'
 import { isComputerOverlay, isOverlay, isPanel } from './window'
@@ -591,6 +592,13 @@ export function registerIpcHandlers({
       : await dialog.showOpenDialog(options)
     return result.canceled ? null : (result.filePaths[0] ?? null)
   })
+
+  handle('gitee:sign-in', 0, ({ window }) => {
+    const lang = settings.get().general.language
+    const locale = lang === 'system' ? app.getLocale() : lang
+    return signInGitee(window, locale)
+  })
+  handle('gitee:sign-out', 0, () => signOutGitee())
 
   handle('dialog:choose-agent-binary', 1, async ({ window }, id) => {
     const harness = harnessId(id)

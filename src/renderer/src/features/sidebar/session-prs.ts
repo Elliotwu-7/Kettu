@@ -1,11 +1,11 @@
 import type { SessionPullRequest, SessionSummary } from '@shared/agent-host'
-import { githubReferenceOf } from '@shared/git'
+import { pullRequestReferenceOf } from '@shared/git'
 
 /** A row's pull requests: the ones it opened and its branch's, or only its branch's from an older host. */
 export function sessionPullRequests(summary: SessionSummary): SessionPullRequest[] {
   if (summary.prs) return summary.prs
   const pr = summary.pr
-  const ref = pr ? githubReferenceOf(pr.url) : null
+  const ref = pr ? pullRequestReferenceOf(pr.url) : null
   if (!pr || !ref) return []
   return [
     {

@@ -117,6 +117,11 @@ export interface DefaultBrowser {
 /** The icon of each site opened from Kettu, as a `data:` URL by origin; null for none. */
 export type SiteIconMap = Record<string, string | null>
 
+/** Result of the native in-app Gitee login window (`gitee:sign-in`). */
+export type GiteeSignInResult =
+  | { ok: true; token: string; login: string; name: string | null }
+  | { ok: false; cancelled?: boolean; error?: string }
+
 /** A change to the sites' icons. */
 export type SiteIconEvent =
   | { kind: 'set'; origin: string; icon: string | null }
@@ -294,6 +299,8 @@ export interface IpcInvokeContract {
   // `url`: an avatar URL `git.avatarUrl` gave; null when it is none or the picture did not load.
   'avatars:load': { args: [url: string]; result: string | null }
   'dialog:open-project': { args: []; result: string | null }
+  'gitee:sign-in': { args: []; result: GiteeSignInResult }
+  'gitee:sign-out': { args: []; result: void }
   'dialog:choose-agent-binary': { args: [harnessId: HarnessId]; result: string | null }
   // A folder for an agent to add, which `settings:add-agent` then accepts; null when cancelled.
   'dialog:choose-agent-folder': { args: []; result: string | null }
@@ -1038,6 +1045,11 @@ export interface KettuApi {
      * written, true where a browser saved it, or false when the user cancelled.
      */
     exportConversation(title: string, markdown: string): Promise<string | boolean>
+  }
+  /** Direct in-app Gitee sign-in window and session cleanup. */
+  gitee: {
+    signIn(): Promise<GiteeSignInResult>
+    signOut(): Promise<void>
   }
   /** Debug mode: this run's ports, and restarting into it or out of it. */
   debug: {

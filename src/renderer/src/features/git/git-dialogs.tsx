@@ -3,7 +3,9 @@ import { GlobalIcon, SquareLock02Icon, Tick02Icon, Upload04Icon } from '@hugeico
 import { Trans, useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import {
+  forgeOf,
   isRepositoryName,
+  type GitForgeKind,
   type GitRemote,
   type GitStatus,
   type RepositoryVisibility,
@@ -46,10 +48,18 @@ import {
   SelectValue,
 } from '@renderer/components/ui/select'
 import { Spinner } from '@renderer/components/ui/spinner'
-import { errorMessage, host } from '@renderer/lib/host'
+import { errorMessage, host, hostAt } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
+import { isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
-import { closeGitDialog, gitToolsOf, useGitStore, type GitDialog } from '@renderer/stores/git'
+import {
+  closeGitDialog,
+  gitToolsOf,
+  receiveGitTools,
+  useGitStore,
+  type GitDialog,
+} from '@renderer/stores/git'
+import { openSettings } from '@renderer/stores/view'
 import { CopyButton } from './copy-button'
 import { dialogReturn } from './dialog-focus'
 import { runStep } from './steps'
@@ -284,9 +294,12 @@ function useRemotes(projectPath: string): { remotes: GitRemote[] | null; error: 
   return state
 }
 
-/** "github.com/owner/repo" for a GitHub remote, else its URL. */
+/** "github.com/owner/repo" or "gitee.com/owner/repo" for a known forge remote, else its URL. */
 function remoteWhere(remote: GitRemote): string {
-  return remote.github ? `github.com/${remote.github.owner}/${remote.github.repo}` : remote.url
+  const forge = forgeOf(remote)
+  if (!forge) return remote.url
+  const host = forge.host ?? (forge.forge === 'gitee' ? 'gitee.com' : 'github.com')
+  return `${host}/${forge.owner}/${forge.repo}`
 }
 
 function PublishBranchForm({ status, onClose }: { status: GitStatus; onClose: () => void }) {
@@ -483,52 +496,33 @@ function folderName(root: string): string {
 
 function PublishRepoForm({ status, onClose }: { status: GitStatus; onClose: () => void }) {
   const { t } = useTranslation(['git', 'common'])
-  const gh = useGitStore((s) => gitToolsOf(s, hostOfPath(status.projectPath))?.gh ?? null)
+  const tools = useGitStore((s) => gitToolsOf(s, hostOfPath(status.projectPath)))
+  const gh = tools?.gh ?? null
+  const gitee = tools?.gitee ?? null
   const busy = useGitStore((s) => s.running[status.projectPath]?.kind === 'publishRepo')
   const failed = useGitStore((s) =>
     s.failed[status.projectPath]?.kind === 'publishRepo' ? s.failed[status.projectPath] : null,
   )
+  const [forge, setForge] = useState<GitForgeKind>(() =>
+    gh?.state !== 'ready' && gitee?.state === 'ready' ? 'gitee' : 'github',
+  )
   const [name, setName] = useState(() => folderName(status.repo?.root ?? status.projectPath))
   const [visibility, setVisibility] = useState<RepositoryVisibility>('private')
+  const [signingInGitee, setSigningInGitee] = useState(false)
+  const [giteeSignInError, setGiteeSignInError] = useState<string | null>(null)
   const valid = isRepositoryName(name)
+  const forgeReady = forge === 'gitee' ? gitee?.state === 'ready' : gh?.state === 'ready'
+  const account = forge === 'gitee' ? (gitee?.account ?? null) : (gh?.account ?? null)
 
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
-    if (!valid || busy) return
+    if (!valid || busy || !forgeReady) return
     const done = await runStep(
       status.projectPath,
-      { kind: 'publishRepo', name, visibility },
+      { kind: 'publishRepo', name, visibility, forge },
       { quietFailure: true },
     )
     if (done) onClose()
-  }
-
-  if (gh?.state !== 'ready') {
-    return (
-      <>
-        <DialogHeader>
-          <DialogTitle>{t('dialog.publish.title')}</DialogTitle>
-          <DialogDescription>
-            {gh?.state === 'signed-out' ? (
-              t('dialog.publish.ghSignedOut')
-            ) : (
-              <Trans
-                t={t}
-                i18nKey="dialog.publish.ghMissing"
-                components={{
-                  cli: <a href="https://cli.github.com" target="_blank" rel="noreferrer" />,
-                }}
-              />
-            )}
-          </DialogDescription>
-        </DialogHeader>
-        <div className="flex items-center gap-2 rounded-lg bg-code-block py-1 pr-1 pl-3">
-          <code className="flex-1 font-mono text-code">gh auth login</code>
-          <CopyButton text="gh auth login" label={t('prPart.copyCommand')} />
-        </div>
-        <DialogFooter showCloseButton />
-      </>
-    )
   }
 
   return (
@@ -537,51 +531,142 @@ function PublishRepoForm({ status, onClose }: { status: GitStatus; onClose: () =
         <DialogTitle>{t('dialog.publish.title')}</DialogTitle>
         <DialogDescription>{t('dialog.publish.description')}</DialogDescription>
       </DialogHeader>
-      <Field data-invalid={!valid || undefined}>
-        <FieldLabel htmlFor="publish-name">{t('dialog.publish.name')}</FieldLabel>
-        <Input
-          id="publish-name"
-          value={name}
-          autoFocus
-          spellCheck={false}
-          aria-invalid={!valid || undefined}
-          onChange={(event) => setName(event.target.value.trim())}
-        />
-        {!valid && <FieldError>{t('dialog.publish.nameInvalid')}</FieldError>}
-      </Field>
       <Rows>
-        <Row
-          label={t('dialog.publish.visibility')}
-          description={gh.account && t('dialog.publish.account', { account: gh.account })}
-        >
+        <Row label={t('dialog.publish.platform')}>
           <SegmentedControl
-            aria-label={t('dialog.publish.visibility')}
-            value={visibility}
-            onChange={setVisibility}
+            aria-label={t('dialog.publish.platform')}
+            value={forge}
+            onChange={setForge}
             className="w-fit shrink-0"
             segments={[
-              {
-                value: 'private',
-                label: (
-                  <span className="inline-flex items-center gap-1.5">
-                    <Glyph icon={SquareLock02Icon} className="size-3.5" />
-                    {t('dialog.publish.private')}
-                  </span>
-                ),
-              },
-              {
-                value: 'public',
-                label: (
-                  <span className="inline-flex items-center gap-1.5">
-                    <Glyph icon={GlobalIcon} className="size-3.5" />
-                    {t('dialog.publish.public')}
-                  </span>
-                ),
-              },
+              { value: 'github', label: 'GitHub' },
+              { value: 'gitee', label: 'Gitee' },
             ]}
           />
         </Row>
       </Rows>
+      {!forgeReady ? (
+        forge === 'gitee' ? (
+          <div className="flex flex-col items-start gap-2.5">
+            <p className="text-small leading-normal text-secondary">
+              {t('prPart.signInGitee')}
+            </p>
+            {giteeSignInError && (
+              <p className="text-xs leading-normal text-danger">{giteeSignInError}</p>
+            )}
+            {!isWeb ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={signingInGitee}
+                onClick={() => {
+                  setSigningInGitee(true)
+                  setGiteeSignInError(null)
+                  const targetHost = hostOfPath(status.projectPath)
+                  void window.kettu.gitee
+                    .signIn()
+                    .then(async (res) => {
+                      if (!res.ok) {
+                        if (!res.cancelled && res.error) setGiteeSignInError(res.error)
+                        return
+                      }
+                      const next = await hostAt(targetHost, 'git.setGiteeToken', {
+                        token: res.token,
+                      })
+                      receiveGitTools(targetHost, next)
+                    })
+                    .catch((e: unknown) => setGiteeSignInError(errorMessage(e)))
+                    .finally(() => setSigningInGitee(false))
+                }}
+              >
+                {signingInGitee && <Spinner data-icon="inline-start" />}
+                {signingInGitee ? t('dialog.publish.signingInGitee') : t('dialog.publish.signInGitee')}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  closeGitDialog(status.projectPath)
+                  openSettings('git')
+                }}
+              >
+                {t('dialog.publish.signInGitee')}
+              </Button>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            <p className="text-small leading-normal text-secondary">
+              {gh?.state === 'signed-out' ? (
+                t('dialog.publish.ghSignedOut')
+              ) : (
+                <Trans
+                  t={t}
+                  i18nKey="dialog.publish.ghMissing"
+                  components={{
+                    cli: <a href="https://cli.github.com" target="_blank" rel="noreferrer" />,
+                  }}
+                />
+              )}
+            </p>
+            <div className="flex items-center gap-2 rounded-lg bg-code-block py-1 pr-1 pl-3">
+              <code className="flex-1 font-mono text-code">gh auth login</code>
+              <CopyButton text="gh auth login" label={t('prPart.copyCommand')} />
+            </div>
+          </div>
+        )
+      ) : (
+        <>
+          <Field data-invalid={!valid || undefined}>
+            <FieldLabel htmlFor="publish-name">{t('dialog.publish.name')}</FieldLabel>
+            <Input
+              id="publish-name"
+              value={name}
+              autoFocus
+              spellCheck={false}
+              aria-invalid={!valid || undefined}
+              onChange={(event) => setName(event.target.value.trim())}
+            />
+            {!valid && <FieldError>{t('dialog.publish.nameInvalid')}</FieldError>}
+          </Field>
+          <Rows>
+            <Row
+              label={t('dialog.publish.visibility')}
+              description={account && t('dialog.publish.account', { account })}
+            >
+              <SegmentedControl
+                aria-label={t('dialog.publish.visibility')}
+                value={visibility}
+                onChange={setVisibility}
+                className="w-fit shrink-0"
+                segments={[
+                  {
+                    value: 'private',
+                    label: (
+                      <span className="inline-flex items-center gap-1.5">
+                        <Glyph icon={SquareLock02Icon} className="size-3.5" />
+                        {t('dialog.publish.private')}
+                      </span>
+                    ),
+                  },
+                  {
+                    value: 'public',
+                    label: (
+                      <span className="inline-flex items-center gap-1.5">
+                        <Glyph icon={GlobalIcon} className="size-3.5" />
+                        {t('dialog.publish.public')}
+                      </span>
+                    ),
+                  },
+                ]}
+              />
+            </Row>
+          </Rows>
+        </>
+      )}
       {failed && (
         <p className="text-xs leading-normal text-danger [overflow-wrap:anywhere]">
           {t(`failure.${failed.busy ? 'busy' : failureOf(failed.log)}`, {
@@ -594,7 +679,7 @@ function PublishRepoForm({ status, onClose }: { status: GitStatus; onClose: () =
         <DialogClose render={<Button variant="outline" />}>
           {t('common:actions.cancel')}
         </DialogClose>
-        <Button type="submit" disabled={!valid || busy}>
+        <Button type="submit" disabled={!forgeReady || !valid || busy}>
           {busy && <Spinner data-icon="inline-start" />}
           {t('dialog.publish.action')}
         </Button>

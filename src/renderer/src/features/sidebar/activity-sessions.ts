@@ -15,13 +15,15 @@ import { rowStatus, type RowStatus } from './row-status'
  * - `waiting`: sessions awaiting user approval or input (always pinned to the top)
  * - `running`: sessions actively running a turn or starting up
  * - `background`: sessions idle between turns with background commands, sub-agents, monitors, or schedules
+ * - `completed`: sessions that finished (unread) or stopped with an error, kept in Activity until clicked
  */
-export type ActivityBucket = 'waiting' | 'running' | 'background'
+export type ActivityBucket = 'waiting' | 'running' | 'background' | 'completed'
 
 const BUCKET_RANK: Record<ActivityBucket, number> = {
   waiting: 0,
   running: 1,
   background: 2,
+  completed: 3,
 }
 
 export interface ActivitySession {
@@ -39,6 +41,7 @@ export interface ActivityCounts {
   waiting: number
   running: number
   background: number
+  completed: number
   total: number
 }
 
@@ -91,10 +94,12 @@ function resolveProjectName(
 
 /**
  * Classifies a top-level session tree node for the Activity view using `rowStatus(node, true)`.
- * Returns null for idle or archived sessions so only active or attention-needing sessions appear.
+ * Keeps completed (unread / error) sessions in Activity until the user opens them (clearing unread
+ * or recording `dismissedUpdatedAt` >= `activeUpdatedAt(node)`).
  */
 export function classifyActivityNode(
   node: SessionNode,
+  dismissedUpdatedAt?: number,
 ): { bucket: ActivityBucket; status: RowStatus } | null {
   if (node.summary.archivedAt != null) return null
   const status = rowStatus(node, true)
@@ -113,12 +118,23 @@ export function classifyActivityNode(
   if (status.background !== null || hasRunningSubagent(node)) {
     return { bucket: 'background', status }
   }
+  const hasErrorAttention =
+    node.summary.attention === 'error' ||
+    node.children.some(
+      (child) => child.summary.archivedAt == null && child.summary.attention === 'error',
+    )
+  if (status.unread || hasErrorAttention) {
+    const updatedAt = activeUpdatedAt(node)
+    if (dismissedUpdatedAt !== undefined && dismissedUpdatedAt >= updatedAt) return null
+    return { bucket: 'completed', status }
+  }
   return null
 }
 
 /**
- * Selects and sorts non-archived active sessions across this computer and connected remote hosts:
- * waiting for approval/reply first, then running/starting, then background tasks, newest first within each tier.
+ * Selects and sorts non-archived active and unviewed-completed sessions across this computer and
+ * connected remote hosts: waiting for approval/reply first, then running/starting, then background
+ * tasks, then completed sessions waiting to be opened, newest first within each tier.
  */
 export function activitySessions(
   byId: Record<string, SessionSummary>,
@@ -126,10 +142,12 @@ export function activitySessions(
   options?: {
     hosts?: readonly (string | null)[] | null
     away?: readonly string[]
+    dismissed?: Readonly<Record<string, number>>
   },
 ): ActivitySession[] {
   const hosts = options?.hosts ?? null
   const away = options?.away ?? []
+  const dismissed = options?.dismissed
   const visible = activeProjects(projects)
   const hints = projectNameHints(visible)
   const items: ActivitySession[] = []
@@ -140,7 +158,7 @@ export function activitySessions(
     if (hostId !== null && away.includes(hostId)) continue
     if (isSessionInArchivedProject(node.summary, projects)) continue
 
-    const classified = classifyActivityNode(node)
+    const classified = classifyActivityNode(node, dismissed?.[node.summary.id])
     if (!classified) continue
 
     items.push({
@@ -168,18 +186,27 @@ export function countActivitySessions(
   let waiting = 0
   let running = 0
   let background = 0
+  let completed = 0
   for (const item of items) {
     if (item.bucket === 'waiting') waiting++
     else if (item.bucket === 'running') running++
-    else background++
+    else if (item.bucket === 'background') background++
+    else completed++
   }
-  return { waiting, running, background, total: waiting + running + background }
+  return {
+    waiting,
+    running,
+    background,
+    completed,
+    total: waiting + running + background + completed,
+  }
 }
 
 /** Strongest indicator tone for the sidebar Activity button dot, or null when idle. */
 export function activityButtonTone(counts: ActivityCounts): ActivityBucket | null {
   if (counts.waiting > 0) return 'waiting'
   if (counts.running > 0) return 'running'
+  if (counts.completed > 0) return 'completed'
   if (counts.background > 0) return 'background'
   return null
 }
@@ -210,6 +237,7 @@ export function activitySummaryText(
   if (counts.waiting > 0) parts.push(t('activity.waitingCount', { count: counts.waiting }))
   if (counts.running > 0) parts.push(t('activity.runningCount', { count: counts.running }))
   if (counts.background > 0) parts.push(t('activity.backgroundCount', { count: counts.background }))
+  if (counts.completed > 0) parts.push(t('activity.completedCount', { count: counts.completed }))
   return parts.length > 0 ? parts.join(t('activity.separator')) : null
 }
 

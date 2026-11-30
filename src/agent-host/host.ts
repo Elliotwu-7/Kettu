@@ -18,6 +18,7 @@ import {
   type TerminalCallErrorCode,
 } from '@shared/terminal-agent'
 import { DeviceAccessStore } from './devices/access'
+import { LocalApiService } from './local-api'
 import os from 'node:os'
 import path from 'node:path'
 import { cp, mkdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
@@ -661,6 +662,8 @@ export class AgentHost {
   readonly artifacts: ArtifactStore
   /** The `kettu` MCP server, through which the sessions' agents reach the artifacts. */
   readonly artifactService: ArtifactService
+  /** Local loopback HTTP control API for trusted same-user tools on this computer. */
+  readonly localApi: LocalApiService
   /** Kettu's memory of the user and of each project, which every session is handed. */
   readonly memory: MemoryService
   /** The artifacts' own data, which their pages and the agents read and write. */
@@ -2809,6 +2812,22 @@ export class AgentHost {
       send: (portId, event) => this.hub.send([portId], event),
       servicePort: () => this.artifactService.listeningPort,
     })
+    this.localApi = new LocalApiService({
+      userDataPath: options.userDataPath,
+      appVersion: options.appVersion,
+      defaultAgent: () => this.settings.defaultAgent,
+      agents: () => this.agents.statuses(),
+      projects: () => this.projects.list(),
+      addProject: (folderPath) => this.projects.add(folderPath),
+      listSessions: (projectPath) => this.sessions.list(projectPath),
+      readSession: (sessionId, messages) =>
+        this.sessions.readConversationMessages(sessionId, messages),
+      startSession: (params) => this.sessions.startLocalSession(params),
+      sendSession: (sessionId, prompt, now) =>
+        this.sessions.sendLocalMessage(sessionId, prompt, now),
+      listBots: async () => (await this.bots.list()).bots,
+      log,
+    })
     this.hub = new PortHub({
       handlers: this.handlers(),
       validators: createValidators(platform),
@@ -2837,6 +2856,7 @@ export class AgentHost {
       typeof options.git === 'function'
         ? options.git({
             env: this.env.agentEnv() as NodeJS.ProcessEnv,
+            stateDir: path.join(options.userDataPath, 'state'),
             log: (level, message) => log(level, `git: ${message}`),
           })
         : (options.git ?? null)
@@ -2945,6 +2965,9 @@ export class AgentHost {
     host.idleRelease.start()
     options.send({ type: 'host:service-port', port: host.artifactService.listeningPort })
     await host.writeConnect()
+    await host.localApi.start().catch((error: unknown) => {
+      writeLog('warn', 'host', `Local control API failed to start: ${(error as Error).message}`)
+    })
     options.send({ type: 'host:ready' })
     // Rewrites the bridge's path in agents' files when the app moved, and catches up on changes.
     void host.mcpTerminal.sync()
@@ -5579,6 +5602,7 @@ export class AgentHost {
       await this.autofix.dispose()
       await Promise.all([
         this.artifactService.stop(),
+        this.localApi.stop(),
         this.antigravityProxy.stop(),
         this.antigravityLogin.stopAll(),
         this.htmlPreviews.stop(),
@@ -6461,8 +6485,8 @@ export class AgentHost {
       'git.pull': ({ projectPath }) => this.gitProjectCall(projectPath, (g, p) => g.pull(p)),
       'git.push': ({ projectPath, remote, branch }) =>
         this.gitProjectCall(projectPath, (g, p) => g.push(p, { remote, branch })),
-      'git.publish': ({ projectPath, name, visibility }) =>
-        this.gitProjectCall(projectPath, (g, p) => g.publish(p, name, visibility)),
+      'git.publish': ({ projectPath, name, visibility, forge }) =>
+        this.gitProjectCall(projectPath, (g, p) => g.publish(p, name, visibility, forge)),
       'git.createPullRequest': ({ projectPath, title, body, base, draft }) =>
         this.gitProjectCall(projectPath, (g, p) =>
           g.createPullRequest(p, { title, body, base, draft }),
@@ -6502,6 +6526,26 @@ export class AgentHost {
       'git.currentPullRequest': ({ projectPath }) =>
         this.gitProjectCall(projectPath, (g, p) => g.currentPullRequest(p)),
       'git.tools': () => this.gitCall((g) => g.tools()),
+      'git.setGiteeToken': ({ token }) => this.gitCall((g) => g.setGiteeToken(token)),
+      'git.clearGiteeToken': () => this.gitCall((g) => g.clearGiteeToken()),
+      'git.remoteRepos': ({ forge, query }) => this.gitCall((g) => g.remoteRepos(forge, query)),
+      'git.clone': ({ url, targetDir, branch, forge }) =>
+        this.gitCall((g) => g.clone({ url, targetDir, branch, forge })),
+      'git.prepareTransfer': async ({ projectPath, mode }) => {
+        const canonical = await projects.resolveDirectory(projectPath)
+        return this.gitCall((g) => g.prepareTransfer(canonical, mode))
+      },
+      'git.readTransferChunk': ({ transferId, offset, length }) =>
+        this.gitCall((g) => g.readTransferChunk(transferId, offset, length)),
+      'git.finishTransfer': ({ transferId }) => this.gitCall((g) => g.finishTransfer(transferId)),
+      'git.receiveTransferStart': ({ targetDir, format, headBranch, remotes }) =>
+        this.gitCall((g) => g.receiveTransferStart({ targetDir, format, headBranch, remotes })),
+      'git.receiveTransferChunk': ({ receiveId, data }) =>
+        this.gitCall((g) => g.receiveTransferChunk(receiveId, data)),
+      'git.receiveTransferFinish': ({ receiveId }) =>
+        this.gitCall((g) => g.receiveTransferFinish(receiveId)),
+      'git.receiveTransferCancel': ({ receiveId }) =>
+        this.gitCall((g) => g.receiveTransferCancel(receiveId)),
       'autofix.toggle': async ({ projectPath, pr, enabled }) => {
         await this.env.ready()
         const existing = this.autofix.get(pr.url)

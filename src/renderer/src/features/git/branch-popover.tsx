@@ -13,7 +13,7 @@ import { Button } from '@renderer/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
-import { ghStateOf, useGitStore } from '@renderer/stores/git'
+import { forgeToolStateOf, useGitStore } from '@renderer/stores/git'
 import { BranchTree } from './branch-tree'
 import { handOffText } from './hand-off'
 import { Journey, NextStepCard } from './next-step-card'
@@ -51,7 +51,7 @@ export function BranchPopover({
   onOpenPane: (request: Omit<OpenGitPane, 'panel'>) => void
 }) {
   const { t } = useTranslation('git')
-  const gh = useGitStore((s) => ghStateOf(s, hostOfPath(status.projectPath)))
+  const gh = useGitStore((s) => forgeToolStateOf(s, hostOfPath(status.projectPath), status))
   const count = changeTotal(status)
   const changes = useChanges(status.projectPath, count > 0)
   const fixChecks = (): void => {

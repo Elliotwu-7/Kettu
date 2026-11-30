@@ -15,7 +15,7 @@ import { errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
 import {
-  ghStateOf,
+  forgeToolStateOf,
   loadProjectRepositories,
   refreshGitProject,
   rescanProjectRepositories,
@@ -246,7 +246,7 @@ export default function GitPane({ panel, projectPath }: { panel: string; project
 
   const status = activeRepoRoot ? statusMap[activeRepoRoot] : undefined
   const pr = useGitStore((s) => (activeRepoRoot ? (s.currentPr[activeRepoRoot] ?? null) : null))
-  const gh = useGitStore((s) => ghStateOf(s, hostOfPath(activeRepoRoot ?? projectPath)))
+  const gh = useGitStore((s) => forgeToolStateOf(s, hostOfPath(activeRepoRoot ?? projectPath), status))
   const tab = useGitStore((s) => s.paneTab[panel] ?? 'changes')
   const running = useSessionView(sessionId ?? '')?.status === 'running'
   const textarea = useRef<HTMLTextAreaElement>(null)

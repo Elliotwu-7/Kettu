@@ -2,6 +2,52 @@
 
 import type { Platform } from './platform'
 
+export type GitForgeKind = 'github' | 'gitee'
+
+export interface ForgeRepository {
+  forge: GitForgeKind
+  owner: string
+  repo: string
+  /** Web host name, defaulting to `github.com` or `gitee.com`. */
+  host?: string
+}
+
+/** Resolves the forge repository from either `forge` or legacy `github` fields. */
+export function forgeOf(
+  target?: {
+    forge?: ForgeRepository | null
+    github?: { owner: string; repo: string } | null
+  } | null,
+): ForgeRepository | null {
+  if (!target) return null
+  if (target.forge) return target.forge
+  if (target.github) return { forge: 'github', owner: target.github.owner, repo: target.github.repo }
+  return null
+}
+
+/** Human-readable provider name for UI copy. */
+export function forgeLabel(forge: GitForgeKind): string {
+  return forge === 'gitee' ? 'Gitee' : 'GitHub'
+}
+
+/** Base web URL of a forge repository (`https://github.com/owner/repo` or `https://gitee.com/owner/repo`). */
+export function forgeWebBase(repo: ForgeRepository): string {
+  const host = repo.host ?? (repo.forge === 'gitee' ? 'gitee.com' : 'github.com')
+  return `https://${host}/${repo.owner}/${repo.repo}`
+}
+
+/** Web URL of one commit on its forge. */
+export function forgeCommitUrl(repo: ForgeRepository, oid: string): string {
+  return `${forgeWebBase(repo)}/commit/${encodeURIComponent(oid)}`
+}
+
+/** Web URL to compare two branches or open a new pull request on the forge. */
+export function forgeCompareUrl(repo: ForgeRepository, base: string, head: string): string {
+  const path = `${encodeURIComponent(base)}...${encodeURIComponent(head)}`
+  if (repo.forge === 'gitee') return `${forgeWebBase(repo)}/compare/${path}`
+  return `${forgeWebBase(repo)}/compare/${path}?expand=1`
+}
+
 export interface GitStatus {
   projectPath: string
   repo: { root: string; gitDir: string } | null // null: not a repository
@@ -22,7 +68,12 @@ export interface GitStatus {
   }
   operation: { kind: 'merge' | 'rebase' | 'cherry-pick' | 'revert'; step?: [number, number] } | null
   commits: CommitSummary[] // on HEAD but not on the base, newest first, at most 20
-  remote: { name: string; url: string; github: { owner: string; repo: string } | null } | null
+  remote: {
+    name: string
+    url: string
+    github: { owner: string; repo: string } | null
+    forge?: ForgeRepository | null
+  } | null
   defaultBranch: string | null // the base's branch name, such as "main", also when HEAD is on it
   push: PushTarget | null // null when HEAD is not on a branch with a commit
   lastFetchedAt: number | null
@@ -40,6 +91,7 @@ export type PushTarget =
       kind: 'remote'
       remote: string
       github: { owner: string; repo: string } | null
+      forge?: ForgeRepository | null
       branch: string // the branch on the remote, without refs/heads/
       setUpstream: boolean // the branch has no upstream yet, so the push sets one
     }
@@ -203,6 +255,7 @@ export interface GitRemote {
   name: string
   url: string
   github: { owner: string; repo: string } | null
+  forge?: ForgeRepository | null
 }
 
 /** The local branches, the most recently committed first, and the repository's remotes. */
@@ -229,7 +282,7 @@ export interface GitOperation {
 
 export type RepositoryVisibility = 'private' | 'public'
 
-/** Whether git and the GitHub CLI are usable, for Settings › Git and the popover. */
+/** Whether git, GitHub CLI, and Gitee token are usable, for Settings › Git and the popover. */
 export interface GitTools {
   git: { found: boolean; version: string | null }
   gh: {
@@ -237,13 +290,76 @@ export interface GitTools {
     version: string | null
     account: string | null
   }
+  gitee?: {
+    state: 'not-configured' | 'invalid' | 'ready'
+    account: string | null
+    error?: string | null
+  }
+}
+
+export interface RemoteRepository {
+  forge: GitForgeKind
+  owner: string
+  repo: string
+  fullName: string
+  description: string | null
+  private: boolean
+  cloneUrl: string
+  sshUrl: string | null
+  htmlUrl: string
+  defaultBranch: string | null
+  updatedAt: number | null
+}
+
+export interface GitCloneResult {
+  path: string
+  log: string
+}
+
+export type ProjectTransferFormat = 'git-bundle' | 'tar-gz'
+
+export interface PreparedProjectTransfer {
+  transferId: string
+  format: ProjectTransferFormat
+  size: number
+  name: string
+  headBranch: string | null
+  remotes: Array<{ name: string; url: string }>
 }
 
 export const GITHUB_PULL_REQUEST_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/
 
+export const GITEE_PULL_REQUEST_URL = /^https:\/\/gitee\.com\/([\w.-]+)\/([\w.-]+)\/pulls\/(\d+)$/
+
 export const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)$/
 
 export const GITHUB_STACK_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/stacks\/(\d+)$/
+
+/** True when `url` is a canonical GitHub or Gitee pull request URL. */
+export function isPullRequestUrl(url: string): boolean {
+  return GITHUB_PULL_REQUEST_URL.test(url) || GITEE_PULL_REQUEST_URL.test(url)
+}
+
+/** Parses a canonical GitHub or Gitee pull request URL. */
+export function pullRequestReferenceOf(
+  url: string,
+): (GitHubReference & { kind: 'pull'; forge: GitForgeKind }) | null {
+  const gh = GITHUB_PULL_REQUEST_URL.exec(url)
+  if (gh && isRepositoryName(gh[2]!) && GITHUB_LOGIN.test(gh[1]!)) {
+    const number = Number(gh[3])
+    if (Number.isSafeInteger(number) && number >= 1) {
+      return { kind: 'pull', forge: 'github', owner: gh[1]!, repo: gh[2]!, number, url }
+    }
+  }
+  const gitee = GITEE_PULL_REQUEST_URL.exec(url)
+  if (gitee && isRepositoryName(gitee[2]!) && GITHUB_LOGIN.test(gitee[1]!)) {
+    const number = Number(gitee[3])
+    if (Number.isSafeInteger(number) && number >= 1) {
+      return { kind: 'pull', forge: 'gitee', owner: gitee[1]!, repo: gitee[2]!, number, url }
+    }
+  }
+  return null
+}
 
 /** `completed` and `not_planned` are the two ways GitHub closes an issue. */
 export type IssueState = 'open' | 'completed' | 'not_planned'
@@ -697,6 +813,7 @@ export interface RepositorySummary {
   /** Changed, untracked and conflicted entries, each counted once. */
   changed: number
   github: { owner: string; repo: string } | null
+  forge?: ForgeRepository | null
   /** Set when the repository has no commits yet (unborn HEAD). */
   unborn?: true
   /** Set when git could not read it, such as when it stopped being a repository. */

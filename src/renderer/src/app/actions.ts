@@ -42,6 +42,7 @@ import { i18n } from '@renderer/lib/i18n'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { sessionStarted } from '@renderer/features/session/new-session/prepared'
 import { roleStarted } from '@renderer/features/session/new-session/role-choice'
+import { clearActivityDismissed } from '@renderer/features/sidebar/use-activity-sessions'
 import { clearPicks, type OptionValues } from '@renderer/stores/agent-options'
 import {
   draftAttachments,
@@ -618,6 +619,7 @@ export async function unarchiveProject(path: string): Promise<void> {
 }
 
 export async function markSessionUnread(sessionId: string, unread: boolean): Promise<void> {
+  if (unread) clearActivityDismissed(sessionId)
   await host('sessions.markUnread', { sessionId, unread })
 }
 

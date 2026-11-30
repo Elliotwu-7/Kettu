@@ -155,6 +155,7 @@ import {
   GuidedQuestions,
   LightModelChoice,
   GhTool,
+  GiteeTool,
   GitTool,
   Language,
   NewSessionListChoice,
@@ -979,6 +980,12 @@ export function useGitSection(): SectionDef {
         setting: 'git.gh',
         group: tools,
         render: () => <GhTool />,
+      },
+      {
+        id: 'gitee',
+        setting: 'git.gitee',
+        group: tools,
+        render: () => <GiteeTool />,
       },
       {
         id: 'fetch',

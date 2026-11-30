@@ -8,7 +8,7 @@ import type { CommitSummary, GitStatus } from '@shared/git'
 import { CommandError, expectOk, GIT_TIMEOUT_MS, type Exec, type ExecResult } from './exec'
 import {
   parseConfigEntries,
-  parseGithubRemote,
+  parseForgeRemote,
   parseLeftRightCount,
   parseLog,
   parseOidLines,
@@ -102,10 +102,12 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
       : null
 
   const remoteInfo = pickRemote(config, branch)
+  const forge = remoteInfo ? parseForgeRemote(remoteInfo.url) : null
   const remote = remoteInfo && {
     name: remoteInfo.name,
     url: remoteInfo.url,
-    github: parseGithubRemote(remoteInfo.url),
+    github: forge?.forge === 'github' ? { owner: forge.owner, repo: forge.repo } : null,
+    forge,
   }
 
   const hasTrackedChanges = parsed.staged + parsed.unstaged + parsed.conflicted > 0

@@ -92,8 +92,12 @@ import {
   GITHUB_LOGIN,
   GITHUB_PULL_REQUEST_URL,
   githubReferenceOf,
+  isPullRequestUrl,
   isRepositoryName,
+  pullRequestReferenceOf,
   type CheckRun,
+  type GitForgeKind,
+  type ProjectTransferFormat,
   type ProjectWorktreeSettings,
   type PullRequest,
   type PullRequestAuthor,
@@ -3617,10 +3621,18 @@ export function createValidators(platform: Platform): Validators {
       if (o.visibility !== 'private' && o.visibility !== 'public') {
         throw invalidParams('visibility must be private or public')
       }
+      let forge: GitForgeKind | undefined
+      if (o.forge !== undefined) {
+        if (o.forge !== 'github' && o.forge !== 'gitee') {
+          throw invalidParams('forge must be github or gitee')
+        }
+        forge = o.forge
+      }
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
         name,
         visibility: o.visibility,
+        ...(forge === undefined ? {} : { forge }),
       }
     },
     'git.createPullRequest': (params) => {
@@ -3730,8 +3742,8 @@ export function createValidators(platform: Platform): Validators {
     'git.pullRequest': (params) => {
       const o = fields(params)
       const url = string(o, 'url', URL_CHARS)
-      if (!GITHUB_PULL_REQUEST_URL.test(url))
-        throw invalidParams('url is not a GitHub pull request')
+      if (!isPullRequestUrl(url))
+        throw invalidParams('url is not a GitHub or Gitee pull request')
       if (o.fresh !== undefined && typeof o.fresh !== 'boolean') {
         throw invalidParams('fresh must be a boolean')
       }
@@ -3780,7 +3792,9 @@ export function createValidators(platform: Platform): Validators {
         return raw.map((url: unknown, index) => {
           const at = `${fieldName}[${index}]`
           const checked = string({ [at]: url }, at, URL_CHARS)
-          if (!githubReferenceOf(checked)) throw invalidParams(`${at} is not a GitHub reference`)
+          if (!githubReferenceOf(checked) && !pullRequestReferenceOf(checked)) {
+            throw invalidParams(`${at} is not a GitHub or Gitee reference`)
+          }
           return checked
         })
       }
@@ -3795,6 +3809,136 @@ export function createValidators(platform: Platform): Validators {
     },
     'git.currentPullRequest': project,
     'git.tools': none,
+    'git.setGiteeToken': (params) => {
+      const o = fields(params)
+      const token = string(o, 'token', 512).trim()
+      if (!token) throw invalidParams('token must not be blank')
+      return { token }
+    },
+    'git.clearGiteeToken': none,
+    'git.remoteRepos': (params) => {
+      const o = fields(params)
+      if (o.forge !== 'github' && o.forge !== 'gitee') {
+        throw invalidParams('forge must be github or gitee')
+      }
+      let query: string | undefined
+      if (o.query !== undefined) {
+        if (typeof o.query !== 'string') throw invalidParams('query must be a string')
+        query = o.query.slice(0, 120)
+      }
+      return query === undefined ? { forge: o.forge } : { forge: o.forge, query }
+    },
+    'git.clone': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS).trim()
+      if (!url) throw invalidParams('url must not be blank')
+      const targetDir = absolutePath(o, 'targetDir', platform)
+      let branch: string | undefined
+      if (o.branch !== undefined && o.branch !== '') {
+        branch = refName(o, 'branch')
+      }
+      let forge: GitForgeKind | undefined
+      if (o.forge !== undefined) {
+        if (o.forge !== 'github' && o.forge !== 'gitee') {
+          throw invalidParams('forge must be github or gitee')
+        }
+        forge = o.forge
+      }
+      return {
+        url,
+        targetDir,
+        ...(branch === undefined ? {} : { branch }),
+        ...(forge === undefined ? {} : { forge }),
+      }
+    },
+    'git.prepareTransfer': (params) => {
+      const o = fields(params)
+      const projectPath = absolutePath(o, 'projectPath', platform)
+      let mode: 'auto' | 'git-bundle' | 'archive' | undefined
+      if (o.mode !== undefined) {
+        if (o.mode !== 'auto' && o.mode !== 'git-bundle' && o.mode !== 'archive') {
+          throw invalidParams('mode must be auto, git-bundle, or archive')
+        }
+        mode = o.mode
+      }
+      return mode === undefined ? { projectPath } : { projectPath, mode }
+    },
+    'git.readTransferChunk': (params) => {
+      const o = fields(params)
+      const transferId = string(o, 'transferId', 128)
+      if (typeof o.offset !== 'number' || !Number.isSafeInteger(o.offset) || o.offset < 0) {
+        throw invalidParams('offset must be a non-negative integer')
+      }
+      if (
+        typeof o.length !== 'number' ||
+        !Number.isSafeInteger(o.length) ||
+        o.length < 1 ||
+        o.length > 4 * 1024 * 1024
+      ) {
+        throw invalidParams('length must be between 1 and 4 MiB')
+      }
+      return { transferId, offset: o.offset, length: o.length }
+    },
+    'git.finishTransfer': (params) => {
+      const o = fields(params)
+      return { transferId: string(o, 'transferId', 128) }
+    },
+    'git.receiveTransferStart': (params) => {
+      const o = fields(params)
+      const targetDir = absolutePath(o, 'targetDir', platform)
+      if (o.format !== 'git-bundle' && o.format !== 'tar-gz') {
+        throw invalidParams('format must be git-bundle or tar-gz')
+      }
+      const format: ProjectTransferFormat = o.format
+      let headBranch: string | null | undefined
+      if (o.headBranch !== undefined) {
+        if (o.headBranch === null) headBranch = null
+        else headBranch = refName(o, 'headBranch')
+      }
+      let remotes: Array<{ name: string; url: string }> | undefined
+      if (o.remotes !== undefined) {
+        if (!Array.isArray(o.remotes) || o.remotes.length > 32) {
+          throw invalidParams('remotes must be an array of at most 32 entries')
+        }
+        remotes = o.remotes.map((item) => {
+          const r = fields(item)
+          return {
+            name: refName(r, 'name'),
+            url: string(r, 'url', URL_CHARS),
+          }
+        })
+      }
+      return {
+        targetDir,
+        format,
+        ...(headBranch === undefined ? {} : { headBranch }),
+        ...(remotes === undefined ? {} : { remotes }),
+      }
+    },
+    'git.receiveTransferChunk': (params) => {
+      const o = fields(params)
+      const receiveId = string(o, 'receiveId', 128)
+      let data: Uint8Array
+      if (o.data instanceof Uint8Array) {
+        data = o.data
+      } else if (o.data instanceof ArrayBuffer) {
+        data = new Uint8Array(o.data)
+      } else {
+        throw invalidParams('data must be a Uint8Array')
+      }
+      if (data.byteLength > 4 * 1024 * 1024) {
+        throw invalidParams('chunk exceeds 4 MiB limit')
+      }
+      return { receiveId, data }
+    },
+    'git.receiveTransferFinish': (params) => {
+      const o = fields(params)
+      return { receiveId: string(o, 'receiveId', 128) }
+    },
+    'git.receiveTransferCancel': (params) => {
+      const o = fields(params)
+      return { receiveId: string(o, 'receiveId', 128) }
+    },
     'autofix.toggle': (params) => {
       const o = fields(params)
       const projectPath = absolutePath(o, 'projectPath', platform)

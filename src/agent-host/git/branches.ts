@@ -5,7 +5,7 @@ import type { BranchInfo, GitRemote, RemoteBranchInfo } from '@shared/git'
 import type { Platform } from '@shared/platform'
 import { canonicalizePath, samePath } from '../paths'
 import { expectOk, GIT_TIMEOUT_MS, type Exec, type ExecResult } from './exec'
-import { parseConfigEntries, parseGithubRemote } from './parse'
+import { parseConfigEntries, parseForgeRemote } from './parse'
 
 const PLATFORM = process.platform as Platform
 const HEADS = 'refs/heads/'
@@ -25,7 +25,13 @@ export async function readRemotes(exec: Exec, cwd: string): Promise<GitRemote[]>
     const name = /^remote\.(.+)\.url$/.exec(key)?.[1]
     // A remote with several URLs fetches from the first.
     if (name !== undefined && !remotes.has(name)) {
-      remotes.set(name, { name, url, github: parseGithubRemote(url) })
+      const forge = parseForgeRemote(url)
+      remotes.set(name, {
+        name,
+        url,
+        github: forge?.forge === 'github' ? { owner: forge.owner, repo: forge.repo } : null,
+        forge,
+      })
     }
   }
   return [...remotes.values()]

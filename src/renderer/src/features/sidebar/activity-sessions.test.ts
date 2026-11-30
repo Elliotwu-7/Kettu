@@ -154,11 +154,32 @@ describe('activitySessions filtering and sorting (#2563)', () => {
       ['bgCommand', 'background'],
       ['bgMonitor', 'background'],
       ['bgSubagentParent', 'background'],
+      ['idleUnread', 'completed'],
+      ['idleError', 'completed'],
     ])
 
     const counts = countActivitySessions(items)
-    expect(counts).toEqual({ waiting: 2, running: 2, background: 3, total: 7 })
+    expect(counts).toEqual({ waiting: 2, running: 2, background: 3, completed: 2, total: 9 })
     expect(activityButtonTone(counts)).toBe('waiting')
+
+    // Once clicked/dismissed at the current updatedAt, completed items leave Activity until updated again.
+    const afterClick = activitySessions(byId, projects, {
+      dismissed: { idleUnread: 998, idleError: 997 },
+    })
+    expect(afterClick.map((item) => item.node.summary.id)).not.toContain('idleUnread')
+    expect(afterClick.map((item) => item.node.summary.id)).not.toContain('idleError')
+
+    // If a newer turn finishes later (higher updatedAt), it appears in completed again.
+    const nextTurn = activitySessions(
+      {
+        ...byId,
+        idleUnread: { ...byId.idleUnread!, updatedAt: 1050 },
+      },
+      projects,
+      { dismissed: { idleUnread: 998, idleError: 997 } },
+    )
+    expect(nextTurn.find((item) => item.node.summary.id)?.bucket).toBe('waiting')
+    expect(nextTurn.some((item) => item.node.summary.id === 'idleUnread' && item.bucket === 'completed')).toBe(true)
   })
 
   it('rolls up waiting sub-sessions and sub-agents to their top-level session and sorts by latest update', () => {
@@ -284,21 +305,30 @@ describe('activitySessions filtering and sorting (#2563)', () => {
   })
 
   it('computes button tone, localized summary text, and search shortcut labels', () => {
-    expect(activityButtonTone({ waiting: 0, running: 0, background: 0, total: 0 })).toBeNull()
-    expect(activityButtonTone({ waiting: 0, running: 1, background: 2, total: 3 })).toBe('running')
-    expect(activityButtonTone({ waiting: 0, running: 0, background: 1, total: 1 })).toBe(
-      'background',
-    )
+    expect(
+      activityButtonTone({ waiting: 0, running: 0, background: 0, completed: 0, total: 0 }),
+    ).toBeNull()
+    expect(
+      activityButtonTone({ waiting: 0, running: 1, background: 2, completed: 1, total: 4 }),
+    ).toBe('running')
+    expect(
+      activityButtonTone({ waiting: 0, running: 0, background: 1, completed: 1, total: 2 }),
+    ).toBe('completed')
+    expect(
+      activityButtonTone({ waiting: 0, running: 0, background: 1, completed: 0, total: 1 }),
+    ).toBe('background')
 
     const fakeT = ((key: string, params?: Record<string, unknown>) => {
       if (key === 'activity.separator') return ' · '
       return `${key}:${String(params?.count ?? '')}`
     }) as unknown as TFunction<'sidebar'>
     expect(
-      activitySummaryText(fakeT, { waiting: 0, running: 0, background: 0, total: 0 }),
+      activitySummaryText(fakeT, { waiting: 0, running: 0, background: 0, completed: 0, total: 0 }),
     ).toBeNull()
-    expect(activitySummaryText(fakeT, { waiting: 1, running: 2, background: 1, total: 4 })).toBe(
-      'activity.waitingCount:1 · activity.runningCount:2 · activity.backgroundCount:1',
+    expect(
+      activitySummaryText(fakeT, { waiting: 1, running: 2, background: 1, completed: 3, total: 7 }),
+    ).toBe(
+      'activity.waitingCount:1 · activity.runningCount:2 · activity.backgroundCount:1 · activity.completedCount:3',
     )
 
     expect(searchButtonLabel('Search', '⌘K')).toBe('Search ⌘K')

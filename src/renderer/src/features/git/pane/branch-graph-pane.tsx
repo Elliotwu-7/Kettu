@@ -13,6 +13,9 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
+  forgeCommitUrl,
+  forgeLabel,
+  forgeOf,
   GIT_GRAPH_DEFAULT_LIMIT,
   type BranchGraphCommit,
   type BranchGraphRef,
@@ -821,7 +824,7 @@ function CommitInspector({
   const sessionId = useLinkSessionId()
   const details = useCommit(projectPath, commit.oid, true)
   const [manualExpanded, setManualExpanded] = useState<ReadonlySet<string> | null>(null)
-  const github = status?.remote?.github ?? null
+  const forge = forgeOf(status?.remote)
 
   const files = details.data?.files ?? null
   const parents = details.data?.parents ?? commit.parents
@@ -861,23 +864,28 @@ function CommitInspector({
         </span>
         <CopyButton text={commit.oid} label={t('timeline.copyId')} />
         <span className="flex-1" />
-        {github && (
+        {forge && (
           <Tooltip>
             <TooltipTrigger
               render={
                 <a
-                  {...sessionLinkProps(
-                    `https://github.com/${github.owner}/${github.repo}/commit/${commit.oid}`,
-                    sessionId,
-                  )}
-                  aria-label={t('timeline.openOnGitHub')}
+                  {...sessionLinkProps(forgeCommitUrl(forge, commit.oid), sessionId)}
+                  aria-label={
+                    forge.forge === 'gitee'
+                      ? t('timeline.openOnProvider', { provider: forgeLabel(forge.forge) })
+                      : t('timeline.openOnGitHub')
+                  }
                   className="inline-flex size-6 items-center justify-center rounded-md text-tertiary outline-none hover:bg-hover hover:text-primary focus-ring"
                 />
               }
             >
               <Glyph icon={LinkSquare02Icon} size={13} />
             </TooltipTrigger>
-            <TooltipContent>{t('timeline.openOnGitHub')}</TooltipContent>
+            <TooltipContent>
+              {forge.forge === 'gitee'
+                ? t('timeline.openOnProvider', { provider: forgeLabel(forge.forge) })
+                : t('timeline.openOnGitHub')}
+            </TooltipContent>
           </Tooltip>
         )}
         <Tooltip>

@@ -5,6 +5,7 @@ import type {
   BranchGraphRefKind,
   ChangedFile,
   ChangeStatus,
+  ForgeRepository,
   PushTarget,
 } from '@shared/git'
 import { LocalizedError } from '../localized-error'
@@ -205,10 +206,12 @@ export function resolvePushTarget(
   if (urls.size === 0) return { kind: 'noRemote' }
   const url = remote === undefined ? undefined : urls.get(remote)
   if (remote === undefined || url === undefined) return { kind: 'unknownRemote' }
+  const forge = parseForgeRemote(url)
   const to = (name: string, setUpstream: boolean): PushTarget => ({
     kind: 'remote',
     remote,
-    github: parseGithubRemote(url),
+    github: forge?.forge === 'github' ? { owner: forge.owner, repo: forge.repo } : null,
+    forge,
     branch: name,
     setUpstream,
   })
@@ -228,11 +231,12 @@ export interface GithubRepo {
   repo: string
 }
 
-const GITHUB_PATH = /^\/?([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/
+const FORGE_PATH = /^\/?([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/
 const GITHUB_HOSTS = new Set(['github.com', 'www.github.com', 'ssh.github.com'])
+const GITEE_HOSTS = new Set(['gitee.com', 'www.gitee.com'])
 
-/** Reads owner and repository from a github.com remote URL; other hosts give null. */
-export function parseGithubRemote(url: string): GithubRepo | null {
+/** Reads forge kind, owner and repository from a github.com or gitee.com remote URL. */
+export function parseForgeRemote(url: string): ForgeRepository | null {
   const trimmed = url.trim()
   let host: string
   let path: string
@@ -247,9 +251,19 @@ export function parseGithubRemote(url: string): GithubRepo | null {
     host = scp[1]!
     path = scp[2]!
   }
-  if (!GITHUB_HOSTS.has(host.toLowerCase())) return null
-  const match = GITHUB_PATH.exec(path)
-  return match ? { owner: match[1]!, repo: match[2]! } : null
+  const lowerHost = host.toLowerCase()
+  let forge: 'github' | 'gitee' | null = null
+  if (GITHUB_HOSTS.has(lowerHost)) forge = 'github'
+  else if (GITEE_HOSTS.has(lowerHost)) forge = 'gitee'
+  if (!forge) return null
+  const match = FORGE_PATH.exec(path)
+  return match ? { forge, owner: match[1]!, repo: match[2]! } : null
+}
+
+/** Reads owner and repository from a github.com remote URL; other hosts give null. */
+export function parseGithubRemote(url: string): GithubRepo | null {
+  const parsed = parseForgeRemote(url)
+  return parsed?.forge === 'github' ? { owner: parsed.owner, repo: parsed.repo } : null
 }
 
 /** `git version 2.51.2`, `git version 2.39.5 (Apple Git-154)`, `git version 2.43.0.windows.1`. */

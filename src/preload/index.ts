@@ -286,6 +286,10 @@ const api: KettuApi = {
     chooseShell: () => invoke('dialog:choose-shell'),
     exportConversation: (title, markdown) => invoke('dialog:export-conversation', title, markdown),
   },
+  gitee: {
+    signIn: () => invoke('gitee:sign-in'),
+    signOut: () => invoke('gitee:sign-out'),
+  },
   debug: {
     get: () => invoke('debug:get'),
     restart: (debug) => invoke('debug:restart', debug),

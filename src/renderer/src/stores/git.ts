@@ -1,6 +1,8 @@
 import { create } from 'zustand'
 import {
+  forgeOf,
   GITHUB_LOGIN,
+  type GitForgeKind,
   type GitOperation,
   type GitStatus,
   type GitHubReference,
@@ -41,7 +43,7 @@ export type GitOperationRequest =
   | { kind: 'pull' }
   | { kind: 'push'; remote: string; branch: string }
   | { kind: 'publishBranch'; remote: string }
-  | { kind: 'publishRepo'; name: string; visibility: RepositoryVisibility }
+  | { kind: 'publishRepo'; name: string; visibility: RepositoryVisibility; forge?: GitForgeKind }
   | { kind: 'switch'; branch: string; create: boolean }
   | { kind: 'commit'; message: string; paths: string[] }
   | { kind: 'discard'; paths: string[] }
@@ -231,6 +233,39 @@ export function ghStateOf(
   hostId: string | null,
 ): GitTools['gh']['state'] | null {
   return hostGitOf(s, hostId).tools?.gh.state ?? null
+}
+
+/** The Gitee token state of `hostId` (null for this computer), or null before detection completes. */
+export function giteeStateOf(
+  s: Pick<GitStore, 'byHost'>,
+  hostId: string | null,
+): NonNullable<GitTools['gitee']>['state'] | null {
+  const tools = hostGitOf(s, hostId).tools
+  if (!tools) return null
+  return tools.gitee?.state ?? 'not-configured'
+}
+
+/**
+ * Effective forge readiness mapped to the `gh` tri-state used by sync/next-step planners:
+ * - Gitee repo -> ready iff Gitee token is ready
+ * - GitHub repo -> gh state
+ * - No remote yet -> ready if either GitHub CLI or Gitee token is ready
+ */
+export function forgeToolStateOf(
+  s: Pick<GitStore, 'byHost'>,
+  hostId: string | null,
+  status?: GitStatus | null,
+): GitTools['gh']['state'] | null {
+  const tools = hostGitOf(s, hostId).tools
+  if (!tools) return null
+  const forge = forgeOf(status?.remote)
+  if (forge?.forge === 'gitee') {
+    return tools.gitee?.state === 'ready' ? 'ready' : 'signed-out'
+  }
+  if (!forge && status?.push?.kind === 'noRemote') {
+    if (tools.gh.state === 'ready' || tools.gitee?.state === 'ready') return 'ready'
+  }
+  return tools.gh.state
 }
 
 /** A cached pull request on `hostId` by URL (following issue-to-PR aliases). */
@@ -1063,6 +1098,7 @@ function send(projectPath: string, request: GitOperationRequest): Promise<GitOpe
         projectPath,
         name: request.name,
         visibility: request.visibility,
+        ...(request.forge ? { forge: request.forge } : {}),
       })
     case 'switch':
       return host('git.switchBranch', {

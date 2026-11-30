@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { ArrowDown01Icon, SparklesIcon, Upload04Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { ChangedFile, GitStatus } from '@shared/git'
+import { forgeOf, type ChangedFile, type GitStatus } from '@shared/git'
 import { Button } from '@renderer/components/ui/button'
 import {
   DropdownMenu,
@@ -20,7 +20,7 @@ import { formatShortcut, isMod } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import {
   EMPTY_BOX,
-  ghStateOf,
+  forgeToolStateOf,
   setLeftOut,
   setGitPaneTab,
   updateCommitBox,
@@ -62,7 +62,7 @@ export function CommitBox({
   const { projectPath } = status
   const box = useGitStore((s) => s.box[projectPath] ?? EMPTY_BOX)
   const leftOut = useGitStore((s) => s.leftOut[projectPath] ?? NO_PATHS)
-  const gh = useGitStore((s) => ghStateOf(s, hostOfPath(projectPath)))
+  const gh = useGitStore((s) => forgeToolStateOf(s, hostOfPath(projectPath), status))
   const pr = useGitStore((s) => s.currentPr[projectPath] ?? null)
   const running = useGitStore((s) => s.running[projectPath] ?? null)
   const [busy, setBusy] = useState<Then | null>(null)
@@ -81,7 +81,7 @@ export function CommitBox({
   const plan = planSync(status, gh)
   const pushable = pushTargetOf(status) !== null && plan.push.reason !== 'diverged'
   const prOffer =
-    pushable && !pr && !!status.remote?.github && gh === 'ready' && status.defaultBranch !== null
+    pushable && !pr && !!forgeOf(status.remote) && gh === 'ready' && status.defaultBranch !== null
   const message = box.message.trim()
 
   // A draft costs a small-model request, so it is asked for once while the box is untouched, and

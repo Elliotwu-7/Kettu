@@ -500,6 +500,28 @@
       "signedIn": "Signed in",
       "ready": "Ready"
     },
+    "gitee": {
+      "name": "Gitee",
+      "description": "Sign in to Gitee directly (QR, phone, or password) for cloning private repos, pushing, publishing, and pull requests.",
+      "keywords": "gitee sign in login token pull request pr clone",
+      "signIn": "Sign in to Gitee",
+      "signingIn": "Signing in…",
+      "switchAccount": "Switch account",
+      "signOut": "Sign out",
+      "useToken": "Use token",
+      "signedInToast": "Signed in to Gitee as {{account}}",
+      "placeholder": "Paste Gitee personal access token",
+      "save": "Save",
+      "saving": "Verifying…",
+      "change": "Change",
+      "clear": "Clear",
+      "cancel": "Cancel",
+      "createToken": "Create token",
+      "signedInAs": "Signed in as {{account}}",
+      "signedIn": "Signed in",
+      "ready": "Ready",
+      "invalid": "Sign-in expired or token is invalid"
+    },
     "fetch": {
       "name": "Fetch in the background",
       "description": "Every 5 minutes, so ahead and behind stay current."

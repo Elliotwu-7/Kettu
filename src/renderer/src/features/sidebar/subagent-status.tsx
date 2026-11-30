@@ -24,7 +24,7 @@ export function SubagentStatus({ child }: { child: SessionSummary }) {
       ) : subagentRunning(child) ? (
         <RingSpinner aria-label={t('indicator.running')} className="size-[11.5px] border-[1.6px]" />
       ) : (
-        <span role="img" aria-label={t('subagents.done')} className="grid text-success">
+        <span role="img" aria-label={t('subagents.done')} className="grid text-(--subagent-done)">
           <Glyph icon={Tick02Icon} size={12} />
         </span>
       )}

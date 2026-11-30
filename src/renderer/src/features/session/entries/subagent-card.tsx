@@ -3,6 +3,7 @@ import {
   AiChat02Icon,
   AlertCircleIcon,
   ArrowRight01Icon,
+  StopCircleIcon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -145,13 +146,21 @@ function SubagentBlock({
             />
           ) : running ? (
             <RingSpinner aria-label={t('status.running')} className="size-3" />
-          ) : child && !cancelled ? (
+          ) : cancelled ? (
+            <HugeiconsIcon
+              icon={StopCircleIcon}
+              strokeWidth={1.9}
+              role="img"
+              aria-label={t('status.cancelled')}
+              className="size-3.5 text-(--subagent-stopped)"
+            />
+          ) : child ? (
             <HugeiconsIcon
               icon={Tick02Icon}
               strokeWidth={1.9}
               role="img"
               aria-label={t('status.done')}
-              className="size-3 text-success"
+              className="size-3 text-(--subagent-done)"
             />
           ) : null}
         </span>

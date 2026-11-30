@@ -1500,7 +1500,7 @@
   flex: none;
   place-items: center;
   width: 22px;
-  color: var(--success);
+  color: var(--subagent-done);
 }
 
 .kb-end[data-state='failed'] .kb-end__mark,
@@ -1509,7 +1509,7 @@
 }
 
 .kb-end[data-state='stopped'] .kb-end__mark {
-  color: var(--text-tertiary);
+  color: var(--subagent-stopped);
 }
 
 .kb-end__name {

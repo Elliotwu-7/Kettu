@@ -105,7 +105,8 @@ export function ReportLine({
           aria-hidden
           className={cn(
             'size-3.5 shrink-0',
-            done && 'text-success',
+            done && 'text-(--subagent-done)',
+            stopped && 'text-(--subagent-stopped)',
             !done && !stopped && 'text-danger',
           )}
         />

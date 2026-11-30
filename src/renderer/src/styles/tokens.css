@@ -126,6 +126,9 @@
   --info: #48525f;
   /* Amber, dark enough to read at 4.5:1 on the desk and on its tint. */
   --warning: #936600;
+  /* Subagent outcomes: blue when done (matching sidebar unread), amber when stopped. */
+  --subagent-done: #2463c7;
+  --subagent-stopped: #936600;
   /* Links are ink with a gray underline (thread-link), which darkens on hover. */
   --link: #10161e;
   --link-hover: #10161e;
@@ -871,6 +874,8 @@
     --brand-kettu-tile: linear-gradient(180deg, #ff7a3d, #e8540f);
     --info: #aeb6c1;
     --warning: #d9b463;
+    --subagent-done: #79b0ff;
+    --subagent-stopped: #d9b463;
     --link: #e8ecf1;
     --link-hover: #e8ecf1;
     --focus: #5b9aff;
@@ -1341,6 +1346,8 @@
   --brand-kettu-tile: linear-gradient(180deg, #ff7a3d, #e8540f);
   --info: #aeb6c1;
   --warning: #d9b463;
+  --subagent-done: #79b0ff;
+  --subagent-stopped: #d9b463;
   --link: #e8ecf1;
   --link-hover: #e8ecf1;
   --focus: #5b9aff;

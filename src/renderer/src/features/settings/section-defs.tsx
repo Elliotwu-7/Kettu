@@ -152,6 +152,7 @@ import {
   EffortControl,
   FontSize,
   GeneralSwitch,
+  GuidedQuestions,
   LightModelChoice,
   GhTool,
   GitTool,
@@ -404,6 +405,12 @@ export function useConversationSection(): SectionDef {
         setting: 'conversation.board-placement',
         group: group('board', t('conversation.groups.board')),
         render: () => <BoardPlacement />,
+      },
+      {
+        id: 'guided-questions',
+        setting: 'conversation.guided-questions',
+        group: group('question', t('conversation.groups.question')),
+        render: () => <GuidedQuestions label={t('conversation.guidedQuestions.name')} />,
       },
     ],
   }

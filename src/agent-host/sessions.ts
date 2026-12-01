@@ -2,7 +2,10 @@
 // session lifecycle, sub-sessions, and the session index.
 
 import type { DeviceAccessAnswer, DeviceAccessDecision } from '@shared/device-agent'
-import { isAntigravityQuotaError } from './antigravity-failover'
+import {
+  isAntigravityQuotaError,
+  isAntigravityTransientNotFoundError,
+} from './antigravity-failover'
 import type {
   GenUiAnswer,
   GenUiCreateRequest,
@@ -539,6 +542,8 @@ export interface SessionTimings {
   contextDebounceMs: number
   /** Minimum gap between repeated host-level disk-full attention notifications. */
   diskFullCooldownMs: number
+  /** Backoff delays (ms) before automatically retrying Antigravity transient upstream 404s. */
+  agyTransientNotFoundRetryMs: readonly number[]
 }
 
 /** The longest a thread's write waits after writes that failed. */
@@ -572,6 +577,7 @@ export const SESSION_TIMINGS: SessionTimings = {
   contextRefreshMs: CONTEXT_REFRESH_MS,
   contextDebounceMs: 500,
   diskFullCooldownMs: 60_000,
+  agyTransientNotFoundRetryMs: [1_500, 3_000],
 }
 
 export interface SessionEvents {
@@ -917,6 +923,8 @@ interface Turn {
   ended: boolean
   cancelRequested: boolean
   fallback: ReturnType<typeof setTimeout> | null
+  /** Aborts an in-progress transient-error retry backoff sleep immediately on cancel/finish. */
+  abortRetry: (() => void) | null
   /** The agent reported a request of the session's thread during the turn. */
   requested: boolean
   /** The agent started it between the host's turns, with no message, and says when it ends. */
@@ -1311,6 +1319,10 @@ const UPDATE_RESUME_PROMPT =
 /** What a session is sent when Kettu automatically resumes an unfinished conversation after restart. */
 const RESTART_RESUME_PROMPT =
   'The Kettu app was closed and restarted while you were still working on this task. Continue the work from where you left off.'
+
+/** What an Antigravity session is sent when auto-retrying after a mid-turn transient upstream 404. */
+const ANTIGRAVITY_TRANSIENT_404_CONTINUE_PROMPT =
+  'The previous Antigravity API request failed with a transient upstream error (NOT_FOUND 404: Requested entity was not found). Continue the work from where you left off.'
 
 /** When the session's prompt cache expires, from its main thread's latest request, if any. */
 function cacheExpiresAt(live: Live): number | null {
@@ -12783,6 +12795,7 @@ export class SessionManager {
       ended: false,
       cancelRequested: false,
       fallback: null,
+      abortRetry: null,
       requested: false,
       byAgent,
       interSession,
@@ -13474,28 +13487,172 @@ export class SessionManager {
         if (!entryId || live.thread.byId[entryId]?.kind !== 'user') return
         this.emit(live, [{ op: 'entry.update', id: entryId, changes: { agentRef: ref } }])
       }
-      const sending = (
-        turn.interSession
-          ? connection.prompt(live.record.acpSessionId, wire, sent, { interSession: true })
-          : connection.prompt(live.record.acpSessionId, wire, sent)
-      ).finally(() => {
-        if (live.unansweredCancel === turn) live.unansweredCancel = null
-      })
-      this.refreshContext(live)
-      // Sent: a retry after a failed sign-in sends what the thread shows, and the records stay
-      // until the turn ends, in case its message is given back.
-      this.commitAttachments(live, resolved)
-      turn.attachments = resolved.ids
-      turn.content = resolved.shown
-      const result = await sending
-      if (turn.ended) return
-      turn.markerSuggestion = result.markerSuggestion ?? null
-      this.deps.agents.signedIn(live.record.agentId)
-      this.endTurn(live, turn, result.stopReason, result.tokens, result.models)
+      let committed = false
+      let retryNoticeId: string | null = null
+      let attemptWire = wire
+      for (let attempt = 0; ; attempt++) {
+        const trackRef = attempt === 0 || attemptWire === wire ? sent : undefined
+        const sending = (
+          turn.interSession && attempt === 0
+            ? connection.prompt(live.record.acpSessionId, attemptWire, trackRef, {
+                interSession: true,
+              })
+            : connection.prompt(live.record.acpSessionId, attemptWire, trackRef)
+        ).finally(() => {
+          if (live.unansweredCancel === turn) live.unansweredCancel = null
+        })
+        if (!committed) {
+          committed = true
+          this.refreshContext(live)
+          // Sent: a retry after a failed sign-in sends what the thread shows, and the records stay
+          // until the turn ends, in case its message is given back.
+          this.commitAttachments(live, resolved)
+          turn.attachments = resolved.ids
+          turn.content = resolved.shown
+        }
+        try {
+          const result = await sending
+          if (turn.ended) return
+          if (retryNoticeId && live.thread.byId[retryNoticeId]?.kind === 'notice') {
+            this.emit(live, [
+              {
+                op: 'entry.update',
+                id: retryNoticeId,
+                changes: {
+                  severity: 'info',
+                  title: 'Antigravity 瞬态 404 已自动重试恢复',
+                  description: `自动重试 ${attempt} 次后已恢复正常。`,
+                },
+              },
+            ])
+          }
+          turn.markerSuggestion = result.markerSuggestion ?? null
+          this.deps.agents.signedIn(live.record.agentId)
+          this.endTurn(live, turn, result.stopReason, result.tokens, result.models)
+          return
+        } catch (error) {
+          if (turn.ended) return
+          const retryDelays = this.timings.agyTransientNotFoundRetryMs
+          if (
+            attempt < retryDelays.length &&
+            this.canRetryAntigravityTransientNotFound(live, turn, connection, error)
+          ) {
+            const delayMs = retryDelays[attempt]
+            const nextAttempt = attempt + 1
+            const maxAttempts = retryDelays.length
+            const secondsText = Number((delayMs / 1000).toFixed(1)).toString()
+            const errorNoticeId = error instanceof AgentRequestError ? error.noticeId : null
+            const existingId: string | null =
+              errorNoticeId && live.thread.byId[errorNoticeId]?.kind === 'notice'
+                ? errorNoticeId
+                : retryNoticeId && live.thread.byId[retryNoticeId]?.kind === 'notice'
+                  ? retryNoticeId
+                  : null
+            const noticeTitle = `Antigravity 上游瞬态 404，正在自动重试 (${nextAttempt}/${maxAttempts})`
+            const noticeDescription = `Google 服务端返回瞬态 NOT_FOUND (404)，将在 ${secondsText} 秒后自动继续…`
+            if (existingId) {
+              retryNoticeId = existingId
+              this.emit(live, [
+                {
+                  op: 'entry.update',
+                  id: existingId,
+                  changes: {
+                    severity: 'info',
+                    title: noticeTitle,
+                    description: noticeDescription,
+                  },
+                },
+              ])
+            } else {
+              retryNoticeId = this.nextId(live)
+              this.emit(live, [
+                {
+                  op: 'entry.add',
+                  entry: {
+                    kind: 'notice',
+                    id: retryNoticeId,
+                    severity: 'info',
+                    title: noticeTitle,
+                    description: noticeDescription,
+                    after: agentEntryBefore(live.thread),
+                  },
+                },
+              ])
+            }
+            this.deps.diagnostics.log(
+              'warn',
+              `Antigravity transient 404 on ${live.id}; auto-retrying (${nextAttempt}/${maxAttempts}) in ${delayMs}ms`,
+            )
+            const waited = await this.waitRetryBackoff(turn, delayMs)
+            if (turn.ended) return
+            if (!waited || turn.cancelRequested) {
+              if (retryNoticeId && live.thread.byId[retryNoticeId]?.kind === 'notice') {
+                this.emit(live, [
+                  {
+                    op: 'entry.update',
+                    id: retryNoticeId,
+                    changes: {
+                      severity: 'info',
+                      title: '已取消 Antigravity 自动重试',
+                      description: undefined,
+                    },
+                  },
+                ])
+              }
+              this.endTurn(live, turn, 'cancelled', null)
+              return
+            }
+            if (this.stopped || live.closing || live.connection !== connection) {
+              this.failTurn(live, turn, error, retryNoticeId)
+              return
+            }
+            attemptWire = agentAddedNothing(live.thread, turn.entryId)
+              ? wire
+              : [{ type: 'text', text: ANTIGRAVITY_TRANSIENT_404_CONTINUE_PROMPT }]
+            continue
+          }
+          this.failTurn(live, turn, error, retryNoticeId)
+          return
+        }
+      }
     } catch (error) {
       if (turn.ended) return
       this.failTurn(live, turn, error)
     }
+  }
+
+  private canRetryAntigravityTransientNotFound(
+    live: Live,
+    turn: Turn,
+    connection: AgentConnection,
+    error: unknown,
+  ): boolean {
+    if (harnessOf(live.record.agentId) !== 'antigravity') return false
+    if (turn.ended || turn.cancelRequested || this.stopped || live.closing) return false
+    if (live.connection !== connection) return false
+    if (error instanceof AgentRequestError) {
+      if (error.kind === 'closed' || error.kind === 'auth_required' || unknownSession(error)) {
+        return false
+      }
+    }
+    return isAntigravityTransientNotFoundError(agentError(error).message)
+  }
+
+  private waitRetryBackoff(turn: Turn, ms: number): Promise<boolean> {
+    if (ms <= 0) return Promise.resolve(!turn.ended && !turn.cancelRequested)
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const finish = (completed: boolean): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (turn.abortRetry === abort) turn.abortRetry = null
+        resolve(completed)
+      }
+      const abort = (): void => finish(false)
+      turn.abortRetry = abort
+      const timer = setTimeout(() => finish(true), ms)
+    })
   }
 
   /**
@@ -13909,6 +14066,11 @@ export class SessionManager {
     for (const ended of turn.ends.splice(0)) ended()
     if (turn.fallback) clearTimeout(turn.fallback)
     turn.fallback = null
+    if (turn.abortRetry) {
+      const abort = turn.abortRetry
+      turn.abortRetry = null
+      abort()
+    }
     if (live.turn === turn) live.turn = null
     this.syncRestartResume()
     live.sendNext = false
@@ -14726,7 +14888,12 @@ export class SessionManager {
     return [...paths]
   }
 
-  private failTurn(live: Live, turn: Turn, error: unknown): void {
+  private failTurn(
+    live: Live,
+    turn: Turn,
+    error: unknown,
+    overrideNoticeId: string | null = null,
+  ): void {
     const mapped = agentError(error)
     const closed = mapped.code === 'agent_unavailable'
     if (closed && turn.cancelRequested) {
@@ -14761,7 +14928,8 @@ export class SessionManager {
       : mapped.message
     live.record.lastTurn = this.failedTurn(live, failureText, now)
     this.planContinue(live.record)
-    const existingNoticeId = error instanceof AgentRequestError ? error.noticeId : null
+    const existingNoticeId =
+      (error instanceof AgentRequestError ? error.noticeId : null) ?? overrideNoticeId
     const reuseNotice =
       existingNoticeId !== null && live.thread.byId[existingNoticeId]?.kind === 'notice'
     const noticeId = reuseNotice ? existingNoticeId : this.nextId(live)
@@ -15637,6 +15805,12 @@ export class SessionManager {
     const turn = live.turn
     if (!turn || turn.ended || turn.cancelRequested) return
     turn.cancelRequested = true
+    if (turn.abortRetry) {
+      const ended = new Promise<void>((resolve) => turn.ends.push(resolve))
+      turn.abortRetry()
+      await ended
+      return
+    }
     if (!live.connection) {
       // Still attaching: the prompt never reached the agent.
       this.endTurn(live, turn, 'cancelled', null)

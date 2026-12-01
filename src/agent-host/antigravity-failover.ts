@@ -46,6 +46,12 @@ const NON_QUOTA_PATTERNS: readonly RegExp[] = [
   /\binvalid\s+params?\b/i,
 ]
 
+const TRANSIENT_NOT_FOUND_PATTERNS: readonly RegExp[] = [
+  /\bNOT_FOUND\s*\(\s*code\s*404\s*\)\s*:\s*Requested entity was not found\b/i,
+  /\btransport error\s*\(\s*NotFound\s*,\s*HTTP\s*404\s*\)\s*:\s*Requested entity was not found\b/i,
+  /\b(?:HTTP\s*404|code\s*404|NOT_FOUND)\b[\s\S]{0,80}\bRequested entity was not found\b/i,
+]
+
 /**
  * Returns true when an Antigravity turn/connection error message indicates quota exhaustion,
  * rate limiting, or model capacity exhaustion where switching accounts can recover the turn.
@@ -56,6 +62,19 @@ export function isAntigravityQuotaError(message: string | null | undefined): boo
   if (!text) return false
   if (NON_QUOTA_PATTERNS.some((re) => re.test(text))) return false
   return QUOTA_PATTERNS.some((re) => re.test(text))
+}
+
+/**
+ * Returns true when an Antigravity turn error matches Google Cloud Code Assist's transient
+ * upstream HTTP 404 (`NOT_FOUND (code 404): Requested entity was not found.`), which agy_cli
+ * treats as non-retryable even though retrying in the same session recovers cleanly.
+ */
+export function isAntigravityTransientNotFoundError(message: string | null | undefined): boolean {
+  if (!message) return false
+  const text = message.trim()
+  if (!text) return false
+  if (NON_QUOTA_PATTERNS.some((re) => re.test(text))) return false
+  return TRANSIENT_NOT_FOUND_PATTERNS.some((re) => re.test(text))
 }
 
 /** Sanitizes and deduplicates an Antigravity priority order list. */

@@ -7,6 +7,7 @@ import type { AntigravityAccountInfo } from '@shared/antigravity-accounts'
 import {
   AntigravityFailoverStore,
   isAntigravityQuotaError,
+  isAntigravityTransientNotFoundError,
   orderAntigravityAccounts,
 } from './antigravity-failover'
 
@@ -66,6 +67,33 @@ describe('isAntigravityQuotaError', () => {
     expect(isAntigravityQuotaError('spawn agy ENOENT')).toBe(false)
     expect(isAntigravityQuotaError('Syntax error in prompt')).toBe(false)
     expect(isAntigravityQuotaError('')).toBe(false)
+  })
+})
+
+describe('isAntigravityTransientNotFoundError', () => {
+  it('recognizes Google Antigravity upstream transient 404 entity-not-found messages', () => {
+    expect(
+      isAntigravityTransientNotFoundError('NOT_FOUND (code 404): Requested entity was not found.'),
+    ).toBe(true)
+    expect(
+      isAntigravityTransientNotFoundError(
+        'agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found.',
+      ),
+    ).toBe(true)
+    expect(
+      isAntigravityTransientNotFoundError(
+        'transport error (NotFound, HTTP 404): Requested entity was not found.',
+      ),
+    ).toBe(true)
+  })
+
+  it('ignores non-Google 404s, local missing files, cancellations, and quota errors', () => {
+    expect(isAntigravityTransientNotFoundError('HTTP 404 Not Found')).toBe(false)
+    expect(isAntigravityTransientNotFoundError('RESOURCE_NOT_FOUND: session missing')).toBe(false)
+    expect(isAntigravityTransientNotFoundError('ENOENT: no such file or directory')).toBe(false)
+    expect(isAntigravityTransientNotFoundError('Request cancelled')).toBe(false)
+    expect(isAntigravityTransientNotFoundError('RESOURCE_EXHAUSTED (429)')).toBe(false)
+    expect(isAntigravityTransientNotFoundError('')).toBe(false)
   })
 })
 

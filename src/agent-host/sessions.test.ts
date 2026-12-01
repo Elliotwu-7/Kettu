@@ -6979,3 +6979,256 @@ describe('compaction and context synchronization', () => {
     expect(afterSwitch.session.usage?.used).toBe(0)
   })
 })
+
+describe('Antigravity transient upstream 404 auto-retry', () => {
+  const TRANSIENT_404 =
+    'agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found.'
+
+  function makeTransientAgents(opts: {
+    prompt: (sid: string, wire: unknown[], agentId: string) => Promise<unknown>
+    cancel?: () => Promise<void>
+    onTarget?: (target: { apply: (out: { patches: unknown[]; effects: unknown[] }) => void }) => void
+  }): Record<string, unknown> {
+    const cancelFn = opts.cancel ?? (async () => {})
+    const connections = new Map<string, Record<string, unknown>>()
+    const connFor = (id: string) => {
+      let c = connections.get(id)
+      if (!c) {
+        c = {
+          newSession: async () => ({ sessionId: `acp-${id}`, config: [] }),
+          prompt: (sid: string, wire: unknown[]) => opts.prompt(sid, wire, id),
+          cancel: cancelFn,
+          register: (
+            _sid: string,
+            target: { apply: (out: { patches: unknown[]; effects: unknown[] }) => void },
+          ) => {
+            opts.onTarget?.(target)
+          },
+          unregister: () => {},
+          isClosed: false,
+        }
+        connections.set(id, c)
+      }
+      return c
+    }
+    const capabilities = {
+      loadSession: true,
+      listSessions: true,
+      resumeSession: true,
+      closeSession: false,
+      deleteSession: false,
+      forkSession: false,
+      forkAtMessage: false,
+      ownTitles: null,
+      logout: false,
+      steering: false,
+      mcpHttp: true,
+      mcpSse: false,
+      mcpStdio: true,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const runtimeFor = (id: string) => ({
+      agentId: id,
+      kettu: false,
+      init: {
+        name: id === 'antigravity' ? 'Google Antigravity' : id,
+        version: '1.0.0',
+        capabilities,
+        authMethods: [],
+        raw: null,
+      },
+      connection: connFor(id),
+    })
+    return {
+      name: (id: string) => (id === 'antigravity' ? 'Google Antigravity' : id),
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: (id: string) => runtimeFor(id),
+      ensureReady: async (id: string) => runtimeFor(id),
+    }
+  }
+
+  it('auto-retries mid-turn transient 404 with a continuation prompt and recovers cleanly', async () => {
+    let registeredTarget: {
+      apply: (out: { patches: unknown[]; effects: unknown[] }) => void
+    } | null = null
+    const prompts: unknown[][] = []
+    const prompt = vi.fn(async (_sid: string, wire: unknown[]) => {
+      prompts.push(wire)
+      if (prompts.length === 1) {
+        registeredTarget?.apply({
+          patches: [
+            {
+              op: 'entry.add',
+              entry: { kind: 'agent', id: 'a:1', markdown: 'Investigating logs…' },
+            },
+          ],
+          effects: [],
+        })
+        throw new AgentRequestError('agent_error', TRANSIENT_404)
+      }
+      registeredTarget?.apply({
+        patches: [{ op: 'entry.add', entry: { kind: 'agent', id: 'a:2', markdown: 'Done.' } }],
+        effects: [],
+      })
+      return { stopReason: 'end_turn' as const, tokens: null }
+    })
+    const agents = makeTransientAgents({
+      prompt: (sid, wire) => prompt(sid, wire),
+      onTarget: (target) => {
+        registeredTarget = target
+      },
+    })
+    const { sessions } = manager(
+      {},
+      { timings: { agyTransientNotFoundRetryMs: [5, 10] }, agents },
+    )
+    await sessions.load()
+    const created = await sessions.create({ agentId: 'antigravity', projectPath: '/repo' })
+    await sessions.prompt(created.id, [{ type: 'text', text: 'Locate the 404 issue' }])
+
+    await vi.waitFor(async () => {
+      const snap = await sessions.open(created.id)
+      expect(snap.session.status).toBe('ready')
+      expect(prompt).toHaveBeenCalledTimes(2)
+    })
+
+    // First attempt carried user prompt; mid-turn retry carried continuation prompt.
+    expect(JSON.stringify(prompts[0])).toContain('Locate the 404 issue')
+    expect(JSON.stringify(prompts[1])).toContain('NOT_FOUND 404')
+    expect(JSON.stringify(prompts[1])).not.toContain('Locate the 404 issue')
+
+    const snap = await sessions.open(created.id)
+    const notices = snap.entries.filter((e) => e.kind === 'notice')
+    expect(notices).toHaveLength(1)
+    expect(notices[0]?.severity).toBe('info')
+    expect(notices[0]?.title).toContain('已自动重试恢复')
+    await sessions.flush()
+  })
+
+  it('re-sends the original prompt when transient 404 fails before any agent output', async () => {
+    const prompts: unknown[][] = []
+    const prompt = vi.fn(async (_sid: string, wire: unknown[]) => {
+      prompts.push(wire)
+      if (prompts.length === 1) {
+        throw new AgentRequestError(
+          'agent_error',
+          'NOT_FOUND (code 404): Requested entity was not found.',
+        )
+      }
+      return { stopReason: 'end_turn' as const, tokens: null }
+    })
+    const agents = makeTransientAgents({ prompt: (sid, wire) => prompt(sid, wire) })
+    const { sessions } = manager(
+      {},
+      { timings: { agyTransientNotFoundRetryMs: [5, 10] }, agents },
+    )
+    await sessions.load()
+    const created = await sessions.create({ agentId: 'antigravity', projectPath: '/repo' })
+    await sessions.prompt(created.id, [{ type: 'text', text: 'First turn prompt' }])
+
+    await vi.waitFor(async () => {
+      const snap = await sessions.open(created.id)
+      expect(snap.session.status).toBe('ready')
+      expect(prompt).toHaveBeenCalledTimes(2)
+    })
+
+    expect(JSON.stringify(prompts[0])).toContain('First turn prompt')
+    expect(JSON.stringify(prompts[1])).toContain('First turn prompt')
+    await sessions.flush()
+  })
+
+  it('transitions the single retry notice into an error when all retries exhaust', async () => {
+    const prompt = vi.fn(async () => {
+      throw new AgentRequestError('agent_error', TRANSIENT_404)
+    })
+    const agents = makeTransientAgents({ prompt: () => prompt() })
+    const { sessions } = manager(
+      {},
+      { timings: { agyTransientNotFoundRetryMs: [5, 5] }, agents },
+    )
+    await sessions.load()
+    const created = await sessions.create({ agentId: 'antigravity', projectPath: '/repo' })
+    await sessions.prompt(created.id, [{ type: 'text', text: 'Still failing' }])
+
+    await vi.waitFor(async () => {
+      const snap = await sessions.open(created.id)
+      expect(snap.session.status).toBe('ready')
+      expect(prompt).toHaveBeenCalledTimes(3)
+    })
+
+    const snap = await sessions.open(created.id)
+    const notices = snap.entries.filter((e) => e.kind === 'notice')
+    expect(notices).toHaveLength(1)
+    expect(notices[0]?.severity).toBe('error')
+    expect(notices[0]?.cause).toBe('turn_failed')
+    await sessions.flush()
+  })
+
+  it('aborts retry backoff immediately on cancel without calling connection.cancel', async () => {
+    const cancel = vi.fn(async () => {})
+    const prompt = vi.fn(async () => {
+      throw new AgentRequestError('agent_error', TRANSIENT_404)
+    })
+    const agents = makeTransientAgents({ prompt: () => prompt(), cancel })
+    const { sessions } = manager(
+      {},
+      { timings: { agyTransientNotFoundRetryMs: [5_000] }, agents },
+    )
+    await sessions.load()
+    const created = await sessions.create({ agentId: 'antigravity', projectPath: '/repo' })
+    await sessions.prompt(created.id, [{ type: 'text', text: 'Cancel during backoff' }])
+
+    await vi.waitFor(async () => {
+      const snap = await sessions.open(created.id)
+      const notices = snap.entries.filter((e) => e.kind === 'notice')
+      expect(notices).toHaveLength(1)
+      expect(notices[0]?.title).toContain('正在自动重试')
+    })
+
+    await sessions.cancel(created.id)
+    const snap = await sessions.open(created.id)
+    expect(snap.session.status).toBe('ready')
+    expect(prompt).toHaveBeenCalledTimes(1)
+    expect(cancel).not.toHaveBeenCalled()
+    await sessions.flush()
+  })
+
+  it('does not auto-retry RESOURCE_NOT_FOUND (-32002) or non-Antigravity agents', async () => {
+    const agyPrompt = vi.fn(async () => {
+      throw new AgentRequestError(
+        'agent_error',
+        'NOT_FOUND (code 404): Requested entity was not found.',
+        -32002,
+      )
+    })
+    const claudePrompt = vi.fn(async () => {
+      throw new AgentRequestError('agent_error', TRANSIENT_404)
+    })
+    const agents = makeTransientAgents({
+      prompt: (_sid, _wire, id) => (id === 'antigravity' ? agyPrompt() : claudePrompt()),
+    })
+    const { sessions } = manager(
+      {},
+      { timings: { agyTransientNotFoundRetryMs: [5, 5] }, agents },
+    )
+    await sessions.load()
+    const agySess = await sessions.create({ agentId: 'antigravity', projectPath: '/repo' })
+    await sessions.prompt(agySess.id, [{ type: 'text', text: 'missing session' }])
+    await vi.waitFor(async () => {
+      expect((await sessions.open(agySess.id)).session.status).toBe('ready')
+    })
+    expect(agyPrompt).toHaveBeenCalledTimes(1)
+
+    const claudeSess = await sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+    await sessions.prompt(claudeSess.id, [{ type: 'text', text: 'non-agy' }])
+    await vi.waitFor(async () => {
+      expect((await sessions.open(claudeSess.id)).session.status).toBe('ready')
+    })
+    expect(claudePrompt).toHaveBeenCalledTimes(1)
+    await sessions.flush()
+  })
+})

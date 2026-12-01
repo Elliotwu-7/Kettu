@@ -8,6 +8,7 @@
 // token fields, offline JWT decode, or `agy`'s own local log files.
 
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -110,12 +111,36 @@ export function supportsAgyIsolation(version: string | null): boolean {
   return versionAtLeast(version, AGY_ISOLATION_MIN_VERSION)
 }
 
+/**
+ * Resolves the `.gemini` root and CLI app-data subdirectory inside an Antigravity home folder.
+ * Supports both Kettu-created `<home>/.gemini/antigravity-cli` and T3 flat `<home>/antigravity-cli`
+ * (or `<home>/antigravity-acp`) layouts.
+ */
+export function resolveAgyTokenLayout(
+  home: string,
+  platform: Platform = process.platform as Platform,
+): { geminiRoot: string; appDataDir: string } {
+  const p = pathMod(platform)
+  const nestedCli = p.join(home, '.gemini', 'antigravity-cli')
+  const flatCli = p.join(home, 'antigravity-cli')
+  const flatAcp = p.join(home, 'antigravity-acp')
+  if (!existsSync(nestedCli) && (existsSync(flatCli) || existsSync(flatAcp))) {
+    return {
+      geminiRoot: home,
+      appDataDir: existsSync(flatCli) ? 'antigravity-cli' : 'antigravity-acp',
+    }
+  }
+  return { geminiRoot: p.join(home, '.gemini'), appDataDir: 'antigravity-cli' }
+}
+
 /** Path to the file-backed OAuth token inside an Antigravity home folder. */
 export function antigravityTokenFile(
   home: string,
   platform: Platform = process.platform as Platform,
 ): string {
-  return pathMod(platform).join(home, '.gemini', 'antigravity-cli', AGY_TOKEN_FILENAME)
+  const p = pathMod(platform)
+  const { geminiRoot, appDataDir } = resolveAgyTokenLayout(home, platform)
+  return p.join(geminiRoot, appDataDir, AGY_TOKEN_FILENAME)
 }
 
 /** Deletes an environment variable from `out`, matching case-insensitively on Windows. */
@@ -354,16 +379,11 @@ export async function importAgyTokenText(
   }
   await writeAgyTokenFile(targetHome, normalized.json, options.platform)
   // Clear any stale ACP auth-state override so `agy acp` picks up the imported Google sign-in.
-  await rm(
-    pathMod(options.platform ?? (process.platform as Platform)).join(
-      targetHome,
-      '.gemini',
-      'antigravity-cli',
-      'cache',
-      'acp-auth-state.json',
-    ),
-    { force: true },
-  ).catch(() => {})
+  const plat = options.platform ?? (process.platform as Platform)
+  const { geminiRoot, appDataDir } = resolveAgyTokenLayout(targetHome, plat)
+  await rm(pathMod(plat).join(geminiRoot, appDataDir, 'cache', 'acp-auth-state.json'), {
+    force: true,
+  }).catch(() => {})
   return { email: normalized.email }
 }
 
@@ -373,10 +393,11 @@ export async function removeAgyLocalSignIn(
   platform: Platform = process.platform as Platform,
 ): Promise<void> {
   const p = pathMod(platform)
+  const { geminiRoot, appDataDir } = resolveAgyTokenLayout(targetHome, platform)
   const files = [
-    p.join(targetHome, '.gemini', 'antigravity-cli', AGY_TOKEN_FILENAME),
-    p.join(targetHome, '.gemini', AGY_LEGACY_TOKEN_FILENAME),
-    p.join(targetHome, '.gemini', 'antigravity-cli', 'cache', 'acp-auth-state.json'),
+    p.join(geminiRoot, appDataDir, AGY_TOKEN_FILENAME),
+    p.join(geminiRoot, AGY_LEGACY_TOKEN_FILENAME),
+    p.join(geminiRoot, appDataDir, 'cache', 'acp-auth-state.json'),
   ]
   await Promise.all(files.map((file) => rm(file, { force: true }).catch(() => {})))
 }
@@ -387,10 +408,11 @@ export async function probeAntigravityFolder(
   platform: Platform = process.platform as Platform,
 ): Promise<AgyFolderProbe> {
   const p = pathMod(platform)
-  const tokenPath = antigravityTokenFile(folder, platform)
+  const { geminiRoot, appDataDir } = resolveAgyTokenLayout(folder, platform)
+  const tokenPath = p.join(geminiRoot, appDataDir, AGY_TOKEN_FILENAME)
   const summary = await readAgyTokenSummary(tokenPath)
-  const configDir = p.join(folder, '.gemini', 'config')
-  const convDir = p.join(folder, '.gemini', 'antigravity-cli', 'conversations')
+  const configDir = p.join(geminiRoot, 'config')
+  const convDir = p.join(geminiRoot, appDataDir, 'conversations')
   const [hasConfig, hasSessions] = await Promise.all([
     readdir(configDir)
       .then((entries) => entries.some((name) => name !== '.migrated'))
@@ -441,7 +463,9 @@ export async function readAgyLogIdentity(
   home: string,
   platform: Platform = process.platform as Platform,
 ): Promise<AgyLogIdentity> {
-  const dir = pathMod(platform).join(home, '.gemini', 'antigravity-cli', 'log')
+  const p = pathMod(platform)
+  const { geminiRoot, appDataDir } = resolveAgyTokenLayout(home, platform)
+  const dir = p.join(geminiRoot, appDataDir, 'log')
   let entries: string[]
   try {
     entries = await readdir(dir)
@@ -614,15 +638,10 @@ export async function snapshotKeychainToFolder(
     throw new Error('The Antigravity sign-in in the system keyring is expired or unreadable.')
   }
   await writeAgyTokenFile(targetHome, JSON.stringify(decoded.rawObject), options.platform)
-  await rm(
-    pathMod(options.platform ?? (process.platform as Platform)).join(
-      targetHome,
-      '.gemini',
-      'antigravity-cli',
-      'cache',
-      'acp-auth-state.json',
-    ),
-    { force: true },
-  ).catch(() => {})
+  const plat = options.platform ?? (process.platform as Platform)
+  const { geminiRoot, appDataDir } = resolveAgyTokenLayout(targetHome, plat)
+  await rm(pathMod(plat).join(geminiRoot, appDataDir, 'cache', 'acp-auth-state.json'), {
+    force: true,
+  }).catch(() => {})
   return { email: decoded.email }
 }

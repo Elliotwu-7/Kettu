@@ -218,12 +218,18 @@
         }
       }
     },
+    "localApi": {
+      "name": "Local Control API",
+      "description": "Opt-in 127.0.0.1 loopback HTTP API with a per-run 0600 Bearer token so local scripts, LAN/IM bridges, and companion tools can drive Kettu sessions.",
+      "keywords": "local api http loopback bridge bot cli external webhook token 127.0.0.1"
+    },
     "groups": {
       "input": "Language and input",
       "sessions": "Sessions",
       "thread": "Thread",
       "startup": "Startup",
-      "cloud": "Kettu cloud"
+      "cloud": "Kettu cloud",
+      "integrations": "Local integrations"
     }
   },
   "conversation": {
@@ -3198,5 +3204,45 @@
     "save": "Save & apply",
     "saved": "Antigravity proxy settings saved",
     "invalidPort": "Local port must be an integer between 1024 and 65535"
+  },
+  "localApi": {
+    "runningBadge": "Listening · 127.0.0.1:{{port}}",
+    "stoppedBadge": "Off",
+    "saved": "Local Control API settings saved",
+    "invalidPort": "Port must be blank or an integer between 1024 and 65535",
+    "tokenRotated": "Bearer token rotated and local-api.json updated",
+    "copied": "Copied",
+    "copiedCurl": "Copied curl health check command",
+    "copy": "Copy",
+    "show": "Show",
+    "hide": "Hide",
+    "rotate": "Rotate token",
+    "copyCurl": "Copy curl example",
+    "endpoint": "Endpoint",
+    "connectFile": "Connection file (0600)",
+    "token": "Bearer token",
+    "maxMode": {
+      "label": "Permission ceiling",
+      "option": {
+        "read-only": "Read-only",
+        "auto": "Auto",
+        "full-access": "Full access"
+      },
+      "desc": {
+        "read-only": "External sessions may only inspect and read without modifying files.",
+        "auto": "Recommended default: allows edits and safe commands; sensitive actions still ask.",
+        "full-access": "Unattended full access for trusted automation; skips approval prompts."
+      }
+    },
+    "allowUserSend": {
+      "label": "Allow sending to user-created sessions",
+      "description": "When off, POST /sessions/:id/send can only message sessions created by Local API or Bot main sessions."
+    },
+    "port": {
+      "label": "Fixed loopback port (optional)",
+      "description": "Leave blank to pick an ephemeral 127.0.0.1 port automatically on each start.",
+      "placeholder": "Auto",
+      "apply": "Apply"
+    }
   }
 }

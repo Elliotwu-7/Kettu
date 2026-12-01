@@ -217,12 +217,18 @@
         }
       }
     },
+    "localApi": {
+      "name": "本机控制 API（Local Control API）",
+      "description": "默认关闭的 127.0.0.1 回环 HTTP 接口（每次启动生成 0600 权限随机 Bearer Token），供本机脚本、IM/局域网机器人网关和伴随工具程序化调用 Kettu 会话。",
+      "keywords": "本地 本机 控制 API 对外调用 机器人 网关 桥接 回环 token local api loopback bridge bot cli 127.0.0.1"
+    },
     "groups": {
       "input": "语言与输入",
       "sessions": "会话",
       "thread": "对话",
       "startup": "启动",
-      "cloud": "Kettu 云服务"
+      "cloud": "Kettu 云服务",
+      "integrations": "本机集成与对外调用"
     }
   },
   "conversation": {
@@ -3152,5 +3158,45 @@
     "save": "保存并应用",
     "saved": "已保存 Antigravity 专属代理设置",
     "invalidPort": "本地端口必须是 1024–65535 之间的整数"
+  },
+  "localApi": {
+    "runningBadge": "运行中 · 127.0.0.1:{{port}}",
+    "stoppedBadge": "已关闭",
+    "saved": "已保存本机控制 API 设置",
+    "invalidPort": "端口必须留空或为 1024–65535 之间的整数",
+    "tokenRotated": "已轮换 Bearer Token 并更新 local-api.json",
+    "copied": "已复制",
+    "copiedCurl": "已复制 curl 测试命令",
+    "copy": "复制",
+    "show": "显示",
+    "hide": "隐藏",
+    "rotate": "轮换 Token",
+    "copyCurl": "复制 curl 示例",
+    "endpoint": "监听地址",
+    "connectFile": "连接文件（0600）",
+    "token": "Bearer Token",
+    "maxMode": {
+      "label": "权限上限（Ceiling）",
+      "option": {
+        "read-only": "仅只读",
+        "auto": "自动（推荐）",
+        "full-access": "完全权限"
+      },
+      "desc": {
+        "read-only": "通过本机 API 新建的会话仅限只读排查，禁止写文件或高危命令。",
+        "auto": "推荐默认：允许常规编辑与安全命令，敏感操作仍需人工审批。",
+        "full-access": "无人值守全权限（跳过审批弹窗），仅在信任本机自动化网关时开启。"
+      }
+    },
+    "allowUserSend": {
+      "label": "允许向用户手动创建的会话发消息",
+      "description": "关闭时，POST /sessions/:id/send 仅允许操作由本机 API 创建的会话及 Bot 主会话。"
+    },
+    "port": {
+      "label": "固定回环端口（可选）",
+      "description": "留空则每次启动自动分配随机 127.0.0.1 端口（写入 local-api.json）。",
+      "placeholder": "自动分配",
+      "apply": "应用"
+    }
   }
 }

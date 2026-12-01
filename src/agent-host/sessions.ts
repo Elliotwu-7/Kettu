@@ -17568,6 +17568,8 @@ export class SessionManager {
         else if (harness === 'deepseek') options[optionId] = 'auto'
       } else if (requested === 'read-only') {
         options[optionId] = harness === 'codex' ? 'read-only' : 'default'
+      } else if (requested === 'auto') {
+        options[optionId] = harness === 'codex' ? 'agent' : 'auto'
       } else {
         options[optionId] = requested
       }

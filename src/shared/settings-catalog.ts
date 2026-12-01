@@ -659,6 +659,16 @@ const ENTRIES = {
     part: 'desktop',
     kind: 'info',
   },
+  'general.local-api': {
+    section: 'general',
+    row: 'local-api',
+    group: 'general.groups.integrations',
+    name: 'general.localApi.name',
+    description: 'general.localApi.description',
+    keywords: 'general.localApi.keywords',
+    part: 'host',
+    kind: 'info',
+  },
 
   // ---- Conversation
   'conversation.board-placement': {

@@ -2450,6 +2450,7 @@ export class AgentHost {
             return
           }
           this.hub.broadcast(event)
+          this.localApi.emitSessionSummary(summary)
           if (summary.scratch || summary.worktree) this.sendFolders()
           this.scheduleActivity()
           void this.bots.onLocalSessionUpdate({
@@ -2865,6 +2866,8 @@ export class AgentHost {
       startSession: (params) => this.sessions.startLocalSession(params),
       sendSession: (sessionId, prompt, now) =>
         this.sessions.sendLocalMessage(sessionId, prompt, now),
+      cancelSession: (sessionId) => this.sessions.cancel(sessionId),
+      archiveSession: (sessionId) => this.sessions.archive(sessionId),
       listBots: async () => (await this.bots.list()).bots,
       log,
     })
@@ -3005,8 +3008,12 @@ export class AgentHost {
     host.idleRelease.start()
     options.send({ type: 'host:service-port', port: host.artifactService.listeningPort })
     await host.writeConnect()
-    await host.localApi.start().catch((error: unknown) => {
-      writeLog('warn', 'host', `Local control API failed to start: ${(error as Error).message}`)
+    await host.localApi.init().catch((error: unknown) => {
+      writeLog(
+        'warn',
+        'host',
+        `Local control API failed to initialize: ${(error as Error).message}`,
+      )
     })
     options.send({ type: 'host:ready' })
     // Rewrites the bridge's path in agents' files when the app moved, and catches up on changes.
@@ -5829,6 +5836,9 @@ export class AgentHost {
       'antigravity.proxy.selectNode': (params) => this.antigravityProxy.selectNode(params.nodeName),
       'antigravity.proxy.probe': () => this.antigravityProxy.probe(),
       'antigravity.proxy.installCore': () => this.antigravityProxy.installMihomoCore(),
+      'localApi.status': () => this.localApi.status(),
+      'localApi.save': (params) => this.localApi.save(params),
+      'localApi.rotateToken': () => this.localApi.rotateToken(),
       'externalImport.scan': (params) => this.getExternalImporter().scan(params?.sources),
       'externalImport.run': (params) => this.getExternalImporter().run(params),
       'agents.check': ({ agentId }) => agents.check(agentId),

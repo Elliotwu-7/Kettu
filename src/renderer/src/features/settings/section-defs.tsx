@@ -86,6 +86,7 @@ import {
 } from './harness-section'
 import { ArchivedSection } from './archived-section'
 import { CloudSwitchRow, OtherConnections } from './cloud-section'
+import { LocalApiBlock } from './local-api-section'
 import { useCloudOffHere } from './use-cloud-off-here'
 import { useGitHubOnly } from './use-github-only'
 import { FontFamily, FontsCard } from './font-family'
@@ -206,6 +207,7 @@ export function useGeneralSection(): SectionDef {
   const cloud = group('cloud', t('general.groups.cloud'), {
     note: <GroupNote>{t('general.cloud.note')}</GroupNote>,
   })
+  const integrations = group('integrations', t('general.groups.integrations'))
   const loginItem = useLoginItemStatus()
   const openAtLoginDescription = loginItem
     ? !loginItem.available
@@ -388,6 +390,13 @@ export function useGeneralSection(): SectionDef {
         group: cloud,
         layout: 'block',
         render: (text) => <OtherConnections text={text} />,
+      },
+      {
+        id: 'local-api',
+        setting: 'general.local-api',
+        group: integrations,
+        layout: 'block',
+        render: (text) => <LocalApiBlock text={text} />,
       },
     ],
   }

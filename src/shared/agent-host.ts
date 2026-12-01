@@ -37,6 +37,13 @@ export type {
   AntigravityProxyStatus,
   MihomoCoreSource,
 } from './antigravity-proxy'
+import type { LocalApiSaveInput, LocalApiStatus } from './local-api'
+export type {
+  LocalApiConfig,
+  LocalApiMaxMode,
+  LocalApiSaveInput,
+  LocalApiStatus,
+} from './local-api'
 import type {
   ExternalImportRunInput,
   ExternalImportRunResult,
@@ -2228,6 +2235,18 @@ export interface HostContract {
     params: Record<string, never>
     result: AntigravityProxyStatus
   }
+  'localApi.status': {
+    params: Record<string, never>
+    result: LocalApiStatus
+  }
+  'localApi.save': {
+    params: LocalApiSaveInput
+    result: LocalApiStatus
+  }
+  'localApi.rotateToken': {
+    params: Record<string, never>
+    result: LocalApiStatus
+  }
   'sessions.open': {
     params: { sessionId: string }
     result: SessionSnapshot
@@ -3269,6 +3288,9 @@ export const HOST_METHODS = [
   'antigravity.proxy.selectNode',
   'antigravity.proxy.probe',
   'antigravity.proxy.installCore',
+  'localApi.status',
+  'localApi.save',
+  'localApi.rotateToken',
   'sessions.open',
   'sessions.snapshot',
   'sessions.page',

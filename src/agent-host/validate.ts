@@ -1,6 +1,7 @@
 import type { McpImportChoice } from '@shared/mcp-discovery'
 import { EXTERNAL_IMPORT_SOURCES, type ExternalImportSource } from '@shared/external-import'
 import type { AntigravityProxyMode, AntigravityProxySaveInput } from '@shared/antigravity-proxy'
+import { isLocalApiMaxMode, type LocalApiSaveInput } from '@shared/local-api'
 // Hand-written guards for every request on the agent host port. A validator returns a fresh
 // params object with only the known fields, or throws `invalid_params` before anything runs.
 
@@ -3772,8 +3773,7 @@ export function createValidators(platform: Platform): Validators {
     'git.pullRequest': (params) => {
       const o = fields(params)
       const url = string(o, 'url', URL_CHARS)
-      if (!isPullRequestUrl(url))
-        throw invalidParams('url is not a GitHub or Gitee pull request')
+      if (!isPullRequestUrl(url)) throw invalidParams('url is not a GitHub or Gitee pull request')
       if (o.fresh !== undefined && typeof o.fresh !== 'boolean') {
         throw invalidParams('fresh must be a boolean')
       }
@@ -4769,6 +4769,43 @@ export function createValidators(platform: Platform): Validators {
           map[k] = trimmed
         }
         out.accountProxies = map
+      }
+      return out
+    },
+    'localApi.status': () => ({}),
+    'localApi.rotateToken': () => ({}),
+    'localApi.save': (params) => {
+      const o = fields(params)
+      const out: LocalApiSaveInput = {}
+      if (o.enabled !== undefined) {
+        if (typeof o.enabled !== 'boolean') {
+          throw invalidParams('enabled must be a boolean')
+        }
+        out.enabled = o.enabled
+      }
+      if (o.port !== undefined) {
+        if (
+          o.port !== null &&
+          (typeof o.port !== 'number' ||
+            !Number.isInteger(o.port) ||
+            o.port < 1024 ||
+            o.port > 65535)
+        ) {
+          throw invalidParams('port must be null or an integer between 1024 and 65535')
+        }
+        out.port = o.port
+      }
+      if (o.maxMode !== undefined) {
+        if (!isLocalApiMaxMode(o.maxMode)) {
+          throw invalidParams('maxMode must be one of "read-only", "auto", "full-access"')
+        }
+        out.maxMode = o.maxMode
+      }
+      if (o.allowSendToUserSessions !== undefined) {
+        if (typeof o.allowSendToUserSessions !== 'boolean') {
+          throw invalidParams('allowSendToUserSessions must be a boolean')
+        }
+        out.allowSendToUserSessions = o.allowSendToUserSessions
       }
       return out
     },

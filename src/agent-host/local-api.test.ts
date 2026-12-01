@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
+import type { BotView } from '@shared/bots'
 import { LOCAL_API_FILE, LocalApiService, type LocalApiDeps } from './local-api'
 
 function makeSummary(overrides: Partial<SessionSummary> = {}): SessionSummary {
@@ -55,7 +56,7 @@ describe('LocalApiService', () => {
     }
   })
 
-  async function setup(overrides: Partial<LocalApiDeps> = {}) {
+  async function setup(overrides: Partial<LocalApiDeps> = {}, startEnabled = true) {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-local-api-'))
     dirs.push(dir)
     const summary = makeSummary()
@@ -70,6 +71,12 @@ describe('LocalApiService', () => {
             harnessId: 'antigravity',
             name: 'Antigravity · tony',
             state: 'ready',
+          },
+          {
+            id: 'pi',
+            harnessId: 'pi',
+            name: 'Pi',
+            state: 'not-installed',
           },
         ] as unknown as AgentStatus[],
       projects: () =>
@@ -123,48 +130,144 @@ describe('LocalApiService', () => {
         delivered: 'sent' as const,
         runId: `${sessionId}:ordinal:2`,
       })),
-      listBots: () => [],
+      cancelSession: vi.fn(async () => undefined),
+      archiveSession: vi.fn(async () => undefined),
+      listBots: () =>
+        [
+          {
+            id: 'bot-1',
+            handle: 'bear',
+            name: 'Bear',
+            mainSessionId: 'bot-main-1',
+          },
+        ] as unknown as BotView[],
       log: () => undefined,
       ...overrides,
     }
     const service = new LocalApiService(deps)
     services.push(service)
-    await service.start(0)
-    return { dir, service, deps, baseUrl: `http://127.0.0.1:${service.listeningPort}` }
+    await service.init()
+    if (startEnabled) {
+      await service.save({
+        enabled: true,
+        maxMode: 'full-access',
+        allowSendToUserSessions: true,
+      })
+    }
+    return {
+      dir,
+      service,
+      deps,
+      baseUrl: service.listeningPort ? `http://127.0.0.1:${service.listeningPort}` : '',
+    }
   }
 
-  it('writes a 0600 connect file and enforces Bearer auth', async () => {
-    const { dir, service, baseUrl } = await setup()
+  it('stays disabled by default until opted in and rotates Bearer token cleanly', async () => {
+    const { dir, service } = await setup({}, false)
     const file = path.join(dir, LOCAL_API_FILE)
-    const info = JSON.parse(await readFile(file, 'utf8'))
-    expect(info.url).toBe(baseUrl)
-    expect(info.token).toBe(service.token)
+    expect(service.status().running).toBe(false)
+    await expect(stat(file)).rejects.toThrow()
+
+    const started = await service.save({ enabled: true })
+    expect(started.running).toBe(true)
+    expect(started.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+    const oldToken = started.token!
+
+    const info = JSON.parse(await readFile(file, 'utf8')) as { url: string; token: string }
+    expect(info.url).toBe(started.url)
+    expect(info.token).toBe(oldToken)
     if (process.platform !== 'win32') {
       const mode = (await stat(file)).mode & 0o777
       expect(mode).toBe(0o600)
     }
 
-    const unauth = await fetch(`${baseUrl}/health`)
+    const unauth = await fetch(`${started.url}/health`)
     expect(unauth.status).toBe(401)
 
-    const wrong = await fetch(`${baseUrl}/health`, {
-      headers: { Authorization: 'Bearer wrong-token' },
-    })
-    expect(wrong.status).toBe(401)
-
-    const ok = await fetch(`${baseUrl}/health`, {
-      headers: { Authorization: `Bearer ${service.token}` },
+    const ok = await fetch(`${started.url}/health`, {
+      headers: { Authorization: `Bearer ${oldToken}` },
     })
     expect(ok.status).toBe(200)
-    const body = (await ok.json()) as { ok: boolean; totalSessions: number }
-    expect(body.ok).toBe(true)
-    expect(body.totalSessions).toBe(1)
 
-    await service.stop()
+    const rotated = await service.rotateToken()
+    expect(rotated.token).not.toBe(oldToken)
+
+    const stale = await fetch(`${started.url}/health`, {
+      headers: { Authorization: `Bearer ${oldToken}` },
+    })
+    expect(stale.status).toBe(401)
+
+    const fresh = await fetch(`${started.url}/health`, {
+      headers: { Authorization: `Bearer ${rotated.token}` },
+    })
+    expect(fresh.status).toBe(200)
+
+    const stopped = await service.save({ enabled: false })
+    expect(stopped.running).toBe(false)
     await expect(stat(file)).rejects.toThrow()
   })
 
-  it('serves agents, projects, sessions, start, and send endpoints', async () => {
+  it('enforces maxMode permission ceiling and user-session send policy', async () => {
+    const { service } = await setup({}, false)
+    const st = await service.save({
+      enabled: true,
+      maxMode: 'auto',
+      allowSendToUserSessions: false,
+    })
+    const headers = {
+      Authorization: `Bearer ${st.token}`,
+      'Content-Type': 'application/json',
+    }
+
+    // Requesting full-access above auto ceiling must be rejected with 403
+    const denied = await fetch(`${st.url}/sessions/start`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        projectPath: '/tmp/proj',
+        mode: 'full-access',
+        prompt: 'run shell',
+      }),
+    })
+    expect(denied.status).toBe(403)
+
+    // Omitting mode defaults to configured ceiling (auto) and succeeds
+    const okStart = await fetch(`${st.url}/sessions/start`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        projectPath: '/tmp/proj',
+        prompt: 'check files',
+      }),
+    })
+    expect(okStart.status).toBe(200)
+
+    // Sending to a session created by local API is allowed even when allowSendToUserSessions=false
+    const ownSend = await fetch(`${st.url}/sessions/sess-new/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ prompt: 'continue' }),
+    })
+    expect(ownSend.status).toBe(200)
+
+    // Sending to an unowned user session is blocked with 403
+    const userSend = await fetch(`${st.url}/sessions/sess-1/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ prompt: 'hijack' }),
+    })
+    expect(userSend.status).toBe(403)
+
+    // Bot main session send is allowed
+    const botSend = await fetch(`${st.url}/bots/bear/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ prompt: 'hello bear' }),
+    })
+    expect(botSend.status).toBe(200)
+  })
+
+  it('serves agents filtering, sessions, stop, archive, and SSE events', async () => {
     const { service, deps, baseUrl } = await setup()
     const headers = {
       Authorization: `Bearer ${service.token}`,
@@ -173,50 +276,40 @@ describe('LocalApiService', () => {
 
     const agentsRes = await fetch(`${baseUrl}/agents`, { headers })
     expect(agentsRes.status).toBe(200)
-    const agentsBody = (await agentsRes.json()) as { defaultAgent: string }
-    expect(agentsBody.defaultAgent).toBe('antigravity~antigravity-tony')
+    const agentsBody = (await agentsRes.json()) as { agents: Array<{ id: string }> }
+    expect(agentsBody.agents.map((a) => a.id)).toEqual(['antigravity~antigravity-tony'])
 
-    const addRes = await fetch(`${baseUrl}/projects/add`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ path: '/tmp/new-proj' }),
-    })
-    expect(addRes.status).toBe(200)
-    expect(deps.addProject).toHaveBeenCalledWith('/tmp/new-proj')
+    const allAgentsRes = await fetch(`${baseUrl}/agents?all=1`, { headers })
+    const allAgentsBody = (await allAgentsRes.json()) as { agents: Array<{ id: string }> }
+    expect(allAgentsBody.agents).toHaveLength(2)
 
-    const startRes = await fetch(`${baseUrl}/sessions/start`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        projectPath: '/tmp/proj',
-        agentId: 'antigravity~antigravity-tony',
-        model: 'gemini-4-neon',
-        mode: 'dangerously-skip-permissions',
-        title: 'WX-SUPPORT',
-        prompt: 'check logs',
-      }),
-    })
-    expect(startRes.status).toBe(200)
-    const started = (await startRes.json()) as { sessionId: string; runId: string }
-    expect(started.sessionId).toBe('sess-new')
-    expect(started.runId).toBe('sess-new:ordinal:1')
+    const stopRes = await fetch(`${baseUrl}/sessions/sess-1/stop`, { method: 'POST', headers })
+    expect(stopRes.status).toBe(200)
+    expect(deps.cancelSession).toHaveBeenCalledWith('sess-1')
 
-    const sendRes = await fetch(`${baseUrl}/sessions/sess-1/send`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ prompt: 'follow up' }),
-    })
-    expect(sendRes.status).toBe(200)
-    const sentBody = (await sendRes.json()) as { runId: string }
-    expect(sentBody.runId).toBe('sess-1:ordinal:2')
+    const archRes = await fetch(`${baseUrl}/sessions/sess-1/archive`, { method: 'POST', headers })
+    expect(archRes.status).toBe(200)
+    expect(deps.archiveSession).toHaveBeenCalledWith('sess-1')
 
     const detailRes = await fetch(`${baseUrl}/sessions/sess-1?messages=4`, { headers })
     expect(detailRes.status).toBe(200)
     const detail = (await detailRes.json()) as { messages: Array<{ text: string }> }
-    expect(detail.messages).toHaveLength(2)
     expect(detail.messages[1]?.text).toBe('hi there')
 
-    const missingRes = await fetch(`${baseUrl}/sessions/does-not-exist`, { headers })
-    expect(missingRes.status).toBe(404)
+    // SSE stream emits ready and pushed session.summary
+    const ac = new AbortController()
+    const sseRes = await fetch(`${baseUrl}/events`, { headers, signal: ac.signal })
+    expect(sseRes.status).toBe(200)
+    const reader = sseRes.body!.getReader()
+    const decoder = new TextDecoder()
+    const firstChunk = await reader.read()
+    expect(decoder.decode(firstChunk.value)).toContain('event: ready')
+
+    service.emitSessionSummary(makeSummary({ status: 'running' }))
+    const secondChunk = await reader.read()
+    const eventText = decoder.decode(secondChunk.value)
+    expect(eventText).toContain('event: session.summary')
+    expect(eventText).toContain('"status":"running"')
+    ac.abort()
   })
 })

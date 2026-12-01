@@ -1,21 +1,33 @@
-// Local loopback HTTP control API for trusted same-user tools on this computer (such as LAN
-// bridges). Listens only on 127.0.0.1, requires a per-run random Bearer token stored in a 0600
-// connection file inside Kettu's userDataPath, and exposes read/write operations on live projects,
-// agents, sessions and Bots.
+// Opt-in local loopback HTTP control API for trusted same-user tools on this computer (such as
+// LAN/IM bridges, personal assistants, CLI wrappers, and companion editors).
+// Strictly binds 127.0.0.1, requires a per-run 256-bit random Bearer token written to a 0600
+// connection file inside Kettu's userDataPath, and enforces configurable permission ceilings.
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
 import type { BotView } from '@shared/bots'
+import {
+  DEFAULT_LOCAL_API_CONFIG,
+  isLocalApiMaxMode,
+  type LocalApiConfig,
+  type LocalApiMaxMode,
+  type LocalApiSaveInput,
+  type LocalApiStatus,
+} from '@shared/local-api'
 import { isAgentId, type AgentId } from '@shared/thread'
 import { HostError } from './errors'
 import type { LogFn } from './storage'
 
 export const LOCAL_API_FILE = 'local-api.json'
+export const LOCAL_API_CONFIG_FILE = 'local-api-config.json'
 const MAX_BODY_BYTES = 2 * 1024 * 1024
+const MAX_SSE_CLIENTS = 16
+const SSE_KEEPALIVE_MS = 25_000
+const MAX_OWNED_SESSIONS = 500
 
 export interface LocalMessageItem {
   role: 'user' | 'assistant'
@@ -61,6 +73,8 @@ export interface LocalApiDeps {
     prompt: string
   }) => Promise<LocalStartResult>
   sendSession: (sessionId: string, prompt: string, now?: boolean) => Promise<LocalSendResult>
+  cancelSession?: (sessionId: string) => Promise<void>
+  archiveSession?: (sessionId: string) => Promise<void>
   listBots: () => Promise<BotView[]> | BotView[]
   log: LogFn
 }
@@ -140,15 +154,79 @@ function tokenMatches(actual: string, expected: Buffer): boolean {
   return timingSafeEqual(actualBuf, expected)
 }
 
+function modeRank(mode: string): number {
+  const low = mode.trim().toLowerCase()
+  if (low === 'read-only' || low === 'plan' || low === 'default') return 0
+  if (
+    low === 'full-access' ||
+    low === 'dangerously-skip-permissions' ||
+    low === 'bypasspermissions' ||
+    low === 'agent-full-access'
+  ) {
+    return 2
+  }
+  // auto / accept-edits / acceptEdits / workspace-write / agent
+  return 1
+}
+
+function ceilingRank(maxMode: LocalApiMaxMode): number {
+  if (maxMode === 'read-only') return 0
+  if (maxMode === 'full-access') return 2
+  return 1
+}
+
+function normalizePort(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1024 || value > 65535) {
+    throw new HostError('invalid_params', 'port must be null or an integer between 1024 and 65535')
+  }
+  return value
+}
+
+function normalizeConfig(raw: unknown): LocalApiConfig {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { ...DEFAULT_LOCAL_API_CONFIG }
+  }
+  const o = raw as Record<string, unknown>
+  const enabled = typeof o.enabled === 'boolean' ? o.enabled : DEFAULT_LOCAL_API_CONFIG.enabled
+  let port: number | null = DEFAULT_LOCAL_API_CONFIG.port
+  if (typeof o.port === 'number' && Number.isInteger(o.port) && o.port >= 1024 && o.port <= 65535) {
+    port = o.port
+  }
+  const maxMode: LocalApiMaxMode = isLocalApiMaxMode(o.maxMode)
+    ? o.maxMode
+    : DEFAULT_LOCAL_API_CONFIG.maxMode
+  const allowSendToUserSessions =
+    typeof o.allowSendToUserSessions === 'boolean'
+      ? o.allowSendToUserSessions
+      : DEFAULT_LOCAL_API_CONFIG.allowSendToUserSessions
+  return { enabled, port, maxMode, allowSendToUserSessions }
+}
+
+function isUsableAgent(agent: AgentStatus): boolean {
+  if (agent.disabled || agent.uninstalled || agent.registered === false) return false
+  const state = String((agent as { state?: unknown }).state ?? '').toLowerCase()
+  if (state === 'not-installed' || state === 'not_installed') return false
+  return true
+}
+
 export class LocalApiService {
   private server: Server | null = null
   private port: number | null = null
-  private readonly tokenHex = randomBytes(32).toString('hex')
-  private readonly tokenBuf = Buffer.from(this.tokenHex, 'utf8')
+  private startedAt: number | null = null
+  private lastError: string | null = null
+  private tokenHex = randomBytes(32).toString('hex')
+  private tokenBuf = Buffer.from(this.tokenHex, 'utf8')
+  private config: LocalApiConfig = { ...DEFAULT_LOCAL_API_CONFIG }
   private readonly connectFile: string
+  private readonly configFile: string
+  private readonly ownedSessions = new Set<string>()
+  private readonly sseClients = new Set<ServerResponse>()
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(private readonly deps: LocalApiDeps) {
     this.connectFile = path.join(deps.userDataPath, LOCAL_API_FILE)
+    this.configFile = path.join(deps.userDataPath, LOCAL_API_CONFIG_FILE)
   }
 
   get listeningPort(): number | null {
@@ -157,6 +235,86 @@ export class LocalApiService {
 
   get token(): string {
     return this.tokenHex
+  }
+
+  status(): LocalApiStatus {
+    const running = this.server !== null && this.port !== null
+    return {
+      config: { ...this.config },
+      running,
+      url: running ? `http://127.0.0.1:${this.port}` : null,
+      port: this.port,
+      connectFile: this.connectFile,
+      token: running ? this.tokenHex : null,
+      activeSseClients: this.sseClients.size,
+      startedAt: this.startedAt,
+      error: this.lastError,
+    }
+  }
+
+  /** Loads persisted config and starts listening only when explicitly enabled. */
+  async init(): Promise<void> {
+    await this.loadConfig()
+    if (!this.config.enabled) {
+      await unlink(this.connectFile).catch(() => undefined)
+      return
+    }
+    try {
+      await this.start(this.config.port ?? 0)
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error)
+      this.deps.log('warn', `Local control API failed to start: ${this.lastError}`)
+    }
+  }
+
+  async save(input: LocalApiSaveInput): Promise<LocalApiStatus> {
+    const next: LocalApiConfig = { ...this.config }
+    if (input.enabled !== undefined) next.enabled = Boolean(input.enabled)
+    if (input.port !== undefined) next.port = normalizePort(input.port)
+    if (input.maxMode !== undefined) {
+      if (!isLocalApiMaxMode(input.maxMode)) {
+        throw new HostError('invalid_params', 'maxMode must be read-only, auto, or full-access')
+      }
+      next.maxMode = input.maxMode
+    }
+    if (input.allowSendToUserSessions !== undefined) {
+      next.allowSendToUserSessions = Boolean(input.allowSendToUserSessions)
+    }
+
+    const prev = this.config
+    this.config = next
+    await this.saveConfig()
+    this.lastError = null
+
+    if (!next.enabled) {
+      await this.stop()
+      return this.status()
+    }
+
+    const portChanged = prev.port !== next.port
+    if (!this.server || portChanged) {
+      if (this.server) await this.stop()
+      try {
+        await this.start(next.port ?? 0)
+      } catch (error) {
+        this.lastError = error instanceof Error ? error.message : String(error)
+        throw new HostError('internal', `Failed to bind local API port: ${this.lastError}`)
+      }
+    } else {
+      await this.writeConnectFile()
+    }
+    return this.status()
+  }
+
+  async rotateToken(): Promise<LocalApiStatus> {
+    this.tokenHex = randomBytes(32).toString('hex')
+    this.tokenBuf = Buffer.from(this.tokenHex, 'utf8')
+    this.closeAllSse()
+    if (this.server && this.port !== null) {
+      await this.writeConnectFile()
+    }
+    this.deps.log('info', 'Local control API token rotated')
+    return this.status()
   }
 
   async start(preferredPort = 0): Promise<void> {
@@ -178,18 +336,102 @@ export class LocalApiService {
     }
     this.server = server
     this.port = address.port
+    this.startedAt = Date.now()
+    this.lastError = null
+    this.startKeepalive()
     await this.writeConnectFile()
     this.deps.log('info', `Local control API listening on http://127.0.0.1:${this.port}`)
   }
 
   async stop(): Promise<void> {
+    this.stopKeepalive()
+    this.closeAllSse()
     const server = this.server
     this.server = null
     this.port = null
+    this.startedAt = null
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
     await unlink(this.connectFile).catch(() => undefined)
+  }
+
+  /** Pushes live session status changes to connected SSE listeners. */
+  emitSessionSummary(summary: SessionSummary): void {
+    if (this.sseClients.size === 0) return
+    const frame = `event: session.summary\ndata: ${JSON.stringify(summary)}\n\n`
+    for (const client of this.sseClients) {
+      try {
+        if (client.writableEnded || client.destroyed) {
+          this.sseClients.delete(client)
+          continue
+        }
+        client.write(frame)
+      } catch {
+        this.sseClients.delete(client)
+      }
+    }
+  }
+
+  private rememberOwnedSession(sessionId: string): void {
+    this.ownedSessions.add(sessionId)
+    if (this.ownedSessions.size > MAX_OWNED_SESSIONS) {
+      const oldest = this.ownedSessions.values().next().value
+      if (oldest) this.ownedSessions.delete(oldest)
+    }
+  }
+
+  private startKeepalive(): void {
+    if (this.keepaliveTimer) return
+    this.keepaliveTimer = setInterval(() => {
+      for (const client of this.sseClients) {
+        try {
+          if (client.writableEnded || client.destroyed) {
+            this.sseClients.delete(client)
+            continue
+          }
+          client.write(': keepalive\n\n')
+        } catch {
+          this.sseClients.delete(client)
+        }
+      }
+    }, SSE_KEEPALIVE_MS)
+    this.keepaliveTimer.unref?.()
+  }
+
+  private stopKeepalive(): void {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer)
+      this.keepaliveTimer = null
+    }
+  }
+
+  private closeAllSse(): void {
+    for (const client of this.sseClients) {
+      try {
+        client.end()
+      } catch {
+        // ignore closed sockets
+      }
+    }
+    this.sseClients.clear()
+  }
+
+  private async loadConfig(): Promise<void> {
+    try {
+      const raw = await readFile(this.configFile, 'utf8')
+      this.config = normalizeConfig(JSON.parse(raw))
+    } catch {
+      this.config = { ...DEFAULT_LOCAL_API_CONFIG }
+    }
+  }
+
+  private async saveConfig(): Promise<void> {
+    await mkdir(this.deps.userDataPath, { recursive: true })
+    const tmp = `${this.configFile}.${process.pid}.${Date.now()}.tmp`
+    const payload = JSON.stringify({ version: 1, ...this.config }, null, 2)
+    await writeFile(tmp, `${payload}\n`, { mode: 0o600, encoding: 'utf8' })
+    await rename(tmp, this.configFile)
   }
 
   private async writeConnectFile(): Promise<void> {
@@ -198,12 +440,14 @@ export class LocalApiService {
     const tmp = `${this.connectFile}.${process.pid}.${Date.now()}.tmp`
     const payload = JSON.stringify(
       {
-        version: 1,
+        version: 2,
         url: `http://127.0.0.1:${this.port}`,
         port: this.port,
         token: this.tokenHex,
+        maxMode: this.config.maxMode,
+        allowSendToUserSessions: this.config.allowSendToUserSessions,
         pid: process.pid,
-        startedAt: Date.now(),
+        startedAt: this.startedAt ?? Date.now(),
       },
       null,
       2,
@@ -216,6 +460,47 @@ export class LocalApiService {
     const auth = req.headers.authorization
     if (!auth || !auth.startsWith('Bearer ')) return false
     return tokenMatches(auth.slice(7).trim(), this.tokenBuf)
+  }
+
+  private resolveRequestedMode(requested: string | undefined): string {
+    const mode = requested ?? this.config.maxMode
+    if (modeRank(mode) > ceilingRank(this.config.maxMode)) {
+      throw new HostError(
+        'restricted',
+        `mode "${mode}" exceeds configured Local Control API ceiling "${this.config.maxMode}"`,
+      )
+    }
+    return mode
+  }
+
+  private async assertCanSendToSession(sessionId: string): Promise<void> {
+    if (this.config.allowSendToUserSessions) return
+    if (this.ownedSessions.has(sessionId)) return
+    const bots = await this.deps.listBots()
+    if (bots.some((b) => b.mainSessionId === sessionId)) return
+    throw new HostError(
+      'restricted',
+      'Sending to user-created sessions is disabled in Local Control API settings',
+    )
+  }
+
+  private handleEventsStream(req: IncomingMessage, res: ServerResponse): void {
+    if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+      sendJson(res, 429, { ok: false, error: 'too_many_sse_clients' })
+      return
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-store',
+      Connection: 'keep-alive',
+    })
+    res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`)
+    this.sseClients.add(res)
+    const cleanup = (): void => {
+      this.sseClients.delete(res)
+    }
+    req.on('close', cleanup)
+    res.on('close', cleanup)
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -242,19 +527,30 @@ export class LocalApiService {
           pid: process.pid,
           version: this.deps.appVersion,
           defaultAgent: this.deps.defaultAgent(),
+          maxMode: this.config.maxMode,
+          allowSendToUserSessions: this.config.allowSendToUserSessions,
           runningSessions,
           totalSessions: sessions.length,
           projectsCount: this.deps.projects().length,
+          activeSseClients: this.sseClients.size,
           ts: Date.now(),
         })
         return
       }
 
+      if (method === 'GET' && pathname === '/events') {
+        this.handleEventsStream(req, res)
+        return
+      }
+
       if (method === 'GET' && pathname === '/agents') {
+        const includeAll = parsedUrl.searchParams.get('all') === '1'
+        const all = this.deps.agents()
+        const agents = includeAll ? all : all.filter(isUsableAgent)
         sendJson(res, 200, {
           ok: true,
           defaultAgent: this.deps.defaultAgent(),
-          agents: this.deps.agents(),
+          agents,
         })
         return
       }
@@ -283,6 +579,28 @@ export class LocalApiService {
         return
       }
 
+      const botSendMatch = /^\/bots\/([^/]+)\/send$/.exec(pathname)
+      if (method === 'POST' && botSendMatch) {
+        const targetRef = decodeURIComponent(botSendMatch[1]!)
+          .trim()
+          .replace(/^@/, '')
+          .toLowerCase()
+        const body = await readJsonBody(req)
+        const prompt = nonEmptyString(body.prompt, 'prompt')
+        const now = body.now === true
+        const bots = await this.deps.listBots()
+        const bot = bots.find(
+          (b) => b.id.toLowerCase() === targetRef || b.handle.toLowerCase() === targetRef,
+        )
+        if (!bot || !bot.mainSessionId) {
+          sendJson(res, 404, { ok: false, error: 'bot_not_found' })
+          return
+        }
+        const sent = await this.deps.sendSession(bot.mainSessionId, prompt, now)
+        sendJson(res, 200, { ok: true, botId: bot.id, handle: bot.handle, ...sent })
+        return
+      }
+
       if (method === 'GET' && pathname === '/sessions') {
         const project = parsedUrl.searchParams.get('project') ?? undefined
         const includeArchived = parsedUrl.searchParams.get('includeArchived') === '1'
@@ -306,16 +624,17 @@ export class LocalApiService {
           throw new HostError('invalid_params', 'agentId must be a valid agent id')
         }
         const model = optionalString(body.model)
-        const mode = optionalString(body.mode)
+        const mode = this.resolveRequestedMode(optionalString(body.mode))
         const title = optionalString(body.title)
         const started = await this.deps.startSession({
           projectPath,
           agentId,
           ...(model ? { model } : {}),
-          ...(mode ? { mode } : {}),
+          mode,
           ...(title ? { title } : {}),
           prompt,
         })
+        this.rememberOwnedSession(started.session.id)
         sendJson(res, 200, {
           ok: true,
           sessionId: started.session.id,
@@ -328,11 +647,38 @@ export class LocalApiService {
       const sendMatch = /^\/sessions\/([^/]+)\/send$/.exec(pathname)
       if (method === 'POST' && sendMatch) {
         const sessionId = decodeURIComponent(sendMatch[1]!)
+        await this.assertCanSendToSession(sessionId)
         const body = await readJsonBody(req)
         const prompt = nonEmptyString(body.prompt, 'prompt')
         const now = body.now === true
         const sent = await this.deps.sendSession(sessionId, prompt, now)
         sendJson(res, 200, { ok: true, ...sent })
+        return
+      }
+
+      const stopMatch = /^\/sessions\/([^/]+)\/stop$/.exec(pathname)
+      if (method === 'POST' && stopMatch) {
+        const sessionId = decodeURIComponent(stopMatch[1]!)
+        if (!this.deps.cancelSession) {
+          sendJson(res, 501, { ok: false, error: 'stop_unsupported' })
+          return
+        }
+        await this.assertCanSendToSession(sessionId)
+        await this.deps.cancelSession(sessionId)
+        sendJson(res, 200, { ok: true, sessionId })
+        return
+      }
+
+      const archiveMatch = /^\/sessions\/([^/]+)\/archive$/.exec(pathname)
+      if (method === 'POST' && archiveMatch) {
+        const sessionId = decodeURIComponent(archiveMatch[1]!)
+        if (!this.deps.archiveSession) {
+          sendJson(res, 501, { ok: false, error: 'archive_unsupported' })
+          return
+        }
+        await this.assertCanSendToSession(sessionId)
+        await this.deps.archiveSession(sessionId)
+        sendJson(res, 200, { ok: true, sessionId })
         return
       }
 

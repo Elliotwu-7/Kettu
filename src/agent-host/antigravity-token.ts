@@ -121,10 +121,10 @@ export function resolveAgyTokenLayout(
   platform: Platform = process.platform as Platform,
 ): { geminiRoot: string; appDataDir: string } {
   const p = pathMod(platform)
-  const nestedCli = p.join(home, '.gemini', 'antigravity-cli')
+  const nestedToken = p.join(home, '.gemini', 'antigravity-cli', AGY_TOKEN_FILENAME)
   const flatCli = p.join(home, 'antigravity-cli')
   const flatAcp = p.join(home, 'antigravity-acp')
-  if (!existsSync(nestedCli) && (existsSync(flatCli) || existsSync(flatAcp))) {
+  if (!existsSync(nestedToken) && (existsSync(flatCli) || existsSync(flatAcp))) {
     return {
       geminiRoot: home,
       appDataDir: existsSync(flatCli) ? 'antigravity-cli' : 'antigravity-acp',

@@ -219,6 +219,8 @@ describe('antigravity import, probe, log parsing and local sign-out', () => {
     })
     await writeFile(path.join(cliDir, 'antigravity-oauth-token'), tokenPayload)
 
+    // Even if an empty stray `.gemini/antigravity-cli` directory exists, still resolve the flat layout.
+    await mkdir(path.join(dir, '.gemini', 'antigravity-cli'), { recursive: true })
     expect(antigravityTokenFile(dir)).toBe(path.join(cliDir, 'antigravity-oauth-token'))
     expect(await probeAntigravityFolder(dir)).toEqual({
       hasToken: true,

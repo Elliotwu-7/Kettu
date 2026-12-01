@@ -17,7 +17,7 @@ import type { AgentId } from '@shared/agents'
 import { harnessOf } from '@shared/agents'
 import type { HostSettings } from '@shared/settings'
 import { orderAntigravityAccounts } from './antigravity-failover'
-import { readAntigravityOAuthEmail } from './antigravity-login'
+import { readAntigravityOAuthEmail } from './antigravity-t3-login'
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const REFRESH_THRESHOLD_MINUTES = 25

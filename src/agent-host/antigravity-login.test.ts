@@ -1,100 +1,134 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
-import os from 'node:os'
+// Unit tests for AntigravityLoginManager (`agy acp --login` piped stdio login flow).
+
+import { EventEmitter } from 'node:events'
+import { stat } from 'node:fs/promises'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import {
-  AntigravityLoginManager,
-  extractGoogleAuthUrl,
-  readAntigravityOAuthEmail,
-} from './antigravity-login'
+import { PassThrough } from 'node:stream'
+import type { ChildProcess, spawn } from 'node:child_process'
+import { describe, expect, it } from 'vitest'
+import { AntigravityLoginManager } from './antigravity-login'
+import { tempFolder } from './testing/temp'
 
-const temps: string[] = []
+class FakeChild extends EventEmitter {
+  readonly stdin = new PassThrough()
+  readonly stdout = new PassThrough()
+  readonly stderr = new PassThrough()
+  killed = false
+  received = ''
 
-async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-agy-login-test-'))
-  temps.push(dir)
-  return dir
+  constructor() {
+    super()
+    this.stdin.on('data', (chunk) => {
+      this.received += chunk.toString('utf8')
+    })
+  }
+
+  kill(): boolean {
+    this.killed = true
+    return true
+  }
 }
 
-afterEach(async () => {
-  await Promise.all(temps.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
-})
+describe('AntigravityLoginManager', () => {
+  it('pre-creates antigravity-cli, captures the Google OAuth URL, and finishes on code submit', async () => {
+    const dir = await tempFolder('kettu-agy-login-')
+    const geminiDir = path.join(dir, '.gemini')
+    const child = new FakeChild()
+    const spawned: Array<{ command: string; args: readonly string[] }> = []
 
-describe('antigravity-login', () => {
-  it('extracts Google OAuth URLs and reads signed-in email from isolated folders', async () => {
-    const url = extractGoogleAuthUrl(
-      'Open this link in a browser:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=abc&state=123\n',
-    )
-    expect(url).toBe('https://accounts.google.com/o/oauth2/auth?client_id=abc&state=123')
-
-    const home = await makeTempDir()
-    await mkdir(path.join(home, 'antigravity-acp'), { recursive: true })
-    await writeFile(
-      path.join(home, 'antigravity-acp', 'antigravity-oauth-token'),
-      JSON.stringify({ id_token_email: 'alice@example.com' }),
-    )
-    expect(await readAntigravityOAuthEmail(home)).toBe('alice@example.com')
-  })
-
-  it('runs T3-style --login flow: captures auth URL, submits code via stdin, and reports email', async () => {
-    const home = await makeTempDir()
-    await mkdir(path.join(home, 'antigravity-acp'), { recursive: true })
-    const fakeScript = path.join(home, 'fake-agy.mjs')
-    await writeFile(
-      fakeScript,
-      `
-import { writeFileSync } from 'node:fs';
-import path from 'node:path';
-const home = process.env.TEST_HOME;
-console.log('Open this link in a browser to log in with Google:');
-console.log('  https://accounts.google.com/o/oauth2/auth?client_id=test&code_challenge=xyz');
-process.stdin.setEncoding('utf8');
-let buf = '';
-process.stdin.on('data', (chunk) => {
-  buf += chunk;
-  if (buf.includes('\\n')) {
-    const trimmed = buf.trim();
-    if (trimmed === 'valid-oauth-code') {
-      writeFileSync(
-        path.join(home, 'antigravity-acp', 'antigravity-oauth-token'),
-        JSON.stringify({ id_token_email: 'tony@example.com' }),
-      );
-      process.exit(0);
-    } else {
-      console.error('Invalid authorization code');
-      process.exit(1);
-    }
-  }
-});
-`,
-    )
-
-    let signedInEmail: string | null = null
-    const manager = new AntigravityLoginManager({
-      platform: process.platform as 'darwin' | 'linux' | 'win32',
-      resolveTarget: async () => ({
-        command: process.execPath,
-        args: [fakeScript],
-        env: { TEST_HOME: home },
-        homeDir: home,
-        isolated: true,
-      }),
-      onSignedIn: async (_agentId, email) => {
-        signedInEmail = email
-      },
-      log: () => {},
+    const manager = new AntigravityLoginManager()
+    const startPromise = manager.start({
+      agentId: 'antigravity~work',
+      program: '/usr/local/bin/agy',
+      geminiDir,
+      env: { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' },
+      platform: 'darwin',
+      spawnFn: ((command: string, args: readonly string[]) => {
+        spawned.push({ command, args })
+        return child as unknown as ChildProcess
+      }) as unknown as typeof spawn,
     })
 
-    const started = await manager.start('antigravity~tony')
-    expect(started.phase).toBe('awaiting_code')
-    expect(started.authUrl).toBe(
-      'https://accounts.google.com/o/oauth2/auth?client_id=test&code_challenge=xyz',
+    // Wait a tick for async mkdir + spawn to complete.
+    await new Promise((r) => setTimeout(r, 20))
+    expect(spawned).toEqual([
+      { command: '/usr/local/bin/agy', args: ['acp', '--login', '--gemini-dir', geminiDir] },
+    ])
+    const cliDir = await stat(path.join(geminiDir, 'antigravity-cli'))
+    expect(cliDir.isDirectory()).toBe(true)
+
+    const oauthUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=abc&state=123'
+    child.stdout.write(`Open this URL to sign in:\n${oauthUrl}\nEnter code: `)
+    await expect(startPromise).resolves.toEqual({ url: oauthUrl })
+
+    const finishPromise = manager.finish('antigravity~work', 'http://localhost:9999/?code=4/xyz')
+    await new Promise((r) => setTimeout(r, 10))
+    expect(child.received).toBe('http://localhost:9999/?code=4/xyz\n')
+    child.emit('close', 0)
+    await expect(finishPromise).resolves.toBeUndefined()
+  })
+
+  it('rejects newline injection and maps invalid_grant errors clearly', async () => {
+    const child = new FakeChild()
+    const manager = new AntigravityLoginManager()
+    const startPromise = manager.start({
+      agentId: 'antigravity',
+      program: 'agy',
+      geminiDir: null,
+      env: {},
+      platform: 'darwin',
+      spawnFn: (() => child as unknown as ChildProcess) as unknown as typeof spawn,
+    })
+
+    await new Promise((r) => setTimeout(r, 10))
+    child.stderr.write('https://accounts.google.com/o/oauth2/v2/auth?x=1\n')
+    await startPromise
+
+    await expect(manager.finish('antigravity', 'abc\ndef')).rejects.toThrow(
+      /Paste the authorization/,
     )
 
-    const done = await manager.submit('antigravity~tony', 'valid-oauth-code')
-    expect(done.phase).toBe('succeeded')
-    expect(done.email).toBe('tony@example.com')
-    expect(signedInEmail).toBe('tony@example.com')
-    await manager.stopAll()
+    const finishPromise = manager.finish('antigravity', 'bad-code')
+    await new Promise((r) => setTimeout(r, 10))
+    child.stderr.write('oauth2: "invalid_grant" Bad Request\n')
+    child.emit('close', 1)
+    await expect(finishPromise).rejects.toThrow(/Google rejected the authorization code/)
+  })
+
+  it('explains when an older agy CLI prints Usage instead of a sign-in link', async () => {
+    const child = new FakeChild()
+    const manager = new AntigravityLoginManager()
+    const startPromise = manager.start({
+      agentId: 'antigravity~old',
+      program: 'agy',
+      geminiDir: null,
+      env: {},
+      platform: 'darwin',
+      spawnFn: (() => child as unknown as ChildProcess) as unknown as typeof spawn,
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    child.stderr.write('Usage: agy acp [flags]\n')
+    child.emit('close', 2)
+    await expect(startPromise).rejects.toThrow(/does not support `agy acp --login`/)
+  })
+
+  it('cancels and kills the running login child process cleanly', async () => {
+    const child = new FakeChild()
+    const manager = new AntigravityLoginManager()
+    const startPromise = manager.start({
+      agentId: 'antigravity~work',
+      program: 'agy',
+      geminiDir: null,
+      env: {},
+      platform: 'darwin',
+      spawnFn: (() => child as unknown as ChildProcess) as unknown as typeof spawn,
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    child.stdout.write('https://accounts.google.com/o/oauth2/auth?s=1\n')
+    await startPromise
+
+    manager.cancel('antigravity~work')
+    expect(child.killed).toBe(true)
+    await expect(manager.finish('antigravity~work', 'late')).rejects.toThrow(/expired/)
   })
 })

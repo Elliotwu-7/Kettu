@@ -182,6 +182,8 @@ export interface SettingsFile {
     fromComputer: boolean // read the agents' own logs
     sidebar: 'today' | 'cost' | 'limit' | 'off' // what the sidebar's Usage row shows at its end
     limits: 'used' | 'left' // plan limits as the share used or the share left
+    // Antigravity agents opted out of low-frequency `agy -p /usage` plan-limit polling.
+    antigravityLimitsOff: AgentId[]
   }
   remote: {
     enabled: boolean // paired devices may connect to this computer; keeps Kettu in the background
@@ -310,6 +312,12 @@ export interface AddedAgent {
   configDir: string // Kettu's own new folder, or one picked in a native dialog
   created: boolean // Kettu made the folder, so removing the agent offers to move it to the trash
   color?: AgentColor // the dot on its mark; absent in files from before it, see `agentColor`
+  /**
+   * Google Antigravity only: link `<configDir>/.gemini/config` to `~/.gemini/config` so global
+   * rules, skills and MCP config stay shared while sign-in and sessions remain isolated.
+   * Defaults to false (full environment isolation).
+   */
+  sharedConfig?: boolean
 }
 
 /** The colors of the dot that sets an added agent's mark apart from its harness's default. */
@@ -466,7 +474,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   updates: { automatic: 'download', source: 'auto' },
   privacy: { hideAccount: false },
   diagnostics: { verboseUntil: null },
-  usage: { fromComputer: false, sidebar: 'today', limits: 'used' },
+  usage: { fromComputer: false, sidebar: 'today', limits: 'used', antigravityLimitsOff: [] },
   remote: {
     enabled: false,
     name: null,
@@ -601,7 +609,7 @@ export interface HostSettings {
   workflow: SettingsFile['workflow']
   startedSessions: SettingsFile['startedSessions']
   bots?: BotGlobalSettings
-  usage: { fromComputer: boolean }
+  usage: { fromComputer: boolean; antigravityLimitsOff?: AgentId[] }
   sessionTitles: boolean // write a title for a session its agent leaves untitled
   promptSuggestions: boolean // ask the agent for a guess at the next message after each turn
   continueAfterLimit: boolean // carry a session on when the window that stopped it resets

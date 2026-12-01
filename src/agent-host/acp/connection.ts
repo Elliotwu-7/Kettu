@@ -130,7 +130,12 @@ import {
 } from './agy-auto-policy'
 import { AgyBackgroundWait, agyTailReader, type AgyTailReader } from './agy-background-wait'
 import { AgyCommands } from './agy-commands'
-import { AgyContextEstimator, readAgyContextBreakdown, scanAgySkillsOnDisk } from './agy-context'
+import {
+  AgyContextEstimator,
+  readAgyContextSnapshot,
+  readAgyMaxGenIdx,
+  scanAgySkillsOnDisk,
+} from './agy-context'
 import { AgyMetrics, agyStepReader, type AgyStepReader } from './agy-metrics'
 import { systemPromptMeta, takesSystemPromptAppend } from './agy-prompt'
 import { AGY_ELICITATION, askInCard, asksQuestions, OpenAsks } from './agy-questions'
@@ -190,15 +195,28 @@ export function processTransport(
   return { stream, close: () => {} }
 }
 
-/** Connects an SDK `AgentApp` through an in-memory stream pair, for tests and development. */
-export function inProcessTransport(app: AgentApp): AcpTransport & MessageTransport {
+/** Minimal connector accepted by `inProcessTransport`: v1/v2 `AgentApp` or `AgentProtocolRouter`. */
+export interface InProcessAgentConnector {
+  connect(stream: Stream): { close?(): void; readonly closed: Promise<void> }
+}
+
+/** Connects an SDK `AgentApp` or `AgentProtocolRouter` through an in-memory stream pair, for tests and development. */
+export function inProcessTransport(
+  app: AgentApp | InProcessAgentConnector,
+): AcpTransport & MessageTransport {
   const toAgent = new TransformStream<AnyMessage, AnyMessage>()
   const toClient = new TransformStream<AnyMessage, AnyMessage>()
   const agentConnection = app.connect({ readable: toAgent.readable, writable: toClient.writable })
   return {
     kind: 'messages',
     stream: { readable: toClient.readable, writable: toAgent.writable },
-    close: () => agentConnection.close(),
+    close: () => {
+      if (typeof agentConnection.close === 'function') {
+        agentConnection.close()
+      } else {
+        void toAgent.writable.close().catch(() => {})
+      }
+    },
   }
 }
 
@@ -263,6 +281,8 @@ export interface AcpOptions {
   agyWaitRetryDelaysMs?: readonly number[]
   /** Optional resolver for which agy `app_data_dir` owns a session, injectable for tests. */
   agyAppDataDir?: (sessionId: string) => Promise<string | null>
+  /** ACP protocol selection for dual-stack negotiation: auto-negotiate (default), v1, or v2. */
+  protocol?: 'auto' | 1 | 2
 }
 
 export type AcpHooks = ConnectionHooks & AcpOptions
@@ -286,6 +306,13 @@ const CLIENT_CAPABILITIES = {
 const GOOSE_CLIENT_CAPABILITIES = {
   ...CLIENT_CAPABILITIES,
   _meta: { ...CLIENT_CAPABILITIES._meta, goose: { customNotifications: true } },
+}
+
+/** Client capabilities advertised during an ACP v1 `initialize` handshake for `agentId`. */
+export function v1ClientCapabilities(agentId?: AgentId): Record<string, unknown> {
+  if (agentId === 'antigravity') return { ...CLIENT_CAPABILITIES, elicitation: AGY_ELICITATION }
+  if (agentId === 'goose') return GOOSE_CLIENT_CAPABILITIES
+  return CLIENT_CAPABILITIES
 }
 
 type AuthMethodMeta = {
@@ -617,6 +644,19 @@ export class AcpConnection implements AgentConnection {
   private readonly agyCleanResumes = new Set<string>()
   /** Suppressed restart session_message ids per session for the active clean-resume window. */
   private readonly agySuppressedMessages = new Map<string, Set<string>>()
+  /** Per-session stabilized window state for agy (avoids ACP 1M vs disk 512K ping-pong). */
+  private readonly agyWindows = new Map<
+    string,
+    {
+      model: string | null
+      acpSize: number | null
+      effectiveSize: number | null
+      minGenIdx: number | null
+      knownMaxGenIdx: number | null
+      modelSwitchSeq: number
+      maxGenPromise: Promise<void> | null
+    }
+  >()
   /** 仅在 Antigravity 连接上挂载：从本地轨迹库只读获取官方精确上下文分类构成。 */
   readonly readContext?: (
     sessionId: string,
@@ -829,24 +869,63 @@ export class AcpConnection implements AgentConnection {
         },
       )
       // agy's print mode takes no `--gemini-dir`, so an added agent's runs with its folder as home.
+      // Use `display` rather than the session-router wrapper so `-p /skills` invokes `agy` directly.
       const platform = process.platform as Platform
+      const directProgram = hooks.spec?.display.command ?? hooks.spec?.command
+      const rawArgs = hooks.spec?.display.args ?? hooks.spec?.args ?? []
+      const printArgs: string[] = []
+      for (let i = 0; i < rawArgs.length; i++) {
+        const arg = rawArgs[i]!
+        if (arg === 'acp') continue
+        if (arg === '--gemini-dir') {
+          i++
+          continue
+        }
+        if (arg.startsWith('--gemini-dir=')) continue
+        printArgs.push(arg)
+      }
       const estimator =
         hooks.agyContext ??
         new AgyContextEstimator({
-          program: hooks.spec?.command,
-          args: hooks.spec?.args.filter((arg) => arg !== 'acp'),
+          program: directProgram,
+          args: printArgs,
           env: hooks.home && hooks.env ? withHome(hooks.env, hooks.home, platform) : hooks.env,
           platform,
           ...(hooks.home ? { home: hooks.home } : {}),
         })
       this.readContext = async (sessionId) => {
+        const win = this.agyWindows.get(sessionId)
+        while (win?.maxGenPromise) await win.maxGenPromise
+        const modelAtStart = win?.model ?? null
+        const switchAtStart = win?.modelSwitchSeq ?? 0
         const appDataDir =
           this.agyAppDataDirOf(sessionId) ??
           (this.hooks.agyAppDataDir
             ? await this.hooks.agyAppDataDir(sessionId)
             : await resolveAgyAppDataDir(sessionId, hooks.home)) ??
           defaultAgyAppDataDir(hooks.home)
-        return readAgyContextBreakdown(sessionId, hooks.home, appDataDir)
+        const snapshot = await readAgyContextSnapshot(
+          sessionId,
+          hooks.home,
+          appDataDir,
+          Date.now(),
+          {
+            minGenIdx: win?.minGenIdx ?? null,
+          },
+        )
+        if (win) {
+          if (snapshot.maxGenIdx !== null) {
+            win.knownMaxGenIdx =
+              win.knownMaxGenIdx === null
+                ? snapshot.maxGenIdx
+                : Math.max(win.knownMaxGenIdx, snapshot.maxGenIdx)
+          }
+          if (win.model !== modelAtStart || win.modelSwitchSeq !== switchAtStart) return null
+          if (snapshot.breakdown && snapshot.breakdown.size > 0) {
+            win.effectiveSize = snapshot.breakdown.size
+          }
+        }
+        return snapshot.breakdown
       }
       this.readContextEstimates = (sessionId, cwd) => {
         const opened = this.agyOpened.get(sessionId)
@@ -953,7 +1032,22 @@ export class AcpConnection implements AgentConnection {
         const cwd = this.agyOpened.get(this.agyRootOf(sessionId))?.cwd
         return mapSessionUpdate(update, ctx, cwd ? this.agySkillNames.get(cwd) : undefined)
       }
-      return mapSessionUpdate(update, ctx)
+      let mappedUpdate = update
+      if (this.agy && update.sessionUpdate === 'usage_update' && !ctx.replaying) {
+        const win = this.windowStateOf(sessionId)
+        if (
+          win.acpSize !== null &&
+          update.size !== win.acpSize &&
+          update.size !== win.effectiveSize
+        ) {
+          win.effectiveSize = null
+        }
+        win.acpSize = update.size
+        if (win.effectiveSize !== null && win.effectiveSize > 0) {
+          mappedUpdate = { ...update, size: win.effectiveSize }
+        }
+      }
+      return mapSessionUpdate(mappedUpdate, ctx)
     }
     if (this.agy && onAgyOwnFiles(update, ctx)) return { patches: [], effects: [] }
     if (this.agy) {
@@ -1264,6 +1358,7 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.delete(sessionId)
     this.agyMetrics?.forget(sessionId)
     this.agyWait?.forget(sessionId)
+    this.agyWindows.delete(sessionId)
     this.agySuggestions.delete(sessionId)
     this.clearAgyCleanResume(sessionId)
     this.unregistered.add(sessionId)
@@ -1295,6 +1390,7 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.clear()
     this.agyMetrics?.stop()
     this.agyWait?.stop()
+    this.agyWindows.clear()
     this.agySuggestions.clear()
     this.agyCleanResumes.clear()
     this.agySuppressedMessages.clear()
@@ -1832,6 +1928,7 @@ export class AcpConnection implements AgentConnection {
   private forgetSession(sessionId: string): void {
     this.autoAllowed.delete(sessionId)
     this.agyAccess.delete(sessionId)
+    this.agyWindows.delete(sessionId)
     this.configQueues.delete(sessionId)
     this.agyAppDataDirs.delete(sessionId)
     this.agySessionGrants.delete(sessionId)
@@ -2068,6 +2165,25 @@ export class AcpConnection implements AgentConnection {
       id: `c:${ctx.nextId()}`,
       status: 'completed',
       summary: '',
+    })
+    const previous = ctx.thread.session.usage
+    out.patches.push({
+      op: 'session.update',
+      changes: {
+        context: { key: '', breakdown: null, loading: false, error: null },
+        lastRequest: null,
+        ...(previous
+          ? {
+              usage: {
+                used: 0,
+                size: previous.size,
+                cost: previous.cost,
+                tokens: previous.tokens,
+                pending: true,
+              },
+            }
+          : {}),
+      },
     })
     target.apply(out)
   }
@@ -2310,9 +2426,15 @@ export class AcpConnection implements AgentConnection {
         access.managedAuto = false
       }
       const config = await this.requestConfig(sessionId, optionId, value)
-      if (!access) return config
+      if (!access) {
+        const pendingSync = this.syncAgyWindowModel(sessionId, config, true)
+        if (pendingSync) await pendingSync
+        return config
+      }
       access.rawMode = currentMode(config) ?? access.rawMode
       access.config = this.formatAgyConfig(config, access, this.pendingState(sessionId, access))
+      const pendingSync = this.syncAgyWindowModel(sessionId, access.config, true)
+      if (pendingSync) await pendingSync
       return access.config
     })
   }
@@ -2386,6 +2508,7 @@ export class AcpConnection implements AgentConnection {
       switching: null,
       restarting: null,
     })
+    this.syncAgyWindowModel(sessionId, shown, false)
     return shown
   }
 
@@ -2409,8 +2532,74 @@ export class AcpConnection implements AgentConnection {
       access.rawMode = currentMode(patch.changes.config) ?? access.rawMode
       access.config = this.formatAgyConfig(patch.changes.config, access, pending)
       patch.changes.config = access.config
+      this.syncAgyWindowModel(sessionId, patch.changes.config, true)
     }
     return out
+  }
+
+  private windowStateOf(sessionId: string) {
+    let win = this.agyWindows.get(sessionId)
+    if (!win) {
+      win = {
+        model: null,
+        acpSize: null,
+        effectiveSize: null,
+        minGenIdx: null,
+        knownMaxGenIdx: null,
+        modelSwitchSeq: 0,
+        maxGenPromise: null,
+      }
+      this.agyWindows.set(sessionId, win)
+    }
+    return win
+  }
+
+  private syncAgyWindowModel(
+    sessionId: string,
+    config: readonly ConfigOption[],
+    onChange: boolean,
+  ): Promise<void> | null {
+    if (!this.agy) return null
+    const modelOption = config.find((o) => o.category === 'model')
+    const nextModel =
+      typeof modelOption?.value === 'string' && modelOption.value !== '' ? modelOption.value : null
+    const win = this.windowStateOf(sessionId)
+    if (!onChange) {
+      if (nextModel !== null && win.model === null) win.model = nextModel
+      return win.maxGenPromise
+    }
+    if (nextModel !== null && win.model !== null && nextModel !== win.model) {
+      win.model = nextModel
+      win.effectiveSize = null
+      win.acpSize = null
+      const switchToken = ++win.modelSwitchSeq
+      const promise = (async () => {
+        const appDataDir =
+          this.agyAppDataDirOf(sessionId) ??
+          (this.hooks.agyAppDataDir
+            ? await this.hooks.agyAppDataDir(sessionId)
+            : await resolveAgyAppDataDir(sessionId, this.hooks.home)) ??
+          defaultAgyAppDataDir(this.hooks.home)
+        const maxIdx = await readAgyMaxGenIdx(sessionId, this.hooks.home, appDataDir)
+        if (win.modelSwitchSeq !== switchToken) return
+        const latestKnown =
+          win.knownMaxGenIdx !== null && maxIdx !== null
+            ? Math.max(win.knownMaxGenIdx, maxIdx)
+            : (maxIdx ?? win.knownMaxGenIdx)
+        if (latestKnown !== null) {
+          win.knownMaxGenIdx = latestKnown
+          win.minGenIdx = latestKnown + 1
+        } else {
+          win.minGenIdx = 0
+        }
+      })().finally(() => {
+        if (win.maxGenPromise === promise) win.maxGenPromise = null
+      })
+      win.maxGenPromise = promise
+    } else if (nextModel !== null && win.model === null) {
+      win.model = nextModel
+    }
+    return win.maxGenPromise
   }
 
   /**

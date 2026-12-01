@@ -238,11 +238,16 @@ import {
 } from './marketplace/servers'
 import {
   McpDiscoveryService,
+  readConfiguredMcpNames,
   readOwnMcpServers,
   seenMcpFile,
   type PreparedMcpImport,
 } from './marketplace/mcp-discovery'
-import { harnessProjectMcpPaths, mcpConfigPaths } from './marketplace/mcp-config-paths'
+import {
+  codexProjectMcpPaths,
+  harnessProjectMcpPaths,
+  mcpConfigPaths,
+} from './marketplace/mcp-config-paths'
 import { parseMcpPaste } from './marketplace/mcp-paste'
 import { importedServer, type ConfiguredMcp, type McpConfigFile } from './marketplace/mcp-config'
 import { findCommand, isExecutableFile, type Env } from './find-command'
@@ -333,7 +338,7 @@ import { SessionFiles } from './session-files'
 import { SessionManager, type SessionTimings } from './sessions'
 import { listAntigravityAccounts } from './antigravity-accounts'
 import { AntigravityFailoverStore } from './antigravity-failover'
-import { AntigravityLoginManager } from './antigravity-login'
+import { AntigravityLoginManager } from './antigravity-t3-login'
 import { AntigravityProxyService } from './antigravity-proxy'
 import { ExternalImporter } from './external-import'
 import { EnvironmentService, type EnvironmentServiceDeps } from './shell-env'
@@ -367,6 +372,7 @@ import { consumeUpdateResume } from './update-resume'
 import type { UpdateResumeFile } from '@shared/update-resume'
 import { LimitNotices, limitNoticeText, type LimitNotice } from './limit-notices'
 import { LOG_READERS } from './usage/readers'
+import { AGY_EXTRA_HOMES_ENV } from './usage/readers/antigravity'
 import { UsageStore, type UsageWorkerFactory } from './usage/store'
 import { createValidators } from './validate'
 import {
@@ -1835,7 +1841,13 @@ export class AgentHost {
       home: options.homeDir ?? os.homedir(),
       env: async (agentId) => {
         await this.env.ready()
-        return this.env.agentEnv(agentId)
+        const resolved = this.env.agentEnv(agentId)
+        if (agentId !== 'antigravity') return resolved
+        const extraHomes = this.settings.addedAgents
+          .filter((agent) => harnessOf(agent.id) === 'antigravity')
+          .map((agent) => agent.configDir)
+        if (extraHomes.length === 0) return resolved
+        return { ...resolved, [AGY_EXTRA_HOMES_ENV]: JSON.stringify(extraHomes) }
       },
       isScratch: (folder) => this.scratch.contains(folder),
       worktreeProject: (folder) => this.sessions.worktreeProject(folder),
@@ -2097,7 +2109,10 @@ export class AgentHost {
             notice: await folderNotice(harness, cwd, platform),
           }
         }
-        const ownFiles = harnessProjectMcpPaths(harness, cwd, platform)
+        const ownFiles =
+          harness === 'codex'
+            ? codexProjectMcpPaths(await projectRoots(cwd, platform), platform)
+            : harnessProjectMcpPaths(harness, cwd, platform)
         const [servers, found, own, untrusted] = await Promise.all([
           folderServers(cwd, platform),
           folderSettings(harness, cwd, platform),
@@ -2167,21 +2182,35 @@ export class AgentHost {
           if (library.length === 0) return []
           const realFolder = folder ? await realpath(folder).catch(() => null) : null
           const projects = [...new Set([folder, realFolder].filter((p): p is string => Boolean(p)))]
-          const own = await readOwnMcpServers(
-            mcpConfigPaths(
-              platform,
-              home,
-              this.agents.mcpDiscoveryAgents().filter(({ id }) => id === record.agentId),
-              projects,
-              (name, agent) => this.env.get(name, agent),
-              true,
-            ),
+          const harness = harnessOf(record.agentId)
+          const discoveryAgents = this.agents
+            .mcpDiscoveryAgents()
+            .filter(({ id }) => id === record.agentId)
+            .map((agent) => (record.configDir ? { ...agent, folder: record.configDir } : agent))
+          const ownFiles = mcpConfigPaths(
+            platform,
+            home,
+            discoveryAgents,
+            projects,
+            (name, agent) => this.env.get(name, agent),
+            true,
           )
-          const projectOwn = folder
-            ? await readOwnMcpServers(
-                harnessProjectMcpPaths(harnessOf(record.agentId), folder, platform),
-              )
+          const projectOwnFiles = folder
+            ? harness === 'codex'
+              ? codexProjectMcpPaths(await projectRoots(folder, platform), platform)
+              : harnessProjectMcpPaths(harness, folder, platform)
             : []
+          const systemFiles: McpConfigFile[] =
+            harness === 'codex' && platform !== 'win32'
+              ? [{ path: '/etc/codex/config.toml', layout: 'codex' }]
+              : []
+          const [own, projectOwn, reservedNames] = await Promise.all([
+            readOwnMcpServers(ownFiles),
+            projectOwnFiles.length > 0 ? readOwnMcpServers(projectOwnFiles) : Promise.resolve([]),
+            transports.mcpMergesSameName
+              ? readConfiguredMcpNames([...ownFiles, ...projectOwnFiles, ...systemFiles])
+              : Promise.resolve([]),
+          ])
           return libraryServers(library, this.routedKeys(), record.agentId, transports, {
             platform,
             taken,
@@ -2189,6 +2218,7 @@ export class AgentHost {
             handed: (server, name, how) => handed.set(server.id, { name, how }),
             own,
             ...(projectOwn.length > 0 ? { projectOwn } : {}),
+            ...(reservedNames.length > 0 ? { reservedNames } : {}),
             conflict: (server, name) =>
               this.diagnostics.log(
                 'warn',
@@ -2584,6 +2614,7 @@ export class AgentHost {
         isBotMainNonEmpty: (sessionId) => this.sessions.isBotMainNonEmpty(sessionId),
         isSessionRunning: (sessionId) => this.sessions.isSessionWorking(sessionId),
         isSessionWaiting: (sessionId) => this.sessions.isSessionWaiting(sessionId),
+        countWorkingSessions: () => this.sessions.countWorkingSessions(),
         upsertDispatchEntry: (sessionId, entry) =>
           this.sessions.upsertBotDispatchEntry(sessionId, entry),
         addHandoffEntry: (sessionId, params) => this.sessions.addBotHandoffEntry(sessionId, params),
@@ -2609,6 +2640,15 @@ export class AgentHost {
       revealPath: (targetPath, isDirectory) => this.revealPath(targetPath, isDirectory),
       emit: (event) => this.broadcast(event),
       log,
+    })
+    this.memory.onChange((scope) => {
+      if (scope?.layer !== 'bot') return
+      void this.bots.onBotMemoryChanged(scope.botId).catch((error: unknown) => {
+        log(
+          'warn',
+          `Failed to refresh Bot memory count for ${scope.botId}: ${(error as Error).message}`,
+        )
+      })
     })
     routineHooks.current = this.routines.hooks
     const threads = this.threads
@@ -3301,6 +3341,12 @@ export class AgentHost {
       this.computer?.settingsChanged()
     }
     this.env.setConfigFolders(configFolders(this.catalog, next))
+    if (
+      JSON.stringify(previous.addedAgents.filter((a) => harnessOf(a.id) === 'antigravity')) !==
+      JSON.stringify(next.addedAgents.filter((a) => harnessOf(a.id) === 'antigravity'))
+    ) {
+      void this.usage.refreshEnvs(['antigravity'])
+    }
     this.startModesChanged(previous, next)
     if (JSON.stringify(previous.idleSessions) !== JSON.stringify(next.idleSessions)) {
       this.idleRelease.notify()
@@ -5493,6 +5539,7 @@ export class AgentHost {
           title,
           endedAt: s.lastTurn?.endedAt ?? s.updatedAt,
           ...(s.lastTurn?.error ? { body: s.lastTurn.error } : {}),
+          ...(s.lastTurn?.exitCode !== undefined ? { exitCode: s.lastTurn.exitCode } : {}),
           ...(project ? { project } : {}),
         })
       } else if (
@@ -5508,6 +5555,11 @@ export class AgentHost {
           agentId: s.agentId,
           title,
           endedAt: s.lastTurn.endedAt,
+          ...(s.lastTurn.summary ? { body: s.lastTurn.summary } : {}),
+          ...(s.lastTurn.workedMs !== undefined ? { workedMs: s.lastTurn.workedMs } : {}),
+          ...(s.lastTurn.changedFiles !== undefined
+            ? { changedFiles: s.lastTurn.changedFiles }
+            : {}),
           ...(project ? { project } : {}),
         })
       }
@@ -5522,8 +5574,10 @@ export class AgentHost {
     error.sort((a, b) => b.endedAt - a.endedAt)
     ended.sort((a, b) => b.endedAt - a.endedAt)
 
+    // Surface plan limits on the Live Activity only when at least one session was recently paused
+    // by a reached window; idle background accounts with exhausted weekly windows stay in Usage.
     let limit: HostActivityLimit | null = null
-    if (latestLimitSession?.lastTurn?.limit) {
+    if (latestLimitSession?.lastTurn?.limit && limitPausedCount > 0) {
       const lim = latestLimitSession.lastTurn.limit
       limit = {
         agentId: latestLimitSession.agentId,
@@ -5531,32 +5585,14 @@ export class AgentHost {
         ...(lim.account ? { planLabel: lim.account } : {}),
         ...(lim.resetsAt !== null ? { resetsAt: lim.resetsAt } : {}),
         pausedSessions: limitPausedCount,
-      }
-    } else {
-      for (const agent of this.agents.statuses()) {
-        const reached = agent.limits.find(
-          (l) => l.state === 'reached' && l.resetsAt !== null && l.resetsAt > now,
-        )
-        if (reached) {
-          limit = {
-            agentId: agent.id,
-            label: reached.label,
-            ...(agent.account?.kind === 'account' && agent.account.label
-              ? { planLabel: agent.account.label }
-              : agent.name
-                ? { planLabel: agent.name }
-                : {}),
-            ...(reached.resetsAt !== null ? { resetsAt: reached.resetsAt } : {}),
-          }
-          break
-        }
+        pausedAt: latestLimitSession.lastTurn.endedAt,
       }
     }
 
     const activity: HostActivitySnapshot = {
-      running: running.slice(0, 10),
-      error: error.slice(0, 3),
-      ended: ended.slice(0, 3),
+      running: running.slice(0, 50),
+      error: error.slice(0, 10),
+      ended: ended.slice(0, 10),
       limit,
       waitingMeta,
     }
@@ -5814,6 +5850,13 @@ export class AgentHost {
             this.hub.send([ctx.portId], { type: 'agents.signInLink', agentId, url }),
         }),
       'agents.cancelSignIn': ({ agentId }) => agents.cancelSignIn(agentId),
+      'agents.startAgyLogin': ({ agentId }) => agents.startAntigravityLogin(agentId),
+      'agents.finishAgyLogin': ({ agentId, code }) => agents.finishAntigravityLogin(agentId, code),
+      'agents.cancelAgyLogin': ({ agentId }) => agents.cancelAntigravityLogin(agentId),
+      'agents.probeAgyFolder': ({ folder }) => agents.probeAntigravityFolder(folder),
+      'agents.probeAgyKeychain': () => agents.probeAntigravityKeychain(),
+      'agents.importAgyToken': ({ agentId, source }) =>
+        agents.importAntigravityToken(agentId, source),
       'agents.logout': ({ agentId }) => agents.logout(agentId),
       'agents.providerAction': (input) => agents.providerAction(input),
       'agents.retry': ({ agentId }) => agents.retry(agentId),

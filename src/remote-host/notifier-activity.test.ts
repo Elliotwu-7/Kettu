@@ -162,7 +162,7 @@ describe('Notifier Live Activity 全状态调度', () => {
     }
   })
 
-  it('开启 onlyAway 且人在电脑前时停止远程更新并收尾后台灵动岛；关闭 onlyAway 则始终实时推送', () => {
+  it('allows onlyAway to block remote push-to-start while keeping an active phone-owned Live Activity updating (D1)', () => {
     vi.useFakeTimers()
     try {
       const device = makeDevice({
@@ -199,12 +199,22 @@ describe('Notifier Live Activity 全状态调度', () => {
       }
       notifier.setActivity(runningSnap)
       vi.advanceTimersByTime(20)
-      // 人在电脑前且开启 onlyAway，后台残留的灵动岛直接发 end 收尾，不推新的远程更新。
+      // D1: an existing update token keeps following smoothly even while at the desktop.
       expect(jobs).toHaveLength(1)
-      expect(jobs[0]).toMatchObject({ type: 'activity', action: 'end', count: 0 })
+      expect(jobs[0]).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: { kind: 'running', sessionId: 's-1' },
+      })
 
-      // 模拟结束发送后释放旧 token，再有审批请求也不会推给后台手机。
-      device.push.target!.activity = { start: START_TOKEN }
+      // Once the turn finishes and settles, it ends cleanly.
+      notifier.setActivity({ running: [], error: [], ended: [], limit: null, waitingMeta: {} })
+      vi.advanceTimersByTime(20)
+      expect(jobs).toHaveLength(2)
+      expect(jobs[1]).toMatchObject({ type: 'activity', action: 'end', count: 0 })
+
+      // Without an update token, `onlyAway` while present still blocks remote push-to-start.
+      device.push.target!.activity = { start: START_TOKEN, version: LIVE_ACTIVITY_V2 }
       notifier.attention({
         kind: 'permission',
         sessionId: 's-1',
@@ -216,19 +226,153 @@ describe('Notifier Live Activity 全状态调度', () => {
       })
       notifier.setWaiting({ 's-1': ['req-1'] })
       vi.advanceTimersByTime(20)
-      expect(jobs).toHaveLength(1)
+      expect(jobs).toHaveLength(2)
 
-      // 用户关掉 onlyAway（始终实时推送）后，即便人在电脑前也会立刻推 start。
+      // Turning off `onlyAway` immediately allows remote push-to-start even while present.
       device.push.choices = { ...device.push.choices, onlyAway: false }
       notifier.deviceChanged()
       vi.advanceTimersByTime(20)
-      expect(jobs).toHaveLength(2)
-      expect(jobs[1]).toMatchObject({
+      expect(jobs).toHaveLength(3)
+      expect(jobs[2]).toMatchObject({
         type: 'activity',
         action: 'start',
         count: 1,
         payload: { kind: 'waiting', sessionId: 's-1', requestId: 'req-1' },
       })
+      notifier.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves remaining interactive requests when one of multiple pending requests in the same session resolves', () => {
+    vi.useFakeTimers()
+    try {
+      const device = makeDevice()
+      const jobs: PushJob[] = []
+      const notifier = new Notifier({
+        devices: () => [device],
+        showing: () => false,
+        send: (job) => jobs.push(job),
+        mergeMs: 10,
+      })
+
+      notifier.attention({
+        kind: 'permission',
+        sessionId: 's-multi',
+        title: 'Multi ask',
+        body: 'Wants to run pnpm lint',
+        requestId: 'req-1',
+        actions: { allow: { optionId: 'allow-1', label: 'Allow' } },
+        inFront: false,
+        devices: [],
+      })
+      notifier.attention({
+        kind: 'permission',
+        sessionId: 's-multi',
+        title: 'Multi ask',
+        body: 'Wants to edit src/a.ts',
+        requestId: 'req-2',
+        actions: { allow: { optionId: 'allow-2', label: 'Allow' } },
+        diffAdded: 12,
+        diffRemoved: 3,
+        inFront: false,
+        devices: [],
+      })
+      notifier.setWaiting({ 's-multi': ['req-1', 'req-2'] })
+      vi.advanceTimersByTime(20)
+      expect(jobs.filter((j) => j.type === 'activity').at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        count: 2,
+        payload: { kind: 'waiting', requestId: 'req-2', diffAdded: 12, diffRemoved: 3 },
+      })
+
+      // Answering req-2 must fall back to req-1 with its interactive actions intact.
+      notifier.setWaiting({ 's-multi': ['req-1'] })
+      vi.advanceTimersByTime(20)
+      expect(jobs.filter((j) => j.type === 'activity').at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        count: 1,
+        payload: {
+          kind: 'waiting',
+          requestId: 'req-1',
+          actions: { allow: { optionId: 'allow-1', label: 'Allow' } },
+        },
+      })
+      notifier.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('prioritizes turn-ended ahead of session-blocking limit and ignores idle limits without paused sessions (D3)', () => {
+    vi.useFakeTimers()
+    try {
+      const device = makeDevice()
+      const jobs: PushJob[] = []
+      const notifier = new Notifier({
+        devices: () => [device],
+        showing: () => false,
+        send: (job) => jobs.push(job),
+        mergeMs: 10,
+      })
+
+      const now = Date.now()
+      // Idle limit (no pausedSessions) must never surface on the Live Activity.
+      notifier.setActivity({
+        running: [],
+        error: [],
+        ended: [],
+        limit: { agentId: 'codex', label: 'weekly', resetsAt: now + 7 * 24 * 60 * 60_000 },
+        waitingMeta: {},
+      })
+      vi.advanceTimersByTime(20)
+      expect(jobs.at(-1)).toMatchObject({ type: 'activity', action: 'end' })
+
+      // When both turn-ended and a session-blocking limit exist, turn-ended wins first (P4 > P5).
+      notifier.setActivity({
+        running: [],
+        error: [],
+        ended: [
+          {
+            sessionId: 's-done',
+            agentId: 'claude-code',
+            title: 'Done work',
+            body: 'Refactored state machine',
+            workedMs: 64_000,
+            changedFiles: 3,
+            endedAt: now,
+          },
+        ],
+        limit: {
+          agentId: 'codex',
+          label: '5-hour',
+          pausedSessions: 1,
+          pausedAt: now,
+          resetsAt: now + 2 * 60 * 60_000,
+        },
+        waitingMeta: {},
+      })
+      vi.advanceTimersByTime(20)
+      expect(jobs.at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: { kind: 'turn-ended', sessionId: 's-done', workedMs: 64_000, changedFiles: 3 },
+      })
+
+      // After 2 minutes turn-ended expires -> transitions to session-blocking limit.
+      vi.advanceTimersByTime(2 * 60_000 + 20)
+      expect(jobs.at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: { kind: 'limit', agentId: 'codex', pausedSessions: 1 },
+      })
+
+      // After 30 minutes total from pausedAt, limit auto-ends even though resetsAt is 2h away.
+      vi.advanceTimersByTime(28 * 60_000 + 20)
+      expect(jobs.at(-1)).toMatchObject({ type: 'activity', action: 'end' })
       notifier.stop()
     } finally {
       vi.useRealTimers()
@@ -832,6 +976,206 @@ describe('Notifier Live Activity 全状态调度', () => {
 
       notifier.stop()
       expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('follows the device focused session plan progress instead of always picking the first running session', () => {
+    vi.useFakeTimers()
+    try {
+      const device = makeDevice()
+      const jobs: PushJob[] = []
+      let focused: string[] = ['s-second']
+      const notifier = new Notifier({
+        devices: () => [device],
+        showing: () => false,
+        foreground: () => false,
+        focusedSessions: () => focused,
+        send: (job) => jobs.push(job),
+        mergeMs: 10,
+      })
+
+      const now = Date.now()
+      const snap: HostActivitySnapshot = {
+        running: [
+          {
+            sessionId: 's-first',
+            agentId: 'claude-code',
+            title: 'First top-level task',
+            turnStartedAt: now - 5_000,
+            plan: { done: 1, total: 5, current: 'Step 1 of first' },
+            parentId: null,
+          },
+          {
+            sessionId: 's-second',
+            agentId: 'codex',
+            title: 'Second task user left from',
+            turnStartedAt: now - 30_000,
+            plan: { done: 2, total: 3, current: 'Step 3 of second' },
+            parentId: null,
+          },
+          {
+            sessionId: 's-child',
+            agentId: 'codex',
+            title: 'Subagent under parent',
+            turnStartedAt: now - 10_000,
+            plan: { done: 1, total: 2, current: 'Run subagent checks' },
+            parentId: 's-parent-idle',
+          },
+        ],
+        error: [],
+        ended: [],
+        limit: null,
+        waitingMeta: {},
+      }
+
+      // 1. Focused on the older second session: island displays s-second's plan progress, not s-first.
+      notifier.setActivity(snap)
+      vi.advanceTimersByTime(20)
+      expect(jobs.at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: {
+          kind: 'running',
+          sessionId: 's-second',
+          runningCount: 3,
+          plan: { done: 2, total: 3, current: 'Step 3 of second' },
+        },
+      })
+
+      // 2. Focused directly on a subagent session: subagent wins over top-level sessions.
+      focused = ['s-child']
+      notifier.deviceChanged()
+      vi.advanceTimersByTime(20)
+      expect(jobs.at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: {
+          kind: 'running',
+          sessionId: 's-child',
+          plan: { done: 1, total: 2, current: 'Run subagent checks' },
+        },
+      })
+
+      // 3. Focused on an idle parent session whose child is running: prefers that running child.
+      focused = ['s-parent-idle']
+      notifier.deviceChanged()
+      vi.advanceTimersByTime(20)
+      expect(jobs.at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: { kind: 'running', sessionId: 's-child' },
+      })
+
+      // 4. Focused on an unrelated idle session (or no focus): falls back to the first top-level session.
+      focused = ['s-idle-unrelated']
+      notifier.deviceChanged()
+      vi.advanceTimersByTime(20)
+      expect(jobs.at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: { kind: 'running', sessionId: 's-first' },
+      })
+
+      // 5. Muting the focused session respects mute and falls back to the default running session.
+      focused = ['s-second']
+      device.push.choices = { ...device.push.choices, muted: ['s-second'] }
+      notifier.deviceChanged()
+      vi.advanceTimersByTime(20)
+      expect(jobs.at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: { kind: 'running', sessionId: 's-first', runningCount: 2 },
+      })
+
+      notifier.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('prefers the focused session within waiting, error, and turn-ended tiers', () => {
+    vi.useFakeTimers()
+    try {
+      const device = makeDevice()
+      const jobs: PushJob[] = []
+      const notifier = new Notifier({
+        devices: () => [device],
+        showing: () => false,
+        foreground: () => false,
+        focusedSessions: () => ['s-old'],
+        send: (job) => jobs.push(job),
+        mergeMs: 10,
+      })
+      const now = Date.now()
+
+      // Waiting tier: s-old is focused even though s-new started waiting more recently.
+      notifier.attention({
+        kind: 'permission',
+        sessionId: 's-old',
+        title: 'Old focused session',
+        body: 'Wants to run pnpm test',
+        requestId: 'req-old',
+        inFront: false,
+        devices: [],
+      })
+      notifier.attention({
+        kind: 'permission',
+        sessionId: 's-new',
+        title: 'Newer session',
+        body: 'Wants to run pnpm build',
+        requestId: 'req-new',
+        inFront: false,
+        devices: [],
+      })
+      notifier.setWaiting({ 's-old': ['req-old'], 's-new': ['req-new'] })
+      vi.advanceTimersByTime(20)
+      expect(jobs.filter((j) => j.type === 'activity').at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        count: 2,
+        payload: { kind: 'waiting', sessionId: 's-old', requestId: 'req-old' },
+      })
+
+      // Error tier: prefers focused s-old over newer s-new.
+      notifier.setWaiting({})
+      notifier.setActivity({
+        running: [],
+        error: [
+          { sessionId: 's-new', agentId: 'codex', title: 'Newer failure', endedAt: now - 1_000 },
+          { sessionId: 's-old', agentId: 'codex', title: 'Focused failure', endedAt: now - 60_000 },
+        ],
+        ended: [],
+        limit: null,
+        waitingMeta: {},
+      })
+      vi.advanceTimersByTime(20)
+      expect(jobs.filter((j) => j.type === 'activity').at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: { kind: 'error', sessionId: 's-old' },
+      })
+
+      // Turn-ended tier: prefers focused s-old over newer s-new.
+      notifier.setActivity({
+        running: [],
+        error: [],
+        ended: [
+          { sessionId: 's-new', agentId: 'codex', title: 'Newer done', endedAt: now - 1_000 },
+          { sessionId: 's-old', agentId: 'codex', title: 'Focused done', endedAt: now - 30_000 },
+        ],
+        limit: null,
+        waitingMeta: {},
+      })
+      vi.advanceTimersByTime(20)
+      expect(jobs.filter((j) => j.type === 'activity').at(-1)).toMatchObject({
+        type: 'activity',
+        action: 'update',
+        payload: { kind: 'turn-ended', sessionId: 's-old' },
+      })
+
+      notifier.stop()
     } finally {
       vi.useRealTimers()
     }

@@ -16,11 +16,11 @@
     "searchField": "搜索…",
     "projects": "项目",
     "openProject": "打开项目…",
-    "cloneProject": "克隆项目（GitHub / Gitee / 设备）…",
     "resize": "调整侧边栏宽度",
     "openSidebar": "打开侧边栏",
     "hidePage": "从侧边栏隐藏",
-    "customize": "自定义侧边栏…"
+    "customize": "自定义侧边栏…",
+    "cloneProject": "克隆项目（GitHub / Gitee / 设备）…"
   },
   "search": {
     "placeholder": "搜索会话、产物、定时任务等",
@@ -28,6 +28,8 @@
     "scope": {
       "all": "全部",
       "sessions": "会话",
+      "tasks": "需求",
+      "workflows": "工作流",
       "conversations": "对话",
       "artifacts": "产物",
       "routines": "定时任务",
@@ -37,6 +39,8 @@
     "group": {
       "recent": "最近",
       "session": "会话",
+      "task": "需求",
+      "workflow": "工作流",
       "conversation": "在对话中",
       "artifact": "产物",
       "routine": "定时任务",
@@ -47,6 +51,7 @@
     "action": {
       "newSession": "新建会话",
       "newBot": "新建 Bot",
+      "newWorkflow": "新建工作流",
       "openProject": "打开项目…",
       "openOverview": "打开总览",
       "openUsage": "打开用量",
@@ -68,6 +73,8 @@
     "none": {
       "all": "这里还没有内容。",
       "sessions": "还没有会话。",
+      "tasks": "还没有需求。",
+      "workflows": "还没有工作流。",
       "conversations": "搜索会话里说过的话。",
       "artifacts": "还没有产物。",
       "routines": "还没有定时任务。",
@@ -87,12 +94,16 @@
     },
     "latest": {
       "sessions": "最近的会话",
+      "tasks": "最近的需求",
+      "workflows": "工作流",
       "conversations": "对话",
       "artifacts": "最近的产物",
       "routines": "最近的定时任务",
       "projects": "最近的项目",
       "settings": "全部设置"
     },
+    "workflowSteps_other": "{{count}} 步",
+    "workflowPending": "待批准",
     "matches_other": "{{count}} 条消息",
     "indexing": "正在为对话建立索引（{{percent}}%），已建好的部分可以搜。",
     "hostsSlow": "还在等：{{hosts}}",
@@ -276,8 +287,6 @@
     "subSessions_other": "{{count}} 个子会话",
     "rename": "重命名…",
     "renameTitle": "重命名会话",
-    "aiGenerateTitle": "AI 生成标题",
-    "aiGeneratingTitle": "正在用 AI 生成标题…",
     "newSubSession": "新建子会话",
     "subagents": "子智能体",
     "delete": "删除",
@@ -354,7 +363,9 @@
     "archivedSome": "{{total}} 个会话中已归档 {{done}} 个。{{error}}",
     "deleteCount": "删除 {{count}} 个…",
     "moreFor": "{{title}} 的更多操作",
-    "deleteKeepsAppCopy": "{{agent}} 自己保留的那份，Kettu 删不掉。"
+    "deleteKeepsAppCopy": "{{agent}} 自己保留的那份，Kettu 删不掉。",
+    "aiGenerateTitle": "AI 生成标题",
+    "aiGeneratingTitle": "正在用 AI 生成标题…"
   },
   "export": {
     "menu": "导出对话…",
@@ -438,6 +449,7 @@
   "indicator": {
     "waiting_other": "等待你处理，{{count}} 个授权请求",
     "error": "错误",
+    "interrupted": "因重启中断",
     "running": "运行中",
     "starting": "正在启动",
     "background": "后台还在跑：{{work}}",
@@ -455,12 +467,14 @@
     "waiting_other": "{{count}} 个会话等待确认",
     "failed_other": "{{count}} 个会话出错",
     "running_other": "{{count}} 个会话运行中",
+    "interrupted_other": "{{count}} 个会话已中断",
     "starting_other": "{{count}} 个会话正在启动",
     "unread_other": "{{count}} 个会话有未读回复",
     "short": {
       "waiting_other": "{{count}} 个等待确认",
       "failed_other": "{{count}} 个出错",
       "running_other": "{{count}} 个运行中",
+      "interrupted_other": "{{count}} 个已中断",
       "starting_other": "{{count}} 个正在启动",
       "unread_other": "{{count}} 个未读"
     },
@@ -505,15 +519,22 @@
   "activity": {
     "title": "活动",
     "waiting": "等你处理",
+    "interrupted": "已中断",
     "running": "运行中",
-    "completed": "已完成",
+    "completed": "刚完成",
+    "dismissAll": "全部忽略",
+    "continue": "继续执行",
+    "continuing": "正在继续…",
+    "dismiss": "忽略",
+    "markAllRead": "全部已读",
     "waitingCount_other": "{{count}} 个等你处理",
+    "interruptedCount_other": "{{count}} 个已中断",
     "runningCount_other": "{{count}} 个运行中",
     "backgroundCount_other": "{{count}} 个后台运行",
-    "completedCount_other": "{{count}} 个已完成",
+    "completedCount_other": "{{count}} 个刚完成",
     "separator": " · ",
     "emptyTitle": "当前没有活跃会话",
-    "emptyBody": "运行中、等待处理或已完成待查看的会话会保留在这里，点击查看后返回项目列表。",
+    "emptyBody": "运行中、已中断、等你处理或刚完成的未读会话会集中显示在这里。",
     "backToProjects": "回到项目列表"
   },
   "hosts": {
@@ -673,6 +694,8 @@
     "notNow": "以后再说",
     "kind": {
       "ios": "iPhone",
+      "android": "Android 手机",
+      "harmonyos": "鸿蒙手机",
       "web": "浏览器",
       "desktop": "另一台电脑",
       "daemon": "另一台电脑"

@@ -23,9 +23,12 @@ import {
   DEFAULT_BOT_LIMITS,
   DEFAULT_BOT_UNASSIGNED_TARGET_POLICY,
   authorizedHostsFromLegacy,
+  checkBotExtraFolderSafety,
   deriveLegacyTargetsFromAuthorizedHosts,
+  inferBotFolderPlatform,
   isBotAuthorizedHost,
   isBotAvatar,
+  isBotFolderAccess,
   isBotHandle,
   isBotLimits,
   isBotTargetRef,
@@ -43,6 +46,7 @@ import {
   type BotWorkspaceList,
 } from '@shared/bots'
 import { isAgentId } from '@shared/agents'
+import { isWorkflowPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
 import { isPermissionScope } from '@shared/routines'
 import { invalidParams, notFound } from '../errors'
@@ -283,7 +287,20 @@ function parseBotJson(raw: unknown): Bot | null {
   let authorizedHosts: BotAuthorizedHost[]
   let legacyExpandAllPending: boolean
   if (Array.isArray(o.authorizedHosts)) {
-    authorizedHosts = normalizeAuthorizedHosts(o.authorizedHosts.filter(isBotAuthorizedHost))
+    const rawHosts = normalizeAuthorizedHosts(o.authorizedHosts.filter(isBotAuthorizedHost))
+    authorizedHosts = rawHosts.map((host) => {
+      if (!host.extraFolders || host.extraFolders.length === 0) return host
+      const safeFolders = host.extraFolders.filter(
+        (folder) => checkBotExtraFolderSafety(folder.path, inferBotFolderPlatform(folder.path)).ok,
+      )
+      if (safeFolders.length === host.extraFolders.length) return host
+      if (safeFolders.length === 0) {
+        const copy = { ...host }
+        delete copy.extraFolders
+        return copy
+      }
+      return { ...host, extraFolders: safeFolders }
+    })
     legacyExpandAllPending = o.legacyExpandAllPending === true
   } else {
     const legacyMode = migrateLegacyBotTargetMode(o.targetMode, legacyTargets)
@@ -317,10 +334,14 @@ function parseBotJson(raw: unknown): Bot | null {
     targetMode: derived.targetMode,
     targets: derived.targets,
     scope,
+    ...(isWorkflowPermissionMode(o.ownerPermissionMode)
+      ? { ownerPermissionMode: o.ownerPermissionMode }
+      : {}),
     limits,
     ...(Object.keys(channels).length > 0 ? { channels } : {}),
     paused: o.paused === true,
     mainSessionId: typeof o.mainSessionId === 'string' ? o.mainSessionId : null,
+    ...(o.unread === true ? { unread: true } : {}),
     createdAt,
     updatedAt,
   }
@@ -362,9 +383,18 @@ function parseRequest(raw: unknown): BotRequest | null {
     targetPlatform: platform,
     projectPath: o.projectPath,
     projectName: o.projectName,
+    ...(o.extraFolder === true ? { extraFolder: true } : {}),
+    ...(isBotFolderAccess(o.folderAccess) ? { folderAccess: o.folderAccess } : {}),
     agentId: o.agentId,
     model: typeof o.model === 'string' ? o.model : null,
     scope,
+    ...(isWorkflowPermissionMode(o.permissionMode) ? { permissionMode: o.permissionMode } : {}),
+    ...(typeof o.requestedMode === 'string' && o.requestedMode.length > 0
+      ? { requestedMode: o.requestedMode }
+      : {}),
+    ...(typeof o.serviceTier === 'string' && o.serviceTier.length > 0
+      ? { serviceTier: o.serviceTier }
+      : {}),
     worktree: o.worktree === true,
     branch: typeof o.branch === 'string' ? o.branch : null,
     sessionId: typeof o.sessionId === 'string' ? o.sessionId : null,

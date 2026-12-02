@@ -6,6 +6,7 @@ import type { MainToTerminalHost, TerminalHostToMain } from '@shared/host-contro
 import { setLocale, t } from '@shared/hosts-text'
 import { isLocale } from '@shared/locale'
 import { writeLog } from '@shared/log/process-log'
+import type { Platform } from '@shared/platform'
 import type { ControlChannel, PortChannel } from '@shared/port-channel'
 import type { FromPort } from '@shared/port-rpc'
 import type { PortDevice } from '@shared/remote/device'
@@ -16,6 +17,7 @@ import { ProjectRegistry } from './projects'
 import { PortServer } from './server'
 import { type PtySpawn, TerminalManager } from './terminals'
 import { listWindowsProcesses } from './windows-busy'
+import { disableWindowsConsoleListKill, killWindowsProcessTree } from './windows-kill'
 
 export interface StartedTerminalHost {
   /**
@@ -42,9 +44,12 @@ function logShell(level: 'info' | 'warn', message: string, data?: Record<string,
   writeLog(level, 'shell', message, data)
 }
 
-async function loadPty(): Promise<PtySpawn> {
+async function loadPty(platform: Platform): Promise<PtySpawn> {
   const pty = await import('node-pty')
-  return (file, args, options) => pty.spawn(file, args, options)
+  return (file, args, options) => {
+    const spawned = pty.spawn(file, args, options)
+    return platform === 'win32' ? disableWindowsConsoleListKill(spawned) : spawned
+  }
 }
 
 export function startTerminalHost(
@@ -55,7 +60,6 @@ export function startTerminalHost(
   let manager: TerminalManager | null = null
   let server: PortServer | null = null
   let projects: ProjectRegistry | null = null
-  let allowDevices = false
 
   function init(message: Extract<MainToTerminalHost, { type: 'terminal-host:init' }>): void {
     if (isLocale(message.locale)) setLocale(message.locale)
@@ -66,9 +70,13 @@ export function startTerminalHost(
       appVersion: message.appVersion,
       env: process.env,
       projects,
-      loadPty: options.loadPty ?? loadPty,
+      loadPty: options.loadPty ?? (() => loadPty(message.platform)),
       windowsProcesses:
         message.platform === 'win32' ? () => listWindowsProcesses(process.env) : undefined,
+      killWindowsTree:
+        message.platform === 'win32'
+          ? (pid) => killWindowsProcessTree(pid, process.env)
+          : undefined,
       warn,
       log: logShell,
       isDevicePort: (port) => server?.isDevice(port) ?? false,
@@ -107,8 +115,6 @@ export function startTerminalHost(
       (port) => terminals.detach(port),
       warn,
     )
-    allowDevices = message.settings.allowDevices === true
-    server.setAllowDevices(allowDevices)
     send({ type: 'terminal-host:ready' })
     // The host starts with the first terminal anyway, so loading node-pty now costs nothing and
     // reports a broken native module before anyone types.
@@ -128,8 +134,6 @@ export function startTerminalHost(
         break
       case 'terminal-host:settings':
         manager?.setShellPath(message.settings.shellPath)
-        allowDevices = message.settings.allowDevices === true
-        server?.setAllowDevices(allowDevices)
         break
       case 'terminal-host:projects':
         projects?.set(message.paths)
@@ -147,19 +151,6 @@ export function startTerminalHost(
         break
       case 'terminal-host:call': {
         const { callId, call } = message
-        if (call.kind === 'reply' && call.fromDevice && !allowDevices) {
-          send({
-            type: 'terminal-host:answer',
-            callId,
-            answer: {
-              error: {
-                code: 'not_allowed',
-                message: t('terminal.notAllowed'),
-              },
-            },
-          })
-          break
-        }
         void (
           manager?.agentCall(call) ??
           Promise.resolve({

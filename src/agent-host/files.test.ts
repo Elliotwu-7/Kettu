@@ -10,6 +10,7 @@ import {
 } from 'node:fs/promises'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { FILE_READ_LIMIT, HTML_PREVIEW_LIMIT } from '@shared/files'
 import { copyName, FilesService } from './files'
 import { createExec, type Exec } from './git/exec'
 import { tempFolder } from './testing/temp'
@@ -525,5 +526,480 @@ describe('FilesService nested repositories', () => {
     const listed = await files.list(root)
     expect(listed.paths).toEqual(['README.md', 'api/server.ts'])
     expect(listed.truncated).toBe(false)
+  })
+
+  it('uses git listing for child repositories under a plain parent so gitignored build output does not truncate real files', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 15 },
+    })
+
+    const repoA = path.join(base.root, 'repo-a')
+    await initRepo(exec, repoA)
+    await writeFile(path.join(repoA, '.gitignore'), 'target/\n')
+    await mkdir(path.join(repoA, 'target'), { recursive: true })
+    for (let i = 0; i < 25; i++) {
+      await writeFile(path.join(repoA, 'target', `artifact-${i}.bin`), '')
+    }
+    await mkdir(path.join(repoA, 'src'), { recursive: true })
+    await writeFile(path.join(repoA, 'src', 'app.ts'), '')
+
+    const repoB = path.join(base.root, 'repo-b')
+    await initRepo(exec, repoB)
+    await mkdir(path.join(repoB, 'src', 'nested'), { recursive: true })
+    await writeFile(path.join(repoB, 'src', 'nested', 'agent-generated.ts'), '')
+
+    const emptyRepo = path.join(base.root, 'repo-empty')
+    await initRepo(exec, emptyRepo)
+
+    const listed = await files.list(base.root)
+    expect(listed.paths).toEqual([
+      'repo-a/.gitignore',
+      'repo-a/src/app.ts',
+      'repo-b/src/nested/agent-generated.ts',
+    ])
+    expect(listed.folders).toEqual(['repo-empty'])
+    expect(listed.ignoredFolders).toEqual(['repo-a/target'])
+    expect(listed.truncated).toBe(false)
+  })
+
+  it('expands tracked git submodules (gitlinks) and includes newly created files inside them', async () => {
+    const exec = createExec(() => process.env).exec
+    const { root, files } = await setup(exec)
+    const parentGit = await initRepo(exec, root)
+    await parentGit('config', 'user.email', 'test@example.com')
+    await parentGit('config', 'user.name', 'Test')
+    await writeFile(path.join(root, 'root.ts'), 'root\n')
+    await parentGit('add', 'root.ts')
+    await parentGit('commit', '-q', '-m', 'init parent')
+
+    const sub = path.join(root, 'libs', 'core')
+    const subGit = await initRepo(exec, sub)
+    await subGit('config', 'user.email', 'test@example.com')
+    await subGit('config', 'user.name', 'Test')
+    await writeFile(path.join(sub, 'index.ts'), 'export {}\n')
+    await subGit('add', 'index.ts')
+    await subGit('commit', '-q', '-m', 'init sub')
+    // Add newly created untracked file inside the submodule after indexing the gitlink.
+    await parentGit('add', 'libs/core')
+    await writeFile(path.join(sub, 'agent-created.ts'), 'export const fresh = 1\n')
+
+    // Also add an uninitialized submodule gitlink backed by an empty directory on disk.
+    const uninit = path.join(root, 'libs', 'uninit')
+    const uninitGit = await initRepo(exec, uninit)
+    await uninitGit('config', 'user.email', 'test@example.com')
+    await uninitGit('config', 'user.name', 'Test')
+    await writeFile(path.join(uninit, 'stub.ts'), '')
+    await uninitGit('add', 'stub.ts')
+    await uninitGit('commit', '-q', '-m', 'init uninit')
+    await parentGit('add', 'libs/uninit')
+    await rm(uninit, { recursive: true, force: true })
+    await mkdir(uninit, { recursive: true })
+
+    const listed = await files.list(root)
+    expect(listed.paths).toEqual(['libs/core/agent-created.ts', 'libs/core/index.ts', 'root.ts'])
+    expect(listed.folders).toEqual(['libs/uninit'])
+    expect(listed.truncated).toBe(false)
+  })
+
+  it('keeps nested git repositories when sibling non-git folders exceed the list limit', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 20 },
+    })
+
+    // A non-git backup tree deep enough to exhaust the limit before a naive walk finishes.
+    await mkdir(path.join(base.root, 'backups', '2026', 'snap'), { recursive: true })
+    for (let i = 0; i < 35; i++) {
+      await writeFile(
+        path.join(base.root, 'backups', '2026', 'snap', `dump-${String(i).padStart(2, '0')}.txt`),
+        '',
+      )
+    }
+    await writeFile(path.join(base.root, 'backups', 'README.txt'), '')
+
+    // A shallow non-git docs folder.
+    await mkdir(path.join(base.root, 'docs'), { recursive: true })
+    await writeFile(path.join(base.root, 'docs', 'guide.md'), '')
+
+    // Nested git repositories whose real source files must not be starved by `backups/`.
+    const appDir = path.join(base.root, 'Electron_houtai')
+    await initRepo(exec, appDir)
+    await writeFile(path.join(appDir, '.gitignore'), 'dist/\n')
+    await mkdir(path.join(appDir, 'dist'), { recursive: true })
+    for (let i = 0; i < 20; i++) {
+      await writeFile(path.join(appDir, 'dist', `chunk-${i}.js`), '')
+    }
+    await mkdir(path.join(appDir, 'src', 'main'), { recursive: true })
+    await writeFile(path.join(appDir, 'package.json'), '{}')
+    await writeFile(path.join(appDir, 'src', 'main', 'index.ts'), '')
+
+    const listed = await files.list(base.root)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(20)
+    expect(listed.paths).toContain('Electron_houtai/.gitignore')
+    expect(listed.paths).toContain('Electron_houtai/package.json')
+    expect(listed.paths).toContain('Electron_houtai/src/main/index.ts')
+    expect(listed.paths).toContain('docs/guide.md')
+    expect(listed.paths).toContain('backups/README.txt')
+    expect(listed.paths.some((p) => p.startsWith('Electron_houtai/dist/'))).toBe(false)
+  })
+
+  it('keeps nested git repositories even when a sibling folder has more direct files than the limit', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 12 },
+    })
+
+    // Direct files at depth 1 in a sibling folder outnumber the entire list limit.
+    await mkdir(path.join(base.root, 'aaa-backups'), { recursive: true })
+    for (let i = 0; i < 25; i++) {
+      await writeFile(
+        path.join(base.root, 'aaa-backups', `file-${String(i).padStart(2, '0')}.bak`),
+        '',
+      )
+    }
+
+    const repo = path.join(base.root, 'zzz-app')
+    await initRepo(exec, repo)
+    await mkdir(path.join(repo, 'src'), { recursive: true })
+    await writeFile(path.join(repo, 'src', 'app.ts'), '')
+    await writeFile(path.join(repo, 'README.md'), '')
+
+    // Also test a nested repository discovered at depth 2 beside the overflowing sibling.
+    const nested = path.join(base.root, 'projects', 'web')
+    await initRepo(exec, nested)
+    await writeFile(path.join(nested, 'index.html'), '')
+
+    const listed = await files.list(base.root)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(12)
+    expect(listed.paths).toContain('zzz-app/README.md')
+    expect(listed.paths).toContain('zzz-app/src/app.ts')
+    expect(listed.paths).toContain('projects/web/index.html')
+  })
+
+  it('shares the list budget fairly across multiple nested git repositories without alphabetic starvation', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 16 },
+    })
+
+    const huge = path.join(base.root, 'aaa-huge')
+    await initRepo(exec, huge)
+    await writeFile(path.join(huge, 'root.ts'), '')
+    await mkdir(path.join(huge, 'deep', 'nested'), { recursive: true })
+    for (let i = 0; i < 30; i++) {
+      await writeFile(
+        path.join(huge, 'deep', 'nested', `item-${String(i).padStart(2, '0')}.ts`),
+        '',
+      )
+    }
+
+    const smallA = path.join(base.root, 'Electron_houtai')
+    await initRepo(exec, smallA)
+    await writeFile(path.join(smallA, 'main.ts'), '')
+    await writeFile(path.join(smallA, 'preload.ts'), '')
+
+    const smallB = path.join(base.root, 'zzz-service')
+    await initRepo(exec, smallB)
+    await writeFile(path.join(smallB, 'server.ts'), '')
+
+    const listed = await files.list(base.root)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(16)
+    expect(listed.paths).toContain('aaa-huge/root.ts')
+    expect(listed.paths).toContain('Electron_houtai/main.ts')
+    expect(listed.paths).toContain('Electron_houtai/preload.ts')
+    expect(listed.paths).toContain('zzz-service/server.ts')
+  })
+
+  it('keeps nested repositories when a parent git repository has an oversized unignored folder', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 14 },
+    })
+
+    await initRepo(exec, base.root)
+    await mkdir(path.join(base.root, 'backups', 'deep'), { recursive: true })
+    await writeFile(path.join(base.root, 'backups', 'index.txt'), '')
+    for (let i = 0; i < 30; i++) {
+      await writeFile(
+        path.join(base.root, 'backups', 'deep', `old-${String(i).padStart(2, '0')}.txt`),
+        '',
+      )
+    }
+    await mkdir(path.join(base.root, 'src'), { recursive: true })
+    await writeFile(path.join(base.root, 'src', 'root-app.ts'), '')
+
+    const childRepo = path.join(base.root, 'zzz-child')
+    await initRepo(exec, childRepo)
+    await writeFile(path.join(childRepo, 'index.ts'), '')
+    await writeFile(path.join(childRepo, 'config.json'), '{}')
+
+    const listed = await files.list(base.root)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(14)
+    expect(listed.paths).toContain('backups/index.txt')
+    expect(listed.paths).toContain('src/root-app.ts')
+    expect(listed.paths).toContain('zzz-child/index.ts')
+    expect(listed.paths).toContain('zzz-child/config.json')
+  })
+
+  it('does not report truncation when plain and nested repository files exactly meet the limit', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 4 },
+    })
+
+    await writeFile(path.join(base.root, 'a.txt'), '')
+    await mkdir(path.join(base.root, 'docs', 'empty'), { recursive: true })
+    await writeFile(path.join(base.root, 'docs', 'b.txt'), '')
+    const repo = path.join(base.root, 'app')
+    await initRepo(exec, repo)
+    await writeFile(path.join(repo, 'c.ts'), '')
+    await writeFile(path.join(repo, 'd.ts'), '')
+
+    const listed = await files.list(base.root)
+    expect(listed.paths).toEqual(['a.txt', 'app/c.ts', 'app/d.ts', 'docs/b.txt'])
+    expect(listed.folders).toEqual(['docs/empty'])
+    expect(listed.truncated).toBe(false)
+  })
+
+  it('finds text matches inside nested git repositories when non-git search hits scanFiles limit', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { scanFiles: 10 },
+    })
+
+    await mkdir(path.join(base.root, 'backups', 'archive'), { recursive: true })
+    for (let i = 0; i < 20; i++) {
+      await writeFile(
+        path.join(base.root, 'backups', 'archive', `noise-${String(i).padStart(2, '0')}.txt`),
+        'nothing here\n',
+      )
+    }
+    const repo = path.join(base.root, 'Electron_houtai')
+    await initRepo(exec, repo)
+    await writeFile(path.join(repo, 'server.ts'), 'export const houtaiTarget = true\n')
+
+    const result = await files.search(base.root, 'houtaiTarget')
+    expect(result.truncated).toBe(true)
+    expect(result.matches).toEqual([
+      { path: 'Electron_houtai/server.ts', line: 1, text: 'export const houtaiTarget = true' },
+    ])
+  })
+
+  it('keeps child git repositories when root-level files alone exceed the list limit', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 10 },
+    })
+
+    for (let i = 0; i < 20; i++) {
+      await writeFile(path.join(base.root, `loose-${String(i).padStart(2, '0')}.txt`), '')
+    }
+    const repo = path.join(base.root, 'zzz-project')
+    await initRepo(exec, repo)
+    await writeFile(path.join(repo, 'index.ts'), '')
+    await mkdir(path.join(base.root, 'notes'), { recursive: true })
+    await writeFile(path.join(base.root, 'notes', 'plan.md'), '')
+
+    const listed = await files.list(base.root)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(10)
+    expect(listed.paths).toContain('zzz-project/index.ts')
+    expect(listed.paths).toContain('notes/plan.md')
+  })
+
+  it('splits budget fairly between two oversized nested repositories under a parent git repo', async () => {
+    const exec = createExec(() => process.env).exec
+    const base = await setup(exec)
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 12 },
+    })
+
+    await initRepo(exec, base.root)
+    for (const name of ['aaa-repo', 'zzz-repo']) {
+      const dir = path.join(base.root, name)
+      await initRepo(exec, dir)
+      await writeFile(path.join(dir, 'README.md'), '')
+      await mkdir(path.join(dir, 'deep', 'dir'), { recursive: true })
+      for (let i = 0; i < 15; i++) {
+        await writeFile(path.join(dir, 'deep', 'dir', `f-${String(i).padStart(2, '0')}.ts`), '')
+      }
+    }
+
+    const listed = await files.list(base.root)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(12)
+    expect(listed.paths).toContain('aaa-repo/README.md')
+    expect(listed.paths).toContain('zzz-repo/README.md')
+    expect(listed.paths.filter((p) => p.startsWith('aaa-repo/'))).toHaveLength(6)
+    expect(listed.paths.filter((p) => p.startsWith('zzz-repo/'))).toHaveLength(6)
+  })
+})
+
+describe('FilesService read and write size limits', () => {
+  it('raises the read and write limit to 10 MB for HTML files while keeping 1 MB for other files', async () => {
+    const { root, files } = await setup()
+    const htmlMedium = 'a'.repeat(2_500_000)
+    const htmlUpper = 'b'.repeat(HTML_PREVIEW_LIMIT)
+    const htmlTooLarge = 'c'.repeat(HTML_PREVIEW_LIMIT + 1)
+    const plainTooLarge = 'd'.repeat(FILE_READ_LIMIT + 1)
+
+    await writeFile(path.join(root, 'report.html'), htmlMedium)
+    await writeFile(path.join(root, 'PAGE.HTM'), htmlUpper)
+    await writeFile(path.join(root, 'oversize.html'), htmlTooLarge)
+    await writeFile(path.join(root, 'notes.txt'), plainTooLarge)
+    await writeFile(path.join(root, 'backup.html.bak'), plainTooLarge)
+
+    const mediumRead = await files.read(root, 'report.html')
+    expect(mediumRead.kind).toBe('text')
+    if (mediumRead.kind === 'text') {
+      expect(mediumRead.size).toBe(2_500_000)
+      expect(mediumRead.editable).toBe(true)
+    }
+
+    const upperRead = await files.read(root, 'PAGE.HTM')
+    expect(upperRead.kind).toBe('text')
+    if (upperRead.kind === 'text') {
+      expect(upperRead.size).toBe(HTML_PREVIEW_LIMIT)
+    }
+
+    expect(await files.read(root, 'oversize.html')).toEqual({
+      kind: 'too-large',
+      path: 'oversize.html',
+      size: HTML_PREVIEW_LIMIT + 1,
+      limit: HTML_PREVIEW_LIMIT,
+    })
+
+    // Non-HTML files remain capped at FILE_READ_LIMIT (1 MB).
+    expect(await files.read(root, 'notes.txt')).toEqual({
+      kind: 'too-large',
+      path: 'notes.txt',
+      size: FILE_READ_LIMIT + 1,
+      limit: FILE_READ_LIMIT,
+    })
+    expect(await files.read(root, 'backup.html.bak')).toEqual({
+      kind: 'too-large',
+      path: 'backup.html.bak',
+      size: FILE_READ_LIMIT + 1,
+      limit: FILE_READ_LIMIT,
+    })
+
+    // Agent-owned HTML files read through readAllowed follow the same HTML vs non-HTML limits.
+    const allowedHtml = await files.readAllowed(
+      path.join(root, 'report.html'),
+      path.join(root, 'report.html'),
+    )
+    expect(allowedHtml.kind).toBe('text')
+    expect(
+      await files.readAllowed(path.join(root, 'oversize.html'), path.join(root, 'oversize.html')),
+    ).toEqual({
+      kind: 'too-large',
+      path: path.join(root, 'oversize.html'),
+      size: HTML_PREVIEW_LIMIT + 1,
+      limit: HTML_PREVIEW_LIMIT,
+    })
+    expect(
+      await files.readAllowed(path.join(root, 'notes.txt'), path.join(root, 'notes.txt')),
+    ).toEqual({
+      kind: 'too-large',
+      path: path.join(root, 'notes.txt'),
+      size: FILE_READ_LIMIT + 1,
+      limit: FILE_READ_LIMIT,
+    })
+
+    // Saving edits on a 2.5 MB HTML file succeeds, while > 10 MB HTML and > 1 MB non-HTML fail.
+    if (mediumRead.kind === 'text') {
+      const updated = `${htmlMedium}\n`
+      const written = await files.write(root, 'report.html', updated, mediumRead.version)
+      expect(written.size).toBe(updated.length)
+    }
+    await rejectsWith(files.write(root, 'report.html', htmlTooLarge, null), 'invalid_params')
+    await rejectsWith(files.write(root, 'notes.txt', plainTooLarge, null), 'invalid_params')
+  })
+
+  it('respects custom htmlRead limits when configured for tests', async () => {
+    const base = await realpath(await tempFolder('kettu-files-limits-'))
+    const files = new FilesService({
+      exec: noGit,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { read: 10, htmlRead: 50 },
+    })
+    await writeFile(path.join(base, 'a.txt'), 'x'.repeat(11))
+    await writeFile(path.join(base, 'a.html'), 'x'.repeat(50))
+    await writeFile(path.join(base, 'b.html'), 'x'.repeat(51))
+
+    expect(await files.read(base, 'a.txt')).toEqual({
+      kind: 'too-large',
+      path: 'a.txt',
+      size: 11,
+      limit: 10,
+    })
+    expect((await files.read(base, 'a.html')).kind).toBe('text')
+    expect(await files.read(base, 'b.html')).toEqual({
+      kind: 'too-large',
+      path: 'b.html',
+      size: 51,
+      limit: 50,
+    })
   })
 })

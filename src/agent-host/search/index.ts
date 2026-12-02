@@ -5,13 +5,13 @@
 import { mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
-import { foldBulk } from '@shared/search-fold'
+import { countMatchSpans, foldBulk } from '@shared/search-fold'
 import { transaction } from '../sqlite'
 import type { IndexedMessage } from './messages'
 import { snippetOf } from './snippet'
 
 /** The format of the tables; a newer format uses a file name of its own. */
-export const INDEX_FORMAT = 1
+export const INDEX_FORMAT = 2
 export const INDEX_FILE = `search-${INDEX_FORMAT}.db`
 
 // A word of fewer characters has no trigram, so it is matched by `instr` instead.
@@ -22,7 +22,9 @@ const SQLITE_NOTADB = 26
 const SQLITE_CANTOPEN = 14
 
 // `source` holds when each session's thread last changed as the index last saw it: the index of
-// a session is current when that matches the thread database's own mark.
+// a session is current when that matches the thread database's own mark. `global` is 1 for
+// user/agent messages and conversational cards indexed in FTS5, and 0 for in-session-only tool
+// steps and thoughts scanned by `findIn`.
 const TABLES = `
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT, WITHOUT ROWID;
   CREATE TABLE source (session_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL) STRICT, WITHOUT ROWID;
@@ -32,24 +34,27 @@ const TABLES = `
     pos        INTEGER NOT NULL,
     entry_id   TEXT NOT NULL,
     role       TEXT NOT NULL,
+    global     INTEGER NOT NULL,
     text       TEXT NOT NULL,
     folded     TEXT NOT NULL
   ) STRICT;
   CREATE UNIQUE INDEX message_by_pos ON message (session_id, pos);
 `
 
-// The trigram index over the folded text, kept by the triggers as messages come and go.
+// The trigram index over globally searchable rows, kept by the triggers as entries come and go.
 const FTS = `
   CREATE VIRTUAL TABLE message_fts USING fts5(
     folded, content = 'message', content_rowid = 'id', tokenize = 'trigram');
-  CREATE TRIGGER message_ai AFTER INSERT ON message BEGIN
+  CREATE TRIGGER message_ai AFTER INSERT ON message WHEN new.global = 1 BEGIN
     INSERT INTO message_fts (rowid, folded) VALUES (new.id, new.folded);
   END;
-  CREATE TRIGGER message_ad AFTER DELETE ON message BEGIN
+  CREATE TRIGGER message_ad AFTER DELETE ON message WHEN old.global = 1 BEGIN
     INSERT INTO message_fts (message_fts, rowid, folded) VALUES ('delete', old.id, old.folded);
   END;
-  CREATE TRIGGER message_au AFTER UPDATE ON message BEGIN
+  CREATE TRIGGER message_au_del BEFORE UPDATE ON message WHEN old.global = 1 BEGIN
     INSERT INTO message_fts (message_fts, rowid, folded) VALUES ('delete', old.id, old.folded);
+  END;
+  CREATE TRIGGER message_au_ins AFTER UPDATE ON message WHEN new.global = 1 BEGIN
     INSERT INTO message_fts (rowid, folded) VALUES (new.id, new.folded);
   END;
 `
@@ -83,6 +88,8 @@ export interface SessionMatch {
   pos: number
   entryId: string
   role: 'user' | 'agent'
+  /** How many matching occurrences appear in this message. */
+  occurrences: number
 }
 
 /** How far a build of the whole index has come: sessions done of the sessions it started with. */
@@ -173,6 +180,13 @@ export class SearchIndex {
     for (const name of [file, `${file}-wal`, `${file}-shm`]) rmSync(name, { force: true })
   }
 
+  /** Deletes index files left behind by earlier formats in the same directory. */
+  static removeObsolete(dir: string): void {
+    for (let version = 1; version < INDEX_FORMAT; version++) {
+      SearchIndex.remove(path.join(dir, `search-${version}.db`))
+    }
+  }
+
   private static readMeta(db: DatabaseSync): { fts: boolean } {
     let rows: Row[]
     try {
@@ -241,13 +255,13 @@ export class SearchIndex {
 
   private upsert(sessionId: string, messages: readonly IndexedMessage[]): void {
     const insert = this.sql(`
-      INSERT INTO message (session_id, pos, entry_id, role, text, folded)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO message (session_id, pos, entry_id, role, global, text, folded)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (session_id, pos) DO UPDATE SET
-        entry_id = excluded.entry_id, role = excluded.role,
+        entry_id = excluded.entry_id, role = excluded.role, global = excluded.global,
         text = excluded.text, folded = excluded.folded`)
-    for (const { pos, entryId, role, text } of messages) {
-      insert.run(sessionId, pos, entryId, role, text, foldBulk(text))
+    for (const { pos, entryId, role, text, global } of messages) {
+      insert.run(sessionId, pos, entryId, role, global === false ? 0 : 1, text, foldBulk(text))
     }
   }
 
@@ -366,7 +380,7 @@ export class SearchIndex {
     if (words.length === 0) return []
     const long = this.hasFts ? words.filter((word) => Array.from(word).length >= TRIGRAM) : []
     const short = words.filter((word) => !long.includes(word))
-    const conditions: string[] = []
+    const conditions: string[] = ['global = 1']
     const params: string[] = []
     if (long.length > 0) {
       conditions.push('id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)')
@@ -407,7 +421,7 @@ export class SearchIndex {
     if (words.length === 0) return { matches: [], capped: false }
     const conditions = words.map(() => 'instr(folded, ?) > 0').join(' AND ')
     const rows = this.sql(
-      `SELECT pos, entry_id, role FROM message
+      `SELECT pos, entry_id, role, folded FROM message
        WHERE session_id = ? AND ${conditions} ORDER BY pos DESC LIMIT ?`,
     ).all(sessionId, ...words, limit + 1)
     const capped = rows.length > limit
@@ -417,6 +431,7 @@ export class SearchIndex {
         pos: Number(row.pos),
         entryId: String(row.entry_id),
         role: row.role === 'user' ? 'user' : 'agent',
+        occurrences: Math.max(1, countMatchSpans(String(row.folded), words)),
       }))
       .reverse()
     return { matches, capped }

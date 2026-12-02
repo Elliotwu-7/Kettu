@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next'
 import type { StillRunning } from '@shared/agent-host'
+import type { KnownExpiry } from '@shared/prompt-cache'
 import type { SessionNode } from '@renderer/stores/sessions'
 
 /** What runs on after a turn: background commands, monitors, schedules, sub-agents, or unnamed tasks. */
@@ -25,6 +26,8 @@ export interface RowStatus {
   waiting: number
   failed: boolean
   running: boolean
+  /** True when the session (or a rolled-up child) was interrupted while running by a restart/crash. */
+  interrupted: boolean
   /** What runs on after the turn ended, null when nothing does. */
   background: Background | null
   starting: boolean
@@ -33,6 +36,8 @@ export interface RowStatus {
 
 const failed = (node: SessionNode): boolean =>
   node.summary.attention === 'error' || node.summary.status === 'failed'
+
+const interrupted = (node: SessionNode): boolean => Boolean(node.summary.interrupted)
 
 /** What these run on together, null when nothing. */
 export function joinBackground(
@@ -73,6 +78,7 @@ export function rowStatus(node: SessionNode, rolledUp: boolean): RowStatus {
     waiting: node.own.permissionCount,
     failed: failed(node),
     running: node.own.running,
+    interrupted: interrupted(node),
     background: sumBackground([node]),
     starting: node.summary.status === 'starting',
     unread: node.summary.attention === 'unread',
@@ -82,10 +88,25 @@ export function rowStatus(node: SessionNode, rolledUp: boolean): RowStatus {
     waiting: node.permissionCount,
     failed: own.failed || node.children.some(failed),
     running: node.running,
+    interrupted: own.interrupted || node.children.some(interrupted),
     background: sumBackground([node, ...node.children]),
     starting: own.starting,
     unread: own.unread || node.children.some((child) => child.summary.attention === 'unread'),
   }
+}
+
+/** Whether `SessionIndicator` renders a visible status mark for this row state. */
+export function hasSessionIndicator(status: RowStatus, expiring: KnownExpiry | null): boolean {
+  return (
+    status.waiting > 0 ||
+    status.failed ||
+    status.running ||
+    status.interrupted ||
+    Boolean(status.background) ||
+    status.starting ||
+    Boolean(expiring) ||
+    status.unread
+  )
 }
 
 /** What runs on, in words: "2 sub-agents, 1 command". */

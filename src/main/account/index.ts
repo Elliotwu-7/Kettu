@@ -17,16 +17,26 @@ import { listenLoopback, type Loopback } from './loopback'
 import {
   AccountNetworkError,
   AccountServiceError,
+  DAEMON_CLIENT,
   DESKTOP_CLIENT,
   DEVICE_LIMIT,
+  isRevokedRefreshError,
+  isTransientRefreshError,
   newPkce,
   newState,
+  normalizeClientField,
+  normalizeClientName,
+  normalizeDeviceId,
+  REFRESH_FAILURE_COOLDOWN_MS,
+  retryRefresh,
   signedOutReason,
   signInFailure,
   submitFailure,
   type AccountApi,
   type AccountClient,
   type ClientInfo,
+  type DaemonDelegationMode,
+  type DelegatedDaemon,
   type Me,
   type ReportUpload,
   type TokenSet,
@@ -50,6 +60,8 @@ export interface AccountOptions {
   client?: string
   cipher: IdentityCipher
   clientInfo: () => Promise<ClientInfo>
+  /** Current host display name (custom name if set, else system hostname) to sync on the service. */
+  deviceName?: () => string
   locale: () => Locale
   openBrowser: (url: string) => Promise<void>
   bringToFront: () => void
@@ -63,6 +75,12 @@ export interface AccountOptions {
   log: Logger
   timeoutMs?: number
   now?: () => number
+  /** Backoff delays (ms) for retrying transient refresh failures within the server grace window. */
+  refreshRetryDelaysMs?: readonly number[]
+  /** Maximum elapsed time (ms) from first refresh attempt in which retries may start. */
+  refreshRetryWindowMs?: number
+  /** Escalating cooldowns (ms) after an exhausted transient refresh round. */
+  refreshCooldownMs?: readonly number[]
 }
 
 /** The stored sign-in went while a request was out, as by Sign out. */
@@ -70,6 +88,24 @@ class SignedOut extends Error {}
 
 /** The refresh token could not be decrypted, as in a data folder copied from another computer. */
 class TokenUnreadable extends Error {}
+
+interface ClientMetadataTarget {
+  generation: number
+  accountId: string
+  name: string
+  version: string | null
+  os: string | null
+  arch: string | null
+  deviceId: string | null
+}
+
+interface ReportedClientState {
+  generation: number
+  accountId: string
+  name: string
+  version: string | null
+  os: string | null
+}
 
 /** A call that needs the Kettu account found the client signed out, or the service ended it. */
 export class NotSignedIn extends Error {
@@ -82,6 +118,12 @@ export class NotSignedIn extends Error {
 export class Account {
   private access: { token: string; expiresAt: number } | null = null
   private refreshing: Promise<string> | null = null
+  private refreshBackoffAbort: AbortController | null = null
+  private refreshFailures = 0
+  private refreshCooldownUntil = 0
+  private lastTransientError: Error | null = null
+  /** Serializes writes and removals of `account.json` so profile updates never clobber a rotation. */
+  private persisting: Promise<void> = Promise.resolve()
   private signingIn: {
     loopback: Loopback
     url: string | null
@@ -99,6 +141,16 @@ export class Account {
     { plan: null, usage: null, points: null }
   /** Changes whenever the stored sign-in is replaced or forgotten, so late answers are dropped. */
   private generation = 0
+  private stopped = false
+  /** Last client metadata confirmed by PATCH for the active sign-in generation. */
+  private syncedClientMetadata: ClientMetadataTarget | null = null
+  /** Last current client metadata observed from `GET /api/v1/me/clients`. */
+  private reportedClientState: ReportedClientState | null = null
+  private desiredClientMetadata: ClientMetadataTarget | null = null
+  private inFlightClientMetadata: ClientMetadataTarget | null = null
+  private syncingClientMetadata: Promise<void> | null = null
+  private clientMetadataSyncUnsupportedGeneration: number | null = null
+  private clientMetadataSyncVersion = 0
   private readonly now: () => number
   private readonly client: string
 
@@ -187,7 +239,7 @@ export class Account {
     try {
       return await this.accessToken(refused)
     } catch (error) {
-      if (error instanceof AccountNetworkError) throw error
+      if (isTransientRefreshError(error)) throw error
       await this.failed(error)
       throw this.stored ? error : new NotSignedIn()
     }
@@ -202,7 +254,10 @@ export class Account {
     const generation = this.generation
     try {
       const me = await this.withToken((token) => this.options.api.me(token))
-      if (generation === this.generation) await this.update(me)
+      if (generation === this.generation) {
+        await this.update(me)
+        if (this.options.deviceName) void this.syncClientName()
+      }
     } catch (error) {
       await this.failed(error)
     }
@@ -330,7 +385,9 @@ export class Account {
       this.cancelSignIn()
       return this.status()
     }
-    // After a refresh in flight, so the token revoked is the newest.
+    // Stop any scheduled retry backoff immediately, then wait for an in-flight HTTP refresh so
+    // the token revoked is the newest.
+    this.refreshBackoffAbort?.abort()
     await this.refreshing?.catch(() => undefined)
     const stored = this.stored
     if (!stored) return this.status()
@@ -376,16 +433,100 @@ export class Account {
   }
 
   /** The clients signed in to the account; throws `NotSignedIn` when signed out. */
-  clients(): Promise<AccountClient[]> {
-    return this.withAccessToken(
+  async clients(): Promise<AccountClient[]> {
+    const generation = this.generation
+    const accountId = this.stored?.profile.id ?? null
+    const syncVersion = this.clientMetadataSyncVersion
+    const list = await this.withAccessToken(
       (token) => this.options.api.clients(token),
       (error) => error instanceof AccountServiceError && error.code === 'invalid_token',
     )
+    if (
+      accountId &&
+      generation === this.generation &&
+      syncVersion === this.clientMetadataSyncVersion &&
+      this.stored?.profile.id === accountId
+    ) {
+      const current = list.find((client) => client.current)
+      const reportedName = current ? normalizeClientName(current.name) : null
+      if (current && reportedName) {
+        this.reportedClientState = {
+          generation,
+          accountId,
+          name: reportedName,
+          version: normalizeClientField(current.version),
+          os: normalizeClientField(current.os),
+        }
+      }
+    }
+    return list
+  }
+
+  /**
+   * Syncs this computer's effective display name, app version, OS, arch, and installation deviceId
+   * to the account service (`PATCH /api/v1/me/clients/current`), deduplicating identical metadata
+   * snapshots and degrading quietly when the service is older or unreachable.
+   */
+  async syncClientName(name?: string): Promise<void> {
+    if (this.stopped || !this.stored || this.signingIn || !this.options.cloud()) return
+    const generation = this.generation
+    const accountId = this.stored.profile.id
+    if (this.clientMetadataSyncUnsupportedGeneration === generation) return
+    const target = await this.resolveClientMetadata(generation, accountId, name)
+    if (!target) return
+    if (
+      this.stopped ||
+      !this.stored ||
+      this.signingIn ||
+      !this.options.cloud() ||
+      this.generation !== generation ||
+      this.stored.profile.id !== accountId ||
+      this.clientMetadataSyncUnsupportedGeneration === generation
+    ) {
+      return
+    }
+    if (this.isClientMetadataSynced(target)) return
+    if (
+      this.syncingClientMetadata &&
+      this.desiredClientMetadata === null &&
+      this.sameClientMetadata(this.inFlightClientMetadata, target)
+    ) {
+      await this.syncingClientMetadata
+      return
+    }
+    this.desiredClientMetadata = target
+    if (this.syncingClientMetadata) {
+      await this.syncingClientMetadata
+      return
+    }
+    const run = this.drainClientMetadataSync()
+    this.syncingClientMetadata = run
+    try {
+      await run
+    } finally {
+      if (this.syncingClientMetadata === run) this.syncingClientMetadata = null
+    }
+  }
+
+  /** 以当前已登录账号为未登录的 daemon 代签发独立凭证；未登录时抛出 `NotSignedIn`。 */
+  delegateDaemon(info: ClientInfo, mode: DaemonDelegationMode = 'new'): Promise<DelegatedDaemon> {
+    return this.withAccessToken(
+      (token) => this.options.api.delegateDaemon(token, info, mode),
+      (error) => error instanceof AccountServiceError && error.code === 'invalid_token',
+    )
+  }
+
+  /** 撤销已代签发但未成功挂载的 daemon 凭证，立即归还设备额度。 */
+  async revokeDaemon(refreshToken: string): Promise<void> {
+    if (!this.options.cloud()) return
+    await this.options.api.revoke(DAEMON_CLIENT, refreshToken)
   }
 
   /** Reads the stored sign-in again, as after `kettu login` or `kettu logout` wrote it. */
   async reload(): Promise<void> {
     if (this.signingIn) return
+    this.refreshBackoffAbort?.abort()
+    await this.refreshing?.catch(() => undefined)
     const stored = await readAccount(this.options.file, (message) =>
       this.options.log.warn(message),
     ).catch(() => null)
@@ -395,10 +536,16 @@ export class Account {
     this.generation++
     this.stored = stored
     this.access = null
+    this.resetRefreshCooldown()
+    this.resetClientNameSync()
     this.emit()
+    if (stored && this.options.deviceName) void this.syncClientName()
   }
 
   stop(): void {
+    this.stopped = true
+    this.refreshBackoffAbort?.abort()
+    this.resetClientNameSync()
     this.cancelSignIn()
   }
 
@@ -471,6 +618,7 @@ export class Account {
     this.signingIn = null
     this.loadAvatar()
     this.emit()
+    if (this.options.deviceName) void this.syncClientName()
     this.options.bringToFront()
   }
 
@@ -486,17 +634,20 @@ export class Account {
       subscription: me.subscription,
       ...(await sealToken(tokens.refreshToken, this.options.cipher)),
     }
-    await writeAccount(this.options.file, stored)
+    await this.enqueuePersist(() => writeAccount(this.options.file, stored))
     this.generation++
     this.stored = stored
     this.limits = { plan: me.plan, usage: me.usage, points: me.points }
     this.access = { token: tokens.accessToken, expiresAt: tokens.accessExpiresAt }
+    this.resetRefreshCooldown()
+    this.resetClientNameSync()
   }
 
   /** The account as the service has it now, kept when it changed. */
   private async update(me: Me): Promise<void> {
     const stored = this.stored
     if (!stored) return
+    const generation = this.generation
     const { profile, subscription } = stored
     const limits = { plan: me.plan, usage: me.usage, points: me.points }
     const limitsChanged = JSON.stringify(limits) !== JSON.stringify(this.limits)
@@ -511,12 +662,21 @@ export class Account {
       if (limitsChanged) this.emit()
       return
     }
-    const next = { ...stored, profile: me.account, subscription: me.subscription }
-    this.stored = next
+    this.stored = { ...stored, profile: me.account, subscription: me.subscription }
     this.emit()
-    await writeAccount(this.options.file, next).catch((error: unknown) =>
-      this.options.log.error(`Could not write ${this.options.file}`, error),
-    )
+    await this.enqueuePersist(async () => {
+      if (generation !== this.generation || !this.stored) return
+      // Re-read `this.stored` inside the write queue so a concurrent refresh rotation is preserved.
+      const next: StoredAccount = {
+        ...this.stored,
+        profile: me.account,
+        subscription: me.subscription,
+      }
+      this.stored = next
+      await writeAccount(this.options.file, next).catch((error: unknown) =>
+        this.options.log.error(`Could not write ${this.options.file}`, error),
+      )
+    })
   }
 
   /** Submits a problem report with this sign-in: its id, or why not. */
@@ -536,10 +696,7 @@ export class Account {
       }
     } catch (error) {
       if (error instanceof SignedOut) return { ok: false, reason: 'signed_out' }
-      const ended =
-        error instanceof TokenUnreadable ||
-        (error instanceof AccountServiceError &&
-          (error.code === 'invalid_grant' || error.code === 'account_disabled'))
+      const ended = error instanceof TokenUnreadable || isRevokedRefreshError(error)
       if (ended) await this.failed(error)
       else this.options.log.warn(`Could not submit a problem report: ${(error as Error).message}`)
       return { ok: false, reason: submitFailure(error) }
@@ -567,10 +724,22 @@ export class Account {
     }
     // One refresh at a time: each use of the refresh token replaces it, and a second use of the
     // old one makes the service sign this client out.
-    this.refreshing ??= this.refresh().finally(() => {
-      this.refreshing = null
-    })
-    return this.refreshing
+    if (this.refreshing) return this.refreshing
+    if (this.refreshCooldownUntil > this.now()) {
+      return Promise.reject(
+        this.lastTransientError ??
+          new AccountNetworkError('Could not reach the account service; retrying shortly'),
+      )
+    }
+    const run = (async () => {
+      try {
+        return await this.refresh()
+      } finally {
+        this.refreshing = null
+      }
+    })()
+    this.refreshing = run
+    return run
   }
 
   private async refresh(): Promise<string> {
@@ -583,20 +752,60 @@ export class Account {
     } catch (error) {
       throw new TokenUnreadable((error as Error).message)
     }
-    const tokens = await this.options.api.refresh(this.client, token)
+    const abort = new AbortController()
+    this.refreshBackoffAbort = abort
+    let tokens: TokenSet
+    try {
+      tokens = await retryRefresh(
+        () => {
+          if (!this.options.cloud() || generation !== this.generation || !this.stored) {
+            throw new SignedOut()
+          }
+          return this.options.api.refresh(this.client, token)
+        },
+        {
+          delaysMs: this.options.refreshRetryDelaysMs,
+          windowMs: this.options.refreshRetryWindowMs,
+          now: this.now,
+          signal: abort.signal,
+        },
+      )
+    } catch (error) {
+      if (isTransientRefreshError(error) && generation === this.generation && this.stored) {
+        this.recordTransientRefreshFailure(error)
+      }
+      throw error
+    } finally {
+      if (this.refreshBackoffAbort === abort) this.refreshBackoffAbort = null
+    }
     if (generation !== this.generation || !this.stored) {
       if (this.options.cloud()) {
         void this.options.api.revoke(this.client, tokens.refreshToken).catch(() => undefined)
       }
       throw new SignedOut()
     }
-    const next = { ...this.stored, ...(await sealToken(tokens.refreshToken, this.options.cipher)) }
-    this.stored = next
+    const sealed = await sealToken(tokens.refreshToken, this.options.cipher)
+    const committed = await this.enqueuePersist(async () => {
+      if (generation !== this.generation || !this.stored) return null
+      const next: StoredAccount = { ...this.stored, ...sealed }
+      // Persist the rotated refresh token atomically before exposing the new access token or
+      // releasing the single-flight lock, so subsequent callers and restarts never reuse the old
+      // refresh token.
+      await writeAccount(this.options.file, next).catch((error: unknown) =>
+        this.options.log.error(`Could not write ${this.options.file}`, error),
+      )
+      if (generation !== this.generation || !this.stored) return null
+      this.stored = next
+      return next
+    })
+    if (!committed) {
+      if (this.options.cloud()) {
+        void this.options.api.revoke(this.client, tokens.refreshToken).catch(() => undefined)
+      }
+      throw new SignedOut()
+    }
     this.access = { token: tokens.accessToken, expiresAt: tokens.accessExpiresAt }
-    // If this write fails, the next run sends the old token, which signs this client out.
-    await writeAccount(this.options.file, next).catch((error: unknown) =>
-      this.options.log.error(`Could not write ${this.options.file}`, error),
-    )
+    this.resetRefreshCooldown()
     return tokens.accessToken
   }
 
@@ -607,26 +816,32 @@ export class Account {
       await this.forget('invalid')
       return
     }
-    if (error instanceof AccountServiceError) {
-      if (error.code === 'invalid_grant') {
-        this.options.log.warn(`The account service ended the sign-in: ${error.message}`)
-        await this.forget(signedOutReason(error.reason))
-        return
-      }
+    if (isRevokedRefreshError(error)) {
       if (error.code === 'account_disabled') {
         await this.forget('disabled')
         return
       }
-      // Refused right after a refresh: the service no longer knows this sign-in.
-      if (error.code === 'invalid_token') {
-        await this.forget('invalid')
-        return
-      }
+      this.options.log.warn(`The account service ended the sign-in: ${error.message}`)
+      await this.forget(signedOutReason(error.reason))
+      return
+    }
+    // Refused right after a refresh: the service no longer knows this sign-in.
+    if (
+      error instanceof AccountServiceError &&
+      error.code === 'invalid_token' &&
+      error.status === 401
+    ) {
+      await this.forget('invalid')
+      return
     }
     this.options.log.warn(`Could not read the account: ${(error as Error).message}`)
   }
 
   private async forget(reason: SignedOutReason | null): Promise<void> {
+    this.refreshBackoffAbort?.abort()
+    this.resetRefreshCooldown()
+    this.resetClientNameSync()
+    if (!this.stored && this.signedOut.reason === reason && this.signedOut.failure === null) return
     this.generation++
     this.stored = null
     this.access = null
@@ -634,9 +849,166 @@ export class Account {
     this.limits = { plan: null, usage: null, points: null }
     this.signedOut = { reason, failure: null }
     this.emit()
-    await removeAccount(this.options.file).catch((error: unknown) =>
-      this.options.log.error(`Could not remove ${this.options.file}`, error),
+    await this.enqueuePersist(() =>
+      removeAccount(this.options.file).catch((error: unknown) =>
+        this.options.log.error(`Could not remove ${this.options.file}`, error),
+      ),
     )
+  }
+
+  private recordTransientRefreshFailure(error: unknown): void {
+    const cooldowns = this.options.refreshCooldownMs ?? REFRESH_FAILURE_COOLDOWN_MS
+    if (cooldowns.length === 0) return
+    const cooldown = cooldowns[Math.min(this.refreshFailures, cooldowns.length - 1)]!
+    this.refreshFailures++
+    this.refreshCooldownUntil = this.now() + cooldown
+    this.lastTransientError =
+      error instanceof Error ? error : new AccountNetworkError(String(error))
+  }
+
+  private resetRefreshCooldown(): void {
+    this.refreshFailures = 0
+    this.refreshCooldownUntil = 0
+    this.lastTransientError = null
+  }
+
+  private resetClientNameSync(): void {
+    this.syncedClientMetadata = null
+    this.reportedClientState = null
+    this.desiredClientMetadata = null
+    this.inFlightClientMetadata = null
+    this.clientMetadataSyncUnsupportedGeneration = null
+    this.clientMetadataSyncVersion++
+  }
+
+  private async resolveClientMetadata(
+    generation: number,
+    accountId: string,
+    nameOverride?: string,
+  ): Promise<ClientMetadataTarget | null> {
+    let info: ClientInfo | null = null
+    try {
+      info = await this.options.clientInfo()
+    } catch {
+      // Ignore clientInfo lookup errors and fall back to deviceName.
+    }
+    const rawName = nameOverride ?? this.options.deviceName?.() ?? info?.name
+    const name = rawName ? normalizeClientName(rawName) : null
+    if (!name) return null
+    return {
+      generation,
+      accountId,
+      name,
+      version: normalizeClientField(info?.version),
+      os: normalizeClientField(info?.os),
+      arch: normalizeClientField(info?.arch),
+      deviceId: normalizeDeviceId(info?.device_id),
+    }
+  }
+
+  private sameClientMetadata(a: ClientMetadataTarget | null, b: ClientMetadataTarget): boolean {
+    return (
+      a !== null &&
+      a.generation === b.generation &&
+      a.accountId === b.accountId &&
+      a.name === b.name &&
+      a.version === b.version &&
+      a.os === b.os &&
+      a.arch === b.arch &&
+      a.deviceId === b.deviceId
+    )
+  }
+
+  private isClientMetadataSynced(target: ClientMetadataTarget): boolean {
+    if (this.sameClientMetadata(this.syncedClientMetadata, target)) return true
+    const reported = this.reportedClientState
+    if (!reported) return false
+    // When an installation deviceId needs to be bound on the server, always send one PATCH per
+    // sign-in generation because `GET /api/v1/me/clients` does not expose `deviceId`.
+    if (target.deviceId !== null) return false
+    if (reported.generation !== target.generation || reported.accountId !== target.accountId) {
+      return false
+    }
+    if (reported.name !== target.name) return false
+    if (reported.os !== null && target.os !== null && reported.os !== target.os) return false
+    if (
+      reported.version !== null &&
+      target.version !== null &&
+      reported.version !== target.version
+    ) {
+      return false
+    }
+    return true
+  }
+
+  private async drainClientMetadataSync(): Promise<void> {
+    while (this.desiredClientMetadata) {
+      const target = this.desiredClientMetadata
+      this.desiredClientMetadata = null
+      if (
+        this.stopped ||
+        !this.stored ||
+        this.signingIn ||
+        !this.options.cloud() ||
+        this.generation !== target.generation ||
+        this.stored.profile.id !== target.accountId ||
+        this.clientMetadataSyncUnsupportedGeneration === target.generation
+      ) {
+        return
+      }
+      if (this.isClientMetadataSynced(target)) continue
+      this.inFlightClientMetadata = target
+      this.clientMetadataSyncVersion++
+      try {
+        await this.withAccessToken(
+          (token) =>
+            this.options.api.updateCurrentClient(token, {
+              name: target.name,
+              ...(target.version ? { version: target.version } : {}),
+              ...(target.os ? { os: target.os } : {}),
+              ...(target.arch ? { arch: target.arch } : {}),
+              ...(target.deviceId ? { deviceId: target.deviceId } : {}),
+            }),
+          (error) => error instanceof AccountServiceError && error.code === 'invalid_token',
+        )
+        if (this.generation === target.generation && this.stored?.profile.id === target.accountId) {
+          this.syncedClientMetadata = target
+          this.reportedClientState = {
+            generation: target.generation,
+            accountId: target.accountId,
+            name: target.name,
+            version: target.version,
+            os: target.os,
+          }
+        }
+      } catch (error) {
+        if (error instanceof NotSignedIn || error instanceof SignedOut) return
+        if (
+          error instanceof AccountServiceError &&
+          (error.status === 404 || error.status === 405)
+        ) {
+          if (this.generation === target.generation) {
+            this.clientMetadataSyncUnsupportedGeneration = target.generation
+          }
+          this.options.log.debug(
+            `Account service does not support client metadata sync (${error.status})`,
+          )
+          return
+        }
+        this.options.log.warn(`Could not sync client metadata: ${(error as Error).message}`)
+      } finally {
+        if (this.inFlightClientMetadata === target) this.inFlightClientMetadata = null
+      }
+    }
+  }
+
+  private enqueuePersist<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.persisting.then(work, work)
+    this.persisting = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
   }
 
   private fail(failure: SignInFailure): AccountStatus {

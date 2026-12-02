@@ -22,11 +22,19 @@ import { IconAction } from '@renderer/components/copy-action'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { usePaneFocused } from '@renderer/features/split/pane-context'
 import { errorCode, errorMessage, host } from '@renderer/lib/host'
-import { showFind, useFindStore } from '@renderer/stores/find'
+import { clearFindReveal, revealFindEntry, showFind, useFindStore } from '@renderer/stores/find'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { useJumpToMessage } from '../outline/use-jump'
 import type { ThreadJumps } from '../thread'
-import { clearMarks, MESSAGE_BODY, rangesOf, setMarks } from './find-marks'
+import { clearMarks, entryRangesOf, findEntryElement, setMarks } from './find-marks'
+import {
+  occurrenceCountOf,
+  pruneDomCounts,
+  resolveCursor,
+  stepCursor,
+  totalOccurrencesOf,
+  type FindCursor,
+} from './find-occurrences'
 
 /** How long the query rests before the host is asked. */
 const REST_MS = 120
@@ -42,20 +50,36 @@ const EDGE = 72
 const PREFILL_CHARS = 100
 /** Passes a scroll to a match may take, as the messages near it render at their real height. */
 const REVEAL_PASSES = 4
+/** How long a reveal waits for async expansion or digested tool loading to render the match text. */
+const PENDING_REVEAL_MS = 2_000
 
 type Status = 'idle' | 'searching' | 'done' | 'failed' | 'unsupported'
 
+const EMPTY_WORDS: readonly string[] = []
+
 interface Found {
+  sessionId: string
+  text: string
+  words: string[]
   matches: SessionFindMatch[]
   capped: boolean
   indexing: SearchIndexing | null
 }
 
-/** The match the thread is taken to; `nonce` lets a step back to the same one scroll again. */
+/** The occurrence the thread is taken to; `nonce` lets a step back to the same one scroll again. */
 interface Target {
   entryId: string
   pos: number
+  occurrence: number
+  preferLast: boolean
   nonce: number
+}
+
+interface PendingReveal {
+  entryId: string
+  occurrence: number
+  preferLast: boolean
+  until: number
 }
 
 /** The selected text of the thread when it is one short line. */
@@ -94,7 +118,8 @@ export function FindInSession({
   const [failure, setFailure] = useState('')
   const [slow, setSlow] = useState(false)
   const [attempt, setAttempt] = useState(0)
-  const [currentId, setCurrentId] = useState<string | null>(null)
+  const [cursor, setCursor] = useState<FindCursor | null>(null)
+  const [domCounts, setDomCounts] = useState<ReadonlyMap<string, number>>(() => new Map())
   const [target, setTarget] = useState<Target | null>(null)
   const [focusTick, setFocusTick] = useState(0)
   const input = useRef<HTMLInputElement>(null)
@@ -102,42 +127,103 @@ export function FindInSession({
   const nonce = useRef(0)
   const owner = useRef({})
   // What the last request was for, to tell a new query from the same one asked again.
-  const asked = useRef({ text: '', version: 0 })
-  const current = useRef<string | null>(null)
+  const asked = useRef({ sessionId: '', text: '', version: 0 })
+  const foundRef = useRef<Found | null>(null)
+  const cursorRef = useRef<FindCursor | null>(null)
+  const domCountsRef = useRef<ReadonlyMap<string, number>>(new Map())
+  const pendingReveal = useRef<PendingReveal | null>(null)
 
   const words = useMemo(() => queryWords(query.trim()), [query])
   const ready = longEnough(words)
   const text = words.join(' ')
-  // A new message or turn changes what a find would list.
-  const version = useThreadsStore((s) => s.replicas[sessionId]?.state?.order.length ?? 0)
-  // What a query too short to ask for leaves behind is not shown.
-  const shown = ready ? found : null
+  // Any update to the thread while the bar is open (new entry, plan update, or tool output) refreshes matches.
+  const version = useThreadsStore((s) =>
+    open ? (s.replicas[sessionId]?.seq ?? s.replicas[sessionId]?.state?.order.length ?? 0) : 0,
+  )
+  // What a query too short to ask for or belonging to another session leaves behind is not shown.
+  const shown = ready && found && found.sessionId === sessionId ? found : null
   const shownStatus: Status = ready ? status : 'idle'
   const matches = shown?.matches
+  const activeWords = shown?.words ?? EMPTY_WORDS
   const ids = useMemo(() => new Set((matches ?? []).map((m) => m.entryId)), [matches])
-  const index =
-    matches && currentId !== null ? matches.findIndex((m) => m.entryId === currentId) : -1
+  const effectiveMatches = useMemo(
+    () =>
+      matches
+        ? matches.map((match) => {
+            const occurrences = occurrenceCountOf(match, domCounts)
+            return match.occurrences === occurrences ? match : { ...match, occurrences }
+          })
+        : undefined,
+    [matches, domCounts],
+  )
+  const resolved = useMemo(
+    () => (matches ? resolveCursor(matches, cursor, domCounts) : null),
+    [matches, cursor, domCounts],
+  )
 
-  useEffect(() => {
-    current.current = currentId
-  }, [currentId])
-
-  const go = useCallback((match: SessionFindMatch) => {
-    setCurrentId(match.entryId)
-    setTarget({ entryId: match.entryId, pos: match.pos, nonce: ++nonce.current })
+  const setActiveCursor = useCallback((next: FindCursor | null) => {
+    cursorRef.current = next
+    setCursor(next)
   }, [])
 
+  const setActiveDomCounts = useCallback((next: Map<string, number>) => {
+    domCountsRef.current = next
+    setDomCounts(next)
+  }, [])
+
+  const reconcileDomCounts = useCallback(
+    (measured: ReadonlyMap<string, number>) => {
+      if (measured.size === 0) return
+      let changed = false
+      const next = new Map(domCountsRef.current)
+      for (const [entryId, count] of measured) {
+        if (count > 0 && next.get(entryId) !== count) {
+          next.set(entryId, count)
+          changed = true
+        }
+      }
+      if (!changed) return
+      setActiveDomCounts(next)
+      const cur = cursorRef.current
+      if (cur) {
+        const activeCount = next.get(cur.entryId)
+        if (activeCount !== undefined && cur.occurrence >= activeCount) {
+          setActiveCursor({ entryId: cur.entryId, occurrence: activeCount - 1 })
+        }
+      }
+    },
+    [setActiveCursor, setActiveDomCounts],
+  )
+
+  const go = useCallback(
+    (match: SessionFindMatch, occurrence = 0, preferLast = false) => {
+      setActiveCursor({ entryId: match.entryId, occurrence })
+      setTarget({
+        entryId: match.entryId,
+        pos: match.pos,
+        occurrence,
+        preferLast,
+        nonce: ++nonce.current,
+      })
+    },
+    [setActiveCursor],
+  )
+
   const close = useCallback(() => {
+    pendingReveal.current = null
+    clearFindReveal(sessionId)
+    foundRef.current = null
     setOpen(false)
     setQuery('')
     setFound(null)
     setStatus('idle')
-    setCurrentId(null)
+    setActiveCursor(null)
+    setActiveDomCounts(new Map())
     setTarget(null)
     const back = leftFocus.current
     leftFocus.current = null
     if (back?.isConnected) back.focus()
-  }, [])
+  }, [sessionId, setActiveCursor, setActiveDomCounts])
 
   // Mod+F, in the pane in focus.
   useEffect(
@@ -164,11 +250,11 @@ export function FindInSession({
   // Asks the host once the query rests, and again, more slowly, as the thread changes.
   useEffect(() => {
     if (!open || !ready) {
-      asked.current = { text: '', version: 0 }
+      asked.current = { sessionId: '', text: '', version: 0 }
       return
     }
-    const same = asked.current.text === text
-    asked.current = { text, version }
+    const same = asked.current.sessionId === sessionId && asked.current.text === text
+    asked.current = { sessionId, text, version }
     let live = true
     const timer = setTimeout(
       () => {
@@ -178,14 +264,39 @@ export function FindInSession({
           .then((answer) => {
             if (!live) return
             const list = answer.matches
-            setFound({ matches: list, capped: answer.capped, indexing: answer.indexing ?? null })
+            const requestWords = text ? text.split(' ') : []
+            const prevFound = foundRef.current
+            const nextDomCounts = same
+              ? pruneDomCounts(domCountsRef.current, prevFound?.matches, list)
+              : new Map<string, number>()
+            setActiveDomCounts(nextDomCounts)
+            const nextFound: Found = {
+              sessionId,
+              text,
+              words: requestWords,
+              matches: list,
+              capped: answer.capped,
+              indexing: answer.indexing ?? null,
+            }
+            foundRef.current = nextFound
+            setFound(nextFound)
             setStatus('done')
-            // The same query asked again keeps the match the reader is at.
-            const kept = same ? list.find((m) => m.entryId === current.current) : undefined
-            if (kept) return
+            // The same query asked again keeps the occurrence the reader is at.
+            const cur = cursorRef.current
+            const kept = same && cur ? list.find((m) => m.entryId === cur.entryId) : undefined
+            if (kept && cur) {
+              const maxOccurrence = occurrenceCountOf(kept, nextDomCounts) - 1
+              if (cur.occurrence > maxOccurrence) {
+                setActiveCursor({ entryId: cur.entryId, occurrence: maxOccurrence })
+              }
+              return
+            }
             const newest = list.at(-1)
-            if (newest) go(newest)
-            else setCurrentId(null)
+            if (newest) go(newest, 0)
+            else {
+              setActiveCursor(null)
+              setTarget(null)
+            }
           })
           .catch((error: unknown) => {
             if (!live) return
@@ -204,13 +315,24 @@ export function FindInSession({
       clearTimeout(timer)
       setSlow(false)
     }
-  }, [open, ready, text, version, sessionId, attempt, go])
+  }, [open, ready, text, version, sessionId, attempt, go, setActiveCursor, setActiveDomCounts])
 
-  /** Marks the words in the messages near the view, and the current message apart. */
+  /**
+   * Marks the words in the messages near the view, placing only the single active occurrence in
+   * `find-current` and all other occurrences (including siblings in the same message) in
+   * `find-match`, while reconciling live rendered occurrence counts for mounted entries.
+   */
   const mark = (): void => {
     const view = viewport.current
     const column = content.current
-    if (!view || !column || !matches || matches.length === 0 || !ready) {
+    if (
+      !view ||
+      !column ||
+      !matches ||
+      matches.length === 0 ||
+      activeWords.length === 0 ||
+      !ready
+    ) {
       clearMarks(owner.current)
       return
     }
@@ -219,41 +341,91 @@ export function FindInSession({
     const bottom = box.bottom + box.height
     const others: Range[] = []
     const now: Range[] = []
-    for (const child of column.children) {
-      if (!(child instanceof HTMLElement)) continue
-      const id = child.dataset.messageId
-      if (!id || !ids.has(id)) continue
-      const isCurrent = id === current.current
-      if (!isCurrent) {
-        const rect = child.getBoundingClientRect()
-        if (rect.bottom < top || rect.top > bottom) continue
+    const measured = new Map<string, number>()
+    const seenEntries = new Set<string>()
+    const cur = cursorRef.current
+    const currentEntry = cur?.entryId ?? null
+    const currentOccurrence = cur?.occurrence ?? 0
+    const pending = pendingReveal.current
+
+    const collectEntry = (element: HTMLElement, entryId: string): void => {
+      if (seenEntries.has(entryId)) return
+      seenEntries.add(entryId)
+      const ranges = entryRangesOf(element, activeWords)
+      if (ranges.length > 0) measured.set(entryId, ranges.length)
+      if (entryId === currentEntry && ranges.length > 0) {
+        const alignLast = pending?.entryId === entryId && pending.preferLast
+        const activeIdx = alignLast
+          ? ranges.length - 1
+          : Math.max(0, Math.min(currentOccurrence, ranges.length - 1))
+        for (let i = 0; i < ranges.length; i++) {
+          if (i === activeIdx) now.push(ranges[i]!)
+          else others.push(ranges[i]!)
+        }
+      } else {
+        others.push(...ranges)
       }
-      for (const body of child.querySelectorAll(MESSAGE_BODY)) {
-        ;(isCurrent ? now : others).push(...rangesOf(body, words))
+    }
+
+    for (const child of column.children) {
+      if (!(child instanceof HTMLElement) || child.childElementCount === 0) continue
+      const id = child.dataset.messageId
+      if (!id) continue
+      if (ids.has(id)) {
+        const isCurrent = id === currentEntry
+        if (!isCurrent) {
+          const rect = child.getBoundingClientRect()
+          if (rect.bottom < top || rect.top > bottom) continue
+        }
+        collectEntry(child, id)
+        continue
+      }
+      if (!id.startsWith('run:') && !id.startsWith('group:')) continue
+      const rect = child.getBoundingClientRect()
+      const near = rect.bottom >= top && rect.top <= bottom
+      for (const nested of child.querySelectorAll<HTMLElement>('[data-entry-id]')) {
+        const entryId = nested.dataset.entryId
+        if (!entryId || !ids.has(entryId)) continue
+        const isCurrent = entryId === currentEntry
+        if (!isCurrent && !near) continue
+        collectEntry(nested, entryId)
       }
     }
     setMarks(owner.current, others, now)
+    reconcileDomCounts(measured)
   }
 
-  /** Scrolls the first word of the message into the view, if it is not in it already. */
-  const reveal = (entryId: string): void => {
+  /**
+   * Scrolls the active occurrence's text range inside `entryId` into view. Returns true once a
+   * text range was located and positioned; otherwise brings the entry container into view and
+   * returns false so pending async expansions or digested tool loads can refine the scroll.
+   */
+  const reveal = (entryId: string, occurrence: number, preferLast = false): boolean => {
     const view = viewport.current
     const column = content.current
-    if (!view || !column) return
-    const item = [...column.children].find(
-      (child): child is HTMLElement =>
-        child instanceof HTMLElement && child.dataset.messageId === entryId,
-    )
-    const range = item
-      ? [...item.querySelectorAll(MESSAGE_BODY)]
-          .flatMap((body) => rangesOf(body, words))
-          .reduce<Range | undefined>(
-            (first, next) =>
-              !first || next.compareBoundaryPoints(Range.START_TO_START, first) < 0 ? next : first,
-            undefined,
-          )
-      : undefined
-    if (!item || !range) return
+    if (!view || !column || activeWords.length === 0) return false
+    const item = findEntryElement(column, entryId)
+    if (!item) return false
+    const ranges = entryRangesOf(item, activeWords)
+    if (ranges.length === 0) {
+      const rect = item.getBoundingClientRect()
+      const box = view.getBoundingClientRect()
+      if (rect.height > 0 && (rect.top < box.top + EDGE || rect.bottom > box.bottom - EDGE)) {
+        view.scrollTo({
+          top: view.scrollTop + rect.top - box.top - box.height / 3,
+          behavior: 'instant',
+        })
+      }
+      return false
+    }
+    reconcileDomCounts(new Map([[entryId, ranges.length]]))
+    const resolvedIndex = preferLast
+      ? ranges.length - 1
+      : Math.max(0, Math.min(occurrence, ranges.length - 1))
+    if (cursorRef.current?.entryId === entryId && cursorRef.current.occurrence !== resolvedIndex) {
+      setActiveCursor({ entryId, occurrence: resolvedIndex })
+    }
+    const range = ranges[resolvedIndex]!
     for (let pass = 0; pass < REVEAL_PASSES; pass++) {
       const rect = range.getBoundingClientRect()
       const box = view.getBoundingClientRect()
@@ -261,24 +433,37 @@ export function FindInSession({
         item.scrollIntoView({ block: 'start', behavior: 'instant' })
         continue
       }
-      if (rect.top >= box.top + EDGE && rect.bottom <= box.bottom - EDGE) return
+      if (rect.top >= box.top + EDGE && rect.bottom <= box.bottom - EDGE) return true
       view.scrollTo({
         top: view.scrollTop + rect.top - box.top - box.height / 3,
         behavior: 'instant',
       })
     }
+    return true
   }
 
-  const latest = useRef({ jumpTo, mark, reveal, matches })
+  const latest = useRef({ jumpTo, mark, reveal, matches, activeWords })
   useEffect(() => {
-    latest.current = { jumpTo, mark, reveal, matches }
+    latest.current = { jumpTo, mark, reveal, matches, activeWords }
   })
 
   // The outline marks the matches while the bar is open, and may ask for one of them.
+  const currentId = cursor?.entryId ?? null
   useEffect(() => {
-    showFind(sessionId, open && matches && matches.length > 0 ? { matches, currentId } : null)
-  }, [sessionId, open, matches, currentId])
-  useEffect(() => () => showFind(sessionId, null), [sessionId])
+    showFind(
+      sessionId,
+      open && effectiveMatches && effectiveMatches.length > 0
+        ? { matches: effectiveMatches, currentId }
+        : null,
+    )
+  }, [sessionId, open, effectiveMatches, currentId])
+  useEffect(
+    () => () => {
+      showFind(sessionId, null)
+      clearFindReveal(sessionId)
+    },
+    [sessionId],
+  )
   useEffect(() => {
     // An ask from before this bar was mounted is not its own.
     let seen = useFindStore.getState().asked[sessionId]?.nonce ?? 0
@@ -287,33 +472,45 @@ export function FindInSession({
       if (!ask || ask.nonce === seen) return
       seen = ask.nonce
       const match = latest.current.matches?.find((m) => m.entryId === ask.entryId)
-      if (match) go(match)
+      if (match) go(match, 0)
     })
   }, [sessionId, go])
 
-  // Takes the thread to the match: loads and renders the message when it is not rendered yet.
+  // Takes the thread to the match: unfolds collapsed plan/tool cards and loads older pages when needed.
   useEffect(() => {
     if (!target) return
     let live = true
+    let frame = 0
+    revealFindEntry(sessionId, target.entryId, latest.current.activeWords)
     void (async () => {
-      const rendered = (): boolean =>
-        [...(content.current?.children ?? [])].some(
-          (child) => child instanceof HTMLElement && child.dataset.messageId === target.entryId,
-        )
-      if (!rendered()) {
+      const column = content.current
+      if (!column || !findEntryElement(column, target.entryId)) {
         const arrived = await latest.current.jumpTo(
           { entryId: target.entryId, pos: target.pos },
           { instant: true },
         )
         if (!live || !arrived) return
       }
-      latest.current.reveal(target.entryId)
-      latest.current.mark()
+      pendingReveal.current = {
+        entryId: target.entryId,
+        occurrence: target.occurrence,
+        preferLast: target.preferLast,
+        until: Date.now() + PENDING_REVEAL_MS,
+      }
+      // Wait one frame for React to commit expanded plan/tool/run subtrees before measuring ranges.
+      frame = requestAnimationFrame(() => {
+        if (!live) return
+        if (latest.current.reveal(target.entryId, target.occurrence, target.preferLast)) {
+          pendingReveal.current = null
+        }
+        latest.current.mark()
+      })
     })()
     return () => {
       live = false
+      if (frame) cancelAnimationFrame(frame)
     }
-  }, [target, content])
+  }, [sessionId, target, content])
 
   // Keeps the marks drawn as the thread scrolls, renders more and grows.
   useEffect(() => {
@@ -324,34 +521,58 @@ export function FindInSession({
       return
     }
     let timer: ReturnType<typeof setTimeout> | null = null
+    const flushPendingReveal = (): void => {
+      const pending = pendingReveal.current
+      if (!pending) return
+      if (Date.now() > pending.until) {
+        pendingReveal.current = null
+        return
+      }
+      if (latest.current.reveal(pending.entryId, pending.occurrence, pending.preferLast)) {
+        pendingReveal.current = null
+        latest.current.mark()
+      }
+    }
     const schedule = (): void => {
       timer ??= setTimeout(() => {
         timer = null
         latest.current.mark()
       }, MARK_MS)
     }
-    latest.current.mark()
+    const onMutation = (): void => {
+      flushPendingReveal()
+      schedule()
+    }
+    const cancelPendingReveal = (): void => {
+      pendingReveal.current = null
+    }
     view.addEventListener('scroll', schedule, { passive: true })
-    const observer = new MutationObserver(schedule)
+    view.addEventListener('wheel', cancelPendingReveal, { passive: true })
+    view.addEventListener('touchmove', cancelPendingReveal, { passive: true })
+    view.addEventListener('pointerdown', cancelPendingReveal, { passive: true })
+    const observer = new MutationObserver(onMutation)
     observer.observe(column, { childList: true, subtree: true, characterData: true })
     const by = owner.current
     return () => {
       if (timer) clearTimeout(timer)
       view.removeEventListener('scroll', schedule)
+      view.removeEventListener('wheel', cancelPendingReveal)
+      view.removeEventListener('touchmove', cancelPendingReveal)
+      view.removeEventListener('pointerdown', cancelPendingReveal)
       observer.disconnect()
       clearMarks(by)
     }
-  }, [viewport, content, matches, currentId, words])
+  }, [viewport, content, matches, activeWords])
+
+  // Redraws highlights immediately whenever the match set or active occurrence changes.
+  useEffect(() => {
+    latest.current.mark()
+  }, [viewport, content, matches, activeWords, cursor])
 
   const step = (direction: 1 | -1): void => {
     if (!matches || matches.length === 0) return
-    const at =
-      index < 0
-        ? direction === 1
-          ? 0
-          : matches.length - 1
-        : (index + direction + matches.length) % matches.length
-    go(matches[at]!)
+    const next = stepCursor(matches, cursorRef.current, direction, domCountsRef.current)
+    if (next) go(next.match, next.occurrence, next.preferLast)
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
@@ -369,7 +590,8 @@ export function FindInSession({
 
   if (!open) return null
 
-  const total = matches?.length ?? 0
+  const total = matches ? totalOccurrencesOf(matches, domCounts) : 0
+  const currentNumber = resolved ? resolved.globalIndex + 1 : 0
   const count =
     shownStatus === 'failed'
       ? t('find.failed')
@@ -377,7 +599,7 @@ export function FindInSession({
         ? ''
         : total === 0
           ? t('find.none')
-          : `${index + 1} / ${total}${shown.capped ? '+' : ''}`
+          : `${currentNumber} / ${total}${shown.capped ? '+' : ''}`
   const note =
     shownStatus === 'unsupported'
       ? t('find.unsupported')

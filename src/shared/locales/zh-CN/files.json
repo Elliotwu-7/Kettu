@@ -19,7 +19,7 @@
   },
   "workspace": {
     "emptyTitle": "选择一个文件开始查看或编辑",
-    "emptyDescription": "从右侧文件列表打开文件，或按 ⌘P 快速查找；拖拽左侧行号可直接发起代码评审。"
+    "emptyDescription": "从右侧文件列表打开文件，或按 {{shortcut}} 快速查找；拖拽左侧行号可直接发起代码评审。"
   },
   "rail": {
     "show": "展开文件列表",
@@ -100,6 +100,8 @@
     "oldHostOpen": "在设置里打开 {{name}}",
     "tooLargeTitle": "文件过大，无法预览",
     "tooLargeDescription": "{{size}}；预览仅支持不超过 {{limit}} 的文件。",
+    "largeHtmlNotice": "较大的 HTML 文件（{{size}}），渲染可能稍慢。",
+    "dismissNotice": "关闭提示",
     "mediaTooLargeTitle": "文件太大，无法在这里显示",
     "pageOf": "第 {{current}} / {{total}} 页",
     "pdfEncryptedTitle": "此 PDF 受密码保护",

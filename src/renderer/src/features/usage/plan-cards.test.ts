@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentStatus, PlanLimit } from '@shared/agent-host'
+import type { AgentId } from '@shared/thread'
 import { newestReadings, ownKey, type HostAgentList } from '@renderer/lib/plan-readings'
-import { usageCards } from './plan-cards'
+import { cardRings, usageCards } from './plan-cards'
 
 const NOW = 1_764_000_000_000
 const HOUR = 3_600_000
@@ -264,5 +265,382 @@ describe('usageCards multi-host unidentified account disambiguation', () => {
     expect(copilotCards.every((c) => c.showHostLabel)).toBe(true)
     expect(zaiCards).toHaveLength(1)
     expect(zaiCards[0]!.showHostLabel).toBe(false)
+  })
+})
+
+describe('usageCards unreported and limitsOff classification (#3444)', () => {
+  it('excludes agents already shown in cards from unreported across multi-host aggregation', () => {
+    const localDefault = makeAntigravity({
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      account: { kind: 'account', label: 'Google AI Ultra', email: 'first@example.com' },
+    })
+    const localSecond = makeAntigravity({
+      id: 'antigravity~2nd',
+      name: 'Antigravity 2nd',
+      account: { kind: 'account', label: 'Google AI Pro', email: 'second@example.com' },
+    })
+    // Older remote host has historical usage for both names without limits or email identity.
+    const remoteDefault = makeAntigravity(
+      {
+        id: 'antigravity',
+        name: 'Google Antigravity',
+        account: null,
+        limitsReason: 'vendor-disallows',
+        capabilities: { ...makeAgent().capabilities, reports: false },
+      },
+      [],
+    )
+    const remoteSecond = makeAntigravity(
+      {
+        id: 'antigravity~win-2nd',
+        name: 'Antigravity 2nd',
+        account: null,
+        limitsReason: 'vendor-disallows',
+        capabilities: { ...makeAgent().capabilities, reports: false },
+      },
+      [],
+    )
+
+    const used: Record<string, AgentId[]> = {
+      '': ['antigravity', 'antigravity~2nd'],
+      'host-win': ['antigravity', 'antigravity~win-2nd'],
+    }
+    const localFirst: HostAgentList[] = [
+      { hostId: null, agents: [localDefault, localSecond] },
+      { hostId: 'host-win', agents: [remoteDefault, remoteSecond] },
+    ]
+    const remoteFirst: HostAgentList[] = [...localFirst].reverse()
+
+    for (const hosts of [localFirst, remoteFirst]) {
+      const result = usageCards(hosts, newestReadings(hosts), used, {}, NOW)
+      expect(result.cards.map((c) => c.name)).toEqual(['Google Antigravity', 'Antigravity 2nd'])
+      expect(result.unreported).toEqual([])
+      expect(result.limitsOff).toEqual([])
+    }
+  })
+
+  it('excludes a host agent from unreported when the same accountKey already has a card', () => {
+    const hosts: HostAgentList[] = [
+      {
+        hostId: 'host-old',
+        agents: [
+          makeAgent({
+            id: 'codex~old',
+            name: 'Codex Old',
+            account: { kind: 'account', label: 'ChatGPT Plus', email: 'alex@example.com' },
+            limits: [],
+            capabilities: { ...makeAgent().capabilities, reports: false },
+          }),
+        ],
+      },
+      {
+        hostId: null,
+        agents: [
+          makeAgent({
+            id: 'codex',
+            name: 'Codex Local',
+            account: { kind: 'account', label: 'ChatGPT Plus', email: 'alex@example.com' },
+            limits: [],
+          }),
+        ],
+      },
+    ]
+    const result = usageCards(
+      hosts,
+      newestReadings(hosts),
+      { 'host-old': ['codex~old'], '': ['codex'] },
+      {},
+      NOW,
+    )
+    expect(result.cards).toHaveLength(1)
+    expect(result.unreported).toEqual([])
+    expect(result.limitsOff).toEqual([])
+  })
+
+  it('routes legacy disabled Antigravity agents to limitsOff instead of unreported', () => {
+    const turnedOffByStatus = makeAntigravity(
+      {
+        id: 'antigravity',
+        name: 'Google Antigravity',
+        limitsOff: true,
+        capabilities: { ...makeAgent().capabilities, reports: false },
+      },
+      [],
+    )
+    const statusHosts: HostAgentList[] = [{ hostId: null, agents: [turnedOffByStatus] }]
+    const fromStatus = usageCards(
+      statusHosts,
+      newestReadings(statusHosts),
+      { '': ['antigravity'] },
+      {},
+      NOW,
+    )
+    expect(fromStatus.cards).toEqual([])
+    expect(fromStatus.unreported).toEqual([])
+    expect(fromStatus.limitsOff.map((a) => a.name)).toEqual(['Google Antigravity'])
+  })
+
+  it('never duplicates an agent in unreported when another host already marks it limitsOff or renders a card', () => {
+    const offLocal = makeAntigravity(
+      {
+        id: 'antigravity',
+        name: 'Google Antigravity',
+        limitsOff: true,
+        capabilities: { ...makeAgent().capabilities, reports: false },
+      },
+      [],
+    )
+    const olderRemote = makeAntigravity(
+      {
+        id: 'antigravity',
+        name: 'Google Antigravity',
+        account: null,
+        capabilities: { ...makeAgent().capabilities, reports: false },
+      },
+      [],
+    )
+    const noCardHosts: HostAgentList[] = [
+      { hostId: 'host-old', agents: [olderRemote] },
+      { hostId: null, agents: [offLocal] },
+    ]
+    const offOnly = usageCards(
+      noCardHosts,
+      newestReadings(noCardHosts),
+      { 'host-old': ['antigravity'], '': ['antigravity'] },
+      {},
+      NOW,
+    )
+    expect(offOnly.cards).toEqual([])
+    expect(offOnly.limitsOff.map((a) => a.name)).toEqual(['Google Antigravity'])
+    expect(offOnly.unreported).toEqual([])
+
+    const liveRemote = makeAntigravity({
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      account: { kind: 'account', label: 'Google AI Ultra', email: null },
+    })
+    const cardWinsHosts: HostAgentList[] = [
+      { hostId: null, agents: [offLocal] },
+      { hostId: 'host-live', agents: [liveRemote] },
+    ]
+    const cardWins = usageCards(
+      cardWinsHosts,
+      newestReadings(cardWinsHosts),
+      { '': ['antigravity'], 'host-live': ['antigravity'] },
+      {},
+      NOW,
+    )
+    expect(cardWins.cards.map((c) => c.name)).toEqual(['Google Antigravity'])
+    expect(cardWins.limitsOff).toEqual([])
+    expect(cardWins.unreported).toEqual([])
+  })
+
+  it('keeps genuinely unsupported harnesses and distinct console-managed accounts in unreported', () => {
+    const liveAgy = makeAntigravity({
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      account: { kind: 'account', label: 'Google AI Ultra', email: 'me@example.com' },
+    })
+    const apiKeyAgy = makeAntigravity(
+      {
+        id: 'antigravity~api',
+        name: 'Antigravity API',
+        account: { kind: 'api_key', label: 'Gemini API key', email: null },
+        limitsReason: 'console-managed',
+        capabilities: { ...makeAgent().capabilities, reports: false },
+      },
+      [],
+    )
+    const turnedOffAgy = makeAntigravity(
+      {
+        id: 'antigravity~2nd',
+        name: 'Antigravity 2nd',
+        limitsOff: true,
+        capabilities: { ...makeAgent().capabilities, reports: false },
+      },
+      [],
+    )
+    const gemini = makeAgent({
+      id: 'gemini',
+      harnessId: 'gemini',
+      harnessName: 'Gemini CLI',
+      name: 'Gemini CLI',
+      account: { kind: 'account', label: 'Google', email: 'me@example.com' },
+      limits: [],
+      limitsReason: 'vendor-disallows',
+      capabilities: { ...makeAgent().capabilities, reports: false },
+    })
+
+    const hosts: HostAgentList[] = [
+      { hostId: null, agents: [liveAgy, apiKeyAgy, turnedOffAgy, gemini] },
+    ]
+    const result = usageCards(
+      hosts,
+      newestReadings(hosts),
+      { '': ['antigravity', 'antigravity~api', 'antigravity~2nd', 'gemini'] },
+      {},
+      NOW,
+    )
+    expect(result.cards.map((c) => c.name)).toEqual(['Google Antigravity'])
+    expect(result.limitsOff.map((a) => a.name)).toEqual(['Antigravity 2nd'])
+    expect(result.unreported.map((a) => a.name)).toEqual(['Antigravity API', 'Gemini CLI'])
+  })
+})
+
+describe('cardRings model-group and single-pool ordering (#3556)', () => {
+  const DAY = 24 * HOUR
+
+  it('keeps Antigravity model groups in upstream group order with weekly before 5-hour', () => {
+    const rings = cardRings(
+      [
+        makeLimit({
+          window: 'seven_day_gemini_models',
+          label: 'Weekly · Gemini Models',
+          usedPercent: 10,
+          resetsAt: NOW + 5 * DAY,
+        }),
+        makeLimit({
+          window: 'five_hour_gemini_models',
+          label: '5-hour · Gemini Models',
+          usedPercent: 25,
+          resetsAt: NOW + 2 * HOUR,
+        }),
+        makeLimit({
+          window: 'seven_day_claude_and_gpt_models',
+          label: 'Weekly · Claude and GPT models',
+          usedPercent: 40,
+          resetsAt: NOW + 5 * DAY,
+        }),
+        makeLimit({
+          window: 'five_hour_claude_and_gpt_models',
+          label: '5-hour · Claude and GPT models',
+          usedPercent: 75,
+          resetsAt: NOW + 2 * HOUR,
+        }),
+      ],
+      NOW,
+    )
+
+    expect(rings.map((ring) => ring.limit.window)).toEqual([
+      'seven_day_gemini_models',
+      'five_hour_gemini_models',
+      'seven_day_claude_and_gpt_models',
+      'five_hour_claude_and_gpt_models',
+    ])
+  })
+
+  it('regroups interleaved model-group windows, omits null percentages, and places untimed extras last', () => {
+    const rings = cardRings(
+      [
+        makeLimit({
+          window: 'five_hour_gemini_models',
+          label: '5-hour · Gemini Models',
+          usedPercent: 20,
+          resetsAt: NOW + 2 * HOUR,
+        }),
+        makeLimit({
+          window: 'five_hour_claude_and_gpt_models',
+          label: '5-hour · Claude and GPT models',
+          usedPercent: 50,
+          resetsAt: NOW + 2 * HOUR,
+        }),
+        makeLimit({
+          window: 'overage',
+          label: 'Extra usage',
+          usedPercent: 12,
+          resetsAt: null,
+        }),
+        makeLimit({
+          window: 'seven_day_gemini_models',
+          label: 'Weekly · Gemini Models',
+          usedPercent: 5,
+          resetsAt: NOW + 5 * DAY,
+        }),
+        makeLimit({
+          window: 'seven_day_claude_and_gpt_models',
+          label: 'Weekly · Claude and GPT models',
+          usedPercent: 80,
+          resetsAt: NOW + 5 * DAY,
+        }),
+        makeLimit({
+          window: 'seven_day_unreported',
+          label: 'Weekly · Unreported',
+          usedPercent: null,
+        }),
+      ],
+      NOW,
+    )
+
+    expect(rings.map((ring) => ring.limit.window)).toEqual([
+      'seven_day_gemini_models',
+      'five_hour_gemini_models',
+      'seven_day_claude_and_gpt_models',
+      'five_hour_claude_and_gpt_models',
+      'overage',
+    ])
+  })
+
+  it('preserves single base-pool ordering for Claude Code and Codex accounts', () => {
+    const claudeRings = cardRings(
+      [
+        makeLimit({ window: 'five_hour', label: '5-hour', usedPercent: 30 }),
+        makeLimit({
+          window: 'seven_day',
+          label: 'Weekly',
+          usedPercent: 55,
+          resetsAt: NOW + 4 * DAY,
+        }),
+        makeLimit({
+          window: 'seven_day_opus',
+          label: 'Weekly · Opus',
+          usedPercent: 70,
+          resetsAt: NOW + 4 * DAY,
+        }),
+        makeLimit({
+          window: 'seven_day_sonnet',
+          label: 'Weekly · Sonnet',
+          usedPercent: 15,
+          resetsAt: NOW + 4 * DAY,
+        }),
+      ],
+      NOW,
+    )
+    expect(claudeRings.map((ring) => ring.limit.window)).toEqual([
+      'seven_day',
+      'seven_day_opus',
+      'seven_day_sonnet',
+      'five_hour',
+    ])
+
+    const codexRings = cardRings(
+      [
+        makeLimit({ window: 'five_hour', label: '5-hour', usedPercent: 10 }),
+        makeLimit({
+          window: 'seven_day',
+          label: 'Weekly',
+          usedPercent: 20,
+          resetsAt: NOW + 4 * DAY,
+        }),
+        makeLimit({
+          window: 'gpt_5_3_codex_spark_five_hour',
+          label: '5-hour · GPT-5.3-Codex-Spark',
+          usedPercent: 5,
+        }),
+        makeLimit({
+          window: 'gpt_5_3_codex_spark_seven_day',
+          label: 'Weekly · GPT-5.3-Codex-Spark',
+          usedPercent: 15,
+          resetsAt: NOW + 4 * DAY,
+        }),
+      ],
+      NOW,
+    )
+    expect(codexRings.map((ring) => ring.limit.window)).toEqual([
+      'seven_day',
+      'five_hour',
+      'gpt_5_3_codex_spark_five_hour',
+      'gpt_5_3_codex_spark_seven_day',
+    ])
   })
 })

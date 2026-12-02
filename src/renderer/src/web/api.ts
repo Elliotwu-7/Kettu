@@ -438,6 +438,22 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       setAgentEnv: (agentId, variable, value) =>
         admin('marketplace.setAgentEnv', { agentId, variable, value }),
     },
+    sshVault: {
+      get: () => admin('sshVault.get'),
+      setEnabled: (enabled) => admin('sshVault.setEnabled', { enabled }),
+      upsertServer: (input) => admin('sshVault.upsertServer', { input }),
+      bulkUpdateServers: (ids, patch) => admin('sshVault.bulkUpdateServers', { ids, patch }),
+      deleteServers: (ids) => admin('sshVault.deleteServers', { ids }),
+      trustHostKeys: (entries) => admin('sshVault.trustHostKeys', { entries }),
+      upsertCredential: (input) => admin('sshVault.upsertCredential', { input }),
+      deleteCredential: (id) => admin('sshVault.deleteCredential', { id }),
+      discoverConfig: () => admin('sshVault.discoverConfig'),
+      importServers: (candidates, options) =>
+        admin('sshVault.importServers', { candidates, options }),
+      queryAudit: (query) => admin('sshVault.queryAudit', { query }),
+      exportAudit: () => admin('sshVault.exportAudit'),
+      onChanged: (listener) => adminEvent('sshVault.changed', (event) => listener(event.snapshot)),
+    },
     remote: {
       status: () => admin('remote.status'),
       pair: () => admin('remote.pair'),
@@ -485,6 +501,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       pairDiscovered: () => unsupported('connect to other hosts'),
       matchPairing: () => unsupported('connect to other hosts'),
       rename: () => unsupported('connect to other hosts'),
+      setDisplayName: () => unsupported('connect to other hosts'),
       setAddresses: () => unsupported('connect to other hosts'),
       remove: () => unsupported('connect to other hosts'),
       retry: () => unsupported('connect to other hosts'),
@@ -541,6 +558,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
           activeProjects(useProjectsStore.getState().projects)[0]?.path ?? null,
         )
       },
+      chooseRepository: (defaultPath = null) => askPath('project', defaultPath ?? null),
       chooseAgentFolder: () => askPath('agentFolder', null),
       chooseTokenFile: async () => {
         const file = await new Promise<File | null>((resolve) => {

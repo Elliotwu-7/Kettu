@@ -83,7 +83,7 @@ import { RewoundHeader } from './rewound-header'
 import { dialStops, type SelectOption } from './levels'
 import { shownChoice } from './model-list'
 import { ModelMenu } from './model-menu'
-import { nextChoice, nextMode } from './modes'
+import { nextChoice } from './modes'
 import { HeldStrip } from './held-strip'
 import { OutOfCreditStrip } from './out-of-credit-strip'
 import { useAddMenu } from './add-menu'
@@ -105,7 +105,8 @@ import { useBoxText, usePromptBox } from './use-prompt-box'
 import { useSessionFolder } from '@renderer/lib/session-folder'
 import { firstWaiting, pressWaitingCard } from '../waiting-card'
 import { inFlightQueuedSend, resolveEmptyComposerQueueSend, runQueuedSendNow } from '../queue-send'
-import { limitsForModel } from '@shared/plan-limits'
+import { holdingLimit, limitsForModel, modelOptionForValue } from '@shared/plan-limits'
+import { useNow } from '@renderer/lib/use-now'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { BotProjectsChip } from '@renderer/features/bots/bot-projects-chip'
@@ -149,7 +150,9 @@ export function Composer({
   /** True while the floating right-hand board is open (not closed, not Side mode, not phone). */
   floatingBoardVisible?: boolean
 }) {
-  const { t, i18n } = useTranslation(['composer', 'session', 'bots'])
+  const { t, i18n } = useTranslation('composer')
+  const { t: tSession } = useTranslation('session')
+  const { t: tBots } = useTranslation('bots')
   const sessionId = session.id
   const isBotMain = session.origin === 'bot_main'
   const hideTrayPlace = isBotMain || floatingBoardVisible
@@ -321,7 +324,7 @@ export function Composer({
     if (hostId === null) return hostsStatus?.self.name?.trim() || selfName
     return hostsStatus?.hosts?.find((item) => item.id === hostId)?.name ?? t('place.unknownHost')
   }, [hostId, hostsStatus, selfName, t])
-  const originSessionTitle = session.title?.trim() || t('session:sessionReport.agent')
+  const originSessionTitle = session.title?.trim() || tSession('sessionReport.agent')
   const originContextPreview = useMemo(
     () =>
       crossHostOpen
@@ -398,7 +401,7 @@ export function Composer({
   // Why the send key does nothing now, for the line under the box.
   const unsendable =
     mustSwitch && !pending
-      ? t('session:newSession.chooseAgentFirst')
+      ? tSession('newSession.chooseAgentFirst')
       : starting
         ? t('prompt.waitForStart', { agent: agentName })
         : (blocked?.message ?? null)
@@ -446,9 +449,14 @@ export function Composer({
   const mode = config.find((o): o is SelectOption => o.category === 'mode' && isSelect(o))
   const model = config.find((o): o is SelectOption => o.category === 'model' && isSelect(o))
   const effort = config.find((o) => o.category === 'thought_level' && isSelect(o))
+  const summaryModel = useSessionsStore((s) => s.byId[sessionId]?.model ?? null)
+  const limitModel =
+    model ?? (pending || mustSwitch ? undefined : modelOptionForValue(undefined, summaryModel))
+  const now = useNow()
   // A used-up window of another model does not hold this session back.
-  const modelLimits = limitsForModel(limits ?? [], model)
-  const reached = modelLimits.find((l) => l.state === 'reached')
+  const modelLimits = limitsForModel(limits ?? [], limitModel)
+  const heldLimit = holdingLimit(limits ?? [], limitModel, now)
+  const reached = heldLimit?.reached ? heldLimit.limit : undefined
   // The host carries the session on by itself once the window that stopped it resets.
   const continuesAt = useSessionsStore((s) => {
     const turn = s.byId[sessionId]?.lastTurn
@@ -532,7 +540,7 @@ export function Composer({
         ...(session.title ? { contextSummary: session.title } : {}),
       })
       .then(() => {
-        toast(t('bots:handoff.sent', { name: target.name, handle: target.handle }), undefined, {
+        toast(tBots('handoff.sent', { name: target.name, handle: target.handle }), undefined, {
           tone: 'success',
         })
       })
@@ -631,12 +639,14 @@ export function Composer({
     useSuggestionsStore.getState().stopEditing(sessionId)
     const releaseSuggestion = suppressSuggestion(sessionId)
     const options = Object.keys(now.values).length > 0 ? { options: now.values } : {}
+    const language = i18n.language || undefined
     host('sessions.switchAgent', {
       sessionId,
       agentId: now.agentId,
       content,
       ...options,
       ...(now.summarize ? { summarize: true } : {}),
+      ...(language ? { language } : {}),
     })
       .then(() => {
         releaseSuggestion(false)
@@ -659,10 +669,12 @@ export function Composer({
     setDelegating(true)
     useSuggestionsStore.getState().stopEditing(sessionId)
     const releaseSuggestion = suppressSuggestion(sessionId)
+    const language = i18n.language || undefined
     host('sessions.delegate', {
       sessionId,
       agentId: target.agentId,
       content,
+      ...(language ? { language } : {}),
     })
       .then((child) => {
         releaseSuggestion(false)
@@ -716,8 +728,8 @@ export function Composer({
       if (res.switched) {
         toast(
           res.cancelledRunning
-            ? t('session:antigravityAccounts.switchedSessionResumed', { name: label })
-            : t('session:antigravityAccounts.switchedSessionNow', { name: label }),
+            ? tSession('antigravityAccounts.switchedSessionResumed', { name: label })
+            : tSession('antigravityAccounts.switchedSessionNow', { name: label }),
         )
       }
     } catch (reason: unknown) {
@@ -735,7 +747,13 @@ export function Composer({
     useSuggestionsStore.getState().stopEditing(sessionId)
     const unshow = shown ? showSending(sessionId, content) : null
     const releaseSuggestion = shown ? null : suppressSuggestion(sessionId)
-    host('sessions.queue', { sessionId, content, ...(summary ? { comments: summary } : {}) })
+    const language = i18n.language || undefined
+    host('sessions.queue', {
+      sessionId,
+      content,
+      ...(summary ? { comments: summary } : {}),
+      ...(language ? { language } : {}),
+    })
       .then(({ itemId }) => {
         removeComments(sessionId, commentIds)
         releaseSuggestion?.(false)
@@ -786,16 +804,27 @@ export function Composer({
 
   // A step asked for and not yet reported, so quick presses keep stepping from it.
   const stepped = useRef<Record<string, { from: string | undefined; to: string }>>({})
+  const effortReported =
+    effort?.pending?.value ?? (effort?.value === undefined ? undefined : String(effort.value))
+  useEffect(() => {
+    if (!effort) return
+    const asked = stepped.current[effort.id]
+    if (asked && asked.from !== effortReported) delete stepped.current[effort.id]
+  }, [effort, effortReported])
   // Shift+Tab steps through the permission modes and Alt+E through the effort levels.
   const cycle = (category: 'mode' | 'thought_level') => {
+    if (category === 'mode') {
+      if (!mode) return false
+      return modeControl.onApprovalCycle ? modeControl.onApprovalCycle() : true
+    }
     const option = config.find((o) => o.category === category && o.type === 'select')
     if (!option?.choices?.length) return false
     const reported =
       option.pending?.value ?? (option.value === undefined ? undefined : String(option.value))
     const asked = stepped.current[option.id]
     const current = asked && asked.from === reported ? asked.to : reported
-    const levels = category === 'mode' ? null : dialStops(option as SelectOption, current)
-    const next = levels ? nextChoice(levels.stops, levels.shown) : nextMode(option.choices, current)
+    const levels = dialStops(option as SelectOption, current)
+    const next = nextChoice(levels.stops, levels.shown)
     if (next === undefined || next === current) return true
     stepped.current[option.id] = { from: reported, to: next }
     if (pending) {
@@ -1175,7 +1204,7 @@ export function Composer({
                       status={mentionedBot.status}
                     />
                     <span className="min-w-0 truncate">
-                      {t('bots:handoff.banner', {
+                      {tBots('handoff.banner', {
                         name: mentionedBot.name,
                         handle: mentionedBot.handle,
                       })}

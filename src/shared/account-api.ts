@@ -13,12 +13,34 @@ export const WEB_CLIENT = 'kettu-web'
 
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 const TIMEOUT_MS = 15_000
+/**
+ * Refresh token rotation needs a generous HTTP timeout so slow proxies can finish delivering the
+ * newly rotated token; aborting mid-flight leaves the server rotated while the client still holds
+ * the superseded token.
+ */
+export const REFRESH_TIMEOUT_MS = 30_000
+/**
+ * Bounded prompt backoff delays after a transient refresh failure, keeping retries well inside the
+ * account service's 120s refresh-token reuse grace window.
+ */
+export const REFRESH_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000]
+/**
+ * Never start another refresh retry once this much time has elapsed since the initial attempt,
+ * staying strictly inside the server's 120s grace window.
+ */
+export const REFRESH_RETRY_WINDOW_MS = 100_000
+/**
+ * Escalating cooldowns after an exhausted transient refresh round, preventing tight retry storms
+ * while the device is completely offline.
+ */
+export const REFRESH_FAILURE_COOLDOWN_MS: readonly number[] = [15_000, 30_000, 60_000]
 /** A report's bundle on a slow connection. */
 const UPLOAD_TIMEOUT_MS = 5 * 60_000
 // An access token is treated as expired this long before the service says, for clock drift.
 const EXPIRY_MARGIN_MS = 60_000
 const MAX_NAME = 100
 const MAX_FIELD = 40
+const DEVICE_ID = /^[A-Za-z0-9_-]{16,64}$/
 
 export type AccountFetch = (url: string, init: RequestInit) => Promise<Response>
 
@@ -31,11 +53,60 @@ export interface ClientInfo {
   version: string | null
   /** The system user signing in, which the daemon's confirm page names. */
   user?: string
+  /** Optional stable installation identifier used to deduplicate re-sign-ins from this device. */
+  device_id?: string
+}
+
+/** Optional metadata fields sent to `PATCH /api/v1/me/clients/current`. */
+export interface CurrentClientPatch {
+  name?: string
+  version?: string | null
+  os?: string | null
+  arch?: string | null
+  deviceId?: string | null
+}
+
+/**
+ * Trims and strips control characters from a client display name, capping it to what the account
+ * service accepts without splitting UTF-16 surrogate pairs; returns null when nothing remains.
+ */
+export function normalizeClientName(name: string): string | null {
+  let kept = ''
+  for (const char of name.trim()) {
+    const code = char.codePointAt(0) ?? 0
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) continue
+    if (kept.length + char.length > MAX_NAME) break
+    kept += char
+  }
+  kept = kept.trim()
+  return kept || null
+}
+
+/** Trims and strips control characters from a short client metadata field (version, os, arch). */
+export function normalizeClientField(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null
+  let kept = ''
+  for (const char of value.trim()) {
+    const code = char.codePointAt(0) ?? 0
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) continue
+    if (kept.length + char.length > MAX_FIELD) break
+    kept += char
+  }
+  kept = kept.trim()
+  return kept || null
+}
+
+/** Returns a valid installation device identifier, or null when absent or malformed. */
+export function normalizeDeviceId(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return DEVICE_ID.test(trimmed) ? trimmed : null
 }
 
 /** Cuts each field to what the service takes. */
 export function clientInfo(info: ClientInfo): ClientInfo {
   const cut = (text: string, max: number): string => text.trim().slice(0, max) || 'unknown'
+  const deviceId = normalizeDeviceId(info.device_id)
   return {
     kind: info.kind,
     name: cut(info.name, MAX_NAME),
@@ -43,6 +114,7 @@ export function clientInfo(info: ClientInfo): ClientInfo {
     arch: cut(info.arch, MAX_FIELD),
     version: info.version ? info.version.slice(0, MAX_FIELD) : null,
     ...(info.user?.trim() ? { user: cut(info.user, MAX_FIELD) } : {}),
+    ...(deviceId ? { device_id: deviceId } : {}),
   }
 }
 
@@ -67,26 +139,46 @@ export interface Me {
 export interface AccountClient {
   /** The sign-in's id at the service. */
   id: string
-  kind: 'desktop' | 'daemon' | 'web' | 'ios'
+  kind: 'desktop' | 'daemon' | 'web' | 'ios' | 'android' | 'harmonyos'
   name: string
   /** The system it said it runs, as "macOS 26.1". */
   os: string
+  /** The Kettu version it last reported, or null when unreported. */
+  version?: string | null
   /** When it last used its sign-in, in Unix milliseconds. */
   lastUsedAt: number
   /** It is the client that asked. */
   current: boolean
 }
 
+/** 代签发 daemon 凭证的请求模式：`new` 严格校验设备额度，`existing` 用于存量已配对设备平滑补登。 */
+export type DaemonDelegationMode = 'new' | 'existing'
+
+/** 云端为 daemon 代签发的独立凭证与账号快照。 */
+export interface DelegatedDaemon {
+  familyId: string
+  accessToken: string
+  refreshToken: string
+  /** accessToken 过期时间（Unix 毫秒，已扣除时钟偏移余量）。 */
+  accessExpiresAt: number
+  account: Me['account']
+  subscription: string
+}
+
 /** The most signed-in clients read from one answer. */
 const MAX_CLIENTS = 200
 
-const CLIENT_KINDS: readonly string[] = ['desktop', 'daemon', 'web', 'ios']
+const CLIENT_KINDS: readonly string[] = ['desktop', 'daemon', 'web', 'ios', 'android', 'harmonyos']
 
 function clientOf(value: unknown): AccountClient | null {
   const client = record(value)
   if (!client || !isText(client.id) || !CLIENT_KINDS.includes(client.kind as string)) return null
   const name = typeof client.name === 'string' ? client.name.slice(0, MAX_NAME) : ''
   const os = typeof client.os === 'string' ? client.os.slice(0, MAX_FIELD) : ''
+  const version =
+    typeof client.version === 'string' && client.version.trim().length > 0
+      ? client.version.trim().slice(0, MAX_FIELD)
+      : null
   const lastUsedAt = typeof client.lastUsedAt === 'string' ? Date.parse(client.lastUsedAt) : NaN
   if (!Number.isFinite(lastUsedAt)) return null
   return {
@@ -94,6 +186,7 @@ function clientOf(value: unknown): AccountClient | null {
     kind: client.kind as AccountClient['kind'],
     name,
     os,
+    ...(version !== null ? { version } : {}),
     lastUsedAt,
     current: client.current === true,
   }
@@ -129,6 +222,8 @@ export class AccountServiceError extends Error {
     readonly reason: string | null = null,
     /** The interval `slow_down` asks for, in seconds. */
     readonly interval: number | null = null,
+    /** 当返回 `device_limit` 时附带的当前设备占用数与套餐上限。 */
+    readonly deviceLimit: { devices: number; maxDevices: number } | null = null,
   ) {
     super(message)
     this.name = 'AccountServiceError'
@@ -188,12 +283,22 @@ function parseJson(text: string): Record<string, unknown> | null {
   }
 }
 
+export interface AccountApiOptions {
+  /** HTTP timeout for `grant_type=refresh_token` requests; defaults to `REFRESH_TIMEOUT_MS`. */
+  refreshTimeoutMs?: number
+}
+
 export class AccountApi {
+  private readonly refreshTimeoutMs: number
+
   constructor(
     readonly base: string,
     private readonly fetch: AccountFetch,
     private readonly now: () => number = Date.now,
-  ) {}
+    options?: AccountApiOptions,
+  ) {
+    this.refreshTimeoutMs = options?.refreshTimeoutMs ?? REFRESH_TIMEOUT_MS
+  }
 
   exchangeCode(input: {
     code: string
@@ -211,11 +316,14 @@ export class AccountApi {
   }
 
   refresh(clientId: string, refreshToken: string): Promise<TokenSet> {
-    return this.token({
-      grant_type: 'refresh_token',
-      client_id: clientId,
-      refresh_token: refreshToken,
-    })
+    return this.token(
+      {
+        grant_type: 'refresh_token',
+        client_id: clientId,
+        refresh_token: refreshToken,
+      },
+      this.refreshTimeoutMs,
+    )
   }
 
   pollDevice(deviceCode: string): Promise<TokenSet> {
@@ -307,6 +415,89 @@ export class AccountApi {
       .filter((client): client is AccountClient => client !== null)
   }
 
+  /** Updates this signed-in client's metadata (name, version, os, arch, deviceId) at the account service. */
+  async updateCurrentClient(accessToken: string, patch: CurrentClientPatch): Promise<void> {
+    const payload: Record<string, string> = {}
+    const name = patch.name !== undefined ? normalizeClientName(patch.name) : null
+    if (name) payload.name = name
+    const version = normalizeClientField(patch.version)
+    if (version) payload.version = version
+    const os = normalizeClientField(patch.os)
+    if (os) payload.os = os
+    const arch = normalizeClientField(patch.arch)
+    if (arch) payload.arch = arch
+    const deviceId = normalizeDeviceId(patch.deviceId)
+    if (deviceId) payload.deviceId = deviceId
+    if (Object.keys(payload).length === 0) return
+    await this.request('/api/v1/me/clients/current', {
+      method: 'PATCH',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    })
+  }
+
+  /** Updates this signed-in client's display name at the account service. */
+  async updateCurrentClientName(accessToken: string, name: string): Promise<void> {
+    await this.updateCurrentClient(accessToken, { name })
+  }
+
+  /** 以当前已登录客户端的身份为一台 daemon 代签发独立的 `kettu-daemon` 凭证。 */
+  async delegateDaemon(
+    accessToken: string,
+    info: ClientInfo,
+    mode: DaemonDelegationMode = 'new',
+  ): Promise<DelegatedDaemon> {
+    const body = await this.request('/api/v1/me/clients/daemon', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        client_info: clientInfo({ ...info, kind: 'daemon' }),
+        mode,
+      }),
+    })
+    const familyId = body?.familyId
+    const access_token = body?.access_token
+    const refresh_token = body?.refresh_token
+    const expires_in = body?.expires_in
+    const account = record(body?.account)
+    const subscription = record(body?.subscription)
+    const name = account?.name
+    const avatarUrl = account?.avatarUrl
+    if (
+      !isText(familyId) ||
+      !isText(access_token) ||
+      !isText(refresh_token) ||
+      typeof expires_in !== 'number' ||
+      !account ||
+      !isText(account.id) ||
+      !isText(account.email) ||
+      (name !== null && name !== undefined && typeof name !== 'string') ||
+      (avatarUrl !== null && avatarUrl !== undefined && typeof avatarUrl !== 'string') ||
+      !isText(subscription?.status)
+    ) {
+      throw this.unexpected('/api/v1/me/clients/daemon')
+    }
+    return {
+      familyId,
+      accessToken: access_token,
+      refreshToken: refresh_token,
+      accessExpiresAt: this.now() + Math.max(0, expires_in * 1000 - EXPIRY_MARGIN_MS),
+      account: {
+        id: account.id,
+        email: account.email,
+        name: typeof name === 'string' && name ? name : null,
+        avatarUrl: typeof avatarUrl === 'string' && avatarUrl ? avatarUrl : null,
+      },
+      subscription: subscription.status,
+    }
+  }
+
   /** Submits a problem report; the id it was given, such as KR-7F3K2Q. */
   async submitReport(accessToken: string, upload: ReportUpload): Promise<string> {
     const form = new FormData()
@@ -341,8 +532,8 @@ export class AccountApi {
     return { token, expiresAt }
   }
 
-  private async token(fields: Record<string, string>): Promise<TokenSet> {
-    const body = await this.form('/api/oauth/token', fields)
+  private async token(fields: Record<string, string>, timeoutMs?: number): Promise<TokenSet> {
+    const body = await this.form('/api/oauth/token', fields, timeoutMs)
     const { access_token, refresh_token, expires_in } = body
     if (!isText(access_token) || !isText(refresh_token) || typeof expires_in !== 'number') {
       throw this.unexpected('/api/oauth/token')
@@ -354,8 +545,12 @@ export class AccountApi {
     }
   }
 
-  private async form(path: string, fields: Record<string, string>) {
-    const body = await this.request(path, { method: 'POST', body: new URLSearchParams(fields) })
+  private async form(path: string, fields: Record<string, string>, timeoutMs?: number) {
+    const body = await this.request(
+      path,
+      { method: 'POST', body: new URLSearchParams(fields) },
+      timeoutMs,
+    )
     if (!body) throw this.unexpected(path)
     return body
   }
@@ -377,7 +572,12 @@ export class AccountApi {
     } catch (error) {
       throw new AccountNetworkError(`Could not reach ${this.base}: ${(error as Error).message}`)
     }
-    const text = await response.text().catch(() => '')
+    let text: string
+    try {
+      text = await response.text()
+    } catch (error) {
+      throw new AccountNetworkError(`Could not reach ${this.base}: ${(error as Error).message}`)
+    }
     const body = parseJson(text)
     if (response.ok) {
       if (text && !body) throw this.unexpected(path)
@@ -392,12 +592,17 @@ export class AccountApi {
       )
     }
     const message = body?.error_description ?? body?.message
+    const deviceLimit =
+      isCount(body?.devices) && isCount(body?.maxDevices)
+        ? { devices: body.devices, maxDevices: body.maxDevices }
+        : null
     throw new AccountServiceError(
       code,
       typeof message === 'string' ? message : code,
       response.status,
       isText(body?.reason) ? body.reason : null,
       typeof body?.interval === 'number' ? body.interval : null,
+      deviceLimit,
     )
   }
 
@@ -457,4 +662,83 @@ export function signInFailure(error: unknown): SignInFailure {
       : 'service'
   }
   return 'local'
+}
+
+/**
+ * True when a token refresh failed for a transient transport or server reason (timeout, abort,
+ * DNS/proxy drop, HTTP 408, or HTTP 5xx). Saved credentials must never be cleared on these errors.
+ */
+export function isTransientRefreshError(error: unknown): boolean {
+  if (error instanceof AccountNetworkError) return true
+  if (error instanceof AccountServiceError) {
+    return error.status >= 500 || error.status === 408
+  }
+  return false
+}
+
+/**
+ * True only when the account service explicitly rejected the sign-in with a 4xx revocation
+ * (`invalid_grant` or `account_disabled`). Never true for timeouts, network drops, or 5xx errors.
+ */
+export function isRevokedRefreshError(error: unknown): error is AccountServiceError {
+  if (!(error instanceof AccountServiceError)) return false
+  if (error.status < 400 || error.status >= 500) return false
+  return error.code === 'invalid_grant' || error.code === 'account_disabled'
+}
+
+export interface RefreshRetryOptions {
+  delaysMs?: readonly number[]
+  windowMs?: number
+  now?: () => number
+  signal?: AbortSignal
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+}
+
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error('Aborted'))
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new Error('Aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    ;(timer as { unref?: () => void }).unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/**
+ * Retries a refresh request on transient network/timeout/5xx failures using short bounded backoff
+ * that stays strictly within the server's grace window. Non-transient errors (such as explicit
+ * `invalid_grant`) propagate immediately without retrying.
+ */
+export async function retryRefresh<T>(
+  attempt: () => Promise<T>,
+  options: RefreshRetryOptions = {},
+): Promise<T> {
+  const delays = options.delaysMs ?? REFRESH_RETRY_DELAYS_MS
+  const windowMs = options.windowMs ?? REFRESH_RETRY_WINDOW_MS
+  const now = options.now ?? Date.now
+  const sleep = options.sleep ?? waitForRetry
+  const signal = options.signal
+  const startedAt = now()
+  for (let retry = 0; ; retry++) {
+    try {
+      return await attempt()
+    } catch (error) {
+      if (!isTransientRefreshError(error) || retry >= delays.length) throw error
+      if (signal?.aborted) throw error
+      const delay = delays[retry]!
+      if (now() - startedAt + delay >= windowMs) throw error
+      try {
+        await sleep(delay, signal)
+      } catch {
+        throw error
+      }
+      if (signal?.aborted) throw error
+    }
+  }
 }

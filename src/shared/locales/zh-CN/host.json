@@ -117,6 +117,10 @@
         "noChange": "找不到这次设置更改",
         "noUndo": "这次更改不能撤销"
       },
+      "ssh": {
+        "gone": "这个 SSH 请求已不再等待回答",
+        "answered": "这个 SSH 请求已经回答过了"
+      },
       "genui": {
         "gone": "这张交互卡片已不在这个会话里",
         "answered": "这张交互卡片已经提交或关闭了"
@@ -313,6 +317,10 @@
     "marketPublish": "想把 {{name}} 发布到 Kettu 市场",
     "marketUnlist": "想把 {{name}} 从 Kettu 市场下架",
     "settingsChange_other": "想修改 {{count}} 项设置",
+    "sshAccess_other": "请求 SSH 访问 {{count}} 台服务器",
+    "sshExec_other": "请求在 {{count}} 台服务器执行 SSH 命令",
+    "sshExecProd_other": "生产环境 SSH 命令待审核（{{count}} 台）",
+    "sshCanary": "SSH 试跑已完成，等待确认全量执行",
     "genui": "等待确认「{{title}}」",
     "routineCreate": "想新建定时任务「{{name}}」",
     "routineUpdate": "想修改定时任务「{{name}}」",
@@ -620,6 +628,7 @@
     },
     "unusableRemote": "远程名 {{remote}} 不能使用",
     "unusableBranch": "分支名 {{branch}} 不能使用",
+    "unusableTag": "标签名 {{tag}} 不能使用",
     "discardConflicted": "不会丢弃有冲突的文件：{{path}}",
     "notRepositoryName": "{{name}} 不是有效的仓库名",
     "noPullRequestUrl": "gh 没有输出新 PR 的链接",
@@ -657,7 +666,12 @@
     "fileInTheWay": "{{path}} 不是文件夹，不能把文件夹放进去",
     "tooManyCopies": "{{name}} 的副本太多了",
     "notExist": "{{path}} 不存在",
-    "previewRefused": "{{path}} 在文件夹外或是隐藏文件，不能预览",
+    "previewFileUri": "{{path}} 使用了不支持直接预览的 file:// 链接，请使用项目文件夹内的文件",
+    "previewOutsideProject": "{{path}} 在项目文件夹之外，无法预览",
+    "previewInsideGit": "{{path}} 在受保护的 .git 目录内，无法预览",
+    "previewSensitive": "{{path}} 位于受保护的敏感目录或敏感文件中，无法预览",
+    "previewHiddenFile": "{{path}} 是以“.”开头的隐藏文件，无法预览",
+    "previewInvalidPath": "{{path}} 不是项目文件夹内的有效路径",
     "previewNotHtml": "{{path}} 不是 HTML 文件"
   },
   "worktree": {
@@ -720,7 +734,10 @@
       "keepPlanning": "继续规划"
     },
     "allowEdit": "允许这次修改",
-    "acceptEdits": "允许本会话中的所有修改"
+    "acceptEdits": "允许本会话中的所有修改",
+    "allowSession": "本会话始终允许",
+    "allowSessionMode": "将本会话切换为{{mode}}模式",
+    "allowSessionDescription": "本会话中后续工具请求不再询问"
   },
   "content": {
     "audioTooLarge": "音频，{{size}}，太大，无法显示",
@@ -801,7 +818,10 @@
     },
     "fullAccess": {
       "enterFailed": "没能切换到完全访问",
-      "leaveFailed": "没能退出完全访问"
+      "leaveFailed": "没能退出完全访问",
+      "waitingPrompt": "请先处理当前的确认或提问卡片，再切换完全访问",
+      "backgroundRunning": "请先停止正在运行的后台任务、定时任务或子智能体，再切换完全访问",
+      "cancelling": "请等待当前回合停止后再切换完全访问"
     }
   },
   "claude": {
@@ -923,6 +943,7 @@
     "approval": {
       "allowOnce": "允许一次",
       "allowSession": "本会话内都允许",
+      "allowAlways": "始终允许",
       "allowTurn": "这一轮内都允许",
       "allowPrefix": "始终允许 `{{command}}`",
       "allowHost": "始终允许 {{host}}",
@@ -938,6 +959,7 @@
       "write": "写入 {{path}}",
       "permissionsTitle": "更多权限",
       "elicitationTitle": "{{server}} 请求继续",
+      "mcpToolTitle": "{{server}}：{{tool}}",
       "allowEdit": "允许这次修改"
     },
     "tool": {
@@ -1574,6 +1596,12 @@
     "noChannel": "这个插件没有渠道 {{channel}}。",
     "noSecret": "这个插件没有密钥 {{key}}。",
     "secretNotKept": "Kettu 没能保存这个密钥，请再试一次。",
+    "network": {
+      "timeoutDirect": "直连 {{host}} 超时（未检测到可用代理）。如需代理访问，请开启系统代理或在「设置 › 高级」中配置代理。",
+      "timeoutProxy": "通过代理 {{proxy}} 连接 {{host}} 超时，请检查代理是否运行正常或在「设置 › 高级」中调整代理配置。",
+      "proxyFailed": "代理 {{proxy}} 无法连接 {{host}}（{{detail}}），请检查代理运行状态或在「设置 › 高级」中调整代理配置。",
+      "unreachable": "无法连接 {{host}}（{{detail}}），请检查网络连接或在「设置 › 高级」中配置代理。"
+    },
     "updateChanged": "这个更新要的比上次显示的更多了，请重新看一下它多要了什么。",
     "fromPlugin": "它是插件 {{plugin}} 带来的，跟着插件一起移除。",
     "warn": {
@@ -1816,6 +1844,8 @@
     "personNoReview": "由人完成的步骤不审核别的步骤",
     "personNoTools": "由人完成的步骤没有会话可以交付工具",
     "personNoRole": "由人完成的步骤没有智能体可以指定角色",
+    "personNoHost": "由人完成的步骤不能指定在另一台主机上执行",
+    "projectNeedsHost": "project 必须与同一步骤上的 host 搭配使用",
     "twoOutcomes": "交出结果的步骤至少要有两个结果",
     "outcomesMapping": "必须把步骤 id 映射到各自的结果",
     "outcomeNames": "必须把结果名映射到名称",
@@ -1971,6 +2001,7 @@
     "serverStatus": "服务器返回了 {{status}}",
     "hostStatus": "{{host}} 返回了 {{status}}",
     "refused": "服务拒绝了这次登录：{{reason}}",
+    "registrationForbidden": "{{host}} 拒绝了 OAuth 客户端注册（HTTP 403），该服务器可能仅允许白名单内的客户端连接。",
     "noAuthServer": "服务器没有给出 Kettu 能读懂的授权服务器",
     "noPkce": "授权服务器不支持 S256 的 PKCE",
     "timedOut": "登录没有在五分钟内完成",
@@ -2000,7 +2031,17 @@
     "primaryFolderRequired": "主源文件夹无法移除",
     "duplicateFolder": "{{path}} 已在该项目中",
     "folderInOtherProject": "{{path}} 已属于项目 {{name}}",
-    "nameTooLong": "项目名称最多 {{max}} 个字符"
+    "nameTooLong": "项目名称最多 {{max}} 个字符",
+    "repositoryOutsideProject": "请选择当前项目内的文件夹",
+    "repositoryNotGit": "{{path}} 不是 Git 仓库",
+    "tooManyRepositories": "单个项目最多记住 {{max}} 个深层子仓库"
+  },
+  "paths": {
+    "alreadyExists": "这里已经存在名为“{{name}}”的文件夹或文件",
+    "permissionDenied": "无法在 {{path}} 中创建文件夹：没有权限",
+    "parentNotFound": "上级文件夹不存在：{{path}}",
+    "parentNotFolder": "不是文件夹：{{path}}",
+    "invalidName": "无效的文件夹名称：{{name}}"
   },
   "process": {
     "toolTimedOut": "{{name}} 没有在 {{ms}} 毫秒内完成"

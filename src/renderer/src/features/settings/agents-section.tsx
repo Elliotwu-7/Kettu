@@ -7,6 +7,7 @@ import {
   Add01Icon,
   Alert02Icon,
   Cancel01Icon,
+  CheckmarkCircle02Icon,
   ComputerTerminal01Icon,
   Edit02Icon,
   FolderOpenIcon,
@@ -74,6 +75,7 @@ import { newestLimits } from '@renderer/lib/plan-readings'
 import { isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { clearFirstRead, readFirstOptions } from '@renderer/features/session/new-session/prepared'
 import {
   optionsLoaded,
   optionsOn,
@@ -107,6 +109,7 @@ import {
   harnessVersion,
   startModeView,
   useAction,
+  useAgentOptionsRead,
   useAgentReads,
   useHasOtherAgents,
   VENDORS,
@@ -121,6 +124,7 @@ import {
   Pill,
   Segmented,
   SetButton,
+  SetInput,
   SettingSelect,
   SettingSwitch,
   Skel,
@@ -337,11 +341,6 @@ function agySlugPreview(rawName: string): string {
   return `~/.kettu/agents/antigravity~${slug || 'account'}`
 }
 
-function initialAvatarChar(text: string | null | undefined): string {
-  const ch = text?.trim().charAt(0)
-  return ch ? ch.toUpperCase() : 'G'
-}
-
 /**
  * Adding an agent: its harness, its name and accent dot, its folder (managed or existing), and
  * how it signs in. Follows the finalized B+ layout for Antigravity multi-account isolation.
@@ -358,7 +357,7 @@ function AddAgentDialog({
   /** Takes focus on close: the dialog's autofocused field is taken for the opener otherwise. */
   finalFocus: RefObject<HTMLElement | null>
 }) {
-  const { api, request, useAgentsStore, useSettingsStore } = useHostScope()
+  const { api, hostId, request, useAgentsStore, useSettingsStore } = useHostScope()
   const { t } = useTranslation(['settings', 'common'])
   const [harness, setHarness] = useState<HarnessId>(harnesses[0]?.harnessId ?? 'claude-code')
   const [name, setName] = useState('')
@@ -558,6 +557,7 @@ function AddAgentDialog({
           requestAgyLoginDialog(id)
         }
       }
+      clearFirstRead(hostId, id)
       onOpenChange(false)
       reset()
       openAgentSettings(id)
@@ -849,9 +849,7 @@ function AddAgentDialog({
                             {probingFolder ? (
                               <Spin />
                             ) : folderProbe?.usable ? (
-                              <span className="k-agy-avatar">
-                                {initialAvatarChar(folderProbe.email)}
-                              </span>
+                              <Icon icon={CheckmarkCircle02Icon} size={15} />
                             ) : (
                               <Icon icon={FolderOpenIcon} size={15} />
                             )}
@@ -1331,29 +1329,30 @@ function AgentEnvKeyRow({
         />
       }
     >
-      <div className="kettu-sd__stack">
-        <input
-          type="password"
-          value={value}
-          autoComplete="off"
-          spellCheck={false}
-          aria-label={variable.name}
-          placeholder={variable.name}
-          className={DIALOG_MONO_FIELD}
-          onChange={(event) => setValue(event.target.value)}
-        />
-        <div className="flex gap-2">
-          <SetButton disabled={busy || !value.trim()} onClick={() => void save(value)}>
-            {t('agents.key.save')}
-          </SetButton>
-          {variable.set && (
-            <SetButton variant="ghost" disabled={busy} onClick={() => void save(null)}>
-              {t('agents.key.clear')}
-            </SetButton>
-          )}
-        </div>
-        <ControlError error={error} />
-      </div>
+      <ControlError error={error} />
+      <SetInput
+        type="password"
+        value={value}
+        autoComplete="off"
+        spellCheck={false}
+        aria-label={variable.name}
+        placeholder={variable.name}
+        className="k-mono"
+        onChange={(event) => setValue(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.nativeEvent.isComposing && value.trim() && !busy) {
+            void save(value)
+          }
+        }}
+      />
+      <SetButton loading={busy} disabled={busy || !value.trim()} onClick={() => void save(value)}>
+        {t('agents.key.save')}
+      </SetButton>
+      {variable.set && (
+        <SetButton variant="ghost" disabled={busy} onClick={() => void save(null)}>
+          {t('agents.key.clear')}
+        </SetButton>
+      )}
     </RowFrame>
   )
 }
@@ -1391,6 +1390,7 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
   const [agyLoginOpen, setAgyLoginOpen] = useState(
     () => isAntigravity && consumePendingAgyLogin(status.id),
   )
+  useAgentOptionsRead(status, { paused: agyLoginOpen })
   const signOut = () => act(() => request('agents.logout', { agentId: status.id }))
   const running = status.state === 'ready'
   const providerMode = status.providers !== undefined
@@ -1548,18 +1548,7 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
                 </Fact>
               )}
               {status.account?.email && (
-                <Fact name={t('agents.email')}>
-                  {isAntigravity ? (
-                    <span className="inline-flex items-center gap-2">
-                      <span className="k-agy-avatar" aria-hidden="true">
-                        {initialAvatarChar(status.account.email)}
-                      </span>
-                      <span>{status.account.email}</span>
-                    </span>
-                  ) : (
-                    status.account.email
-                  )}
-                </Fact>
+                <Fact name={t('agents.email')}>{status.account.email}</Fact>
               )}
               {status.isolation && (
                 <RowFrame
@@ -1622,7 +1611,7 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
                 >
                   {status.canLogout && status.signIn === 'signed-in' && !status.disabled && (
                     <SetButton
-                      variant="ghost"
+                      variant="destructive"
                       disabled={busy}
                       onClick={() => (status.sharesSignIn ? setSigningOut(true) : signOut())}
                     >
@@ -1678,11 +1667,12 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
         )}
 
         {/* Spending is a usage statistic, shown on the Usage page; what is billed by use, as an
-            API key, a provider or a DeepSeek account, has no plan limits to show here. */}
+            API key, a gateway, a provider or a DeepSeek account, has no plan limits to show here. */}
         {status.disabled ||
         providerMode ||
         modelProviderMode ||
         status.account?.kind === 'api_key' ||
+        status.account?.kind === 'gateway' ||
         dshAccount ? null : (
           <UsageGroup status={status} reading={reading} running={running} />
         )}
@@ -1883,7 +1873,7 @@ function ApiKeyDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
-  const { request } = useHostScope()
+  const { hostId, request } = useHostScope()
   const { t } = useTranslation(['settings', 'common'])
   const [value, setValue] = useState<KeyValue>({ baseUrl: '', key: '', model: '' })
   const [busy, setBusy] = useState(false)
@@ -1907,6 +1897,8 @@ function ApiKeyDialog({
         ...(providers && value.baseUrl.trim() ? { baseUrl: value.baseUrl.trim() } : {}),
         ...(providers && value.model.trim() ? { model: value.model.trim() } : {}),
       })
+      clearFirstRead(hostId, status.id)
+      void readFirstOptions(hostId, status.id, true)
       close()
     } catch (e) {
       setError(errorMessage(e))
@@ -1968,11 +1960,17 @@ function ConfigurationGroup({ status }: { status: AgentStatus }) {
             {t('agents.openHarnessButton')}
           </SetButton>
         </RowFrame>
-        {takesStartMode(status.id) && <StartModeRow key={status.id} status={status} />}
-        {takesAutoCompact(status.id) && <AutoCompactRows key={status.id} status={status} />}
-        {takesClaudeSettings(status.id) && <ClaudeSettingsRows key={status.id} status={status} />}
+        {takesStartMode(status.id) && (
+          <StartModeRow key={`start-mode-${status.id}`} status={status} />
+        )}
+        {takesAutoCompact(status.id) && (
+          <AutoCompactRows key={`auto-compact-${status.id}`} status={status} />
+        )}
+        {takesClaudeSettings(status.id) && (
+          <ClaudeSettingsRows key={`claude-settings-${status.id}`} status={status} />
+        )}
         {takesCodebuddySettings(status.id) && (
-          <CodebuddySettingsRows key={status.id} status={status} />
+          <CodebuddySettingsRows key={`codebuddy-settings-${status.id}`} status={status} />
         )}
         {!status.isDefault && status.harnessId === 'antigravity' && status.isolation && (
           <AntigravityIsolationRows key={`agy-isolation-${status.id}`} status={status} />

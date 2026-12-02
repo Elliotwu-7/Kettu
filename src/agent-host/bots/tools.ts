@@ -12,13 +12,16 @@ import {
   BOT_AVATAR_PALETTES,
   BOT_AVATAR_PRESETS,
   BOT_DESCRIPTION_CHARS,
+  BOT_FOLDER_ACCESS_LEVELS,
   BOT_HOST_PROJECT_MODES,
   BOT_MAX_AUTHORIZED_HOSTS,
+  BOT_MAX_EXTRA_FOLDERS,
   BOT_MAX_TARGETS,
   BOT_NAME_CHARS,
   BOT_ROLE_CHARS,
   BOT_TARGET_MODES,
   BOT_UNASSIGNED_TARGET_POLICIES,
+  botProjectBasename,
   isBotAuthorizedHost,
   isBotAvatarPalette,
   isBotAvatarPreset,
@@ -95,8 +98,66 @@ export const BOT_CHANGE_WAIT_MS = 10 * 60_000
 
 const NAMES = new Set<string>(BOT_TOOL_NAMES)
 
+/** 普通顶层会话可见的 Bot 工具：只包含发现、移交和受确认卡保护的生命周期管理，严禁暴露内部派活工具。 */
+const USER_SESSION_BOT_TOOLS: ReadonlySet<string> = new Set([
+  LIST_BOTS,
+  HANDOFF_TO_BOT,
+  CREATE_BOT,
+  UPDATE_BOT,
+  DELETE_BOT,
+])
+
+/** Bot 主对话可见的 Bot 专属工具：派发与会话控制统一复用 SESSION_TOOLS，不再双轨混发。 */
+const BOT_MAIN_BOT_TOOLS: ReadonlySet<string> = new Set([
+  LIST_BOTS,
+  READ_BOT_WORK,
+  CREATE_BOT,
+  UPDATE_BOT,
+  DELETE_BOT,
+])
+
+/** Bot 工作会话可见的最小 Bot 工具集合。 */
+const BOT_WORK_BOT_TOOLS: ReadonlySet<string> = new Set([LIST_BOTS, READ_BOT_WORK, HANDOFF_TO_BOT])
+
 export function isBotToolName(name: string): boolean {
   return NAMES.has(name)
+}
+
+/** 按会话身份裁剪应暴露的 Bot MCP 工具，彻底消除工具混发与越权调用。 */
+export function botToolsForRole(params: {
+  origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work' | null
+  isDerived: boolean
+}): Tool[] {
+  const { origin, isDerived } = params
+  if (origin === null) {
+    // 无具体会话上下文（如 Marketplace 工具清单展示）返回收口后的公开工具集合。
+    return BOT_TOOLS.filter(
+      (tool) => USER_SESSION_BOT_TOOLS.has(tool.name) || tool.name === READ_BOT_WORK,
+    )
+  }
+  if (origin === 'bot_main') {
+    return BOT_TOOLS.filter((tool) => BOT_MAIN_BOT_TOOLS.has(tool.name))
+  }
+  if (origin === 'bot_work') {
+    return BOT_TOOLS.filter((tool) => BOT_WORK_BOT_TOOLS.has(tool.name))
+  }
+  if (isDerived || origin === 'subagent' || origin === 'routine' || origin === 'task') {
+    return []
+  }
+  return BOT_TOOLS.filter((tool) => USER_SESSION_BOT_TOOLS.has(tool.name))
+}
+
+/** 判断某个会话身份是否有权调用指定 Bot 工具（在 tools/call 处做二次强制校验）。 */
+export function isBotToolAllowedForRole(
+  name: string,
+  params: {
+    origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work' | null
+    isDerived: boolean
+  },
+): boolean {
+  if (!NAMES.has(name)) return false
+  if (params.origin === null) return true
+  return botToolsForRole(params).some((tool) => tool.name === name)
 }
 
 const WAITS =
@@ -130,6 +191,26 @@ const AUTHORIZED_HOST_SCHEMA = {
           name: { type: 'string' },
         },
         required: ['path'],
+        additionalProperties: false,
+      },
+    },
+    extraFolders: {
+      type: 'array',
+      maxItems: BOT_MAX_EXTRA_FOLDERS,
+      description:
+        'Optional extra non-project folders on this computer (never added to the sidebar); access defaults to read.',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          name: { type: 'string' },
+          access: {
+            type: 'string',
+            enum: [...BOT_FOLDER_ACCESS_LEVELS],
+            description: 'read (read-only) or write (read & write).',
+          },
+        },
+        required: ['path', 'access'],
         additionalProperties: false,
       },
     },
@@ -823,8 +904,17 @@ export class BotTools {
             modeByHost.get(t.hostId) === 'all_projects' ? 'all projects' : 'selected projects'
           const projects =
             t.projects.map((p) => `${p.name} (${p.path})`).join(', ') || '(no projects)'
+          const extraFoldersLine =
+            t.extraFolders && t.extraFolders.length > 0
+              ? `\n  extra_folders: ${t.extraFolders
+                  .map(
+                    (f) =>
+                      `${f.name ?? botProjectBasename(f.path, t.platform)} (${f.path}, ${f.access === 'write' ? 'read-write' : 'read-only'})`,
+                  )
+                  .join(', ')}`
+              : ''
           const agents = t.agents.map((a) => `${a.id}${a.ready ? '' : ' [not ready]'}`).join(', ')
-          return `- ${t.name} [hostId=${id}, ${t.platform}, ${t.online ? 'online' : 'offline'}, ${scopeTag}]\n  projects: ${projects}\n  agents: ${agents}`
+          return `- ${t.name} [hostId=${id}, ${t.platform}, ${t.online ? 'online' : 'offline'}, ${scopeTag}]\n  projects: ${projects}${extraFoldersLine}\n  agents: ${agents}`
         })
         sections.push(`Authorized computers & projects:\n${authLines.join('\n')}`)
       }

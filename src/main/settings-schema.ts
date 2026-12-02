@@ -30,6 +30,7 @@ import {
   RUNNING_SENDS,
   SIDEBAR_PAGES,
   THOUGHT_EXPAND_MODES,
+  TOKEN_UNITS,
   type AddedAgent,
   type HostSettings,
   type ListEdit,
@@ -38,6 +39,8 @@ import {
   type OwnRelaySettings,
   RELAY_CHOICES,
   type RelayChoice,
+  REMOTE_PREVENT_SLEEP_MODES,
+  type RemotePreventSleep,
   type SettingsFile,
   type SettingsPatch,
   type TerminalSettings,
@@ -83,7 +86,7 @@ import {
 } from '@shared/remote/relay-regions'
 import { isStartedLimit, STARTED_LIMIT_MAX, STARTED_LIMIT_MIN } from '@shared/started-sessions'
 import { THEME_ID } from '@shared/themes'
-import { WORKING_STEP_LIMITS } from '@shared/workflow'
+import { canRunWorkflowSteps, WORKING_STEP_LIMITS } from '@shared/workflow'
 import { isAbsolutePath } from '../agent-host/paths'
 import {
   AUTO_AGENT_HARNESSES,
@@ -148,6 +151,45 @@ const isLightModel: Check = (value, path) => {
   const keys = Object.keys(value)
   if (value.mode === 'small' || value.mode === 'session') return keys.length === 1 ? null : problem
   if (value.mode !== 'pinned' || keys.length !== 3 || !isAgentId(value.agentId)) return problem
+  const { model } = value
+  return typeof model === 'string' &&
+    model.trim() !== '' &&
+    model.length <= LIGHT_MODEL_CHARS &&
+    !model.includes('\0')
+    ? null
+    : problem
+}
+
+/** Follow the lightweight task model, or a pinned agent and model and nothing else. */
+const isThinkingTranslationModel: Check = (value, path) => {
+  const problem = `"${path}" must be {"mode":"follow"} or a pinned agent and model`
+  if (!isRecord(value)) return problem
+  const keys = Object.keys(value)
+  if (value.mode === 'follow') return keys.length === 1 ? null : problem
+  if (value.mode !== 'pinned' || keys.length !== 3 || !isAgentId(value.agentId)) return problem
+  const { model } = value
+  return typeof model === 'string' &&
+    model.trim() !== '' &&
+    model.length <= LIGHT_MODEL_CHARS &&
+    !model.includes('\0')
+    ? null
+    : problem
+}
+
+/** Auto, follow the originating session, or a pinned step-capable agent and model. */
+const isWorkflowDefaultStepAgent: Check = (value, path) => {
+  const problem = `"${path}" must be {"mode":"auto"}, {"mode":"session"} or a pinned step-capable agent and model`
+  if (!isRecord(value)) return problem
+  const keys = Object.keys(value)
+  if (value.mode === 'auto' || value.mode === 'session') return keys.length === 1 ? null : problem
+  if (
+    value.mode !== 'pinned' ||
+    keys.length !== 3 ||
+    !isAgentId(value.agentId) ||
+    !canRunWorkflowSteps(value.agentId)
+  ) {
+    return problem
+  }
   const { model } = value
   return typeof model === 'string' &&
     model.trim() !== '' &&
@@ -240,9 +282,6 @@ const isSidebarOrder: Check = (value, path) =>
 // Stored values read leniently, so a file a later version wrote keeps what this one knows.
 const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknown) => unknown>>> = {
   appearance: { sidebarOrder: readSidebarOrder, sidebarHidden: readSidebarPages },
-  usage: {
-    antigravityLimitsOff: (value) => (Array.isArray(value) ? readAgentIds(value) : []),
-  },
 }
 
 /** Null, or an absolute path on this computer that has no NUL. */
@@ -283,6 +322,7 @@ const SECTION_FIELDS = {
     continueAfterLimit: isBoolean,
     agentPasswords: isBoolean,
     lightModel: isLightModel,
+    thinkingTranslationModel: isThinkingTranslationModel,
   },
   thread: {
     outlineSummaries: isBoolean,
@@ -294,6 +334,7 @@ const SECTION_FIELDS = {
     confirmLinks: isBoolean,
     openLinksIn: oneOf('browser', 'session', 'ask'),
     alwaysOpenIn: isLinkSites,
+    webLinkPreviews: isBoolean,
   },
   appearance: {
     theme: oneOf('system', 'light', 'dark'),
@@ -302,6 +343,8 @@ const SECTION_FIELDS = {
     textSize: oneOf('small', 'default', 'large'),
     codeSize: oneOf(...CODE_SIZES),
     conversationWidth: oneOf(...CONVERSATION_WIDTHS),
+    codeBlockWrap: isBoolean,
+    codeBlockExpand: isBoolean,
     reduceMotion: oneOf('system', 'always'),
     zoom: oneOf(...ZOOM_LEVELS),
     sidebarHover: isBoolean,
@@ -337,7 +380,7 @@ const SECTION_FIELDS = {
     fromComputer: isBoolean,
     sidebar: oneOf('today', 'cost', 'limit', 'off'),
     limits: oneOf('used', 'left'),
-    antigravityLimitsOff: checkAgentIds,
+    tokenUnit: oneOf(...TOKEN_UNITS),
   },
   idleSessions: {
     release: oneOf(...IDLE_RELEASE_MODES),
@@ -345,7 +388,10 @@ const SECTION_FIELDS = {
     inView: oneOf(...IN_VIEW_MINUTES),
     limit: oneOf(...IDLE_LIMITS),
   },
-  workflow: { maxWorkingSteps: oneOf(...WORKING_STEP_LIMITS) },
+  workflow: {
+    maxWorkingSteps: oneOf(...WORKING_STEP_LIMITS),
+    defaultStepAgent: isWorkflowDefaultStepAgent,
+  },
   startedSessions: {
     working: isStartedLimitValue,
     daily: isStartedLimitValue,
@@ -391,7 +437,9 @@ function checkProxy(value: unknown, path: string): string | null {
     return extra ? `Unknown setting "${path}.${extra}"` : null
   }
   if (value.mode !== 'custom') return `"${path}.mode" must be one of "environment", "custom"`
-  const extra = Object.keys(value).find((key) => !['mode', 'url', 'noProxy'].includes(key))
+  const extra = Object.keys(value).find(
+    (key) => !['mode', 'url', 'noProxy', 'applyToBrowser'].includes(key),
+  )
   if (extra) return `Unknown setting "${path}.${extra}"`
   if (typeof value.url !== 'string' || value.url.length > MAX_URL_LENGTH) {
     return `"${path}.url" must be a string of at most ${MAX_URL_LENGTH} characters`
@@ -402,6 +450,9 @@ function checkProxy(value: unknown, path: string): string | null {
   }
   if (typeof value.noProxy !== 'string' || value.noProxy.length > MAX_NO_PROXY_LENGTH) {
     return `"${path}.noProxy" must be a string of at most ${MAX_NO_PROXY_LENGTH} characters`
+  }
+  if (value.applyToBrowser !== undefined && typeof value.applyToBrowser !== 'boolean') {
+    return `"${path}.applyToBrowser" must be a boolean`
   }
   return null
 }
@@ -1259,10 +1310,14 @@ function checkRemote(value: unknown, problems: string[]): void {
     } else if (key === 'relayPreference') {
       const problem = checkRelayPreference(fieldValue, 'remote.relayPreference')
       if (problem) problems.push(problem)
+    } else if (key === 'preventSleep') {
+      const problem = oneOf(...REMOTE_PREVENT_SLEEP_MODES)(fieldValue, 'remote.preventSleep')
+      if (problem) problems.push(problem)
     } else if (
       key === 'enabled' ||
       key === 'name' ||
       key === 'terminal' ||
+      key === 'autoUpdateSshDaemons' ||
       key === 'ownRelayEnabled' ||
       key === 'discoverable'
     ) {
@@ -1293,7 +1348,12 @@ function checkRemote(value: unknown, problems: string[]): void {
 
 function normalizeProxy(proxy: ProxySettings): ProxySettings {
   if (proxy.mode === 'environment') return { mode: 'environment' }
-  return { mode: 'custom', url: proxy.url.trim(), noProxy: proxy.noProxy.trim() }
+  return {
+    mode: 'custom',
+    url: proxy.url.trim(),
+    noProxy: proxy.noProxy.trim(),
+    ...(proxy.applyToBrowser ? { applyToBrowser: true } : {}),
+  }
 }
 
 /**
@@ -1387,6 +1447,9 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
               '"terminal.shellPath" can only be cleared with null; choose a program in the dialog',
             )
           }
+        } else if (key === 'ctrlCopyPaste') {
+          const problem = isBoolean(fieldValue, 'terminal.ctrlCopyPaste')
+          if (problem) problems.push(problem)
         } else {
           problems.push(`Unknown setting "terminal.${key}"`)
         }
@@ -1522,9 +1585,6 @@ export function mergeSettings(
     )
   }
   if (patch.disabledAgents) next.disabledAgents = [...patch.disabledAgents]
-  if (patch.usage?.antigravityLimitsOff) {
-    next.usage.antigravityLimitsOff = [...patch.usage.antigravityLimitsOff]
-  }
   if (patch.startModes) {
     for (const [id, mode] of Object.entries(patch.startModes) as [AgentId, string | null][]) {
       if (mode === null) delete next.startModes[id]
@@ -1555,6 +1615,9 @@ export function mergeSettings(
       next.terminal.fontFamily = patch.terminal.fontFamily
     }
     if (patch.terminal.shellPath === null) delete next.terminal.shellPath
+    if (patch.terminal.ctrlCopyPaste !== undefined) {
+      next.terminal.ctrlCopyPaste = patch.terminal.ctrlCopyPaste
+    }
   }
   if (patch.remote) {
     const {
@@ -1565,12 +1628,17 @@ export function mergeSettings(
       relay,
       relayRegions,
       relayPreference,
+      autoUpdateSshDaemons,
       ownRelayEnabled,
       discoverable,
+      preventSleep,
     } = patch.remote
     if (enabled !== undefined) next.remote.enabled = enabled
     if (name !== undefined) next.remote.name = name
     if (terminal !== undefined) next.remote.terminal = terminal
+    if (autoUpdateSshDaemons !== undefined) {
+      next.remote.autoUpdateSshDaemons = autoUpdateSshDaemons
+    }
     if (relay !== undefined) {
       if (typeof relay === 'boolean') {
         next.remote.relay = relay
@@ -1597,6 +1665,7 @@ export function mergeSettings(
       next.remote.ownRelayEnabled = ownRelayEnabled
     }
     if (discoverable !== undefined) next.remote.discoverable = discoverable
+    if (preventSleep !== undefined) next.remote.preventSleep = preventSleep
     if (direct?.enabled !== undefined) next.remote.direct.enabled = direct.enabled
     if (direct?.web !== undefined) next.remote.direct.web = direct.web
     if (direct?.port !== undefined) next.remote.direct.port = direct.port
@@ -1766,9 +1835,20 @@ export function withMovedAgent(
     if (item.agents !== 'all') item.agents = item.agents.filter((id) => id !== agentId)
   }
   next.disabledAgents = next.disabledAgents.filter((id) => id !== agentId)
-  next.usage.antigravityLimitsOff = next.usage.antigravityLimitsOff.filter((id) => id !== agentId)
   delete next.startModes[agentId]
   if (next.general.defaultAgent === agentId) next.general.defaultAgent = null
+  if (
+    next.general.thinkingTranslationModel.mode === 'pinned' &&
+    next.general.thinkingTranslationModel.agentId === agentId
+  ) {
+    next.general.thinkingTranslationModel = { mode: 'follow' }
+  }
+  if (
+    next.workflow.defaultStepAgent.mode === 'pinned' &&
+    next.workflow.defaultStepAgent.agentId === agentId
+  ) {
+    next.workflow.defaultStepAgent = { mode: 'auto' }
+  }
   return next
 }
 
@@ -1907,7 +1987,7 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
   if (raw.terminal !== undefined) {
     if (!isRecord(raw.terminal)) problems.push('"terminal" must be an object')
     else {
-      const { fontSize, fontFamily, shellPath } = raw.terminal
+      const { fontSize, fontFamily, shellPath, ctrlCopyPaste } = raw.terminal
       if (fontSize !== undefined) {
         const problem = oneOf(...FONT_SIZES)(fontSize, 'terminal.fontSize')
         if (problem) problems.push(problem)
@@ -1922,6 +2002,11 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
         const problem = checkStoredPath(shellPath, 'terminal.shellPath')
         if (problem) problems.push(problem)
         else settings.terminal.shellPath = shellPath as string
+      }
+      if (ctrlCopyPaste !== undefined) {
+        const problem = isBoolean(ctrlCopyPaste, 'terminal.ctrlCopyPaste')
+        if (problem) problems.push(problem)
+        else settings.terminal.ctrlCopyPaste = ctrlCopyPaste as boolean
       }
     }
   }
@@ -2027,6 +2112,9 @@ function readRemote(raw: Record<string, unknown>, problems: string[]): SettingsF
   read(raw.relayPreference, 'remote.relayPreference', checkRelayPreference, () => {
     remote.relayPreference = serializeRelayPreference(parseRelayPreference(raw.relayPreference))
   })
+  read(raw.autoUpdateSshDaemons, 'remote.autoUpdateSshDaemons', isBoolean, () => {
+    remote.autoUpdateSshDaemons = raw.autoUpdateSshDaemons as boolean
+  })
   read(raw.ownRelay, 'remote.ownRelay', isOwnRelaySettings, () => {
     remote.ownRelay = raw.ownRelay as OwnRelaySettings | null
   })
@@ -2044,6 +2132,12 @@ function readRemote(raw: Record<string, unknown>, problems: string[]): SettingsF
     'remote.discoverable',
     isBoolean,
     () => (remote.discoverable = raw.discoverable as boolean),
+  )
+  read(
+    raw.preventSleep,
+    'remote.preventSleep',
+    oneOf(...REMOTE_PREVENT_SLEEP_MODES),
+    () => (remote.preventSleep = raw.preventSleep as RemotePreventSleep),
   )
   const direct = raw.direct
   if (direct === undefined) return remote
@@ -2152,18 +2246,18 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     marketplace: structuredClone(settings.marketplace),
     startModes: { ...settings.startModes },
     idleSessions: { ...settings.idleSessions },
-    workflow: { ...settings.workflow },
+    workflow: structuredClone(settings.workflow),
     startedSessions: { ...settings.startedSessions },
     bots: { ...(settings.bots ?? DEFAULT_BOT_GLOBAL_SETTINGS) },
     usage: {
       fromComputer: settings.usage.fromComputer,
-      antigravityLimitsOff: [...settings.usage.antigravityLimitsOff],
     },
     sessionTitles: settings.general.sessionTitles,
     promptSuggestions: settings.general.promptSuggestions,
     continueAfterLimit: settings.general.continueAfterLimit,
     agentPasswords: settings.general.agentPasswords,
     lightModel: structuredClone(settings.general.lightModel),
+    thinkingTranslationModel: structuredClone(settings.general.thinkingTranslationModel),
     defaultAgent: settings.general.defaultAgent,
     computerUse: structuredClone(settings.computerUse),
     downloadService: settings.cloud.enabled && settings.updates.source === 'auto',
@@ -2212,7 +2306,8 @@ export function terminalSettings(settings: SettingsFile): TerminalSettings {
   return {
     shellPath: settings.terminal.shellPath ?? null,
     fontSize: settings.terminal.fontSize,
-    allowDevices: settings.remote.terminal,
+    // 已配对设备默认始终允许使用主机终端
+    allowDevices: true,
   }
 }
 

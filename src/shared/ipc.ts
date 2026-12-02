@@ -66,6 +66,18 @@ import type {
   SharingStatus,
   SharingTarget,
 } from './sharing'
+import type {
+  ManagedSshServer,
+  SshAuditQuery,
+  SshAuditRecord,
+  SshBatchImportOptions,
+  SshBulkUpdatePatch,
+  SshCredentialMeta,
+  SshCredentialUpsertInput,
+  SshImportCandidate,
+  SshServerUpsertInput,
+  SshVaultSnapshot,
+} from './ssh-vault'
 import type { TerminalMethod, TerminalsApi } from './terminal-host'
 import type { DeviceCaptureKind, DevicesApi } from './device-host'
 import type { PreparedReport, ReportFileView, ReportRequest, ReportSubmitResult } from './report'
@@ -307,11 +319,12 @@ export interface IpcInvokeContract {
   // `refresh`: read the index from GitHub again rather than the copy main kept.
   'themes:catalog': { args: [refresh: boolean]; result: CatalogState }
   'themes:install-catalog': { args: [id: string]; result: CatalogInstallResult }
-  // `url`: an avatar URL `git.avatarUrl` gave; null when it is none or the picture did not load.
+  // `url`: a trusted GitHub or Gravatar avatar URL; null when it is none or did not load.
   'avatars:load': { args: [url: string]; result: string | null }
   'dialog:open-project': { args: []; result: string | null }
   'gitee:sign-in': { args: []; result: GiteeSignInResult }
   'gitee:sign-out': { args: []; result: void }
+  'dialog:choose-repository': { args: [defaultPath: string | null]; result: string | null }
   'dialog:choose-agent-binary': { args: [harnessId: HarnessId]; result: string | null }
   // A folder for an agent to add, which `settings:add-agent` then accepts; null when cancelled.
   'dialog:choose-agent-folder': { args: []; result: string | null }
@@ -493,6 +506,33 @@ export interface IpcInvokeContract {
     args: [agentId: string, variable: string, value: string | null]
     result: void
   }
+  'ssh-vault:get': { args: []; result: SshVaultSnapshot }
+  'ssh-vault:set-enabled': { args: [enabled: boolean]; result: SshVaultSnapshot }
+  'ssh-vault:upsert-server': { args: [input: SshServerUpsertInput]; result: ManagedSshServer }
+  'ssh-vault:bulk-update-servers': {
+    args: [ids: string[], patch: SshBulkUpdatePatch]
+    result: SshVaultSnapshot
+  }
+  'ssh-vault:delete-servers': { args: [ids: string[]]; result: SshVaultSnapshot }
+  'ssh-vault:trust-host-keys': {
+    args: [entries: { serverId: string; algorithm: string; fingerprint: string }[]]
+    result: SshVaultSnapshot
+  }
+  'ssh-vault:upsert-credential': {
+    args: [input: SshCredentialUpsertInput]
+    result: SshCredentialMeta
+  }
+  'ssh-vault:delete-credential': { args: [id: string]; result: SshVaultSnapshot }
+  'ssh-vault:discover-config': {
+    args: []
+    result: { state: 'ok'; candidates: SshImportCandidate[] } | { state: 'failed'; reason: string }
+  }
+  'ssh-vault:import-servers': {
+    args: [candidates: SshImportCandidate[], options?: SshBatchImportOptions]
+    result: { imported: ManagedSshServer[]; skipped: string[] }
+  }
+  'ssh-vault:query-audit': { args: [query?: SshAuditQuery]; result: SshAuditRecord[] }
+  'ssh-vault:export-audit': { args: []; result: string }
   'remote:status': { args: []; result: RemoteStatus }
   // A pairing code for this page, voiding any other; null while remote access is not on. Its
   // progress comes as `remote:pairing` under the id.
@@ -548,6 +588,11 @@ export interface IpcInvokeContract {
   // This computer's name on a connected host. Each change answers null once done, else a code
   // the page words in the user's language.
   'hosts:rename': { args: [id: string, name: string]; result: 'not_connected' | null }
+  // Local custom display name (alias) for a known host, or null to fall back to its hostname.
+  'hosts:set-display-name': {
+    args: [id: string, name: string | null]
+    result: 'unknown_host' | null
+  }
   'hosts:set-addresses': {
     args: [id: string, addresses: DirectAddress[]]
     result: 'unknown_host' | null
@@ -665,6 +710,7 @@ export interface IpcEventContract {
   'artifact:page-error': ArtifactPageErrorEvent
   'account:changed': AccountStatus
   'sharing:changed': SharingStatus
+  'ssh-vault:changed': SshVaultSnapshot
   'remote:changed': RemoteStatus
   'island:changed': IslandState
   /** Sent only to the page that opened the code. */
@@ -914,6 +960,29 @@ export interface KettuApi {
     setKeys(patch: MarketKeysPatch): Promise<MarketKeyState>
     setAgentEnv(agentId: string, variable: string, value: string | null): Promise<void>
   }
+  /** Host-local Managed SSH Servers vault, shared credentials, import and audit log. */
+  sshVault: {
+    get(): Promise<SshVaultSnapshot>
+    setEnabled(enabled: boolean): Promise<SshVaultSnapshot>
+    upsertServer(input: SshServerUpsertInput): Promise<ManagedSshServer>
+    bulkUpdateServers(ids: string[], patch: SshBulkUpdatePatch): Promise<SshVaultSnapshot>
+    deleteServers(ids: string[]): Promise<SshVaultSnapshot>
+    trustHostKeys(
+      entries: { serverId: string; algorithm: string; fingerprint: string }[],
+    ): Promise<SshVaultSnapshot>
+    upsertCredential(input: SshCredentialUpsertInput): Promise<SshCredentialMeta>
+    deleteCredential(id: string): Promise<SshVaultSnapshot>
+    discoverConfig(): Promise<
+      { state: 'ok'; candidates: SshImportCandidate[] } | { state: 'failed'; reason: string }
+    >
+    importServers(
+      candidates: SshImportCandidate[],
+      options?: SshBatchImportOptions,
+    ): Promise<{ imported: ManagedSshServer[]; skipped: string[] }>
+    queryAudit(query?: SshAuditQuery): Promise<SshAuditRecord[]>
+    exportAudit(): Promise<string>
+    onChanged(listener: (snapshot: SshVaultSnapshot) => void): () => void
+  }
   /** Remote access: devices paired with this computer, and pairing more. */
   remote: {
     status(): Promise<RemoteStatus>
@@ -986,6 +1055,8 @@ export interface KettuApi {
     matchPairing(pairId: number, match: boolean, reverse?: boolean): Promise<void>
     /** Renames this computer on a connected host; null once renamed, else why not. */
     rename(id: string, name: string): Promise<'not_connected' | null>
+    /** Sets or clears a local display name for a known host; null once saved, else why not. */
+    setDisplayName(id: string, name: string | null): Promise<'unknown_host' | null>
     setAddresses(id: string, addresses: DirectAddress[]): Promise<'unknown_host' | null>
     /** Forgets the host here; nothing changes on it. Null once forgotten, else why not. */
     remove(id: string): Promise<'unknown_host' | null>
@@ -1065,6 +1136,7 @@ export interface KettuApi {
   }
   dialogs: {
     openProject(): Promise<string | null>
+    chooseRepository(defaultPath?: string | null): Promise<string | null>
     chooseAgentBinary(harnessId: HarnessId): Promise<string | null>
     /** Picks or creates a configuration folder for an agent to add, which `addAgent` accepts. */
     chooseAgentFolder(): Promise<string | null>

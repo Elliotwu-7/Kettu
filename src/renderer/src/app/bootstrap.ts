@@ -36,6 +36,7 @@ import {
   clearArtifactChangesCache,
   clearArtifactVersionReadsCache,
 } from '@renderer/features/session/entries/artifact-changes'
+import { readHostDefaultAgent } from '@renderer/features/session/new-session/default-agent'
 import {
   hostRestarted,
   preparedRemoved,
@@ -59,13 +60,14 @@ import {
   refreshLocalArtifacts,
 } from '@renderer/stores/artifacts'
 import { useConnectionStore } from '@renderer/stores/connection'
-import { filesChanged, rewatchFiles } from '@renderer/stores/files'
+import { filesChanged, refreshWatchedFiles, rewatchFiles } from '@renderer/stores/files'
 import {
   gitHostClosed,
   loadGitTools,
   receiveCurrentPr,
   receiveGitStatus,
   receiveGitTools,
+  receiveProjectDeepScanProgress,
   receiveReference,
   refreshShownProject,
   rewatchGit,
@@ -83,10 +85,12 @@ import {
 import { marketPublishedChanged } from '@renderer/stores/market-published'
 import { loadKettuCommands } from '@renderer/stores/kettu-commands'
 import { loadPluginSurfaces, pluginSurfacesChanged } from '@renderer/stores/plugin-surfaces'
+import { receiveSshLeases, receiveSshVault } from '@renderer/stores/ssh-vault'
 import { loadKettuRoles } from '@renderer/stores/kettu-roles'
 import { loadPluginRefs } from '@renderer/stores/plugin-refs'
 import { memoryChanged } from '@renderer/stores/memory'
-import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
+import { findProjectForSession, projectFolders, useProjectsStore } from '@renderer/stores/projects'
+import { sessionFolder } from '@renderer/lib/session-folder'
 import { useBotsStore } from '@renderer/stores/bots'
 import { routinesHostClosed, routinesHostOpened, useRoutinesStore } from '@renderer/stores/routines'
 import { toast } from '@renderer/components/ui/toast'
@@ -104,6 +108,12 @@ import { tasksHostClosed, tasksHostOpened, useTasksStore } from '@renderer/store
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { initSettings, useSettingsStore } from '@renderer/stores/settings'
 import { hostScopeEvent, hostScopeOpened } from '@renderer/stores/host-scope'
+import {
+  fleetHostClosed,
+  fleetHostEvent,
+  fleetHostOpened,
+  initFleetUpdates,
+} from '@renderer/stores/fleet-updates'
 import { initHosts, loadHosts, useHostsStore } from '@renderer/stores/hosts'
 import { initRemote } from '@renderer/stores/remote'
 import { initSharing } from '@renderer/stores/sharing'
@@ -140,6 +150,7 @@ import {
   resetLayout,
   restoreLayout,
   savedLayout,
+  shownBotId,
   shownLayoutSessions,
   useViewStore,
 } from '@renderer/stores/view'
@@ -150,12 +161,6 @@ import {
 } from '@renderer/features/settings/host-requests'
 import { goneHosts, hostListed, initHostSessions } from './host-sessions'
 import { followWindowTitle } from './window-title'
-import {
-  handleCrossHostGone,
-  handleCrossHostOpened,
-  handleCrossHostSessionRemoved,
-  initCrossHostDelegationTracker,
-} from '@renderer/features/session/cross-host-delegation-tracker'
 
 /** Refreshes a host's plugin-backed commands, roles, surfaces and link/mention refs. */
 export function refreshHostPlugins(
@@ -187,11 +192,23 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       }
       const previous = useSessionsStore.getState().byId[event.summary.id]
       useSessionsStore.getState().upsert(event.summary)
-      // Refresh non-live repository summaries when an agent turn finishes in a multi-repo project.
+      // Refresh non-live repository summaries and project file trees when an agent turn finishes.
       if (previous && isActivelyRunning(previous) && !isActivelyRunning(event.summary)) {
         const owner = findProjectForSession(useProjectsStore.getState().projects, event.summary)
         if (owner && needsRepositorySummaries(owner)) {
           scheduleProjectRepositoriesRefresh(owner.path)
+        }
+        const roots = new Set<string>([sessionFolder(event.summary), event.summary.projectPath])
+        for (const folder of event.summary.folders ?? []) roots.add(folder)
+        if (event.summary.worktree?.path) roots.add(event.summary.worktree.path)
+        for (const repo of event.summary.worktree?.repositories ?? []) {
+          if (repo.path) roots.add(repo.path)
+        }
+        if (owner) {
+          for (const folder of projectFolders(owner)) roots.add(folder)
+        }
+        for (const folder of roots) {
+          if (folder) filesChanged(folder)
         }
       }
       return
@@ -200,7 +217,6 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       forgetViewers(event.sessionId)
       forgetSessionBrowserTabs(event.sessionId)
       if (!preparedRemoved(event.sessionId)) sessionRemoved(event.sessionId)
-      handleCrossHostSessionRemoved(event.sessionId)
       if (hostId !== null) forgetSessionHost(event.sessionId)
       return
     case 'session.returned':
@@ -216,8 +232,14 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       useProjectsStore.getState().setAll(event.projects, hostId)
       if (event.noProject) useProjectsStore.getState().setNoProject(hostId, event.noProject)
       return
+    case 'projects.deepScanProgress':
+      receiveProjectDeepScanProgress(event.progress)
+      return
     case 'git.changed':
       receiveGitStatus(event.status)
+      return
+    case 'files.changed':
+      filesChanged(event.projectPath)
       return
     case 'git.pr':
       receiveCurrentPr(event.projectPath, event.pr)
@@ -322,14 +344,14 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     openCatalogRow(event.section, event.item, event.row, hostId)
     return
   }
-  if (hostId !== null) return hostScopeEvent(hostId, event)
+  if (hostId !== null) {
+    fleetHostEvent(hostId, event)
+    return hostScopeEvent(hostId, event)
+  }
   switch (event.type) {
     case 'environment.changed':
       useAgentsStore.setState({ environment: event.info })
       break
-    case 'files.changed':
-      filesChanged(event.projectPath)
-      return
     case 'usage.changed':
       usageChanged()
       break
@@ -361,6 +383,9 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       break
     case 'market.publishedChanged':
       marketPublishedChanged(null)
+      break
+    case 'ssh.leases':
+      receiveSshLeases(null, event.leases)
       break
   }
 }
@@ -469,16 +494,16 @@ function finishLaunch(): void {
     resetLayout(target.summary.projectPath, null)
     openSession(target.summary.id, target.summary.projectPath)
   } else if (target) {
-    // New session alone, with the default agent, in the selected project.
-    resetLayout(
-      useViewStore.getState().projectPath,
-      useSettingsStore.getState().settings.general.defaultAgent,
-    )
+    // New session alone, with the target host's default agent, in the selected project.
+    const selectedProject = useViewStore.getState().projectPath
+    const targetHost = selectedProject !== null ? hostOfPath(selectedProject) : null
+    resetLayout(selectedProject, readHostDefaultAgent(targetHost, useAgentsStore.getState()))
   }
   if (over) openArtifact(over.id, over.history ? { history: true } : {})
 }
 
 let shownSessions = ''
+let shownBot: string | null | undefined = undefined
 // macOS hid the window on close, keeping the page: it shows no session until it comes back.
 let windowHidden = false
 
@@ -490,17 +515,34 @@ export function setWindowHidden(hidden: boolean): void {
 }
 
 /**
- * Tells the host the sessions the panes in view show; a turn that ends anywhere else leaves it
- * unread. Every session of the split stays watched, folded panes included.
+ * Tells the host which sessions and Bot workbench are shown in front; work that finishes
+ * anywhere else leaves its session or Bot unread. Every session of the split stays watched,
+ * folded panes included.
  */
 function showFront(again = false): void {
   const state = useViewStore.getState()
-  const sessionIds = windowHidden ? [] : shownLayoutSessions(state)
+  const activeBotId = windowHidden ? null : shownBotId(state)
+  const activeBot = activeBotId ? useBotsStore.getState().byId[activeBotId] : undefined
+  const botMainSessionId = activeBot?.mainSessionId ?? null
+  const sessionIds = windowHidden
+    ? []
+    : botMainSessionId
+      ? [...shownLayoutSessions(state), botMainSessionId]
+      : shownLayoutSessions(state)
   keepWatched(layoutSessions(state.layout))
   const key = sessionIds.join('\n')
-  if (key === shownSessions && !again) return
-  shownSessions = key
-  void host('sessions.show', { sessionIds }).catch(() => {})
+  if (key !== shownSessions || again) {
+    shownSessions = key
+    void host('sessions.show', { sessionIds }).catch(() => {})
+  }
+  const botUnreadWhileShown = activeBotId !== null && activeBot?.unread === true
+  if (activeBotId !== shownBot || botUnreadWhileShown || again) {
+    shownBot = activeBotId
+    if (activeBotId !== null) {
+      useBotsStore.getState().clearUnreadLocal(activeBotId)
+    }
+    void host('bots.show', { botId: activeBotId }).catch(() => {})
+  }
 }
 
 let wasDisconnected = false
@@ -515,6 +557,7 @@ export function bootstrap(): Promise<unknown> {
   document.documentElement.dataset.client = window.kettu.client
   const agents = window.kettu.agents
   agents.onEvent((event) => onHostEvent(event))
+  window.kettu.sshVault?.onChanged((snapshot) => receiveSshVault(null, snapshot))
   agents.onConnection((state) => {
     useConnectionStore.setState({ agentHost: state })
     // The host keeps the session through the drop: nothing is read again.
@@ -541,6 +584,18 @@ export function bootstrap(): Promise<unknown> {
     rewatchFiles(null)
   })
   useViewStore.subscribe(() => showFront())
+  useBotsStore.subscribe((state, prev) => {
+    const activeBotId = windowHidden ? null : shownBotId(useViewStore.getState())
+    if (!activeBotId) return
+    const nextBot = state.byId[activeBotId]
+    const prevBot = prev.byId[activeBotId]
+    if (
+      nextBot?.mainSessionId !== prevBot?.mainSessionId ||
+      (nextBot?.unread === true && prevBot?.unread !== true)
+    ) {
+      showFront()
+    }
+  })
   onHiddenArtifacts((hidden) => {
     closeHiddenArtifacts(hidden)
     clearArtifactViewerState(hidden)
@@ -583,8 +638,8 @@ export function bootstrap(): Promise<unknown> {
   if (!isWeb) {
     initDebug().catch((error: unknown) => console.error('Could not read debug mode', error))
     initHosts()
+    initFleetUpdates()
     void loadHosts()
-    initCrossHostDelegationTracker()
     initHostSessions({
       event: (hostId, event) => onHostEvent(event, hostId),
       opened: (hostId) => {
@@ -594,6 +649,7 @@ export function bootstrap(): Promise<unknown> {
         tasksHostOpened(hostId)
         suggestionsHostOpened(hostId)
         hostScopeOpened(hostId)
+        fleetHostOpened(hostId)
         hostRequestsOpened(hostId)
         hostRestarted(hostId)
         hostLoadOpened(hostId)
@@ -605,7 +661,6 @@ export function bootstrap(): Promise<unknown> {
         void loadAutoFixSnapshot(hostId)
         rewatchFiles(hostId)
         if (waitingSessions.size > 0) closeUnlistedPanes(waitingSessions)
-        handleCrossHostOpened(hostId)
       },
       closed: (hostId) => {
         clearHostSessionBrowserTabs(hostId)
@@ -614,12 +669,9 @@ export function bootstrap(): Promise<unknown> {
         routinesHostClosed(hostId)
         tasksHostClosed(hostId)
         hostLoadClosed(hostId)
+        fleetHostClosed(hostId)
         gitHostClosed(hostId)
         autoFixHostClosed(hostId)
-        const hosts = useHostsStore.getState().status?.hosts ?? null
-        if (goneHosts([hostId], hosts).length > 0) {
-          handleCrossHostGone(hostId)
-        }
       },
       resync: (hostId) => rewatchAll((sessionId) => sessionHost(sessionId) === hostId),
     })
@@ -663,7 +715,10 @@ export function bootstrap(): Promise<unknown> {
   void Promise.allSettled([settingsReady, sessionState]).then(finishLaunch)
 
   followPageVisibility()
-  window.addEventListener('focus', refreshShownProject)
+  window.addEventListener('focus', () => {
+    refreshShownProject()
+    refreshWatchedFiles()
+  })
   document.addEventListener('visibilitychange', () => syncReferences(true))
   return Promise.allSettled([settingsReady, themesReady])
 }

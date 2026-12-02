@@ -1,7 +1,7 @@
 // The Requests pane: each request the session made to its model, by turn, as the agent recorded
 // it. A row opens in place to its parameters, tokens, what it sent and received, and its records.
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Alert02Icon,
   ArrowDown01Icon,
@@ -48,6 +48,7 @@ import { foldLines } from '@renderer/features/session/markdown/code-meta'
 import { useSessionView } from '@renderer/features/session/use-thread'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { PaneBody, PaneEmpty, PaneIcon } from '@renderer/features/shell/panel-button'
+import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import {
   bytes,
   clockTime,
@@ -292,7 +293,7 @@ function RequestList({
                   onToggle={() => setFolded({ ...folded, [turn.id]: open })}
                 />
                 {open && (
-                  <>
+                  <div className="kr-table-wrap">
                     <div className="kr-cols" aria-hidden>
                       <span />
                       <span />
@@ -321,7 +322,7 @@ function RequestList({
                         />
                       )
                     })}
-                  </>
+                  </div>
                 )}
               </section>
             )
@@ -350,6 +351,7 @@ function AcpBody({
   onToggle: (id: string) => void
 }) {
   const { t } = useTranslation('requests')
+  const tokenUnit = useTokenUnit()
   const rows = turns.flatMap((turn) => turn.requests.map((request) => ({ turn, request })))
   const count = (parts: RequestPart[]) => parts.reduce((sum, p) => sum + (p.count ?? 1), 0)
   const tools = (request: ModelRequest) =>
@@ -380,55 +382,57 @@ function AcpBody({
         {cell(t('acp.messages'), exactCount(all.reduce((sum, r) => sum + r.records, 0)))}
         {cell(t('acp.tools'), exactCount(all.reduce((sum, r) => sum + tools(r), 0)))}
         {cell(t('acp.took'), spent > 0 ? shortDuration(spent) : null)}
-        {cell(t('acp.tokens'), usedTokens === null ? null : tokens(usedTokens))}
+        {cell(t('acp.tokens'), usedTokens === null ? null : tokens(usedTokens, tokenUnit))}
       </div>
-      <div className="kr-cols" aria-hidden>
-        <span />
-        <span />
-        <span>{t('acp.turn')}</span>
-        <span>{t('acp.sent')}</span>
-        <span>{t('acp.updates')}</span>
-        <span>{t('acp.tools')}</span>
-        <span>{t('cols.took')}</span>
-      </div>
-      {rows.map(({ turn, request }) => {
-        const open = openRequest === request.id
-        const live = request.status === 'running' && running
-        return (
-          <div key={request.id}>
-            <button
-              type="button"
-              className="kr-row"
-              data-open={open || undefined}
-              data-failed={request.status === 'failed' || undefined}
-              aria-expanded={open}
-              onClick={() => onToggle(request.id)}
-            >
-              {live ? (
-                <span className="kr-spin" aria-hidden />
-              ) : (
-                <Glyph icon={ArrowRight01Icon} size={12} className="kr-row__chev" />
-              )}
-              <span className="kr-row__time tabular">
-                {request.sentAt !== null ? secondsTime(request.sentAt) : ''}
-              </span>
-              <span className="kr-row__what">
-                {request.status === 'failed' && (
-                  <Glyph icon={Alert02Icon} size={13} className="kr-bad" />
+      <div className="kr-table-wrap">
+        <div className="kr-cols" aria-hidden>
+          <span />
+          <span />
+          <span>{t('acp.turn')}</span>
+          <span>{t('acp.sent')}</span>
+          <span>{t('acp.updates')}</span>
+          <span>{t('acp.tools')}</span>
+          <span>{t('cols.took')}</span>
+        </div>
+        {rows.map(({ turn, request }) => {
+          const open = openRequest === request.id
+          const live = request.status === 'running' && running
+          return (
+            <Fragment key={request.id}>
+              <button
+                type="button"
+                className="kr-row"
+                data-open={open || undefined}
+                data-failed={request.status === 'failed' || undefined}
+                aria-expanded={open}
+                onClick={() => onToggle(request.id)}
+              >
+                {live ? (
+                  <span className="kr-spin" aria-hidden />
+                ) : (
+                  <Glyph icon={ArrowRight01Icon} size={12} className="kr-row__chev" />
                 )}
-                <span className="kr-row__words">{turn.prompt || t('turnEarlier')}</span>
-              </span>
-              <span className="kr-num tabular">{count(request.sent)}</span>
-              <span className="kr-num tabular">{count(request.received)}</span>
-              <span className="kr-num tabular">{tools(request)}</span>
-              <span className="kr-num tabular kr-faint">
-                {took(request) > 0 ? shortDuration(took(request)) : live ? '…' : '—'}
-              </span>
-            </button>
-            {open && <AcpDetail sessionId={sessionId} request={request} />}
-          </div>
-        )
-      })}
+                <span className="kr-row__time tabular">
+                  {request.sentAt !== null ? secondsTime(request.sentAt) : ''}
+                </span>
+                <span className="kr-row__what">
+                  {request.status === 'failed' && (
+                    <Glyph icon={Alert02Icon} size={13} className="kr-bad" />
+                  )}
+                  <span className="kr-row__words">{turn.prompt || t('turnEarlier')}</span>
+                </span>
+                <span className="kr-num tabular">{count(request.sent)}</span>
+                <span className="kr-num tabular">{count(request.received)}</span>
+                <span className="kr-num tabular">{tools(request)}</span>
+                <span className="kr-num tabular kr-faint">
+                  {took(request) > 0 ? shortDuration(took(request)) : live ? '\u2026' : '\u2014'}
+                </span>
+              </button>
+              {open && <AcpDetail sessionId={sessionId} request={request} />}
+            </Fragment>
+          )
+        })}
+      </div>
     </>
   )
 }
@@ -511,6 +515,7 @@ function Totals({
   requests: number | null
 }) {
   const { t } = useTranslation('requests')
+  const tokenUnit = useTokenUnit()
   const totals = sessionTokens(recorded, session)
   const input = totals ? inputTotal(totals) : null
   const hit = totals ? cacheHitShare(totals) : null
@@ -523,19 +528,25 @@ function Totals({
   return (
     <div className="kr-totals">
       {cell(t('totals.requests'), requests === null ? null : exactCount(requests))}
-      {cell(t('totals.input'), input === null ? null : tokens(input))}
+      {cell(t('totals.input'), input === null ? null : tokens(input, tokenUnit))}
       {cell(t('totals.cached'), hit === null ? null : share(hit))}
-      {cell(t('totals.output'), totals?.output == null ? null : tokens(totals.output))}
+      {cell(t('totals.output'), totals?.output == null ? null : tokens(totals.output, tokenUnit))}
       {source === 'codex' ? (
-        cell(t('totals.reasoning'), totals?.reasoning == null ? null : tokens(totals.reasoning))
+        cell(
+          t('totals.reasoning'),
+          totals?.reasoning == null ? null : tokens(totals.reasoning, tokenUnit),
+        )
       ) : costUsd !== null ? (
         <Tooltip>
           <TooltipTrigger
             render={
               <div>
                 <small>{t('totals.cost')}</small>
-                <b className="tabular">
-                  ≈ {usd(costUsd)} <em>{t('totals.api')}</em>
+                <b className="tabular kr-totals__cost">
+                  <span>
+                    {'\u2248'} {usd(costUsd)}
+                  </span>
+                  <em>{t('totals.api')}</em>
                 </b>
               </div>
             }
@@ -563,6 +574,7 @@ function SystemRow({
   onToggle: () => void
 }) {
   const { t } = useTranslation('requests')
+  const tokenUnit = useTokenUnit()
   // Codex keeps its instructions, not a system prompt.
   const instructions = system.kind === 'instructions'
   const chars = system.blocks.reduce((sum, block) => sum + block.chars, 0)
@@ -578,7 +590,7 @@ function SystemRow({
             {[
               t('system.line', {
                 blocks: system.blocks.length,
-                chars: tokens(chars),
+                chars: tokens(chars, tokenUnit),
                 tools: system.toolCount ?? 0,
               }),
               system.changes.length > 0 && t('system.changed', { count: system.changes.length }),
@@ -604,7 +616,7 @@ function SystemRow({
                 icon={Layers01Icon}
                 label={String(i + 1)}
                 text={block.preview}
-                size={t('system.chars', { chars: tokens(block.chars) })}
+                size={t('system.chars', { chars: tokens(block.chars, tokenUnit) })}
               />
             ))}
           </Section>
@@ -732,6 +744,7 @@ function RequestRow({
   onToggle: () => void
 }) {
   const { t } = useTranslation('requests')
+  const tokenUnit = useTokenUnit()
   const running = request.status === 'running'
   const failed = request.status === 'failed'
   const shown = shownTokens(request, live)
@@ -766,9 +779,14 @@ function RequestRow({
           )}
           {request.actions.length > 0 && <ActionSummary actions={request.actions} />}
         </span>
-        <span className="kr-num tabular">{input === null ? '—' : tokens(input)}</span>
-        <span className="kr-num tabular">
-          {running ? '…' : shown.output === null ? '—' : tokens(shown.output)}
+        <span className="kr-num tabular" title={input === null ? undefined : exactCount(input)}>
+          {input === null ? '—' : tokens(input, tokenUnit)}
+        </span>
+        <span
+          className="kr-num tabular"
+          title={running || shown.output === null ? undefined : exactCount(shown.output)}
+        >
+          {running ? '…' : shown.output === null ? '—' : tokens(shown.output, tokenUnit)}
         </span>
         <span className={cn('kr-num tabular', hitTone(hit))}>
           {hit === null ? '—' : share(hit)}

@@ -149,16 +149,22 @@ export interface SmallModelRequest {
   timeoutMs?: number
 }
 
+export interface SmallModelAnswer {
+  messages: string[]
+  /** Display name (or id) of the model that answered, when the session reports one. */
+  model: string | null
+}
+
 /**
  * Asks the model the pick names, by default the agent's small one, one prompt in a hidden session
- * of its own, then removes it, and gives the messages it answers with. Rejects when the agent
- * cannot open one that leaves no trace, no longer offers a pinned model, fails or takes longer
- * than the timeout.
+ * of its own, then removes it, and gives the messages it answers with along with the resolved
+ * model name. Rejects when the agent cannot open one that leaves no trace, no longer offers a
+ * pinned model, fails or takes longer than the timeout.
  */
-export async function askSmallModel(
+export async function askSmallModelWithModel(
   runtime: HiddenRuntime,
   request: SmallModelRequest,
-): Promise<string[]> {
+): Promise<SmallModelAnswer> {
   const { connection } = runtime
   if (!connection.hiddenSessions) {
     throw new LocalizedError({ key: 'light.noRemoval' })
@@ -171,7 +177,7 @@ export async function askSmallModel(
   const opening = connection.newSession(request.dir, { hidden: 'titles' })
   let sessionId: string | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
-  const work = async (): Promise<string[]> => {
+  const work = async (): Promise<SmallModelAnswer> => {
     const setup = await opening
     sessionId = setup.sessionId
     let activeConfig = setup.config
@@ -187,7 +193,15 @@ export async function askSmallModel(
     if (thought && thought.value !== thought.current) {
       await connection.setConfigOption(setup.sessionId, thought.id, thought.value).catch(() => {})
     }
-    return connection.collect(setup.sessionId, request.prompt)
+    const optionValue = typeof option?.value === 'string' ? option.value : null
+    const effectiveValue = model ?? optionValue
+    const resolvedModel =
+      effectiveValue !== null
+        ? (option?.choices?.find((choice) => choice.value === effectiveValue)?.name ??
+          effectiveValue)
+        : null
+    const messages = await connection.collect(setup.sessionId, request.prompt)
+    return { messages, model: resolvedModel }
   }
   try {
     return await Promise.race([
@@ -213,6 +227,19 @@ export async function askSmallModel(
         () => {},
       )
   }
+}
+
+/**
+ * Asks the model the pick names, by default the agent's small one, one prompt in a hidden session
+ * of its own, then removes it, and gives the messages it answers with. Rejects when the agent
+ * cannot open one that leaves no trace, no longer offers a pinned model, fails or takes longer
+ * than the timeout.
+ */
+export async function askSmallModel(
+  runtime: HiddenRuntime,
+  request: SmallModelRequest,
+): Promise<string[]> {
+  return (await askSmallModelWithModel(runtime, request)).messages
 }
 
 /**

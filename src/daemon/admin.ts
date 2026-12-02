@@ -11,7 +11,13 @@ import { AGENTS_FOLDER, KETTU_HOME_FOLDER } from '@shared/storage'
 import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import { AgentFolders } from '../main/agent-folders'
-import { AdminError, HostAdmin, type AdminRemote, type HostAdminDeps } from '../main/host-admin'
+import {
+  AdminError,
+  HostAdmin,
+  type AdminRemote,
+  type AdminUpdates,
+  type HostAdminDeps,
+} from '../main/host-admin'
 import { t } from '../main/i18n'
 import type { SettingsStore } from '../main/settings'
 import { nodeSystemNameForRun } from '../main/system-name'
@@ -31,6 +37,7 @@ export type DaemonHosts = Pick<
   | 'answerPairing'
   | 'pendingDiscovery'
   | 'answerDiscovery'
+  | 'addReverseHost'
   | 'renameDevice'
   | 'removeDevice'
   | 'activity'
@@ -57,9 +64,15 @@ export interface DaemonAdminOptions {
   report?: HostAdminDeps['report']
   /** Submits a bundle `report` gave, with the daemon's sign-in. */
   submitReport?: HostAdminDeps['submitReport']
+  /** 为未登录的 daemon 挂载代签发账号凭证。 */
+  attachAccount?: HostAdminDeps['attachAccount']
   /** Daemon diagnostics state and verbose record cleanup (no desktop recording or restart). */
   diagnostics?: HostAdminDeps['diagnostics']
+  /** Remote self-updater when this daemon runs as an install-script service. */
+  updates?: (AdminUpdates & { supported?: boolean }) | null
   marketKeys: HostAdminDeps['marketKeys']
+  sshVault?: HostAdminDeps['sshVault']
+  sshAudit?: HostAdminDeps['sshAudit']
   /** Checks the owner's own relay and switches to it once it passed. */
   useOwnRelay: AdminRemote['useOwnRelay']
 }
@@ -90,10 +103,15 @@ export async function startDaemonAdmin({
   home = os.homedir(),
   report,
   submitReport,
+  attachAccount,
   diagnostics,
+  updates = null,
   marketKeys,
+  sshVault = null,
+  sshAudit = null,
   useOwnRelay,
 }: DaemonAdminOptions): Promise<HostAdmin> {
+  const canUpdate = Boolean(updates && updates.supported !== false)
   const themesDir = path.join(dataPath, 'themes')
   const sourcesFile = path.join(dataPath, 'theme-sources.json')
   const pluginFile = path.join(dataPath, PLUGIN_THEMES_FILE)
@@ -132,8 +150,7 @@ export async function startDaemonAdmin({
       pendingDiscovery: () => hosts.pendingDiscovery(),
       answerDiscovery: (requestId, add, name, by) =>
         hosts.answerDiscovery(requestId, add, name, by),
-      // The daemon connects to no host, so it cannot be given one.
-      addReverseHost: async () => 'unsupported',
+      addReverseHost: (host) => hosts.addReverseHost(host),
       renameDevice: async (id, name) => hosts.renameDevice(id, name),
       removeDevice: async (id) => {
         try {
@@ -171,8 +188,8 @@ export async function startDaemonAdmin({
         ...(logs ? { logsPath: logs } : {}),
         isPackaged: true,
         sharing: false,
-        updates: false,
-        remoteUpdateFlow: false,
+        updates: canUpdate,
+        remoteUpdateFlow: canUpdate,
         remoteSwitch: false,
         remoteReset: true,
         ownRelay: true,
@@ -182,24 +199,29 @@ export async function startDaemonAdmin({
         partThumbnails: false,
         pinnedModels: true,
         drives: true,
+        mkdir: true,
         computerUse: false,
         diagnostics: Boolean(diagnostics),
         artifactRecords: [...ARTIFACT_RECORDS],
+        sshVault: Boolean(sshVault),
       }
     },
     restart: (which) => void hosts.restart(which),
     sharing: null,
-    updates: null,
+    updates: canUpdate ? updates : null,
     computerStatus: null,
     diagnostics: diagnostics ?? null,
     themes,
     marketKeys,
+    sshVault,
+    sshAudit,
     thumbnail: null,
     png: null,
     remoteAlwaysOn: true,
     cloudAlwaysOn: true,
     report,
     submitReport,
+    attachAccount,
     send: (event, deviceId, except) => hosts.adminEvent(event, deviceId, except),
   })
   settings.onChange((next, changed) => {

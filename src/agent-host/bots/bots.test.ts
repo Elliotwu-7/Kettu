@@ -147,6 +147,8 @@ function makeFakeSessionBridge() {
   const mainSessions = new Map<string, { botId: string; nonEmpty: boolean }>()
   const repliesBySession = new Map<string, string | null>()
   const runningSessions = new Set<string>()
+  const inFrontSessions = new Set<string>()
+  const markedRead: string[] = []
   const handoffUpdateErrors = new Set<string>()
 
   const bridge: BotSessionBridge = {
@@ -217,6 +219,10 @@ function makeFakeSessionBridge() {
       [...mainSessions.values()].filter((m) => m.botId === botId && m.nonEmpty).length,
     isBotMainNonEmpty: (sessionId) => mainSessions.get(sessionId)?.nonEmpty ?? false,
     isSessionRunning: (sessionId) => runningSessions.has(sessionId),
+    isSessionInFront: (sessionId) => inFrontSessions.has(sessionId),
+    markRead: vi.fn((sessionId) => {
+      markedRead.push(sessionId)
+    }),
     upsertDispatchEntry: vi.fn((sessionId, entry) => {
       dispatches.push({ sessionId, requestId: entry.requestId, status: entry.status })
     }),
@@ -254,6 +260,8 @@ function makeFakeSessionBridge() {
     handoffs,
     repliesBySession,
     runningSessions,
+    inFrontSessions,
+    markedRead,
     handoffUpdateErrors,
   }
 }
@@ -384,7 +392,9 @@ describe('BotManager & BotTools', () => {
     const preamble = await manager.mainContextPreamble(bot.id)
     expect(preamble).toContain('<kettu-bot-context>')
     expect(preamble).toContain('dedicated scratch workspace')
-    expect(preamble).toContain('dispatch_bot_session')
+    expect(preamble).toContain('list_targets')
+    expect(preamble).toContain('start_session')
+    expect(preamble).toContain('read_bot_work')
 
     // Updating role instructions marks the existing main session dirty for hidden wire refresh.
     await manager.update(bot.id, { roleMarkdown: 'Focus on P0 bugs first.' })
@@ -502,6 +512,7 @@ describe('BotManager & BotTools', () => {
               ...b,
               roleMarkdown: '',
               status: 'idle',
+              unread: b.unread === true,
               activeCount: 0,
               needsYouCount: 0,
               pendingHostCount: 0,
@@ -1009,6 +1020,7 @@ describe('BotManager & BotTools', () => {
                 ...b,
                 roleMarkdown: '',
                 status: 'idle',
+                unread: b.unread === true,
                 activeCount: 0,
                 needsYouCount: 0,
                 pendingHostCount: 0,
@@ -2286,6 +2298,7 @@ describe('BotManager & BotTools', () => {
                 ...found,
                 roleMarkdown: '',
                 status: 'idle',
+                unread: found.unread === true,
                 activeCount: 0,
                 needsYouCount: 0,
                 pendingHostCount: 0,
@@ -2924,5 +2937,759 @@ describe('BotManager & BotTools', () => {
     const targetsIdle = await localManager.listTargets()
     const selfIdle = targetsIdle.find((t) => t.self)
     expect(selfIdle?.load?.workingSessions).toBe(0)
+  })
+
+  it('forwards structured image and file attachments on the initial sendMain turn and rejects empty prompts (#3221)', async () => {
+    const bot = await manager.create({
+      name: 'Triage Bot',
+      handle: 'triage',
+      agentId: 'claude-code',
+    })
+
+    // Empty text with no content must fail before creating a main session.
+    await expect(manager.sendMain({ botId: bot.id, text: '   ' })).rejects.toThrow()
+    expect(sessions.createdMainTitles).toHaveLength(0)
+
+    const imageAttachment = {
+      id: 'att-img-1',
+      type: 'image' as const,
+      name: 'Image 1',
+      uri: null,
+      mimeType: 'image/png',
+      size: 2048,
+      sent: null,
+      thumb: 'data:image/png;base64,AAAA',
+      blob: null,
+    }
+    const fileAttachment = {
+      id: 'att-file-1',
+      type: 'file' as const,
+      name: 'crash.log',
+      uri: 'file:///tmp/crash.log',
+      mimeType: 'text/plain',
+      size: 512,
+      sent: null,
+      thumb: null,
+      blob: null,
+    }
+
+    // Attachment-only first message creates the main session using the first attachment's name and forwards the attachment ref.
+    const first = await manager.sendMain({
+      botId: bot.id,
+      text: '',
+      content: [{ type: 'ref', ref: { kind: 'attachment', attachment: imageAttachment } }],
+    })
+    expect(first.bot.mainSessionId).toBe(first.sessionId)
+    expect(sessions.createdMainTitles.at(-1)).toEqual({
+      sessionId: first.sessionId,
+      title: 'Image 1',
+    })
+    expect(sessions.bridge.sendMessage).toHaveBeenLastCalledWith(first.sessionId, [
+      { type: 'ref', ref: { kind: 'attachment', attachment: imageAttachment } },
+    ])
+
+    // Text + multiple attachments on a fresh main thread preserves the full UserContent block array.
+    await manager.resetMain(bot.id)
+    const second = await manager.sendMain({
+      botId: bot.id,
+      text: 'Analyze this screenshot and log',
+      content: [
+        { type: 'text', text: 'Analyze this screenshot and log' },
+        { type: 'ref', ref: { kind: 'attachment', attachment: imageAttachment } },
+        { type: 'ref', ref: { kind: 'attachment', attachment: fileAttachment } },
+      ],
+    })
+    expect(sessions.createdMainTitles.at(-1)).toEqual({
+      sessionId: second.sessionId,
+      title: 'Analyze this screenshot and log',
+    })
+    expect(sessions.bridge.sendMessage).toHaveBeenLastCalledWith(second.sessionId, [
+      { type: 'text', text: 'Analyze this screenshot and log' },
+      { type: 'ref', ref: { kind: 'attachment', attachment: imageAttachment } },
+      { type: 'ref', ref: { kind: 'attachment', attachment: fileAttachment } },
+    ])
+  })
+
+  it('marks a Bot unread when its main conversation finishes in background, clears on open, and persists across reload (#3473)', async () => {
+    const bot = await manager.create({
+      name: 'Release Bot',
+      handle: 'release',
+      agentId: 'claude-code',
+    })
+    expect(bot.unread).toBe(false)
+
+    // User triggers a main turn and is NOT viewing the Bot (e.g. switched to another session).
+    const { sessionId } = await manager.sendMain({ botId: bot.id, text: 'Draft release notes' })
+    sessions.runningSessions.add(sessionId)
+    await manager.onLocalSessionUpdate({
+      sessionId,
+      status: 'running',
+      permissionCount: 0,
+    })
+    expect((await manager.get(bot.id)).unread).toBe(false)
+
+    // Main turn finishes while the user is elsewhere -> Bot becomes unread and persists to disk.
+    sessions.runningSessions.delete(sessionId)
+    await manager.onLocalSessionUpdate({
+      sessionId,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    const unreadView = await manager.get(bot.id)
+    expect(unreadView.unread).toBe(true)
+    const botEvents = events.filter(
+      (e): e is Extract<HostEvent, { type: 'bot.changed' }> =>
+        e.type === 'bot.changed' && e.bot.id === bot.id,
+    )
+    expect(botEvents.at(-1)?.bot.unread).toBe(true)
+
+    // Persists across a fresh BotManager reload.
+    const reloadedUnread = new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => settings,
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1000 }],
+      agents: () => [fakeAgent('claude-code', 'Claude Code')],
+      sessions: sessions.bridge,
+      emit: () => {},
+      log: () => {},
+    })
+    expect((await reloadedUnread.get(bot.id)).unread).toBe(true)
+    await reloadedUnread.dispose()
+
+    // User opens the Bot -> unread clears, main session is marked read, and cleared state persists.
+    await manager.show(bot.id, 'port-1')
+    expect((await manager.get(bot.id)).unread).toBe(false)
+    expect(sessions.markedRead).toContain(sessionId)
+
+    const reloadedCleared = new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => settings,
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1000 }],
+      agents: () => [fakeAgent('claude-code', 'Claude Code')],
+      sessions: sessions.bridge,
+      emit: () => {},
+      log: () => {},
+    })
+    expect((await reloadedCleared.get(bot.id)).unread).toBe(false)
+    await reloadedCleared.dispose()
+
+    // Leaving the Bot followed by an unarmed idle summary update must NOT re-mark it unread.
+    await manager.show(null, 'port-1')
+    await manager.onLocalSessionUpdate({
+      sessionId,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    expect((await manager.get(bot.id)).unread).toBe(false)
+  })
+
+  it('marks a Bot unread when dispatched work (local, remote, or Routine) finishes in background and clears on open (#3473)', async () => {
+    const bot = await manager.create({
+      name: 'Ops Bot',
+      handle: 'ops',
+      agentId: 'claude-code',
+      authorizedHosts: [
+        { hostId: null, projectMode: 'all_projects', projects: [] },
+        { hostId: 'host-linux', projectMode: 'all_projects', projects: [] },
+      ],
+    })
+
+    // 1. Local dispatched work finishes while user is NOT viewing this Bot (even without a main session).
+    const localReq = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Run tests',
+      prompt: 'Run unit tests',
+    })
+    await manager.onLocalSessionUpdate({
+      sessionId: localReq.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    expect((await manager.get(bot.id)).unread).toBe(true)
+
+    // Opening the Bot clears unread.
+    await manager.show(bot.id, 'port-1')
+    expect((await manager.get(bot.id)).unread).toBe(false)
+
+    // Leave Bot view before remote dispatched work finishes.
+    await manager.show(null, 'port-1')
+    remoteTargets[0]!.online = true
+    const remoteReq = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: 'host-linux',
+      projectPath: '/srv/api',
+      title: 'Check API logs',
+      prompt: 'Inspect production logs',
+    })
+    await manager.onRemoteEvent({
+      kind: 'session_update',
+      hostId: 'host-linux',
+      sessionId: remoteReq.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    expect((await manager.get(bot.id)).unread).toBe(true)
+
+    // Opening clears again; leaving and completing a Routine run marks unread.
+    await manager.show(bot.id, 'port-1')
+    expect((await manager.get(bot.id)).unread).toBe(false)
+    await manager.show(null, 'port-1')
+
+    const routine = {
+      id: 'rt-1',
+      name: 'Nightly audit',
+      prompt: 'Audit dependencies',
+      options: [],
+    } as unknown as Parameters<BotManager['recordRoutineRun']>[0]['routine']
+    const run = {
+      id: 'run-1',
+      status: 'succeeded',
+      output: 'All checks passed',
+      endedAt: Date.now(),
+    } as unknown as Parameters<BotManager['recordRoutineRun']>[0]['run']
+    await manager.recordRoutineRun({
+      botId: bot.id,
+      routine,
+      run,
+      sessionId: 'sess-routine-1',
+      projectPath: '/Users/dev/app',
+      scope: { level: 'read', web: false },
+      agentId: 'claude-code',
+    })
+    await manager.notifyRoutineRunEnded(bot.id, routine, run)
+    expect((await manager.get(bot.id)).unread).toBe(true)
+  })
+
+  it('does NOT mark a Bot unread when work finishes while the user is already viewing it, and resumes tracking after portClosed (#3473)', async () => {
+    const bot = await manager.create({
+      name: 'Live Bot',
+      handle: 'live',
+      agentId: 'claude-code',
+    })
+
+    // User is actively viewing the Bot workbench on port-1.
+    await manager.show(bot.id, 'port-1')
+
+    // Main turn finishes while viewing -> stays read.
+    const { sessionId } = await manager.sendMain({ botId: bot.id, text: 'Summarize status' })
+    sessions.runningSessions.add(sessionId)
+    await manager.onLocalSessionUpdate({ sessionId, status: 'running', permissionCount: 0 })
+    sessions.runningSessions.delete(sessionId)
+    await manager.onLocalSessionUpdate({ sessionId, status: 'ready', permissionCount: 0 })
+    expect((await manager.get(bot.id)).unread).toBe(false)
+
+    // Dispatched work finishes while viewing -> stays read.
+    const req = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Lint check',
+      prompt: 'Run eslint',
+    })
+    await manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    expect((await manager.get(bot.id)).unread).toBe(false)
+
+    // Also respects sessions.show directly on the Bot main session (e.g. mobile/legacy client).
+    manager.portClosed('port-1')
+    sessions.inFrontSessions.add(sessionId)
+    await manager.sendMain({ botId: bot.id, text: 'Follow up' })
+    sessions.runningSessions.add(sessionId)
+    await manager.onLocalSessionUpdate({ sessionId, status: 'running', permissionCount: 0 })
+    sessions.runningSessions.delete(sessionId)
+    await manager.onLocalSessionUpdate({ sessionId, status: 'ready', permissionCount: 0 })
+    expect((await manager.get(bot.id)).unread).toBe(false)
+
+    // Once no client views either the Bot or its main session, background completion marks unread.
+    sessions.inFrontSessions.delete(sessionId)
+    await manager.sendMain({ botId: bot.id, text: 'Background follow up' })
+    sessions.runningSessions.add(sessionId)
+    await manager.onLocalSessionUpdate({ sessionId, status: 'running', permissionCount: 0 })
+    sessions.runningSessions.delete(sessionId)
+    await manager.onLocalSessionUpdate({ sessionId, status: 'ready', permissionCount: 0 })
+    expect((await manager.get(bot.id)).unread).toBe(true)
+
+    // Seeing the main session directly via SessionManager clears unread as well.
+    await manager.onSessionSeen(sessionId)
+    expect((await manager.get(bot.id)).unread).toBe(false)
+  })
+
+  it('persists ownerPermissionMode, forwards mode/serviceTier for owner dispatches, and keeps external channels locked to Bot scope', async () => {
+    const bot = await manager.create({
+      name: 'Owner Ops Bot',
+      handle: 'ownerops',
+      agentId: 'codex',
+      scope: { level: 'edit', web: false },
+      ownerPermissionMode: 'full-access',
+    })
+    expect(bot.ownerPermissionMode).toBe('full-access')
+    expect((await manager.get(bot.id)).ownerPermissionMode).toBe('full-access')
+
+    // Local owner dispatch (default source.kind = 'main') forwards permissionMode, mode, and serviceTier.
+    await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Owner local full-access',
+      prompt: 'Run full migration',
+      agentId: 'codex',
+      mode: 'agent-full-access',
+      serviceTier: 'fast',
+    })
+    expect(sessions.bridge.createWorkSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        permissionMode: 'full-access',
+        mode: 'agent-full-access',
+        options: { service_tier: 'fast' },
+      }),
+    )
+
+    // External channel dispatch MUST ignore ownerPermissionMode and requested mode, staying locked to scope.
+    await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Channel external task',
+      prompt: 'Answer user question',
+      agentId: 'codex',
+      mode: 'full-access',
+      serviceTier: 'fast',
+      source: {
+        kind: 'channel',
+        sessionId: 'chan-thread-1',
+        channelKey: 'plugin:tg:chat-99',
+        channelTitle: 'Telegram',
+      },
+    })
+    const lastWorkCall = vi.mocked(sessions.bridge.createWorkSession).mock.calls.at(-1)?.[0]
+    expect(lastWorkCall?.permissionMode).toBeUndefined()
+    expect(lastWorkCall?.mode).toBeUndefined()
+    expect(lastWorkCall?.options).toEqual({ service_tier: 'fast' })
+
+    // Updating ownerPermissionMode back to null clears it cleanly.
+    const cleared = await manager.update(bot.id, { ownerPermissionMode: null })
+    expect(cleared.ownerPermissionMode).toBeUndefined()
+  })
+
+  it('persists extra authorized folders, guards dangerous paths, enforces read-only dispatch clamping, and skips project registration (#3472)', async () => {
+    const fakeHome = path.join(tmpDir, 'fake-home')
+    const docsDir = path.join(fakeHome, 'Documents', 'notes')
+    const dataDir = path.join(fakeHome, 'Work', 'datasets')
+    const sshDir = path.join(fakeHome, '.ssh')
+    const sampleFile = path.join(fakeHome, 'readme.txt')
+    const symlinkToSsh = path.join(fakeHome, 'innocent-link')
+    await mkdir(docsDir, { recursive: true })
+    await mkdir(dataDir, { recursive: true })
+    await mkdir(sshDir, { recursive: true })
+    await writeFile(sampleFile, 'hello', 'utf8')
+    await symlink(sshDir, symlinkToSsh)
+    const { realpath } = await import('node:fs/promises')
+    const canonicalDocsDir = await realpath(docsDir)
+    const canonicalDataDir = await realpath(dataDir)
+
+    const extraUserData = path.join(tmpDir, 'extra-userdata')
+    await mkdir(extraUserData, { recursive: true })
+
+    const localSessions = makeFakeSessionBridge()
+    const localRemoteCalls: BotRemoteCall[] = []
+    const localRemoteTargets: BotHostTarget[] = [
+      {
+        hostId: 'host-linux',
+        name: 'Linux Build Box',
+        platform: 'linux',
+        online: true,
+        self: false,
+        projects: [{ path: '/srv/api', name: 'api' }],
+        agents: [{ id: 'codex', name: 'Codex', ready: true, mcp: true }],
+        load: null,
+      },
+    ]
+    const projects: Project[] = [
+      { path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1000 },
+    ]
+    const agents: AgentStatus[] = [
+      fakeAgent('claude-code', 'Claude Code', true),
+      fakeAgent('codex', 'Codex', true),
+    ]
+
+    const makeExtraManager = () =>
+      new BotManager({
+        userDataPath: extraUserData,
+        homeDir: fakeHome,
+        platform: 'darwin',
+        hostName: () => 'MacBook Pro',
+        settings: () => settings,
+        projects: () => projects,
+        agents: () => agents,
+        sessions: localSessions.bridge,
+        remote: async (call): Promise<BotRemoteAnswer> => {
+          localRemoteCalls.push(call)
+          if (call.kind === 'list_targets') return { ok: true, data: localRemoteTargets }
+          if (call.kind === 'check_folder') {
+            if (call.path === '/data/logs') {
+              return {
+                ok: true,
+                data: {
+                  ok: true,
+                  path: '/data/logs',
+                  name: 'logs',
+                },
+              }
+            }
+            return {
+              ok: true,
+              data: {
+                ok: false,
+                code: 'not_found',
+                reason: 'Folder does not exist on remote computer',
+              },
+            }
+          }
+          if (call.kind === 'dispatch_session') {
+            const target = localRemoteTargets.find((t) => t.hostId === call.hostId)
+            if (!target?.online) return { ok: false, code: 'offline', message: 'offline' }
+            return {
+              ok: true,
+              data: { sessionId: `remote-extra-${localRemoteCalls.length}`, branch: null },
+            }
+          }
+          if (call.kind === 'read_session_reply') return { ok: true, data: 'Remote done' }
+          return { ok: true, data: null }
+        },
+        emit: () => {},
+        log: () => {},
+        reportDebounceMs: 10,
+      })
+
+    const extraMgr = makeExtraManager()
+    await extraMgr.load()
+    try {
+      // 1. Local checkFolder verifies real folders, rejects missing/files, expands ~, and blocks symlink escapes.
+      const okLocal = await extraMgr.checkFolder({ hostId: null, path: '~/Documents/notes' })
+      expect(okLocal).toMatchObject({
+        ok: true,
+        name: 'notes',
+      })
+      if (!okLocal.ok) throw new Error('Expected okLocal to succeed')
+      expect(okLocal.path).toBe(await import('node:fs/promises').then((fs) => fs.realpath(docsDir)))
+
+      const missingRes = await extraMgr.checkFolder({
+        hostId: null,
+        path: path.join(fakeHome, 'no-such-folder'),
+      })
+      expect(missingRes).toMatchObject({ ok: false, code: 'not_found' })
+
+      const fileRes = await extraMgr.checkFolder({ hostId: null, path: sampleFile })
+      expect(fileRes).toMatchObject({
+        ok: false,
+        code: 'not_directory',
+      })
+
+      const symlinkRes = await extraMgr.checkFolder({ hostId: null, path: symlinkToSsh })
+      expect(symlinkRes).toMatchObject({ ok: false, code: 'secret_directory' })
+
+      const homeRootRes = await extraMgr.checkFolder({ hostId: null, path: '~' })
+      expect(homeRootRes).toMatchObject({ ok: false, code: 'home_directory' })
+
+      const userDataRes = await extraMgr.checkFolder({ hostId: null, path: extraUserData })
+      expect(userDataRes).toMatchObject({ ok: false, code: 'kettu_data_directory' })
+
+      // 2. Remote checkFolder calls remote host when online, blocks dangerous paths before RPC, and checks offline/unknown hosts.
+      const okRemote = await extraMgr.checkFolder({ hostId: 'host-linux', path: '/data/logs' })
+      expect(okRemote).toEqual({
+        ok: true,
+        path: '/data/logs',
+        name: 'logs',
+      })
+
+      const checkCallsBeforeDangerous = localRemoteCalls.filter(
+        (c) => c.kind === 'check_folder',
+      ).length
+      const dangerousRemote = await extraMgr.checkFolder({ hostId: 'host-linux', path: '/etc' })
+      expect(dangerousRemote).toMatchObject({ ok: false, code: 'system_directory' })
+      expect(localRemoteCalls.filter((c) => c.kind === 'check_folder').length).toBe(
+        checkCallsBeforeDangerous,
+      )
+
+      const unknownHost = await extraMgr.checkFolder({ hostId: 'host-ghost', path: '/data/logs' })
+      expect(unknownHost).toMatchObject({ ok: false, code: 'host_not_found' })
+
+      localRemoteTargets[0]!.online = false
+      const offlineHost = await extraMgr.checkFolder({ hostId: 'host-linux', path: '/data/logs' })
+      expect(offlineHost).toMatchObject({ ok: false, code: 'host_offline' })
+      localRemoteTargets[0]!.online = true
+
+      // 3. Rejects creating or updating a Bot with dangerous extra folders.
+      await expect(
+        extraMgr.create({
+          name: 'Unsafe Bot',
+          handle: 'unsafe',
+          agentId: 'codex',
+          authorizedHosts: [
+            {
+              hostId: null,
+              projectMode: 'selected_projects',
+              projects: [],
+              extraFolders: [{ path: sshDir, name: '.ssh', access: 'read' }],
+            },
+          ],
+        }),
+      ).rejects.toThrow(/cannot authorize/i)
+
+      // 4. Create Bot with local read-only + read-write extra folders and remote read-only extra folder.
+      const bot = await extraMgr.create({
+        name: 'Archive Analyst',
+        handle: 'analyst',
+        agentId: 'codex',
+        scope: { level: 'commands', web: true },
+        ownerPermissionMode: 'full-access',
+        limits: {
+          maxConcurrent: 6,
+          maxDaily: 50,
+          timeLimitMinutes: 60,
+          maxUnattendedRounds: 10,
+        },
+        authorizedHosts: [
+          {
+            hostId: null,
+            projectMode: 'selected_projects',
+            projects: [{ path: '/Users/dev/app', name: 'app' }],
+            extraFolders: [
+              { path: docsDir, name: 'notes', access: 'read' },
+              { path: dataDir, name: 'datasets', access: 'write' },
+            ],
+          },
+          {
+            hostId: 'host-linux',
+            hostName: 'Linux Build Box',
+            projectMode: 'selected_projects',
+            projects: [],
+            extraFolders: [{ path: '/data/logs', name: 'logs', access: 'read' }],
+          },
+        ],
+      })
+
+      // Reject updating with dangerous folder as well.
+      await expect(
+        extraMgr.update(bot.id, {
+          authorizedHosts: [
+            {
+              hostId: null,
+              projectMode: 'selected_projects',
+              projects: [],
+              extraFolders: [{ path: '/etc', name: 'etc', access: 'read' }],
+            },
+          ],
+        }),
+      ).rejects.toThrow(/cannot authorize/i)
+
+      // 5. Read-only extra folder dispatch MUST clamp scope to read, clear permissionMode & mode, and skip sidebar registration.
+      const roReq = await extraMgr.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: docsDir,
+        title: 'Summarize notes',
+        prompt: 'Read meeting notes',
+        agentId: 'codex',
+        mode: 'agent-full-access',
+      })
+      expect(roReq.extraFolder).toBe(true)
+      expect(roReq.folderAccess).toBe('read')
+      const roWorkCall = vi.mocked(localSessions.bridge.createWorkSession).mock.calls.at(-1)?.[0]
+      expect(roWorkCall).toMatchObject({
+        projectPath: canonicalDocsDir,
+        scope: { level: 'read', web: true },
+        registerProject: false,
+      })
+      expect(roWorkCall?.permissionMode).toBeUndefined()
+      expect(roWorkCall?.mode).toBeUndefined()
+
+      // 6. Read-write extra folder dispatch respects Bot scope & ownerPermissionMode while still skipping sidebar registration.
+      const rwReq = await extraMgr.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: dataDir,
+        title: 'Clean dataset',
+        prompt: 'Normalize CSV columns',
+        agentId: 'codex',
+        mode: 'agent-full-access',
+      })
+      expect(rwReq.extraFolder).toBe(true)
+      expect(rwReq.folderAccess).toBe('write')
+      const rwWorkCall = vi.mocked(localSessions.bridge.createWorkSession).mock.calls.at(-1)?.[0]
+      expect(rwWorkCall).toMatchObject({
+        projectPath: canonicalDataDir,
+        scope: { level: 'commands', web: true },
+        permissionMode: 'full-access',
+        mode: 'agent-full-access',
+        registerProject: false,
+      })
+
+      // 7. Regular project dispatch does NOT set registerProject: false.
+      await extraMgr.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: '/Users/dev/app',
+        title: 'Normal repo task',
+        prompt: 'Run tests',
+      })
+      const normalWorkCall = vi
+        .mocked(localSessions.bridge.createWorkSession)
+        .mock.calls.at(-1)?.[0]
+      expect(normalWorkCall?.registerProject).toBeUndefined()
+
+      // 8. Remote read-only extra folder dispatch forwards extraFolder: true and clamps scope/permissionMode/mode.
+      const remoteRoReq = await extraMgr.dispatch({
+        botId: bot.id,
+        targetHostId: 'host-linux',
+        projectPath: '/data/logs',
+        title: 'Inspect remote logs',
+        prompt: 'Check errors',
+        mode: 'agent-full-access',
+      })
+      expect(remoteRoReq.extraFolder).toBe(true)
+      expect(remoteRoReq.folderAccess).toBe('read')
+      const remoteDispatchCall = localRemoteCalls.find(
+        (c): c is Extract<BotRemoteCall, { kind: 'dispatch_session' }> =>
+          c.kind === 'dispatch_session' && c.projectPath === '/data/logs',
+      )
+      expect(remoteDispatchCall).toBeDefined()
+      expect(remoteDispatchCall?.extraFolder).toBe(true)
+      expect(remoteDispatchCall?.scope).toEqual({ level: 'read', web: true })
+      expect(remoteDispatchCall?.permissionMode).toBeUndefined()
+      expect(remoteDispatchCall?.mode).toBeUndefined()
+
+      // 9. Recompute access clamping when a queued remote extra-folder task drains after downgrade from write -> read.
+      await extraMgr.update(bot.id, {
+        authorizedHosts: [
+          ...bot.authorizedHosts!.filter((h) => h.hostId !== 'host-linux'),
+          {
+            hostId: 'host-linux',
+            hostName: 'Linux Build Box',
+            projectMode: 'selected_projects',
+            projects: [],
+            extraFolders: [{ path: '/data/logs', name: 'logs', access: 'write' }],
+          },
+        ],
+      })
+      localRemoteTargets[0]!.online = false
+      const queuedReq = await extraMgr.dispatch({
+        botId: bot.id,
+        targetHostId: 'host-linux',
+        projectPath: '/data/logs',
+        title: 'Queued log cleanup',
+        prompt: 'Rotate logs',
+        mode: 'agent-full-access',
+      })
+      expect(queuedReq.status).toBe('waiting_host')
+
+      // Downgrade access to read-only before the remote host comes back online.
+      await extraMgr.update(bot.id, {
+        authorizedHosts: [
+          ...bot.authorizedHosts!.filter((h) => h.hostId !== 'host-linux'),
+          {
+            hostId: 'host-linux',
+            hostName: 'Linux Build Box',
+            projectMode: 'selected_projects',
+            projects: [],
+            extraFolders: [{ path: '/data/logs', name: 'logs', access: 'read' }],
+          },
+        ],
+      })
+      localRemoteTargets[0]!.online = true
+      await extraMgr.retryPending(queuedReq.id)
+      const retriedCall = [...localRemoteCalls]
+        .reverse()
+        .find(
+          (c): c is Extract<BotRemoteCall, { kind: 'dispatch_session' }> =>
+            c.kind === 'dispatch_session' && c.bot.requestId === queuedReq.id,
+        )
+      expect(retriedCall).toBeDefined()
+      expect(retriedCall?.extraFolder).toBe(true)
+      expect(retriedCall?.scope).toEqual({ level: 'read', web: true })
+      expect(retriedCall?.permissionMode).toBeUndefined()
+      expect(retriedCall?.mode).toBeUndefined()
+
+      // 10. Main context preamble & BotTools list_bot_targets include extra_folders with access labels.
+      const preamble = await extraMgr.mainContextPreamble(bot.id)
+      expect(preamble).toContain('Extra folders listed under a computer')
+      expect(preamble).toContain(`extra_folders=notes [${docsDir}, read-only]`)
+      expect(preamble).toContain(`datasets [${dataDir}, read-write]`)
+      expect(preamble).toContain('extra_folders=logs [/data/logs, read-only]')
+
+      const botTools = new BotTools({
+        list: () => extraMgr.list(),
+        get: (id) => extraMgr.get(id),
+        findByHandle: () => null,
+        create: (d) => extraMgr.create(d),
+        update: (id, c) => extraMgr.update(id, c),
+        delete: (id, keep) => extraMgr.delete(id, keep),
+        listTargets: (botId) => extraMgr.listTargets(botId),
+        dispatch: (p) => extraMgr.dispatch(p),
+        workOf: (id) => extraMgr.workOf(id),
+        sendToWorkSession: (id, text) => extraMgr.sendToWorkSession(id, text),
+        archiveRequest: (id) => extraMgr.archiveRequest(id),
+        handoff: (p) => extraMgr.handoff(p),
+        countSessions: (id) => extraMgr.countSessions(id),
+        allowAgentHandoff: () => true,
+        botIdOfSession: () => bot.id,
+        sessionAgent: () => 'codex',
+        agents: () => agents,
+        ask: () => null,
+        settle: () => {},
+      })
+      const listedTargets = await botTools.call(
+        { sessionId: 'main-x', project: '/tmp' },
+        LIST_BOT_TARGETS,
+        {},
+      )
+      expect(listedTargets.isError).toBeUndefined()
+      const listedHosts = (
+        listedTargets.structuredContent as { targets: Array<Record<string, unknown>> }
+      ).targets
+      const linuxTarget = listedHosts.find((h) => h.hostId === 'host-linux')
+      expect(linuxTarget).toMatchObject({
+        extraFolders: [{ path: '/data/logs', name: 'logs', access: 'read' }],
+      })
+
+      // 11. Persistence reload keeps extraFolders and strips tampered dangerous paths from disk.
+      const botJsonPath = path.join(extraUserData, 'bots', bot.id, 'bot.json')
+      const rawBot = JSON.parse(await readFile(botJsonPath, 'utf8')) as {
+        authorizedHosts: Array<{
+          hostId: string | null
+          extraFolders?: Array<{ path: string; name?: string; access: string }>
+        }>
+      }
+      rawBot.authorizedHosts[0]!.extraFolders!.push({
+        path: '/etc',
+        name: 'etc',
+        access: 'write',
+      })
+      await writeFile(botJsonPath, JSON.stringify(rawBot, null, 2), 'utf8')
+
+      const reloadedMgr = makeExtraManager()
+      await reloadedMgr.load()
+      try {
+        const reloaded = await reloadedMgr.get(bot.id)
+        const localAuth = reloaded.authorizedHosts?.find((h) => h.hostId === null)
+        expect(localAuth?.extraFolders?.map((f) => ({ path: f.path, access: f.access }))).toEqual([
+          { path: docsDir, access: 'read' },
+          { path: dataDir, access: 'write' },
+        ])
+      } finally {
+        reloadedMgr.dispose()
+      }
+    } finally {
+      extraMgr.dispose()
+    }
   })
 })

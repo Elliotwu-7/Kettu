@@ -2,9 +2,10 @@
 // requirement through it, each agent step in a session of its own. Shared by the agent host and
 // its clients.
 
-import { isAgentId } from './agents'
+import { harnessOf, isAgentId } from './agents'
 import type { CatalogServer, SkillSource } from './marketplace'
-import type { AgentId } from './thread'
+import type { TaskPermissionPolicy, WorkflowPermissionMode } from './permission-modes'
+import type { AgentId, HarnessId } from './thread'
 
 export const WORKFLOW_FORMAT = 1
 export const WORKFLOW_FILE_BYTES = 256 * 1024
@@ -19,10 +20,37 @@ export const MAX_TASK_STEPS = 3
 export const WORKING_STEP_LIMITS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const
 export type WorkingStepLimit = (typeof WORKING_STEP_LIMITS)[number]
 export const DEFAULT_WORKING_STEPS: WorkingStepLimit = 6
+
+/** Harnesses whose permissions Kettu holds, so they can run workflow steps. */
+export const WORKFLOW_STEP_HARNESSES = [
+  'claude-code',
+  'codex',
+  'pi',
+] as const satisfies readonly HarnessId[]
+
+/** Whether an agent's harness can execute workflow steps. */
+export function canRunWorkflowSteps(agentId: AgentId): boolean {
+  return (WORKFLOW_STEP_HARNESSES as readonly HarnessId[]).includes(harnessOf(agentId))
+}
+
+/**
+ * Host-level default agent strategy for workflow steps without an explicit pin or role:
+ * - `auto`: let the preceding agent pick from the allowed Auto agent list.
+ * - `session`: follow the originating session's agent, model and reasoning effort.
+ * - `pinned`: always run unpinned steps with one dedicated agent and model.
+ */
+export type WorkflowDefaultStepAgent =
+  { mode: 'auto' } | { mode: 'session' } | { mode: 'pinned'; agentId: AgentId; model: string }
+
+export const DEFAULT_WORKFLOW_STEP_AGENT: WorkflowDefaultStepAgent = { mode: 'auto' }
 export const WORKFLOW_NAME_CHARS = 80
 export const WORKFLOW_DESCRIPTION_CHARS = 2_000
 export const STEP_PROMPT_CHARS = 20_000
 export const STEP_HINT_CHARS = 500
+/** 跨机步骤声明目标主机名称/别名/ID 的最大长度。 */
+export const STEP_HOST_CHARS = 120
+/** 跨机步骤声明远端项目路径或名称的最大长度。 */
+export const STEP_PROJECT_CHARS = 500
 export const WORKFLOW_ID_CHARS = 64
 export const TASK_TEXT_CHARS = 100_000
 export const TASK_TITLE_CHARS = 120
@@ -74,6 +102,10 @@ export interface WorkflowStep {
   tools: StepTools
   /** A role, by its reference, whose instructions the step's session is given. */
   role?: string
+  /** 可选：该步骤运行的目标主机名、别名或主机 ID；省略或为 local 时在本机执行。 */
+  host?: string
+  /** 可选：目标主机上的项目路径或项目名（仅搭配 host 使用）。 */
+  project?: string
 }
 
 /** A workflow's text, step names and outcome names in another language. */
@@ -136,6 +168,10 @@ export interface StepPick {
   agentId: AgentId
   model: string | null
   effort: string | null
+  /** 可选：固定或覆盖该步骤的目标主机名/ID（省略或 null 表示遵循步骤声明或本机）。 */
+  host?: string | null
+  /** 可选：固定或覆盖该步骤在目标主机上的项目路径或项目名。 */
+  project?: string | null
 }
 
 export interface WorkflowEntry {
@@ -232,6 +268,22 @@ export interface WorkflowSettingsChange {
 export type WorkflowAddSource =
   { kind: 'url'; url: string } | { kind: 'file'; name: string; text: string }
 
+/** Parameters for creating or saving a user-authored workflow YAML from the editor. */
+export interface WorkflowSaveParams {
+  /** Existing workflow id to overwrite; omitted to create a new workflow file. */
+  workflowId?: string
+  /** Raw `format: 1` YAML text. */
+  text: string
+  /** Approve the saved revision immediately when parsing succeeds without format errors. */
+  approve?: boolean
+}
+
+export interface WorkflowSaveResult {
+  entry: WireWorkflowEntry
+  text: string
+  problems: WorkflowProblem[]
+}
+
 // Tasks.
 
 export type TaskStatus = 'running' | 'done' | 'dropped' | 'cancelled'
@@ -247,6 +299,8 @@ export type PickedBy =
   | { kind: 'first' } // New session's tray or the suggestion card
   | { kind: 'task_pin' }
   | { kind: 'workflow_pin' }
+  | { kind: 'default_session' } // Host default setting: follow the starting session
+  | { kind: 'default_pinned' } // Host default setting: pinned agent and model
   | { kind: 'agent'; stepId: string; roundId: string; agentId: AgentId } // the step that handed off
   | { kind: 'previous'; roundId: string } // a step sent back keeps its person
   | { kind: 'person' } // a person's step
@@ -325,6 +379,12 @@ export interface RoundView {
   pickedBy: PickedBy
   reason: string | null // why the picking agent chose it
   sessionId: string | null
+  /** 该轮次运行所在的远端主机 ID；本机步骤省略或为 null。 */
+  hostId?: string | null
+  /** 该轮次运行所在的远端主机名称；本机步骤省略或为 null。 */
+  hostName?: string | null
+  /** 该轮次在远端主机上的工作项目路径；本机步骤省略或为 null。 */
+  projectPath?: string | null
   /** The branch it works on: the task's, or a parallel branch's; null outside Git. */
   branch: string | null
   queuedAt: number
@@ -355,6 +415,8 @@ export type BlockedReason =
   | { kind: 'no_agent' } // no agent Auto may pick
   | { kind: 'no_picker' } // no agent handed off to it, so it needs a pin
   | { kind: 'picking'; roundId: string } // waits for that round's agent to pick
+  | { kind: 'host_offline'; host: string; hostId: string | null } // 目标远端主机当前离线
+  | { kind: 'host_unknown'; host: string } // 目标远端主机未找到或未配对
 
 /** A step waiting to start: at a join, for a pick, or blocked. */
 export interface WaitingView {
@@ -369,7 +431,15 @@ export interface WaitingView {
 export type TaskNeed =
   | { kind: 'person'; stepId: string; roundId: string }
   | { kind: 'review'; stepId: string; roundId: string }
-  | { kind: 'asking'; stepId: string; roundId: string; sessionId: string }
+  | {
+      kind: 'asking'
+      stepId: string
+      roundId: string
+      sessionId: string
+      hostId?: string | null
+      hostName?: string | null
+      projectPath?: string | null
+    }
   | { kind: 'blocked'; stepId: string; reason: BlockedReason }
   | { kind: 'stuck'; stepId: string; roundId: string; reason: StuckReason; detail: string | null }
   | { kind: 'end_merge'; stepId: string; conflicts: string[]; error: string | null }
@@ -397,6 +467,12 @@ export interface TaskStepSummary {
   /** The agent of its latest round; null before one, or on a person's step. */
   agentId: AgentId | null
   sessionId: string | null
+  /** 最新轮次所在的远端主机 ID；本机步骤省略或为 null。 */
+  hostId?: string | null
+  /** 最新轮次所在的远端主机名；本机步骤省略或为 null。 */
+  hostName?: string | null
+  /** 最新轮次在远端主机上的工作项目路径；本机步骤省略或为 null。 */
+  projectPath?: string | null
   startedAt: number | null
   endedAt: number | null
 }
@@ -451,6 +527,8 @@ export interface TaskView extends TaskSummary {
   needs: TaskNeed[]
   /** The session whose agent suggested it, when it came from a suggestion card. */
   from: { sessionId: string } | null
+  /** Task-level permission policy applied across steps; absent from an older host. */
+  permission?: TaskPermissionPolicy | null
   /** What it delivered so far; absent from an older host. */
   deliverables?: TaskDeliverable[]
 }
@@ -460,15 +538,26 @@ export interface TaskStart {
   workflowId: string
   text: string
   title?: string
-  pace: Pace
+  /** Optional legacy pace hint; defaults to balanced while agents pick models from the prompt. */
+  pace?: Pace
   paceReason?: string
   /** The first step's agent and its option values, as New session's tray chose them. */
   agentId: AgentId
+  /** When true, the host picks the first step's agent automatically from the allowed Auto pool. */
+  autoAgent?: boolean
   options: Record<string, string | boolean>
+  /**
+   * Explicit task-level permission mode override, or `'inherit'` to inherit the originating
+   * session's effective permission mode. When omitted, tasks started from a session inherit that
+   * session's effective mode while tasks from New session use any mode in `options` or defaults.
+   */
+  permissionMode?: WorkflowPermissionMode | 'inherit'
   /** Who does steps for this task only, by step id. */
   pins?: Record<string, StepPick>
   /** The task's worktree in a Git repository: the ref to cut from and its branch's name. */
   worktree?: { base: string; branch?: string; repositories?: string[] }
+  /** Optional BCP 47 UI language tag of the client starting the task, for auto-generated titles. */
+  language?: string
 }
 
 // Suggestions: the cards an agent's suggest_workflow and create_workflow show in its session.
@@ -699,6 +788,8 @@ const PICKED_KINDS: ReadonlySet<string> = new Set([
   'first',
   'task_pin',
   'workflow_pin',
+  'default_session',
+  'default_pinned',
   'agent',
   'previous',
   'person',
@@ -714,9 +805,28 @@ export function isPickedBy(value: unknown): value is PickedBy {
   return typeof kind === 'string' && PICKED_KINDS.has(kind)
 }
 
+/** 判断主机引用是否指向本机（空值或 local/self/this 别名）。 */
+export function isLocalHostAlias(value: string | null | undefined): boolean {
+  if (value === undefined || value === null) return true
+  const normalized = value.trim().toLowerCase()
+  return (
+    normalized === '' || normalized === 'local' || normalized === 'self' || normalized === 'this'
+  )
+}
+
 export function isStepPick(value: unknown): value is StepPick {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const pick = value as Record<string, unknown>
   const name = (v: unknown): boolean => v === null || (typeof v === 'string' && v.length <= 200)
-  return isAgentId(pick.agentId) && name(pick.model) && name(pick.effort)
+  const optionalText = (v: unknown, max: number): boolean =>
+    v === undefined ||
+    v === null ||
+    (typeof v === 'string' && v.trim().length > 0 && v.length <= max)
+  return (
+    isAgentId(pick.agentId) &&
+    name(pick.model) &&
+    name(pick.effort) &&
+    optionalText(pick.host, STEP_HOST_CHARS) &&
+    optionalText(pick.project, STEP_PROJECT_CHARS)
+  )
 }

@@ -8,7 +8,14 @@ import type { DirectAddress } from './remote/protocol'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
 import { BUILTIN_THEME_ID } from './themes'
 import type { AgentId, HarnessId } from './thread'
-import { DEFAULT_WORKING_STEPS, type WorkingStepLimit } from './workflow'
+import {
+  DEFAULT_WORKING_STEPS,
+  DEFAULT_WORKFLOW_STEP_AGENT,
+  type WorkingStepLimit,
+  type WorkflowDefaultStepAgent,
+} from './workflow'
+
+export { DEFAULT_WORKFLOW_STEP_AGENT, type WorkflowDefaultStepAgent }
 
 /** Whether a host's first start has run, so it runs once. */
 export interface InitialSetup {
@@ -65,6 +72,13 @@ export type ThoughtExpandMode = (typeof THOUGHT_EXPAND_MODES)[number]
 export type LightModel =
   { mode: 'small' } | { mode: 'session' } | { mode: 'pinned'; agentId: AgentId; model: string }
 
+/**
+ * The model Kettu asks when translating thinking summaries. `follow`: use the general lightweight
+ * task model setting; `pinned`: override thinking translation with one dedicated agent and model.
+ */
+export type ThinkingTranslationModel =
+  { mode: 'follow' } | { mode: 'pinned'; agentId: AgentId; model: string }
+
 /** A pinned model's id at most, in characters. */
 export const LIGHT_MODEL_CHARS = 200
 
@@ -91,6 +105,7 @@ export interface SettingsFile {
     continueAfterLimit: boolean // a session carries on when the window that stopped it resets
     agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
     lightModel: LightModel // replaced whole
+    thinkingTranslationModel: ThinkingTranslationModel // replaced whole
   }
   thread: {
     outlineSummaries: boolean // a small model titles the outline's messages
@@ -103,6 +118,7 @@ export interface SettingsFile {
     openLinksIn: OpenLinksIn // where a click on a link in a reply opens it
     // By site: its registrable domain, or the whole host when that is the domain. Replaced whole.
     alwaysOpenIn: Record<string, LinkDestination>
+    webLinkPreviews: boolean // automatically fetch Open Graph previews for public web links in replies
   }
   appearance: {
     theme: 'system' | 'light' | 'dark' // the color mode, which picks a theme's variant
@@ -111,6 +127,8 @@ export interface SettingsFile {
     textSize: 'small' | 'default' | 'large' // the composer: 14, 15 or 16 px; thread prose a pixel less
     codeSize: CodeSize // step for code blocks, inline code, the editor and diffs (-1, 0 or +1 px)
     conversationWidth: ConversationWidth // default column width preset for the thread and composer
+    codeBlockWrap: boolean // wrap long lines in markdown code blocks by default
+    codeBlockExpand: boolean // show long markdown code blocks expanded instead of auto-collapsing
     reduceMotion: 'system' | 'always'
     zoom: ZoomLevel // Chromium's page zoom of the whole window
     sidebarHover: boolean // pointing at the toggle of a collapsed sidebar shows it over the page
@@ -156,6 +174,7 @@ export interface SettingsFile {
     shellPath?: string // picked in a native dialog; the platform default when absent
     fontSize: 12 | 13 | 14
     fontFamily?: string // an installed face tried before the theme's code font
+    ctrlCopyPaste: boolean // Windows and Linux: Ctrl+C copies a selection and Ctrl+V pastes
   }
   // worktreeRoot: where sessions' worktrees go; null puts them beside each project.
   // autoFixMaxFailures: default consecutive AutoFix failure threshold before circuit-breaking.
@@ -167,8 +186,11 @@ export interface SettingsFile {
   startModes: Partial<Record<AgentId, string>>
   // When idle Claude Code sessions let their agent go; outOfView and inView in minutes.
   idleSessions: IdleSessionsSettings
-  // How many workflow step sessions work at once across every task.
-  workflow: { maxWorkingSteps: WorkingStepLimit }
+  // Host-level workflow limits and default agent strategy for unpinned steps.
+  workflow: {
+    maxWorkingSteps: WorkingStepLimit
+    defaultStepAgent: WorkflowDefaultStepAgent // replaced whole
+  }
   // How far a session's agent may go starting sessions through Kettu's session tools.
   startedSessions: StartedSessionLimits
   // Host-wide Bot concurrency cap and agent handoff toggle.
@@ -182,8 +204,7 @@ export interface SettingsFile {
     fromComputer: boolean // read the agents' own logs
     sidebar: 'today' | 'cost' | 'limit' | 'off' // what the sidebar's Usage row shows at its end
     limits: 'used' | 'left' // plan limits as the share used or the share left
-    // Antigravity agents opted out of low-frequency `agy -p /usage` plan-limit polling.
-    antigravityLimitsOff: AgentId[]
+    tokenUnit: TokenUnit // how compact token and usage counts are abbreviated
   }
   remote: {
     enabled: boolean // paired devices may connect to this computer; keeps Kettu in the background
@@ -191,13 +212,16 @@ export interface SettingsFile {
     // Held on while remote access is on and no relay can carry connections, when devices have no
     // other way.
     direct: DirectSettings
-    terminal: boolean // devices may use this computer's terminals, which run any command
+    // 保留旧字段以兼容既有配置文件与旧版客户端握手，已配对设备默认始终允许使用终端
+    terminal: boolean
     // Whether the official Kettu relay is enabled while signed in to a Kettu account.
     relay: boolean
     // Host-selected official relay region ids; null picks automatically by measured latency.
     relayRegions: string[] | null
     // Client-side preferred relay node for connecting to remote hosts ('auto', 'official:<id>', or 'own:<origin>').
     relayPreference: string
+    // Client-side toggle: automatically update connected SSH host daemons when Kettu Desktop updates.
+    autoUpdateSshDaemons: boolean
     // Whether the owner's own relay is enabled alongside or instead of the Kettu relay.
     ownRelayEnabled: boolean
     // The owner's own relay, kept while turned off; its access key is kept apart, like the host's
@@ -205,8 +229,10 @@ export interface SettingsFile {
     ownRelay: OwnRelaySettings | null
     // Devices of the same Kettu account find this computer on the official relay and ask to be added.
     discoverable: boolean
+    // Whether this desktop computer blocks idle system sleep while remote access is on.
+    preventSleep: RemotePreventSleep
   }
-  // Agents using this computer's desktop apps; paired devices can read it, only this computer changes it.
+  // 本机桌面应用控制设置；本机窗口与已配对主人设备均可读写（系统级权限授权仍在本机完成）
   computerUse: ComputerUseSettings
   // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
   // the self-hosted mode, in which no process of this computer reaches them.
@@ -218,6 +244,14 @@ export interface SettingsFile {
 export type RelayChoice = 'kettu' | 'own' | 'off'
 
 export const RELAY_CHOICES: readonly RelayChoice[] = ['kettu', 'own', 'off']
+
+/** When this desktop computer prevents idle system sleep while remote access is enabled. */
+export const REMOTE_PREVENT_SLEEP_MODES = ['off', 'ac', 'always'] as const
+export type RemotePreventSleep = (typeof REMOTE_PREVENT_SLEEP_MODES)[number]
+
+export function isRemotePreventSleep(value: unknown): value is RemotePreventSleep {
+  return (REMOTE_PREVENT_SLEEP_MODES as readonly unknown[]).includes(value)
+}
 
 /** A relay the owner runs: its origin, and the pin of its certificate when it is at an address. */
 export interface OwnRelaySettings {
@@ -389,13 +423,35 @@ export function isConversationWidth(value: unknown): value is ConversationWidth 
   return (CONVERSATION_WIDTHS as readonly unknown[]).includes(value)
 }
 
+/** How compact token and usage counts are abbreviated: follow the interface language or always K / M / B. */
+export const TOKEN_UNITS = ['locale', 'kmb'] as const
+export type TokenUnit = (typeof TOKEN_UNITS)[number]
+
+export function isTokenUnit(value: unknown): value is TokenUnit {
+  return (TOKEN_UNITS as readonly unknown[]).includes(value)
+}
+
 /** Chrome's page zoom steps from 80% to 150%. */
 export const ZOOM_LEVELS = [0.8, 0.9, 1, 1.1, 1.25, 1.5] as const
 export type ZoomLevel = (typeof ZOOM_LEVELS)[number]
 export type ZoomStep = -1 | 0 | 1
 
 export type ProxySettings =
-  { mode: 'environment' } | { mode: 'custom'; url: string; noProxy: string }
+  | { mode: 'environment' }
+  | {
+      mode: 'custom'
+      url: string
+      noProxy: string
+      /** Opt-in: apply this custom proxy and its bypass list to Kettu's built-in browser. */
+      applyToBrowser?: boolean
+    }
+
+/** Whether a proxy setting routes Kettu's built-in browser through the custom proxy. */
+export function appliesCustomProxyToBrowser(
+  proxy: ProxySettings,
+): proxy is Extract<ProxySettings, { mode: 'custom' }> & { applyToBrowser: true } {
+  return proxy.mode === 'custom' && proxy.applyToBrowser === true
+}
 
 export const DEFAULT_SETTINGS: SettingsFile = {
   version: 1,
@@ -419,17 +475,19 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     continueAfterLimit: true,
     agentPasswords: false,
     lightModel: { mode: 'small' },
+    thinkingTranslationModel: { mode: 'follow' },
   },
   thread: {
     outlineSummaries: true,
     promptCacheDropNotice: false,
     guidedQuestions: false,
-    autoExpandTools: 'failed',
+    autoExpandTools: 'none',
     autoExpandDepth: 'details',
     thoughtExpand: 'collapsed',
     confirmLinks: true,
     openLinksIn: 'browser',
     alwaysOpenIn: {},
+    webLinkPreviews: true,
   },
   appearance: {
     theme: 'system',
@@ -438,6 +496,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     textSize: 'default',
     codeSize: 'default',
     conversationWidth: 'standard',
+    codeBlockWrap: false,
+    codeBlockExpand: false,
     reduceMotion: 'system',
     zoom: 1.1,
     sidebarHover: true,
@@ -462,30 +522,35 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   addedAgents: [],
   disabledAgents: [],
   proxy: { mode: 'environment' },
-  terminal: { fontSize: 13 },
+  terminal: { fontSize: 13, ctrlCopyPaste: false },
   git: { backgroundFetch: false, worktreeRoot: null, autoFixMaxFailures: AUTOFIX_MAX_FAILURES },
   mcp: { kettu: { off: [] } },
   marketplace: { mcp: [], skills: [] },
   startModes: {},
   idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null },
-  workflow: { maxWorkingSteps: DEFAULT_WORKING_STEPS },
+  workflow: {
+    maxWorkingSteps: DEFAULT_WORKING_STEPS,
+    defaultStepAgent: DEFAULT_WORKFLOW_STEP_AGENT,
+  },
   startedSessions: { ...DEFAULT_STARTED_LIMITS },
   bots: { ...DEFAULT_BOT_GLOBAL_SETTINGS },
   updates: { automatic: 'download', source: 'auto' },
   privacy: { hideAccount: false },
   diagnostics: { verboseUntil: null },
-  usage: { fromComputer: false, sidebar: 'today', limits: 'used', antigravityLimitsOff: [] },
+  usage: { fromComputer: false, sidebar: 'today', limits: 'used', tokenUnit: 'locale' },
   remote: {
     enabled: false,
     name: null,
     direct: { enabled: true, web: false, port: null, addresses: [] },
-    terminal: false,
+    terminal: true,
     relay: true,
     relayRegions: null,
     relayPreference: 'auto',
+    autoUpdateSshDaemons: false,
     ownRelayEnabled: false,
     ownRelay: null,
     discoverable: true,
+    preventSleep: 'off',
   },
   computerUse: { enabled: false, allowedApps: [], pauseOnUse: true, stopShortcut: '' },
   cloud: { enabled: true },
@@ -551,6 +616,7 @@ export interface SettingsPatch {
     shellPath?: null
     fontSize?: SettingsFile['terminal']['fontSize']
     fontFamily?: string | null // null goes back to the theme's code font
+    ctrlCopyPaste?: boolean
   }
   git?: Partial<SettingsFile['git']>
   mcp?: { kettu: { off: AgentId[] } } // the list is replaced whole
@@ -587,9 +653,12 @@ export interface SettingsPatch {
     relayRegions?: string[] | null
     // Client-side preferred relay node ('auto', 'official:<id>', or 'own:<origin>').
     relayPreference?: string
+    // Client-side toggle: automatically update connected SSH host daemons with Kettu Desktop.
+    autoUpdateSshDaemons?: boolean
     // Enables or disables the saved own relay without touching the official relay toggle.
     ownRelayEnabled?: boolean
     discoverable?: boolean
+    preventSleep?: RemotePreventSleep
   }
 }
 
@@ -609,12 +678,13 @@ export interface HostSettings {
   workflow: SettingsFile['workflow']
   startedSessions: SettingsFile['startedSessions']
   bots?: BotGlobalSettings
-  usage: { fromComputer: boolean; antigravityLimitsOff?: AgentId[] }
+  usage: { fromComputer: boolean }
   sessionTitles: boolean // write a title for a session its agent leaves untitled
   promptSuggestions: boolean // ask the agent for a guess at the next message after each turn
   continueAfterLimit: boolean // carry a session on when the window that stopped it resets
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
   lightModel: LightModel // which model Kettu's own requests ask
+  thinkingTranslationModel?: ThinkingTranslationModel // optional dedicated model override for thinking translations
   defaultAgent: AgentId | null // the agent new sessions start with, which answers artifacts' questions
   computerUse: ComputerUseSettings
   // Kettu's download service may be asked, as for the harness compatibility manifest: off in

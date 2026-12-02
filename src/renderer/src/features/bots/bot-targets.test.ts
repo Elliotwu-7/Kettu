@@ -38,6 +38,7 @@ const mockBotsState = {
   loaded: true,
   error: null,
   refreshTargets: vi.fn(async () => []),
+  checkFolder: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
   remove: vi.fn(),
@@ -85,11 +86,19 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('@renderer/lib/host', () => ({
   host: vi.fn(async () => []),
+  hostAt: vi.fn(async () => []),
+  attachmentHost: () => null,
+  artifactHost: () => null,
+  learnAttachmentHost: () => {},
   errorMessage: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }))
 
 vi.mock('@renderer/stores/bots', () => ({
-  useBotsStore: (selector: (s: typeof mockBotsState) => unknown) => selector(mockBotsState),
+  useBotsStore: Object.assign(
+    (selector: (s: typeof mockBotsState) => unknown) => selector(mockBotsState),
+    { getState: () => mockBotsState },
+  ),
+  sortedBots: () => [],
   requestsOfBot: () => [],
   isBotBoundToChannel: () => false,
   countBotHistoricalSessions: () => 0,
@@ -110,8 +119,9 @@ vi.mock('@renderer/stores/sessions', () => ({
 }))
 
 vi.mock('@renderer/stores/view', () => ({
-  useViewStore: (selector: (s: { sidebarCollapsed: boolean }) => unknown) =>
-    selector({ sidebarCollapsed: false }),
+  useViewStore: (selector: (s: { sidebarCollapsed: boolean; main: { kind: string } }) => unknown) =>
+    selector({ sidebarCollapsed: false, main: { kind: 'bot' } }),
+  shownSidePane: () => null,
   toggleSidebar: vi.fn(),
   openBot: vi.fn(),
   openBotEditor: vi.fn(),
@@ -119,6 +129,8 @@ vi.mock('@renderer/stores/view', () => ({
   openNewSession: vi.fn(),
   openRoutine: vi.fn(),
   openSession: vi.fn(),
+  openArtifact: vi.fn(),
+  openArtifactTab: vi.fn(),
 }))
 
 vi.mock('@renderer/features/marketplace/plugin-hooks', () => ({
@@ -199,6 +211,7 @@ function makeBotView(overrides: Partial<BotView> = {}): BotView {
     updatedAt: 1,
     roleMarkdown: '',
     status: 'idle',
+    unread: false,
     activeCount: 0,
     needsYouCount: 0,
     pendingHostCount: 0,
@@ -496,5 +509,74 @@ describe('Bot explicit computer+project isolation UI surfaces', () => {
     expect(editHtml).toContain(enBots.editor.dangerTitle)
     expect(editHtml).toContain(enBots.saveChanges)
     expect(editHtml).not.toContain(enBots.editor.examplesTitle)
+  })
+
+  it('renders extra authorized folders in BotEditorPage, BotProjectsChip pill summary, and BotWorkPanel (#3472)', () => {
+    const botWithExtra = makeBotView({
+      id: 'bot-extra-ui-1',
+      authorizedHosts: [
+        {
+          hostId: null,
+          hostName: 'MacBook Pro',
+          projectMode: 'selected_projects',
+          projects: [{ path: '/Users/dev/app', name: 'app' }],
+          extraFolders: [{ path: '/Users/dev/Documents/notes', name: 'notes', access: 'read' }],
+        },
+        {
+          hostId: 'host-linux',
+          hostName: 'Linux Build Box',
+          projectMode: 'selected_projects',
+          projects: [],
+          extraFolders: [{ path: '/data/logs', name: 'logs', access: 'write' }],
+        },
+      ],
+    })
+    mockBotsState.byId = { [botWithExtra.id]: botWithExtra }
+
+    // BotEditorPage renders per-host Extra authorized folders subsection with local picker & remote path input.
+    const editorHtml = renderToStaticMarkup(
+      createElement(BotEditorPage, { botId: botWithExtra.id }),
+    )
+    expect(editorHtml).toContain(enBots.editor.extraFoldersTitle)
+    expect(editorHtml).toContain(enBots.editor.extraFoldersChooseLocal)
+    expect(editorHtml).toContain(enBots.editor.extraFoldersVerifyAdd.replaceAll('&', '&amp;'))
+    expect(editorHtml).toContain('/Users/dev/Documents/notes')
+    expect(editorHtml).toContain('/data/logs')
+    expect(editorHtml).toContain(enBots.editor.extraFoldersAccessRead)
+    expect(editorHtml).toContain(enBots.editor.extraFoldersAccessWrite.replaceAll('&', '&amp;'))
+
+    // BotProjectsChip pill summarizes computers, projects, and extra folders together.
+    const chipBothHtml = renderToStaticMarkup(createElement(BotProjectsChip, { bot: botWithExtra }))
+    expect(chipBothHtml).toContain('2 computers · 1 projects · 2 folders')
+
+    // Host with only extra folders (0 sidebar projects) displays folder-only summary.
+    const foldersOnlyBot = makeBotView({
+      id: 'bot-extra-ui-2',
+      authorizedHosts: [
+        {
+          hostId: null,
+          projectMode: 'selected_projects',
+          projects: [],
+          extraFolders: [{ path: '/Users/dev/Documents/notes', name: 'notes', access: 'read' }],
+        },
+      ],
+    })
+    const chipFoldersOnlyHtml = renderToStaticMarkup(
+      createElement(BotProjectsChip, { bot: foldersOnlyBot }),
+    )
+    expect(chipFoldersOnlyHtml).toContain('1 computer · 1 folders')
+
+    // BotWorkPanel displays extra folders under authorized computers alongside projects.
+    const workHtml = renderToStaticMarkup(
+      createElement(BotWorkPanel, {
+        bot: botWithExtra,
+        targets: [LOCAL_HOST, REMOTE_HOST],
+        tab: 'work',
+      }),
+    )
+    expect(workHtml).toContain('MacBook Pro')
+    expect(workHtml).toContain('Linux Build Box')
+    expect(workHtml).toContain('notes')
+    expect(workHtml).toContain('logs')
   })
 })

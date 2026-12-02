@@ -81,6 +81,7 @@ describe('the servers a session attaches with', () => {
       'remember',
       'update_memory',
       'forget_memory',
+      'list_targets',
       'list_agents',
       'list_sessions',
       'get_session',
@@ -89,6 +90,7 @@ describe('the servers a session attaches with', () => {
       'start_session',
       'read_session_history',
       'send_message',
+      'stop_session',
       'list_workflows',
       'suggest_workflow',
       'create_workflow',
@@ -128,6 +130,11 @@ describe('the servers a session attaches with', () => {
       'delete_bot',
       // Declarative inline GenUI cards are pure safe UI and never execute arbitrary code.
       'render_ui',
+      // Managed SSH tools gate access and commands through Kettu's own approval cards.
+      'ssh_list_servers',
+      'ssh_request_access',
+      'ssh_read_file',
+      'ssh_exec',
       'read_kettu_guide',
       // It only searches the descriptions of the tools behind the gateway.
       'find_tools',
@@ -860,5 +867,184 @@ describe('per-grant built-in plan and hidden-marker suggestions (#3185)', () => 
     expect(offGuide).not.toContain(PLAN_PROMPT)
     expect(offGuide).not.toContain(SUGGEST_PROMPT)
     expect(offGuide).not.toContain(SUGGEST_MARKER_PROMPT)
+  })
+})
+
+describe('structuredContent text fallback through call_kettu_tool', () => {
+  it('appends serialized structuredContent text when a gated server returns empty content', async () => {
+    const gatedTool: Tool = {
+      name: 'lookup_item',
+      description: 'Looks up an item.',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+    }
+    const serverRecord = {
+      id: 'srv-1',
+      name: 'ext',
+      title: 'External',
+      on: true,
+      agents: 'all' as const,
+      spec: {
+        type: 'http' as const,
+        url: 'http://127.0.0.1:9999',
+        transport: 'streamable-http' as const,
+        headers: [],
+      },
+    }
+    const deps = {
+      log: () => {},
+      plan: {},
+      sessions: {},
+      libraryServer: (id: string) => (id === 'srv-1' ? serverRecord : undefined),
+      router: {
+        handle: () => {},
+        upgrade: () => {},
+        upgradeEmpty: () => {},
+        forget: () => {},
+        tools: async () => [gatedTool],
+        call: async (_server: unknown, _caller: unknown, _name: string, args: { id?: string }) =>
+          args.id === 'empty'
+            ? { content: [], structuredContent: { id: 'item-99', status: 'ok' } }
+            : {
+                content: [{ type: 'text', text: 'already has text' }],
+                structuredContent: { id: 'item-100', status: 'ok' },
+              },
+      },
+    } as unknown as ArtifactServiceDeps
+    const service = new ArtifactService(deps)
+    services.push(service)
+    await service.start()
+
+    const [server] = service.servers('s1', '/repo', true, false, true)
+    service.routerAccess('s1', '/repo', null)!.gate(['srv-1'])
+    if (!server || server.type !== 'http') throw new Error('Expected HTTP server')
+    const call = async (args: Record<string, unknown>) => {
+      const response = await fetch(server.url, {
+        method: 'POST',
+        headers: {
+          ...Object.fromEntries(server.headers.map((header) => [header.name, header.value])),
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: GATEWAY_TOOL, arguments: args },
+        }),
+      })
+      return ((await response.json()) as { result: CallToolResult }).result
+    }
+
+    const fallback = await call({ server: 'ext', tool: 'lookup_item', arguments: { id: 'empty' } })
+    expect(fallback.isError).toBeUndefined()
+    expect(texts(fallback)).toBe('{"id":"item-99","status":"ok"}')
+    expect(fallback.structuredContent).toEqual({ id: 'item-99', status: 'ok' })
+
+    const preserved = await call({ server: 'ext', tool: 'lookup_item', arguments: { id: 'text' } })
+    expect(preserved.isError).toBeUndefined()
+    expect(texts(preserved)).toBe('already has text')
+    expect(preserved.structuredContent).toEqual({ id: 'item-100', status: 'ok' })
+  })
+})
+
+describe('MCP tool exposure by session role', () => {
+  it('crops SESSION_TOOLS and BOT_TOOLS cleanly for normal, bot_main, and derived child sessions', async () => {
+    const infoById: Record<string, { origin: 'user' | 'bot_main' | 'bot_work'; startedBy: string | null }> = {
+      'user-top': { origin: 'user', startedBy: null },
+      'bot-main': { origin: 'bot_main', startedBy: null },
+      'derived-child': { origin: 'user', startedBy: 'user-top' },
+    }
+    const deps = {
+      log: () => {},
+      appVersion: '0.0.0-test',
+      store: { list: async () => [] },
+      types: { list: async () => [], get: async () => null },
+      templates: { list: () => [] },
+      sessionTitle: () => 'Session',
+      runningTurn: () => false,
+      sessionOf: () => null,
+      subagentCall: () => false,
+      plan: { set: async () => {} },
+      report: { add: async () => ({ id: 'r1' }) },
+      sessions: {
+        info: (id: string) => {
+          const role = infoById[id]
+          if (!role) return null
+          return {
+            id,
+            title: id,
+            agentId: 'claude-code',
+            projectPath: '/repo',
+            status: 'ready',
+            updatedAt: 1,
+            parentId: null,
+            startedBy: role.startedBy,
+            archived: false,
+            origin: role.origin,
+          }
+        },
+      },
+      bots: {
+        call: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+      },
+    } as unknown as ArtifactServiceDeps
+
+    const service = new ArtifactService(deps)
+    services.push(service)
+    await service.start()
+
+    const listAndCall = async (sessionId: string) => {
+      const [server] = service.servers(sessionId, '/repo', false)
+      if (!server || server.type !== 'http') throw new Error('Expected HTTP server')
+      const post = async (method: string, params: Record<string, unknown> = {}) => {
+        const res = await fetch(server.url, {
+          method: 'POST',
+          headers: {
+            ...Object.fromEntries(server.headers.map((h) => [h.name, h.value])),
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        })
+        return (await res.json()) as { result: { tools?: Tool[] } & CallToolResult }
+      }
+      const listed = (await post('tools/list')).result.tools?.map((tool) => tool.name) ?? []
+      return { listed, call: (name: string) => post('tools/call', { name, arguments: {} }) }
+    }
+
+    // 普通顶层会话：完整 SESSION_TOOLS + 交接/管理类 BOT 工具，严禁 Bot 专属派活工具
+    const userTop = await listAndCall('user-top')
+    expect(userTop.listed).toContain('list_targets')
+    expect(userTop.listed).toContain('start_session')
+    expect(userTop.listed).toContain('handoff_to_bot')
+    expect(userTop.listed).toContain('list_bots')
+    expect(userTop.listed).not.toContain('dispatch_bot_session')
+    expect(userTop.listed).not.toContain('read_bot_work')
+    expect(userTop.listed).not.toContain('send_to_bot_session')
+    const denied = await userTop.call('dispatch_bot_session')
+    expect(denied.result.isError).toBe(true)
+    expect(denied.result.structuredContent).toMatchObject({ code: 'not_allowed' })
+
+    // Bot 主对话：完整统一 SESSION_TOOLS + read_bot_work/管理类 BOT 工具，不再双轨暴露旧 Bot 派活工具
+    const botMain = await listAndCall('bot-main')
+    expect(botMain.listed).toContain('list_targets')
+    expect(botMain.listed).toContain('start_session')
+    expect(botMain.listed).toContain('read_bot_work')
+    expect(botMain.listed).toContain('list_bots')
+    expect(botMain.listed).not.toContain('dispatch_bot_session')
+    expect(botMain.listed).not.toContain('handoff_to_bot')
+
+    // 派生子会话（叶子节点）：仅受控自管理会话工具，禁止再开子会话或调用任何 Bot 工具
+    const child = await listAndCall('derived-child')
+    expect(child.listed).toContain('get_session')
+    expect(child.listed).toContain('read_session_history')
+    expect(child.listed).toContain('rename_session')
+    expect(child.listed).toContain('archive_session')
+    expect(child.listed).not.toContain('list_targets')
+    expect(child.listed).not.toContain('start_session')
+    expect(child.listed).not.toContain('send_message')
+    expect(child.listed).not.toContain('stop_session')
+    expect(child.listed).not.toContain('list_bots')
+    expect(child.listed).not.toContain('handoff_to_bot')
   })
 })

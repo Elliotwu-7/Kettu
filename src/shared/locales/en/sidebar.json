@@ -16,11 +16,11 @@
     "searchField": "Search…",
     "projects": "Projects",
     "openProject": "Open project…",
-    "cloneProject": "Clone from GitHub, Gitee, or device…",
     "resize": "Resize sidebar",
     "openSidebar": "Open sidebar",
     "hidePage": "Hide from sidebar",
-    "customize": "Customize sidebar…"
+    "customize": "Customize sidebar…",
+    "cloneProject": "Clone from GitHub, Gitee, or device…"
   },
   "search": {
     "placeholder": "Search sessions, artifacts, routines and more",
@@ -28,6 +28,8 @@
     "scope": {
       "all": "All",
       "sessions": "Sessions",
+      "tasks": "Tasks",
+      "workflows": "Workflows",
       "conversations": "Conversations",
       "artifacts": "Artifacts",
       "routines": "Routines",
@@ -37,6 +39,8 @@
     "group": {
       "recent": "Recent",
       "session": "Sessions",
+      "task": "Tasks",
+      "workflow": "Workflows",
       "conversation": "In conversations",
       "artifact": "Artifacts",
       "routine": "Routines",
@@ -47,6 +51,7 @@
     "action": {
       "newSession": "New session",
       "newBot": "New Bot",
+      "newWorkflow": "New workflow",
       "openProject": "Open project…",
       "openOverview": "Open Overview",
       "openUsage": "Open Usage",
@@ -70,6 +75,8 @@
     "none": {
       "all": "Nothing here yet.",
       "sessions": "No sessions yet.",
+      "tasks": "No tasks yet.",
+      "workflows": "No workflows yet.",
       "conversations": "Search what was said in your sessions.",
       "artifacts": "No artifacts yet.",
       "routines": "No routines yet.",
@@ -90,12 +97,17 @@
     },
     "latest": {
       "sessions": "Latest sessions",
+      "tasks": "Latest tasks",
+      "workflows": "Workflows",
       "conversations": "Conversations",
       "artifacts": "Latest artifacts",
       "routines": "Latest routines",
       "projects": "Latest projects",
       "settings": "All settings"
     },
+    "workflowSteps_one": "{{count}} step",
+    "workflowSteps_other": "{{count}} steps",
+    "workflowPending": "Needs approval",
     "matches_one": "{{count}} message",
     "matches_other": "{{count}} messages",
     "indexing": "Indexing conversations ({{percent}}%). What is built can be searched.",
@@ -286,8 +298,6 @@
     "subSessions_other": "{{count}} sub-sessions",
     "rename": "Rename…",
     "renameTitle": "Rename session",
-    "aiGenerateTitle": "Generate title with AI",
-    "aiGeneratingTitle": "Generating title with AI…",
     "newSubSession": "New sub-session",
     "subagents": "Sub-agents",
     "delete": "Delete",
@@ -375,7 +385,9 @@
     "archivedSome": "Archived {{done}} of {{total}} sessions. {{error}}",
     "deleteCount": "Delete {{count}}…",
     "moreFor": "More for {{title}}",
-    "deleteKeepsAppCopy": "{{agent}} keeps its own copy, which Kettu can’t delete."
+    "deleteKeepsAppCopy": "{{agent}} keeps its own copy, which Kettu can’t delete.",
+    "aiGenerateTitle": "Generate title with AI",
+    "aiGeneratingTitle": "Generating title with AI…"
   },
   "export": {
     "menu": "Export conversation…",
@@ -466,6 +478,7 @@
     "waiting_one": "Waiting for you, {{count}} request",
     "waiting_other": "Waiting for you, {{count}} requests",
     "error": "Error",
+    "interrupted": "Interrupted by restart",
     "running": "Running",
     "starting": "Starting",
     "background": "Still running in background: {{work}}",
@@ -488,6 +501,8 @@
     "failed_other": "{{count}} sessions with errors",
     "running_one": "{{count}} session running",
     "running_other": "{{count}} sessions running",
+    "interrupted_one": "{{count}} interrupted session",
+    "interrupted_other": "{{count}} interrupted sessions",
     "starting_one": "{{count}} session starting",
     "starting_other": "{{count}} sessions starting",
     "unread_one": "{{count}} unread session",
@@ -499,6 +514,8 @@
       "failed_other": "{{count}} errors",
       "running_one": "{{count}} running",
       "running_other": "{{count}} running",
+      "interrupted_one": "{{count}} interrupted",
+      "interrupted_other": "{{count}} interrupted",
       "starting_one": "{{count}} starting",
       "starting_other": "{{count}} starting",
       "unread_one": "{{count}} unread",
@@ -550,19 +567,27 @@
   "activity": {
     "title": "Activity",
     "waiting": "Waiting for you",
+    "interrupted": "Interrupted",
     "running": "Running",
-    "completed": "Completed",
+    "completed": "Recently completed",
+    "dismissAll": "Dismiss all",
+    "continue": "Continue",
+    "continuing": "Continuing…",
+    "dismiss": "Dismiss",
+    "markAllRead": "Mark all read",
     "waitingCount_one": "{{count}} waiting for you",
     "waitingCount_other": "{{count}} waiting for you",
+    "interruptedCount_one": "{{count}} interrupted",
+    "interruptedCount_other": "{{count}} interrupted",
     "runningCount_one": "{{count}} running",
     "runningCount_other": "{{count}} running",
     "backgroundCount_one": "{{count}} in background",
     "backgroundCount_other": "{{count}} in background",
-    "completedCount_one": "{{count}} completed",
-    "completedCount_other": "{{count}} completed",
+    "completedCount_one": "{{count}} recently completed",
+    "completedCount_other": "{{count}} recently completed",
     "separator": " · ",
     "emptyTitle": "No active sessions",
-    "emptyBody": "Running, waiting, or completed sessions stay here until you open them.",
+    "emptyBody": "Sessions that are running, interrupted, waiting for you, or recently completed appear here.",
     "backToProjects": "Back to projects"
   },
   "hosts": {
@@ -741,6 +766,8 @@
     "notNow": "Not now",
     "kind": {
       "ios": "iPhone",
+      "android": "Android phone",
+      "harmonyos": "HarmonyOS phone",
       "web": "browser",
       "desktop": "other computer",
       "daemon": "other computer"

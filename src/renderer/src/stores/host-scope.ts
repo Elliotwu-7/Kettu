@@ -5,6 +5,7 @@
 
 import { createContext, useContext } from 'react'
 import { create, type StoreApi, type UseBoundStore } from 'zustand'
+import { useShallow } from 'zustand/react/shallow'
 import type { HostEvent } from '@shared/agent-host'
 import type { ComputerUseStatus } from '@shared/computer-use'
 import type { GitTools } from '@shared/git'
@@ -33,7 +34,7 @@ import {
   type SettingsFile,
   type SettingsPatch,
 } from '@shared/settings'
-import type { HarnessId } from '@shared/thread'
+import type { AgentId, HarnessId } from '@shared/thread'
 import type { UsageStatus } from '@shared/usage'
 import { copyPath } from '@renderer/lib/copy-path'
 import { host, hostAt, type HostRequest } from '@renderer/lib/host'
@@ -57,6 +58,7 @@ import { createMcpStore, useMcpStore, type McpStoreHook } from './mcp'
 import { useRemoteStore, type RemoteStore } from './remote'
 import { useSettingsStore, type SettingsStore } from './settings'
 import { createSharing, localSharing, type Sharing } from './sharing'
+import { receiveSshLeases, receiveSshVault } from './ssh-vault'
 import { useUsageStore } from './usage'
 import { useWebHostStore } from './web-host'
 
@@ -86,6 +88,8 @@ export interface ScopeApi {
   }
   /** Sets or clears a variable an agent of the host starts with; the value is never read back. */
   setAgentEnv: KettuApi['marketplace']['setAgentEnv']
+  /** Host-local Managed SSH Servers vault, shared credentials, import and audit log. */
+  sshVault: KettuApi['sshVault']
 }
 
 /** A store the host sections only read. */
@@ -179,6 +183,9 @@ export const LOCAL_SCOPE: HostScope = {
     },
     setAgentEnv: (agentId, variable, value) =>
       window.kettu.marketplace.setAgentEnv(agentId, variable, value),
+    get sshVault() {
+      return window.kettu.sshVault
+    },
   },
   useSettingsStore,
   useAgentsStore,
@@ -232,6 +239,43 @@ export function useHostCloudOff(hostId: string | null): boolean {
   return scope.useSettingsStore((s) => !s.settings.cloud.enabled)
 }
 
+/**
+ * Reads a host's currently cached settings without creating a new remote scope on demand.
+ * Returns `loaded: false` when a remote host's scope has not been initialized yet.
+ */
+export function cachedHostSettingsStateOf(hostId: string | null): {
+  settings: SettingsFile
+  loaded: boolean
+} {
+  if (hostId === null) {
+    const state = LOCAL_SCOPE.useSettingsStore.getState()
+    return { settings: state.settings, loaded: state.loaded }
+  }
+  const other = scopes.get(hostId)
+  if (!other) return { settings: DEFAULT_SETTINGS, loaded: false }
+  const state = other.scope.useSettingsStore.getState()
+  return { settings: state.settings, loaded: state.loaded }
+}
+
+/** Reactive read of a target host's configured `defaultAgent` and whether it is disabled. */
+export function useHostDefaultAgent(hostId: string | null): {
+  defaultAgent: AgentId | null
+  loaded: boolean
+  disabled: boolean
+} {
+  const scope = hostId === null ? LOCAL_SCOPE : hostScope(hostId)
+  return scope.useSettingsStore(
+    useShallow((s) => {
+      const defaultAgent = s.settings.general.defaultAgent
+      return {
+        defaultAgent,
+        loaded: s.loaded,
+        disabled: defaultAgent !== null && s.settings.disabledAgents.includes(defaultAgent),
+      }
+    }),
+  )
+}
+
 /** One of another host's events, for its scope, if Settings has shown it. */
 export function hostScopeEvent(hostId: string, event: HostEvent | HostAdminEvent): void {
   const other = scopes.get(hostId)
@@ -280,6 +324,9 @@ export function hostScopeEvent(hostId: string, event: HostEvent | HostAdminEvent
     case 'plugins.changed':
       marketPluginsChanged(other.scope.useMarketplaceStore)
       break
+    case 'ssh.leases':
+      receiveSshLeases(hostId, event.leases)
+      break
   }
 }
 
@@ -296,6 +343,8 @@ function adminEvent(other: OtherScope, event: HostAdminEvent): void {
     other.scope.sharing.useSharingStore.setState({ status: event.status })
   } else if (event.type === 'diagnostics.changed') {
     other.diagnostics.setState({ status: event.status })
+  } else if (event.type === 'sshVault.changed') {
+    receiveSshVault(other.scope.hostId, event.snapshot)
   }
   for (const listener of other.adminListeners) listener(event)
 }
@@ -591,6 +640,22 @@ function createScope(hostId: string): OtherScope {
       },
       setAgentEnv: (agentId, variable, value) =>
         admin('marketplace.setAgentEnv', { agentId, variable, value }),
+      sshVault: {
+        get: () => admin('sshVault.get'),
+        setEnabled: (enabled) => admin('sshVault.setEnabled', { enabled }),
+        upsertServer: (input) => admin('sshVault.upsertServer', { input }),
+        bulkUpdateServers: (ids, patch) => admin('sshVault.bulkUpdateServers', { ids, patch }),
+        deleteServers: (ids) => admin('sshVault.deleteServers', { ids }),
+        trustHostKeys: (entries) => admin('sshVault.trustHostKeys', { entries }),
+        upsertCredential: (input) => admin('sshVault.upsertCredential', { input }),
+        deleteCredential: (id) => admin('sshVault.deleteCredential', { id }),
+        discoverConfig: () => admin('sshVault.discoverConfig'),
+        importServers: (candidates, options) =>
+          admin('sshVault.importServers', { candidates, options }),
+        queryAudit: (query) => admin('sshVault.queryAudit', { query }),
+        exportAudit: () => admin('sshVault.exportAudit'),
+        onChanged: (listener) => listen('sshVault.changed', (event) => listener(event.snapshot)),
+      },
     },
     useSettingsStore: settings,
     useAgentsStore: createAgentsStore(request),

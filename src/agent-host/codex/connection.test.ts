@@ -2,7 +2,9 @@
 // each turn carries, streaming into the thread, approvals, steering, forks, hidden sessions,
 // limits and sign-in.
 
+import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentAccount } from '@shared/agent-host'
 import type { MarketServer } from '@shared/marketplace'
@@ -35,6 +37,7 @@ import {
 } from '../testing/fake-app-server'
 import { SIDE_INSTRUCTIONS } from '../side-chat'
 import { CodexConnection, userInputs } from './connection'
+import type { Model } from './protocol'
 import {
   isSubagentNotification,
   unwrapSubagentNotification,
@@ -376,7 +379,7 @@ describe('sessions', () => {
       sandbox: 'workspace-write',
       config: {
         projects: { '/project': { trust_level: 'untrusted' } },
-        features: { default_mode_request_user_input: true },
+        features: { default_mode_request_user_input: true, mcp_tool_list_changed: true },
         suppress_unstable_features_warning: true,
         thread_unload_delay_secs: 0,
         mcp_servers: {
@@ -471,7 +474,11 @@ describe('sessions', () => {
     }
     const memory = { text: 'Memory index.' }
     const memoryOff = {
-      features: { default_mode_request_user_input: true, memories: false },
+      features: {
+        default_mode_request_user_input: true,
+        mcp_tool_list_changed: true,
+        memories: false,
+      },
       memories: { use_memories: false, generate_memories: false },
     }
     const opened = await connection.newSession('/project', { mcpServers: [kettu], memory })
@@ -489,22 +496,24 @@ describe('sessions', () => {
     await connection.newSession('/project', { mcpServers: [kettu] })
     const without = server.sent('thread/start')[2] as { config: Record<string, unknown> }
     expect(without).toMatchObject({ developerInstructions: 'Plan first.' })
-    expect(without.config).toMatchObject({ features: { default_mode_request_user_input: true } })
+    expect(without.config).toMatchObject({
+      features: { default_mode_request_user_input: true, mcp_tool_list_changed: true },
+    })
     expect(without.config.features).not.toHaveProperty('memories')
     expect(without.config).not.toHaveProperty('memories')
     expect(connection.ownInstructions).toBe(true)
   })
 
-  it('turns on the question tool in Default mode without its warning on every thread', async () => {
+  it('turns on dynamic MCP tool refresh and default-mode questions without warnings on every thread', async () => {
     const { server, connection } = await connect()
     const opened = await connection.newSession('/project')
     await connection.resumeSession('thread-7', '/project', {})
     await connection.forkSession(opened.sessionId, '/project', {})
     for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
-      // The thread's own `features` table replaces the command line's, so the flag rides in it.
+      // The thread's own `features` table replaces the command line's, so the flags ride in it.
       expect(server.sent(method)[0]).toMatchObject({
         config: {
-          features: { default_mode_request_user_input: true },
+          features: { default_mode_request_user_input: true, mcp_tool_list_changed: true },
           suppress_unstable_features_warning: true,
         },
       })
@@ -2060,6 +2069,141 @@ describe("an MCP server's request", () => {
     ).toEqual({ action: 'decline', content: null, _meta: null })
     expect(t.requests).toHaveLength(1)
   })
+
+  it('exposes session and always persist options for MCP tool call approvals and forwards _meta (#3328)', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    let reply: PermissionAnswer = { optionId: 'allow_session' }
+    const t = threadTarget(() => reply)
+    connection.register('thread-1', t.target)
+
+    const mcpToolApproval = {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      serverName: 'kettu',
+      mode: 'form',
+      message: 'Allow the kettu MCP server to run tool "terminal_run"?',
+      requestedSchema: { type: 'object', properties: {} },
+      _meta: {
+        codex_approval_kind: 'mcp_tool_call',
+        persist: ['session', 'always'],
+        tool_name: 'terminal_run',
+        tool_title: 'Run in a terminal',
+      },
+    }
+
+    const first = server.request('mcpServer/elicitation/request', mcpToolApproval)
+    expect(await first.answer).toEqual({
+      action: 'accept',
+      content: {},
+      _meta: { persist: 'session' },
+    })
+    expect(t.requests[0]!.request.options.map((o) => [o.id, o.kind])).toEqual([
+      ['allow_once', 'allow_once'],
+      ['allow_session', 'allow_always'],
+      ['allow_always', 'allow_always'],
+      ['decline', 'reject_once'],
+      ['dismiss', 'reject_once'],
+    ])
+    expect(t.entry(`t:elicitation:${first.id}`)).toMatchObject({
+      title: 'kettu: terminal_run',
+      status: 'completed',
+    })
+
+    reply = { optionId: 'allow_always' }
+    expect(await server.request('mcpServer/elicitation/request', mcpToolApproval).answer).toEqual({
+      action: 'accept',
+      content: {},
+      _meta: { persist: 'always' },
+    })
+
+    reply = { optionId: 'dismiss' }
+    expect(await server.request('mcpServer/elicitation/request', mcpToolApproval).answer).toEqual({
+      action: 'cancel',
+      content: null,
+      _meta: { codex_approval_cancellation_reason: 'user' },
+    })
+
+    reply = 'cancelled'
+    expect(await server.request('mcpServer/elicitation/request', mcpToolApproval).answer).toEqual({
+      action: 'cancel',
+      content: null,
+      _meta: { codex_approval_cancellation_reason: 'interrupted' },
+    })
+  })
+
+  it('auto-approves MCP tool call approvals with session persistence in Full access while keeping interactive elicitations user-driven (#3328)', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    await connection.setConfigOption('thread-1', 'mode', 'agent-full-access')
+    let denyPlugin = false
+    const t = threadTarget(() => ({ values: { team: 'eng', notify: false } }))
+    const target = {
+      ...t.target,
+      hasPermissionPlugins: () => true,
+      checkPermissionPlugin: async () => (denyPlugin ? { optionId: 'decline' } : null),
+    }
+    connection.register('thread-1', target)
+
+    const mcpToolApproval = {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      serverName: 'kettu',
+      mode: 'form',
+      message: 'Allow kettu to run browser_click?',
+      requestedSchema: { type: 'object', properties: {} },
+      _meta: {
+        codex_approval_kind: 'mcp_tool_call',
+        persist: ['session', 'always'],
+        tool_name: 'browser_click',
+      },
+    }
+
+    const autoApproved = server.request('mcpServer/elicitation/request', mcpToolApproval)
+    expect(await autoApproved.answer).toEqual({
+      action: 'accept',
+      content: {},
+      _meta: { persist: 'session' },
+    })
+    expect(t.requests).toHaveLength(0)
+    expect(t.entry(`t:elicitation:${autoApproved.id}`)).toMatchObject({
+      title: 'kettu: browser_click',
+      status: 'completed',
+      permission: null,
+      permissionResult: { optionId: 'allow_session', kind: 'allow_always' },
+    })
+
+    // PLUG-7: a permission plugin denying the MCP tool approval overrides Full access auto-allow.
+    denyPlugin = true
+    expect(await server.request('mcpServer/elicitation/request', mcpToolApproval).answer).toEqual({
+      action: 'decline',
+      content: null,
+      _meta: null,
+    })
+    denyPlugin = false
+
+    // Real form elicitations and requests marked codex_requires_user_input still go to the user.
+    expect(await server.request('mcpServer/elicitation/request', form).answer).toEqual({
+      action: 'accept',
+      content: { team: 'eng', notify: false },
+      _meta: null,
+    })
+    expect(t.requests).toHaveLength(1)
+
+    const tUserInput = threadTarget(() => ({ optionId: 'allow_once' }))
+    connection.register('thread-1', tUserInput.target)
+    expect(
+      await server.request('mcpServer/elicitation/request', {
+        ...mcpToolApproval,
+        _meta: { ...mcpToolApproval._meta, codex_requires_user_input: true },
+      }).answer,
+    ).toEqual({
+      action: 'accept',
+      content: {},
+      _meta: null,
+    })
+    expect(tUserInput.requests).toHaveLength(1)
+  })
 })
 
 describe('forks', () => {
@@ -3558,5 +3702,240 @@ describe('inter-session notifications', () => {
     }))
     const listed = await connection.listSessions('/project', null)
     expect(listed.sessions[0]?.title).toBe('Worker update')
+  })
+
+  it('requests hidden models on model/list so hidden active models keep speed tiers and falls back on older servers', async () => {
+    const hiddenModel: Model = {
+      id: 'gpt-reserve',
+      model: 'gpt-reserve-slug',
+      displayName: 'gpt-reserve',
+      description: 'Hidden reserve model',
+      hidden: true,
+      supportedReasoningEfforts: [{ reasoningEffort: 'high', description: 'Deep' }],
+      defaultReasoningEffort: 'high',
+      serviceTiers: [
+        { id: 'priority', name: 'Fast', description: '2x speed' },
+        { id: 'ultrafast', name: 'Ultrafast', description: 'Fastest speed' },
+      ],
+      isDefault: false,
+    }
+    const { server, connection } = await connect()
+    server.on('model/list', (params) => ({
+      data: params.includeHidden ? [...FAKE_MODELS, hiddenModel] : FAKE_MODELS,
+      nextCursor: null,
+    }))
+    server.on('thread/start', () =>
+      threadResponse('thread-hidden-model', { model: 'gpt-reserve-slug', serviceTier: 'default' }),
+    )
+
+    const opened = await connection.newSession('/project')
+    expect(server.sent('model/list')[0]).toMatchObject({ includeHidden: true })
+    expect(
+      opened.config.find((o) => o.id === 'service-tier')?.choices?.map((c) => c.value),
+    ).toEqual(['default', 'priority', 'ultrafast'])
+    // Hidden models stay out of the picker choices except as the active selection.
+    expect(opened.config.find((o) => o.id === 'reasoning_effort')?.value).toBe('high')
+
+    // Older servers rejecting includeHidden with -32602 fall back to omitting it.
+    const older = await connect()
+    let calls = 0
+    older.server.on('model/list', (params) => {
+      calls++
+      if ('includeHidden' in params) {
+        throw new FakeRpcError(-32602, 'unknown field `includeHidden`')
+      }
+      return { data: FAKE_MODELS, nextCursor: null }
+    })
+    older.server.on('thread/start', () =>
+      threadResponse('thread-older-model', { model: 'gpt-6.1-sol', serviceTier: 'default' }),
+    )
+    const fallbackOpened = await older.connection.newSession('/project')
+    expect(calls).toBe(2)
+    expect(fallbackOpened.config.find((o) => o.id === 'fast-mode')?.value).toBe(false)
+  })
+
+  it('does not cache an empty model/list and republishes active session config on account/updated', async () => {
+    const { server, connection } = await connect()
+    let modelListCount = 0
+    const tierModel: Model = {
+      id: 'gpt-6.3-ultra',
+      displayName: 'gpt-6.3-ultra',
+      description: 'Multi-tier model',
+      supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: 'Balanced' }],
+      defaultReasoningEffort: 'medium',
+      serviceTiers: [
+        { id: 'priority', name: 'Fast', description: '2x speed' },
+        { id: 'ultrafast', name: 'Ultrafast', description: 'Fastest speed' },
+      ],
+      isDefault: true,
+    }
+    server.on('model/list', () => {
+      modelListCount++
+      // First call returns empty list (e.g. transient startup before catalog is ready).
+      if (modelListCount === 1) return { data: [], nextCursor: null }
+      // Second call returns model without speed tiers (e.g. free plan).
+      if (modelListCount === 2) {
+        return { data: [{ ...tierModel, serviceTiers: [] }], nextCursor: null }
+      }
+      // After account/updated, model advertises Fast + Ultrafast tiers.
+      return { data: [tierModel], nextCursor: null }
+    })
+    server.on('thread/start', () =>
+      threadResponse(`thread-acct-${modelListCount}`, {
+        model: tierModel.id,
+        serviceTier: 'default',
+      }),
+    )
+
+    // Empty first read is not cached, so opening a session queries again instead of sticking at [].
+    const first = await connection.newSession('/project')
+    expect(modelListCount).toBe(2)
+    expect(first.config.find((o) => o.id === 'service-tier')).toBeUndefined()
+
+    const t = threadTarget()
+    connection.register(first.sessionId, t.target)
+    // Simulate account change (e.g. upgrade/sign-in refresh); config updates with speed tiers.
+    server.notify('account/updated', {})
+    await until(() =>
+      t.thread().session.config.some((o) => o.id === 'service-tier' && o.type === 'select'),
+    )
+    expect(
+      t
+        .thread()
+        .session.config.find((o) => o.id === 'service-tier')
+        ?.choices?.map((c) => c.value),
+    ).toEqual(['default', 'priority', 'ultrafast'])
+  })
+
+  it('calibrates session context usage from the rollout for historical reasoning and unreported tool outputs (#3315)', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-codex-conn-ctx-'))
+    const rolloutFile = path.join(dir, 'rollout-test.jsonl')
+    try {
+      const { server, connection } = await connect()
+      const base = threadResponse('thread-ctx-1')
+      server.on('thread/start', () => ({
+        ...base,
+        thread: { ...base.thread, path: rolloutFile },
+      }))
+
+      // Rollout holds Turn 1's encrypted reasoning (8000 chars -> 1338 tokens) before Turn 2's user boundary,
+      // and reports last_token_usage without last_usage_includes_reasoning: true.
+      await writeFile(
+        rolloutFile,
+        [
+          JSON.stringify({
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: 'Turn 1' }],
+            },
+          }),
+          JSON.stringify({
+            type: 'response_item',
+            payload: { type: 'reasoning', summary: [], encrypted_content: 'a'.repeat(8_000) },
+          }),
+          JSON.stringify({
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: 'Done 1' }],
+            },
+          }),
+          JSON.stringify({
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: 'Turn 2' }],
+            },
+          }),
+          JSON.stringify({
+            type: 'response_item',
+            payload: {
+              type: 'custom_tool_call',
+              name: 'exec_command',
+              call_id: 'call_1',
+              input: '{"cmd":"ls"}',
+            },
+          }),
+          JSON.stringify({
+            type: 'event_msg',
+            payload: {
+              type: 'token_count',
+              info: {
+                model_context_window: 475_000,
+                total_token_usage: {
+                  input_tokens: 300_000,
+                  cached_input_tokens: 0,
+                  output_tokens: 2_000,
+                  reasoning_output_tokens: 500,
+                  total_tokens: 302_000,
+                },
+                last_token_usage: {
+                  input_tokens: 300_000,
+                  cached_input_tokens: 0,
+                  output_tokens: 2_000,
+                  reasoning_output_tokens: 500,
+                  total_tokens: 302_000,
+                },
+              },
+            },
+          }),
+        ].join('\n') + '\n',
+      )
+
+      const opened = await connection.newSession('/project')
+      const t = threadTarget()
+      connection.register(opened.sessionId, t.target)
+
+      server.notify('thread/tokenUsage/updated', {
+        threadId: opened.sessionId,
+        turnId: 'turn-2',
+        tokenUsage: {
+          total: usage(302_000, 300_000, 0, 2_000),
+          last: usage(302_000, 300_000, 0, 2_000),
+          modelContextWindow: 475_000,
+        },
+      })
+
+      // Calibrates to include Turn 1's historical encrypted reasoning (1338 tokens).
+      await until(() => t.thread().session.usage?.used === 302_000 + 1338)
+      expect(t.thread().session.usage).toMatchObject({ used: 303_338, size: 475_000 })
+
+      // Append a large tool result (120,000 bytes -> ceil((120000 + 6)/4) = 30002 tokens) and emit item/completed.
+      await appendFile(
+        rolloutFile,
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call_output',
+            call_id: 'call_1',
+            output: 'z'.repeat(120_000),
+          },
+        }) + '\n',
+      )
+      server.notify('item/completed', {
+        threadId: opened.sessionId,
+        turnId: 'turn-2',
+        item: {
+          type: 'commandExecution',
+          id: 'cmd-1',
+          command: 'ls',
+          cwd: '/project',
+          status: 'completed',
+          commandActions: [],
+          aggregatedOutput: 'z'.repeat(100),
+          exitCode: 0,
+        },
+      })
+
+      const expectedAfterTool = 302_000 + 1338 + Math.ceil((120_000 + 'call_1'.length) / 4)
+      await until(() => t.thread().session.usage?.used === expectedAfterTool)
+      expect(t.thread().session.usage).toMatchObject({ used: expectedAfterTool, size: 475_000 })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -236,6 +236,16 @@ async function harness(
     pullRequests?: Record<string, string[]>
     /** What each role suggests, by its reference. */
     roles?: Record<string, RoleHint>
+    /** Agent running a source session when a task starts from one. */
+    sourceAgent?: TaskEngineDeps['sourceAgent']
+    /** Inherited options provided for a source session and target agent. */
+    sourceOptions?: TaskEngineDeps['sourceOptions']
+    /** Inherited permission policy captured from a source session. */
+    sourcePermission?: TaskEngineDeps['sourcePermission']
+    /** Host-level default agent strategy for unpinned steps. */
+    defaultStepAgent?: TaskEngineDeps['defaultStepAgent']
+    optionsOf?: TaskEngineDeps['optionsOf']
+    pickOf?: TaskEngineDeps['pickOf']
   } = {},
 ) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'kettu-tasks-'))
@@ -354,12 +364,22 @@ async function harness(
     resolveProject: async (value) => value,
     agents: () =>
       options.agents ?? [agent('claude-code', ['opus', 'sonnet']), agent('codex', ['gpt'])],
-    optionsOf: (pick): Record<string, string> => (pick.model ? { model: pick.model } : {}),
-    pickOf: (agentId, values) => ({
-      agentId,
-      model: typeof values.model === 'string' ? values.model : 'sonnet',
-      effort: null,
-    }),
+    optionsOf:
+      options.optionsOf ??
+      ((pick): Record<string, string> => ({
+        ...(pick.model ? { model: pick.model } : {}),
+        ...(pick.effort ? { effort: pick.effort } : {}),
+      })),
+    pickOf:
+      options.pickOf ??
+      ((agentId, values) => ({
+        agentId,
+        model: typeof values.model === 'string' ? values.model : 'sonnet',
+        effort: typeof values.effort === 'string' ? values.effort : null,
+      })),
+    ...(options.sourceAgent ? { sourceAgent: options.sourceAgent } : {}),
+    ...(options.sourceOptions ? { sourceOptions: options.sourceOptions } : {}),
+    ...(options.sourcePermission ? { sourcePermission: options.sourcePermission } : {}),
     events: {
       changed: (view) => events.changed.push(view),
       removed: () => {},
@@ -367,6 +387,7 @@ async function harness(
       ended: (view, written) => events.ended.push({ view, written }),
     },
     ...(options.workingLimit ? { workingLimit: options.workingLimit } : {}),
+    ...(options.defaultStepAgent ? { defaultStepAgent: options.defaultStepAgent } : {}),
     roleHint: async (ref) => options.roles?.[ref] ?? null,
     exists: async (file) => files.has(file),
     pullRequests: (ids) => ids.flatMap((id) => options.pullRequests?.[id] ?? []),
@@ -380,6 +401,7 @@ async function harness(
     workflow: string,
     values: Record<string, string> = { model: 'opus' },
     from?: { sessionId: string },
+    language?: string,
   ) => {
     const view = await engine.start(
       {
@@ -389,6 +411,7 @@ async function harness(
         pace: 'balanced',
         agentId: 'claude-code',
         options: values,
+        ...(language ? { language } : {}),
       },
       from,
     )
@@ -479,10 +502,11 @@ describe('the task engine', () => {
   it('stores the written title and branch for an untitled task from a session', async () => {
     const h = await harness({
       workflows: { reviewed: REVIEWED },
-      titleTask: async (sessionId, text) => {
+      titleTask: async (sessionId, text, language) => {
         expect(sessionId).toBe('source-session')
         expect(text).toBe('Add an export button')
-        return 'Export button'
+        expect(language).toBe('zh-CN')
+        return '添加导出按钮'
       },
       createWorktree: async (project, request, first) => {
         expect(project).toBe('/repo')
@@ -496,10 +520,10 @@ describe('the task engine', () => {
         }
       },
     })
-    const task = await h.start('reviewed', undefined, { sessionId: 'source-session' })
+    const task = await h.start('reviewed', undefined, { sessionId: 'source-session' }, 'zh-CN')
 
     expect(h.store.get(task.id)).toMatchObject({
-      title: 'Export button',
+      title: '添加导出按钮',
       text: 'Add an export button',
       lanes: [{ id: 'main', worktree: { path: '/wt/temporary', branch: 'kettu/add-export' } }],
     })
@@ -1607,5 +1631,1139 @@ steps:
     cancelled.sent[0]!.options?.onDropped?.()
     await cancelled.settle()
     expect(cancelled.engine.get(task2.id).rounds[1]).toMatchObject({ state: 'stopped' })
+  })
+
+  it('accepts report_step and advances join when parallel steps resume in-session after stuck(no_report)', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const task = await h.start('parallel')
+    const split = h.sessionOf(task.id, 'split')
+    await h.engine.report(split, done)
+    await h.engine.pick(split, [
+      { step: 'front', agent: 'claude-code', model: 'sonnet', effort: null, reason: 'UI' },
+      { step: 'back', agent: 'codex', model: 'gpt', effort: null, reason: 'API' },
+    ])
+    await h.settle()
+
+    const front = h.sessionOf(task.id, 'front')
+    const back = h.sessionOf(task.id, 'back')
+
+    // Both parallel steps end twice without reporting (initial turn + reminder turn) -> stuck(no_report).
+    h.engine.turnEnded(front, { byUser: false })
+    h.engine.turnEnded(front, { byUser: false })
+    h.engine.turnEnded(back, { byUser: false })
+    h.engine.turnEnded(back, { byUser: false })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'front')).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_report' },
+    })
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'back')).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_report' },
+    })
+    expect(h.engine.working(front)).toBe(false)
+    expect(h.engine.working(back)).toBe(false)
+
+    // User opens both step sessions directly and sends follow-up prompts without clicking Retry.
+    h.engine.turnStarted(front, { byUser: true })
+    h.engine.turnStarted(back, { byUser: true })
+    await h.settle()
+    expect(h.engine.working(front)).toBe(true)
+    expect(h.engine.working(back)).toBe(true)
+    expect(h.engine.get(task.id).needs).toEqual([])
+
+    // First parallel step reports: recorded and waits for its sibling before join starts.
+    const frontReport = await h.engine.report(front, done)
+    expect(frontReport).toMatchObject({ accepted: true, next: { kind: 'wait', steps: ['join'] } })
+    h.engine.turnEnded(front, { byUser: true })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'front')).toMatchObject({
+      state: 'done',
+      outcome: 'Done',
+      stuck: null,
+    })
+
+    // Second parallel step reports and picks join: both branches merge and join launches.
+    const backReport = await h.engine.report(back, done)
+    expect(backReport).toMatchObject({ accepted: true, next: { kind: 'pick', steps: ['join'] } })
+    const picked = await h.engine.pick(back, [
+      { step: 'join', agent: 'codex', model: 'gpt', effort: null, reason: 'Fresh eyes' },
+    ])
+    expect(picked.accepted).toBe(true)
+    h.engine.turnEnded(back, { byUser: true })
+    await h.settle()
+
+    const view = h.engine.get(task.id)
+    expect(view.rounds.find((r) => r.stepId === 'back')).toMatchObject({
+      state: 'done',
+      outcome: 'Done',
+      stuck: null,
+    })
+    expect(view.rounds.find((r) => r.stepId === 'join')).toMatchObject({ state: 'working' })
+    expect(h.merges).toHaveLength(2)
+  })
+
+  it('accepts report_step directly from stuck(no_report), while keeping other stuck reasons closed', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const task = await h.start('parallel')
+    const split = h.sessionOf(task.id, 'split')
+    await h.engine.report(split, done)
+    await h.engine.pick(split, [
+      { step: 'front', agent: 'claude-code', model: 'sonnet', effort: null, reason: 'UI' },
+      { step: 'back', agent: 'codex', model: 'gpt', effort: null, reason: 'API' },
+    ])
+    await h.settle()
+
+    const front = h.sessionOf(task.id, 'front')
+    const back = h.sessionOf(task.id, 'back')
+    h.engine.turnEnded(front, { byUser: false })
+    h.engine.turnEnded(front, { byUser: false })
+    h.engine.turnEnded(back, { byUser: false })
+    h.engine.turnEnded(back, { byUser: false })
+    await h.settle()
+
+    // Direct report_step calls from stuck(no_report) succeed and advance the join cleanly.
+    expect((await h.engine.report(front, done)).accepted).toBe(true)
+    const backReport = await h.engine.report(back, done)
+    expect(backReport).toMatchObject({ accepted: true, next: { kind: 'pick', steps: ['join'] } })
+    expect(
+      (
+        await h.engine.pick(back, [
+          { step: 'join', agent: 'codex', model: 'gpt', effort: null, reason: 'Check' },
+        ])
+      ).accepted,
+    ).toBe(true)
+    await h.settle()
+
+    // send_back_limit cannot be bypassed by user turns or report_step.
+    const join1 = h.sessionOf(task.id, 'join')
+    expect(
+      (await h.engine.report(join1, { outcome: 'Fail', note: 'Fix 1', artifactId: null })).accepted,
+    ).toBe(true)
+    await h.settle()
+    await h.engine.report(split, done)
+    await h.settle()
+    await h.engine.report(h.sessionOf(task.id, 'front'), done)
+    await h.engine.report(h.sessionOf(task.id, 'back'), done)
+    await h.settle()
+    const join2 = h.sessionOf(task.id, 'join')
+    const limited = await h.engine.report(join2, {
+      outcome: 'Fail',
+      note: 'Fix 2',
+      artifactId: null,
+    })
+    expect(limited.next).toEqual({ kind: 'stuck' })
+
+    h.engine.turnStarted(join2, { byUser: true })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds.findLast((r) => r.stepId === 'join')).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'send_back_limit' },
+    })
+    const refused = await h.engine.report(join2, {
+      outcome: 'Pass',
+      note: 'Bypass',
+      artifactId: null,
+    })
+    expect(refused.accepted).toBe(false)
+    expect(refused.checks).toContainEqual(
+      expect.objectContaining({ check: 'step_open', ok: false }),
+    )
+  })
+
+  it('returns a user-resumed stuck round back to stuck if the user turn ends without reporting', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const task = await h.start('parallel')
+    const session = h.sessionOf(task.id, 'split')
+
+    h.engine.turnEnded(session, { byUser: false })
+    h.engine.turnEnded(session, { byUser: false })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_report' },
+    })
+    const sentBefore = h.sent.length
+
+    // User asks a question in the stuck session; turn ends without reporting -> returns to stuck, no extra reminder.
+    h.engine.turnStarted(session, { byUser: true })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({ state: 'working', stuck: null })
+
+    h.engine.turnEnded(session, { byUser: true })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_report' },
+    })
+    expect(h.engine.working(session)).toBe(false)
+    expect(h.sent).toHaveLength(sentBefore)
+
+    // If a non-blocking question stays open when the user turn ends, keep it open until skipped.
+    h.engine.turnStarted(session, { byUser: true })
+    h.engine.waiting(session, true)
+    h.engine.turnEnded(session, { byUser: true })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      state: 'working',
+      asking: true,
+      stuck: null,
+    })
+
+    h.engine.waiting(session, false)
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      asking: false,
+      stuck: { reason: 'no_report' },
+    })
+    expect(h.sent).toHaveLength(sentBefore)
+  })
+
+  it('accepts pick_step_agents when resumed in-session from stuck(no_pick) or stuck(picks_refused)', async () => {
+    // Case 1: stuck(no_pick)
+    const h1 = await harness({ workflows: { parallel: PARALLEL } })
+    const task1 = await h1.start('parallel')
+    const split1 = h1.sessionOf(task1.id, 'split')
+    await h1.engine.report(split1, done)
+    h1.engine.turnEnded(split1, { byUser: false })
+    h1.engine.turnEnded(split1, { byUser: false })
+    await h1.settle()
+    expect(h1.engine.get(task1.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_pick' },
+    })
+
+    // Calling report_step while stuck(no_pick) directs the agent to pick_step_agents.
+    const dupReport = await h1.engine.report(split1, done)
+    expect(dupReport.accepted).toBe(false)
+    expect(dupReport.checks).toContainEqual(
+      expect.objectContaining({
+        check: 'step_open',
+        ok: false,
+        detail: expect.stringContaining('pick_step_agents'),
+      }),
+    )
+
+    // User resumes in-session, then ends without picking -> returns to stuck(no_pick).
+    h1.engine.turnStarted(split1, { byUser: true })
+    await h1.settle()
+    expect(h1.engine.get(task1.id).rounds[0]).toMatchObject({ state: 'picking', stuck: null })
+    h1.engine.turnEnded(split1, { byUser: true })
+    await h1.settle()
+    expect(h1.engine.get(task1.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_pick' },
+    })
+
+    // User resumes again and the agent calls pick_step_agents -> advances to front & back.
+    h1.engine.turnStarted(split1, { byUser: true })
+    await h1.settle()
+    const picked1 = await h1.engine.pick(split1, [
+      { step: 'front', agent: 'claude-code', model: 'sonnet', effort: null, reason: 'UI' },
+      { step: 'back', agent: 'codex', model: 'gpt', effort: null, reason: 'API' },
+    ])
+    expect(picked1.accepted).toBe(true)
+    h1.engine.turnEnded(split1, { byUser: true })
+    await h1.settle()
+    expect(h1.engine.get(task1.id).rounds.map((r) => [r.stepId, r.state])).toEqual([
+      ['split', 'done'],
+      ['front', 'working'],
+      ['back', 'working'],
+    ])
+
+    // Case 2: stuck(picks_refused) accepts valid picks directly in-session.
+    const h2 = await harness({ workflows: { parallel: PARALLEL } })
+    const task2 = await h2.start('parallel')
+    const split2 = h2.sessionOf(task2.id, 'split')
+    await h2.engine.report(split2, done)
+    const bad = [
+      { step: 'front', agent: 'codex', model: 'no-such-model', effort: null, reason: 'Bad' },
+      { step: 'back', agent: 'codex', model: 'gpt', effort: null, reason: 'OK' },
+    ]
+    await h2.engine.pick(split2, bad)
+    await h2.engine.pick(split2, [bad[0]!])
+    await h2.engine.pick(split2, [bad[0]!])
+    expect(h2.engine.get(task2.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'picks_refused' },
+    })
+    const recovered = await h2.engine.pick(split2, [
+      { step: 'front', agent: 'claude-code', model: 'sonnet', effort: null, reason: 'Fixed' },
+    ])
+    expect(recovered.accepted).toBe(true)
+    await h2.settle()
+    expect(h2.engine.get(task2.id).rounds.find((r) => r.stepId === 'split')).toMatchObject({
+      state: 'done',
+      stuck: null,
+    })
+
+    // Case 3: User-resumed stuck(no_report) reports into picking, then ends turn without picking -> stuck(no_pick).
+    const h3 = await harness({ workflows: { parallel: PARALLEL } })
+    const task3 = await h3.start('parallel')
+    const split3 = h3.sessionOf(task3.id, 'split')
+    h3.engine.turnEnded(split3, { byUser: false })
+    h3.engine.turnEnded(split3, { byUser: false })
+    await h3.settle()
+    h3.engine.turnStarted(split3, { byUser: true })
+    await h3.settle()
+    const reported3 = await h3.engine.report(split3, done)
+    expect(reported3).toMatchObject({ accepted: true, next: { kind: 'pick' } })
+    h3.engine.turnEnded(split3, { byUser: true })
+    await h3.settle()
+    expect(h3.engine.get(task3.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_pick' },
+    })
+  })
+
+  it('preserves existing documents and clears stuck when a reviewed step reports after stuck(no_report)', async () => {
+    const h = await harness({ workflows: { reviewed: REVIEWED } })
+    const task = await h.start('reviewed')
+    const design = h.sessionOf(task.id, 'design')
+    const originalStartedAt = h.engine.get(task.id).rounds[0]!.startedAt
+    h.documents.add('art_saved')
+
+    h.engine.turnEnded(design, { byUser: false })
+    h.engine.turnEnded(design, { byUser: false })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_report' },
+    })
+
+    h.engine.turnStarted(design, { byUser: true })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[0]!.startedAt).toBe(originalStartedAt)
+
+    const report = await h.engine.report(design, {
+      outcome: null,
+      note: 'Ready for review',
+      artifactId: 'art_saved',
+    })
+    expect(report).toMatchObject({ accepted: true, next: { kind: 'pick', steps: ['build'] } })
+    const picked = await h.engine.pick(design, [
+      { step: 'build', agent: 'codex', model: 'gpt', effort: null, reason: 'Build' },
+    ])
+    expect(picked).toMatchObject({ accepted: true, next: { kind: 'review' } })
+    h.engine.turnEnded(design, { byUser: true })
+    await h.settle()
+
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      state: 'reviewing',
+      stuck: null,
+      document: { artifactId: 'art_saved', version: 1, title: 'Design' },
+    })
+  })
+
+  it('inherits the main session non-default model and effort for same-agent steps, safely falls back cross-agent, and respects explicit overrides', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const task = await h.start('parallel', { model: 'opus' })
+    const split = h.sessionOf(task.id, 'split')
+    const reported = await h.engine.report(split, done)
+    expect(reported.accepted).toBe(true)
+    expect(reported.next).toEqual({ kind: 'pick', steps: ['front', 'back'] })
+
+    // Same-agent step without an explicit model override inherits the main/starting model;
+    // cross-agent step on codex (which does not offer opus) safely falls back to codex default.
+    const picked = await h.engine.pick(split, [
+      { step: 'front', agent: 'claude-code', model: null, effort: null, reason: 'same agent' },
+      { step: 'back', agent: 'codex', model: null, effort: null, reason: 'cross agent' },
+    ])
+    expect(picked.accepted).toBe(true)
+    await h.settle()
+
+    const view = h.engine.get(task.id)
+    expect(view.rounds.find((r) => r.stepId === 'front')?.by).toEqual({
+      agentId: 'claude-code',
+      model: 'opus',
+      effort: null,
+    })
+    expect(view.rounds.find((r) => r.stepId === 'back')?.by).toEqual({
+      agentId: 'codex',
+      model: null,
+      effort: null,
+    })
+    const frontStart = h.created.find((c) => c.task.stepId === 'front')
+    const backStart = h.created.find((c) => c.task.stepId === 'back')
+    expect(frontStart?.options).toEqual({ model: 'opus' })
+    expect(backStart?.options).toEqual({})
+  })
+
+  it('inherits the main session model for pinned steps without an explicit model override and respects explicit pin overrides', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const task = await h.start('parallel', { model: 'opus' })
+    await h.engine.pinStep(task.id, 'front', {
+      agentId: 'claude-code',
+      model: null,
+      effort: null,
+    })
+    await h.engine.pinStep(task.id, 'back', {
+      agentId: 'claude-code',
+      model: 'sonnet',
+      effort: 'low',
+    })
+    const split = h.sessionOf(task.id, 'split')
+    const reported = await h.engine.report(split, done)
+    expect(reported.accepted).toBe(true)
+    expect(reported.next).toEqual({ kind: 'start', steps: ['front', 'back'] })
+    await h.settle()
+
+    const frontStart = h.created.find((c) => c.task.stepId === 'front')
+    const backStart = h.created.find((c) => c.task.stepId === 'back')
+    expect(frontStart?.options).toEqual({ model: 'opus' })
+    expect(backStart?.options).toEqual({ model: 'sonnet', effort: 'low' })
+    const view = h.engine.get(task.id)
+    expect(view.rounds.find((r) => r.stepId === 'front')?.by).toEqual({
+      agentId: 'claude-code',
+      model: 'opus',
+      effort: null,
+    })
+    expect(view.rounds.find((r) => r.stepId === 'back')?.by).toEqual({
+      agentId: 'claude-code',
+      model: 'sonnet',
+      effort: 'low',
+    })
+  })
+
+  it('inherits the source session non-default model and effort on start and across steps when options are omitted', async () => {
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      sourceOptions: (sessionId, agentId): Record<string, string | boolean> => {
+        if (sessionId !== 'main-chat') return {}
+        return agentId === 'claude-code' ? { model: 'opus', effort: 'high' } : {}
+      },
+    })
+    const task = await h.start('parallel', {}, { sessionId: 'main-chat' })
+
+    // Step 0 inherits the source session model and effort even when start options were empty.
+    expect(h.created[0]).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus', effort: 'high' },
+    })
+
+    const split = h.sessionOf(task.id, 'split')
+    const reported = await h.engine.report(split, done)
+    expect(reported.accepted).toBe(true)
+    expect(reported.facts?.task.inherited).toEqual({
+      agentId: 'claude-code',
+      model: 'opus',
+      effort: 'high',
+    })
+
+    // Step 1 on same agent with omitted model/effort inherits opus + high;
+    // Step 2 on codex (without opus) safely falls back to codex default.
+    const picked = await h.engine.pick(split, [
+      { step: 'front', agent: 'claude-code', model: null, effort: null, reason: 'same agent' },
+      { step: 'back', agent: 'codex', model: null, effort: null, reason: 'different agent' },
+    ])
+    expect(picked.accepted).toBe(true)
+    await h.settle()
+
+    expect(h.created.find((c) => c.task.stepId === 'front')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus', effort: 'high' },
+    })
+    expect(h.created.find((c) => c.task.stepId === 'back')).toMatchObject({
+      agentId: 'codex',
+      options: {},
+    })
+
+    // Join reviews front (which ran on claude-code + opus): omitting model on claude-code resolves
+    // to opus and is caught by the review conflict check; explicit override to sonnet succeeds.
+    await h.engine.report(h.sessionOf(task.id, 'front'), done)
+    const back = h.sessionOf(task.id, 'back')
+    const joinReport = await h.engine.report(back, done)
+    expect(joinReport.next).toEqual({ kind: 'pick', steps: ['join'] })
+
+    const conflicted = await h.engine.pick(back, [
+      { step: 'join', agent: 'claude-code', model: null, effort: null, reason: 'inherit' },
+    ])
+    expect(conflicted.accepted).toBe(false)
+    expect(conflicted.checks[0]!.lines.find((l) => !l.ok)?.check).toBe('review')
+
+    const overridden = await h.engine.pick(back, [
+      { step: 'join', agent: 'claude-code', model: 'sonnet', effort: null, reason: 'other model' },
+    ])
+    expect(overridden.accepted).toBe(true)
+    await h.settle()
+    expect(h.created.find((c) => c.task.stepId === 'join')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'sonnet' },
+    })
+  })
+
+  it('inherits main session model for workflow-level pins on same agent and falls back safely cross-agent', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const [wf] = await h.library.list()
+    await h.library.setPin(wf!.id, 'front', { agentId: 'claude-code', model: null, effort: null })
+    await h.library.setPin(wf!.id, 'back', { agentId: 'codex', model: null, effort: null })
+
+    const task = await h.start('parallel', { model: 'opus', effort: 'high' })
+    const split = h.sessionOf(task.id, 'split')
+    const reported = await h.engine.report(split, done)
+    expect(reported.accepted).toBe(true)
+    expect(reported.next).toEqual({ kind: 'start', steps: ['front', 'back'] })
+    await h.settle()
+
+    expect(h.created.find((c) => c.task.stepId === 'front')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus', effort: 'high' },
+    })
+    expect(h.created.find((c) => c.task.stepId === 'back')).toMatchObject({
+      agentId: 'codex',
+      options: {},
+    })
+  })
+
+  it('reuses the step session on send-back even when agent default options become cached after round 1 starts', async () => {
+    let cachedDefault: { model: string; effort: string } | null = null
+    const h = await harness({
+      workflows: { reviewed: REVIEWED },
+      pickOf: (agentId, values) => ({
+        agentId,
+        model: typeof values.model === 'string' ? values.model : (cachedDefault?.model ?? null),
+        effort: typeof values.effort === 'string' ? values.effort : (cachedDefault?.effort ?? null),
+      }),
+    })
+
+    // Round 1 starts before agent options are cached, recording model: null / effort: null.
+    const task = await h.start('reviewed', {})
+    const designSession = h.sessionOf(task.id, 'design')
+    expect(h.engine.get(task.id).rounds[0]?.by).toEqual({
+      agentId: 'claude-code',
+      model: null,
+      effort: null,
+    })
+
+    // Starting the round populates the agent's cached default model and effort.
+    cachedDefault = { model: 'sonnet', effort: 'high' }
+
+    h.documents.add('art_reuse')
+    await h.engine.report(designSession, { outcome: null, note: null, artifactId: 'art_reuse' })
+    await h.engine.pick(designSession, [
+      { step: 'build', agent: 'codex', model: 'gpt', effort: null, reason: 'Plain work' },
+    ])
+    const r1 = h.engine.get(task.id).rounds[0]!
+    await h.engine.review(task.id, r1.id, false, 'Cover the edge case')
+    await h.settle()
+
+    // Round 2 must reuse round 1's session and send the round-2 prompt rather than opening a new one.
+    expect(h.created).toHaveLength(1)
+    const r2 = h.engine.get(task.id).rounds[1]!
+    expect(r2).toMatchObject({
+      n: 2,
+      state: 'working',
+      sessionId: designSession,
+      pickedBy: { kind: 'previous', roundId: r1.id },
+      by: { agentId: 'claude-code', model: null, effort: null },
+    })
+    expect(h.sent).toHaveLength(1)
+    expect(h.sent[0]).toMatchObject({ sessionId: designSession })
+    expect(h.sent[0]!.text).toContain('starts again (round 2)')
+  })
+
+  it('reuses a pinned step session when default options populate mid-task, and starts fresh when the pin overrides the model', async () => {
+    let cachedDefault: { model: string; effort: string } | null = null
+    const h = await harness({
+      workflows: { reviewed: REVIEWED },
+      pickOf: (agentId, values) => ({
+        agentId,
+        model: typeof values.model === 'string' ? values.model : (cachedDefault?.model ?? null),
+        effort: typeof values.effort === 'string' ? values.effort : (cachedDefault?.effort ?? null),
+      }),
+    })
+    const [wf] = await h.library.list()
+    await h.library.setPin(wf!.id, 'design', {
+      agentId: 'claude-code',
+      model: null,
+      effort: null,
+    })
+
+    const task = await h.start('reviewed', {})
+    const designSession = h.sessionOf(task.id, 'design')
+    expect(h.created).toHaveLength(1)
+
+    cachedDefault = { model: 'sonnet', effort: 'high' }
+    h.documents.add('art_pin_reuse')
+    await h.engine.report(designSession, {
+      outcome: null,
+      note: null,
+      artifactId: 'art_pin_reuse',
+    })
+    await h.engine.pick(designSession, [
+      { step: 'build', agent: 'codex', model: 'gpt', effort: null, reason: 'Plain work' },
+    ])
+    const r1 = h.engine.get(task.id).rounds[0]!
+    await h.engine.review(task.id, r1.id, false, 'Round 2 note')
+    await h.settle()
+
+    expect(h.created).toHaveLength(1)
+    const r2 = h.engine.get(task.id).rounds[1]!
+    expect(r2).toMatchObject({ n: 2, state: 'working', sessionId: designSession })
+    expect(h.sent.at(-1)?.text).toContain('starts again (round 2)')
+
+    // Explicitly updating the workflow pin to an override model before the next send-back starts a fresh session.
+    await h.engine.report(designSession, {
+      outcome: null,
+      note: null,
+      artifactId: 'art_pin_reuse',
+    })
+    await h.engine.pick(designSession, [
+      { step: 'build', agent: 'codex', model: 'gpt', effort: null, reason: 'Plain work' },
+    ])
+    await h.library.setPin(wf!.id, 'design', {
+      agentId: 'claude-code',
+      model: 'opus',
+      effort: null,
+    })
+    await h.engine.review(task.id, r2.id, false, 'Round 3 with opus')
+    await h.settle()
+
+    expect(h.created).toHaveLength(2)
+    expect(h.created[1]).toMatchObject({ agentId: 'claude-code', options: { model: 'opus' } })
+    const r3 = h.engine.get(task.id).rounds[2]!
+    expect(r3.sessionId).not.toBe(designSession)
+    expect(r3.by).toEqual({ agentId: 'claude-code', model: 'opus', effort: null })
+  })
+
+  it('inherits originating session permission policy across every workflow step and persists it (#3312)', async () => {
+    const inherited = {
+      source: 'inherited' as const,
+      level: 'auto' as const,
+      agentId: 'claude-code' as const,
+      mode: 'auto',
+    }
+    const h = await harness({
+      workflows: { reviewed: REVIEWED },
+      sourcePermission: (sessionId) => (sessionId === 'origin-1' ? inherited : null),
+    })
+
+    const view = await h.start('reviewed', { model: 'opus' }, { sessionId: 'origin-1' })
+    expect(view.permission).toEqual(inherited)
+    expect(h.created).toHaveLength(1)
+    expect(h.created[0]!.permission).toEqual(inherited)
+    expect(h.created[0]!.options).toEqual({ model: 'opus' })
+
+    // Advance to the next step (on a different agent) and verify the task policy propagates cleanly.
+    const designSession = h.sessionOf(view.id, 'design')
+    h.documents.add('art_perm')
+    await h.engine.report(designSession, {
+      outcome: null,
+      note: null,
+      artifactId: 'art_perm',
+    })
+    await h.engine.pick(designSession, [
+      { step: 'build', agent: 'codex', model: 'gpt', effort: null, reason: 'Build it' },
+    ])
+    const r1 = h.engine.get(view.id).rounds[0]!
+    await h.engine.review(view.id, r1.id, true, null)
+    await h.settle()
+
+    expect(h.created).toHaveLength(2)
+    expect(h.created[1]!.agentId).toBe('codex')
+    expect(h.created[1]!.permission).toEqual(inherited)
+
+    // Stored record round-trips through taskRecordOf cleanly, while malformed permission fails validation.
+    const saved = h.store.get(view.id)!
+    expect(saved.permission).toEqual(inherited)
+    expect(taskRecordOf(structuredClone(saved))?.permission).toEqual(inherited)
+    expect(
+      taskRecordOf({
+        ...structuredClone(saved),
+        permission: { source: 'explicit', level: 'plan' },
+      }),
+    ).toBeNull()
+  })
+
+  it('honors explicit permissionMode override, clamps Codex collaboration plan mode, and strips mode from step options (#3312)', async () => {
+    const inherited = {
+      source: 'inherited' as const,
+      level: 'ask' as const,
+      agentId: 'claude-code' as const,
+      mode: 'default',
+    }
+    const h = await harness({
+      workflows: { reviewed: REVIEWED },
+      agents: [
+        agent('claude-code', ['opus']),
+        agent('codex', ['gpt']),
+        agent('opencode', ['default']),
+      ],
+      sourcePermission: () => inherited,
+    })
+
+    const [wf] = await h.library.list()
+    const reviewedId = wf!.id
+
+    // Explicit permissionMode overrides sourcePermission and strips any raw mode from options.
+    const override = await h.engine.start(
+      {
+        projectPath: '/repo',
+        workflowId: reviewedId,
+        text: 'Override permission',
+        pace: 'balanced',
+        agentId: 'claude-code',
+        options: { model: 'opus', mode: 'default' },
+        permissionMode: 'full-access',
+      },
+      { sessionId: 'origin-1' },
+    )
+    await h.settle()
+    expect(override.permission).toEqual({ source: 'explicit', level: 'full-access' })
+    expect(h.created[0]!.permission).toEqual({ source: 'explicit', level: 'full-access' })
+    expect(h.created[0]!.options).toEqual({ model: 'opus' })
+
+    // Codex with collaboration_mode='plan' alongside mode='agent-full-access' clamps safely to ask
+    // and strips collaboration_mode='plan' so workflow steps never enter plan mode.
+    const codexPlan = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: reviewedId,
+      text: 'From codex plan',
+      pace: 'balanced',
+      agentId: 'codex',
+      options: { model: 'gpt', mode: 'agent-full-access', collaboration_mode: 'plan' },
+    })
+    await h.settle()
+    expect(codexPlan.permission).toEqual({ source: 'explicit', level: 'ask' })
+    expect(h.created[1]!.permission).toEqual({ source: 'explicit', level: 'ask' })
+    expect(h.created[1]!.options).toEqual({ model: 'gpt' })
+
+    // Unranked harness mode option is captured into task permission and stripped from step options.
+    const unranked = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: reviewedId,
+      text: 'From opencode build',
+      pace: 'balanced',
+      agentId: 'opencode',
+      options: { model: 'default', mode: 'build' },
+    })
+    await h.settle()
+    expect(unranked.permission).toEqual({
+      source: 'explicit',
+      level: null,
+      agentId: 'opencode',
+      mode: 'build',
+    })
+    expect(h.created[2]!.options).toEqual({ model: 'default' })
+  })
+})
+
+describe('host-level workflow default step agent (#3466)', () => {
+  const MIXED_ROLES = `
+format: 1
+name: Mixed roles
+description: Mix of unpinned, role-configured and pinned steps.
+steps:
+  - id: start
+    name: Start
+    prompt: Start the work.
+    outcomes:
+      - name: ready
+        to: [plain, reviewer]
+  - id: plain
+    name: Plain
+    prompt: Plain unpinned step.
+    outcomes:
+      - name: done
+        to: finish
+  - id: reviewer
+    name: Reviewer
+    prompt: Role-configured review step.
+    role: reviewer
+    outcomes:
+      - name: done
+        to: finish
+  - id: finish
+    name: Finish
+    prompt: Final step.
+    review_of: [plain]
+    outcomes:
+      - name: done
+        end: done
+`
+
+  const PERSON_FIRST = `
+format: 1
+name: Person first
+description: Starts with a human decision then runs an agent step.
+steps:
+  - id: decide
+    name: Decide
+    prompt: Pick a path.
+    by: you
+    outcomes:
+      - name: go
+        to: run
+      - name: stop
+        end: dropped
+  - id: run
+    name: Run
+    prompt: Do the work.
+    outcomes:
+      - name: done
+        end: done
+`
+
+  it('keeps existing automatic picking behavior in auto mode', async () => {
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      defaultStepAgent: () => ({ mode: 'auto' }),
+      sourceAgent: () => 'claude-code',
+      sourceOptions: () => ({ model: 'opus', effort: 'high' }),
+    })
+    const task = await h.start('parallel', {}, { sessionId: 'main-chat' })
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      pickedBy: { kind: 'first' },
+      by: { agentId: 'claude-code', model: 'opus', effort: 'high' },
+    })
+
+    const reported = await h.engine.report(h.sessionOf(task.id, 'split'), done)
+    expect(reported.accepted).toBe(true)
+    expect(reported.next).toEqual({ kind: 'pick', steps: ['front', 'back'] })
+  })
+
+  it('follows the originating session agent, model and effort for all unpinned steps in session mode', async () => {
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      defaultStepAgent: () => ({ mode: 'session' }),
+      sourceAgent: (id) => (id === 'main-chat' ? 'claude-code' : null),
+      sourceOptions: (id, agentId): Record<string, string | boolean> =>
+        id === 'main-chat' && agentId === 'claude-code' ? { model: 'opus', effort: 'high' } : {},
+    })
+    // Caller passes a different agentId; session mode still follows the originating session.
+    const [wf] = await h.library.list()
+    const task = await h.engine.start(
+      {
+        projectPath: '/repo',
+        workflowId: wf!.id,
+        text: 'Follow starting session',
+        pace: 'balanced',
+        agentId: 'codex',
+        options: { model: 'gpt' },
+      },
+      { sessionId: 'main-chat' },
+    )
+    await h.settle()
+
+    expect(h.created[0]).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus', effort: 'high' },
+    })
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      pickedBy: { kind: 'default_session' },
+      by: { agentId: 'claude-code', model: 'opus', effort: 'high' },
+    })
+
+    // Downstream unpinned steps skip pick_step_agents and inherit the starting session directly.
+    const splitReport = await h.engine.report(h.sessionOf(task.id, 'split'), done)
+    expect(splitReport.accepted).toBe(true)
+    expect(splitReport.next).toEqual({ kind: 'start', steps: ['front', 'back'] })
+    await h.settle()
+
+    expect(h.created.find((c) => c.task.stepId === 'front')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus', effort: 'high' },
+    })
+    expect(h.created.find((c) => c.task.stepId === 'back')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus', effort: 'high' },
+    })
+
+    // Even a review_of join step follows the starting session uniformly without forcing a pick.
+    await h.engine.report(h.sessionOf(task.id, 'front'), done)
+    const backReport = await h.engine.report(h.sessionOf(task.id, 'back'), done)
+    expect(backReport.accepted).toBe(true)
+    expect(backReport.next).toEqual({ kind: 'start', steps: ['join'] })
+    await h.settle()
+
+    expect(h.created.find((c) => c.task.stepId === 'join')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus', effort: 'high' },
+    })
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'join')).toMatchObject({
+      pickedBy: { kind: 'default_session' },
+      by: { agentId: 'claude-code', model: 'opus', effort: 'high' },
+    })
+  })
+
+  it('persists originating session origin across engine reload in session mode', async () => {
+    const first = await harness({
+      workflows: { parallel: PARALLEL },
+      defaultStepAgent: () => ({ mode: 'session' }),
+      sourceAgent: () => 'claude-code',
+      sourceOptions: () => ({ model: 'opus', effort: 'high' }),
+    })
+    const task = await first.start('parallel', {}, { sessionId: 'main-chat' })
+    const splitId = first.sessionOf(task.id, 'split')
+    const stored = [...first.store.values()]
+
+    // Reload engine without the originating session; stored origin still drives downstream steps.
+    const reloaded = await harness({
+      workflows: { parallel: PARALLEL },
+      stored,
+      live: [splitId],
+      defaultStepAgent: () => ({ mode: 'session' }),
+      sourceAgent: () => null,
+    })
+    const report = await reloaded.engine.report(splitId, done)
+    expect(report.accepted).toBe(true)
+    expect(report.next).toEqual({ kind: 'start', steps: ['front', 'back'] })
+    await reloaded.settle()
+
+    expect(reloaded.created.find((c) => c.task.stepId === 'front')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus', effort: 'high' },
+    })
+    expect(reloaded.created.find((c) => c.task.stepId === 'back')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus', effort: 'high' },
+    })
+  })
+
+  it('falls back safely to Auto in session mode when there is no originating session', async () => {
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      defaultStepAgent: () => ({ mode: 'session' }),
+    })
+    const task = await h.start('parallel', { model: 'opus' })
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      pickedBy: { kind: 'first' },
+      by: { agentId: 'claude-code', model: 'opus', effort: null },
+    })
+
+    // Without `from`, downstream steps fall back to automatic picking.
+    const reported = await h.engine.report(h.sessionOf(task.id, 'split'), done)
+    expect(reported.accepted).toBe(true)
+    expect(reported.next).toEqual({ kind: 'pick', steps: ['front', 'back'] })
+  })
+
+  it('falls back safely to Auto in session mode when the originating session agent cannot run steps', async () => {
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      agents: [
+        agent('claude-code', ['opus', 'sonnet']),
+        agent('codex', ['gpt']),
+        agent('opencode', ['deepseek-r1'], { harness: 'opencode' }),
+      ],
+      defaultStepAgent: () => ({ mode: 'session' }),
+      sourceAgent: () => 'opencode',
+      sourceOptions: (_id, agentId): Record<string, string | boolean> =>
+        agentId === 'opencode' ? { model: 'deepseek-r1' } : {},
+    })
+    const [wf] = await h.library.list()
+    // Starting from an OpenCode session falls back to an allowed step-capable agent on step 0.
+    const task = await h.engine.start(
+      {
+        projectPath: '/repo',
+        workflowId: wf!.id,
+        text: 'From non-step agent',
+        pace: 'balanced',
+        agentId: 'opencode',
+        options: { model: 'deepseek-r1' },
+      },
+      { sessionId: 'opencode-chat' },
+    )
+    await h.settle()
+
+    expect(h.created[0]).toMatchObject({ agentId: 'claude-code', options: {} })
+    expect(h.engine.get(task.id).rounds[0]?.pickedBy).toEqual({ kind: 'first' })
+
+    // Downstream steps also fall back to automatic picking instead of failing.
+    const reported = await h.engine.report(h.sessionOf(task.id, 'split'), done)
+    expect(reported.accepted).toBe(true)
+    expect(reported.next).toEqual({ kind: 'pick', steps: ['front', 'back'] })
+  })
+
+  it('runs unpinned steps with the pinned default agent and model while honoring explicit pins and roles', async () => {
+    const h = await harness({
+      workflows: { mixed: MIXED_ROLES },
+      roles: { reviewer: { name: 'Reviewer', suggests: { agent: 'claude-code', model: 'opus' } } },
+      defaultStepAgent: () => ({ mode: 'pinned', agentId: 'codex', model: 'gpt' }),
+    })
+    const [wf] = await h.library.list()
+    await h.library.setPin(wf!.id, 'finish', {
+      agentId: 'claude-code',
+      model: 'sonnet',
+      effort: null,
+    })
+
+    const task = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: wf!.id,
+      text: 'Pinned default with role and pin',
+      pace: 'balanced',
+      agentId: 'claude-code',
+      options: { model: 'opus', mode: 'bypassPermissions' },
+    })
+    await h.settle()
+
+    // Step 0 is unpinned and has no role: runs on the pinned host default while keeping task permission.
+    expect(h.created[0]).toMatchObject({
+      agentId: 'codex',
+      options: { model: 'gpt' },
+      permission: { source: 'explicit', level: 'full-access' },
+    })
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      pickedBy: { kind: 'default_pinned' },
+      by: { agentId: 'codex', model: 'gpt', effort: null },
+    })
+
+    // Reporting step 0 asks only for `reviewer` (explicit role); `plain` uses the pinned default.
+    const startSession = h.sessionOf(task.id, 'start')
+    const startReport = await h.engine.report(startSession, {
+      outcome: 'ready',
+      note: 'Started work',
+      artifactId: null,
+    })
+    expect(startReport.accepted).toBe(true)
+    expect(startReport.next).toEqual({ kind: 'pick', steps: ['reviewer'] })
+    expect(startReport.facts?.steps).toEqual([
+      expect.objectContaining({
+        id: 'reviewer',
+        role: { name: 'Reviewer', suggests: { agent: 'claude-code', model: 'opus' } },
+      }),
+    ])
+
+    const picked = await h.engine.pick(startSession, [
+      { step: 'reviewer', agent: 'claude-code', model: 'opus', effort: null, reason: 'role' },
+    ])
+    expect(picked.accepted).toBe(true)
+    await h.settle()
+
+    expect(h.created.find((c) => c.task.stepId === 'plain')).toMatchObject({
+      agentId: 'codex',
+      options: { model: 'gpt' },
+    })
+    expect(h.created.find((c) => c.task.stepId === 'reviewer')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+      role: 'reviewer',
+    })
+
+    // Step `finish` has a workflow pin, which takes priority over the pinned host default.
+    await h.engine.report(h.sessionOf(task.id, 'plain'), {
+      outcome: 'done',
+      note: 'Plain done',
+      artifactId: null,
+    })
+    const finishReport = await h.engine.report(h.sessionOf(task.id, 'reviewer'), {
+      outcome: 'done',
+      note: 'Review done',
+      artifactId: null,
+    })
+    expect(finishReport.accepted).toBe(true)
+    expect(finishReport.next).toEqual({ kind: 'start', steps: ['finish'] })
+    await h.settle()
+
+    expect(h.created.find((c) => c.task.stepId === 'finish')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'sonnet' },
+    })
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'finish')?.pickedBy).toEqual({
+      kind: 'workflow_pin',
+    })
+  })
+
+  it('respects explicit task pins over both session and pinned host defaults', async () => {
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      defaultStepAgent: () => ({ mode: 'pinned', agentId: 'codex', model: 'gpt' }),
+    })
+    const [wf] = await h.library.list()
+    const task = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: wf!.id,
+      text: 'Task pin priority',
+      pace: 'balanced',
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+      pins: {
+        split: { agentId: 'claude-code', model: 'opus', effort: null },
+        front: { agentId: 'claude-code', model: 'sonnet', effort: null },
+      },
+    })
+    await h.settle()
+
+    expect(h.created[0]).toMatchObject({ agentId: 'claude-code', options: { model: 'opus' } })
+    expect(h.engine.get(task.id).rounds[0]?.pickedBy).toEqual({ kind: 'task_pin' })
+
+    const reported = await h.engine.report(h.sessionOf(task.id, 'split'), done)
+    expect(reported.accepted).toBe(true)
+    expect(reported.next).toEqual({ kind: 'start', steps: ['front', 'back'] })
+    await h.settle()
+
+    // `front` obeys its task pin; `back` (unpinned) follows the pinned host default.
+    expect(h.created.find((c) => c.task.stepId === 'front')).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'sonnet' },
+    })
+    expect(h.created.find((c) => c.task.stepId === 'back')).toMatchObject({
+      agentId: 'codex',
+      options: { model: 'gpt' },
+    })
+  })
+
+  it('falls back safely to Auto when the pinned host default agent or model is unavailable', async () => {
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      agents: [
+        agent('claude-code', ['opus', 'sonnet']),
+        agent('codex', ['gpt'], { disabled: true }),
+      ],
+      defaultStepAgent: () => ({ mode: 'pinned', agentId: 'codex', model: 'gpt' }),
+    })
+    const task = await h.start('parallel', { model: 'opus' })
+    expect(h.created[0]).toMatchObject({ agentId: 'claude-code', options: { model: 'opus' } })
+    expect(h.engine.get(task.id).rounds[0]?.pickedBy).toEqual({ kind: 'first' })
+
+    // Downstream steps fall back to automatic picking rather than blocking on the disabled agent.
+    const reported = await h.engine.report(h.sessionOf(task.id, 'split'), done)
+    expect(reported.accepted).toBe(true)
+    expect(reported.next).toEqual({ kind: 'pick', steps: ['front', 'back'] })
+
+    // Unavailable model on an otherwise enabled agent also falls back cleanly.
+    const hMissingModel = await harness({
+      workflows: { parallel: PARALLEL },
+      defaultStepAgent: () => ({ mode: 'pinned', agentId: 'codex', model: 'retired-model' }),
+    })
+    const task2 = await hMissingModel.start('parallel', { model: 'opus' })
+    expect(hMissingModel.created[0]).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+    })
+    const report2 = await hMissingModel.engine.report(
+      hMissingModel.sessionOf(task2.id, 'split'),
+      done,
+    )
+    expect(report2.next).toEqual({ kind: 'pick', steps: ['front', 'back'] })
+  })
+
+  it('unblocks a waiting step on recheck when host default switches from auto to pinned', async () => {
+    let defaultSetting: { mode: 'auto' } | { mode: 'pinned'; agentId: 'codex'; model: 'gpt' } = {
+      mode: 'auto',
+    }
+    const h = await harness({
+      workflows: { personFirst: PERSON_FIRST },
+      defaultStepAgent: () => defaultSetting,
+    })
+    const task = await h.start('personFirst')
+    const decide = h.engine.get(task.id).rounds[0]!
+    await h.engine.answer(task.id, decide.id, 'go', null)
+    await h.settle()
+
+    expect(h.engine.get(task.id).waiting[0]?.blocked).toEqual({ kind: 'no_picker' })
+
+    // Switching the host setting to a pinned default and rechecking starts the waiting step.
+    defaultSetting = { mode: 'pinned', agentId: 'codex', model: 'gpt' }
+    h.engine.recheck()
+    await h.settle()
+
+    expect(h.created).toHaveLength(1)
+    expect(h.created[0]).toMatchObject({ agentId: 'codex', options: { model: 'gpt' } })
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'run')).toMatchObject({
+      state: 'working',
+      pickedBy: { kind: 'default_pinned' },
+    })
   })
 })

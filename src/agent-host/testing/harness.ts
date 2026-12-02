@@ -318,8 +318,12 @@ export interface TestHostOptions {
   threadWorker?: HostOptions['threadWorker']
   /** Runs the plugin host in the test's own process, for the host to load plugins' scripts in. */
   pluginHost?: boolean
+  /** Optional mock OS system proxy resolver for proxy-fallback integration tests. */
+  resolveSystemProxy?: HostOptions['resolveSystemProxy']
   /** The limits on the sessions agents start, the defaults unless given. */
   startedSessions?: HostSettings['startedSessions']
+  /** 可选跨主机桥接回调，用于双主机端到端集成测试。 */
+  hostBridge?: HostOptions['hostBridge']
 }
 
 export interface TestHost {
@@ -391,6 +395,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       continueAfterLimit: true,
       agentPasswords: false,
       lightModel: { mode: 'small' },
+      thinkingTranslationModel: { mode: 'follow' },
       initialSetupDone: true,
       defaultAgent: null,
       computerUse: DEFAULT_SETTINGS.computerUse,
@@ -398,6 +403,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       downloadService: false,
     },
     baseEnv: { ...process.env, ...options.agentEnv },
+    ...(options.resolveSystemProxy ? { resolveSystemProxy: options.resolveSystemProxy } : {}),
     send: (message) => {
       sent.push(structuredClone(message))
       if (message.type === 'host:plugin-host') plugins?.want(message.run)
@@ -494,6 +500,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
     usageWorker: (file) => inUsageWorker(file, options.usageReaders),
     ...(options.usageReaders ? { usageReaders: options.usageReaders } : {}),
     ...(options.cacheTtl ? { cacheTtl: options.cacheTtl } : {}),
+    ...(options.hostBridge ? { hostBridge: options.hostBridge } : {}),
     homeDir: dir,
   })
   started = host

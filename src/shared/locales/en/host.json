@@ -117,6 +117,10 @@
         "noChange": "This settings change is no longer on record",
         "noUndo": "This change cannot be undone"
       },
+      "ssh": {
+        "gone": "This SSH request is no longer waiting for an answer",
+        "answered": "This SSH request was already answered"
+      },
       "genui": {
         "gone": "This interactive card is no longer in the session",
         "answered": "This interactive card was already submitted or dismissed"
@@ -316,6 +320,13 @@
     "marketUnlist": "Wants to unlist {{name}} from the Kettu Marketplace",
     "settingsChange_one": "Wants to change {{count}} setting",
     "settingsChange_other": "Wants to change {{count}} settings",
+    "sshAccess_one": "Requests SSH access to {{count}} server",
+    "sshAccess_other": "Requests SSH access to {{count}} servers",
+    "sshExec_one": "Requests to run an SSH command on {{count}} server",
+    "sshExec_other": "Requests to run an SSH command on {{count}} servers",
+    "sshExecProd_one": "Production SSH command pending review ({{count}} server)",
+    "sshExecProd_other": "Production SSH command pending review ({{count}} servers)",
+    "sshCanary": "SSH canary check finished; confirm rollout",
     "genui": "Waiting on {{title}}",
     "routineCreate": "Wants to create the Routine {{name}}",
     "routineUpdate": "Wants to change the Routine {{name}}",
@@ -624,6 +635,7 @@
     },
     "unusableRemote": "Unusable remote name: {{remote}}",
     "unusableBranch": "Unusable branch name: {{branch}}",
+    "unusableTag": "Unusable tag name: {{tag}}",
     "discardConflicted": "Not discarding a conflicted file: {{path}}",
     "notRepositoryName": "Not a repository name: {{name}}",
     "noPullRequestUrl": "gh did not print the new pull request's URL",
@@ -661,7 +673,12 @@
     "fileInTheWay": "{{path}} is not a folder, so a folder cannot go into it",
     "tooManyCopies": "Too many copies of {{name}}",
     "notExist": "{{path}} does not exist",
-    "previewRefused": "{{path}} is outside the folder or hidden, so it cannot be previewed",
+    "previewFileUri": "{{path}} uses file://, which cannot be previewed directly; use a file inside the project folder",
+    "previewOutsideProject": "{{path}} is outside the project folder, so it cannot be previewed",
+    "previewInsideGit": "{{path}} is inside .git, which is blocked from preview",
+    "previewSensitive": "{{path}} is in a protected directory or sensitive file, so it cannot be previewed",
+    "previewHiddenFile": "{{path}} is a hidden file (name starts with \".\"), so it cannot be previewed",
+    "previewInvalidPath": "{{path}} is not a valid path inside the project folder",
     "previewNotHtml": "{{path}} is not an HTML file"
   },
   "worktree": {
@@ -725,7 +742,10 @@
       "keepPlanning": "Keep planning"
     },
     "allowEdit": "Allow this edit",
-    "acceptEdits": "Allow all edits in this session"
+    "acceptEdits": "Allow all edits in this session",
+    "allowSession": "Always allow in this session",
+    "allowSessionMode": "Switch this session to {{mode}}",
+    "allowSessionDescription": "Allow tool requests for the rest of this session"
   },
   "content": {
     "audioTooLarge": "Audio, {{size}}, too large to show",
@@ -806,7 +826,10 @@
     },
     "fullAccess": {
       "enterFailed": "Could not switch to Full access",
-      "leaveFailed": "Could not leave Full access"
+      "leaveFailed": "Could not leave Full access",
+      "waitingPrompt": "Answer the open prompt before switching Full access",
+      "backgroundRunning": "Stop running background tasks, schedules, or subagents before switching Full access",
+      "cancelling": "Wait for the turn to finish stopping before switching Full access"
     }
   },
   "claude": {
@@ -928,6 +951,7 @@
     "approval": {
       "allowOnce": "Allow once",
       "allowSession": "Allow for this session",
+      "allowAlways": "Always allow",
       "allowTurn": "Allow for this turn",
       "allowPrefix": "Always allow `{{command}}`",
       "allowHost": "Always allow {{host}}",
@@ -943,6 +967,7 @@
       "write": "Write {{path}}",
       "permissionsTitle": "More permissions",
       "elicitationTitle": "{{server}} asks to continue",
+      "mcpToolTitle": "{{server}}: {{tool}}",
       "allowEdit": "Allow this edit"
     },
     "tool": {
@@ -1580,6 +1605,12 @@
     "noChannel": "This plugin has no channel {{channel}}.",
     "noSecret": "This plugin has no secret {{key}}.",
     "secretNotKept": "Kettu could not keep the secret. Try again.",
+    "network": {
+      "timeoutDirect": "Timed out reaching {{host}} directly (no proxy active). Enable your system proxy or configure one in Settings › Advanced.",
+      "timeoutProxy": "Timed out reaching {{host}} via proxy {{proxy}}. Check that the proxy is running or update Settings › Advanced.",
+      "proxyFailed": "Proxy {{proxy}} could not reach {{host}} ({{detail}}). Check that the proxy is running or update Settings › Advanced.",
+      "unreachable": "Could not reach {{host}} ({{detail}}). Check your network or configure a proxy in Settings › Advanced."
+    },
     "updateChanged": "The update asks for more than it did when it was shown. Look at what it adds again.",
     "fromPlugin": "This comes with the plugin {{plugin}} and is removed with it.",
     "warn": {
@@ -1822,6 +1853,8 @@
     "personNoReview": "a person's step reviews nothing",
     "personNoTools": "a person's step has no session to hand tools to",
     "personNoRole": "a person's step has no agent to give a role to",
+    "personNoHost": "a person's step cannot run on another host",
+    "projectNeedsHost": "project requires host on the same step",
     "twoOutcomes": "a step that hands in an outcome needs at least two outcomes",
     "outcomesMapping": "must map step ids to their outcomes",
     "outcomeNames": "must map outcome names to names",
@@ -1977,6 +2010,7 @@
     "serverStatus": "The server answered {{status}}",
     "hostStatus": "{{host}} answered {{status}}",
     "refused": "The service refused the sign-in: {{reason}}",
+    "registrationForbidden": "{{host}} refused OAuth client registration (HTTP 403). This server may only allow pre-approved clients.",
     "noAuthServer": "The server names no authorization server Kettu can read",
     "noPkce": "The authorization server does not offer PKCE with S256",
     "timedOut": "The sign-in did not finish within five minutes",
@@ -2006,7 +2040,17 @@
     "primaryFolderRequired": "The primary source folder cannot be removed",
     "duplicateFolder": "{{path}} is already listed in this project",
     "folderInOtherProject": "{{path}} already belongs to {{name}}",
-    "nameTooLong": "Project name must be at most {{max}} characters"
+    "nameTooLong": "Project name must be at most {{max}} characters",
+    "repositoryOutsideProject": "Selected folder must be inside this project",
+    "repositoryNotGit": "{{path}} is not a Git repository",
+    "tooManyRepositories": "A project can remember at most {{max}} nested repositories"
+  },
+  "paths": {
+    "alreadyExists": "A folder or file named \"{{name}}\" already exists here",
+    "permissionDenied": "Cannot create a folder in {{path}}: permission denied",
+    "parentNotFound": "Parent folder does not exist: {{path}}",
+    "parentNotFolder": "Not a folder: {{path}}",
+    "invalidName": "Invalid folder name: {{name}}"
   },
   "process": {
     "toolTimedOut": "{{name}} did not finish within {{ms}} ms"

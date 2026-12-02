@@ -1,0 +1,621 @@
+import { describe, expect, it } from 'vitest'
+import { ANTIGRAVITY_FULL_ACCESS } from './agents'
+import type { ConfigOption } from './thread'
+import {
+  captureTaskPermissionFromConfig,
+  effectiveModeOf,
+  explicitTaskPermission,
+  isTaskPermissionPolicy,
+  resolveInheritedParentMode,
+  resolveSessionAlwaysAllowAction,
+  resolveWorkflowStepPermission,
+} from './permission-modes'
+
+const modeSelect = (value: string, choices: string[], id = 'mode'): ConfigOption => ({
+  id,
+  name: 'Mode',
+  category: 'mode',
+  type: 'select',
+  value,
+  choices: choices.map((c) => ({ value: c, name: c })),
+})
+
+const collabSelect = (value: string): ConfigOption => ({
+  id: 'collaboration_mode',
+  name: 'Collaboration',
+  category: 'other',
+  type: 'select',
+  value,
+  choices: [
+    { value: 'default', name: 'Default' },
+    { value: 'plan', name: 'Plan' },
+  ],
+})
+
+const CLAUDE_CHOICES = ['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions']
+const CODEX_CHOICES = ['read-only', 'workspace-write', 'agent', 'agent-full-access']
+const AGY_CHOICES = ['default', 'accept-edits', 'auto', 'plan', ANTIGRAVITY_FULL_ACCESS]
+const DSH_CHOICES = ['plan', 'read-only', 'workspace-write', 'danger-full-access']
+
+describe('permission mode inheritance mapping', () => {
+  it('inherits exact modes within the same ranked harness and clamps when unavailable', () => {
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('bypassPermissions', CLAUDE_CHOICES)],
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'bypassPermissions' })
+
+    // Added agent of the same harness preserves the parent mode as well.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('acceptEdits', CLAUDE_CHOICES)],
+        targetAgentId: 'claude-code~work',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'acceptEdits' })
+
+    // When Full access is unavailable on the host, clamp down to the widest safe non-full mode.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('bypassPermissions', CLAUDE_CHOICES)],
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', ['default', 'acceptEdits', 'plan', 'auto'])],
+        allowFullAccess: false,
+      }),
+    ).toEqual({ optionId: 'mode', value: 'auto' })
+
+    // When target config omits the parent's exact mode (e.g. auto), clamp down without widening.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('auto', CLAUDE_CHOICES)],
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', ['default', 'acceptEdits', 'bypassPermissions'])],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'acceptEdits' })
+
+    // Unknown parent mode on a ranked harness fails closed to rank 1.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('future-unknown-mode', ['future-unknown-mode'])],
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'default' })
+  })
+
+  it('maps cross-harness parent modes without ever widening beyond the parent rank', () => {
+    // Full access (rank 4) propagates across all ranked harnesses.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('bypassPermissions', CLAUDE_CHOICES)],
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent', CODEX_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'agent-full-access' })
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('bypassPermissions', CLAUDE_CHOICES)],
+        targetAgentId: 'antigravity',
+        targetConfig: [modeSelect('default', AGY_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: ANTIGRAVITY_FULL_ACCESS })
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'codex',
+        parentConfig: [modeSelect('agent-full-access', CODEX_CHOICES)],
+        targetAgentId: 'deepseek',
+        targetConfig: [modeSelect('workspace-write', DSH_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'danger-full-access' })
+
+    // Rank 3 (auto) clamps to rank 2 (workspace-write) on DeepSeek rather than widening to rank 4.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('auto', CLAUDE_CHOICES)],
+        targetAgentId: 'deepseek',
+        targetConfig: [modeSelect('workspace-write', DSH_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'workspace-write' })
+
+    // Rank 2 maps cleanly across harnesses.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('acceptEdits', CLAUDE_CHOICES)],
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent', CODEX_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'workspace-write' })
+
+    // Codex collaboration plan mode reduces effective permissions to rank 1 for both same and cross harness.
+    const codexPlanning = [modeSelect('agent', CODEX_CHOICES), collabSelect('plan')]
+    expect(effectiveModeOf('codex', codexPlanning)).toEqual({
+      optionId: 'mode',
+      value: 'agent',
+      planning: true,
+    })
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'codex',
+        parentConfig: codexPlanning,
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent', CODEX_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'read-only' })
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'codex',
+        parentConfig: codexPlanning,
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'default' })
+  })
+
+  it('handles unranked harnesses and missing parent modes safely without crashing', () => {
+    // Same unranked harness preserves exact mode when supported by the target.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'opencode',
+        parentConfig: [modeSelect('build', ['plan', 'build'])],
+        targetAgentId: 'opencode',
+        targetConfig: [modeSelect('plan', ['plan', 'build'])],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'build' })
+
+    // Same unranked harness returns null if the target no longer offers that mode.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'opencode',
+        parentConfig: [modeSelect('removed', ['removed'])],
+        targetAgentId: 'opencode',
+        targetConfig: [modeSelect('plan', ['plan', 'build'])],
+      }),
+    ).toBeNull()
+
+    // Cross-harness involving an unranked harness returns null gracefully.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'opencode',
+        parentConfig: [modeSelect('build', ['plan', 'build'])],
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+      }),
+    ).toBeNull()
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('bypassPermissions', CLAUDE_CHOICES)],
+        targetAgentId: 'opencode',
+        targetConfig: [modeSelect('plan', ['plan', 'build'])],
+      }),
+    ).toBeNull()
+
+    // Missing parent config returns null so target defaults apply.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [],
+        targetAgentId: 'codex',
+      }),
+    ).toBeNull()
+  })
+
+  it('treats Antigravity pending Full access upgrade as effective Full access for inheritance and task capture', () => {
+    const agyPendingFull: ConfigOption[] = [
+      {
+        ...modeSelect('auto', AGY_CHOICES),
+        pending: { value: ANTIGRAVITY_FULL_ACCESS, wait: 'turn' },
+      },
+    ]
+
+    expect(effectiveModeOf('antigravity', agyPendingFull)).toEqual({
+      optionId: 'mode',
+      value: ANTIGRAVITY_FULL_ACCESS,
+      planning: false,
+    })
+
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'antigravity',
+        parentConfig: agyPendingFull,
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'bypassPermissions' })
+
+    expect(captureTaskPermissionFromConfig('antigravity', agyPendingFull)).toEqual({
+      source: 'inherited',
+      level: 'full-access',
+      agentId: 'antigravity',
+      mode: ANTIGRAVITY_FULL_ACCESS,
+    })
+
+    // Pending downgrade (e.g. Full access -> auto) does NOT pre-apply before restart.
+    const agyPendingDowngrade: ConfigOption[] = [
+      {
+        ...modeSelect(ANTIGRAVITY_FULL_ACCESS, AGY_CHOICES),
+        pending: { value: 'auto', wait: 'turn' },
+      },
+    ]
+    expect(effectiveModeOf('antigravity', agyPendingDowngrade)?.value).toBe(ANTIGRAVITY_FULL_ACCESS)
+  })
+})
+
+describe('workflow step permission capture and resolution (#3312)', () => {
+  it('captures task permission snapshots from session config and clamps plan modes to ask', () => {
+    expect(
+      captureTaskPermissionFromConfig('claude-code', [modeSelect('auto', CLAUDE_CHOICES)]),
+    ).toEqual({
+      source: 'inherited',
+      level: 'auto',
+      agentId: 'claude-code',
+      mode: 'auto',
+    })
+
+    // Plan mode on Claude or Codex collaboration plan mode clamps safely to rank 1 (ask) without carrying 'plan'.
+    expect(
+      captureTaskPermissionFromConfig('claude-code', [modeSelect('plan', CLAUDE_CHOICES)]),
+    ).toEqual({
+      source: 'inherited',
+      level: 'ask',
+      agentId: 'claude-code',
+    })
+    expect(
+      captureTaskPermissionFromConfig('codex', [
+        modeSelect('agent-full-access', CODEX_CHOICES),
+        collabSelect('plan'),
+      ]),
+    ).toEqual({
+      source: 'inherited',
+      level: 'ask',
+      agentId: 'codex',
+    })
+
+    // Unknown mode on a ranked harness fails closed to ask.
+    expect(
+      captureTaskPermissionFromConfig('claude-code', [modeSelect('mystery', ['mystery'])]),
+    ).toEqual({
+      source: 'inherited',
+      level: 'ask',
+      agentId: 'claude-code',
+    })
+
+    // Unranked harness preserves exact mode with null cross-harness level.
+    expect(
+      captureTaskPermissionFromConfig('opencode', [modeSelect('build', ['plan', 'build'])]),
+    ).toEqual({
+      source: 'inherited',
+      level: null,
+      agentId: 'opencode',
+      mode: 'build',
+    })
+
+    // Agents with no mode config (such as Pi) return null.
+    expect(captureTaskPermissionFromConfig('pi', [])).toBeNull()
+  })
+
+  it('builds and validates explicit task permission policies', () => {
+    expect(explicitTaskPermission({ permissionMode: 'full-access' })).toEqual({
+      source: 'explicit',
+      level: 'full-access',
+    })
+    expect(explicitTaskPermission({ agentId: 'claude-code', mode: 'acceptEdits' })).toEqual({
+      source: 'explicit',
+      level: 'accept-edits',
+      agentId: 'claude-code',
+      mode: 'acceptEdits',
+    })
+    expect(explicitTaskPermission({ agentId: 'claude-code', mode: 'plan' })).toEqual({
+      source: 'explicit',
+      level: 'ask',
+      agentId: 'claude-code',
+    })
+    expect(explicitTaskPermission({ agentId: 'opencode', mode: 'build' })).toEqual({
+      source: 'explicit',
+      level: null,
+      agentId: 'opencode',
+      mode: 'build',
+    })
+    expect(explicitTaskPermission({})).toBeNull()
+
+    expect(isTaskPermissionPolicy({ source: 'explicit', level: 'auto' })).toBe(true)
+    expect(
+      isTaskPermissionPolicy({
+        source: 'inherited',
+        level: null,
+        agentId: 'opencode',
+        mode: 'build',
+      }),
+    ).toBe(true)
+    expect(isTaskPermissionPolicy(null)).toBe(false)
+    expect(isTaskPermissionPolicy({ source: 'other', level: 'ask' })).toBe(false)
+    expect(isTaskPermissionPolicy({ source: 'explicit', level: 'plan' })).toBe(false)
+    expect(isTaskPermissionPolicy({ source: 'explicit', level: 'ask', mode: '' })).toBe(false)
+  })
+
+  it('resolves workflow step permissions safely across harnesses, Full access limits, and Pi', () => {
+    const claudeAuto = captureTaskPermissionFromConfig('claude-code', [
+      modeSelect('auto', CLAUDE_CHOICES),
+    ])
+    // Same harness preserves exact mode.
+    expect(
+      resolveWorkflowStepPermission({
+        policy: claudeAuto,
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'auto' }, fullAccess: false })
+
+    // Cross-harness clamps without widening (auto rank 3 -> workspace-write rank 2 on DeepSeek).
+    expect(
+      resolveWorkflowStepPermission({
+        policy: claudeAuto,
+        targetAgentId: 'deepseek',
+        targetConfig: [modeSelect('read-only', DSH_CHOICES)],
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'workspace-write' }, fullAccess: false })
+
+    // Cross-harness full-access maps across Claude, Codex, DeepSeek, Antigravity, and Pi.
+    const fullPolicy = explicitTaskPermission({ permissionMode: 'full-access' })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: fullPolicy,
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'bypassPermissions' }, fullAccess: true })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: fullPolicy,
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('read-only', CODEX_CHOICES)],
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'agent-full-access' }, fullAccess: true })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: fullPolicy,
+        targetAgentId: 'antigravity',
+        targetConfig: [modeSelect('default', AGY_CHOICES)],
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: ANTIGRAVITY_FULL_ACCESS }, fullAccess: true })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: fullPolicy,
+        targetAgentId: 'pi',
+      }),
+    ).toEqual({ mode: null, fullAccess: true })
+
+    // Disallowing Full access on the host clamps both ranked harnesses and Pi cleanly.
+    expect(
+      resolveWorkflowStepPermission({
+        policy: fullPolicy,
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+        allowFullAccess: false,
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'auto' }, fullAccess: false })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: fullPolicy,
+        targetAgentId: 'pi',
+        allowFullAccess: false,
+      }),
+    ).toEqual({ mode: null, fullAccess: false })
+
+    // Pi non-full-access policies leave Pi's gate active without enabling fullAccess.
+    expect(
+      resolveWorkflowStepPermission({
+        policy: explicitTaskPermission({ permissionMode: 'auto' }),
+        targetAgentId: 'pi',
+      }),
+    ).toEqual({ mode: null, fullAccess: false })
+
+    // Unranked same-harness carries exact mode only when offered; cross-harness returns null.
+    const unranked = explicitTaskPermission({ agentId: 'opencode', mode: 'build' })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: unranked,
+        targetAgentId: 'opencode',
+        targetConfig: [modeSelect('plan', ['plan', 'build'])],
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'build' }, fullAccess: false })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: unranked,
+        targetAgentId: 'opencode',
+        targetConfig: [modeSelect('plan', ['plan'])],
+      }),
+    ).toEqual({ mode: null, fullAccess: false })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: unranked,
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+      }),
+    ).toEqual({ mode: null, fullAccess: false })
+  })
+})
+
+describe('resolveSessionAlwaysAllowAction (#3312)', () => {
+  const allowOnceAndReject = [
+    { id: 'allow-once', kind: 'allow_once' as const },
+    { id: 'reject', kind: 'reject_once' as const },
+  ]
+
+  it('offers in-process gate always-allow for Pi workflow steps only', () => {
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'pi',
+        origin: 'task',
+        config: [],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+      }),
+    ).toEqual({ kind: 'gate' })
+
+    // Regular Pi user sessions are not gated by Kettu and must not synthesize a gate action.
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'pi',
+        origin: 'user',
+        config: [],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+      }),
+    ).toBeNull()
+  })
+
+  it('offers mode upgrade on ranked harnesses when no protocol allow_always option is present', () => {
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'claude-code',
+        origin: 'task',
+        config: [modeSelect('default', CLAUDE_CHOICES)],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+      }),
+    ).toEqual({ kind: 'mode', optionId: 'mode', value: 'bypassPermissions' })
+
+    // When Full access is disallowed, falls back to Auto (rank 3).
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'claude-code',
+        origin: 'user',
+        config: [modeSelect('default', ['default', 'acceptEdits', 'auto'])],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+        allowFullAccess: false,
+      }),
+    ).toEqual({ kind: 'mode', optionId: 'mode', value: 'auto' })
+
+    // Rank 2 only auto-approves edits; do not promise session-wide allow on execute when capped at rank 2.
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'deepseek',
+        origin: 'user',
+        config: [modeSelect('read-only', ['read-only', 'workspace-write'])],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+        allowFullAccess: false,
+      }),
+    ).toBeNull()
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'deepseek',
+        origin: 'user',
+        config: [modeSelect('read-only', ['read-only', 'workspace-write'])],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'edit',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+        allowFullAccess: false,
+      }),
+    ).toEqual({ kind: 'mode', optionId: 'mode', value: 'workspace-write' })
+  })
+
+  it('only offers managed Auto on Antigravity (never restart-requiring Full access)', () => {
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'antigravity',
+        origin: 'task',
+        config: [modeSelect('default', AGY_CHOICES)],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+      }),
+    ).toEqual({ kind: 'mode', optionId: 'mode', value: 'auto' })
+
+    // Already in Auto or in Plan: do not offer switching.
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'antigravity',
+        origin: 'task',
+        config: [modeSelect('auto', AGY_CHOICES)],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+      }),
+    ).toBeNull()
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'antigravity',
+        origin: 'task',
+        config: [modeSelect('plan', AGY_CHOICES)],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+      }),
+    ).toBeNull()
+  })
+
+  it('refuses to synthesize always-allow for destructive, risky, non-plain, already-always, or restricted scopes', () => {
+    const base = {
+      agentId: 'pi' as const,
+      origin: 'task',
+      config: [],
+      hasRoutineScope: false,
+      isPlainToolRequest: true,
+      toolKind: 'execute' as const,
+      risk: 'safe' as const,
+      heuristicRisky: false,
+      options: allowOnceAndReject,
+    }
+
+    expect(resolveSessionAlwaysAllowAction({ ...base, risk: 'destructive' })).toBeNull()
+    expect(resolveSessionAlwaysAllowAction({ ...base, heuristicRisky: true })).toBeNull()
+    expect(resolveSessionAlwaysAllowAction({ ...base, isPlainToolRequest: false })).toBeNull()
+    expect(
+      resolveSessionAlwaysAllowAction({
+        ...base,
+        options: [...allowOnceAndReject, { id: 'allow-always', kind: 'allow_always' }],
+      }),
+    ).toBeNull()
+    expect(resolveSessionAlwaysAllowAction({ ...base, origin: 'routine' })).toBeNull()
+    expect(resolveSessionAlwaysAllowAction({ ...base, origin: 'bot_work' })).toBeNull()
+    expect(resolveSessionAlwaysAllowAction({ ...base, origin: 'subagent' })).toBeNull()
+    expect(resolveSessionAlwaysAllowAction({ ...base, hasRoutineScope: true })).toBeNull()
+    expect(resolveSessionAlwaysAllowAction({ ...base, isAutoFix: true })).toBeNull()
+  })
+})

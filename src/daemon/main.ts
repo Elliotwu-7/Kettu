@@ -20,7 +20,7 @@ import {
 import type { ProxySettings } from '@shared/settings'
 import { version } from '../../package.json'
 import { AccountApi, accountBaseUrl, clientInfo } from '../main/account/service'
-import { accountFile, readAccount } from '../main/account/store'
+import { accountFile, loadAccountDeviceId, readAccount } from '../main/account/store'
 import { readJsonFile } from '../main/json-file'
 import { parseSettingsFile } from '../main/settings-schema'
 import { nodeSystemReleaseForRun } from '../main/system-name'
@@ -37,6 +37,13 @@ import {
 import { AlreadyRunning, SERVICE_ENV, startDaemon } from './daemon'
 import { markDebugRun, unmarkDebugRun } from './debug'
 import { changePort, directReport } from './direct'
+import {
+  addHostSsh,
+  discoveredHostsReport,
+  hostsReport,
+  pairHostDiscovered,
+  pairHostLink,
+} from './host-cli'
 import { NO_SYSTEM_ENCRYPTION, prepareDataFolder, privateFolder } from './key'
 import { followLogs, parseTime, readLogs, type LogFilter } from './logs'
 import { pairDevice, sshTarget } from './pair'
@@ -486,6 +493,9 @@ async function report(
     }
     if (!submit) return 0
     const submitted = await submitBundle(built.file, request.description, version, signIn)
+    // Submitting from the CLI may have rotated or cleared the stored refresh token; notify a
+    // running daemon so it reloads the newest token instead of reusing the superseded one.
+    await callControl(socket, 'account.reload', undefined, 5000).catch(() => null)
     if (!submitted.ok) throw new Failure(NOT_SUBMITTED[submitted.reason])
     out(
       `Submitted as ${submitted.id}. To tell us what happened, open an issue with it:\n` +
@@ -591,15 +601,24 @@ async function account(kind: 'login' | 'logout', data: string): Promise<number> 
       ),
       file,
       cipher: NO_SYSTEM_ENCRYPTION,
-      clientInfo: async () =>
-        clientInfo({
+      clientInfo: async () => {
+        const [osRelease, deviceId] = await Promise.all([
+          nodeSystemReleaseForRun(),
+          loadAccountDeviceId(
+            data,
+            (message) => void process.stderr.write(`kettu: ${message}\n`),
+          ).catch(() => undefined),
+        ])
+        return clientInfo({
           kind: 'daemon',
           name: settings.remote.name ?? os.hostname(),
-          os: await nodeSystemReleaseForRun(),
+          os: osRelease,
           arch: process.arch,
           version,
           user: systemUser(),
-        }),
+          ...(deviceId ? { device_id: deviceId } : {}),
+        })
+      },
       write: out,
       error: (message: string) => void process.stderr.write(`kettu: ${message}\n`),
       signal: stop.signal,
@@ -702,6 +721,14 @@ async function run(command: Exclude<Command, { kind: 'help' | 'version' | 'usage
         throw error
       }
     }
+
+    case 'hosts':
+    case 'hosts-discover':
+    case 'hosts-add':
+    case 'hosts-pair':
+    case 'hosts-ssh':
+    case 'hosts-remove':
+      return remoteHosts(socket, command)
 
     case 'requests':
     case 'requests-add':
@@ -946,5 +973,69 @@ async function requests(
     if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
     if (error instanceof ControlError) throw new Failure(error.message)
     throw error
+  }
+}
+
+/** `kettu hosts` 及其子命令：管理本 daemon 已配对的出向远端主机。 */
+async function remoteHosts(
+  socket: string,
+  command: Extract<
+    Command,
+    { kind: 'hosts' | 'hosts-discover' | 'hosts-add' | 'hosts-pair' | 'hosts-ssh' | 'hosts-remove' }
+  >,
+): Promise<number> {
+  if (
+    command.kind === 'hosts' ||
+    command.kind === 'hosts-discover' ||
+    command.kind === 'hosts-remove'
+  ) {
+    try {
+      if (command.kind === 'hosts') {
+        out(hostsReport(await callControl(socket, 'hosts.list', undefined)))
+      } else if (command.kind === 'hosts-discover') {
+        out(discoveredHostsReport(await callControl(socket, 'hosts.discover', undefined, 20_000)))
+      } else {
+        await callControl(socket, 'hosts.remove', { id: command.id })
+        out(`Removed the host ${command.id}.\n`)
+      }
+      return 0
+    } catch (error) {
+      if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
+      if (error instanceof ControlError) throw new Failure(error.message)
+      throw error
+    }
+  }
+  let client: ControlClient
+  try {
+    client = await connectControl(socket)
+  } catch (error) {
+    if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
+    throw error
+  }
+  const stop = new AbortController()
+  const abort = (): void => stop.abort()
+  process.once('SIGINT', abort)
+  const questions = terminalQuestions(process.stdin, process.stdout)
+  try {
+    const terminal = { write: out, ask: questions.ask }
+    if (command.kind === 'hosts-add') {
+      return await pairHostLink(client, command.link, terminal, stop.signal)
+    }
+    if (command.kind === 'hosts-pair') {
+      return await pairHostDiscovered(
+        client,
+        command.relayId,
+        command.reverse,
+        terminal,
+        stop.signal,
+      )
+    }
+    return await addHostSsh(client, command.address, terminal, stop.signal)
+  } catch (error) {
+    if (error instanceof ControlError) throw new Failure(error.message)
+    throw error
+  } finally {
+    questions.close()
+    process.off('SIGINT', abort)
   }
 }

@@ -39,18 +39,22 @@ import { checkRelayHere } from '../remote-host/relay-net'
 import type { HostAdmin } from '../main/host-admin'
 import { Account, NotSignedIn } from '../main/account'
 import { accountBaseUrl, AccountApi, clientInfo, DAEMON_CLIENT } from '../main/account/service'
-import { accountFile } from '../main/account/store'
+import { accountFile, loadAccountDeviceId } from '../main/account/store'
 import { MarketUnauthorized, runMarketCall } from '../main/market-api'
 import { locale as currentLocale, setLocale, t } from '../main/i18n'
 import { createLogger } from '../main/log'
 import { MarketKeys, marketKeysFile } from '../main/market-keys'
+import { SshAuditLog, sshAuditFile } from '../main/ssh-audit'
+import { SshSecretsStore, sshSecretsFile } from '../main/ssh-secrets'
+import { SshVault, sshVaultFile } from '../main/ssh-vault'
 import { installDiscoveredMcp } from '../main/mcp-install'
 import { RelayFeatures, RelayToken, readRelayFeatures } from '../main/relay-token'
-import { nodeSystemReleaseForRun } from '../main/system-name'
+import { nodeSystemNameForRun, nodeSystemReleaseForRun } from '../main/system-name'
 import type { RemoteIdentity } from '../main/remote-identity'
 import { SettingsStore } from '../main/settings'
 import { answerSettingsCall } from '../main/settings-call'
 import { SettingsError } from '../main/settings-schema'
+import { createDaemonAccountAttacher } from './account'
 import { startDaemonAdmin } from './admin'
 import {
   callControl,
@@ -69,6 +73,7 @@ import { Hosts } from './hosts'
 import { takeDebugRun } from './debug'
 import {
   keyIsPrivate,
+  loadDeviceHostKey,
   loadHostKey,
   loadRelayHostKey,
   newHostKey,
@@ -79,7 +84,7 @@ import {
 import { proxiedFetch } from './proxy'
 import { keyPath } from './paths'
 import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
-import { DaemonSignIn } from './sign-in'
+import { DaemonUpdater } from './remote-updater'
 import { readSshPort, writeSshPort } from './ssh-port'
 
 const log = createLogger('daemon')
@@ -204,6 +209,27 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   }
   // Only the connection that opened a code may answer for it.
   const codeOwners = new Map<number, ControlConnection>()
+  // 只有发起出向主机配对的控制连接才能确认核对码，断开时自动关闭未完成配对。
+  const hostPairOwners = new Map<number, ControlConnection>()
+  const openHostPairing = (
+    connection: ControlConnection,
+    start: (listener: (pairing: import('@shared/remote/hosts').HostPairingState) => void) => number,
+  ): { pairId: number } => {
+    const running = starting()
+    let pairId = 0
+    pairId = start((pairing) => {
+      if (pairing.state === 'added' || pairing.state === 'failed') hostPairOwners.delete(pairId)
+      connection.notify({ type: 'host-pairing', pairId, pairing })
+    })
+    hostPairOwners.set(pairId, connection)
+    connection.onClose(() => {
+      if (hostPairOwners.get(pairId) === connection) {
+        hostPairOwners.delete(pairId)
+        running.closeHostPairing(pairId)
+      }
+    })
+    return { pairId }
+  }
   const handlers: ControlHandlers = {
     status: async () => status(),
     'host.socket': async ({ host }) => {
@@ -295,9 +321,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       starting()
       return terminalReport()
     },
-    'terminal.set': async ({ allowed }) => {
+    'terminal.set': async () => {
       starting()
-      changeSettings({ remote: { terminal: allowed } })
+      // 已配对设备默认始终允许使用终端，保留旧控制命令兼容但不再写入禁用态
+      changeSettings({ remote: { terminal: true } })
       return terminalReport()
     },
     'relay.get': async () => starting().relayReport(),
@@ -335,6 +362,25 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       await account?.reload()
       return null
     },
+    'hosts.list': async () => starting().knownHosts(),
+    'hosts.discover': async () => starting().discoverHosts(),
+    'hosts.pair': async ({ link }, connection) =>
+      openHostPairing(connection, (listener) => starting().pairHost(link, listener)),
+    'hosts.pairDiscovered': async ({ relayId }, connection) =>
+      openHostPairing(connection, (listener) => starting().pairDiscoveredHost(relayId, listener)),
+    'hosts.addSsh': async ({ address }, connection) =>
+      openHostPairing(connection, (listener) => starting().addSshHost(address, listener)),
+    'hosts.pairMatch': async ({ pairId, match, reverse }, connection) => {
+      if (hostPairOwners.get(pairId) !== connection) {
+        throw new ControlError('not_found', 'This connection opened no such pairing')
+      }
+      starting().matchHostPairing(pairId, match, reverse === true)
+      return null
+    },
+    'hosts.remove': async ({ id }) => {
+      await starting().removeHost(id)
+      return null
+    },
     'ssh.setup': async ({ device }) => {
       const running = starting()
       // Throws while nothing listens, before the device is added.
@@ -355,6 +401,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   let settings: SettingsStore
   let identity: RemoteIdentity
   let relayKey: RemoteIdentity | null = null
+  let deviceKey: RemoteIdentity | null = null
   let sshPort: number | null
   try {
     await chmod(options.controlSocket, 0o600)
@@ -390,6 +437,14 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   } catch (error) {
     log.error(`The relay cannot be used without its key: ${(error as Error).message}`)
   }
+  try {
+    deviceKey = await loadDeviceHostKey(options.dataPath, (message) => log.warn(message))
+  } catch (error) {
+    log.error(
+      `Outbound host connections cannot start without a device key: ${(error as Error).message}`,
+    )
+  }
+  const devicePlatform = await nodeSystemNameForRun().catch(() => process.platform)
   // The own relay's key, in a file only the user can read, as the host's private key is.
   let accessKey = await loadAccessKey(options.dataPath, NO_SYSTEM_ENCRYPTION).catch(
     (error: unknown) => {
@@ -416,9 +471,18 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     log.error(`The account cannot be used: ${(error as Error).message}`)
   }
   // `kettu login` writes the sign-in; the daemon refreshes its tokens for the relay from it.
+  const hostName = (): string => settings.get().remote.name ?? os.hostname()
   let account: Account | null = null
   let relayToken: RelayToken | null = null
   if (accountBase) {
+    const accountLog = createLogger('account')
+    const daemonDeviceId = (): Promise<string | undefined> =>
+      loadAccountDeviceId(options.dataPath, (message) => accountLog.warn(message)).catch(
+        (error: unknown) => {
+          accountLog.warn(`Could not load account device id: ${(error as Error).message}`)
+          return undefined
+        },
+      )
     account = await Account.load({
       file: accountFile(options.dataPath),
       api: new AccountApi(
@@ -427,14 +491,21 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       ),
       client: DAEMON_CLIENT,
       cipher: NO_SYSTEM_ENCRYPTION,
-      clientInfo: async () =>
-        clientInfo({
+      clientInfo: async () => {
+        const [osRelease, deviceId] = await Promise.all([
+          nodeSystemReleaseForRun(),
+          daemonDeviceId(),
+        ])
+        return clientInfo({
           kind: 'daemon',
-          name: settings.get().remote.name ?? os.hostname(),
-          os: await nodeSystemReleaseForRun(),
+          name: hostName(),
+          os: osRelease,
           arch: process.arch,
           version: options.version,
-        }),
+          ...(deviceId ? { device_id: deviceId } : {}),
+        })
+      },
+      deviceName: hostName,
       locale: currentLocale,
       openBrowser: () => Promise.reject(new Error('The daemon signs in with kettu login')),
       bringToFront: () => {},
@@ -448,7 +519,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         hosts?.settingsChanged(new Set(['remote']))
         hosts?.marketAccountChanged()
       },
-      log: createLogger('account'),
+      log: accountLog,
     })
   }
   const signedIn = (): boolean => account?.status().state === 'signed-in'
@@ -486,20 +557,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   }
   delete hostEnv[SERVICE_ENV]
   const reportShelf = new ReportShelf(reportsFolder(options.dataPath))
-  let signIn: DaemonSignIn | null = null
-  try {
-    signIn = new DaemonSignIn(
-      new AccountApi(
-        accountBaseUrl(options.env),
-        proxiedFetch(() => settings.get().proxy, options.env),
-      ),
-      accountFile(options.dataPath),
-      NO_SYSTEM_ENCRYPTION,
-      (message) => log.warn(message),
-    )
-  } catch (error) {
-    log.warn(`Problem reports cannot be submitted: ${(error as Error).message}`)
-  }
   // The data folder is the user's alone, which is all that guards the keys without encryption.
   const marketKeys = await MarketKeys.load({
     file: marketKeysFile(options.dataPath),
@@ -509,16 +566,50 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     changed: (contents) => hosts?.marketKeysChanged(contents),
     log: createLogger('market-keys'),
   })
+  const sshSecrets = await SshSecretsStore.load({
+    file: sshSecretsFile(options.dataPath),
+    cipher: null,
+    changed: (secrets) => hosts?.sshSecretsChanged(secrets),
+    log: createLogger('ssh-secrets'),
+  })
+  const sshVault = await SshVault.load({
+    file: sshVaultFile(options.dataPath),
+    secrets: sshSecrets,
+    changed: (snapshot) => {
+      hosts?.sshVaultChanged(snapshot)
+      admin?.sshVaultChanged(snapshot)
+    },
+    log: createLogger('ssh-vault'),
+  })
+  const sshAudit = new SshAuditLog(sshAuditFile(options.dataPath), createLogger('ssh-audit'))
   settings.onChange((_, changed) => {
     if (changed.has('marketplace')) marketKeys.prune()
   })
+  // 采集静态系统与运行用户信息，供 remote-host 在 Welcome 中随 daemon 元数据一并上报。
+  const daemonOs = await nodeSystemReleaseForRun().catch(() => process.platform)
+  const daemonUser = (() => {
+    try {
+      const name = os.userInfo().username.trim()
+      return name || undefined
+    } catch {
+      return undefined
+    }
+  })()
   const running = new Hosts({
     bundleDir: options.bundleDir,
     dataPath: options.dataPath,
     version: options.version,
     systemLocale,
+    daemonInfo: {
+      os: daemonOs,
+      arch: process.arch,
+      ...(daemonUser ? { user: daemonUser } : {}),
+    },
     settings: () => settings.get(),
     marketKeys: () => marketKeys.contentsForHost(),
+    sshVault: () => sshVault.snapshot(),
+    sshSecrets: () => sshSecrets.pushPayload(),
+    onSshAudit: (record) => void sshAudit.append(record),
     marketOAuth: (serverId, state) => void marketKeys.setOAuth(serverId, state),
     installMcp: (entries) => installDiscoveredMcp(settings, marketKeys, entries),
     mcpBackupKey: () =>
@@ -534,6 +625,12 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     firstStart: (harnesses) => settings.firstStart(harnesses),
     pluginThemes: () => admin?.refreshThemes(),
     privateKey: identity.privateKey,
+    deviceKey: deviceKey?.privateKey ?? null,
+    devicePlatform,
+    accessToken: async () =>
+      signedIn() && account
+        ? ((await account.currentToken().catch(() => null))?.token ?? null)
+        : null,
     newIdentity: async () => (await newHostKey(options.dataPath)).privateKey,
     relayKey: relayKey?.privateKey ?? null,
     accessKey: () => accessKey,
@@ -620,6 +717,29 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       changed: () => running.relayChanged(),
       check: checkRelayHere,
     })
+  const updater = new DaemonUpdater({
+    version: options.version,
+    bundleDir: options.bundleDir,
+    service: options.env[SERVICE_ENV] === '1',
+    env: options.env,
+    releaseOptions: () => {
+      const current = settings.get()
+      return { cloudEnabled: current.cloud.enabled, source: current.updates.source }
+    },
+    fetch: ((input, init) =>
+      proxiedFetch(() => settings.get().proxy, options.env)(
+        String(input),
+        init ?? {},
+      )) as typeof fetch,
+    busyWork: async (timeoutMs) => {
+      const [sessions, terminals] = await Promise.all([
+        running.busySessions(timeoutMs),
+        running.busyTerminals(timeoutMs),
+      ])
+      return { sessions, terminals }
+    },
+    onChanged: (next) => admin?.updatesChanged(next),
+  })
   admin = await startDaemonAdmin({
     dataPath: options.dataPath,
     version: options.version,
@@ -627,7 +747,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     hosts: running,
     env: options.env,
     marketKeys,
+    sshVault,
+    sshAudit,
     useOwnRelay: useOwn,
+    updates: updater,
     report: async (request) =>
       bundleForDevice(
         await daemonReport(
@@ -640,9 +763,17 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       ),
     submitReport: async (ref) => {
       const shelved = reportShelf.get(ref)
-      if (!shelved?.request || !signIn) return { ok: false, reason: 'failed' }
-      return submitBundle(shelved.file, shelved.request.description, options.version, signIn)
+      if (!shelved?.request || !account) return { ok: false, reason: 'failed' }
+      // Reuse the daemon's single Account instance so report submission shares its single-flight
+      // refresh lock and never races with relay/market token rotations.
+      return submitBundle(shelved.file, shelved.request.description, options.version, account)
     },
+    attachAccount: createDaemonAccountAttacher({
+      file: accountFile(options.dataPath),
+      cipher: NO_SYSTEM_ENCRYPTION,
+      account,
+      log,
+    }),
     diagnostics: {
       status: () => daemonDiagnosticsStatus(),
       clearVerbose: async () => {
@@ -679,8 +810,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   applyVerbose()
   settings.onChange((_, changed) => {
     if (changed.has('diagnostics')) applyVerbose()
+    if (changed.has('remote')) void account?.syncClientName()
   })
   running.start()
+  if (signedIn()) void account?.syncClientName()
   relayToken?.update()
   // A container names its relay in the environment, checked and applied at every start.
   const relayLink = options.env[RELAY_LINK_ENV]?.trim()
@@ -725,12 +858,12 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       connectedDevices: hosts?.connectedDevices() ?? null,
       direct: hosts?.directStatus() ?? null,
       debug: debugPorts ? { inspectors: debugPorts.status().inspectors, file: debugFile() } : null,
-      ...(hosts ? { relay: hosts.relayReport() } : {}),
+      ...(hosts ? { relay: hosts.relayReport(), remoteHosts: hosts.remoteHostsSummary() } : {}),
     }
   }
 
   function terminalReport(): TerminalReport {
-    return { allowed: settings.get().remote.terminal }
+    return { allowed: true }
   }
 
   function directReport(): DirectReport {
@@ -754,10 +887,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       stopped ??= (async () => {
         stopping = true
         log.info('Stopping')
+        updater.stop()
         relayToken?.stop()
         account?.stop()
         await running.stop()
-        await Promise.all([settings.flush(), marketKeys.flush()])
+        await Promise.all([settings.flush(), marketKeys.flush(), sshAudit.flush()])
         // Held until now, so a daemon that starts meanwhile cannot run hosts beside these.
         await release(server, options.controlSocket)
         log.info('Stopped')

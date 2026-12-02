@@ -4,6 +4,7 @@ import { Add01Icon, AlertCircleIcon, RefreshIcon, Tick02Icon } from '@hugeicons/
 import { useTranslation } from 'react-i18next'
 import { otherAccount, type PairedDevice } from '@shared/remote/device'
 import type { RemoteStatus } from '@shared/remote/status'
+import type { RemotePreventSleep } from '@shared/settings'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -21,12 +22,14 @@ import { useHostContext, useHostHas } from '@renderer/lib/host-features'
 import { isMac, isWeb, isWindows } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { useHostScope } from '@renderer/stores/host-scope'
+import { nextLocalHostName } from '@renderer/stores/hosts'
 import { openSettingsItem } from '@renderer/stores/view'
 import {
   CONFIRM,
   ControlError,
   DangerButton,
   Pill,
+  Segmented,
   SetButton,
   SetInput,
   SettingSwitch,
@@ -211,7 +214,9 @@ function RetryDirect() {
   return (
     <>
       <ControlError error={error} />
-      {!readOnly && <SetButton onClick={focusDirectPort}>{t('remote.status.changePort')}</SetButton>}
+      {!readOnly && (
+        <SetButton onClick={focusDirectPort}>{t('remote.status.changePort')}</SetButton>
+      )}
       <SetButton
         loading={refresh.phase === 'turning'}
         icon={<Icon icon={refresh.phase === 'done' ? Tick02Icon : RefreshIcon} size={14} />}
@@ -265,10 +270,9 @@ export function HostNameField({ label }: { label: string }) {
   const [apply, error] = useApply()
   const commit = (): void => {
     if (draft === null) return
-    const next = [...draft.trim()].slice(0, 64).join('').trim()
+    const next = nextLocalHostName(name, systemName, draft)
     setDraft(null)
-    const kept = next === '' || next === systemName ? null : next
-    if (kept !== name) apply({ remote: { name: kept } })
+    if (next.changed) apply({ remote: { name: next.value } })
   }
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -294,6 +298,37 @@ export function HostNameField({ label }: { label: string }) {
         onChange={(event) => setDraft(event.target.value)}
         onBlur={commit}
         onKeyDown={onKeyDown}
+      />
+    </>
+  )
+}
+
+/** Idle sleep policy while remote access runs on this desktop computer. */
+export function PreventSleepChoice({ label }: { label: string }) {
+  const { hostId, useSettingsStore } = useHostScope()
+  const { t } = useTranslation('settings')
+  const readOnly = isWeb || hostId !== null
+  const value = useSettingsStore((s) => s.settings.remote.preventSleep)
+  const [apply, error] = useApply()
+  if (readOnly) {
+    return (
+      <Pill tone={value === 'off' ? 'neutral' : 'success'}>
+        {t(`remote.preventSleep.${value}`)}
+      </Pill>
+    )
+  }
+  return (
+    <>
+      <ControlError error={error} />
+      <Segmented<RemotePreventSleep>
+        label={label}
+        value={value}
+        options={[
+          { value: 'off', label: t('remote.preventSleep.off') },
+          { value: 'ac', label: t('remote.preventSleep.ac') },
+          { value: 'always', label: t('remote.preventSleep.always') },
+        ]}
+        onChange={(next) => apply({ remote: { preventSleep: next } })}
       />
     </>
   )
@@ -371,9 +406,7 @@ export function NoDevices() {
       : hostName
         ? 'remote.readOnly.emptyHint'
         : 'remote.readOnly.emptyHintGeneric'
-    return (
-      <EmptyRow title={t('remote.devices.emptyTitle')} hint={t(hintKey, { host: hostName })} />
-    )
+    return <EmptyRow title={t('remote.devices.emptyTitle')} hint={t(hintKey, { host: hostName })} />
   }
   return (
     <>
@@ -433,25 +466,6 @@ export function StaleNote() {
         count: left,
       })}
     </GroupNote>
-  )
-}
-
-/** Allow terminal: whether devices may use this computer's terminal. */
-export function TerminalSwitch({ label }: { label: string }) {
-  const { hostId, useSettingsStore } = useHostScope()
-  const readOnly = isWeb || hostId !== null
-  const checked = useSettingsStore((s) => s.settings.remote.terminal)
-  const [apply, error] = useApply()
-  if (readOnly) return <RemoteBooleanPill value={checked} />
-  return (
-    <>
-      <ControlError error={error} />
-      <SettingSwitch
-        label={label}
-        checked={checked}
-        onChange={(v) => apply({ remote: { terminal: v } })}
-      />
-    </>
   )
 }
 

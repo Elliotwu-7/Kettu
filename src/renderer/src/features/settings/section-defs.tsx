@@ -22,6 +22,7 @@ import { useShallow } from 'zustand/react/shallow'
 import type { AgentStatus } from '@shared/agent-host'
 import type { ArtifactConsentRow } from '@shared/artifact-capabilities'
 import { originLabel } from '@shared/browser'
+import { hostDisplayName } from '@shared/remote/hosts'
 import { USER_FONT_ROLES } from '@shared/settings'
 import type { AgentId, HarnessId } from '@shared/thread'
 import { programHere } from '@renderer/features/agents/harness-problem'
@@ -49,6 +50,10 @@ import { useWebHostStore } from '@renderer/stores/web-host'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useUpdatesStore } from '@renderer/stores/updates'
 import { openAgentSettings, openHarnessSettings, openSettingsItem } from '@renderer/stores/view'
+import {
+  CheckAllUpdatesButton,
+  FleetUpdateCard,
+} from '@renderer/features/updates/fleet-update-card'
 import { pageRow } from '@renderer/features/sidebar/sidebar-pages'
 import {
   AboutHero,
@@ -91,7 +96,7 @@ import { useCloudOffHere } from './use-cloud-off-here'
 import { useGitHubOnly } from './use-github-only'
 import { FontFamily, FontsCard } from './font-family'
 import { ConsentRow, ConsentsState } from './artifacts-section'
-import { GroupNote } from './rows'
+import { GroupNote, PageHeader } from './rows'
 import { BROUGHT_SHOWN, useBroughtSites } from './brought-sites'
 import { BringSignInsRow, BroughtMoreRow, BroughtSiteRow } from './sign-ins-rows'
 import { HostPage } from './host-page'
@@ -105,6 +110,7 @@ import {
 import { useDiscoveredHosts } from './use-discovered'
 import {
   AddHostButton,
+  AutoUpdateSshDaemonsSwitch,
   HostRow,
   HostsLoading,
   HostsNote,
@@ -144,6 +150,8 @@ import {
   BoardPlacement,
   ClearBrowsingData,
   CloseSidePanelWithLastTab,
+  CodeBlockExpand,
+  CodeBlockWrap,
   CodeSize,
   CollapseOlderSessionsChoice,
   ColorMode,
@@ -155,10 +163,12 @@ import {
   GeneralSwitch,
   GuidedQuestions,
   LightModelChoice,
+  ThinkingTranslationModelChoice,
   GhTool,
   GiteeTool,
   GitTool,
   Language,
+  NewSessionBoard,
   NewSessionListChoice,
   NotificationPreview,
   NotificationSwitch,
@@ -172,6 +182,8 @@ import {
   SendKey,
   ShellPicker,
   SidebarHover,
+  TerminalCtrlCopyPaste,
+  WebLinkPreviews,
   WebNotificationsNote,
   TextSize,
   ThoughtExpandChoice,
@@ -181,7 +193,14 @@ import {
 import { useAllowedSites } from './allowed-sites'
 import { SidebarCard } from './sidebar-pages'
 import { ThemeTiles } from './theme-section'
-import { ClearRecord, FromComputer, LogRow, SidebarEnd, SyncLogs } from './usage-section'
+import {
+  ClearRecord,
+  FromComputer,
+  LogRow,
+  SidebarEnd,
+  SyncLogs,
+  TokenUnitChoice,
+} from './usage-section'
 import { BrowserNameField, ForgetHost, OtherWebHosts, WebHostRow } from './web-host-section'
 
 // The sections of the Settings page as data, so search and the match counts read the same rows
@@ -242,12 +261,6 @@ export function useGeneralSection(): SectionDef {
         render: () => <RunningSend />,
       },
       {
-        id: 'default-agent',
-        setting: 'general.default-agent',
-        group: sessions,
-        render: () => <DefaultAgent />,
-      },
-      {
         id: 'new-session-list',
         setting: 'general.new-session-list',
         group: sessions,
@@ -285,44 +298,6 @@ export function useGeneralSection(): SectionDef {
         render: () => (
           <GeneralSwitch field="confirmQuitWhileRunning" label={t('general.confirmQuit.name')} />
         ),
-      },
-      {
-        id: 'session-titles',
-        setting: 'general.session-titles',
-        group: sessions,
-        render: () => (
-          <GeneralSwitch field="sessionTitles" label={t('general.sessionTitles.name')} />
-        ),
-      },
-      {
-        id: 'continue-after-limit',
-        setting: 'general.continue-after-limit',
-        group: sessions,
-        render: () => (
-          <GeneralSwitch field="continueAfterLimit" label={t('general.continueAfterLimit.name')} />
-        ),
-      },
-      {
-        id: 'prompt-suggestions',
-        setting: 'general.prompt-suggestions',
-        group: sessions,
-        render: () => (
-          <GeneralSwitch field="promptSuggestions" label={t('general.promptSuggestions.name')} />
-        ),
-      },
-      {
-        id: 'agent-passwords',
-        setting: 'general.agent-passwords',
-        group: sessions,
-        render: () => (
-          <GeneralSwitch field="agentPasswords" label={t('general.agentPasswords.name')} />
-        ),
-      },
-      {
-        id: 'light-model',
-        setting: 'general.light-model',
-        group: sessions,
-        render: () => <LightModelChoice label={t('general.lightModel.name')} />,
       },
       {
         id: 'background',
@@ -369,6 +344,12 @@ export function useGeneralSection(): SectionDef {
         render: () => <AutoExpandDepthChoice label={t('general.autoExpandDepth.name')} />,
       },
       {
+        id: 'web-link-previews',
+        setting: 'general.web-link-previews',
+        group: thread,
+        render: () => <WebLinkPreviews label={t('general.webLinkPreviews.name')} />,
+      },
+      {
         id: 'open-at-login',
         setting: 'general.open-at-login',
         description: openAtLoginDescription,
@@ -404,6 +385,7 @@ export function useGeneralSection(): SectionDef {
 
 export function useConversationSection(): SectionDef {
   const { t } = useTranslation('settings')
+  const board = group('board', t('conversation.groups.board'))
   return {
     id: 'conversation',
     title: t('sections.conversation'),
@@ -413,8 +395,14 @@ export function useConversationSection(): SectionDef {
       {
         id: 'board-placement',
         setting: 'conversation.board-placement',
-        group: group('board', t('conversation.groups.board')),
+        group: board,
         render: () => <BoardPlacement />,
+      },
+      {
+        id: 'new-session-board',
+        setting: 'conversation.new-session-board',
+        group: board,
+        render: () => <NewSessionBoard />,
       },
       {
         id: 'guided-questions',
@@ -432,6 +420,7 @@ export function useAppearanceSection(): SectionDef {
   const fonts = group('fonts', t('appearance.groups.fonts'), {
     card: () => <FontsCard />,
   })
+  const conversation = group('conversation', t('appearance.groups.conversation'))
   const sidebar = group('sidebar', t('appearance.groups.sidebar'), {
     card: (rows) => <SidebarCard rows={rows} />,
   })
@@ -518,8 +507,20 @@ export function useAppearanceSection(): SectionDef {
       {
         id: 'conversation-width',
         setting: 'appearance.conversation-width',
-        group: group('conversation', t('appearance.groups.conversation')),
+        group: conversation,
         render: () => <ConversationWidth />,
+      },
+      {
+        id: 'code-block-wrap',
+        setting: 'appearance.code-block-wrap',
+        group: conversation,
+        render: () => <CodeBlockWrap label={t('appearance.codeBlockWrap.name')} />,
+      },
+      {
+        id: 'code-block-expand',
+        setting: 'appearance.code-block-expand',
+        group: conversation,
+        render: () => <CodeBlockExpand label={t('appearance.codeBlockExpand.name')} />,
       },
       {
         id: 'sidebar-hover',
@@ -779,12 +780,19 @@ export function useUsageSection(): SectionDef {
       })),
     )
   }
+  const display = group('display', t('settings.groups.display'))
   rows.push(
     {
       id: 'sidebar',
       setting: 'usage.sidebar',
-      group: group('display', t('settings.groups.display')),
+      group: display,
       render: () => <SidebarEnd />,
+    },
+    {
+      id: 'token-unit',
+      setting: 'usage.token-unit',
+      group: display,
+      render: () => <TokenUnitChoice />,
     },
     {
       id: 'clear-record',
@@ -807,6 +815,59 @@ export function useAgentsSection(): SectionDef {
   const onHost = useHostContext()
   const { useAgentsStore } = useHostScope()
   const agents = useAgentsStore(useShallow((s) => usableAgents(s.order, s.byId)))
+  const sessions = group('sessions', t('agents.groups.sessions'))
+  const sessionRows: RowDef[] = [
+    {
+      id: 'default-agent',
+      setting: 'general.default-agent',
+      group: sessions,
+      render: () => <DefaultAgent />,
+    },
+    {
+      id: 'session-titles',
+      setting: 'general.session-titles',
+      group: sessions,
+      render: () => <GeneralSwitch field="sessionTitles" label={t('general.sessionTitles.name')} />,
+    },
+    {
+      id: 'continue-after-limit',
+      setting: 'general.continue-after-limit',
+      group: sessions,
+      render: () => (
+        <GeneralSwitch field="continueAfterLimit" label={t('general.continueAfterLimit.name')} />
+      ),
+    },
+    {
+      id: 'prompt-suggestions',
+      setting: 'general.prompt-suggestions',
+      group: sessions,
+      render: () => (
+        <GeneralSwitch field="promptSuggestions" label={t('general.promptSuggestions.name')} />
+      ),
+    },
+    {
+      id: 'agent-passwords',
+      setting: 'general.agent-passwords',
+      group: sessions,
+      render: () => (
+        <GeneralSwitch field="agentPasswords" label={t('general.agentPasswords.name')} />
+      ),
+    },
+    {
+      id: 'light-model',
+      setting: 'general.light-model',
+      group: sessions,
+      render: () => <LightModelChoice label={t('general.lightModel.name')} />,
+    },
+    {
+      id: 'thinking-translation-model',
+      setting: 'general.thinking-translation-model',
+      group: sessions,
+      render: () => (
+        <ThinkingTranslationModelChoice label={t('general.thinkingTranslationModel.name')} />
+      ),
+    },
+  ]
   const idleRows = useIdleSessionRows()
   const startedRows = useStartedSessionRows()
   const workflowRows = useWorkflowRows()
@@ -872,6 +933,7 @@ export function useAgentsSection(): SectionDef {
               render: () => null,
             },
           ] satisfies RowDef[])),
+      ...sessionRows,
       ...idleRows,
       ...startedRows,
       ...workflowRows,
@@ -936,36 +998,45 @@ export function useHarnessesSection(): SectionDef {
 
 export function useTerminalSection(): SectionDef {
   const { t } = useTranslation('settings')
+  const rows: RowDef[] = [
+    {
+      id: 'shell',
+      setting: 'terminal.shell',
+      description: isWindows
+        ? t('terminal.shell.descriptionWindows')
+        : t('terminal.shell.description'),
+      group: group('shell', t('terminal.groups.shell')),
+      render: () => <ShellPicker />,
+    },
+    {
+      id: 'font-family',
+      setting: 'terminal.font-family',
+      group: group('display', t('terminal.groups.display')),
+      render: () => <FontFamily label={t('terminal.fontFamily.name')} />,
+    },
+    {
+      id: 'font-size',
+      setting: 'terminal.font-size',
+      group: group('display', t('terminal.groups.display')),
+      // The preview closes the group, with no line under it.
+      layout: 'bare',
+      render: (text) => <FontSize label={text} />,
+    },
+  ]
+  if (!isMac) {
+    rows.push({
+      id: 'ctrl-copy-paste',
+      setting: 'terminal.ctrl-copy-paste',
+      group: group('shortcuts', t('terminal.groups.shortcuts')),
+      render: () => <TerminalCtrlCopyPaste label={t('terminal.ctrlCopyPaste.name')} />,
+    })
+  }
   return {
     id: 'terminal',
     title: t('sections.terminal'),
     description: t('pages.terminal'),
     icon: ComputerTerminal01Icon,
-    rows: [
-      {
-        id: 'shell',
-        setting: 'terminal.shell',
-        description: isWindows
-          ? t('terminal.shell.descriptionWindows')
-          : t('terminal.shell.description'),
-        group: group('shell', t('terminal.groups.shell')),
-        render: () => <ShellPicker />,
-      },
-      {
-        id: 'font-family',
-        setting: 'terminal.font-family',
-        group: group('display', t('terminal.groups.display')),
-        render: () => <FontFamily label={t('terminal.fontFamily.name')} />,
-      },
-      {
-        id: 'font-size',
-        setting: 'terminal.font-size',
-        group: group('display', t('terminal.groups.display')),
-        // The preview closes the group, with no line under it.
-        layout: 'bare',
-        render: (text) => <FontSize label={text} />,
-      },
-    ],
+    rows,
   }
 }
 
@@ -1352,8 +1423,14 @@ function useDesktopHostsSection(): SectionDef {
   useEffect(() => {
     void loadHosts()
   }, [])
+  const hasRemoteHosts = (status?.hosts?.length ?? 0) > 0
   const list = group('hosts', t('sections.hosts'), {
-    actions: <AddHostButton />,
+    actions: (
+      <>
+        {hasRemoteHosts && <CheckAllUpdatesButton />}
+        <AddHostButton />
+      </>
+    ),
     note: <HostsNote />,
   })
   const hosts = status?.hosts
@@ -1375,7 +1452,15 @@ function useDesktopHostsSection(): SectionDef {
       setting: 'hosts.this-computer',
       item: {
         name: status?.self.name ?? t('hosts.self.label'),
-        description: t('hosts.self.label'),
+        description: [
+          t('hosts.self.label'),
+          status?.self.systemName && status.self.systemName !== status.self.name
+            ? status.self.systemName
+            : null,
+          status?.self.version ? t('hosts.version', { version: status.self.version }) : null,
+        ]
+          .filter((part): part is string => !!part)
+          .join(' \u00b7 '),
       },
       group: list,
       layout: 'custom',
@@ -1384,7 +1469,7 @@ function useDesktopHostsSection(): SectionDef {
     ...(hosts ?? []).map((host): RowDef => ({
       id: host.id,
       setting: 'hosts.hosts',
-      item: { name: host.name, description: hostLine(t, host) },
+      item: { name: hostDisplayName(host), description: hostLine(t, host) },
       group: list,
       layout: 'custom',
       render: () => <HostRow host={host} />,
@@ -1410,6 +1495,13 @@ function useDesktopHostsSection(): SectionDef {
       render: () => <HostsLoading />,
     })
   }
+  const sshUpdates = group('ssh-updates', t('hosts.sshUpdates.group'))
+  rows.push({
+    id: 'auto-update-ssh-daemons',
+    setting: 'hosts.auto-update-ssh-daemons',
+    group: sshUpdates,
+    render: () => <AutoUpdateSshDaemonsSwitch label={t('hosts.sshUpdates.autoUpdate.name')} />,
+  })
   const relayNodes = status?.relayNodes
   if (relayNodes && (relayNodes.official.length > 0 || relayNodes.own.length > 0)) {
     const relayNodesGroup = group('relay-nodes', t('hosts.relayNodes.group'), {
@@ -1483,6 +1575,14 @@ function useDesktopHostsSection(): SectionDef {
     title: t('sections.hosts'),
     description: t('pages.hosts'),
     icon: ServerStack02Icon,
+    hero: (
+      <>
+        <PageHeader id="settings-hosts" title={t('sections.hosts')}>
+          {t('pages.hosts')}
+        </PageHeader>
+        <FleetUpdateCard />
+      </>
+    ),
     rows,
     itemPage: (id: string) => <HostPage id={id} />,
   }

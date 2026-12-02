@@ -21,6 +21,7 @@ import { originLabel } from '@shared/browser'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
 import { LOCALES, LOCALE_NAMES, type LanguageSetting } from '@shared/locale'
 import {
+  appliesCustomProxyToBrowser,
   AUTO_EXPAND_DEPTHS,
   AUTO_EXPAND_TOOLS,
   CODE_SIZES,
@@ -33,10 +34,11 @@ import {
   stepZoom,
   type LightModel,
   type SettingsFile,
+  type ThinkingTranslationModel,
   type ZoomStep,
 } from '@shared/settings'
-import type { AgentOptions, LightAgent } from '@shared/agent-host'
-import type { AgentId, ConfigOption } from '@shared/thread'
+import type { AgentOptions, AgentStatus, LightAgent } from '@shared/agent-host'
+import type { AgentId } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { BrandIcon } from '@renderer/components/brand'
@@ -79,11 +81,11 @@ import { formatShortcut, hostPlatform, isMac, isWeb, isWindows } from '@renderer
 import { useAppInfo } from '@renderer/lib/use-app-info'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
 import { agentKey, optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
-import { agentName, isInstalled, usableAgents, useAgentsStore } from '@renderer/stores/agents'
+import { agentName, isInstalled, menuAgents, usableAgents } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useOtherHost } from '@renderer/stores/hosts'
 import { moveBoardPlacement } from '@renderer/features/shell/open-surfaces'
-import { useViewStore } from '@renderer/stores/view'
+import { setNewSessionBoardMode, useViewStore } from '@renderer/stores/view'
 import { homeStart } from '@renderer/web/host-path'
 import { askHostPath } from '@renderer/web/host-path-request'
 import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
@@ -113,6 +115,7 @@ import {
 } from './controls'
 import type { AllowedSite } from './allowed-sites'
 import { LanguageFlag } from './language-flag'
+import { modelGroups, modelName, pinnedValue } from './model-picker-options'
 import { BlockLine, FlashMark, GroupNote, ItemLine, Notice, Thing } from './rows'
 import { useApply } from './use-apply'
 
@@ -152,9 +155,10 @@ export function Language() {
 
 export function DefaultAgent() {
   const { t } = useTranslation('settings')
+  const { hostId, useAgentsStore: useScopedAgentsStore } = useHostScope()
   const value = useSettings().general.defaultAgent
   // The fake agent is a development tool, not a choice for everyday use.
-  const agents = useAgentsStore(
+  const agents = useScopedAgentsStore(
     useShallow((s) => usableAgents(s.order, s.byId).filter((a) => a.id !== 'fake-agent')),
   )
   const [apply, error] = useApply()
@@ -166,7 +170,7 @@ export function DefaultAgent() {
       return {
         value: agent.id as string,
         label: agent.name,
-        icon: <AgentMark agent={agent.id} className="size-4" />,
+        icon: <AgentMark agent={agent.id} hostId={hostId} className="size-4" />,
         disabled: !!reason || off,
         hint: reason ? shortLabel(reason) : off ? t('agents.turnedOff') : undefined,
       }
@@ -259,57 +263,183 @@ export function GeneralSwitch({
   )
 }
 
-/** An agent's models as last read, each listed once, in the agent's groups. */
-function modelGroups(
-  options: AgentOptions | undefined,
-): { group: string | null; models: ModelChoice[] }[] {
-  const option = options?.config.find((o) => o.category === 'model' && o.type === 'select')
-  const choices = (option?.choices ?? []).filter((choice) => choice.shownAs === undefined)
-  const groups: { group: string | null; models: ModelChoice[] }[] = []
-  for (const choice of choices) {
-    const group = choice.group ?? null
-    const last = groups.at(-1)
-    if (last && last.group === group) last.models.push(choice)
-    else groups.push({ group, models: [choice] })
+/** Installed, enabled agents on this host that `agents.lightAgents` leaves out. */
+function hiddenLightAgents(
+  enabled: readonly AgentStatus[],
+  light: readonly LightAgent[] | null,
+): AgentStatus[] {
+  if (light === null) return []
+  const allowed = new Set(light.map((agent) => agent.agentId))
+  return enabled.filter((agent) => !allowed.has(agent.id))
+}
+
+/** Formats a short list of agent names in the active interface language. */
+function formatAgentList(names: readonly string[], locale: string): string {
+  try {
+    return new Intl.ListFormat(locale, { type: 'conjunction', style: 'narrow' }).format(names)
+  } catch {
+    return names.join(', ')
   }
-  return groups
 }
 
-type ModelChoice = NonNullable<ConfigOption['choices']>[number]
-
-/** The name the agent lists a model by, as last read. */
-function modelName(options: AgentOptions | undefined, model: string): string | null {
-  const option = options?.config.find((o) => o.category === 'model' && o.type === 'select')
-  return option?.choices?.find((choice) => choice.value === model)?.name ?? null
-}
-
-/** A pinned choice as one radio value: the agent and the model, which no model id holds. */
-const pinnedValue = (agentId: AgentId, model: string) => `${agentId}\0${model}`
-
-/** The model Kettu's own requests ask: a small one, the session's, or one agent's pinned model. */
-export function LightModelChoice({ label }: { label: string }) {
-  const { t } = useTranslation('settings')
-  const { hostId, request } = useHostScope()
-  // A host older than the setting has none, and works as its default.
-  const value: LightModel = useSettings().general.lightModel ?? DEFAULT_SETTINGS.general.lightModel
+/** Loads hidden-capable agents on the scoped host and tracks any filtered-out enabled agents. */
+function useLightModelAgents() {
+  const { t, i18n } = useTranslation('settings')
+  const { hostId, request, useAgentsStore: useScopedAgentsStore } = useHostScope()
   const options = useAgentOptionsStore((s) => optionsOn(s, hostId))
   const firstReads = useAgentOptionsStore((s) => s.firstReads)
-  const [agents, setAgents] = useState<LightAgent[] | null>(null)
-  const [apply, error] = useApply()
+  const enabledAgents = useScopedAgentsStore(
+    useShallow((s) =>
+      menuAgents(s.order, s.byId).filter((a) => !a.uninstalled && a.id !== 'fake-agent'),
+    ),
+  )
+  const [agentsState, setAgentsState] = useState<{
+    status: 'loading' | 'loaded' | 'error'
+    list: LightAgent[]
+  }>({ status: 'loading', list: [] })
+  const loadSeq = useRef(0)
   // The agents' models are read only once the menu opens, since a first read starts an agent.
   const load = useCallback(
     (models: boolean) => {
+      const seq = ++loadSeq.current
       void request('agents.lightAgents', undefined).then(
         ({ agents: list }) => {
-          setAgents(list)
+          if (loadSeq.current !== seq) return
+          setAgentsState({ status: 'loaded', list })
           if (models) for (const agent of list) void readFirstOptions(hostId, agent.agentId)
         },
-        () => setAgents([]),
+        () => {
+          if (loadSeq.current !== seq) return
+          setAgentsState({ status: 'error', list: [] })
+        },
       )
     },
     [hostId, request],
   )
   useEffect(() => load(false), [load])
+  const agents = agentsState.status === 'loading' ? null : agentsState.list
+  const hiddenAgents =
+    agentsState.status === 'loaded' ? hiddenLightAgents(enabledAgents, agentsState.list) : []
+  const hiddenAgentsList =
+    hiddenAgents.length > 0
+      ? t('general.lightModel.hiddenAgentsList', {
+          agents: formatAgentList(
+            hiddenAgents.map((agent) => agent.name),
+            i18n.language || 'en',
+          ),
+        })
+      : null
+  return { hostId, options, firstReads, agents, hiddenAgents, hiddenAgentsList, load }
+}
+
+/** Shared "A specific model" submenu section for lightweight and thinking translation selectors. */
+function PinnedModelMenuGroup({
+  current,
+  onPick,
+  hostId,
+  options,
+  firstReads,
+  agents,
+  hiddenAgents,
+  hiddenAgentsList,
+}: {
+  current: string
+  onPick: (agentId: AgentId, model: string) => void
+  hostId: string | null
+  options: Partial<Record<AgentId, AgentOptions>>
+  firstReads: Partial<Record<string, { reading?: boolean }>>
+  agents: LightAgent[] | null
+  hiddenAgents: AgentStatus[]
+  hiddenAgentsList: string | null
+}) {
+  const { t } = useTranslation('settings')
+  if (!(agents === null || agents.length > 0 || hiddenAgents.length > 0)) return null
+  return (
+    <>
+      <DropdownMenuSeparator />
+      <DropdownMenuGroup>
+        <DropdownMenuLabel>{t('general.lightModel.pinned')}</DropdownMenuLabel>
+        {agents === null && (
+          <DropdownMenuItem disabled>{t('general.lightModel.reading')}</DropdownMenuItem>
+        )}
+        {agents?.map((agent) => {
+          const groups = modelGroups(options[agent.agentId])
+          const mark = <AgentMark agent={agent.agentId} size={15} hostId={hostId} />
+          if (groups.length === 0) {
+            const reading = firstReads[agentKey(hostId, agent.agentId)]?.reading === true
+            return (
+              <DropdownMenuItem key={agent.agentId} disabled>
+                {mark}
+                <span className="min-w-0 flex-1 truncate">{agent.name}</span>
+                <span className="shrink-0 pl-4 text-hint text-tertiary">
+                  {t(reading ? 'general.lightModel.reading' : 'general.lightModel.noModels')}
+                </span>
+              </DropdownMenuItem>
+            )
+          }
+          return (
+            <DropdownMenuSub key={agent.agentId}>
+              <DropdownMenuSubTrigger>
+                {mark}
+                <span className="min-w-0 flex-1 truncate">{agent.name}</span>
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="max-w-80">
+                <DropdownMenuRadioGroup
+                  value={current}
+                  onValueChange={(picked: string) =>
+                    onPick(agent.agentId, picked.slice(agent.agentId.length + 1))
+                  }
+                >
+                  {groups.map(({ group, models }) => (
+                    <DropdownMenuGroup key={group ?? ''}>
+                      {group !== null && groups.length > 1 && (
+                        <DropdownMenuLabel>{group}</DropdownMenuLabel>
+                      )}
+                      {models.map((model) => (
+                        <DropdownMenuRadioItem
+                          key={model.value}
+                          value={pinnedValue(agent.agentId, model.value)}
+                        >
+                          <span className="min-w-0 truncate">
+                            {group !== null && groups.length > 1
+                              ? splitChoiceName(model)[1]
+                              : model.name}
+                          </span>
+                        </DropdownMenuRadioItem>
+                      ))}
+                    </DropdownMenuGroup>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          )
+        })}
+        {hiddenAgents.length > 0 && (
+          <div
+            data-light-model-hidden-note=""
+            className="space-y-0.5 px-2 pt-1.5 pb-1 text-hint leading-snug text-tertiary"
+          >
+            <p>{t('general.lightModel.hiddenAgentsNote')}</p>
+            {hiddenAgentsList && (
+              <p className="truncate" title={hiddenAgentsList}>
+                {hiddenAgentsList}
+              </p>
+            )}
+          </div>
+        )}
+      </DropdownMenuGroup>
+    </>
+  )
+}
+
+/** The model Kettu's own requests ask: a small one, the session's, or one agent's pinned model. */
+export function LightModelChoice({ label }: { label: string }) {
+  const { t } = useTranslation('settings')
+  const { hostId, options, firstReads, agents, hiddenAgents, hiddenAgentsList, load } =
+    useLightModelAgents()
+  // A host older than the setting has none, and works as its default.
+  const value: LightModel = useSettings().general.lightModel ?? DEFAULT_SETTINGS.general.lightModel
+  const [apply, error] = useApply()
   const pinned = value.mode === 'pinned' ? value : null
   const current = pinned ? pinnedValue(pinned.agentId, pinned.model) : value.mode
   const shown = pinned
@@ -348,75 +478,100 @@ export function LightModelChoice({ label }: { label: string }) {
               </DropdownMenuRadioItem>
             ))}
           </DropdownMenuRadioGroup>
-          {(agents === null || agents.length > 0) && (
-            <>
-              <DropdownMenuSeparator />
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>{t('general.lightModel.pinned')}</DropdownMenuLabel>
-                {agents === null && (
-                  <DropdownMenuItem disabled>{t('general.lightModel.reading')}</DropdownMenuItem>
-                )}
-                {agents?.map((agent) => {
-                  const groups = modelGroups(options[agent.agentId])
-                  const mark = <AgentMark agent={agent.agentId} size={15} hostId={hostId} />
-                  if (groups.length === 0) {
-                    const reading = firstReads[agentKey(hostId, agent.agentId)]?.reading === true
-                    return (
-                      <DropdownMenuItem key={agent.agentId} disabled>
-                        {mark}
-                        <span className="min-w-0 flex-1 truncate">{agent.name}</span>
-                        <span className="shrink-0 pl-4 text-hint text-tertiary">
-                          {t(
-                            reading ? 'general.lightModel.reading' : 'general.lightModel.noModels',
-                          )}
-                        </span>
-                      </DropdownMenuItem>
-                    )
-                  }
-                  return (
-                    <DropdownMenuSub key={agent.agentId}>
-                      <DropdownMenuSubTrigger>
-                        {mark}
-                        <span className="min-w-0 flex-1 truncate">{agent.name}</span>
-                      </DropdownMenuSubTrigger>
-                      <DropdownMenuSubContent className="max-w-80">
-                        <DropdownMenuRadioGroup
-                          value={current}
-                          onValueChange={(picked: string) =>
-                            choose({
-                              mode: 'pinned',
-                              agentId: agent.agentId,
-                              model: picked.slice(agent.agentId.length + 1),
-                            })
-                          }
-                        >
-                          {groups.map(({ group, models }) => (
-                            <DropdownMenuGroup key={group ?? ''}>
-                              {group !== null && groups.length > 1 && (
-                                <DropdownMenuLabel>{group}</DropdownMenuLabel>
-                              )}
-                              {models.map((model) => (
-                                <DropdownMenuRadioItem
-                                  key={model.value}
-                                  value={pinnedValue(agent.agentId, model.value)}
-                                >
-                                  <span className="min-w-0 truncate">
-                                    {group !== null && groups.length > 1
-                                      ? splitChoiceName(model)[1]
-                                      : model.name}
-                                  </span>
-                                </DropdownMenuRadioItem>
-                              ))}
-                            </DropdownMenuGroup>
-                          ))}
-                        </DropdownMenuRadioGroup>
-                      </DropdownMenuSubContent>
-                    </DropdownMenuSub>
-                  )
-                })}
-              </DropdownMenuGroup>
-            </>
-          )}
+          <PinnedModelMenuGroup
+            current={current}
+            onPick={(agentId, model) => choose({ mode: 'pinned', agentId, model })}
+            hostId={hostId}
+            options={options}
+            firstReads={firstReads}
+            agents={agents}
+            hiddenAgents={hiddenAgents}
+            hiddenAgentsList={hiddenAgentsList}
+          />
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </>
+  )
+}
+
+/** Optional dedicated model override for thinking summary translations (defaults to lightModel). */
+export function ThinkingTranslationModelChoice({
+  label,
+  disabled = false,
+}: {
+  label: string
+  disabled?: boolean
+}) {
+  const { t } = useTranslation('settings')
+  const { hostId, options, firstReads, agents, hiddenAgents, hiddenAgentsList, load } =
+    useLightModelAgents()
+  // A host older than the setting has none, and follows the lightweight task model.
+  const value: ThinkingTranslationModel =
+    useSettings().general.thinkingTranslationModel ??
+    DEFAULT_SETTINGS.general.thinkingTranslationModel
+  const [apply, error] = useApply()
+  const pinned = value.mode === 'pinned' ? value : null
+  const current = pinned ? pinnedValue(pinned.agentId, pinned.model) : 'follow'
+  const shown = pinned
+    ? `${agentName(pinned.agentId, hostId)} · ${modelName(options[pinned.agentId], pinned.model) ?? pinned.model}`
+    : t('general.thinkingTranslationModel.follow')
+  const pinnedAgentListed =
+    pinned !== null && agents !== null && agents.some((agent) => agent.agentId === pinned.agentId)
+  const pinnedGroups = pinned ? modelGroups(options[pinned.agentId]) : []
+  const unavailable =
+    pinned && agents !== null && !pinnedAgentListed
+      ? t('general.thinkingTranslationModel.unavailableAgent', {
+          agent: agentName(pinned.agentId, hostId),
+        })
+      : pinned &&
+          pinnedAgentListed &&
+          pinnedGroups.length > 0 &&
+          modelName(options[pinned.agentId], pinned.model) === null
+        ? t('general.thinkingTranslationModel.unavailableModel', {
+            agent: agentName(pinned.agentId, hostId),
+            model: pinned.model,
+          })
+        : null
+  const choose = (next: ThinkingTranslationModel) => {
+    if (JSON.stringify(next) !== JSON.stringify(value)) {
+      apply({ general: { thinkingTranslationModel: next } })
+    }
+  }
+  return (
+    <>
+      <ControlError error={error ?? unavailable} />
+      <DropdownMenu onOpenChange={(open) => !disabled && open && load(true)}>
+        <DropdownMenuTrigger
+          disabled={disabled}
+          className="ui-ss-select k-select"
+          aria-label={label}
+        >
+          <SelectFace
+            mark={pinned ? <AgentMark agent={pinned.agentId} hostId={hostId} /> : undefined}
+            value={shown}
+          />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-64">
+          <DropdownMenuRadioGroup value={current} onValueChange={() => choose({ mode: 'follow' })}>
+            <DropdownMenuRadioItem value="follow">
+              <span className="flex min-w-0 flex-col">
+                <span>{t('general.thinkingTranslationModel.follow')}</span>
+                <span className="text-hint text-tertiary">
+                  {t('general.thinkingTranslationModel.followHint')}
+                </span>
+              </span>
+            </DropdownMenuRadioItem>
+          </DropdownMenuRadioGroup>
+          <PinnedModelMenuGroup
+            current={current}
+            onPick={(agentId, model) => choose({ mode: 'pinned', agentId, model })}
+            hostId={hostId}
+            options={options}
+            firstReads={firstReads}
+            agents={agents}
+            hiddenAgents={hiddenAgents}
+            hiddenAgentsList={hiddenAgentsList}
+          />
         </DropdownMenuContent>
       </DropdownMenu>
     </>
@@ -487,6 +642,21 @@ export function PromptCacheDropNotice({ label }: { label: string }) {
         label={label}
         checked={checked}
         onChange={(v) => apply({ thread: { promptCacheDropNotice: v } })}
+      />
+    </>
+  )
+}
+
+export function WebLinkPreviews({ label }: { label: string }) {
+  const checked = useSettings().thread.webLinkPreviews ?? DEFAULT_SETTINGS.thread.webLinkPreviews
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        onChange={(v) => apply({ thread: { webLinkPreviews: v } })}
       />
     </>
   )
@@ -792,6 +962,36 @@ export function ConversationWidth() {
   )
 }
 
+export function CodeBlockWrap({ label }: { label: string }) {
+  const checked = useSettings().appearance.codeBlockWrap
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        onChange={(v) => apply({ appearance: { codeBlockWrap: v } })}
+      />
+    </>
+  )
+}
+
+export function CodeBlockExpand({ label }: { label: string }) {
+  const checked = useSettings().appearance.codeBlockExpand
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        onChange={(v) => apply({ appearance: { codeBlockExpand: v } })}
+      />
+    </>
+  )
+}
+
 export function BoardPlacement() {
   const { t } = useTranslation('settings')
   const value = useViewStore((s) => s.boardPlacement)
@@ -804,6 +1004,23 @@ export function BoardPlacement() {
         { value: 'side', label: t('conversation.boardPlacement.side') },
       ]}
       onChange={(v) => moveBoardPlacement(v)}
+    />
+  )
+}
+
+export function NewSessionBoard() {
+  const { t } = useTranslation('settings')
+  const value = useViewStore((s) => s.newSessionBoardMode)
+  return (
+    <Segmented
+      label={t('conversation.newSessionBoard.name')}
+      value={value}
+      options={[
+        { value: 'off', label: t('conversation.newSessionBoard.off') },
+        { value: 'wide', label: t('conversation.newSessionBoard.wide') },
+        { value: 'last', label: t('conversation.newSessionBoard.last') },
+      ]}
+      onChange={(v) => setNewSessionBoardMode(v)}
     />
   )
 }
@@ -967,6 +1184,21 @@ export function FontSize({ label }: { label: ReactNode }) {
         {/* Powerline branch, folder and code icons: boxes show when the face lacks them. */}
         {fontFamily && <div className="k-term__faint">{'\ue0a0 \uf07b \uf121'}</div>}
       </div>
+    </>
+  )
+}
+
+export function TerminalCtrlCopyPaste({ label }: { label: string }) {
+  const checked = useSettings().terminal.ctrlCopyPaste ?? DEFAULT_SETTINGS.terminal.ctrlCopyPaste
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        onChange={(v) => apply({ terminal: { ctrlCopyPaste: v } })}
+      />
     </>
   )
 }
@@ -1475,36 +1707,78 @@ const isComposing = (event: KeyboardEvent<HTMLInputElement>): boolean =>
 
 export function Proxy({ label }: { label: ReactNode }) {
   const { t } = useTranslation('settings')
+  const { hostId } = useHostScope()
+  const showBrowserToggle = !isWeb && hostId === null
   const proxy = useSettings().proxy
   const [apply, error] = useApply()
+  const [prevProxy, setPrevProxy] = useState(proxy)
   const [url, setUrl] = useState(proxy.mode === 'custom' ? proxy.url : '')
   const [noProxy, setNoProxy] = useState(proxy.mode === 'custom' ? proxy.noProxy : '')
+  const [applyToBrowser, setApplyToBrowser] = useState(appliesCustomProxyToBrowser(proxy))
   const [invalid, setInvalid] = useState(false)
   // Custom shows its fields before any URL is saved; the setting changes once a valid URL is in.
   const [choosing, setChoosing] = useState(false)
+  if (proxy !== prevProxy) {
+    setPrevProxy(proxy)
+    if (proxy.mode === 'custom') {
+      setUrl(proxy.url)
+      setNoProxy(proxy.noProxy)
+      setApplyToBrowser(appliesCustomProxyToBrowser(proxy))
+    } else {
+      setChoosing(false)
+      setApplyToBrowser(false)
+    }
+  }
   const custom = proxy.mode === 'custom' || choosing
   const inUse = proxy.mode === 'custom'
   const urlInput = useRef<HTMLInputElement>(null)
   const noteId = useId()
 
-  const save = () => {
+  const save = (nextApplyToBrowser = applyToBrowser): boolean => {
     const trimmed = url.trim()
-    if (!/^(https?|socks[45]?):\/\/[^\s]+$/i.test(trimmed)) {
+    const parsed = URL.parse(trimmed)
+    if (!/^(https?|socks[45]?):\/\/[^\s]+$/i.test(trimmed) || !parsed || !parsed.hostname) {
       setInvalid(true)
-      return
+      return false
     }
     setInvalid(false)
-    if (proxy.mode === 'custom' && proxy.url === trimmed && proxy.noProxy === noProxy.trim()) return
-    apply({ proxy: { mode: 'custom', url: trimmed, noProxy: noProxy.trim() } })
+    const trimmedNoProxy = noProxy.trim()
+    const currentBrowser = appliesCustomProxyToBrowser(proxy)
+    if (
+      proxy.mode === 'custom' &&
+      proxy.url === trimmed &&
+      proxy.noProxy === trimmedNoProxy &&
+      currentBrowser === nextApplyToBrowser
+    ) {
+      return true
+    }
+    apply({
+      proxy: {
+        mode: 'custom',
+        url: trimmed,
+        noProxy: trimmedNoProxy,
+        ...(nextApplyToBrowser ? { applyToBrowser: true } : {}),
+      },
+    })
+    return true
+  }
+
+  const toggleBrowser = (checked: boolean) => {
+    setApplyToBrowser(checked)
+    if (url.trim() || proxy.mode === 'custom') {
+      save(checked)
+    }
   }
 
   const choose = (mode: 'environment' | 'custom') => {
     if (mode === 'environment') {
       setChoosing(false)
       setInvalid(false)
+      setApplyToBrowser(false)
       if (proxy.mode !== 'environment') apply({ proxy: { mode: 'environment' } })
-    } else if (url.trim()) save()
-    else {
+    } else if (url.trim()) {
+      if (!save()) setChoosing(true)
+    } else {
       setChoosing(true)
       requestAnimationFrame(() => urlInput.current?.focus())
     }
@@ -1557,6 +1831,19 @@ export function Proxy({ label }: { label: ReactNode }) {
               className="k-input--wide"
             />
           </label>
+          {showBrowserToggle && (
+            <div className="k-subrow">
+              <span className="ui-sg-label">
+                <b>{t('advanced.proxy.applyToBrowser.name')}</b>
+                <small>{t('advanced.proxy.applyToBrowser.description')}</small>
+              </span>
+              <SettingSwitch
+                label={t('advanced.proxy.applyToBrowser.name')}
+                checked={applyToBrowser}
+                onChange={toggleBrowser}
+              />
+            </div>
+          )}
           {/* Mounted while the fields show, so a screen reader hears each change of its text. */}
           <p id={noteId} role="status" className="k-subnote" data-invalid={invalid || undefined}>
             {note && t(note)}

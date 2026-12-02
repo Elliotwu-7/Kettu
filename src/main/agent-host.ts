@@ -18,6 +18,7 @@ import {
 } from '@shared/artifacts'
 import type { AttachmentGrant } from '@shared/attachments'
 import type { BotRemoteAnswer, BotRemoteCall, BotRemoteEvent } from '@shared/bots'
+import type { HostBridgeAnswer, HostBridgeCall, HostBridgeEvent } from '@shared/host-dispatch'
 import {
   isOriginDecision,
   type BrowserCallAnswer,
@@ -58,6 +59,7 @@ import { electronNodeRuntime } from '@shared/node-runtime'
 import type { PortDevice } from '@shared/remote/device'
 import { reportBuildResult, type ReportBuildResult } from '@shared/report'
 import type { HostSettings } from '@shared/settings'
+import type { SshAuditRecord, SshSecretsPush, SshVaultSnapshot } from '@shared/ssh-vault'
 import { isUpdateResumeSession, type UpdateResumeSession } from '@shared/update-resume'
 import agentHostPath from '../agent-host/index?modulePath'
 // The host's own bundle is built without electron-vite's worker plugin, so main builds this one.
@@ -115,6 +117,12 @@ export interface AgentHostDeps {
   settings(): HostSettings
   /** The Marketplace's key store, values and OAuth sign-ins, which follows init at each start. */
   marketKeys(): MarketKeysPush
+  /** Managed SSH servers topology snapshot pushed to agent-host at start and on change. */
+  sshVault?(): SshVaultSnapshot
+  /** Managed SSH secrets pushed strictly into agent-host memory at start and on change. */
+  sshSecrets?(): SshSecretsPush
+  /** Appends an SSH audit record emitted by agent-host to the host-local audit log. */
+  onSshAudit?(record: SshAuditRecord): void
   /** The host asks to keep or clear a server's OAuth sign-in; main checks it against the settings. */
   onMarketOAuth?(serverId: unknown, state: unknown): void
   /** The Kettu account the Marketplace tools publish with, which follows init at each start. */
@@ -129,6 +137,8 @@ export interface AgentHostDeps {
   browserTabs?(): Record<string, SessionBrowserTab[]>
   /** Makes a Marketplace API call of the host's with the account's access token. */
   market?: (call: MarketCall) => Promise<MarketCallAnswer>
+  /** Resolves the OS system proxy PAC string for an http(s) URL via Electron's proxy stack. */
+  resolveSystemProxy?: (url: string) => Promise<string | null>
   /** An agent's settings tool reads or changes the settings. */
   settingsCall?: (call: unknown) => SettingsCallAnswer
   /** Keeps a plugin's secret in the key store, or clears it; null once the store holds it. */
@@ -177,6 +187,8 @@ export interface AgentHostDeps {
   terminal?: (call: TerminalCall) => Promise<TerminalCallAnswer>
   /** Cross-computer Bot bridge: calls paired remote hosts via main's HostSessions. */
   botRemote?: (call: BotRemoteCall) => Promise<BotRemoteAnswer>
+  /** 通用跨机调度桥：经主进程 HostSessions 调用已配对远程主机。 */
+  hostBridge?: (call: HostBridgeCall) => Promise<HostBridgeAnswer>
   /** A window's or device's answer to the new origin a page of main's asked for. */
   onOriginDecided?(sessionId: string, requestId: number, decision: BrowserOriginDecision): void
   /** The last running turn that used a page of main's ended. */
@@ -432,6 +444,7 @@ export class AgentHost {
   private nextRuntimeId = 1
   /** Whether local agent-host Bots currently need remote host/session events forwarded. */
   private botRemoteEventsNeeded = false
+  private hostBridgeEventsNeeded = false
 
   constructor(private readonly deps: AgentHostDeps) {
     this.host = new UtilityHost<MainToHost, HostToMain>({
@@ -461,11 +474,17 @@ export class AgentHost {
         computer: computerHostOptions(),
         userAgent: updaterUserAgent(app.getVersion(), process.platform, process.arch),
         accountId: deps.accountId?.() ?? null,
+        canResolveSystemProxy: deps.resolveSystemProxy !== undefined,
+        hasMainBrowser: true,
       }),
       startMessages: () => {
         const onBattery = deps.onBattery?.() ?? null
         return [
           { type: 'host:market-keys', ...deps.marketKeys() },
+          ...(deps.sshVault ? [{ type: 'host:ssh-vault' as const, vault: deps.sshVault() }] : []),
+          ...(deps.sshSecrets
+            ? [{ type: 'host:ssh-secrets' as const, secrets: deps.sshSecrets() }]
+            : []),
           { type: 'host:market-account', account: deps.marketAccount() },
           { type: 'host:account', accountId: deps.accountId?.() ?? null },
           { type: 'host:color-mode', mode: deps.colorMode() },
@@ -542,6 +561,16 @@ export class AgentHost {
   /** The Marketplace's key store, whole; a host started later gets it too. */
   pushMarketKeys(contents: MarketKeysPush): void {
     this.host.post({ type: 'host:market-keys', ...contents })
+  }
+
+  /** Pushes the updated Managed SSH topology snapshot to agent-host. */
+  pushSshVault(vault: SshVaultSnapshot): void {
+    this.host.post({ type: 'host:ssh-vault', vault })
+  }
+
+  /** Pushes updated Managed SSH secrets directly into agent-host memory. */
+  pushSshSecrets(secrets: SshSecretsPush): void {
+    this.host.post({ type: 'host:ssh-secrets', secrets })
   }
 
   /** The window's color mode, after the system's or the user's choice changed it. */
@@ -952,6 +981,33 @@ export class AgentHost {
           .then((answer) => this.host.post({ type: 'bot-remote-result', callId, answer }))
         break
       }
+      case 'host:bridge-events': {
+        if (typeof message.needed === 'boolean') {
+          this.hostBridgeEventsNeeded = message.needed
+        }
+        break
+      }
+      case 'host:bridge-call': {
+        const { callId, call } = message
+        if (!Number.isSafeInteger(callId) || typeof call !== 'object' || call === null) break
+        const run = this.deps.hostBridge
+        void (
+          run
+            ? run(call)
+            : Promise.resolve<HostBridgeAnswer>({
+                ok: false,
+                code: 'offline',
+                message: 'Remote host bridge is not available.',
+              })
+        )
+          .catch<HostBridgeAnswer>((error: unknown) => ({
+            ok: false,
+            code: 'failed',
+            message: error instanceof Error ? error.message : String(error),
+          }))
+          .then((answer) => this.host.post({ type: 'host-bridge-result', callId, answer }))
+        break
+      }
       case 'host:trash-call': {
         const { callId, paths } = message
         if (!Number.isSafeInteger(callId)) break
@@ -966,6 +1022,20 @@ export class AgentHost {
         void revealLocalPath(targetPath, isDirectory).then((ok) =>
           this.host.post({ type: 'reveal-path-result', callId, ok }),
         )
+        break
+      }
+      case 'host:resolve-proxy': {
+        const { callId, url } = message
+        if (!Number.isSafeInteger(callId)) break
+        const parsed = typeof url === 'string' && url.length <= 2048 ? URL.parse(url) : null
+        const validUrl =
+          parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+            ? parsed.href
+            : null
+        const run = this.deps.resolveSystemProxy
+        void (
+          run && validUrl ? run(validUrl).catch(() => null) : Promise.resolve<string | null>(null)
+        ).then((proxy) => this.host.post({ type: 'proxy-result', callId, proxy }))
         break
       }
       case 'host:mcp-install': {
@@ -1056,6 +1126,11 @@ export class AgentHost {
         break
       case 'host:market-oauth':
         this.deps.onMarketOAuth?.(message.serverId, message.state)
+        break
+      case 'host:ssh-audit':
+        if (typeof message.record === 'object' && message.record !== null) {
+          this.deps.onSshAudit?.(message.record)
+        }
         break
       case 'host:first-start':
         this.deps.onFirstStart?.(message.harnesses)
@@ -1273,14 +1348,26 @@ export class AgentHost {
     return this.botRemoteEventsNeeded
   }
 
+  /** AgentHost 当前是否需要主进程转发通用跨机主机/会话事件。 */
+  get wantsHostBridgeEvents(): boolean {
+    return this.hostBridgeEventsNeeded
+  }
+
   /** Pushes remote host online/offline and session state updates into local agent-host. */
   pushBotRemoteEvent(event: BotRemoteEvent): void {
     if (!this.botRemoteEventsNeeded) return
     this.host.post({ type: 'host:bot-remote-event', event })
   }
 
+  /** 向本地 AgentHost 推送通用跨机主机上下线和远端会话状态更新。 */
+  pushHostBridgeEvent(event: HostBridgeEvent): void {
+    if (!this.hostBridgeEventsNeeded) return
+    this.host.post({ type: 'host:bridge-event', event })
+  }
+
   private exited(clean: boolean): void {
     this.botRemoteEventsNeeded = false
+    this.hostBridgeEventsNeeded = false
     // The plugins it woke are gone with it; its next process asks again.
     this.deps.pluginHost?.(false)
     for (const resolve of this.busyRequests.values()) resolve([])

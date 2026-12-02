@@ -60,6 +60,8 @@ describe("Kettu's own skills", () => {
       'kettu-bots',
       'kettu-genui',
     ])
+    expect(names({ ...ALL, ssh: true })).toContain('kettu-ssh')
+    expect(names({ ...ALL, ssh: false })).not.toContain('kettu-ssh')
   })
 
   // Every harness reads a skill's name and description from its YAML frontmatter.
@@ -229,5 +231,30 @@ describe('what the guide says about reading another session', () => {
     expect(text).not.toContain(
       '`read_session_history` its earlier turns or a reply that came back cut short',
     )
+  })
+})
+
+describe('what the guide says about browser availability in windowless sessions', () => {
+  it('documents hidden host window support on desktop hosts and unavailable on headless daemons', () => {
+    const browser = guideText('browser', ALL)!
+    expect(browser).toMatch(/hidden host window/i)
+    expect(browser).toMatch(/Routine/i)
+    expect(browser).toContain('unavailable')
+
+    const routines = guideText('routines', ALL)!
+    expect(routines).toMatch(/browser_\*/i)
+    expect(routines).toMatch(/hidden host window/i)
+    expect(routines).toContain('unavailable')
+  })
+})
+
+describe('what the guide says about stopping child sessions and subagents', () => {
+  it('documents stop_session with cascade default in the sessions topic and service instructions', () => {
+    const sessions = guideText('sessions', ALL)!
+    expect(sessions).toContain('`stop_session`')
+    expect(sessions).toContain('`cascade: true`')
+    expect(sessions).toContain('`cascade: false`')
+    expect(sessions).toContain('`archive_session`')
+    expect(serviceInstructions(ALL)).toContain('stop_session')
   })
 })

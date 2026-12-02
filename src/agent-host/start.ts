@@ -69,6 +69,8 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       computer: message.computer ?? null,
       ...(message.userAgent ? { userAgent: message.userAgent } : {}),
       accountId: message.accountId ?? null,
+      canResolveSystemProxy: message.canResolveSystemProxy === true,
+      hasMainBrowser: message.hasMainBrowser === true,
       send,
       git: (deps) => createGitService(deps),
       mirrorTraffic: !message.isPackaged && process.env.KETTU_ACP_LOG === '1',
@@ -116,6 +118,12 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
             message.backupKey,
           ),
         )
+        break
+      case 'host:ssh-vault':
+        withHost((h) => h.setSshVault(message.vault))
+        break
+      case 'host:ssh-secrets':
+        withHost((h) => h.setSshSecrets(message.secrets))
         break
       case 'host:market-account':
         withHost((h) => h.setMarketAccount(message.account))
@@ -191,6 +199,14 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           withHost((h) => h.revealPathResult(message.callId, message.ok))
         }
         break
+      case 'proxy-result':
+        if (
+          Number.isSafeInteger(message.callId) &&
+          (message.proxy === null || typeof message.proxy === 'string')
+        ) {
+          withHost((h) => h.proxyResult(message.callId, message.proxy))
+        }
+        break
       case 'host:busy-request':
         withHost((h) => h.busy(message.requestId))
         break
@@ -255,6 +271,16 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       case 'host:bot-remote-event':
         if (typeof message.event === 'object' && message.event !== null) {
           withHost((h) => h.botRemoteEvent(message.event))
+        }
+        break
+      case 'host-bridge-result':
+        if (Number.isSafeInteger(message.callId) && typeof message.answer === 'object') {
+          withHost((h) => h.hostBridgeResult(message.callId, message.answer))
+        }
+        break
+      case 'host:bridge-event':
+        if (typeof message.event === 'object' && message.event !== null) {
+          withHost((h) => h.hostBridgeEvent(message.event))
         }
         break
       case 'host:browser-waiting':

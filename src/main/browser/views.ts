@@ -7,6 +7,7 @@ import { BrowserWindow, session as electronSession, shell, WebContentsView } fro
 import type { HandlerDetails, Input, WebContents, WindowOpenHandlerResponse } from 'electron'
 import {
   AGENT_VIEWPORT,
+  BROWSER_NO_WINDOW,
   BROWSER_PARTITION,
   canonicalBrowserUrl,
   desktopViewportFor,
@@ -86,11 +87,20 @@ export const THAW_PAINT_TIMEOUT_MS = 48
 /** How long a page may take to confirm its size before what waits on it goes on. */
 const SIZE_MS = 2_000
 
+/** Thrown when an operation requires a live desktop window to host browser views, but none exists. */
+export class NoBrowserWindowError extends Error {
+  constructor(message = BROWSER_NO_WINDOW) {
+    super(message)
+    this.name = 'NoBrowserWindowError'
+  }
+}
+
 /** A navigation that ended, or the Chromium error that stopped it. */
 export type NavigateResult =
   | { ok: true; url: string; title: string | null }
   // `not_allowed`: the user refused a new origin, or did not answer in time.
-  | { ok: false; error: string; code?: 'not_allowed' }
+  // `unavailable`: no live desktop window is open to host the built-in browser.
+  | { ok: false; error: string; code?: 'not_allowed' | 'unavailable' }
 
 /** A tab as the agent's `browser_tabs` lists it. */
 export interface AgentTabInfo {
@@ -117,6 +127,8 @@ interface Tab {
   id: string
   sessionId: string
   view: WebContentsView | null
+  /** 当前 `view` 实际挂载的宿主窗口（可见主窗口或后台隐藏宿主窗口） */
+  hostWindow: BrowserWindow | null
   lastUrl: string | null
   lastTitle: string | null
   notice: BrowserNotice | null
@@ -245,6 +257,10 @@ export function pageKey(
 export interface BrowserViewsDeps {
   /** The window the pages sit over; null while none exists. */
   window(): BrowserWindow | null
+  /** 无可见主窗口时按需创建隐藏宿主窗口承载后台内置浏览器；未提供时保持无窗口报错 */
+  ensureWindow?(): BrowserWindow | null
+  /** 当前是否允许按需创建隐藏宿主窗口（例如应用退出流程中返回 false） */
+  canEnsureWindow?(): boolean
   send(state: BrowserState): void
   /** A tab's page opened a dialog, which was answered at once; the call in flight says so. */
   dialogOpened?(tabId: string, type: string, accepted: boolean): void
@@ -379,6 +395,8 @@ export class BrowserViews {
   private cover: Cover | null = null
   /** Last real pane bounds reported by any session, used as initial desktop layout hint before a new browser is framed. */
   private lastBounds: BrowserBounds | null = null
+  /** 桌面无可见窗口时按需创建的隐藏宿主窗口 */
+  private hiddenHostWindow: BrowserWindow | null = null
 
   constructor(private readonly deps: BrowserViewsDeps) {
     this.policy = new BrowserPolicy(this.browserSession, {
@@ -694,6 +712,163 @@ export class BrowserViews {
     this.syncThrottling(browser)
   }
 
+  /** 判断当前是否存在或可按需创建承载内置浏览器的宿主窗口 */
+  hasWindow(): boolean {
+    return (
+      this.visibleWindow() !== null ||
+      this.liveHiddenWindow() !== null ||
+      this.canCreateHidden()
+    )
+  }
+
+  /** 返回当前可用的可见桌面主窗口 */
+  private visibleWindow(): BrowserWindow | null {
+    const window = this.deps.window()
+    return window !== null && !window.isDestroyed() ? window : null
+  }
+
+  /** 返回当前存活的后台隐藏宿主窗口 */
+  private liveHiddenWindow(): BrowserWindow | null {
+    if (this.hiddenHostWindow && !this.hiddenHostWindow.isDestroyed()) {
+      return this.hiddenHostWindow
+    }
+    this.hiddenHostWindow = null
+    return null
+  }
+
+  /** 当前是否允许按需创建后台隐藏宿主窗口 */
+  private canCreateHidden(): boolean {
+    return (
+      typeof this.deps.ensureWindow === 'function' &&
+      (this.deps.canEnsureWindow?.() ?? true)
+    )
+  }
+
+  /** 创建或复用后台隐藏宿主窗口 */
+  private acquireHiddenWindow(): BrowserWindow | null {
+    const existing = this.liveHiddenWindow()
+    if (existing) return existing
+    if (!this.canCreateHidden()) return null
+    const created = this.deps.ensureWindow!()
+    if (!created || created.isDestroyed()) return null
+    this.hiddenHostWindow = created
+    if (typeof created.once === 'function') {
+      created.once('closed', () => {
+        if (this.hiddenHostWindow === created) this.hiddenHostWindow = null
+      })
+    }
+    return created
+  }
+
+  /** 优先返回可见桌面主窗口，无可见窗口时按需回退到隐藏宿主窗口 */
+  private resolveHostWindow(createIfMissing: boolean): BrowserWindow | null {
+    const visible = this.visibleWindow()
+    if (visible) return visible
+    const hidden = this.liveHiddenWindow()
+    if (hidden) return hidden
+    return createIfMissing ? this.acquireHiddenWindow() : null
+  }
+
+  /** 销毁后台隐藏宿主窗口 */
+  private disposeHiddenWindow(): void {
+    const hidden = this.hiddenHostWindow
+    this.hiddenHostWindow = null
+    if (hidden && !hidden.isDestroyed() && typeof hidden.destroy === 'function') {
+      hidden.destroy()
+    }
+  }
+
+  /** 若后台隐藏宿主窗口上已无任何存活的浏览器视图，则及时销毁回收 */
+  private reclaimHiddenWindowIfIdle(): void {
+    const hidden = this.liveHiddenWindow()
+    if (!hidden) return
+    for (const tab of this.tabs.values()) {
+      if (tab.view && tab.hostWindow === hidden) return
+    }
+    this.disposeHiddenWindow()
+  }
+
+  /**
+   * 当新的可见桌面主窗口创建时，将后台隐藏宿主窗口上存活的内置浏览器视图平滑迁入新窗口，
+   * 并销毁不再需要的隐藏宿主窗口。
+   */
+  attachWindow(window: BrowserWindow): void {
+    if (window.isDestroyed()) return
+    let moved = false
+    for (const tab of this.tabs.values()) {
+      if (!tab.view || tab.hostWindow === window) continue
+      const prev = tab.hostWindow
+      if (prev && !prev.isDestroyed()) prev.contentView.removeChildView(tab.view)
+      window.contentView.addChildView(tab.view)
+      tab.hostWindow = window
+      this.place(tab)
+      this.setVisible(tab, this.isShown(tab))
+      moved = true
+    }
+    if (this.hiddenHostWindow && this.hiddenHostWindow !== window) {
+      this.disposeHiddenWindow()
+    }
+    if (moved) {
+      this.syncOverlay()
+      for (const browser of this.browsers.values()) this.emit(browser)
+    }
+  }
+
+  /**
+   * 当最后一个可见主窗口即将关闭而应用继续驻留后台时，将正在被 Agent 驱动的浏览器视图
+   * 无损迁入后台隐藏宿主窗口，避免在途或远程浏览器会话被窗口关闭打断。
+   */
+  parkDrivingViews(closingWindow: BrowserWindow): void {
+    const toPark: { browser: Browser; tab: Tab }[] = []
+    for (const browser of this.browsers.values()) {
+      const driving =
+        browser.driving || (this.deps.control?.(browser.sessionId) ?? IDLE_CONTROL).kind !== 'idle'
+      if (!driving) continue
+      for (const tab of this.tabsOf(browser)) {
+        if (tab.view && tab.hostWindow === closingWindow) {
+          toPark.push({ browser, tab })
+        }
+      }
+    }
+    if (toPark.length === 0) return
+    const hidden = this.acquireHiddenWindow()
+    if (!hidden) return
+    for (const { browser, tab } of toPark) {
+      const view = tab.view
+      if (!view) continue
+      if (!closingWindow.isDestroyed()) closingWindow.contentView.removeChildView(view)
+      hidden.contentView.addChildView(view)
+      tab.hostWindow = hidden
+      browser.shown = false
+      browser.framed = false
+      this.setVisible(tab, false)
+    }
+    this.syncOverlay()
+  }
+
+  /**
+   * 可见窗口关闭后清理仍绑定在该窗口上的非驱动浏览器，保留已停靠在隐藏宿主窗口的后台会话。
+   */
+  detachWindow(closedWindow: BrowserWindow): void {
+    const hidden = this.liveHiddenWindow()
+    for (const [sessionId, browser] of [...this.browsers]) {
+      const keptInHidden =
+        hidden !== null &&
+        this.tabsOf(browser).some((tab) => tab.view !== null && tab.hostWindow === hidden)
+      if (keptInHidden) {
+        browser.shown = false
+        browser.framed = false
+        for (const tab of this.tabsOf(browser)) {
+          if (tab.view && tab.hostWindow === closedWindow) this.destroy(tab)
+        }
+      } else {
+        this.removeBrowser(sessionId, browser, false)
+      }
+    }
+    this.syncOverlay()
+    this.reclaimHiddenWindowIfIdle()
+  }
+
   /**
    * Opens `url` in the agent's tab, making one of its own when it has none rather than taking the
    * user's, and settles when the navigation has ended: the page's address and title, or
@@ -701,6 +876,9 @@ export class BrowserViews {
    * `not_allowed` without an answer.
    */
   async load(sessionId: string, url: string): Promise<NavigateResult> {
+    if (!this.hasWindow()) {
+      return { ok: false, code: 'unavailable', error: BROWSER_NO_WINDOW }
+    }
     const browser = this.browser(sessionId)
     const id = browser.strip.agent
     const tab =
@@ -708,6 +886,9 @@ export class BrowserViews {
     await this.fix(tab)
     const asked = await this.askFor(tab, url)
     if (asked) return asked
+    if (!this.hasWindow()) {
+      return { ok: false, code: 'unavailable', error: BROWSER_NO_WINDOW }
+    }
     return this.navigateAndWait(tab, url)
   }
 
@@ -747,6 +928,9 @@ export class BrowserViews {
 
   /** One step back in the agent's tab, settled as `load` is. */
   async backAndWait(sessionId: string): Promise<NavigateResult> {
+    if (!this.hasWindow()) {
+      return { ok: false, code: 'unavailable', error: BROWSER_NO_WINDOW }
+    }
     const tab = this.agentTabOf(sessionId)
     const history = tab?.view?.webContents.navigationHistory
     if (!tab || !history?.canGoBack()) {
@@ -757,6 +941,9 @@ export class BrowserViews {
       const asked = await this.askFor(tab, target)
       if (asked) return asked
     }
+    if (!this.hasWindow()) {
+      return { ok: false, code: 'unavailable', error: BROWSER_NO_WINDOW }
+    }
     const wait = this.waitForNavigation(tab)
     history.goBack()
     return wait
@@ -764,6 +951,9 @@ export class BrowserViews {
 
   /** Reloads the agent's tab, settled as `load` is. */
   async reloadAndWait(sessionId: string): Promise<NavigateResult> {
+    if (!this.hasWindow()) {
+      return { ok: false, code: 'unavailable', error: BROWSER_NO_WINDOW }
+    }
     const tab = this.agentTabOf(sessionId)
     if (!tab) throw new Error('The page has no address to reload.')
     if (!tab.view) {
@@ -775,6 +965,9 @@ export class BrowserViews {
       const asked = await this.askFor(tab, target)
       if (asked) return asked
     }
+    if (!this.hasWindow()) {
+      return { ok: false, code: 'unavailable', error: BROWSER_NO_WINDOW }
+    }
     const wait = this.waitForNavigation(tab)
     tab.view.webContents.reload()
     return wait
@@ -785,10 +978,16 @@ export class BrowserViews {
    * the agent's size, and a released one loads its page again.
    */
   async readyAgentTab(sessionId: string): Promise<void> {
+    if (!this.hasWindow()) throw new NoBrowserWindowError()
     const tab = this.agentTabOf(sessionId)
     if (!tab) return
     await this.fix(tab)
-    if (tab.released && !tab.view && tab.lastUrl) await this.navigateAndWait(tab, tab.lastUrl)
+    if (tab.released && !tab.view && tab.lastUrl) {
+      const result = await this.navigateAndWait(tab, tab.lastUrl)
+      if (!result.ok && result.code === 'unavailable') {
+        throw new NoBrowserWindowError(result.error)
+      }
+    }
     await this.pointScale(tab.id)
   }
 
@@ -950,6 +1149,7 @@ export class BrowserViews {
    * showed the agent's tab, so a user reading another tab keeps it.
    */
   agentNewTab(sessionId: string): string | null {
+    if (!this.hasWindow()) throw new NoBrowserWindowError()
     const browser = this.browser(sessionId)
     if (browser.strip.size >= MAX_SESSION_TABS) return null
     const select = this.following(browser)
@@ -964,6 +1164,7 @@ export class BrowserViews {
 
   /** The agent switched to another tab, which loads again when it was released. */
   async agentSelectTab(sessionId: string, tabId: string): Promise<void> {
+    if (!this.hasWindow()) throw new NoBrowserWindowError()
     const browser = this.browsers.get(sessionId)
     const tab = this.tabs.get(tabId)
     if (!browser || !tab || !browser.strip.has(tabId)) return
@@ -980,7 +1181,12 @@ export class BrowserViews {
     this.emit(browser)
     this.syncOverlay()
     await this.fix(tab)
-    if (tab.released && !tab.view && tab.lastUrl) await this.navigateAndWait(tab, tab.lastUrl)
+    if (tab.released && !tab.view && tab.lastUrl) {
+      const result = await this.navigateAndWait(tab, tab.lastUrl)
+      if (!result.ok && result.code === 'unavailable') {
+        throw new NoBrowserWindowError(result.error)
+      }
+    }
   }
 
   /**
@@ -1307,34 +1513,46 @@ export class BrowserViews {
     await this.browserSession.clearCache()
   }
 
-  /** Closes every open browser across all sessions (for example once the last app window closes). */
+  /** Tears down a session's browser completely and notifies listeners that it ended and was removed. */
+  private removeBrowser(sessionId: string, browser: Browser, notifyState: boolean): void {
+    browser.frozen = false
+    this.cancelFreeze(browser)
+    for (const tab of this.tabsOf(browser)) this.dropTab(tab)
+    browser.strip.clear()
+    this.origins.close(sessionId)
+    this.browsers.delete(sessionId)
+    this.deps.ended?.(sessionId)
+    if (notifyState) this.emit(browser)
+    this.deps.removed?.(sessionId)
+  }
+
+  /** Closes every open browser across all sessions (for example once the app exits). */
   closeAll(): void {
     for (const [sessionId, browser] of [...this.browsers]) {
-      browser.frozen = false
-      this.cancelFreeze(browser)
-      this.disableBrowserAnnotate(browser, false)
-      for (const tab of this.tabsOf(browser)) this.dropTab(tab)
-      browser.strip.clear()
-      this.origins.close(sessionId)
-      this.browsers.delete(sessionId)
-      this.deps.ended?.(sessionId)
-      this.deps.removed?.(sessionId)
+      this.removeBrowser(sessionId, browser, false)
     }
     this.syncOverlay()
+    this.disposeHiddenWindow()
+  }
+
+  /** Closes the browser of every session that was archived or deleted. */
+  endSessions(sessionIds: readonly string[]): void {
+    let changed = false
+    for (const sessionId of sessionIds) {
+      const browser = this.browsers.get(sessionId)
+      if (!browser) continue
+      this.removeBrowser(sessionId, browser, true)
+      changed = true
+    }
+    if (changed) this.syncOverlay()
   }
 
   /** Closes the browser of every session that no longer exists in the renderer's list. */
   setSessions(sessionIds: readonly string[]): void {
     const live = new Set(sessionIds)
-    for (const [sessionId, browser] of this.browsers) {
+    for (const [sessionId, browser] of [...this.browsers]) {
       if (live.has(sessionId)) continue
-      browser.frozen = false
-      this.cancelFreeze(browser)
-      for (const tab of this.tabsOf(browser)) this.dropTab(tab)
-      this.origins.close(sessionId)
-      this.browsers.delete(sessionId)
-      this.deps.ended?.(sessionId)
-      this.deps.removed?.(sessionId)
+      this.removeBrowser(sessionId, browser, false)
     }
     this.syncOverlay()
   }
@@ -1423,6 +1641,7 @@ export class BrowserViews {
       id: `t${nextTab++}`,
       sessionId: browser.sessionId,
       view: null,
+      hostWindow: null,
       lastUrl: null,
       lastTitle: null,
       notice: null,
@@ -1480,8 +1699,21 @@ export class BrowserViews {
 
   /** Loads `url` in the tab, making its page when it has none, and waits for its end. */
   private navigateAndWait(tab: Tab, url: string): Promise<NavigateResult> {
+    if (!tab.view && !this.hasWindow()) {
+      return Promise.resolve({ ok: false, code: 'unavailable', error: BROWSER_NO_WINDOW })
+    }
     const wait = this.waitForNavigation(tab)
-    this.open(tab, url)
+    try {
+      this.open(tab, url)
+    } catch (error) {
+      this.endNavigation(tab, {
+        ok: false,
+        ...(error instanceof NoBrowserWindowError ? { code: 'unavailable' as const } : {}),
+        error: error instanceof Error ? error.message : String(error),
+      })
+      if (error instanceof NoBrowserWindowError) return wait
+      throw error
+    }
     return wait
   }
 
@@ -1645,8 +1877,8 @@ export class BrowserViews {
 
   /** Makes the tab's page, adopting a popup's contents that Chromium made for `window.open`. */
   private create(tab: Tab, adopt?: WebContents): WebContentsView {
-    const window = this.deps.window()
-    if (!window) throw new Error('The browser has no window to sit over')
+    const window = this.resolveHostWindow(true)
+    if (!window || window.isDestroyed()) throw new NoBrowserWindowError()
     this.releaseFor(tab)
     const view = adopt
       ? new WebContentsView({ webContents: adopt })
@@ -1660,6 +1892,7 @@ export class BrowserViews {
           },
         })
     tab.view = view
+    tab.hostWindow = window
     tab.released = false
     window.contentView.addChildView(view)
     this.place(tab)
@@ -2029,7 +2262,9 @@ export class BrowserViews {
     this.dropCover(tab.id)
     tab.frameSubscribers.clear()
     const view = tab.view
+    const hostWindow = tab.hostWindow ?? this.visibleWindow()
     tab.view = null
+    tab.hostWindow = null
     tab.loading = false
     tab.asking = false
     tab.told = null
@@ -2038,10 +2273,10 @@ export class BrowserViews {
     tab.annotateContextId = null
     tab.annotateOp += 1
     if (!view) return
-    const window = this.deps.window()
-    if (window && !window.isDestroyed()) window.contentView.removeChildView(view)
+    if (hostWindow && !hostWindow.isDestroyed()) hostWindow.contentView.removeChildView(view)
     if (!view.webContents.isDestroyed()) view.webContents.close()
     this.deps.closed?.(tab.id)
+    this.reclaimHiddenWindowIfIdle()
   }
 
   /**
@@ -2266,8 +2501,8 @@ export class BrowserViews {
       if (tab.view !== view) return
       const browser = this.browsers.get(tab.sessionId)
       if (browser && browser.strip.selected === tab.id) this.cancelFreeze(browser)
-      const window = this.deps.window()
-      if (window && !window.isDestroyed()) window.contentView.removeChildView(view)
+      const hostWindow = tab.hostWindow ?? this.visibleWindow()
+      if (hostWindow && !hostWindow.isDestroyed()) hostWindow.contentView.removeChildView(view)
       if (this.overlayTab === tab.id) {
         this.overlay.hide()
         this.overlayTab = null
@@ -2275,6 +2510,7 @@ export class BrowserViews {
       this.dropCover(tab.id)
       tab.frameSubscribers.clear()
       tab.view = null
+      tab.hostWindow = null
       tab.loading = false
       tab.asking = false
       tab.told = null
@@ -2286,6 +2522,7 @@ export class BrowserViews {
       this.deps.closed?.(tab.id)
       // Nothing of Kettu's closed it, so the page did: `window.close()`.
       this.closedItself(tab)
+      this.reclaimHiddenWindowIfIdle()
     })
   }
 

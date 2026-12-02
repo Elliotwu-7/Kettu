@@ -9,8 +9,14 @@
 //   stays capped to STARTED_MAX (3) and the target agent's configured start mode.
 
 import { ANTIGRAVITY_FULL_ACCESS, type HarnessId } from '@shared/agents'
+import {
+  FULL_ACCESS_RANK,
+  isRankedHarness,
+  permissionModeRank,
+  type ModeRank,
+  type RankedHarness,
+} from '@shared/permission-modes'
 import { availableModes, modeDescription, modeName } from './claude/config'
-import type { PermissionMode } from './claude/sdk'
 import { DEFAULT_MODE as CODEX_DEFAULT, MODES as CODEX_MODES, type ModeId } from './codex/config'
 import {
   DEFAULT_PRESET as DSH_DEFAULT,
@@ -20,11 +26,7 @@ import {
 } from './dsh/options'
 import { tEnglish } from './i18n'
 
-/** What a mode lets an agent do without asking: 1 asks before any change, 4 never asks. */
-export type ModeRank = 1 | 2 | 3 | 4
-
-/** The rank of Full access modes across all ranked harnesses. */
-export const FULL_ACCESS_RANK: ModeRank = 4
+export { FULL_ACCESS_RANK, type ModeRank, type RankedHarness }
 
 /** The widest rank a started session gets outside same-scope parent inheritance: full access never. */
 export const STARTED_MAX: ModeRank = 3
@@ -59,8 +61,6 @@ export function resolveStartedScope(
   return sameProject(context.parentProject, context.targetProject) ? 'same-scope' : 'cross-scope'
 }
 
-export type RankedHarness = 'claude-code' | 'codex' | 'deepseek' | 'antigravity'
-
 // agy's own modes, then Kettu's full access over its `--dangerously-skip-permissions`.
 const AGY_MODES = ['default', 'accept-edits', 'auto', 'plan', ANTIGRAVITY_FULL_ACCESS] as const
 type AgyMode = (typeof AGY_MODES)[number]
@@ -70,36 +70,6 @@ const AGY_KEYS: Record<AgyMode, 'default' | 'acceptEdits' | 'auto' | 'plan' | 'f
   auto: 'auto',
   plan: 'plan',
   [ANTIGRAVITY_FULL_ACCESS]: 'fullAccess',
-}
-
-const RANKS: Record<RankedHarness, Readonly<Record<string, ModeRank>>> = {
-  'claude-code': {
-    plan: 1,
-    default: 1,
-    dontAsk: 1,
-    acceptEdits: 2,
-    auto: 3,
-    bypassPermissions: 4,
-  } satisfies Record<PermissionMode, ModeRank>,
-  codex: {
-    'read-only': 1,
-    'workspace-write': 2,
-    agent: 3,
-    'agent-full-access': 4,
-  } satisfies Record<ModeId, ModeRank>,
-  deepseek: {
-    plan: 1,
-    'read-only': 1,
-    'workspace-write': 2,
-    'danger-full-access': 4,
-  } satisfies Record<DshMode, ModeRank>,
-  antigravity: {
-    default: 1,
-    plan: 1,
-    'accept-edits': 2,
-    auto: 3,
-    [ANTIGRAVITY_FULL_ACCESS]: 4,
-  } satisfies Record<AgyMode, ModeRank>,
 }
 
 // The modes each harness's mode menu offers, narrow to wide.
@@ -114,12 +84,49 @@ const OFFERED: Record<RankedHarness, readonly string[]> = {
 const PLAN_MODE = 'plan'
 
 export function isRanked(harness: HarnessId): harness is RankedHarness {
-  return Object.hasOwn(RANKS, harness)
+  return isRankedHarness(harness)
+}
+
+/** 返回该 Harness 对应的真实 Full access 权限模式 ID。 */
+export function fullAccessModeId(harness: RankedHarness): string {
+  switch (harness) {
+    case 'claude-code':
+      return 'bypassPermissions'
+    case 'codex':
+      return 'agent-full-access'
+    case 'deepseek':
+      return 'danger-full-access'
+    case 'antigravity':
+      return ANTIGRAVITY_FULL_ACCESS
+  }
+}
+
+const FULL_ACCESS_ALIASES: ReadonlySet<string> = new Set([
+  'full-access',
+  'full_access',
+  'full access',
+  'fullaccess',
+  'bypasspermissions',
+  'agent-full-access',
+  'danger-full-access',
+])
+
+/**
+ * 将跨 Harness 常用的模式别名归一化为目标 Harness 的原生模式 ID（例如把任意 Full access
+ * 别名自动映射为目标 Harness 对应的真实 Full access 模式 ID）。
+ */
+export function normalizeModeAlias(harness: RankedHarness, value: string): string {
+  const trimmed = value.trim()
+  if (modeRank(harness, trimmed) !== null) return trimmed
+  if (FULL_ACCESS_ALIASES.has(trimmed.toLowerCase())) {
+    return fullAccessModeId(harness)
+  }
+  return trimmed
 }
 
 /** A mode's rank, or null for one Kettu does not know. */
 export function modeRank(harness: RankedHarness, mode: string): ModeRank | null {
-  return Object.hasOwn(RANKS[harness], mode) ? RANKS[harness][mode]! : null
+  return permissionModeRank(harness, mode)
 }
 
 /**
@@ -140,9 +147,12 @@ export function starterRank(
  * The widest rank a started session may have:
  * - Under `'same-scope'` with a ranked starter (`starter !== null`), the child inherits the
  *   parent's current effective rank directly (including Full access rank 4).
- * - Under `'cross-scope'` or an unranked starter (`starter === null`), the child is bounded by the
- *   target agent's configured/default mode, the starter's rank (when known), and `STARTED_MAX` (3),
- *   so Full access never carries over across projects, hosts, or unverified scopes.
+ * - Under `'same-scope'` with an unranked top-level owner starter (`starter === null`), Kettu
+ *   allows up to `FULL_ACCESS_RANK` (4) so the target agent's configured/requested mode can take
+ *   effect without forcing an artificial Auto cap (still bounded by `allowFullAccess`).
+ * - Under `'cross-scope'`, the child is bounded by the target agent's configured/default mode,
+ *   the starter's rank (when known), and `STARTED_MAX` (3), so Full access never carries over
+ *   across unverified or restricted boundaries.
  */
 export function startedCeiling(
   starter: ModeRank | null,
@@ -150,7 +160,9 @@ export function startedCeiling(
   agentMode: string | null,
   scope: StartedScope = 'cross-scope',
 ): ModeRank {
-  if (scope === 'same-scope' && starter !== null) return starter
+  if (scope === 'same-scope') {
+    return starter ?? FULL_ACCESS_RANK
+  }
   const effective = agentMode ?? defaultMode(harness)
   const agent = modeRank(harness, effective) ?? 1
   return Math.min(starter ?? STARTED_MAX, agent, STARTED_MAX) as ModeRank

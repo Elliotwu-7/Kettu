@@ -92,6 +92,7 @@ const onArtifactSelected = subscribe('artifact:selected')
 const onArtifactPageError = subscribe('artifact:page-error')
 const onAccountChanged = subscribe('account:changed')
 const onSharingChanged = subscribe('sharing:changed')
+const onSshVaultChanged = subscribe('ssh-vault:changed')
 const onRemoteChanged = subscribe('remote:changed')
 const onIslandChanged = subscribe('island:changed')
 const onRemotePairing = subscribe('remote:pairing')
@@ -210,6 +211,7 @@ const api: KettuApi = {
     matchPairing: (pairId, match, reverse) =>
       invoke('hosts:pair-match', pairId, match, reverse === true),
     rename: (id, name) => invoke('hosts:rename', id, name),
+    setDisplayName: (id, name) => invoke('hosts:set-display-name', id, name),
     setAddresses: (id, addresses) => invoke('hosts:set-addresses', id, addresses),
     remove: (id) => invoke('hosts:remove', id),
     retry: () => invoke('hosts:retry'),
@@ -252,6 +254,21 @@ const api: KettuApi = {
     setAgentEnv: (agentId, variable, value) =>
       invoke('marketplace:set-agent-env', agentId, variable, value),
   },
+  sshVault: {
+    get: () => invoke('ssh-vault:get'),
+    setEnabled: (enabled) => invoke('ssh-vault:set-enabled', enabled),
+    upsertServer: (input) => invoke('ssh-vault:upsert-server', input),
+    bulkUpdateServers: (ids, patch) => invoke('ssh-vault:bulk-update-servers', ids, patch),
+    deleteServers: (ids) => invoke('ssh-vault:delete-servers', ids),
+    trustHostKeys: (entries) => invoke('ssh-vault:trust-host-keys', entries),
+    upsertCredential: (input) => invoke('ssh-vault:upsert-credential', input),
+    deleteCredential: (id) => invoke('ssh-vault:delete-credential', id),
+    discoverConfig: () => invoke('ssh-vault:discover-config'),
+    importServers: (candidates, options) => invoke('ssh-vault:import-servers', candidates, options),
+    queryAudit: (query) => invoke('ssh-vault:query-audit', query),
+    exportAudit: () => invoke('ssh-vault:export-audit'),
+    onChanged: onSshVaultChanged,
+  },
   settings: {
     get: () => invoke('settings:get'),
     update: (patch) => invoke('settings:update', patch),
@@ -284,6 +301,7 @@ const api: KettuApi = {
   },
   dialogs: {
     openProject: () => invoke('dialog:open-project'),
+    chooseRepository: (defaultPath = null) => invoke('dialog:choose-repository', defaultPath),
     chooseAgentBinary: (harnessId) => invoke('dialog:choose-agent-binary', harnessId),
     chooseAgentFolder: () => invoke('dialog:choose-agent-folder'),
     chooseTokenFile: () => invoke('dialog:choose-token-file'),

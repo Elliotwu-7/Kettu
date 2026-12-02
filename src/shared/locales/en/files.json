@@ -19,7 +19,7 @@
   },
   "workspace": {
     "emptyTitle": "Select a file to inspect or edit",
-    "emptyDescription": "Open a file from the list on the right, or press ⌘P to find one. Drag line numbers to leave inline review comments."
+    "emptyDescription": "Open a file from the list on the right, or press {{shortcut}} to find one. Drag line numbers to leave inline review comments."
   },
   "rail": {
     "show": "Show file list",
@@ -105,6 +105,8 @@
     "oldHostOpen": "Open {{name}} in Settings",
     "tooLargeTitle": "Too large to preview",
     "tooLargeDescription": "{{size}}; the preview shows files up to {{limit}}.",
+    "largeHtmlNotice": "Large HTML file ({{size}}). Rendering may be slightly slower.",
+    "dismissNotice": "Dismiss notice",
     "mediaTooLargeTitle": "Too large to show here",
     "pageOf": "Page {{current}} of {{total}}",
     "pdfEncryptedTitle": "This PDF is password-protected",

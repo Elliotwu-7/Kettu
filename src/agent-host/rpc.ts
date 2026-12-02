@@ -71,6 +71,7 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'sessions.watch',
   'sessions.unwatch',
   'sessions.show',
+  'bots.show',
   'host.load.watch',
   'host.load.unwatch',
   'sessions.cancel',
@@ -97,6 +98,10 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'genui.submit',
   'genui.dismiss',
   'genui.promote',
+  'sessions.answerSshAccess',
+  'sessions.answerSshExec',
+  'sessions.answerSshRollout',
+  'ssh.revokeLease',
 ])
 
 /** Reads that tell the host something of the port, which each request must reach. */

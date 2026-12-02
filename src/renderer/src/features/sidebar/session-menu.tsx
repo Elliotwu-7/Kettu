@@ -73,13 +73,20 @@ import { modelName } from '@renderer/features/session/conversation-markdown'
 import { exportConversation } from '@renderer/features/session/export-conversation'
 import { sessionLinkProps } from '@renderer/features/session/open-link'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
+import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import { basename, tokens } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
 import { hostPath } from '@renderer/lib/host-paths'
 import { i18n } from '@renderer/lib/i18n'
 import { fileManagerName, formatShortcut, isMac, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
-import { agentsOn, isInstalled, usableAgents, useAgentsStore } from '@renderer/stores/agents'
+import {
+  agentName,
+  agentsOn,
+  isInstalled,
+  usableAgents,
+  useAgentsStore,
+} from '@renderer/stores/agents'
 import { pullRequestOf, useGitStore } from '@renderer/stores/git'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { clearSelection } from '@renderer/stores/session-selection'
@@ -108,6 +115,7 @@ import {
 import {
   ACCELERATORS,
   canDeleteAtOnce,
+  isAccidentalMenuStop,
   isRunning,
   MULTI_ACCELERATORS,
   multiSessionMenuGroups,
@@ -273,6 +281,14 @@ export function SessionMenuItems({
   const showFinished = useViewStore((s) => s.showFinishedSubagents)
   const listed = subagents ? listedSubagents(subagents, showFinished) : []
 
+  const openedAtRef = useRef<number | null>(null)
+  useEffect(() => {
+    openedAtRef.current = performance.now()
+    return () => {
+      openedAtRef.current = null
+    }
+  }, [])
+
   useEffect(() => {
     if (terminal) void refreshSessionTerminals(summary.projectPath)
   }, [terminal, summary.projectPath])
@@ -290,7 +306,13 @@ export function SessionMenuItems({
             key={name}
             {...props}
             variant="destructive"
-            onClick={() => void host('sessions.cancel', { sessionId: id })}
+            onClick={(event) => {
+              if (isAccidentalMenuStop(openedAtRef.current, performance.now(), event?.detail)) {
+                event?.preventBaseUIHandler?.()
+                return
+              }
+              void host('sessions.cancel', { sessionId: id })
+            }}
           >
             <Glyph icon={StopCircleIcon} size={15} />
             {t('row.stop')}
@@ -661,9 +683,10 @@ export function SessionMenuHeader({
   session: SessionView | undefined
 }) {
   const { t } = useTranslation('sidebar')
+  const tokenUnit = useTokenUnit()
   const hostId = hostOfSession(summary)
   const agent = useAgentsStore((s) => agentsOn(s, hostId).byId[summary.agentId])
-  const harness = agent?.harnessName ?? agent?.name ?? ''
+  const harness = agent?.harnessName ?? agent?.name ?? agentName(summary.agentId, hostId)
   const name =
     agent && agent.name !== agent.harnessName
       ? t('row.agentOf', { harness, agent: agent.name })
@@ -672,7 +695,9 @@ export function SessionMenuHeader({
   const used = session?.usage?.tokens?.total
   const detail = [
     model,
-    used !== undefined && used > 0 ? t('row.tokensUsed', { tokens: tokens(used) }) : null,
+    used !== undefined && used > 0
+      ? t('row.tokensUsed', { tokens: tokens(used, tokenUnit) })
+      : null,
   ]
     .filter(Boolean)
     .join(' · ')
@@ -719,6 +744,13 @@ export function MultiSessionMenuItems({
       ),
     ),
   )
+  const openedAtRef = useRef<number | null>(null)
+  useEffect(() => {
+    openedAtRef.current = performance.now()
+    return () => {
+      openedAtRef.current = null
+    }
+  }, [])
   const count = summaries.length
   const each = (run: (summary: SessionSummary) => Promise<unknown>) => () => {
     clearSelection()
@@ -749,7 +781,15 @@ export function MultiSessionMenuItems({
                     key={name}
                     {...props}
                     variant="destructive"
-                    onClick={each((s) => host('sessions.cancel', { sessionId: s.id }))}
+                    onClick={(event) => {
+                      if (
+                        isAccidentalMenuStop(openedAtRef.current, performance.now(), event?.detail)
+                      ) {
+                        event?.preventBaseUIHandler?.()
+                        return
+                      }
+                      each((s) => host('sessions.cancel', { sessionId: s.id }))()
+                    }}
                   >
                     <Glyph icon={StopCircleIcon} size={15} />
                     {t('row.stopCount', { count })}

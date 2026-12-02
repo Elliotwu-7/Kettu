@@ -184,10 +184,10 @@ export function serviceInstructions(flags: GuideFlags, plan = true): string {
     'In-session GenUI: render_ui renders or updates an interactive configurator, live calculator, ' +
       'filterable table, chart, or multi-field form directly inside the thread, either passive or ' +
       'blocking until the user submits. Topic genui.',
-    "Sessions: start_session hands work to another Kettu session, on another of the user's agents " +
-      'from list_agents when it fits, such as a review in a read-only mode. Start one when the ' +
-      'user asks for a review or parallel work; after a substantial change, offer one in your ' +
-      'reply. Kettu tells you when its turn ends, so never wait for it in a loop. Topic sessions.',
+    'Sessions: start_session delegates work to another Kettu session (another agent from ' +
+      'list_agents when it fits, e.g. a read-only review). Start one when asked for a review or ' +
+      'parallel work; offer one after substantial changes. Kettu reports when a turn ends, so ' +
+      'never poll; stop_session halts one and its nested subagents. Topic sessions.',
     'Workflows: ' +
       (flags.suggest
         ? 'for work that needs stages or spans platforms or modules, use list_workflows to find ' +
@@ -240,6 +240,13 @@ export function serviceInstructions(flags: GuideFlags, plan = true): string {
       'read_bot_work, send_to_bot_session, archive_bot_session and handoff_to_bot coordinate ' +
       'long-lived cross-computer Bots; create_bot, update_bot and delete_bot act only when the ' +
       "user asks and ALWAYS wait for the user's confirmation card in every mode. Topic bots.",
+    ...(flags.ssh
+      ? [
+          'Managed SSH: ssh_list_servers, ssh_request_access, ssh_read_file and ssh_exec operate ' +
+            'remote servers managed by Kettu with Keychain-isolated credentials and session leases; ' +
+            'prefer them over raw host ssh. Topic ssh.',
+        ]
+      : []),
     `Problems: ${REPORT_TOOL} drafts a report for the Kettu team, only for problems with Kettu ` +
       "itself, never for bugs in the user's project, your model provider's limits or your own " +
       'mistakes; the user sends it.',
@@ -258,7 +265,9 @@ export function guideTool(flags: GuideFlags): Tool {
       '(handing work to another session or agent); workflows; browser; devices; terminals' +
       (flags.computer ? '; computer (the user’s desktop apps)' : '') +
       (flags.market ? '; marketplace (publishing)' : '') +
-      "; settings (Kettu's settings); routines (scheduled prompts); mcp (MCP servers); bots (long-lived coordinators); genui (inline UI).",
+      "; settings (Kettu's settings); routines (scheduled prompts); mcp (MCP servers); bots (long-lived coordinators); genui (inline UI)" +
+      (flags.ssh ? '; ssh (managed SSH servers)' : '') +
+      '.',
     inputSchema: {
       type: 'object',
       properties: {

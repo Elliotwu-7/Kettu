@@ -64,6 +64,7 @@ export function SidebarHeadActions() {
               type="button"
               data-sidebar-activity=""
               data-active={activityOpen ? '' : undefined}
+              data-activity-unread={counts.completed > 0 ? '' : undefined}
               aria-label={activityName}
               aria-pressed={activityOpen}
               aria-description={activityDescription}
@@ -80,8 +81,9 @@ export function SidebarHeadActions() {
               className={cn(
                 'pointer-events-none absolute top-1.25 right-1.25 size-1.5 rounded-full shadow-[0_0_0_1.5px_var(--bg-sidebar)]',
                 tone === 'waiting' && 'bg-attention-dot',
+                tone === 'interrupted' && 'bg-warning',
                 tone === 'running' && 'bg-(--thread-fox) motion-safe:animate-pulse',
-                tone === 'completed' && 'bg-(--accent)',
+                tone === 'completed' && 'bg-(--shell-accent)',
                 tone === 'background' && 'bg-(--muted)',
               )}
             />

@@ -53,8 +53,10 @@ export interface PaneTopRepoContext {
   projectPath: string
   activeRepoRoot: string
   items: readonly MergedRepositoryItem[]
-  /** True for multi-repo dropdown; false for a single sub-repo static label. */
+  /** True for dropdown switcher; false for a static non-clickable label. */
   interactive: boolean
+  /** Enables on-demand deep search and manual folder selection inside the switcher. */
+  canDiscover?: boolean
   /** Project repositories not yet checked out into a running task-folder worktree. */
   addableRepos?: readonly AddableWorktreeRepo[]
   /** Adds a repository from `addableRepos` to the current session's task-folder worktree. */
@@ -120,6 +122,7 @@ export function PaneTop({
             activeRepoRoot={repo.activeRepoRoot}
             items={repo.items}
             interactive={repo.interactive}
+            canDiscover={repo.canDiscover}
             addableRepos={repo.addableRepos}
             onAddRepo={repo.onAddRepo}
             onRescan={repo.onRescan}
@@ -238,6 +241,7 @@ export function SyncStrip({
   const { t } = useTranslation('git')
   const now = useNow()
   const running = useGitStore((s) => s.running[status.projectPath] ?? null)
+  const checkingPush = useGitStore((s) => !!s.checkingPush?.[status.projectPath])
   const [copied, setCopied] = useState(false)
   const { projectPath, upstream, operation, changes, head, remote } = status
   const plan = planSync(status, gh)
@@ -245,7 +249,7 @@ export function SyncStrip({
     upstream: upstream?.name ?? remote?.name ?? '',
     operation: t(`sync.step.${stepOf(status)}`),
   }
-  const pushing = running !== null && PUSHING.has(running.kind)
+  const pushing = (running !== null && PUSHING.has(running.kind)) || checkingPush
   const pullReason = plan.pull.reason ? t(`reason.${plan.pull.reason}`, words) : null
   const pushReason = plan.push.reason ? t(`reason.${plan.push.reason}`, words) : null
   const hand = (action: 'handOffConflicts' | 'handOffRebase') => (): void => {
@@ -328,7 +332,7 @@ export function SyncStrip({
             busy={running?.kind === 'publishRepo'}
             disabled={!plan.push.enabled || running !== null}
             reason={pushReason ?? (running ? t('sync.waiting') : null)}
-            onClick={() => pushNow(projectPath)}
+            onClick={() => void pushNow(projectPath)}
           />
         }
       >
@@ -358,7 +362,7 @@ export function SyncStrip({
             busy={pushing}
             disabled={!plan.push.enabled || (running !== null && !pushing)}
             reason={pushReason}
-            onClick={() => pushNow(projectPath)}
+            onClick={() => void pushNow(projectPath)}
           />
         }
       >
@@ -404,7 +408,7 @@ export function SyncStrip({
               busy={pushing}
               disabled={!plan.push.enabled || (running !== null && !pushing)}
               reason={pushReason}
-              onClick={() => pushNow(projectPath)}
+              onClick={() => void pushNow(projectPath)}
             />
           </>
         }

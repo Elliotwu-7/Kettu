@@ -421,4 +421,55 @@ describe('unified cross-host session dispatch (end-to-end two hosts)', () => {
     expect(reportCard.outcome).toBe('completed')
     expect(reportCard.targetSessionId).toBe(dispatched.summary.id)
   })
+
+  it('tracks same-computer cross-project sessions.dispatchRemote (targetHostId: null) and writes report card on completion', async () => {
+    const host = await startTestHost()
+    hosts.push(host)
+    const port = host.connect()
+
+    const plusDir = path.join(path.dirname(host.project), 'plus-project')
+    await mkdir(plusDir, { recursive: true })
+    await port.request('projects.add', { path: plusDir })
+
+    const origin = await port.request('sessions.create', {
+      agentId: 'fake-agent',
+      projectPath: host.project,
+    })
+    await port.open(origin.id)
+    await port.untilStatus(origin.id, 'ready')
+
+    const dispatched = await port.request('sessions.dispatchRemote', {
+      originSessionId: origin.id,
+      targetHostId: null,
+      targetHostName: 'This Computer',
+      targetHostPlatform: process.platform,
+      targetProjectPath: plusDir,
+      targetProjectName: 'plus-project',
+      targetAgentId: 'fake-agent',
+      targetAgentName: 'Fake agent',
+      taskText: 'Fix Plus cross-project bug',
+      promptText: 'Fix Plus cross-project bug',
+    })
+    expect(dispatched.delegationId).toMatch(/^rdel-/)
+    expect(dispatched.summary.projectPath).toBe(plusDir)
+
+    await port.until(() => {
+      const s = port.summary(dispatched.summary.id)
+      return s !== undefined && s.status === 'ready' && s.lastTurn != null
+    })
+
+    const reportCard = await waitFor(async () => {
+      const entries = await snapshotEntries(port, origin.id)
+      return entries.find(
+        (e): e is RemoteDelegationEntry =>
+          e.kind === 'remote_delegation' &&
+          e.delegationId === dispatched.delegationId &&
+          e.phase === 'report',
+      )
+    })
+    expect(reportCard.outcome).toBe('completed')
+    expect(reportCard.targetHostId).toBeNull()
+    expect(reportCard.targetSessionId).toBe(dispatched.summary.id)
+    expect(reportCard.targetProjectPath).toBe(plusDir)
+  })
 })

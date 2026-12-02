@@ -294,17 +294,23 @@ export function Composer({
   const accountStatus = useAccountStore((s) => s.status)
   const hostsStatus = useHostsStore((s) => s.status)
   const selfName = t('place.thisComputer', isMac ? { context: 'mac' } : {})
+  const originHostName = useMemo(() => {
+    if (hostId === null) return hostsStatus?.self.name?.trim() || selfName
+    return hostsStatus?.hosts?.find((item) => item.id === hostId)?.name ?? t('place.unknownHost')
+  }, [hostId, hostsStatus, selfName, t])
   const crossHostTargets = useMemo(
     () =>
       pairedHostTargets({
         accountStatus,
         hostsStatus,
         originHostId: hostId,
+        originHostName,
         isWebClient: isWeb,
         selfName,
         selfPlatform: isMac ? 'darwin' : 'linux',
+        includeOriginHost: true,
       }),
-    [accountStatus, hostsStatus, hostId, selfName],
+    [accountStatus, hostsStatus, hostId, originHostName, selfName],
   )
   const crossHostMenu = useMemo(
     () => crossHostMenuState({ canDelegate, targets: crossHostTargets }),
@@ -320,10 +326,6 @@ export function Composer({
       ? (s.projects.find((project) => project.path === session.projectPath)?.name ?? null)
       : null,
   )
-  const originHostName = useMemo(() => {
-    if (hostId === null) return hostsStatus?.self.name?.trim() || selfName
-    return hostsStatus?.hosts?.find((item) => item.id === hostId)?.name ?? t('place.unknownHost')
-  }, [hostId, hostsStatus, selfName, t])
   const originSessionTitle = session.title?.trim() || tSession('sessionReport.agent')
   const originContextPreview = useMemo(
     () =>
@@ -1358,6 +1360,7 @@ export function Composer({
           originSessionId={sessionId}
           originHostId={hostId}
           originHostName={originHostName}
+          originProjectPath={isScratch ? null : session.projectPath}
           originSessionTitle={originSessionTitle}
           originAgentId={session.agentId}
           originFullAccess={typeof mode?.value === 'string' && isFullAccessMode(mode.value)}

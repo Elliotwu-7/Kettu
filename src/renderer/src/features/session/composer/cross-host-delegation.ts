@@ -15,7 +15,7 @@ import {
   type HostsStatus,
 } from '@shared/remote/hosts'
 import { harnessOf, type AgentId, type HarnessId, type ThreadState } from '@shared/thread'
-import { hostOfPath } from '@renderer/lib/host-paths'
+import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import type { HostAgents } from '@renderer/stores/agents'
 import { isProjectArchived } from '@renderer/stores/projects'
 import { isDelegatableAgentStatus } from './delegation'
@@ -26,25 +26,31 @@ export { buildTargetSessionCreateParams, promptPreviewOf }
 export type PairedHostAvailability =
   'online' | 'connecting' | 'offline' | 'update_client' | 'update_host'
 
-/** A paired computer under the same Kettu account that may be chosen as a delegation target. */
+/** A target computer that may be chosen in the cross-project / cross-host delegation dialog. */
 export interface PairedHostTarget {
-  /** Remote host id, or null when targeting the local computer from a remote origin session. */
+  /** Remote host id, or null when targeting the local computer. */
   hostId: string | null
   name: string
   platform: Platform
   availability: PairedHostAvailability
   selectable: boolean
+  /** True when this target represents the same computer where the origin session runs. */
+  isCurrentHost?: boolean
 }
 
 export interface PairedHostFilterInput {
   accountStatus: AccountStatus | null
   hostsStatus: HostsStatus | null
-  /** Host where the origin session lives; null for this computer. Always excluded from targets. */
+  /** Host where the origin session lives; null for this computer. */
   originHostId: string | null
   isWebClient: boolean
   /** Fallback display name for this computer when `hostsStatus.self.name` is unavailable. */
   selfName: string
   selfPlatform: Platform
+  /** Display name fallback when `originHostId` is a remote host not yet listed in `hostsStatus`. */
+  originHostName?: string
+  /** Include the origin computer itself first so users can delegate across projects on the same computer. */
+  includeOriginHost?: boolean
 }
 
 function availabilityOf(connection: HostConnection): PairedHostAvailability {
@@ -63,55 +69,83 @@ function availabilityOf(connection: HostConnection): PairedHostAvailability {
 }
 
 /**
- * Returns paired computers signed into the same Kettu account as this computer, excluding the
- * host where the origin session already runs. Online targets sort first, then offline ones.
+ * Returns target computers for the delegation dialog:
+ * - When `includeOriginHost` is true, always includes the origin computer itself first (enabling
+ *   same-computer cross-project delegation even on single-computer or signed-out setups).
+ * - Paired remote computers are strictly filtered to the same signed-in Kettu account on desktop.
  */
 export function pairedHostTargets(input: PairedHostFilterInput): PairedHostTarget[] {
-  if (input.isWebClient) return []
-  const currentAccountId =
-    input.accountStatus?.state === 'signed-in' ? input.accountStatus.account.id : null
-  if (currentAccountId === null) return []
-
   const targets: PairedHostTarget[] = []
+  const selfName = input.hostsStatus?.self.name?.trim() || input.selfName
+  const selfPlatform = input.hostsStatus?.self.platform ?? input.selfPlatform
 
-  // When viewing a session on a paired remote computer, this computer itself is a valid online
-  // target under the same signed-in Kettu account.
-  if (input.originHostId !== null) {
-    const selfName = input.hostsStatus?.self.name?.trim() || input.selfName
-    const selfPlatform = input.hostsStatus?.self.platform ?? input.selfPlatform
-    targets.push({
-      hostId: null,
-      name: selfName,
-      platform: selfPlatform,
-      availability: 'online',
-      selectable: true,
-    })
+  if (input.includeOriginHost) {
+    if (input.originHostId === null) {
+      targets.push({
+        hostId: null,
+        name: selfName,
+        platform: selfPlatform,
+        availability: 'online',
+        selectable: true,
+        isCurrentHost: true,
+      })
+    } else {
+      const originHost = input.hostsStatus?.hosts?.find((h) => h.id === input.originHostId)
+      const originAvail = originHost ? availabilityOf(originHost.connection) : 'online'
+      targets.push({
+        hostId: input.originHostId,
+        name: originHost ? hostDisplayName(originHost) : input.originHostName || selfName,
+        platform: originHost?.platform ?? selfPlatform,
+        availability: originAvail,
+        selectable: originAvail === 'online',
+        isCurrentHost: true,
+      })
+    }
   }
 
-  for (const host of input.hostsStatus?.hosts ?? []) {
-    if (host.id === input.originHostId) continue
-    if (host.removed) continue
-    if (
-      host.connection.state === 'stopped' &&
-      (host.connection.reason === 'removed' || host.connection.reason === 'other_account')
-    ) {
-      continue
+  const currentAccountId =
+    !input.isWebClient && input.accountStatus?.state === 'signed-in'
+      ? input.accountStatus.account.id
+      : null
+  if (currentAccountId !== null) {
+    // When viewing a session on a paired remote computer, this computer itself is also a valid
+    // cross-host target under the same signed-in Kettu account.
+    if (input.originHostId !== null) {
+      targets.push({
+        hostId: null,
+        name: selfName,
+        platform: selfPlatform,
+        availability: 'online',
+        selectable: true,
+      })
     }
-    if (foldedHost(host, currentAccountId)) continue
-    // Require verified same-account ownership so unpaired or non-account hosts are excluded.
-    if (host.account !== currentAccountId) continue
 
-    const availability = availabilityOf(host.connection)
-    targets.push({
-      hostId: host.id,
-      name: hostDisplayName(host),
-      platform: host.platform,
-      availability,
-      selectable: availability === 'online',
-    })
+    for (const host of input.hostsStatus?.hosts ?? []) {
+      if (host.id === input.originHostId) continue
+      if (host.removed) continue
+      if (
+        host.connection.state === 'stopped' &&
+        (host.connection.reason === 'removed' || host.connection.reason === 'other_account')
+      ) {
+        continue
+      }
+      if (foldedHost(host, currentAccountId)) continue
+      // Require verified same-account ownership so unpaired or non-account hosts are excluded.
+      if (host.account !== currentAccountId) continue
+
+      const availability = availabilityOf(host.connection)
+      targets.push({
+        hostId: host.id,
+        name: hostDisplayName(host),
+        platform: host.platform,
+        availability,
+        selectable: availability === 'online',
+      })
+    }
   }
 
   return targets.sort((a, b) => {
+    if (Boolean(a.isCurrentHost) !== Boolean(b.isCurrentHost)) return a.isCurrentHost ? -1 : 1
     if (a.selectable !== b.selectable) return a.selectable ? -1 : 1
     return a.name.localeCompare(b.name)
   })
@@ -144,13 +178,29 @@ export function crossHostMenuState({
   return { visible: true, disabled: true, reason: 'all_offline' }
 }
 
-/** Active (non-archived) projects belonging to `targetHostId`. */
+/** Active (non-archived) projects belonging to `targetHostId`, optionally excluding `excludeProjectPath`. */
 export function targetHostProjects(
   projects: readonly Project[],
   targetHostId: string | null,
+  options?: { excludeProjectPath?: string | null },
 ): Project[] {
+  const excluded = options?.excludeProjectPath ?? null
   return projects.filter(
-    (project) => !isProjectArchived(project) && hostOfPath(project.path) === targetHostId,
+    (project) =>
+      !isProjectArchived(project) &&
+      hostOfPath(project.path) === targetHostId &&
+      (excluded === null || project.path !== excluded),
+  )
+}
+
+/** Filters projects by substring match on name or local path (case-insensitive). */
+export function filterTargetProjects(projects: readonly Project[], query: string): Project[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return [...projects]
+  return projects.filter(
+    (project) =>
+      project.name.toLowerCase().includes(needle) ||
+      hostPath(project.path).toLowerCase().includes(needle),
   )
 }
 

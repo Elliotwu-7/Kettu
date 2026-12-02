@@ -11,6 +11,7 @@ import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { clockTime, daysBefore, fullTime, monthDayTime } from '@renderer/lib/format'
+import { hostOfPath } from '@renderer/lib/host-paths'
 import { useClock } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
@@ -37,7 +38,10 @@ export const RemoteDelegationEntry = memo(function RemoteDelegationEntry({
   const entry = useEntry(sessionId, entryId, 'remote_delegation')
   const animation = useEntryAnimation(sessionId, entryId)
   const targetSession = useSessionsStore((s) => (entry ? s.byId[entry.targetSessionId] : undefined))
-  const remoteHost = useOtherHost(entry?.targetHostId ?? null)
+  const originSession = useSessionsStore((s) => s.byId[sessionId])
+  const effectiveTargetHostId =
+    entry?.targetHostId ?? (originSession ? hostOfPath(originSession.projectPath) : null)
+  const remoteHost = useOtherHost(effectiveTargetHostId)
   const settledReport = useThreadsStore((s) => {
     if (!entry || entry.phase !== 'started') return null
     const thread = s.replicas[sessionId]?.state
@@ -61,11 +65,11 @@ export const RemoteDelegationEntry = memo(function RemoteDelegationEntry({
   const title = targetSession ? sessionTitle(targetSession) : entry.targetTitle
   const hostName = remoteHost?.name ?? entry.targetHostName
   const hostPlatform = remoteHost?.platform ?? entry.targetHostPlatform ?? ''
-  const hostOffline = entry.targetHostId !== null && isAway(remoteHost?.connection ?? null)
+  const hostOffline = effectiveTargetHostId !== null && isAway(remoteHost?.connection ?? null)
   const canOpen = targetSession !== undefined || entry.targetProjectPath !== null
   const onOpen = () => {
     openRemoteDelegatedSession({
-      targetHostId: entry.targetHostId,
+      targetHostId: effectiveTargetHostId,
       targetSessionId: entry.targetSessionId,
       targetProjectPath: entry.targetProjectPath,
     })
@@ -106,7 +110,7 @@ export const RemoteDelegationEntry = memo(function RemoteDelegationEntry({
         )}
       >
         <span className="grid size-3.5 shrink-0 place-items-center">
-          <AgentMark agent={entry.targetAgentId} size={14} hostId={entry.targetHostId} />
+          <AgentMark agent={entry.targetAgentId} size={14} hostId={effectiveTargetHostId} />
         </span>
         <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-tertiary">
           <span className="shrink-0">{t('remoteDelegation.delegatedTo', { host: hostName })}</span>

@@ -48,7 +48,8 @@ export interface PersistedRemoteDispatch {
   id: string
   kind: 'agent' | 'manual'
   originSessionId: string
-  targetHostId: string
+  /** Target host ID, or `null` when manually delegating to another project on the same host. */
+  targetHostId: string | null
   targetHostName: string
   targetHostPlatform?: Platform
   targetSessionId: string
@@ -113,6 +114,8 @@ export interface SessionDispatcherDeps {
     language?: string
     from?: FromSession
   }): Promise<SessionSummary>
+  /** 读取本机目标会话的最后一条助手回复（供本机跨项目手动委派完结卡片摘要使用）。 */
+  localLastReply?(sessionId: string): Promise<string | null>
   log: LogFn
   now?(): number
 }
@@ -175,7 +178,7 @@ export class SessionDispatcher {
       this.recentSummaries.delete(this.summaryCacheKey(hostId, sessionId))
       return
     }
-    void this.handleRemoteSessionSummary(hostId, cached.summary)
+    void this.handleSessionSummary(hostId, cached.summary)
   }
 
   constructor(private readonly deps: SessionDispatcherDeps) {
@@ -196,7 +199,7 @@ export class SessionDispatcher {
             item &&
             typeof item.id === 'string' &&
             typeof item.originSessionId === 'string' &&
-            typeof item.targetHostId === 'string' &&
+            (item.targetHostId === null || typeof item.targetHostId === 'string') &&
             typeof item.targetSessionId === 'string'
           ) {
             this.dispatches.set(item.id, item)
@@ -690,24 +693,52 @@ export class SessionDispatcher {
         ...(params.language ? { language: params.language } : {}),
         from,
       })
+      const targetHostName = params.targetHostName?.trim() || localHostName
+      const targetProjectName =
+        params.targetProjectName ??
+        (params.targetProjectPath ? basenameOf(params.targetProjectPath) : null)
+      const targetAgentName = params.targetAgentName ?? params.targetAgentId
+      const targetTitle = created.title ?? clampLine(taskText || promptText, 80)
+      const localRecord: PersistedRemoteDispatch = {
+        id: delegationId,
+        kind: 'manual',
+        originSessionId: params.originSessionId,
+        targetHostId: null,
+        targetHostName,
+        targetHostPlatform: params.targetHostPlatform ?? this.deps.platform,
+        targetSessionId: created.id,
+        targetProjectPath: params.targetProjectPath,
+        targetProjectName,
+        targetAgentId: params.targetAgentId,
+        targetAgentName,
+        targetTitle,
+        report: false,
+        startedAt: now,
+        sawActive: ACTIVE_DISPATCH_STATUSES.has(created.status),
+        baseLastTurnAt: created.lastTurn?.endedAt ?? null,
+        settled: false,
+        status: created.status,
+        round: 1,
+      }
+      this.dispatches.set(localRecord.id, localRecord)
+      this.pruneAndPersist()
       await this.deps.recordDelegation({
         sessionId: params.originSessionId,
         delegationId,
         phase: 'started',
         targetHostId: null,
-        targetHostName: params.targetHostName ?? localHostName,
-        targetHostPlatform: params.targetHostPlatform ?? this.deps.platform,
+        targetHostName,
+        targetHostPlatform: localRecord.targetHostPlatform,
         targetSessionId: created.id,
         targetProjectPath: params.targetProjectPath,
-        targetProjectName:
-          params.targetProjectName ??
-          (params.targetProjectPath ? basenameOf(params.targetProjectPath) : null),
+        targetProjectName,
         targetAgentId: params.targetAgentId,
-        targetAgentName: params.targetAgentName ?? params.targetAgentId,
-        targetTitle: created.title ?? clampLine(taskText || promptText, 80),
+        targetAgentName,
+        targetTitle,
         promptPreview: clampLine(taskText || promptText, MAX_PREVIEW_CHARS),
         at: now,
       })
+      await this.handleSessionSummary(null, created)
       return { delegationId, summary: created }
     }
 
@@ -786,6 +817,28 @@ export class SessionDispatcher {
     return { delegationId, summary: created }
   }
 
+  /** 处理本机目标会话的状态变化，用于驱动本机跨项目手动委派的完成/失败卡片回报。 */
+  async onLocalSessionSummary(summary: SessionSummary): Promise<void> {
+    await this.load()
+    await this.handleSessionSummary(null, summary)
+  }
+
+  /** 本机目标会话被删除时，结算所有仍未结项的本机跨项目委派追踪。 */
+  async onLocalSessionRemoved(sessionId: string): Promise<void> {
+    await this.load()
+    const affected = [...this.dispatches.values()].filter(
+      (item) => !item.settled && item.targetHostId === null && item.targetSessionId === sessionId,
+    )
+    for (const item of affected) {
+      await this.settleDispatch(
+        item,
+        'failed',
+        null,
+        'The delegated session was removed before finishing.',
+      )
+    }
+  }
+
   /** 处理来自主进程 HostSessions 的跨机主机上下线与远端会话事件。 */
   async onHostBridgeEvent(event: HostBridgeEvent): Promise<void> {
     await this.load()
@@ -800,7 +853,7 @@ export class SessionDispatcher {
           if (now - v.at > 15_000) this.recentSummaries.delete(k)
         }
       }
-      await this.handleRemoteSessionSummary(event.hostId, event.summary)
+      await this.handleSessionSummary(event.hostId, event.summary)
       return
     }
     if (event.kind === 'session_removed') {
@@ -834,14 +887,14 @@ export class SessionDispatcher {
             'The delegated session is no longer present on the target host.',
           )
         } else {
-          await this.handleRemoteSessionSummary(event.hostId, live)
+          await this.handleSessionSummary(event.hostId, live)
         }
       }
     }
   }
 
-  private async handleRemoteSessionSummary(
-    hostId: string,
+  private async handleSessionSummary(
+    hostId: string | null,
     summary: SessionSummary,
   ): Promise<void> {
     const matched = [...this.dispatches.values()].filter(
@@ -918,12 +971,17 @@ export class SessionDispatcher {
 
     let excerpt: string | undefined
     if (outcome === 'completed') {
-      const inspected = await this.inspectRemoteSession(
-        item.targetHostId,
-        item.targetSessionId,
-      ).catch(() => null)
-      if (inspected?.lastReply) {
-        excerpt = clampLine(inspected.lastReply, MAX_SUMMARY_CHARS)
+      if (item.targetHostId === null) {
+        const reply = await this.deps.localLastReply?.(item.targetSessionId).catch(() => null)
+        if (reply) excerpt = clampLine(reply, MAX_SUMMARY_CHARS)
+      } else {
+        const inspected = await this.inspectRemoteSession(
+          item.targetHostId,
+          item.targetSessionId,
+        ).catch(() => null)
+        if (inspected?.lastReply) {
+          excerpt = clampLine(inspected.lastReply, MAX_SUMMARY_CHARS)
+        }
       }
     }
 
@@ -954,7 +1012,7 @@ export class SessionDispatcher {
     }
 
     // 2. 若由 Agent 发起且要求回报，自动向源会话发送结构化完成回报唤醒模型。
-    if (item.kind === 'agent' && item.report) {
+    if (item.kind === 'agent' && item.report && item.targetHostId !== null) {
       await this.deps
         .deliverRemoteReport({
           originSessionId: item.originSessionId,
@@ -973,7 +1031,9 @@ export class SessionDispatcher {
   }
 
   private syncEventsNeeded(): void {
-    const needed = [...this.dispatches.values()].some((item) => !item.settled)
+    const needed = [...this.dispatches.values()].some(
+      (item) => !item.settled && item.targetHostId !== null,
+    )
     if (needed === this.eventsNeeded) return
     this.eventsNeeded = needed
     this.deps.onEventsNeeded?.(needed)

@@ -1783,6 +1783,7 @@ export class AgentHost {
       recordDelegation: (params) => this.sessions.recordRemoteDelegation(params),
       deliverRemoteReport: (params) => this.sessions.deliverCrossHostReport(params),
       createLocalSession: (params) => this.sessions.create(params),
+      localLastReply: (sessionId) => this.sessions.lastReply(sessionId),
       log,
     })
     this.artifactService = new ArtifactService({
@@ -2596,6 +2597,7 @@ export class AgentHost {
             branch: summary.branch,
             archivedAt: summary.archivedAt,
           })
+          void this.dispatcher.onLocalSessionSummary(summary)
         },
         removed: (sessionId, portIds, rev) => {
           const event: HostEvent =
@@ -2606,6 +2608,7 @@ export class AgentHost {
             this.hub.send(portIds, event)
             return
           }
+          void this.dispatcher.onLocalSessionRemoved(sessionId)
           this.browserTabs.removeSessions([sessionId])
           this.bots.clearTemporaryGrantsForSession(sessionId)
           this.hub.broadcast(event)

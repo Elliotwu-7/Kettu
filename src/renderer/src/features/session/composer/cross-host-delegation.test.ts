@@ -208,6 +208,7 @@ import {
   composeCrossHostPrompt,
   crossHostMenuState,
   defaultTargetAgentId,
+  filterTargetProjects,
   pairedHostTargets,
   selectDelegatableHostAgents,
   targetHostProjects,
@@ -1072,5 +1073,206 @@ describe('CrossHostDelegateDialog & RemoteDelegationEntry UI (#2581)', () => {
 
     expect(learnSessionHostsMock).toHaveBeenCalledWith(HOST_PC, ['remote-sess-1'])
     expect(openSessionMock).toHaveBeenCalledWith('remote-sess-1', onHost(HOST_PC, 'C:\\work\\app'))
+  })
+
+  it('includes current computer first when includeOriginHost is enabled (even signed out) and filters projects', () => {
+    const emptyHosts = makeHostsStatus([])
+    const localOnly = pairedHostTargets({
+      accountStatus: { state: 'signed-out' } as AccountStatus,
+      hostsStatus: emptyHosts,
+      originHostId: null,
+      originHostName: 'My Mac',
+      isWebClient: false,
+      selfName: 'My Mac',
+      selfPlatform: 'darwin',
+      includeOriginHost: true,
+    })
+    expect(localOnly).toEqual([
+      {
+        hostId: null,
+        name: 'MacBook Pro',
+        platform: 'darwin',
+        availability: 'online',
+        selectable: true,
+        isCurrentHost: true,
+      },
+    ])
+
+    const pairedHosts = makeHostsStatus([
+      makeHostStatus({
+        id: HOST_PC,
+        name: 'Office PC',
+        platform: 'win32',
+        account: ACCOUNT_A,
+        connection: { state: 'online', relay: 'https://relay.kettu.sh' },
+      }),
+    ])
+    const remoteCurrent = pairedHostTargets({
+      accountStatus: makeAccount(ACCOUNT_A),
+      hostsStatus: pairedHosts,
+      originHostId: HOST_PC,
+      originHostName: 'Office PC',
+      isWebClient: false,
+      selfName: 'My Mac',
+      selfPlatform: 'darwin',
+      includeOriginHost: true,
+    })
+    expect(
+      remoteCurrent.map((t) => ({ id: t.hostId, name: t.name, current: Boolean(t.isCurrentHost) })),
+    ).toEqual([
+      { id: HOST_PC, name: 'Office PC', current: true },
+      { id: null, name: 'MacBook Pro', current: false },
+    ])
+
+    const filtered = targetHostProjects(
+      [
+        makeProject({ path: '/work/z10', name: 'Z10' }),
+        makeProject({ path: '/work/plus', name: 'Plus' }),
+        makeProject({ path: '/work/missing', name: 'Missing', missing: true }),
+      ],
+      null,
+      { excludeProjectPath: '/work/z10' },
+    )
+    expect(filtered.map((p) => p.name)).toEqual(['Plus', 'Missing'])
+    expect(filterTargetProjects(filtered, 'plus').map((p) => p.path)).toEqual(['/work/plus'])
+    expect(filterTargetProjects(filtered, '/WORK/MISSING').map((p) => p.path)).toEqual([
+      '/work/missing',
+    ])
+  })
+
+  it('supports filtering many local projects and opening the newly created session in CrossHostDelegateDialog', async () => {
+    const localProjects = [
+      makeProject({ path: '/work/z10', name: 'Z10' }),
+      makeProject({ path: '/work/alpha', name: 'Alpha' }),
+      makeProject({ path: '/work/beta', name: 'Beta' }),
+      makeProject({ path: '/work/gamma', name: 'Gamma' }),
+      makeProject({ path: '/work/delta', name: 'Delta' }),
+      makeProject({ path: '/work/epsilon', name: 'Epsilon' }),
+      makeProject({ path: '/work/plus', name: 'Plus' }),
+    ]
+    mockProjectsState.projects = localProjects
+    mockAgentsState.order = ['claude-code']
+    mockAgentsState.byId = {
+      'claude-code': makeAgent({
+        id: 'claude-code',
+        name: 'Claude Code',
+        state: 'ready',
+      }),
+    }
+
+    const loadHostData = vi.fn().mockResolvedValue(undefined)
+    const runDelegation = vi.fn().mockResolvedValue({
+      delegationId: 'rdel-local-1',
+      summary: { id: 'plus-sess-1', projectPath: '/work/plus' } as SessionSummary,
+    })
+    const onDelegated = vi.fn()
+    const onOpenChange = vi.fn()
+
+    flushSync(() => {
+      root.render(
+        createElement(CrossHostDelegateDialog, {
+          open: true,
+          onOpenChange,
+          originSessionId: 'z10-sess-1',
+          originHostId: null,
+          originHostName: 'MacBook Pro',
+          originProjectPath: '/work/z10',
+          originSessionTitle: 'Z10 debug',
+          originAgentId: 'claude-code',
+          originFullAccess: false,
+          initialTask: 'Fix Plus API bug',
+          originContextPreview: 'Origin session: Z10 debug\nUser: Checking Plus regression',
+          targets: [
+            {
+              hostId: null,
+              name: 'MacBook Pro',
+              platform: 'darwin',
+              availability: 'online',
+              selectable: true,
+              isCurrentHost: true,
+            },
+          ],
+          onDelegated,
+          loadHostData,
+          runDelegation,
+        }),
+      )
+    })
+    await flushMicrotasks()
+
+    expect(container.find((el) => el.getAttribute('data-cross-host-project') === '/work/z10')).toBeNull()
+    const filterInput = container.find((el) => el.attributes.has('data-cross-host-project-filter'))!
+    expect(filterInput).not.toBeNull()
+
+    flushSync(() => setFieldValue(filterInput, 'Plus'))
+    const plusBtn = container.find((el) => el.getAttribute('data-cross-host-project') === '/work/plus')!
+    expect(plusBtn).not.toBeNull()
+    flushSync(() => plusBtn.click())
+
+    const openAfterCheckbox = container.find((el) => el.attributes.has('data-cross-host-open-after'))!
+    flushSync(() => openAfterCheckbox.click())
+
+    const confirmBtn = container.find((el) => el.attributes.has('data-cross-host-confirm'))!
+    flushSync(() => confirmBtn.click())
+    await flushMicrotasks()
+
+    expect(runDelegation).toHaveBeenCalledTimes(1)
+    expect(runDelegation.mock.calls[0]![0]).toMatchObject({
+      targetHostId: null,
+      targetProjectPath: '/work/plus',
+      targetProjectName: 'Plus',
+    })
+    expect(openSessionMock).toHaveBeenCalledWith('plus-sess-1', '/work/plus')
+    expect(onDelegated).toHaveBeenCalledTimes(1)
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+  })
+
+  it('opens same-computer local delegated sessions cleanly from RemoteDelegationEntry', () => {
+    mockSessionsState.byId = {
+      'origin-local': { id: 'origin-local', projectPath: '/work/z10' } as SessionSummary,
+    }
+    const report: RemoteDelegationThreadEntry = {
+      kind: 'remote_delegation',
+      id: 'rd:local',
+      delegationId: 'rdel-local-jump',
+      phase: 'report',
+      outcome: 'completed',
+      targetHostId: null,
+      targetHostName: 'MacBook Pro',
+      targetHostPlatform: 'darwin',
+      targetProjectPath: '/work/plus',
+      targetProjectName: 'Plus',
+      targetAgentId: 'claude-code',
+      targetAgentName: 'Claude Code',
+      targetSessionId: 'plus-sess-2',
+      targetTitle: 'Fix Plus regression',
+      at: Date.now(),
+      after: null,
+    }
+    mockThreadsState.replicas['origin-local'] = {
+      state: {
+        session: { id: 'origin-local' },
+        order: ['rd:local'],
+        byId: { 'rd:local': report },
+      } as unknown as ThreadState,
+    }
+
+    flushSync(() => {
+      root.render(
+        createElement(RemoteDelegationEntry, {
+          sessionId: 'origin-local',
+          entryId: 'rd:local',
+        }),
+      )
+    })
+
+    const reportCard = container.find(
+      (el) => el.getAttribute('data-remote-delegation-report') === 'rdel-local-jump',
+    )!
+    const jumpBtn = reportCard.find((el) => el.tagName === 'BUTTON')!
+    flushSync(() => jumpBtn.click())
+
+    expect(learnSessionHostsMock).not.toHaveBeenCalled()
+    expect(openSessionMock).toHaveBeenCalledWith('plus-sess-2', '/work/plus')
   })
 })

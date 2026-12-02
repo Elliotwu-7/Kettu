@@ -6,7 +6,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
-import type { Project } from '@shared/agent-host'
+import type { Project, SessionSummary } from '@shared/agent-host'
 import type { AgentId } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Button } from '@renderer/components/ui/button'
@@ -19,6 +19,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@renderer/components/ui/dialog'
+import { Input } from '@renderer/components/ui/input'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { Textarea } from '@renderer/components/ui/textarea'
 import { HostIcon, OnlineDot } from '@renderer/features/settings/remote-parts'
@@ -29,6 +30,7 @@ import { hostPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
 import { agentsOn, readHostAgents, useAgentsStore } from '@renderer/stores/agents'
 import { useProjectsStore } from '@renderer/stores/projects'
+import { openSession } from '@renderer/stores/view'
 import {
   executeCrossHostDelegation,
   type ExecuteCrossHostDelegationInput,
@@ -36,6 +38,7 @@ import {
 import {
   composeCrossHostPrompt,
   defaultTargetAgentId,
+  filterTargetProjects,
   selectDelegatableHostAgents,
   targetHostProjects,
   type PairedHostAvailability,
@@ -72,6 +75,7 @@ export function CrossHostDelegateDialog({
   originSessionId,
   originHostId,
   originHostName,
+  originProjectPath = null,
   originSessionTitle,
   originAgentId,
   originFullAccess,
@@ -87,6 +91,7 @@ export function CrossHostDelegateDialog({
   originSessionId: string
   originHostId: string | null
   originHostName: string
+  originProjectPath?: string | null
   originSessionTitle: string
   originAgentId: AgentId
   originFullAccess: boolean
@@ -102,17 +107,20 @@ export function CrossHostDelegateDialog({
   const contextFieldId = useId()
   const contextCheckId = useId()
   const worktreeCheckId = useId()
+  const openAfterCheckId = useId()
 
   const firstOnline = useMemo(() => targets.find((target) => target.selectable) ?? null, [targets])
   const [selectedHostKey, setSelectedHostKey] = useState<string | null>(() =>
     firstOnline ? hostKey(firstOnline.hostId) : null,
   )
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null)
+  const [projectQuery, setProjectQuery] = useState('')
   const [selectedAgentId, setSelectedAgentId] = useState<AgentId | null>(null)
   const [permissionMode, setPermissionMode] = useState<'default' | 'full-access'>(() =>
     originFullAccess ? 'full-access' : 'default',
   )
   const [useWorktree, setUseWorktree] = useState(false)
+  const [openAfterStart, setOpenAfterStart] = useState(false)
   const [task, setTask] = useState(initialTask)
   const [includeContext, setIncludeContext] = useState(false)
   const [contextText, setContextText] = useState('')
@@ -132,9 +140,11 @@ export function CrossHostDelegateDialog({
     if (open) {
       setSelectedHostKey(firstOnline ? hostKey(firstOnline.hostId) : null)
       setSelectedProjectKey(null)
+      setProjectQuery('')
       setSelectedAgentId(null)
       setPermissionMode(originFullAccess ? 'full-access' : 'default')
       setUseWorktree(false)
+      setOpenAfterStart(false)
       setTask(initialTask)
       setIncludeContext(false)
       setContextText('')
@@ -160,10 +170,20 @@ export function CrossHostDelegateDialog({
     setLoadState({ key: loadKey, loading: loadKey !== null, error: null })
   }
 
+  const isSameHost = selectedHost !== null && (selectedHost.isCurrentHost || selectedHost.hostId === originHostId)
   const allProjects = useProjectsStore((s) => s.projects)
   const projects = useMemo<Project[]>(
-    () => (selectedHost ? targetHostProjects(allProjects, activeHostId) : []),
-    [allProjects, selectedHost, activeHostId],
+    () =>
+      selectedHost
+        ? targetHostProjects(allProjects, activeHostId, {
+            excludeProjectPath: isSameHost ? originProjectPath : null,
+          })
+        : [],
+    [allProjects, selectedHost, activeHostId, isSameHost, originProjectPath],
+  )
+  const visibleProjects = useMemo<Project[]>(
+    () => filterTargetProjects(projects, projectQuery),
+    [projects, projectQuery],
   )
   const hostAgents = useAgentsStore((s) =>
     selectedHost ? agentsOn(s, activeHostId) : { byId: {}, order: [] },
@@ -213,9 +233,9 @@ export function CrossHostDelegateDialog({
     ) {
       return selectedProjectKey
     }
-    const firstUsable = projects.find((project) => !project.missing)
+    const firstUsable = visibleProjects.find((project) => !project.missing) ?? projects.find((project) => !project.missing)
     return firstUsable ? firstUsable.path : NO_PROJECT_KEY
-  }, [selectedHost, selectedProjectKey, projects])
+  }, [selectedHost, selectedProjectKey, projects, visibleProjects])
 
   const effectiveAgentId = useMemo(() => {
     if (!selectedHost) return null
@@ -297,7 +317,7 @@ export function CrossHostDelegateDialog({
       originSessionTitle,
     })
     try {
-      await runDelegation({
+      const outcome = await runDelegation({
         originSessionId,
         originHostId,
         targetHostId: selectedHost.hostId,
@@ -314,6 +334,19 @@ export function CrossHostDelegateDialog({
       })
       onOpenChange(false)
       onDelegated()
+      if (
+        openAfterStart &&
+        outcome &&
+        typeof outcome === 'object' &&
+        'summary' in outcome &&
+        outcome.summary &&
+        typeof outcome.summary === 'object'
+      ) {
+        const createdSummary = outcome.summary as SessionSummary
+        if (typeof createdSummary.id === 'string' && typeof createdSummary.projectPath === 'string') {
+          openSession(createdSummary.id, createdSummary.projectPath)
+        }
+      }
     } catch (error: unknown) {
       setSubmitError(errorMessage(error) || t('crossHostDelegation.startFailed'))
     } finally {
@@ -371,6 +404,7 @@ export function CrossHostDelegateDialog({
                       onClick={() => {
                         setSelectedHostKey(key)
                         setSelectedProjectKey(null)
+                        setProjectQuery('')
                         setSelectedAgentId(null)
                         setSubmitError(null)
                       }}
@@ -384,6 +418,11 @@ export function CrossHostDelegateDialog({
                     >
                       <HostIcon platform={target.platform} className="size-4 shrink-0" />
                       <span className="min-w-0 flex-1 truncate font-medium">{target.name}</span>
+                      {target.isCurrentHost && (
+                        <span className="shrink-0 rounded bg-hover px-1.5 py-0.5 text-[11px] text-secondary">
+                          {t('crossHostDelegation.currentComputerBadge')}
+                        </span>
+                      )}
                       <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
                         {target.availability === 'online' && <OnlineDot />}
                         <span>{statusText}</span>
@@ -425,12 +464,22 @@ export function CrossHostDelegateDialog({
                   {loadError}
                 </p>
               )}
+              {(projects.length > 5 || projectQuery.trim() !== '') && (
+                <Input
+                  value={projectQuery}
+                  disabled={submitting}
+                  onChange={(event) => setProjectQuery(event.target.value)}
+                  placeholder={t('crossHostDelegation.projectFilterPlaceholder')}
+                  className="h-8 text-small"
+                  data-cross-host-project-filter=""
+                />
+              )}
               <div
                 role="radiogroup"
                 aria-label={t('crossHostDelegation.projectLabel')}
                 className="flex max-h-36 flex-col gap-1 overflow-y-auto"
               >
-                {projects.map((project) => {
+                {visibleProjects.map((project) => {
                   const selected = effectiveProjectKey === project.path
                   const disabled = project.missing || submitting
                   return (
@@ -750,6 +799,28 @@ export function CrossHostDelegateDialog({
                   </span>
                 </label>
               )}
+
+              <label
+                htmlFor={openAfterCheckId}
+                className="mt-0.5 flex cursor-pointer items-start gap-2 select-none"
+              >
+                <Checkbox
+                  id={openAfterCheckId}
+                  checked={openAfterStart}
+                  disabled={submitting}
+                  onCheckedChange={(checked) => setOpenAfterStart(checked === true)}
+                  className="mt-0.5"
+                  data-cross-host-open-after=""
+                />
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="text-small font-medium text-primary">
+                    {t('crossHostDelegation.openAfterStartLabel')}
+                  </span>
+                  <span className="text-xs text-tertiary">
+                    {t('crossHostDelegation.openAfterStartHint')}
+                  </span>
+                </span>
+              </label>
             </section>
           )}
 

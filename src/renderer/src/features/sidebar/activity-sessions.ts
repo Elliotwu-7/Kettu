@@ -256,22 +256,55 @@ export function unreadIdsForOpen(
   return []
 }
 
-/** Collects all non-archived interrupted session IDs (top-level and sub-sessions) across `items`. */
-export function collectInterruptedSessionIds(
+/** Whether an interrupted session can be resumed directly from its summary state. */
+export function canResumeInterruptedSession(
+  summary: Pick<SessionSummary, 'status' | 'worktree'>,
+): boolean {
+  return (
+    summary.worktree?.state !== 'gone' &&
+    summary.status !== 'failed' &&
+    summary.status !== 'auth_required'
+  )
+}
+
+function collectInterruptedIds(
   items: readonly Pick<ActivitySession, 'node'>[],
+  predicate?: (summary: SessionSummary) => boolean,
 ): string[] {
   const ids: string[] = []
   for (const { node } of items) {
-    if (node.summary.archivedAt == null && node.summary.interrupted != null) {
+    if (
+      node.summary.archivedAt == null &&
+      node.summary.interrupted != null &&
+      (!predicate || predicate(node.summary))
+    ) {
       ids.push(node.summary.id)
     }
     for (const child of node.children) {
-      if (child.summary.archivedAt == null && child.summary.interrupted != null) {
+      if (
+        child.summary.archivedAt == null &&
+        child.summary.interrupted != null &&
+        (!predicate || predicate(child.summary))
+      ) {
         ids.push(child.summary.id)
       }
     }
   }
   return ids
+}
+
+/** Collects all non-archived interrupted session IDs (top-level and sub-sessions) across `items`. */
+export function collectInterruptedSessionIds(
+  items: readonly Pick<ActivitySession, 'node'>[],
+): string[] {
+  return collectInterruptedIds(items)
+}
+
+/** Collects non-archived interrupted session IDs (top-level and sub-sessions) eligible to resume. */
+export function collectResumableInterruptedSessionIds(
+  items: readonly Pick<ActivitySession, 'node'>[],
+): string[] {
+  return collectInterruptedIds(items, canResumeInterruptedSession)
 }
 
 /** Counts activity sessions per bucket and overall. */

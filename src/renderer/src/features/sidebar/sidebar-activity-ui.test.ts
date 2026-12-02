@@ -690,6 +690,7 @@ describe('Activity Recently completed section and unread dot (#3448)', () => {
     recordedButtons.length = 0
     const listHtml = renderToStaticMarkup(createElement(SidebarList))
     expect(listHtml).toContain('data-activity-section="interrupted"')
+    expect(listHtml).toContain('data-activity-continue-all=""')
     expect(listHtml).toContain('data-activity-dismiss-all=""')
     expect(listHtml).toContain('data-activity-continue="intA"')
     expect(listHtml).toContain('data-activity-dismiss="intA"')
@@ -700,6 +701,16 @@ describe('Activity Recently completed section and unread dot (#3448)', () => {
       listHtml.indexOf('data-activity-section="running"'),
     )
 
+    hostMock.mockResolvedValue({ resumed: true })
+    const continueAllBtn = recordedButtons.find((b) => 'data-activity-continue-all' in b.attrs)
+    expect(continueAllBtn).toBeDefined()
+    continueAllBtn!.onClick?.()
+    await Promise.resolve()
+    // Continue all skips blocked intB (gone worktree) and resumes only resumable interrupted sessions.
+    expect(hostMock).toHaveBeenCalledWith('sessions.resumeInterrupted', { sessionId: 'intA' })
+    expect(hostMock).not.toHaveBeenCalledWith('sessions.resumeInterrupted', { sessionId: 'intB' })
+
+    hostMock.mockClear()
     hostMock.mockResolvedValueOnce({ resumed: true })
     const continueBtn = recordedButtons.find((b) => b.attrs['data-activity-continue'] === 'intA')
     expect(continueBtn).toBeDefined()
@@ -721,6 +732,45 @@ describe('Activity Recently completed section and unread dot (#3448)', () => {
     await Promise.resolve()
     expect(hostMock).toHaveBeenCalledWith('sessions.dismissInterrupted', { sessionId: 'intA' })
     expect(useSessionsStore.getState().byId.intA?.interrupted).toBeUndefined()
+
+    // With only non-resumable interrupted sessions, Continue all is hidden while Dismiss all stays.
+    useSessionsStore.setState({
+      byId: {
+        intGoneOnly: fakeSession('intGoneOnly', {
+          title: 'Gone only',
+          status: 'closed',
+          updatedAt: 500,
+          interrupted: { at: 900, reason: 'crash' },
+          worktree: {
+            path: '/tmp/wt-gone',
+            branch: 'feat/gone',
+            base: 'main',
+            baseOid: 'b'.repeat(40),
+            state: 'gone',
+          },
+        }),
+      },
+      loaded: true,
+    })
+    const goneOnlyHtml = renderToStaticMarkup(createElement(SidebarList))
+    expect(goneOnlyHtml).toContain('data-activity-dismiss-all=""')
+    expect(goneOnlyHtml).not.toContain('data-activity-continue-all=""')
+
+    // Verify Simplified Chinese Continue all label.
+    mockLocale = 'zh-CN'
+    useSessionsStore.setState({
+      byId: {
+        intZh: fakeSession('intZh', {
+          title: '中断会话',
+          status: 'closed',
+          updatedAt: 500,
+          interrupted: { at: 900, reason: 'restart' },
+        }),
+      },
+      loaded: true,
+    })
+    const zhHtml = renderToStaticMarkup(createElement(SidebarList))
+    expect(zhHtml).toContain(zhSidebar.activity.continueAll)
   })
 
   it('rolls back optimistic interrupted dismissal if the host rejects sessions.dismissInterrupted (#3452)', async () => {

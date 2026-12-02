@@ -524,6 +524,7 @@
     "interrupted": "已中断",
     "running": "运行中",
     "completed": "刚完成",
+    "continueAll": "全部继续",
     "dismissAll": "全部忽略",
     "continue": "继续执行",
     "continuing": "正在继续…",

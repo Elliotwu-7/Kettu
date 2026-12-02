@@ -663,6 +663,13 @@ export async function resumeInterruptedSession(sessionId: string): Promise<{ res
   return await host('sessions.resumeInterrupted', { sessionId })
 }
 
+/** Explicitly resumes multiple interrupted sessions in parallel, settling each host update independently. */
+export async function resumeInterruptedSessions(sessionIds: readonly string[]): Promise<void> {
+  const unique = [...new Set(sessionIds)]
+  if (unique.length === 0) return
+  await Promise.allSettled(unique.map((sessionId) => resumeInterruptedSession(sessionId)))
+}
+
 /** Whether a folder is the scratch folder of a session started with No project. */
 export function isScratchFolder(byId: Record<string, SessionSummary>, path: string): boolean {
   return Object.values(byId).some((s) => s.scratch && s.projectPath === path)

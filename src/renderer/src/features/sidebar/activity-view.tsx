@@ -12,11 +12,14 @@ import {
   dismissInterruptedSessions,
   markSessionsRead,
   resumeInterruptedSession,
+  resumeInterruptedSessions,
 } from '@renderer/stores/sessions'
 import { setSidebarView, useViewStore } from '@renderer/stores/view'
 import {
   activityContextText,
+  canResumeInterruptedSession,
   collectInterruptedSessionIds,
+  collectResumableInterruptedSessionIds,
   collectUnreadSessionIds,
   unreadIdsForOpen,
   type ActivitySession,
@@ -67,6 +70,19 @@ export function ActivityView() {
     const ids = collectInterruptedSessionIds(interrupted)
     if (ids.length === 0) return
     void dismissInterruptedSessions(ids)
+  }
+
+  const resumableInterruptedIds = useMemo(
+    () => collectResumableInterruptedSessionIds(interrupted),
+    [interrupted],
+  )
+  const [continuingAll, setContinuingAll] = useState(false)
+  const handleContinueAllInterrupted = () => {
+    if (continuingAll || resumableInterruptedIds.length === 0) return
+    setContinuingAll(true)
+    void resumeInterruptedSessions(resumableInterruptedIds).finally(() => {
+      setContinuingAll(false)
+    })
   }
 
   const handleOpenCompleted = (item: ActivitySession, opened: SessionSummary) => {
@@ -132,14 +148,28 @@ export function ActivityView() {
               tabStopId={tabStopId}
               showHost={showHost}
               action={
-                <button
-                  type="button"
-                  data-activity-dismiss-all=""
-                  onClick={handleDismissAllInterrupted}
-                  className="kettu-activity-section__action"
-                >
-                  {t('activity.dismissAll')}
-                </button>
+                <div className="flex items-center gap-1">
+                  {resumableInterruptedIds.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={continuingAll}
+                      data-activity-continue-all=""
+                      onClick={handleContinueAllInterrupted}
+                      className="kettu-activity-section__action disabled:pointer-events-none disabled:opacity-50"
+                    >
+                      {t(continuingAll ? 'activity.continuing' : 'activity.continueAll')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={continuingAll}
+                    data-activity-dismiss-all=""
+                    onClick={handleDismissAllInterrupted}
+                    className="kettu-activity-section__action disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    {t('activity.dismissAll')}
+                  </button>
+                </div>
               }
             />
           )}
@@ -273,10 +303,7 @@ function InterruptedRowActions({ summary }: { summary: SessionSummary }) {
   const [dismissing, setDismissing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const busy = resuming || dismissing
-  const canResume =
-    summary.worktree?.state !== 'gone' &&
-    summary.status !== 'failed' &&
-    summary.status !== 'auth_required'
+  const canResume = canResumeInterruptedSession(summary)
 
   const handleContinue = () => {
     if (busy || !canResume) return

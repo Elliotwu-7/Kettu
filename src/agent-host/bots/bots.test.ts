@@ -3692,4 +3692,83 @@ describe('BotManager & BotTools', () => {
       extraMgr.dispose()
     }
   })
+
+  it('does not re-trigger Bot work reports when the user continues chatting in a completed or archived work session', async () => {
+    const bot = await manager.create({
+      name: 'ReportGuard',
+      handle: 'reportguard',
+      agentId: 'claude-code',
+      targets: [{ hostId: null, projectPath: '/Users/dev/app' }],
+    })
+    await manager.sendMain({ botId: bot.id, text: 'start' })
+    const req = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Initial Bot task',
+      prompt: 'Fix the bug once',
+      worktree: false,
+    })
+    expect(req.status).toBe('running')
+    const workSessionId = req.sessionId!
+
+    // 1. Initial turn finishes -> delivers exactly one Bot work report.
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    const reportCount = () =>
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')).length
+    expect(reportCount()).toBe(1)
+    const initialDelivered = (await manager.workOf(bot.id)).find((w) => w.id === req.id)!
+    expect(initialDelivered.status).toBe('delivered')
+    const initialEndedAt = initialDelivered.endedAt
+
+    // 2. User opens the completed work session directly and runs 3 manual follow-up turns.
+    for (let i = 0; i < 3; i++) {
+      await manager.onLocalSessionUpdate({
+        sessionId: workSessionId,
+        status: 'running',
+        permissionCount: 0,
+      })
+      await manager.onLocalSessionUpdate({
+        sessionId: workSessionId,
+        status: 'ready',
+        permissionCount: 0,
+      })
+    }
+    await new Promise((r) => setTimeout(r, 30))
+    expect(reportCount()).toBe(1)
+    const afterManual = (await manager.workOf(bot.id)).find((w) => w.id === req.id)!
+    expect(afterManual.status).toBe('delivered')
+    expect(afterManual.endedAt).toBe(initialEndedAt)
+
+    // 3. Explicit Bot follow-up via sendToWorkSession still re-arms and delivers one report when done.
+    await manager.sendToWorkSession(req.id, 'Please also run verification')
+    expect((await manager.workOf(bot.id)).find((w) => w.id === req.id)?.status).toBe('running')
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(reportCount()).toBe(2)
+
+    // 4. After archiving, passive updates also never resurrect the request or wake the Bot.
+    await manager.archiveDone(bot.id)
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'running',
+      permissionCount: 0,
+    })
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(reportCount()).toBe(2)
+  })
 })

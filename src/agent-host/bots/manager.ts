@@ -2456,18 +2456,32 @@ export class BotManager {
     if (!request.sessionId) {
       throw new HostError('conflict', `Request ${requestId} has not started a session yet.`)
     }
-    if (request.targetHostId === null) {
-      await this.deps.sessions.sendMessage(request.sessionId, [{ type: 'text', text }])
-    } else {
-      const res = await this.callRemote({
-        kind: 'send_session',
-        hostId: request.targetHostId,
-        sessionId: request.sessionId,
-        text,
-      })
-      if (!res.ok) throw new HostError('conflict', res.message)
-    }
+    const prevStatus = request.status
+    const prevEndedAt = request.endedAt
+    const prevError = request.error
+    // Re-arm before sending so fast session state updates during/after sendMessage observe
+    // `running` instead of being ignored by the terminal-status guard in `applySessionState`.
     request.status = 'running'
+    request.endedAt = null
+    request.error = null
+    try {
+      if (request.targetHostId === null) {
+        await this.deps.sessions.sendMessage(request.sessionId, [{ type: 'text', text }])
+      } else {
+        const res = await this.callRemote({
+          kind: 'send_session',
+          hostId: request.targetHostId,
+          sessionId: request.sessionId,
+          text,
+        })
+        if (!res.ok) throw new HostError('conflict', res.message)
+      }
+    } catch (error) {
+      request.status = prevStatus
+      request.endedAt = prevEndedAt
+      request.error = prevError
+      throw error
+    }
     request.updatedAt = this.now()
     await this.persistRequests()
     const bot = this.bots.get(request.botId)
@@ -3222,28 +3236,37 @@ export class BotManager {
     const bot = this.bots.get(request.botId)
     if (!bot) return
     const prevStatus = request.status
+    const branchChanged = Boolean(update.branch && update.branch !== request.branch)
+    const archivedChanged = Boolean(update.archivedAt && update.archivedAt !== request.archivedAt)
     if (update.branch) request.branch = update.branch
     if (update.archivedAt) request.archivedAt = update.archivedAt
 
-    if (update.status === 'awaiting_permission' || update.permissionCount > 0) {
-      // Needs you: never wake the Bot main conversation automatically.
-      request.status = 'waiting_user'
-    } else if (update.status === 'running' || update.status === 'starting') {
-      request.status = 'running'
-    } else if (update.status === 'failed') {
-      request.status = 'failed'
-      request.error = update.error ?? 'Session failed.'
-      request.endedAt = this.now()
-    } else if (
-      (update.status === 'ready' || update.status === 'closed') &&
-      (prevStatus === 'running' || prevStatus === 'waiting_user')
-    ) {
-      request.status = 'delivered'
-      request.endedAt = this.now()
-      request.summary = await this.readWorkReply(request)
+    // Once a request has finished (delivered / failed / cancelled / expired) or been archived,
+    // passive session updates from subsequent human follow-up chats in that work session must
+    // never resurrect the request to `running` or repeatedly wake the Bot with duplicate work
+    // reports. Only an explicit `sendToWorkSession` re-arms a completed request.
+    const isTerminal = BOT_TERMINAL_STATUSES.has(prevStatus) || request.archivedAt !== null
+    if (!isTerminal) {
+      if (update.status === 'awaiting_permission' || update.permissionCount > 0) {
+        // Needs you: never wake the Bot main conversation automatically.
+        request.status = 'waiting_user'
+      } else if (update.status === 'running' || update.status === 'starting') {
+        request.status = 'running'
+      } else if (update.status === 'failed') {
+        request.status = 'failed'
+        request.error = update.error ?? 'Session failed.'
+        request.endedAt = this.now()
+      } else if (
+        (update.status === 'ready' || update.status === 'closed') &&
+        (prevStatus === 'running' || prevStatus === 'waiting_user')
+      ) {
+        request.status = 'delivered'
+        request.endedAt = this.now()
+        request.summary = await this.readWorkReply(request)
+      }
     }
 
-    if (request.status === prevStatus && !update.branch && !update.archivedAt) return
+    if (request.status === prevStatus && !branchChanged && !archivedChanged) return
     request.updatedAt = this.now()
     await this.persistRequests()
     this.syncMainDispatchCard(bot, request)

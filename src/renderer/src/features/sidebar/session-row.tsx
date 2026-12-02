@@ -374,7 +374,10 @@ export const SessionRow = memo(function SessionRow({
           <span
             data-session-draft-tag=""
             title={t('row.draftTitle')}
-            className="inline-flex h-4.25 shrink-0 items-center rounded bg-warning-tint px-1.25 text-caption leading-none font-medium text-warning"
+            className={cn(
+              'inline-flex h-4.25 shrink-0 items-center rounded px-1.25 text-caption leading-none text-tertiary',
+              current ? 'bg-surface' : 'bg-subtle',
+            )}
           >
             {t('row.draft')}
           </span>

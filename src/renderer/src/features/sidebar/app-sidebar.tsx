@@ -672,7 +672,7 @@ function ProjectGroup({
           <span
             data-folder-draft-tag=""
             title={t('row.draftTitle')}
-            className="inline-flex h-4.25 shrink-0 items-center rounded bg-warning-tint px-1.25 text-caption leading-none font-medium text-warning"
+            className="shrink-0 text-[12px] font-normal text-(--faint)"
           >
             {t('row.draft')}
           </span>

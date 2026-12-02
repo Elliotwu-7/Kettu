@@ -10,6 +10,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { create } from 'zustand'
 import type { SessionSummary } from '@shared/agent-host'
+import { clearDraft, writeDraft } from '@renderer/features/session/composer/drafts'
 import type { SessionNode } from '@renderer/stores/sessions'
 
 interface ContextMenuCapture {
@@ -952,5 +953,38 @@ describe('SessionRow hover prefetch debounce, row data attributes, and lazy popo
       mockViewStore.setState({ showFinishedSubagents: true })
     })
     expect(subRow?.hasAttribute('data-has-badges')).toBe(true)
+  })
+
+  it('shows a draft badge reactively when a composer draft is typed and removes it when cleared', async () => {
+    const { container } = setupFakeWindow()
+    const { SessionRow } = await import('./session-row')
+    root = createRoot(container as unknown as Element)
+    const node = makeNode('sess-draft')
+    act(() => {
+      root!.render(createElement(SessionRow, { node, tabStopId: null }))
+    })
+    expect(findNode(container, (el) => el.hasAttribute('data-session-draft-tag'))).toBeUndefined()
+
+    act(() => {
+      writeDraft('sess-draft', 'Draft message')
+    })
+    const draftBadge = findNode(container, (el) => el.hasAttribute('data-session-draft-tag'))
+    expect(draftBadge).toBeDefined()
+    expect(draftBadge?.textContent).toBe('row.draft')
+
+    act(() => {
+      writeDraft('sess-draft', '')
+    })
+    expect(findNode(container, (el) => el.hasAttribute('data-session-draft-tag'))).toBeUndefined()
+
+    act(() => {
+      writeDraft('sess-draft', 'Another draft')
+    })
+    expect(findNode(container, (el) => el.hasAttribute('data-session-draft-tag'))).toBeDefined()
+
+    act(() => {
+      clearDraft('sess-draft')
+    })
+    expect(findNode(container, (el) => el.hasAttribute('data-session-draft-tag'))).toBeUndefined()
   })
 })

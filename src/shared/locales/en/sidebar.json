@@ -326,6 +326,8 @@
       "room": "No room in the window"
     },
     "inSplitView": "In split view",
+    "draft": "Draft",
+    "draftTitle": "Unsent draft",
     "deleteBodyWithSub_one": "The conversation, its history and its sub-session can’t be restored. Archive keeps them.",
     "deleteBodyWithSub_other": "The conversation, its history and its {{count}} sub-sessions can’t be restored. Archive keeps them.",
     "deleteBodyCount": "The conversations and their history can’t be restored. Archive keeps them.",

@@ -5,6 +5,7 @@ import { errorMessage } from '@renderer/lib/host'
 import { isMac, isMod, platform } from '@renderer/lib/platform'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { awayHosts, sidebarHosts } from '@renderer/stores/hosts'
+import { getDraftedSessionIds } from '@renderer/features/session/composer/drafts'
 import { useSessionsStore, visibleOrder } from '@renderer/stores/sessions'
 import { toggleSideChatFocus } from '@renderer/stores/side-chat'
 import { useTasksStore } from '@renderer/stores/tasks'
@@ -428,6 +429,7 @@ function stepSession(delta: -1 | 1): void {
     useProjectsStore.getState().projects,
     tasks,
     useProjectsStore.getState().noProjects,
+    getDraftedSessionIds(),
   )
   if (!order.length) return
   const currentId =

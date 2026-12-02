@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import {
   ArrowDown01Icon,
   ArrowRight01Icon,
@@ -43,7 +43,12 @@ import {
   useSessionSelection,
 } from '@renderer/stores/session-selection'
 import {
+  getDraftedSessionIds,
+  subscribeDraftSessions,
+} from '@renderer/features/session/composer/drafts'
+import {
   hostOfSession,
+  nodeHasDraft,
   sessionTitle,
   useSessionsStore,
   visibleOrder,
@@ -242,8 +247,17 @@ export const SessionRow = memo(function SessionRow({
     (hasPrBadge ? BADGE_PR : 0) |
     (hasSubagentBadge ? BADGE_SUBAGENT : 0)
   const badgeOpen = (badgeMask & activeBadgeBits) !== 0
+  const hasDraft = useSyncExternalStore(
+    subscribeDraftSessions,
+    () => {
+      const drafted = getDraftedSessionIds()
+      return drafted.has(summary.id) || (hasChildren && !expanded && nodeHasDraft(node, drafted))
+    },
+    () => false,
+  )
   const hasEndContent =
     Boolean(dirTag) ||
+    hasDraft ||
     Boolean(showHost && hostName) ||
     (!away && hasSessionIndicator(status, expiring))
 
@@ -264,6 +278,7 @@ export const SessionRow = memo(function SessionRow({
         useProjectsStore.getState().projects,
         {},
         useProjectsStore.getState().noProjects,
+        getDraftedSessionIds(),
       )
       selectRange(summary.id, current, order)
       return true
@@ -353,6 +368,15 @@ export const SessionRow = memo(function SessionRow({
         {showHost && hostName && (
           <span className="max-w-24 truncate text-[12px] font-normal text-(--faint)">
             {hostName}
+          </span>
+        )}
+        {hasDraft && (
+          <span
+            data-session-draft-tag=""
+            title={t('row.draftTitle')}
+            className="inline-flex h-4.25 shrink-0 items-center rounded bg-warning-tint px-1.25 text-caption leading-none font-medium text-warning"
+          >
+            {t('row.draft')}
           </span>
         )}
         {!away && <SessionIndicator status={status} expiring={expiring} />}

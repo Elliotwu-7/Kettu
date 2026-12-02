@@ -2,6 +2,7 @@ import type { Project, SessionSummary } from '@shared/agent-host'
 import {
   nodeSortTime,
   projectGroupSummaries,
+  rowHasDraft,
   sessionSortTime,
   type SessionNode,
   type SidebarRow,
@@ -92,8 +93,13 @@ export function keepInSight(node: SessionNode, shownId: string | null): boolean 
   )
 }
 
-/** Whether a session's or a task's row stays in sight: it waits, runs or is in front. */
-export function rowInSight(row: SidebarRow, shownId: string | null): boolean {
+/** Whether a session's or a task's row stays in sight: it waits, runs, holds a draft or is in front. */
+export function rowInSight(
+  row: SidebarRow,
+  shownId: string | null,
+  draftedIds?: ReadonlySet<string>,
+): boolean {
+  if (draftedIds && draftedIds.size > 0 && rowHasDraft(row, draftedIds)) return true
   if (row.kind === 'session') return keepInSight(row.node, shownId)
   const { task, origin } = row
   return (

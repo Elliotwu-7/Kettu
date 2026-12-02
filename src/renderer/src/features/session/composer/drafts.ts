@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react'
 import {
   browserAnnotationKey,
   isBrowserElementAnnotation,
@@ -297,8 +298,49 @@ export function hasMessage(
   )
 }
 
+const EMPTY_DRAFTED: ReadonlySet<string> = new Set()
+let draftedCache: Set<string> | null = null
+const draftedListeners = new Set<() => void>()
+
+function draftHasContent(draft: Draft): boolean {
+  return (
+    draft.text.trim() !== '' ||
+    draft.attachments.length > 0 ||
+    draft.comments.length > 0 ||
+    draft.artifacts.length > 0 ||
+    draft.browserAnnotations.length > 0
+  )
+}
+
+function isTrackableSessionDraft(sessionId: string): boolean {
+  return sessionId !== NEW_SESSION_DRAFT && !sessionId.startsWith(BOT_DRAFT_PREFIX)
+}
+
+function ensureDraftedCache(): Set<string> {
+  if (draftedCache !== null) return draftedCache
+  const next = new Set<string>()
+  for (const id of draftIds()) {
+    if (!isTrackableSessionDraft(id)) continue
+    if (draftHasContent(read(id))) next.add(id)
+  }
+  draftedCache = next
+  return next
+}
+
+function syncDraftedSession(sessionId: string, has: boolean): void {
+  if (!isTrackableSessionDraft(sessionId)) return
+  const current = ensureDraftedCache()
+  if (current.has(sessionId) === has) return
+  const next = new Set(current)
+  if (has) next.add(sessionId)
+  else next.delete(sessionId)
+  draftedCache = next
+  for (const listener of draftedListeners) listener()
+}
+
 function write(sessionId: string, draft: Draft): void {
   memory.set(sessionId, draft)
+  syncDraftedSession(sessionId, draftHasContent(draft))
   const timer = timers.get(sessionId)
   if (timer) clearTimeout(timer)
   timers.set(
@@ -392,17 +434,34 @@ export function draftIds(): string[] {
  * or a browser element reference.
  */
 export function draftedSessions(): string[] {
-  return draftIds().filter((id) => {
-    if (id === NEW_SESSION_DRAFT || id.startsWith(BOT_DRAFT_PREFIX)) return false
-    const draft = read(id)
-    return (
-      draft.text.trim() !== '' ||
-      draft.attachments.length > 0 ||
-      draft.comments.length > 0 ||
-      draft.artifacts.length > 0 ||
-      draft.browserAnnotations.length > 0
-    )
-  })
+  return draftIds().filter((id) => isTrackableSessionDraft(id) && draftHasContent(read(id)))
+}
+
+/** Subscribes to changes in the set of session IDs that currently hold an unsent draft. */
+export function subscribeDraftSessions(listener: () => void): () => void {
+  draftedListeners.add(listener)
+  return () => {
+    draftedListeners.delete(listener)
+  }
+}
+
+/** Current immutable set of session IDs that hold an unsent draft. */
+export function getDraftedSessionIds(): ReadonlySet<string> {
+  return ensureDraftedCache()
+}
+
+/** Reactive set of session IDs that currently hold an unsent draft. */
+export function useDraftedSessionIds(): ReadonlySet<string> {
+  return useSyncExternalStore(subscribeDraftSessions, getDraftedSessionIds, () => EMPTY_DRAFTED)
+}
+
+/** Whether `sessionId` currently has an unsent draft (re-renders only on empty/non-empty flip). */
+export function useHasSessionDraft(sessionId: string): boolean {
+  return useSyncExternalStore(
+    subscribeDraftSessions,
+    () => ensureDraftedCache().has(sessionId),
+    () => false,
+  )
 }
 
 export function clearDraft(sessionId: string): void {
@@ -411,4 +470,5 @@ export function clearDraft(sessionId: string): void {
   timers.delete(sessionId)
   memory.delete(sessionId)
   removeKey(key(sessionId))
+  syncDraftedSession(sessionId, false)
 }

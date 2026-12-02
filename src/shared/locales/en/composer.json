@@ -502,6 +502,7 @@
     "hostUpdateRequired": "Update required",
     "projectLabel": "Target project",
     "projectFilterPlaceholder": "Filter projects by name or path…",
+    "noMatchingProjects": "No projects match “{{query}}”",
     "loadingTarget": "Refreshing…",
     "loadTargetFailed": "Couldn’t load projects or agents from that computer",
     "projectMissing": "Missing folder",

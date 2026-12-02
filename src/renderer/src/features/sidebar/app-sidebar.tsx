@@ -54,6 +54,7 @@ import {
   projectFolders,
   useProjectsStore,
 } from '@renderer/stores/projects'
+import { useDraftedSessionIds } from '@renderer/features/session/composer/drafts'
 import {
   byActivity,
   byPin,
@@ -65,8 +66,10 @@ import {
   noProjectGroup,
   pinnedSummaries,
   pinnedTree,
+  prioritizeDraftRows,
   projectGroupSummaries,
   projectSessionTree,
+  rowHasDraft,
   sessionTree,
   sidebarRows,
   sidebarTabStop,
@@ -585,7 +588,15 @@ function ProjectGroup({
     }, [summaries, project, allProjects, hostId]),
   )
   const tasks = useTasksStore(useShallow((s) => (project ? listedTasks(s.summaries, folders) : [])))
-  const rows = useMemo(() => sidebarRows(tree, tasks, byActivity), [tree, tasks])
+  const draftedIds = useDraftedSessionIds()
+  const rows = useMemo(
+    () => prioritizeDraftRows(sidebarRows(tree, tasks, byActivity), draftedIds),
+    [tree, tasks, draftedIds],
+  )
+  const folderHasDraft = useMemo(
+    () => !open && rows.some((row) => rowHasDraft(row, draftedIds)),
+    [open, rows, draftedIds],
+  )
   const folderSummary = useMemo(
     () => collapsedFolderStatus(tree, { collapsed: !open, away, tasks }),
     [tree, open, away, tasks],
@@ -593,9 +604,9 @@ function ProjectGroup({
   const folderLabel = folderSummary ? folderStatusText(t, folderSummary.counts) : undefined
   if (!project && tree.length === 0) return null
   const { recent, older } = partitionRowsByAge(rows, collapseDays, now, (row) =>
-    rowInSight(row, shownId),
+    rowInSight(row, shownId, draftedIds),
   )
-  const limited = limitRows(recent, allShown, (row) => rowInSight(row, shownId))
+  const limited = limitRows(recent, allShown, (row) => rowInSight(row, shownId, draftedIds))
   const toggle = () => toggleGroup(key)
   const groupStop = stop?.kind === 'group' && stop.key === key
   const tabStopId = stop?.kind === 'session' ? stop.id : null
@@ -604,6 +615,7 @@ function ProjectGroup({
   const hasEndContent =
     showHost ||
     (multiRepo && Boolean(project)) ||
+    folderHasDraft ||
     Boolean(folderSummary && hasSessionIndicator(folderSummary.row, null))
 
   const row = (
@@ -656,6 +668,15 @@ function ProjectGroup({
           </span>
         )}
         {multiRepo && project && <ProjectRepoSummaryBadge project={project} />}
+        {folderHasDraft && (
+          <span
+            data-folder-draft-tag=""
+            title={t('row.draftTitle')}
+            className="inline-flex h-4.25 shrink-0 items-center rounded bg-warning-tint px-1.25 text-caption leading-none font-medium text-warning"
+          >
+            {t('row.draft')}
+          </span>
+        )}
         {folderSummary && (
           <SessionIndicator status={folderSummary.row} expiring={null} label={folderLabel} />
         )}

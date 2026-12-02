@@ -35,7 +35,7 @@ import {
 } from '@renderer/stores/agent-switch'
 import { agentsOn, useAgentsStore, usePlanReadings } from '@renderer/stores/agents'
 import { useHostsStore } from '@renderer/stores/hosts'
-import { useProjectsStore } from '@renderer/stores/projects'
+import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
 import { taskFrom, useTasksStore } from '@renderer/stores/tasks'
 import { useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
@@ -321,11 +321,11 @@ export function Composer({
   const originThread = useThreadsStore((s) =>
     crossHostOpen ? (s.replicas[sessionId]?.state ?? null) : null,
   )
-  const originProjectName = useProjectsStore((s) =>
-    crossHostOpen && !isScratch
-      ? (s.projects.find((project) => project.path === session.projectPath)?.name ?? null)
-      : null,
+  const originProject = useProjectsStore((s) =>
+    crossHostOpen && !isScratch ? findProjectForSession(s.projects, session) : undefined,
   )
+  const originProjectName = originProject?.name ?? null
+  const originProjectPath = isScratch ? null : (originProject?.path ?? session.projectPath)
   const originSessionTitle = session.title?.trim() || tSession('sessionReport.agent')
   const originContextPreview = useMemo(
     () =>
@@ -1360,7 +1360,7 @@ export function Composer({
           originSessionId={sessionId}
           originHostId={hostId}
           originHostName={originHostName}
-          originProjectPath={isScratch ? null : session.projectPath}
+          originProjectPath={originProjectPath}
           originSessionTitle={originSessionTitle}
           originAgentId={session.agentId}
           originFullAccess={typeof mode?.value === 'string' && isFullAccessMode(mode.value)}

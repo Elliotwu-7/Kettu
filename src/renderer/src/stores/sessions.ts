@@ -1038,6 +1038,41 @@ export const byActivity = (row: SidebarRow): number =>
 export const byPin = (row: SidebarRow): number =>
   (row.kind === 'session' ? row.node.summary.pinnedAt : row.task.pinnedAt) ?? 0
 
+const EMPTY_DRAFTED_IDS: ReadonlySet<string> = new Set()
+
+/** Whether `node` or any of its non-archived sub-sessions currently holds an unsent composer draft. */
+export function nodeHasDraft(node: SessionNode, draftedIds: ReadonlySet<string>): boolean {
+  if (draftedIds.has(node.summary.id)) return true
+  return node.children.some(
+    (child) => child.summary.archivedAt == null && nodeHasDraft(child, draftedIds),
+  )
+}
+
+/** Whether a sidebar row (session, sub-session, or adopted origin task) holds an unsent draft. */
+export function rowHasDraft(row: SidebarRow, draftedIds: ReadonlySet<string>): boolean {
+  if (draftedIds.size === 0) return false
+  if (row.kind === 'session') return nodeHasDraft(row.node, draftedIds)
+  return (
+    (row.origin !== undefined && nodeHasDraft(row.origin, draftedIds)) ||
+    row.task.steps.some((step) => step.sessionId !== null && draftedIds.has(step.sessionId))
+  )
+}
+
+/** Keeps rows that hold an unsent draft at the top while preserving order within each group. */
+export function prioritizeDraftRows(
+  rows: readonly SidebarRow[],
+  draftedIds: ReadonlySet<string>,
+): SidebarRow[] {
+  if (draftedIds.size === 0 || rows.length <= 1) return [...rows]
+  const drafted: SidebarRow[] = []
+  const rest: SidebarRow[] = []
+  for (const row of rows) {
+    if (rowHasDraft(row, draftedIds)) drafted.push(row)
+    else rest.push(row)
+  }
+  return drafted.length > 0 ? [...drafted, ...rest] : [...rows]
+}
+
 /** The sessions in sidebar order, flattened, for Mod+Shift+[ and ]. */
 export function flattenTree(nodes: SessionNode[], expanded: (id: string) => boolean): string[] {
   const out: string[] = []
@@ -1089,6 +1124,7 @@ export function visibleOrder(
   projects: readonly Project[],
   tasks: Record<string, TaskSummary> = {},
   noProjects: Readonly<Record<string, NoProject>> = {},
+  draftedIds: ReadonlySet<string> = EMPTY_DRAFTED_IDS,
 ): string[] {
   const expanded = (id: string) => view.expandedParents[id] ?? false
   const hosts = view.hosts ?? [null]
@@ -1121,16 +1157,24 @@ export function visibleOrder(
     view.collapsedProjects[project.path]
       ? []
       : flatten(
-          sidebarRows(
-            projectSessionTree(byId, project, projects),
-            listedTasks(tasks, projectFolders(project)),
-            byActivity,
+          prioritizeDraftRows(
+            sidebarRows(
+              projectSessionTree(byId, project, projects),
+              listedTasks(tasks, projectFolders(project)),
+              byActivity,
+            ),
+            draftedIds,
           ),
         )
   const noProjectRows = (hostId: string | null): string[] =>
     view.collapsedProjects[noProjectGroup(hostId)]
       ? []
-      : flattenTree(sessionTree(byId, null, hostId), expanded)
+      : flatten(
+          prioritizeDraftRows(
+            sidebarRows(sessionTree(byId, null, hostId), [], byActivity),
+            draftedIds,
+          ),
+        )
   const folderRows = (folder: PinnedFolder): string[] =>
     folder.project ? projectRows(folder.project) : noProjectRows(folder.hostId)
   const order = [

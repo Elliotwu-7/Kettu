@@ -5,11 +5,14 @@ import {
   draftIds,
   draftedSessions,
   flushDraft,
+  getDraftedSessionIds,
+  NEW_SESSION_DRAFT,
   parseDraft,
   readDraft,
   readDraftArtifacts,
   readDraftComments,
   readDraftDelegateTarget,
+  subscribeDraftSessions,
   writeDraft,
   writeDraftArtifacts,
   writeDraftComments,
@@ -192,5 +195,45 @@ describe('a Bot empty composer draft (#3221)', () => {
     clearDraft(botDraft)
     expect(readDraft(botDraft)).toBe('')
     expect(draftIds()).not.toContain(botDraft)
+  })
+})
+
+describe('reactive drafted session tracking', () => {
+  it('notifies subscribers only on empty <-> non-empty transitions and ignores non-session drafts', () => {
+    const listener = vi.fn()
+    const unsubscribe = subscribeDraftSessions(listener)
+    try {
+      writeDraft(NEW_SESSION_DRAFT, 'new session text')
+      writeDraft(botDraftId('bot-1'), 'bot text')
+      expect(listener).not.toHaveBeenCalled()
+
+      writeDraft('s1', '   ')
+      expect(getDraftedSessionIds().has('s1')).toBe(false)
+      expect(listener).not.toHaveBeenCalled()
+
+      writeDraft('s1', 'a')
+      expect(getDraftedSessionIds().has('s1')).toBe(true)
+      expect(listener).toHaveBeenCalledTimes(1)
+
+      // Subsequent typing while still drafted does not trigger extra notifications.
+      writeDraft('s1', 'abc')
+      expect(listener).toHaveBeenCalledTimes(1)
+
+      writeDraft('s1', '')
+      expect(getDraftedSessionIds().has('s1')).toBe(false)
+      expect(listener).toHaveBeenCalledTimes(2)
+
+      writeDraft('s2', 'keep')
+      expect(getDraftedSessionIds().has('s2')).toBe(true)
+      clearDraft('s2')
+      expect(getDraftedSessionIds().has('s2')).toBe(false)
+      expect(listener).toHaveBeenCalledTimes(4)
+    } finally {
+      unsubscribe()
+      clearDraft(NEW_SESSION_DRAFT)
+      clearDraft(botDraftId('bot-1'))
+      clearDraft('s1')
+      clearDraft('s2')
+    }
   })
 })

@@ -3,12 +3,14 @@ import type { Project, SessionSummary } from '@shared/agent-host'
 import {
   byActivity,
   nodeSortTime,
+  prioritizeDraftRows,
   sessionSortTime,
   sidebarRows,
+  visibleOrder,
   type SessionNode,
   type SidebarRow,
 } from '@renderer/stores/sessions'
-import { partitionRowsByAge, sortProjectsByLatestCompleted } from './row-limit'
+import { partitionRowsByAge, rowInSight, sortProjectsByLatestCompleted } from './row-limit'
 
 function fakeSummary(overrides: Partial<SessionSummary> & { id: string }): SessionSummary {
   return {
@@ -142,5 +144,61 @@ describe('sidebar completion sorting and age folding', () => {
     }
     const sorted = sortProjectsByLatestCompleted([p1, p2, p3, p4], byId, [p1, p2, p3, p4])
     expect(sorted.map((p) => p.path)).toEqual(['/p3', '/p2', '/p1', '/p4'])
+  })
+
+  it('pins drafted sessions (and parents of drafted sub-sessions) to the top and keeps aged drafted rows visible', () => {
+    const day = 24 * 60 * 60 * 1000
+    const now = 100 * day
+    const newest = fakeSummary({ id: 'newest', projectPath: '/repo', updatedAt: now - 1_000 })
+    const middle = fakeSummary({ id: 'middle', projectPath: '/repo', updatedAt: now - 10_000 })
+    const oldDrafted = fakeSummary({
+      id: 'old-drafted',
+      projectPath: '/repo',
+      updatedAt: now - 20 * day,
+    })
+    const parentOfDraftChild = fakeSummary({
+      id: 'parent',
+      projectPath: '/repo',
+      updatedAt: now - 30_000,
+    })
+    const draftChild = fakeSummary({
+      id: 'draft-child',
+      projectPath: '/repo',
+      parentId: 'parent',
+      updatedAt: now - 29_000,
+    })
+
+    const rows = sidebarRows(
+      [
+        fakeNode(newest),
+        fakeNode(middle),
+        fakeNode(oldDrafted),
+        fakeNode(parentOfDraftChild, [fakeNode(draftChild)]),
+      ],
+      [],
+      byActivity,
+    )
+    const draftedIds = new Set(['old-drafted', 'draft-child'])
+    const ordered = prioritizeDraftRows(rows, draftedIds)
+    expect(ordered.map((r) => r.id)).toEqual(['parent', 'old-drafted', 'newest', 'middle'])
+
+    const split = partitionRowsByAge(ordered, 7, now, (row) => rowInSight(row, null, draftedIds))
+    expect(split.recent.map((r) => r.id)).toEqual(['parent', 'old-drafted', 'newest', 'middle'])
+    expect(split.older).toEqual([])
+
+    const project = { path: '/repo', name: 'Repo', missing: false } as Project
+    const order = visibleOrder(
+      {
+        main: { kind: 'new', agentId: null, noProject: false },
+        collapsedProjects: {},
+        expandedParents: {},
+      },
+      { newest, middle, 'old-drafted': oldDrafted, parent: parentOfDraftChild, 'draft-child': draftChild },
+      [project],
+      {},
+      {},
+      draftedIds,
+    )
+    expect(order).toEqual(['parent', 'old-drafted', 'newest', 'middle'])
   })
 })

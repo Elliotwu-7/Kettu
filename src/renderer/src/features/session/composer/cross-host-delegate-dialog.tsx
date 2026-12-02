@@ -224,18 +224,21 @@ export function CrossHostDelegateDialog({
   }, [open, selectedHost, activeHostKey, loadHostData, t])
 
   // Derive effective project and agent selections with sensible defaults for the active host.
+  const hasProjectQuery = projectQuery.trim().length > 0
   const effectiveProjectKey = useMemo(() => {
     if (!selectedHost) return null
     if (selectedProjectKey === NO_PROJECT_KEY) return NO_PROJECT_KEY
     if (
       selectedProjectKey !== null &&
-      projects.some((project) => project.path === selectedProjectKey && !project.missing)
+      visibleProjects.some((project) => project.path === selectedProjectKey && !project.missing)
     ) {
       return selectedProjectKey
     }
-    const firstUsable = visibleProjects.find((project) => !project.missing) ?? projects.find((project) => !project.missing)
+    const firstUsable =
+      visibleProjects.find((project) => !project.missing) ??
+      (hasProjectQuery ? undefined : projects.find((project) => !project.missing))
     return firstUsable ? firstUsable.path : NO_PROJECT_KEY
-  }, [selectedHost, selectedProjectKey, projects, visibleProjects])
+  }, [selectedHost, selectedProjectKey, visibleProjects, projects, hasProjectQuery])
 
   const effectiveAgentId = useMemo(() => {
     if (!selectedHost) return null
@@ -479,6 +482,14 @@ export function CrossHostDelegateDialog({
                 aria-label={t('crossHostDelegation.projectLabel')}
                 className="flex max-h-36 flex-col gap-1 overflow-y-auto"
               >
+                {hasProjectQuery && visibleProjects.length === 0 && (
+                  <p
+                    data-cross-host-project-empty=""
+                    className="rounded-lg bg-subtle px-3 py-2 text-small text-tertiary"
+                  >
+                    {t('crossHostDelegation.noMatchingProjects', { query: projectQuery.trim() })}
+                  </p>
+                )}
                 {visibleProjects.map((project) => {
                   const selected = effectiveProjectKey === project.path
                   const disabled = project.missing || submitting

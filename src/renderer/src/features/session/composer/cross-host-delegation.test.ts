@@ -1204,10 +1204,20 @@ describe('CrossHostDelegateDialog & RemoteDelegationEntry UI (#2581)', () => {
     const filterInput = container.find((el) => el.attributes.has('data-cross-host-project-filter'))!
     expect(filterInput).not.toBeNull()
 
+    // Select Alpha first, then filter to a non-matching query -> shows empty hint and avoids silent hidden selection.
+    const alphaBtn = container.find((el) => el.getAttribute('data-cross-host-project') === '/work/alpha')!
+    flushSync(() => alphaBtn.click())
+    flushSync(() => setFieldValue(filterInput, 'NoSuchProject'))
+    expect(container.find((el) => el.attributes.has('data-cross-host-project-empty'))).not.toBeNull()
+    expect(
+      container.find((el) => el.getAttribute('data-cross-host-project') === 'none')?.getAttribute('aria-checked'),
+    ).toBe('true')
+
+    // Filter down to Plus -> Plus immediately becomes the active visible match without retaining hidden Alpha.
     flushSync(() => setFieldValue(filterInput, 'Plus'))
     const plusBtn = container.find((el) => el.getAttribute('data-cross-host-project') === '/work/plus')!
     expect(plusBtn).not.toBeNull()
-    flushSync(() => plusBtn.click())
+    expect(plusBtn.getAttribute('aria-checked')).toBe('true')
 
     const openAfterCheckbox = container.find((el) => el.attributes.has('data-cross-host-open-after'))!
     flushSync(() => openAfterCheckbox.click())

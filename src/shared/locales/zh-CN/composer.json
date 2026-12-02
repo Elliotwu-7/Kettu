@@ -486,6 +486,7 @@
     "hostUpdateRequired": "需要更新",
     "projectLabel": "目标项目",
     "projectFilterPlaceholder": "按项目名或路径筛选…",
+    "noMatchingProjects": "没有项目匹配“{{query}}”",
     "loadingTarget": "正在刷新…",
     "loadTargetFailed": "无法从目标电脑加载项目或智能体",
     "projectMissing": "目录缺失",

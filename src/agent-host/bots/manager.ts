@@ -395,6 +395,7 @@ export class BotManager {
   private remoteTargetsCache: BotHostTarget[] = []
   private remoteEventsNeeded = false
   private loaded = false
+  private disposed = false
   /** Serializes atomic writes to bots-requests.json and bots-handoffs.json to prevent .tmp races. */
   private requestsWrite: Promise<void> = Promise.resolve()
   private handoffsWrite: Promise<void> = Promise.resolve()
@@ -468,6 +469,7 @@ export class BotManager {
 
   /** Clears debounce timers and stops external channel adapters on host shutdown. */
   async dispose(): Promise<void> {
+    this.disposed = true
     for (const timer of this.reportTimers.values()) clearTimeout(timer)
     this.reportTimers.clear()
     this.pendingReports.clear()
@@ -519,6 +521,11 @@ export class BotManager {
     await this.setBotUnread(botId, false)
   }
 
+  /** Whether `botId` is currently paused. */
+  isPaused(botId: string): boolean {
+    return this.bots.get(botId)?.paused === true
+  }
+
   private isBotInFront(bot: Pick<Bot, 'id' | 'mainSessionId'>): boolean {
     for (const shownId of this.shownBots.values()) {
       if (shownId === bot.id) return true
@@ -529,12 +536,12 @@ export class BotManager {
     return false
   }
 
-  private persistBot(botId: string): Promise<void> {
+  private enqueueBotWrite(botId: string, fn: () => Promise<void>): Promise<void> {
+    if (this.disposed) return Promise.resolve()
     const prev = this.botWrites.get(botId) ?? Promise.resolve()
     const run = async () => {
-      const latest = this.bots.get(botId)
-      if (!latest) return
-      await this.storage.saveBot(latest, this.roles.get(botId) ?? '')
+      if (this.disposed) return
+      await fn()
     }
     const next = prev.then(run, run)
     this.botWrites.set(botId, next)
@@ -542,6 +549,14 @@ export class BotManager {
       if (this.botWrites.get(botId) === next) this.botWrites.delete(botId)
     })
     return next
+  }
+
+  private persistBot(botId: string): Promise<void> {
+    return this.enqueueBotWrite(botId, async () => {
+      const latest = this.bots.get(botId)
+      if (!latest) return
+      await this.storage.saveBot(latest, this.roles.get(botId) ?? '')
+    })
   }
 
   private async setBotUnread(
@@ -888,7 +903,7 @@ export class BotManager {
       createdAt: now,
       updatedAt: now,
     }
-    await this.storage.saveBot(bot, roleMarkdown)
+    await this.enqueueBotWrite(bot.id, () => this.storage.saveBot(bot, roleMarkdown))
     this.bots.set(bot.id, bot)
     this.roles.set(bot.id, roleMarkdown)
     await this.channels.syncAll()
@@ -1028,7 +1043,7 @@ export class BotManager {
         ? changes.roleMarkdown.slice(0, BOT_ROLE_CHARS)
         : (this.roles.get(botId) ?? '')
     next.updatedAt = this.now()
-    await this.storage.saveBot(next, roleMarkdown)
+    await this.enqueueBotWrite(botId, () => this.storage.saveBot(next, roleMarkdown))
     this.bots.set(botId, next)
     this.roles.set(botId, roleMarkdown)
     if (retiredMain) {
@@ -1185,7 +1200,9 @@ export class BotManager {
       channels: normalizeBotChannels(currentChannels),
       updatedAt: this.now(),
     }
-    await this.storage.saveBot(next, this.roles.get(bot.id) ?? '')
+    await this.enqueueBotWrite(bot.id, () =>
+      this.storage.saveBot(next, this.roles.get(bot.id) ?? ''),
+    )
     this.bots.set(bot.id, next)
     await this.channels.syncAll()
     return this.emitBotChanged(next)
@@ -1333,7 +1350,9 @@ export class BotManager {
         updatedAt: this.now(),
       }
       delete next.legacyExpandAllPending
-      await this.storage.saveBot(next, this.roles.get(bot.id) ?? '')
+      await this.enqueueBotWrite(bot.id, () =>
+        this.storage.saveBot(next, this.roles.get(bot.id) ?? ''),
+      )
       this.bots.set(bot.id, next)
       await this.emitBotChanged(next)
     }
@@ -1564,7 +1583,9 @@ export class BotManager {
         updatedAt: this.now(),
       }
       delete next.legacyExpandAllPending
-      await this.storage.saveBot(next, this.roles.get(bot.id) ?? '')
+      await this.enqueueBotWrite(bot.id, () =>
+        this.storage.saveBot(next, this.roles.get(bot.id) ?? ''),
+      )
       this.bots.set(bot.id, next)
       if (next.mainSessionId) {
         this.deps.sessions.markBotContextDirty?.(next.mainSessionId)
@@ -1839,7 +1860,9 @@ export class BotManager {
       title: mainTitleFromText(initialTitle, bot.name),
     })
     const updated: Bot = { ...bot, mainSessionId: sessionId, updatedAt: this.now() }
-    await this.storage.saveBot(updated, this.roles.get(botId) ?? '')
+    await this.enqueueBotWrite(botId, () =>
+      this.storage.saveBot(updated, this.roles.get(botId) ?? ''),
+    )
     this.bots.set(botId, updated)
     await this.emitBotChanged(updated)
     return sessionId

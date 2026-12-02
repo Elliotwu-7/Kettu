@@ -907,6 +907,8 @@ export interface SessionManagerDeps {
   botMainContext?(botId: string): Promise<string | null>
   /** Whether `sessionId` is a Bot main session with active in-flight dispatched work. */
   botMainHasActiveWork?(sessionId: string): boolean
+  /** Whether the owning Bot is paused, so automatic restart recovery will not wake it up. */
+  isBotPaused?(botId: string): boolean
   /** Notifies the host whenever a real user submits a prompt to a session (not `{ kettu: true }`). */
   onUserPrompt?(sessionId: string): void
   /** What a workflow step hears of its session; set once the task engine exists. */
@@ -1387,18 +1389,26 @@ const CONTINUE_PROMPT =
 const RETRY_CONTINUE_PROMPT =
   'The previous turn failed before finishing. Continue the work from where you left off without repeating completed work.'
 
-/** Builds a side-effect-safe continuation prompt when the user explicitly resumes an interrupted session. */
+/** Session origins eligible for interrupted-by-restart detection, manual continue, and auto-resume. */
+function isRecoverableInterruptedOrigin(origin: SessionRecord['origin']): boolean {
+  return origin === 'user' || origin === 'bot_main' || origin === 'bot_work'
+}
+
+/** Builds a side-effect-safe continuation prompt when an interrupted session resumes. */
 function interruptedResumePrompt(interrupted: SessionInterrupted): string {
   if (interrupted.waitingForUser) {
     return 'Kettu restarted while this session was waiting for user approval or input. Review the current workspace state, avoid repeating any already-completed side effects, and tell me what still needs confirmation or continue from where you left off.'
   }
-  if (interrupted.reason === 'update') {
-    return 'Kettu restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
+  const intro =
+    interrupted.reason === 'update'
+      ? 'Kettu restarted to install an update'
+      : interrupted.reason === 'crash'
+        ? 'Kettu exited unexpectedly'
+        : 'Kettu restarted'
+  if (interrupted.waitingBackground) {
+    return `${intro} while this session was waiting on background tasks or subagents (which were stopped by the restart). Review the current workspace state, check whether any background work needs to be re-run without repeating completed side effects, then continue from where you left off.`
   }
-  if (interrupted.reason === 'crash') {
-    return 'Kettu exited unexpectedly while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
-  }
-  return 'Kettu restarted while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
+  return `${intro} while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.`
 }
 
 /** What an Antigravity session is sent when auto-retrying after a mid-turn transient upstream 404. */
@@ -22510,16 +22520,18 @@ export class SessionManager {
   }
 
   /**
-   * Local user sessions actively executing work right now. Excludes archived sessions, prepared
-   * drafts, unsaved sessions, user-cancelled turns, workflow/routine/subagent sessions, and idle
-   * sessions only holding background commands or scheduled timers.
+   * Recoverable sessions actively executing work right now (user sessions, user sub-sessions, Bot
+   * coordinator/work sessions, and sessions waiting in the background on commands, timers,
+   * monitors, or subagents). Excludes archived sessions, prepared drafts, unsaved sessions,
+   * user-cancelled turns, workflow/routine runs, internal `subagent` shells, and idle `ready`
+   * sessions with no live background work.
    */
   activeRunningSnapshots(): RunningSessionSnapshot[] {
     const out: RunningSessionSnapshot[] = []
     for (const live of this.live.values()) {
       if (
         !live.saved ||
-        live.record.origin !== 'user' ||
+        !isRecoverableInterruptedOrigin(live.record.origin) ||
         live.prepared !== null ||
         live.closing ||
         live.removing ||
@@ -22538,14 +22550,16 @@ export class SessionManager {
         (hasActiveTurn &&
           (status === 'awaiting_permission' || this.blockingWaitingCount(live) > 0)) ||
         subagentWaiting
+      const inBackground = status === 'running' && waitingBackground === true
       const activeRunning =
-        (status === 'running' && waitingBackground !== true && hasActiveTurn) ||
-        (status === 'running' && waitingBackground === true && subagentRunning)
+        (status === 'running' && (hasActiveTurn || inBackground)) || subagentRunning
       if (!waitingForUser && !activeRunning) continue
+      const carryBackground = inBackground || subagentRunning
       out.push({
         sessionId: live.id,
         startedAt: turnStartedAt ?? live.turn?.startedAt ?? this.now(),
         waitingForUser,
+        ...(carryBackground ? { waitingBackground: true } : {}),
       })
     }
     out.sort((a, b) => (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0))
@@ -22553,13 +22567,14 @@ export class SessionManager {
   }
 
   /**
-   * Local user sessions actively executing work right now that an immediate update restart would
+   * Recoverable sessions actively executing work right now that an immediate update restart would
    * interrupt.
    */
   interruptedByUpdate(): UpdateResumeSession[] {
-    return this.activeRunningSnapshots().map(({ sessionId, waitingForUser }) => ({
+    return this.activeRunningSnapshots().map(({ sessionId, waitingForUser, waitingBackground }) => ({
       sessionId,
       waitingForUser,
+      ...(waitingBackground ? { waitingBackground: true } : {}),
     }))
   }
 
@@ -22600,7 +22615,11 @@ export class SessionManager {
 
     const key = JSON.stringify({
       gracefulShutdown,
-      sessions: sessions.map((item) => [item.sessionId, item.waitingForUser]),
+      sessions: sessions.map((item) => [
+        item.sessionId,
+        item.waitingForUser,
+        item.waitingBackground === true,
+      ]),
     })
     if (!options.force && !gracefulShutdown) {
       if (key === this.lastRunningSnapshotKey) return
@@ -22638,6 +22657,7 @@ export class SessionManager {
           at,
           reason,
           ...(item.waitingForUser ? { waitingForUser: true } : {}),
+          ...(item.waitingBackground ? { waitingBackground: true } : {}),
         })
       }
     }
@@ -22658,10 +22678,12 @@ export class SessionManager {
       for (const item of normalizeUpdateResumeSessions(pendingUpdate.sessions)) {
         const existing = candidates.get(item.sessionId)
         const waitingForUser = item.waitingForUser || existing?.waitingForUser === true
+        const waitingBackground = item.waitingBackground === true || existing?.waitingBackground === true
         candidates.set(item.sessionId, {
           at: updateAt,
           reason: 'update',
           ...(waitingForUser ? { waitingForUser: true } : {}),
+          ...(waitingBackground ? { waitingBackground: true } : {}),
           ...(fromVersion ? { fromVersion } : {}),
         })
       }
@@ -22672,7 +22694,7 @@ export class SessionManager {
       const record = this.records.get(sessionId)
       if (
         !record ||
-        record.origin !== 'user' ||
+        !isRecoverableInterruptedOrigin(record.origin) ||
         this.isArchived(record) ||
         this.isProjectArchived(record)
       ) {
@@ -22744,7 +22766,7 @@ export class SessionManager {
 
   /**
    * Explicitly resumes a session interrupted by a host restart, update, or crash.
-   * Never invoked automatically on startup — only in response to an explicit user click.
+   * Only auto-invoked on startup when the user enables `general.autoResumeInterrupted`.
    */
   async resumeInterrupted(
     sessionId: string,
@@ -22753,7 +22775,7 @@ export class SessionManager {
   ): Promise<{ resumed: boolean }> {
     this.assertRegistered(sessionId)
     const record = this.recordOf(sessionId)
-    if (record.origin !== 'user') {
+    if (!isRecoverableInterruptedOrigin(record.origin)) {
       throw new HostError('restricted', t('session.subagent.noPrompt'))
     }
     this.refuseIfCannotSend(sessionId)
@@ -22781,6 +22803,61 @@ export class SessionManager {
     } finally {
       this.resumingInterrupted.delete(sessionId)
     }
+  }
+
+  /**
+   * When `general.autoResumeInterrupted` is enabled, automatically resumes non-waiting
+   * interrupted sessions once host subsystems are ready. Leaves approval-blocked sessions, paused
+   * Bots, and failures marked `interrupted` for explicit inspection.
+   */
+  async autoResumeInterruptedSessions(sessionIds: readonly string[]): Promise<string[]> {
+    if (this.stopped || !this.deps.settings().autoResumeInterrupted || sessionIds.length === 0) {
+      this.deps.diagnostics.log(
+        'info',
+        `Auto-resume skipped: stopped=${this.stopped} setting=${Boolean(this.deps.settings().autoResumeInterrupted)} count=${sessionIds.length}`,
+      )
+      return []
+    }
+    const resumedIds: string[] = []
+    for (const sessionId of new Set(sessionIds)) {
+      if (this.stopped || !this.deps.settings().autoResumeInterrupted) break
+      const record = this.records.get(sessionId)
+      if (
+        !record?.interrupted ||
+        record.interrupted.waitingForUser === true ||
+        !isRecoverableInterruptedOrigin(record.origin) ||
+        this.isArchived(record) ||
+        this.isProjectArchived(record)
+      ) {
+        this.deps.diagnostics.log(
+          'info',
+          `Auto-resume skipped ${sessionId}: waiting=${record?.interrupted?.waitingForUser === true} origin=${record?.origin} interrupted=${Boolean(record?.interrupted)}`,
+        )
+        continue
+      }
+      if (
+        (record.origin === 'bot_main' || record.origin === 'bot_work') &&
+        record.bot?.botId &&
+        this.deps.isBotPaused?.(record.bot.botId)
+      ) {
+        this.deps.diagnostics.log('info', `Auto-resume skipped paused Bot session ${sessionId}`)
+        continue
+      }
+      try {
+        const result = await this.resumeInterrupted(sessionId)
+        this.deps.diagnostics.log(
+          'info',
+          `Auto-resume ${sessionId}: resumed=${result.resumed}`,
+        )
+        if (result.resumed) resumedIds.push(sessionId)
+      } catch (error) {
+        this.deps.diagnostics.log(
+          'warn',
+          `Auto-resume skipped for interrupted session ${sessionId}: ${(error as Error).message}`,
+        )
+      }
+    }
+    return resumedIds
   }
 
   summaries(): SessionSummary[] {

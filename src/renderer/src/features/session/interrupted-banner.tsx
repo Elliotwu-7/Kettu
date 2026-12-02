@@ -41,7 +41,9 @@ export function InterruptedBanner({
         : 'view.interrupted.titleRestart'
   const bodyKey = interrupted.waitingForUser
     ? 'view.interrupted.bodyWaiting'
-    : 'view.interrupted.body'
+    : interrupted.waitingBackground
+      ? 'view.interrupted.bodyBackground'
+      : 'view.interrupted.body'
 
   const handleContinue = () => {
     if (busy || !canResume) return

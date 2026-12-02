@@ -63,6 +63,7 @@ export const HOST_SETTING_KEYS = {
     'sessionTitles',
     'promptSuggestions',
     'continueAfterLimit',
+    'autoResumeInterrupted',
     'agentPasswords',
     'lightModel',
     'thinkingTranslationModel',
@@ -110,6 +111,8 @@ export interface HostSettingsPart {
     SettingsFile['general'],
     'sessionTitles' | 'promptSuggestions' | 'continueAfterLimit' | 'agentPasswords' | 'lightModel'
   > & {
+    /** Automatically continue non-waiting interrupted sessions on restart; absent from older hosts (false). */
+    autoResumeInterrupted?: SettingsFile['general']['autoResumeInterrupted']
     /** Default agent for new sessions on this host; absent from older hosts, which ask each time. */
     defaultAgent?: SettingsFile['general']['defaultAgent']
     /** Dedicated model override for thinking translations; absent from older hosts, which follow lightModel. */

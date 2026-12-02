@@ -427,6 +427,18 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
           }),
         )
       }
+      // Tests run a single local host without a cross-computer Bot relay.
+      if (message.type === 'host:bot-remote-call') {
+        const { callId, call } = message
+        queueMicrotask(() =>
+          started?.botRemoteResult(
+            callId,
+            call.kind === 'list_targets'
+              ? { ok: true, data: [] }
+              : { ok: false, code: 'offline', message: 'No remote bridge in test host.' },
+          ),
+        )
+      }
     },
     git: options.git ?? null,
     launcher,

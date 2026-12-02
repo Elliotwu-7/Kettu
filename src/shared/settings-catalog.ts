@@ -511,6 +511,17 @@ const ENTRIES = {
     access: 'change',
     ...flag('general', 'continueAfterLimit', (file) => file.general.continueAfterLimit),
   },
+  'general.auto-resume-interrupted': {
+    section: 'agents',
+    row: 'auto-resume-interrupted',
+    group: 'agents.groups.sessions',
+    name: 'general.autoResumeInterrupted.name',
+    description: 'general.autoResumeInterrupted.description',
+    keywords: 'general.autoResumeInterrupted.keywords',
+    part: 'host',
+    access: 'change',
+    ...flag('general', 'autoResumeInterrupted', (file) => file.general.autoResumeInterrupted),
+  },
   'general.prompt-suggestions': {
     section: 'agents',
     row: 'prompt-suggestions',

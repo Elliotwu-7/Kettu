@@ -536,4 +536,137 @@ describe('AgentHost interrupted session detection and explicit recovery (#3452)'
       winB.request('sessions.resumeInterrupted', { sessionId: claudeSessionId }),
     ).rejects.toMatchObject({ code: 'agent_unavailable' })
   })
+
+  it('captures waitingBackground and Bot sessions and auto-resumes non-waiting ones when autoResumeInterrupted is on', async () => {
+    const dir = await makeTempDir('kettu-auto-resume-')
+    const project = path.join(dir, 'project')
+    await mkdir(project, { recursive: true })
+
+    const host1 = await startTestHost({ userDataPath: dir, projectDir: project })
+    hosts.push(host1)
+    const win1 = host1.connect()
+
+    // 1. User session waiting on background tasks (waitingBackground: true while running).
+    const { id: bgSessionId } = await win1.request('sessions.create', {
+      agentId: 'fake-agent',
+      projectPath: host1.project,
+    })
+    await win1.open(bgSessionId)
+    await win1.untilStatus(bgSessionId, 'ready')
+    await win1.request('sessions.prompt', {
+      sessionId: bgSessionId,
+      content: [{ type: 'text', text: '/cancel' }],
+    })
+    await win1.untilStatus(bgSessionId, 'running')
+    const bgLive = (
+      host1.host.sessions as unknown as {
+        live: Map<
+          string,
+          {
+            saved?: boolean
+            thread: { session: { waitingBackground?: boolean } }
+            turn: unknown
+            agentTurn?: boolean
+          }
+        >
+      }
+    ).live.get(bgSessionId)!
+    await win1.until(() => bgLive.saved === true)
+    bgLive.thread.session.waitingBackground = true
+    bgLive.turn = null
+    bgLive.agentTurn = false
+
+    // 2. Active Bot main session + paused Bot main session.
+    const activeBot = await win1.request('bots.create', {
+      name: 'Active Bot',
+      handle: 'active-bot',
+      agentId: 'fake-agent',
+    })
+    const activeBotSent = await win1.request('bots.sendMain', {
+      botId: activeBot.id,
+      text: '/cancel',
+    })
+    await win1.untilStatus(activeBotSent.sessionId, 'running')
+
+    const pausedBot = await win1.request('bots.create', {
+      name: 'Paused Bot',
+      handle: 'paused-bot',
+      agentId: 'fake-agent',
+    })
+    const pausedBotSent = await win1.request('bots.sendMain', {
+      botId: pausedBot.id,
+      text: '/cancel',
+    })
+    await win1.untilStatus(pausedBotSent.sessionId, 'running')
+    await win1.request('bots.setPaused', { botId: pausedBot.id, paused: true })
+
+    // 3. Permission-blocked user session (must NEVER auto-resume without user approval).
+    const { id: waitingApprovalId } = await win1.request('sessions.create', {
+      agentId: 'fake-agent',
+      projectPath: host1.project,
+    })
+    await win1.open(waitingApprovalId)
+    await win1.untilStatus(waitingApprovalId, 'ready')
+    await win1.request('sessions.prompt', {
+      sessionId: waitingApprovalId,
+      content: [{ type: 'text', text: '/permission' }],
+    })
+    await win1.untilStatus(waitingApprovalId, 'awaiting_permission')
+
+    const captured = host1.host.sessions.interruptedByUpdate()
+    expect(captured.find((s) => s.sessionId === bgSessionId)).toMatchObject({
+      sessionId: bgSessionId,
+      waitingForUser: false,
+      waitingBackground: true,
+    })
+    expect(captured.some((s) => s.sessionId === activeBotSent.sessionId)).toBe(true)
+    expect(captured.some((s) => s.sessionId === pausedBotSent.sessionId)).toBe(true)
+
+    await host1.stop()
+
+    // Relaunch with autoResumeInterrupted: true.
+    const host2 = await startTestHost({
+      userDataPath: dir,
+      projectDir: project,
+      settings: makeHostSettings({ autoResumeInterrupted: true }),
+    })
+    hosts.push(host2)
+    const win2 = host2.connect()
+
+    // Both waitingBackground user session and unpaused Bot main session auto-resume and complete.
+    await win2.open(bgSessionId)
+    await win2.until(() => win2.summary(bgSessionId)?.interrupted === undefined)
+    await win2.untilStatus(bgSessionId, 'ready')
+    const fullBg = await win2.request('sessions.snapshot', { sessionId: bgSessionId, from: 0 })
+    const bgUserEntries = userEntriesOf(fullBg.entries)
+    expect(bgUserEntries.length).toBeGreaterThanOrEqual(2)
+    const bgResumePrompt = bgUserEntries.at(-1)!.content[0]
+    expect(bgResumePrompt?.type).toBe('text')
+    if (bgResumePrompt?.type === 'text') {
+      expect(bgResumePrompt.text).toContain('background tasks or subagents')
+    }
+    expect(win2.summary(bgSessionId)?.interrupted).toBeUndefined()
+
+    await win2.open(activeBotSent.sessionId)
+    await win2.until(() => win2.summary(activeBotSent.sessionId)?.interrupted === undefined)
+    await win2.untilStatus(activeBotSent.sessionId, 'ready')
+    const fullBot = await win2.request('sessions.snapshot', {
+      sessionId: activeBotSent.sessionId,
+      from: 0,
+    })
+    expect(userEntriesOf(fullBot.entries).length).toBeGreaterThanOrEqual(2)
+    expect(win2.summary(activeBotSent.sessionId)?.interrupted).toBeUndefined()
+
+    // Paused Bot and approval-blocked session stay flagged `interrupted` without auto-running.
+    const list2 = new Map((await win2.request('sessions.list', {})).map((s) => [s.id, s]))
+    expect(list2.get(pausedBotSent.sessionId)?.interrupted).toMatchObject({ reason: 'restart' })
+    expect(list2.get(waitingApprovalId)?.interrupted).toMatchObject({
+      reason: 'restart',
+      waitingForUser: true,
+    })
+    await win2.open(pausedBotSent.sessionId)
+    await win2.open(waitingApprovalId)
+    expect(userEntriesOf(win2.entries(pausedBotSent.sessionId))).toHaveLength(1)
+    expect(userEntriesOf(win2.entries(waitingApprovalId))).toHaveLength(1)
+  })
 })

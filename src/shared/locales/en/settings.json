@@ -94,6 +94,11 @@
       "description": "A session stopped by a used-up plan window carries on by itself when the window resets.",
       "keywords": "plan limit quota reset continue session"
     },
+    "autoResumeInterrupted": {
+      "name": "Auto-continue after restart or unexpected exit",
+      "description": "Automatically resumes sessions that were running or working in the background when Kettu restarted or exited unexpectedly, except those waiting for your confirmation.",
+      "keywords": "restart crash unexpected exit resume continue interrupted background auto"
+    },
     "promptSuggestions": {
       "name": "Suggest the next message",
       "description": "After a turn, the empty message box shows what you might say next; Tab fills it in. The agent guesses from the conversation, mostly from its prompt cache.",

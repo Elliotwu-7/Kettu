@@ -93,6 +93,11 @@
       "description": "被套餐限额停下的会话，在窗口重置后自己接着做。",
       "keywords": "套餐 限额 重置 自动继续 session"
     },
+    "autoResumeInterrupted": {
+      "name": "重启或意外退出后自动继续",
+      "description": "Kettu 更新重启或意外退出后，自动唤醒当时仍在运行或后台执行的会话（正在等人工审批确认的除外）。",
+      "keywords": "重启 意外退出 崩溃 中断 自动继续 恢复 后台 restart crash resume auto continue background"
+    },
     "promptSuggestions": {
       "name": "建议下一条消息",
       "description": "一轮结束后，空着的输入框显示你接下来可能要说的话，按 Tab 填入。由 Agent 自己看着对话来猜，大多借用它的提示词缓存。",

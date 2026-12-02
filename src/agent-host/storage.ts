@@ -795,6 +795,8 @@ export interface RunningSessionSnapshot {
   startedAt: number
   /** True when the turn was awaiting user approval or input. */
   waitingForUser: boolean
+  /** True when the session was waiting on background commands, monitors, timers, or subagents. */
+  waitingBackground?: boolean
 }
 
 /**
@@ -1896,6 +1898,7 @@ function interruptedOf(value: unknown): { interrupted?: SessionInterrupted } {
   if (!isRecord(value)) return {}
   if (!isTime(value.at) || !INTERRUPTED_REASONS.has(value.reason)) return {}
   const waitingForUser = value.waitingForUser === true ? true : undefined
+  const waitingBackground = value.waitingBackground === true ? true : undefined
   const fromVersion =
     isString(value.fromVersion) && value.fromVersion !== '' && value.fromVersion.length <= 256
       ? value.fromVersion
@@ -1905,6 +1908,7 @@ function interruptedOf(value: unknown): { interrupted?: SessionInterrupted } {
       at: value.at,
       reason: value.reason as SessionInterruptedReason,
       ...(waitingForUser ? { waitingForUser } : {}),
+      ...(waitingBackground ? { waitingBackground } : {}),
       ...(fromVersion ? { fromVersion } : {}),
     },
   }
@@ -1932,15 +1936,18 @@ export function parseRunningSessionsFile(
       continue
     }
     const startedAt = isTime(item.startedAt) ? item.startedAt : updatedAt
+    const waitingBackground = item.waitingBackground === true
     const existing = byId.get(item.sessionId)
     if (existing) {
       if (item.waitingForUser) existing.waitingForUser = true
+      if (waitingBackground) existing.waitingBackground = true
       if (startedAt > existing.startedAt) existing.startedAt = startedAt
     } else if (byId.size < RUNNING_SESSIONS_MAX) {
       byId.set(item.sessionId, {
         sessionId: item.sessionId,
         startedAt,
         waitingForUser: item.waitingForUser,
+        ...(waitingBackground ? { waitingBackground: true } : {}),
       })
     }
   }

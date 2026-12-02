@@ -118,6 +118,24 @@ describe('InterruptedBanner (#3452)', () => {
       expect(zhHtml).toContain(zhTitle)
       expect(zhHtml).toContain(zhSession.view.interrupted.bodyWaiting)
       expect(zhHtml).toContain(zhSession.view.interrupted.continue)
+
+      const bgZhHtml = renderToStaticMarkup(
+        createElement(InterruptedBanner, {
+          sessionId: 's-1',
+          interrupted: { ...interrupted, waitingBackground: true },
+          canResume: true,
+        }),
+      )
+      expect(bgZhHtml).toContain(zhSession.view.interrupted.bodyBackground)
+      mockLocale = 'en'
+      const bgEnHtml = renderToStaticMarkup(
+        createElement(InterruptedBanner, {
+          sessionId: 's-1',
+          interrupted: { ...interrupted, waitingBackground: true },
+          canResume: true,
+        }),
+      )
+      expect(bgEnHtml).toContain(enSession.view.interrupted.bodyBackground)
       expect(zhHtml).toContain(zhSession.view.interrupted.dismiss)
     },
   )

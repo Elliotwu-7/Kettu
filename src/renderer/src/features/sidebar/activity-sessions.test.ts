@@ -533,4 +533,33 @@ describe('activitySessions filtering and sorting (#2563)', () => {
     expect(searchButtonLabel('搜索', '⌘K')).toBe('搜索 ⌘K')
     expect(searchButtonLabel('搜索', 'Ctrl+K')).toBe('搜索 Ctrl+K')
   })
+
+  it('surfaces interrupted Bot coordinator and work sessions in Activity while hiding idle Bot sessions', () => {
+    const byId: Record<string, SessionSummary> = {
+      botMainIdle: makeSession('botMainIdle', {
+        origin: 'bot_main',
+        status: 'ready',
+        attention: 'unread',
+        updatedAt: 500,
+      }),
+      botMainInterrupted: makeSession('botMainInterrupted', {
+        origin: 'bot_main',
+        status: 'closed',
+        updatedAt: 400,
+        interrupted: { at: 950, reason: 'crash', waitingBackground: true },
+      }),
+      botWorkInterrupted: makeSession('botWorkInterrupted', {
+        origin: 'bot_work',
+        status: 'closed',
+        updatedAt: 300,
+        interrupted: { at: 900, reason: 'restart' },
+      }),
+    }
+
+    const items = activitySessions(byId, projects)
+    expect(items.map((item) => [item.node.summary.id, item.bucket])).toEqual([
+      ['botMainInterrupted', 'interrupted'],
+      ['botWorkInterrupted', 'interrupted'],
+    ])
+  })
 })

@@ -241,6 +241,7 @@ export function GeneralSwitch({
     | 'confirmQuitWhileRunning'
     | 'sessionTitles'
     | 'continueAfterLimit'
+    | 'autoResumeInterrupted'
     | 'promptSuggestions'
     | 'agentPasswords'
     | 'background'

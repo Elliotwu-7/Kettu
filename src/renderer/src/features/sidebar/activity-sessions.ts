@@ -7,7 +7,7 @@ import {
   findProjectForSession,
   isSessionInArchivedProject,
 } from '@renderer/stores/projects'
-import { hostOfSession, liveTree, type SessionNode } from '@renderer/stores/sessions'
+import { activityTree, hostOfSession, type SessionNode } from '@renderer/stores/sessions'
 import { rowStatus, type RowStatus } from './row-status'
 
 /**
@@ -193,7 +193,7 @@ export function activitySessions(
   const hints = projectNameHints(visible)
   const items: ActivitySession[] = []
 
-  for (const node of liveTree(byId)) {
+  for (const node of activityTree(byId)) {
     const hostId = hostOfSession(node.summary)
     if (hosts ? !hosts.includes(hostId) : hostId !== null) continue
     if (hostId !== null && away.includes(hostId)) continue

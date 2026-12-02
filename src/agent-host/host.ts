@@ -2553,6 +2553,7 @@ export class AgentHost {
       botMainContext: (botId) => this.bots?.mainContextPreamble(botId) ?? Promise.resolve(null),
       botMainHasActiveWork: (sessionId) =>
         this.bots?.hasActiveWorkForMainSession(sessionId) ?? false,
+      isBotPaused: (botId) => this.bots?.isPaused(botId) ?? false,
       onUserPrompt: (sessionId) => this.bots?.onMainUserMessage(sessionId),
       task: taskHooks,
       cards: {
@@ -3213,6 +3214,9 @@ export class AgentHost {
       host.agents.scheduleUpdateChecks()
       host.agents.scheduleRegistryReads()
       host.firstStart()
+      if (interruptedIds.length > 0 && host.settings.autoResumeInterrupted) {
+        void host.sessions.autoResumeInterruptedSessions(interruptedIds)
+      }
     })
     return host
   }

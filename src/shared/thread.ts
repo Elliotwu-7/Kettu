@@ -193,6 +193,8 @@ export interface SessionInterrupted {
   reason: SessionInterruptedReason
   /** True when the turn was waiting for user approval or input when interrupted. */
   waitingForUser?: boolean
+  /** True when the session was waiting on background commands, timers, monitors, or subagents. */
+  waitingBackground?: boolean
   /** Previous app version when interrupted by an update restart. */
   fromVersion?: string
 }

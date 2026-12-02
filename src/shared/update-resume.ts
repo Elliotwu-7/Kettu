@@ -15,6 +15,8 @@ export interface UpdateResumeSession {
   sessionId: string
   /** True when the interrupted turn was blocked awaiting user approval or input. */
   waitingForUser: boolean
+  /** True when the interrupted session was waiting on background tasks or subagents. */
+  waitingBackground?: boolean
 }
 
 export interface UpdateResumeFile {
@@ -42,13 +44,16 @@ export function normalizeUpdateResumeSessions(
   const byId = new Map<string, UpdateResumeSession>()
   for (const item of sessions) {
     if (!isUpdateResumeSession(item)) continue
+    const waitingBackground = item.waitingBackground === true
     const existing = byId.get(item.sessionId)
     if (existing) {
       if (item.waitingForUser) existing.waitingForUser = true
+      if (waitingBackground) existing.waitingBackground = true
     } else if (byId.size < UPDATE_RESUME_MAX_SESSIONS) {
       byId.set(item.sessionId, {
         sessionId: item.sessionId,
         waitingForUser: item.waitingForUser,
+        ...(waitingBackground ? { waitingBackground: true } : {}),
       })
     }
   }

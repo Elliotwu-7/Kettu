@@ -830,6 +830,21 @@ export function liveTree(byId: Record<string, SessionSummary>): SessionNode[] {
   )
 }
 
+/**
+ * Sessions shown by Activity: all non-archived `listedOrigin` sessions plus any interrupted
+ * Bot coordinator/work sessions so restart/crash recovery covers background Bot work too.
+ */
+export function activityTree(byId: Record<string, SessionSummary>): SessionNode[] {
+  return buildTree(
+    byId,
+    Object.values(byId),
+    (s) =>
+      listedOrigin(s) ||
+      ((s.origin === 'bot_main' || s.origin === 'bot_work') && s.interrupted != null),
+    (s) => !s.archivedAt,
+  )
+}
+
 /** Whether the session is a pinned top-level session not archived, or one of its sub-sessions. */
 export function inPinnedTree(byId: Record<string, SessionSummary>, s: SessionSummary): boolean {
   let root = s

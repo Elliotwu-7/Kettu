@@ -103,6 +103,7 @@ export interface SettingsFile {
     sessionTitles: boolean // a small model titles a session its agent leaves untitled
     promptSuggestions: boolean // the agent guesses the next message after a turn, filled with Tab
     continueAfterLimit: boolean // a session carries on when the window that stopped it resets
+    autoResumeInterrupted: boolean // automatically continue non-waiting interrupted sessions on launch
     agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
     lightModel: LightModel // replaced whole
     thinkingTranslationModel: ThinkingTranslationModel // replaced whole
@@ -473,6 +474,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     sessionTitles: true,
     promptSuggestions: true,
     continueAfterLimit: true,
+    autoResumeInterrupted: false,
     agentPasswords: false,
     lightModel: { mode: 'small' },
     thinkingTranslationModel: { mode: 'follow' },
@@ -682,6 +684,7 @@ export interface HostSettings {
   sessionTitles: boolean // write a title for a session its agent leaves untitled
   promptSuggestions: boolean // ask the agent for a guess at the next message after each turn
   continueAfterLimit: boolean // carry a session on when the window that stopped it resets
+  autoResumeInterrupted?: boolean // automatically continue non-waiting interrupted sessions on launch
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
   lightModel: LightModel // which model Kettu's own requests ask
   thinkingTranslationModel?: ThinkingTranslationModel // optional dedicated model override for thinking translations

@@ -1313,6 +1313,7 @@
       "titleRestart": "Interrupted by restart",
       "titleCrash": "Interrupted when Kettu exited unexpectedly",
       "body": "This session was running before Kettu stopped. Review where it left off, then continue when ready.",
+      "bodyBackground": "This session was waiting on background tasks or subagents (stopped when Kettu exited). Review where it left off, then continue to check or re-run them.",
       "bodyWaiting": "This session was waiting for your input before Kettu stopped. Review the pending step, then continue or reply when ready.",
       "continue": "Continue",
       "continuing": "Continuing…",

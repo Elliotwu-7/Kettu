@@ -838,6 +838,17 @@ export function useAgentsSection(): SectionDef {
       ),
     },
     {
+      id: 'auto-resume-interrupted',
+      setting: 'general.auto-resume-interrupted',
+      group: sessions,
+      render: () => (
+        <GeneralSwitch
+          field="autoResumeInterrupted"
+          label={t('general.autoResumeInterrupted.name')}
+        />
+      ),
+    },
+    {
       id: 'prompt-suggestions',
       setting: 'general.prompt-suggestions',
       group: sessions,

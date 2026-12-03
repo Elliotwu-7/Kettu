@@ -1181,9 +1181,10 @@ export class ClaudeConnection implements AgentConnection {
         )
       }
     }
-    // A page's question and a limits read take none of the user's settings but how they sign in,
-    // which may be there: without it a gateway's token goes unseen and its limits read as a plan's.
-    if (bare || hidden === 'limits') {
+    // Hidden sessions that omit user settingSources (titles/translation, limits, and page
+    // questions) still need the user's sign-in settings; otherwise custom API gateways/tokens in
+    // ~/.claude/settings.json go unseen and fail with "Not logged in · Please run /login".
+    if (bare || hidden === 'limits' || hidden === 'titles') {
       Object.assign(flags, signInSettings((await this.settings(cwd, ['user'])).values))
     }
     const servers = bare ? [] : (options.mcpServers ?? [])

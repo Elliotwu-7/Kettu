@@ -38,6 +38,7 @@ import { useUpdates } from '@renderer/features/updates/use-updates'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
+import { useSameList } from '@renderer/lib/use-same-list'
 import { useFleetSidebarSummary } from '@renderer/stores/fleet-updates'
 import { loadProjectRepositories } from '@renderer/stores/git'
 import { isMultiRepoProject } from '@renderer/stores/project-repos'
@@ -68,9 +69,8 @@ import {
   pinnedTree,
   prioritizeDraftRows,
   projectGroupSummaries,
-  projectSessionTree,
+  groupSessionTree,
   rowHasDraft,
-  sessionTree,
   sidebarRows,
   sidebarTabStop,
   type SessionNode,
@@ -80,6 +80,7 @@ import {
 } from '@renderer/stores/sessions'
 import { listedTasks, pinnedTasks, useTasksStore } from '@renderer/stores/tasks'
 import { useSettingsStore } from '@renderer/stores/settings'
+import { botsOn, useBotsStore } from '@renderer/stores/bots'
 import {
   openSettings,
   PINNED_GROUP,
@@ -91,11 +92,11 @@ import {
 import { StarCard } from '@renderer/features/github-star/star-prompts'
 import { projectNameHints } from '@renderer/features/session/project-names'
 import { ActivityView } from './activity-view'
-import { AddProjectButton, CloneProjectButton } from './add-project'
+import { AddProjectButton, CloneProjectButton, HostAddButton } from './add-project'
 import { ExternalImportButton } from './external-import-dialog'
 import { ArchiveProjectDialog } from './archive-project'
 import { EditProjectDialog } from './edit-project'
-import { BotsGroup } from './bot-group'
+import { BotsGroup, HostBots } from './bot-group'
 import { HostEmpty, HostHeading, NeedsYouGroup } from './host-groups'
 import { useHostLabel } from './host-label'
 import { ImportSessionsDialog } from './import-sessions'
@@ -221,7 +222,11 @@ export function SidebarList() {
         ) : hosts ? (
           <>
             <NeedsYouGroup hosts={hosts} away={away} />
-            <BotsGroup />
+            {/* With one host shown its Bots have a group of their own; with several, each host
+                lists its own. */}
+            {hosts.length === 1 && (
+              <BotsGroup hostId={hosts[0]} away={hosts[0] !== null && away.includes(hosts[0])} />
+            )}
             <PinnedGroup
               projects={visibleProjects}
               allProjects={projects}
@@ -244,6 +249,7 @@ export function SidebarList() {
                   hostId={hostId}
                   index={index}
                   movable={hosts.length > 1}
+                  withBots={hosts.length > 1}
                   projects={visibleProjects}
                   stop={stop}
                   onEdit={editProject}
@@ -421,6 +427,7 @@ function HostSection({
   hostId,
   index,
   movable,
+  withBots,
   projects,
   stop,
   onEdit,
@@ -431,6 +438,8 @@ function HostSection({
   hostId: string | null
   index: number
   movable: boolean
+  /** Every host is shown, so the host lists its Bots over its projects. */
+  withBots: boolean
   projects: readonly Project[]
   stop: SidebarTabStop | null
   onEdit: (project: Project) => void
@@ -445,6 +454,7 @@ function HostSection({
   const key = hostGroup(hostId)
   const open = useViewStore((s) => !s.collapsedProjects[key])
   const label = useHostLabel(hostId)
+  const hasBots = useBotsStore((s) => withBots && botsOn(s.byId, s.homes, hostId).length > 0)
   return (
     <SortableGroup
       id={key}
@@ -468,12 +478,17 @@ function HostSection({
               <span className="flex items-center gap-0.5">
                 <CloneProjectButton hostId={hostId} />
                 <ExternalImportButton hostId={hostId} />
-                <AddProjectButton hostId={hostId} />
+                {withBots ? (
+                  <HostAddButton hostId={hostId} hostName={label} />
+                ) : (
+                  <AddProjectButton hostId={hostId} />
+                )}
               </span>
             )}
           </div>
           {open && (
             <>
+              {withBots && <HostBots hostId={hostId} away={away} />}
               {!pinned && (
                 <ProjectGroup
                   project={null}
@@ -496,7 +511,7 @@ function HostSection({
                 hostId={hostId}
                 away={away}
               />
-              {own.length === 0 && !scratch && <HostEmpty />}
+              {own.length === 0 && !scratch && !hasBots && <HostEmpty />}
             </>
           )}
         </>
@@ -577,15 +592,13 @@ function ProjectGroup({
   const projectPath = project?.path ?? null
   const folders = useMemo(() => (project ? projectFolders(project) : []), [project])
   const summaries = useSessionsStore(
-    useShallow((s) => projectGroupSummaries(s.byId, project, hostId, allProjects)),
+    useSameList((s) => projectGroupSummaries(s.byId, project, hostId, allProjects)),
   )
   const tree = useKeptNodes(
-    useMemo(() => {
-      const subset = Object.fromEntries(summaries.map((x) => [x.id, x]))
-      return project
-        ? projectSessionTree(subset, project, allProjects)
-        : sessionTree(subset, null, hostId)
-    }, [summaries, project, allProjects, hostId]),
+    useMemo(
+      () => groupSessionTree(summaries, project, hostId, allProjects),
+      [summaries, project, allProjects, hostId],
+    ),
   )
   const tasks = useTasksStore(useShallow((s) => (project ? listedTasks(s.summaries, folders) : [])))
   const draftedIds = useDraftedSessionIds()

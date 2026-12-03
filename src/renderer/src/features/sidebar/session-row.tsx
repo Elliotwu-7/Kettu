@@ -9,9 +9,11 @@ import {
 import { AnimatePresence, motion } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
+import { botSessionTitle } from '@shared/bots'
 import { subagentRunning } from '@shared/session-groups'
 import { pinSession } from '@renderer/app/actions'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -56,6 +58,7 @@ import {
 } from '@renderer/stores/sessions'
 import { useSessionDragSource } from '@renderer/features/split/session-drag-model'
 import { allPanes, paneWithSession } from '@renderer/features/split/layout'
+import { useBotsStore } from '@renderer/stores/bots'
 import { openSession, useViewStore } from '@renderer/stores/view'
 import { RenameHints } from './rename-hints'
 import { useRenameHints } from './rename-scope'
@@ -106,6 +109,7 @@ export const SessionRow = memo(function SessionRow({
   onOpen,
   indent = false,
   branch,
+  asBot = false,
 }: {
   node: SessionNode
   /** The id of the list's one Tab stop, which the row it names takes. */
@@ -122,6 +126,8 @@ export const SessionRow = memo(function SessionRow({
   indent?: boolean
   /** A sub-session's place under its parent, which the tree line follows. */
   branch?: 'middle' | 'last'
+  /** A Bot's session shows as the Bot's, its avatar and "Dev · title", in a list across Bots. */
+  asBot?: boolean
 }) {
   const { t } = useTranslation('sidebar')
   const { summary, children } = node
@@ -225,7 +231,10 @@ export const SessionRow = memo(function SessionRow({
   const expiring = cache?.state === 'ending' ? cache.cache : null
   // Collapsed, a parent speaks for its sub-sessions: their count and the loudest status.
   const status = rowStatus(node, hasChildren && !expanded)
-  const title = sessionTitle(summary)
+  const owner = useBotsStore((s) => (asBot && summary.bot ? s.byId[summary.bot.botId] : undefined))
+  const title = asBot
+    ? botSessionTitle(summary.bot, sessionTitle(summary), owner?.name)
+    : sessionTitle(summary)
   const ownerProject = useProjectsStore((s) =>
     summary.scratch ? undefined : findProjectForSession(s.projects, summary),
   )
@@ -301,7 +310,11 @@ export const SessionRow = memo(function SessionRow({
       <Glyph icon={expanded ? ArrowDown01Icon : ArrowRight01Icon} size={12} />
     </span>
   )
-  const mark = (
+  const mark = owner ? (
+    <span className="ui-as-chat-row__logo relative">
+      <BotAvatar avatar={owner.avatar} name={owner.name} botId={owner.id} size={14} />
+    </span>
+  ) : (
     <span className="ui-as-chat-row__logo relative">
       <AgentMark
         agent={summary.agentId}

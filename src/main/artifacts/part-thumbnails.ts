@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
+import { documentSections } from '@shared/artifact-changes'
 import { isHtmlPath } from '@shared/artifact-files'
 import { parseWorkbook } from '@shared/artifact-sheet'
 import { parseDeck } from '@shared/artifact-slides'
@@ -26,7 +27,15 @@ export interface ViewerPart {
   slide?: number
   theme?: 'light' | 'dark'
   sheet?: number
+  /** A document's section by its slug, drawn from its heading down. */
+  section?: string
 }
+
+/**
+ * Raised when captures change how they draw, such as with scrollbars hidden, so images kept on disk
+ * under a content's hash alone are drawn again.
+ */
+export const CAPTURE_LOOK = 2
 
 /** How a content file of this computer is named: its hash. */
 const CONTENT_FILE = /^([0-9a-f]{64})\.html$/
@@ -67,10 +76,10 @@ export async function partPlan(
     const file = byPath.get(filePath)
     return file ? readFile(file.file, 'utf8') : null
   }
-  const sharedFiles = async (): Promise<string[]> => {
+  const sharedFiles = async (skip: string | null = null): Promise<string[]> => {
     const shared: string[] = []
     for (const file of found.files.toSorted((a, b) => (a.path < b.path ? -1 : 1))) {
-      if (isHtmlPath(file.path) || file.path === CANVAS_FILE) continue
+      if (isHtmlPath(file.path) || file.path === CANVAS_FILE || file.path === skip) continue
       shared.push(file.path, await contentKey(file))
     }
     return shared
@@ -84,7 +93,13 @@ export async function partPlan(
       kind: 'frame',
       file: part.file,
       size,
-      name: digest(['file', part.file, await contentKey(own), ...(await sharedFiles())]),
+      name: digest([
+        CAPTURE_LOOK,
+        'file',
+        part.file,
+        await contentKey(own),
+        ...(await sharedFiles()),
+      ]),
     }
   }
   if ('frame' in part) {
@@ -99,11 +114,42 @@ export async function partPlan(
       kind: 'frame',
       file: page.file,
       size,
-      name: digest(['frame', page.file, await contentKey(own), ...shared, size.width, size.height]),
+      name: digest([
+        CAPTURE_LOOK,
+        'frame',
+        page.file,
+        await contentKey(own),
+        ...shared,
+        size.width,
+        size.height,
+      ]),
     }
   }
   const type = found.type
   if (!type) return null
+  if ('section' in part) {
+    if (type.name !== 'document') return null
+    const markdown = await text(CONTENT_ENTRIES.document)
+    const section =
+      markdown === null
+        ? undefined
+        : documentSections(markdown).find((s) => s.slug === part.section)
+    if (markdown === null || !section) return null
+    // What it draws is the section and what follows it, with the pictures they may show.
+    return {
+      kind: 'viewer',
+      viewer: { theme: part.theme, section: part.section },
+      name: digest([
+        'section',
+        part.section,
+        markdown.slice(section.from),
+        ...(await sharedFiles(CONTENT_ENTRIES.document)),
+        type.format,
+        part.theme,
+        appVersion,
+      ]),
+    }
+  }
   if ('theme' in part) {
     if (type.name !== 'document') return null
     return {

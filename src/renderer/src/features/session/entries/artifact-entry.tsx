@@ -19,6 +19,7 @@ import {
 } from '@renderer/features/artifacts/thumbnails'
 import { useInView } from '@renderer/features/artifacts/use-in-view'
 import { FileTypeIcon } from '@renderer/features/files/file-type-icon'
+import { useDark } from '@renderer/hooks/use-dark'
 import { host, learnArtifactHost, sessionHost } from '@renderer/lib/host'
 import { cn } from '@renderer/lib/utils'
 import {
@@ -222,6 +223,7 @@ function EntryCard({
   const range = from !== null && entry.version !== null ? { from, to: entry.version } : null
   // The frame the open viewer's pill is at, which this card rings while it shows the artifact.
   const walkAt = useArtifactWalk((s) => (pressed ? (s.at[entry.artifactId] ?? null) : null))
+  const dark = useDark()
   if (standing === 'hidden') return null
   const source = SOURCES[entry.action]
   // Every click lands again, on an artifact already open too.
@@ -230,20 +232,21 @@ function EntryCard({
     landArtifact(sessionId, entry.artifactId, source, { range })
     openArtifactTab(sessionId, entry.artifactId, PREVIEW)
   }
-  let what = ''
+  let what: string[] = []
   if (entry.action !== 'delete' && entry.version !== null) {
     what =
       entry.action === 'restore' && restoredFrom !== null && entry.writes === 1
-        ? t('artifactEntry.restoredVersion', { version: restoredFrom })
+        ? [
+            kind && t(`artifacts:page.kinds.${kind}`),
+            t('artifactEntry.restoredVersion', { version: restoredFrom }),
+          ].filter((w): w is string => !!w)
         : [
-            !update && kind && t(`artifacts:page.kinds.${kind}`),
+            kind && t(`artifacts:page.kinds.${kind}`),
             t(DONE[entry.action]),
             from === null
               ? t('artifactEntry.version', { version: entry.version })
               : t('artifactEntry.versions', { from, to: entry.version }),
-          ]
-            .filter(Boolean)
-            .join(' · ')
+          ].filter((w): w is string => !!w)
   }
 
   return (
@@ -262,7 +265,7 @@ function EntryCard({
         standing={standing}
         form={form}
         still={deletion ? null : entry.version}
-        part={update && changes ? cardPart(changes) : null}
+        part={update && changes ? cardPart(changes, dark ? 'dark' : 'light') : null}
         stacked={update}
         agent={agent}
         agentHost={agentHost}
@@ -359,7 +362,7 @@ function ChangedLine({
     )
   }
   let label: string
-  let chips: { key: string; text: string; path?: string }[]
+  let chips: { key: string; text: string; path?: string; mono?: boolean }[]
   if (changes.kind === 'files') {
     label = t('artifactEntry.changes.files', { count: changes.paths.length })
     chips = changes.paths.map((path) => ({ key: path, text: path, path }))
@@ -374,7 +377,8 @@ function ChangedLine({
     label = changesLabel(changes)
     chips = changes.ranges.map((r) => ({
       key: `${r.sheet}!${r.range}`,
-      text: `${r.sheet} ${r.range}`,
+      text: `${r.sheet} · ${r.range}`,
+      mono: true,
     }))
   } else {
     label = t('artifactEntry.changes.slides', { count: changes.slides.length })
@@ -387,7 +391,11 @@ function ChangedLine({
     <>
       <span className="k-art__changed-label">{label}</span>
       {chips.slice(0, SHOWN).map((chip) => (
-        <span key={chip.key} className="k-art__chip" data-words={chip.path ? undefined : ''}>
+        <span
+          key={chip.key}
+          className="k-art__chip"
+          data-words={chip.path || chip.mono ? undefined : ''}
+        >
           {chip.path && <FileTypeIcon path={chip.path} className="size-3.5" />}
           <span>{chip.text}</span>
         </span>

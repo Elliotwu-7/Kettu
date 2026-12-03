@@ -22,8 +22,8 @@ import { restrictPermissions } from '../permissions'
 import { filterArtifactRequests, frameArtifact, mayNavigate } from './guards'
 import { artifactHost } from './origins'
 import { WINDOW_PROXY } from './policy'
-import { partPlan, type Size, type ViewerPart } from './part-thumbnails'
-import { printViewer } from './print'
+import { CAPTURE_LOOK, partPlan, type Size, type ViewerPart } from './part-thumbnails'
+import { printViewer, viewerResults } from './print'
 import { serveArtifacts, type ArtifactSource } from './protocol'
 
 const log = createLogger('artifacts')
@@ -130,6 +130,7 @@ export function thumbnailDocument(
   if (part.slide !== undefined) query.set('slide', String(part.slide))
   if (part.theme) query.set('theme', part.theme)
   if (part.sheet !== undefined) query.set('sheet', String(part.sheet))
+  if (part.section !== undefined) query.set('section', part.section)
   const search = query.size > 0 ? `?${query.toString().replace(/&/g, '&amp;')}` : ''
   const page = `${root}${versionUrlPath(version)}${search}`
   // A page file's path is escaped segment by segment, so it cannot leave the attribute.
@@ -325,7 +326,9 @@ export class Thumbnails {
             height: Math.min(plan.size.height, plan.size.width * FRAME_ASPECT),
           }
         : { width: THUMBNAIL_WIDTH, height: THUMBNAIL_HEIGHT }
-    const image = await this.capture(document, window, false, 1, drawsLate(found))
+    // A section is drawn once the viewer has brought it to the top.
+    const late = drawsLate(found) || (plan.kind === 'viewer' && plan.viewer.section !== undefined)
+    const image = await this.capture(document, window, false, 1, late)
       .then((captured) => {
         if (!captured) return null
         const wide = captured.getSize().width > OUTPUT_WIDTH
@@ -371,7 +374,7 @@ export class Thumbnails {
     // A type's viewer comes with the app, so an update draws its thumbnails again.
     const name = found.type
       ? createHash('sha256').update(`${found.key}\0${app.getVersion()}`).digest('hex')
-      : found.key
+      : createHash('sha256').update(`${found.key}\0look${CAPTURE_LOOK}`).digest('hex')
     const file = path.join(this.deps.dir, `${name}.${layout ? 'png' : 'jpg'}`)
     const cached = await readFile(file).catch(() => null)
     if (cached) return dataUrl(type, cached)
@@ -456,7 +459,10 @@ export class Thumbnails {
       ])
       if (loaded === 'failed' || window.isDestroyed()) return null
       if (loaded === 'loaded' && ready) await viewerReady(contents)
-      if (loaded === 'loaded') await delay(SETTLE_MS)
+      if (loaded === 'loaded') {
+        await hideScrollbars(contents)
+        await delay(SETTLE_MS)
+      }
       if (window.isDestroyed()) return null
       const captured = await contents.capturePage()
       return captured.isEmpty() ? null : captured
@@ -470,11 +476,24 @@ export class Thumbnails {
    * thumbnails' session; one at a time, with the page images.
    */
   print(id: string, version: number): Promise<Buffer> {
+    return this.inPrintView(id, version, printViewer)
+  }
+
+  /** A workbook version's formula results, as its viewer works them out laid out for print. */
+  sheetResults(id: string, version: number): Promise<unknown> {
+    return this.inPrintView(id, version, viewerResults)
+  }
+
+  private inPrintView<T>(
+    id: string,
+    version: number,
+    read: (session: Session, page: string) => Promise<T>,
+  ): Promise<T> {
     const run = this.exports.then(async () => {
       if (!this.session) throw new Error(t('artifacts.printNotReady'))
       const found = await this.deps.content(id, version)
       if (found.kind !== 'found') throw new Error(t('artifacts.notFound'))
-      return printViewer(
+      return read(
         this.session,
         `${this.deps.serve(id).replace(/\/$/, '')}${versionUrlPath(version)}`,
       )
@@ -526,6 +545,22 @@ async function viewerReady(contents: Electron.WebContents): Promise<void> {
     if (marked.length > 0 && marked.every(Boolean)) return
     await delay(READY_POLL_MS)
   }
+}
+
+/**
+ * Hides every scrollbar in the captured frames, where the system's setting would draw them as a
+ * light strip along the picture's edge. A constructed sheet passes the page's own CSP.
+ */
+async function hideScrollbars(contents: WebContents): Promise<void> {
+  const script =
+    'void (() => { const sheet = new CSSStyleSheet(); ' +
+    "sheet.replaceSync('*, *::before, *::after { scrollbar-width: none !important }'); " +
+    'document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet] })()'
+  await Promise.all(
+    contents.mainFrame.framesInSubtree.map((frame) =>
+      frame.executeJavaScript(script).catch(() => undefined),
+    ),
+  )
 }
 
 /** The offscreen window opens nothing, moves nowhere and plays nothing. */

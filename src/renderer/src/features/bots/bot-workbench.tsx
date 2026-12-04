@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  ArrowDown01Icon,
   BubbleChatAddIcon,
   Clock01Icon,
   Folder01Icon,
@@ -17,10 +16,10 @@ import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import { highestGrantLevel } from '@shared/bot-grants'
 import type { BotView } from '@shared/bots'
-import type { SlashCommand } from '@shared/thread'
+import type { SlashCommand, UserContent } from '@shared/thread'
 import { ChatComposer } from '@renderer/components/affect/chat-composer'
-import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Button } from '@renderer/components/ui/button'
+import { ErrorBoundary, ErrorBoundaryFallback } from '@renderer/components/ui/error-boundary'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -45,7 +44,14 @@ import { BotLevelLink } from '@renderer/features/session/composer/session-place'
 import { useBlockedEnter } from '@renderer/features/session/composer/use-blocked-enter'
 import { useBoxText, usePromptBox } from '@renderer/features/session/composer/use-prompt-box'
 import { useSlashCommands } from '@renderer/features/session/composer/use-slash-commands'
+import {
+  ColumnScroller,
+  FirstMessage,
+  StartingComposer,
+  ThreadSkeleton,
+} from '@renderer/features/session/session-states'
 import { SessionView } from '@renderer/features/session/session-view'
+import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { SidePanelButton } from '@renderer/features/shell/header-tools'
 import { HostAwayAction } from '@renderer/features/shell/host-away-action'
@@ -55,7 +61,7 @@ import { SHEET } from '@renderer/features/shell/sheet'
 import { SidePanelArea } from '@renderer/features/shell/side-panel-area'
 import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
 import { fullTime, mediumAgo } from '@renderer/lib/format'
-import { botHost, errorMessage } from '@renderer/lib/host'
+import { botHost, errorMessage, hostAt } from '@renderer/lib/host'
 import { onHost } from '@renderer/lib/host-paths'
 import { isMod } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
@@ -65,19 +71,24 @@ import { useBotsStore } from '@renderer/stores/bots'
 import { isAway, useHostsStore, useLocalHostLabel, useOtherHost } from '@renderer/stores/hosts'
 import { archivedBotMainSessions, sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
+import { useWebHostStore } from '@renderer/stores/web-host'
 import {
   addSideTab,
   botPanel,
+  closeBotManage,
   openBotEditor,
   openBotManage,
   toggleSidePane,
   useViewStore,
 } from '@renderer/stores/view'
+import { AgentModelPicker } from './agent-model-picker'
 import { BotAvatar } from './bot-avatar'
 import { buildBotFirstPromptContent } from './bot-first-prompt'
 import './bot-pages.css'
 
 const NO_COMMANDS: SlashCommand[] = []
+
+const BotSettings = lazy(() => import('./bot-settings'))
 
 /**
  * A Bot's page: its main chat on the standard composer, under a top bar of its own, with its work
@@ -91,14 +102,50 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   const mainSummary = useSessionsStore((s) =>
     bot?.mainSessionId ? s.byId[bot.mainSessionId] : undefined,
   )
-  const homeHostId = botHost(botId)
+  const sessionsLoaded = useSessionsStore((s) => s.loaded)
+  const homeHostId = useBotsStore((s) => s.homes?.[botId] ?? null) ?? botHost(botId)
   const home = useOtherHost(homeHostId)
   const offline = !!home && isAway(home.connection)
   const localName = useLocalHostLabel(t('thisComputer'))
   const selfName = useHostsStore((s) => s.status?.self.name?.trim() || null)
-  const hostName = home?.name ?? selfName ?? localName
+  const webHostName = useWebHostStore((s) => s.host?.name?.trim() || null)
+  const hostName = home?.name ?? selfName ?? webHostName ?? localName
   const [viewing, setViewing] = useState<string | null>(null)
+  const viewingSummary = useSessionsStore((s) => (viewing ? s.byId[viewing] : undefined))
+  const activeViewing = viewing && viewingSummary ? viewing : null
+  const settingsPage = useViewStore((s) => (s.botManage?.botId === botId ? s.botManage.page : null))
   const [folder, setFolder] = useState<{ botId: string; path: string } | null>(null)
+  const [syncedMainKey, setSyncedMainKey] = useState<string | null>(null)
+
+  // If a Bot points to a mainSessionId absent from the local session cache (e.g. startup/first-message
+  // race or an earlier remote sessions.list failure), trigger one refresh before falling back.
+  const missingMainKey =
+    bot?.mainSessionId && !mainSummary ? `${homeHostId ?? ''}\0${bot.mainSessionId}` : null
+  const waitingInitialLocalSessions = homeHostId === null && !sessionsLoaded
+  const needsMainSync =
+    missingMainKey !== null &&
+    !offline &&
+    !waitingInitialLocalSessions &&
+    syncedMainKey !== missingMainKey
+
+  useEffect(() => {
+    if (!needsMainSync || !missingMainKey) return
+    let stale = false
+    const sync =
+      homeHostId === null
+        ? useSessionsStore.getState().refresh()
+        : hostAt(homeHostId, 'sessions.list', {}).then((sessions) => {
+            useSessionsStore.getState().setAll(sessions, homeHostId)
+          })
+    void sync
+      .catch(() => {})
+      .finally(() => {
+        if (!stale) setSyncedMainKey(missingMainKey)
+      })
+    return () => {
+      stale = true
+    }
+  }, [homeHostId, missingMainKey, needsMainSync])
 
   useEffect(() => {
     void refreshTargets(homeHostId)
@@ -142,7 +189,9 @@ export default function BotWorkbench({ botId }: { botId: string }) {
     let stale = false
     listWorkspace(botId)
       .then((list) => {
-        if (!stale) setFolder({ botId, path: onHost(homeHostId, list.displayPath) })
+        if (!stale) {
+          setFolder({ botId, path: onHost(homeHostId ?? botHost(botId), list.displayPath) })
+        }
       })
       .catch(() => {})
     return () => {
@@ -174,8 +223,9 @@ export default function BotWorkbench({ botId }: { botId: string }) {
       hostName={hostName}
       panel={panel}
       projectPath={projectPath}
-      viewing={viewing}
+      viewing={activeViewing}
       onView={setViewing}
+      settingsShown={settingsPage !== null}
     />
   )
   const awayBar = offline ? (
@@ -194,21 +244,30 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   ) : undefined
 
   let content: ReactNode
-  if (viewing) {
+  if (settingsPage) {
+    content = (
+      <div className="ks-session relative flex h-full min-h-0 flex-col">
+        {topBar}
+        <Suspense fallback={null}>
+          <BotSettings botId={botId} page={settingsPage} />
+        </Suspense>
+      </div>
+    )
+  } else if (activeViewing) {
     content = (
       <SessionView
-        key={viewing}
-        sessionId={viewing}
+        key={activeViewing}
+        sessionId={activeViewing}
         archivedBar={null}
         header={
           <>
             {topBar}
-            <HistoryStrip sessionId={viewing} onBack={() => setViewing(null)} />
+            <HistoryStrip sessionId={activeViewing} onBack={() => setViewing(null)} />
           </>
         }
       />
     )
-  } else if (bot.mainSessionId) {
+  } else if (bot.mainSessionId && mainSummary) {
     content = (
       <SessionView
         key={bot.mainSessionId}
@@ -221,6 +280,16 @@ export default function BotWorkbench({ botId }: { botId: string }) {
           </>
         }
       />
+    )
+  } else if (bot.mainSessionId && (waitingInitialLocalSessions || needsMainSync)) {
+    content = (
+      <div className="ks-session relative flex h-full min-h-0 flex-col">
+        {topBar}
+        <PausedStrip bot={bot} />
+        <ColumnScroller className="ks-thread">
+          <ThreadSkeleton />
+        </ColumnScroller>
+      </div>
     )
   } else {
     content = (
@@ -239,6 +308,7 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   }
 
   // Offline, the page keeps its last records, greyed.
+  const bodyResetKey = `${bot.id}:${settingsPage ?? ''}:${activeViewing ?? ''}:${bot.mainSessionId ?? ''}`
   const page = (
     <div
       className={cn(
@@ -248,7 +318,19 @@ export default function BotWorkbench({ botId }: { botId: string }) {
           '[&_.ks-thread]:opacity-60 [&_.ks-thread]:grayscale [&_.ks-thread]:transition-[opacity,filter]',
       )}
     >
-      {content}
+      <ErrorBoundary
+        label="bot-workbench"
+        resetKey={bodyResetKey}
+        fallback={({ error, reset }) => (
+          <div className="ks-session relative flex h-full min-h-0 flex-col">
+            {topBar}
+            <PausedStrip bot={bot} />
+            <ErrorBoundaryFallback error={error} onRetry={reset} />
+          </div>
+        )}
+      >
+        {content}
+      </ErrorBoundary>
     </div>
   )
   return projectPath ? (
@@ -262,7 +344,7 @@ export default function BotWorkbench({ botId }: { botId: string }) {
 
 /**
  * The page's top bar: the Bot's avatar, name, handle and home computer, then New topic with the
- * earlier topics beside it, Manage and the side panel's button.
+ * earlier topics beside it, the settings toggle and the side panel's button.
  */
 export function BotTopBar({
   bot,
@@ -271,6 +353,7 @@ export function BotTopBar({
   projectPath,
   viewing,
   onView,
+  settingsShown = false,
 }: {
   bot: BotView
   hostName: string
@@ -278,6 +361,7 @@ export function BotTopBar({
   projectPath: string | null
   viewing: string | null
   onView: (sessionId: string | null) => void
+  settingsShown?: boolean
 }) {
   const { t } = useTranslation('bots')
   const resetMain = useBotsStore((s) => s.resetMain)
@@ -329,7 +413,7 @@ export function BotTopBar({
       </NoDrag>
       <span className="flex-1" />
       <NoDrag className="kbw-bar-actions">
-        {topics.length > 0 && (
+        {!settingsShown && topics.length > 0 && (
           <DropdownMenu>
             <Tooltip>
               <TooltipTrigger
@@ -386,7 +470,7 @@ export function BotTopBar({
             </DropdownMenuContent>
           </DropdownMenu>
         )}
-        {canStartNewTopic && (
+        {!settingsShown && canStartNewTopic && (
           <button
             type="button"
             disabled={resetting}
@@ -399,16 +483,22 @@ export function BotTopBar({
             <span className="@max-[520px]/top-bar:hidden">{t('resetMain')}</span>
           </button>
         )}
-        <button
-          type="button"
-          aria-label={t('page.manage')}
-          title={t('page.manage')}
-          className="kbw-bar-btn"
-          onClick={() => openBotManage(bot.id)}
-        >
-          <Glyph icon={Settings02Icon} size={14} />
-          <span className="@max-[520px]/top-bar:hidden">{t('page.manage')}</span>
-        </button>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={t('page.settings')}
+                aria-pressed={settingsShown}
+                className="kbw-bar-icon"
+                onClick={() => (settingsShown ? closeBotManage() : openBotManage(bot.id))}
+              />
+            }
+          >
+            <Glyph icon={Settings02Icon} size={15} />
+          </TooltipTrigger>
+          <TooltipContent>{t('page.settings')}</TooltipContent>
+        </Tooltip>
         {projectPath && (
           <>
             <span aria-hidden className="kbw-bar-sep" />
@@ -489,20 +579,29 @@ export function BotEmptyComposer({
   const { t } = useTranslation('bots')
   const { t: tc } = useTranslation('composer')
   const sendMain = useBotsStore((s) => s.sendMain)
+  const updateBot = useBotsStore((s) => s.update)
+  const storePending = useBotsStore((s) => s.pendingMain?.[bot.id] ?? null)
   const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
+  const gutter = useScrollbarGutter()
   const [sending, setSending] = useState(false)
+  const [pendingPrompt, setPendingPrompt] = useState<{
+    botId: string
+    content: UserContent[]
+    startedAt: number
+  } | null>(null)
   const sendingRef = useRef(false)
   const draft = botDraftId(bot.id)
-  const disabled = bot.paused || offline || sending
-  const botAgentName = agentName(bot.agentId, null)
+  const activePending = (pendingPrompt?.botId === bot.id ? pendingPrompt : null) ?? storePending
+  const disabled = bot.paused || offline || sending || activePending !== null
+  const botAgentName = agentName(bot.agentId, hostId)
 
-  const drop = useFileDrop(bot.paused || offline ? null : draft, sending)
+  const drop = useFileDrop(bot.paused || offline ? null : draft, sending || activePending !== null)
   const box = usePromptBox({
     draft,
     sessionId: null,
     projectPath: null,
     noProject: true,
-    hostId: null,
+    hostId,
     disabled,
   })
   const { attachments, artifacts, editor } = box
@@ -530,9 +629,11 @@ export function BotEmptyComposer({
     if (content.length === 0) return
     sendingRef.current = true
     setSending(true)
+    setPendingPrompt({ botId: bot.id, content, startedAt: Date.now() })
     try {
       await sendMain(bot.id, text, { content })
     } catch (error) {
+      setPendingPrompt(null)
       box.restore(taken)(error)
       toast(errorMessage(error), undefined, { tone: 'warning' })
     } finally {
@@ -568,20 +669,40 @@ export function BotEmptyComposer({
   }
 
   const placeholder = t('page.placeholder', { name: bot.name })
-  const description = bot.description.trim()
-  const grantCount = bot.grants.length
-  const onlyProjects = grantCount > 0 && bot.grants.every((grant) => grant.kind === 'project')
+  const description = (bot.description ?? '').trim()
+  const grants = Array.isArray(bot.grants) ? bot.grants : []
+  const grantCount = grants.length
+  const onlyProjects = grantCount > 0 && grants.every((grant) => grant.kind === 'project')
   const grantsLabel =
     grantCount === 0
       ? t('manage.noGrants')
       : onlyProjects
         ? t('workbench.authorizedProjectCount', { count: grantCount })
         : t('workbench.grantsCount', { count: grantCount })
-  const highestGrant = highestGrantLevel(bot.grants)
+  const highestGrant = highestGrantLevel(grants)
   const starters = [
     { text: t('workbench.starter1'), icon: SparklesIcon },
     { text: t('workbench.starter2'), icon: Task01Icon },
   ]
+
+  if (activePending !== null) {
+    return (
+      <div
+        data-bot-starting-main=""
+        className="ks-session flex min-h-0 flex-1 flex-col overflow-hidden"
+      >
+        <div className="flex min-h-0 flex-1 flex-col">
+          <FirstMessage
+            agentId={bot.agentId}
+            hostId={hostId}
+            content={activePending.content}
+            startedAt={activePending.startedAt}
+          />
+        </div>
+        <StartingComposer agentId={bot.agentId} hostId={hostId} gutter={gutter} />
+      </div>
+    )
+  }
 
   return (
     <div
@@ -642,7 +763,7 @@ export function BotEmptyComposer({
                   <PromptBox
                     box={box}
                     agentId={bot.agentId}
-                    hostId={null}
+                    hostId={hostId}
                     agentName={botAgentName}
                     commands={commands}
                     placeholder={placeholder}
@@ -667,16 +788,16 @@ export function BotEmptyComposer({
                 approvalModes={[]}
                 models={[]}
                 modelSlot={
-                  <button
-                    type="button"
-                    onClick={() => openBotManage(bot.id, 'advanced')}
-                    title={t('editor.harness')}
-                    className="kbw-model-btn"
-                  >
-                    <AgentMark agent={bot.agentId} size={15} hostId={hostId} />
-                    <span className="kbw-model-btn__name">{bot.model || botAgentName}</span>
-                    <Glyph icon={ArrowDown01Icon} size={13} className="kbw-model-btn__chev" />
-                  </button>
+                  <AgentModelPicker
+                    hostId={hostId}
+                    owner={bot.name}
+                    value={{ agentId: bot.agentId, model: bot.model, effort: bot.effort }}
+                    onChange={(next) =>
+                      void updateBot(bot.id, next).catch((error: unknown) =>
+                        toast(errorMessage(error), undefined, { tone: 'warning' }),
+                      )
+                    }
+                  />
                 }
                 voice={false}
                 send={
@@ -690,6 +811,7 @@ export function BotEmptyComposer({
                   ) : (
                     <SendButton
                       disabled={!canSend}
+                      busy={sending}
                       label={t('workbench.send')}
                       onClick={() => void submitFirstPrompt()}
                     />

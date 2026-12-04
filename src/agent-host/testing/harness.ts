@@ -395,6 +395,8 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       continueAfterLimit: true,
       agentPasswords: false,
       lightModel: { mode: 'small' },
+      localizeUpstreamTitles: true,
+      sessionTitleConstraints: '',
       thinkingTranslationModel: { mode: 'follow' },
       initialSetupDone: true,
       defaultAgent: null,
@@ -427,7 +429,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
           }),
         )
       }
-      // Tests run a single local host without a cross-computer Bot relay.
+      // Tests run a single local host without a cross-computer Bot relay or bridge unless injected.
       if (message.type === 'host:bot-remote-call') {
         const { callId, call } = message
         queueMicrotask(() =>
@@ -438,6 +440,10 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
               : { ok: false, code: 'offline', message: 'No remote bridge in test host.' },
           ),
         )
+      }
+      if (message.type === 'host:bridge-call' && message.call.kind === 'list_targets') {
+        const { callId } = message
+        queueMicrotask(() => started?.hostBridgeResult(callId, { ok: true, data: [] }))
       }
     },
     git: options.git ?? null,

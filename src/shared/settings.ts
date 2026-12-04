@@ -4,6 +4,12 @@ import { DEFAULT_BOT_GLOBAL_SETTINGS, type BotGlobalSettings } from './bots'
 import type { IdleSessionsSettings } from './idle-release'
 import type { LanguageSetting, Locale } from './locale'
 import type { MarketServer, MarketSkill } from './marketplace'
+import {
+  DEFAULT_NOTIFICATION_SOUND_TIMING,
+  DEFAULT_NOTIFICATION_SOUNDS,
+  type NotificationSoundMap,
+  type NotificationSoundTiming,
+} from './notification-sounds'
 import type { DirectAddress } from './remote/protocol'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
 import { BUILTIN_THEME_ID } from './themes'
@@ -82,6 +88,39 @@ export type ThinkingTranslationModel =
 /** A pinned model's id at most, in characters. */
 export const LIGHT_MODEL_CHARS = 200
 
+/** Max characters for optional custom session title naming constraints. */
+export const MAX_SESSION_TITLE_CONSTRAINTS_CHARS = 500
+
+/**
+ * Normalizes custom session title naming constraints for storage and prompt building: converts
+ * line breaks and tabs to spaces, strips control characters, collapses repeated whitespace, trims,
+ * and caps length at `MAX_SESSION_TITLE_CONSTRAINTS_CHARS` on Unicode code-point boundaries.
+ */
+export function normalizeSessionTitleConstraints(value: string): string {
+  const singleLine = value
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    .replace(/\p{Cc}+/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (singleLine.length <= MAX_SESSION_TITLE_CONSTRAINTS_CHARS) return singleLine
+  let out = ''
+  for (const ch of singleLine) {
+    if (out.length + ch.length > MAX_SESSION_TITLE_CONSTRAINTS_CHARS) break
+    out += ch
+  }
+  return out.trim()
+}
+
+/** Whether `value` is a valid stored session title constraint string (empty or clean single line). */
+export function isSessionTitleConstraints(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= MAX_SESSION_TITLE_CONSTRAINTS_CHARS &&
+    value === value.trim() &&
+    !/[\p{Cc}\u2028\u2029]/u.test(value)
+  )
+}
+
 export interface SettingsFile {
   version: 1
   agentRegistrationVersion?: 1
@@ -107,6 +146,8 @@ export interface SettingsFile {
     agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
     documentProjectFiles: boolean // a document an agent makes in a project is saved there and kept in sync
     lightModel: LightModel // replaced whole
+    localizeUpstreamTitles: boolean // localize upstream English session titles for non-English UI
+    sessionTitleConstraints: string // optional custom naming constraints appended to session title prompts
     thinkingTranslationModel: ThinkingTranslationModel // replaced whole
   }
   thread: {
@@ -116,6 +157,7 @@ export interface SettingsFile {
     autoExpandTools: AutoExpandTools // which tool steps and runs open by default
     autoExpandDepth: AutoExpandDepth // how far auto-expanded steps open
     thoughtExpand: ThoughtExpandMode // whether thinking blocks start collapsed or expanded
+    autoCollapseAfterTurn: boolean // collapse intermediate steps into one summary row once a turn finishes
     confirmLinks: boolean // ask before opening a site that has no `alwaysOpenIn` entry
     openLinksIn: OpenLinksIn // where a click on a link in a reply opens it
     // By site: its registrable domain, or the whole host when that is the domain. Replaced whole.
@@ -148,6 +190,8 @@ export interface SettingsFile {
     updates: boolean // Kettu's new version downloaded, or waiting for a step of the user's
     planLimits: boolean // a plan limit window at 90%, used up, or reset after it was used up
     sound: boolean
+    soundTiming: NotificationSoundTiming // play only in background or always
+    sounds: NotificationSoundMap // per-scenario preset; merged by scenario on update
     badge: boolean // the Dock icon on macOS, the taskbar button on Windows
     // macOS: the notch island shows what needs the user, in place of the notifications of the
     // kinds it shows, while it runs
@@ -479,6 +523,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     agentPasswords: false,
     documentProjectFiles: false,
     lightModel: { mode: 'small' },
+    localizeUpstreamTitles: true,
+    sessionTitleConstraints: '',
     thinkingTranslationModel: { mode: 'follow' },
   },
   thread: {
@@ -488,6 +534,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     autoExpandTools: 'none',
     autoExpandDepth: 'details',
     thoughtExpand: 'collapsed',
+    autoCollapseAfterTurn: false,
     confirmLinks: true,
     openLinksIn: 'browser',
     alwaysOpenIn: {},
@@ -519,6 +566,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     updates: true,
     planLimits: true,
     sound: false,
+    soundTiming: DEFAULT_NOTIFICATION_SOUND_TIMING,
+    sounds: { ...DEFAULT_NOTIFICATION_SOUNDS },
     badge: true,
     island: true,
   },
@@ -601,7 +650,9 @@ export interface SettingsPatch {
   general?: Partial<SettingsFile['general']>
   thread?: Partial<SettingsFile['thread']>
   appearance?: Partial<SettingsFile['appearance']>
-  notifications?: Partial<SettingsFile['notifications']>
+  notifications?: Omit<Partial<SettingsFile['notifications']>, 'sounds'> & {
+    sounds?: Partial<NotificationSoundMap>
+  }
   agents?: Partial<
     Record<
       HarnessId,
@@ -669,6 +720,7 @@ export interface SettingsPatch {
 /** The part of the settings the agent host receives. */
 export interface HostSettings {
   locale: Locale // the language of the text the host writes for the user
+  hostName?: string | null // custom name for this computer (`remote.name`); null falls back to OS hostname
   initialSetupDone: boolean // the first start has run, so the host does not offer it again
   agents: SettingsFile['agents']
   addedAgents: AddedAgent[]
@@ -690,6 +742,8 @@ export interface HostSettings {
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
   documentProjectFiles?: boolean // a new document of an agent's is saved into its project and synced
   lightModel: LightModel // which model Kettu's own requests ask
+  localizeUpstreamTitles?: boolean // localize upstream English session titles for non-English UI
+  sessionTitleConstraints?: string // optional custom naming constraints appended to session title prompts
   thinkingTranslationModel?: ThinkingTranslationModel // optional dedicated model override for thinking translations
   defaultAgent: AgentId | null // the agent new sessions start with, which answers artifacts' questions
   computerUse: ComputerUseSettings

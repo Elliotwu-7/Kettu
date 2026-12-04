@@ -14,7 +14,13 @@ import {
   type HostConnection,
   type HostsStatus,
 } from '@shared/remote/hosts'
-import { harnessOf, type AgentId, type HarnessId, type ThreadState } from '@shared/thread'
+import {
+  harnessOf,
+  sessionReportFrom,
+  type AgentId,
+  type HarnessId,
+  type ThreadState,
+} from '@shared/thread'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import type { HostAgents } from '@renderer/stores/agents'
 import { isProjectArchived } from '@renderer/stores/projects'
@@ -305,7 +311,7 @@ export function buildOriginContextPreview(
       const entry = thread.byId[thread.order[i]!]
       if (!entry) continue
       if (entry.kind === 'user') {
-        if (entry.approval || entry.from?.ended) continue
+        if (entry.approval || sessionReportFrom(entry)) continue
         const text = entry.content
           .flatMap((part) => (part.type === 'text' ? [part.text] : []))
           .join('\n')

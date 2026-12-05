@@ -426,4 +426,90 @@ describe('bot sidebar unread indicator and priority (#3473)', () => {
       title: 'Deploy checkout service',
     })
   })
+
+  it('shows active working ahead of earlier failures, ignores prior-day failures, and clears dismissed failures', () => {
+    const now = new Date(2026, 11, 5, 19, 45, 0).getTime()
+    const earlierToday = new Date(2026, 11, 5, 15, 20, 0).getTime()
+    const yesterday = new Date(2026, 11, 4, 22, 0, 0).getTime()
+    const baseReq: BotRequest = {
+      id: 'req_fail',
+      botId: 'bot_1',
+      source: { kind: 'main' },
+      title: 'Failed init job',
+      prompt: 'Fix APVP',
+      targetHostId: null,
+      targetHostName: 'Mac',
+      targetPlatform: 'darwin',
+      projectPath: '/repo/app',
+      projectName: 'app',
+      agentId: 'antigravity',
+      model: null,
+      branch: null,
+      worktree: false,
+      dedupKey: null,
+      scope: { level: 'commands', web: true },
+      sessionId: null,
+      status: 'failed',
+      summary: null,
+      error: 'Timed out waiting for initialize',
+      createdAt: earlierToday,
+      updatedAt: earlierToday,
+      startedAt: null,
+      endedAt: earlierToday,
+      archivedAt: null,
+    }
+    const runningReq: BotRequest = {
+      ...baseReq,
+      id: 'req_run',
+      title: 'Fix AutoHold light show',
+      sessionId: 'work_2',
+      status: 'running',
+      error: null,
+      createdAt: now - 60_000,
+      updatedAt: now - 30_000,
+      startedAt: now - 60_000,
+      endedAt: null,
+    }
+
+    // Active work takes priority over an earlier unarchived failure so running Bots stay visible.
+    expect(
+      botRowLine(
+        sampleBot({ id: 'bot_1', status: 'needs_you', needsYouCount: 1, activeCount: 1 }),
+        [baseReq, runningReq],
+        now,
+      ),
+    ).toEqual({
+      kind: 'working',
+      title: 'Fix AutoHold light show',
+      working: 1,
+      queued: 0,
+      host: null,
+    })
+
+    // When idle, today's unarchived failure still surfaces until dismissed.
+    expect(
+      botRowLine(sampleBot({ id: 'bot_1', status: 'needs_you', needsYouCount: 1 }), [baseReq], now),
+    ).toEqual({
+      kind: 'failed',
+      title: 'Failed init job',
+    })
+
+    // Dismissing (archiving) the failure clears the sidebar status immediately.
+    expect(
+      botRowLine(
+        sampleBot({ id: 'bot_1', status: 'idle', needsYouCount: 0 }),
+        [{ ...baseReq, archivedAt: now }],
+        now,
+      ),
+    ).toEqual({ kind: 'idle' })
+
+    // A failure from a previous day (already hidden from the panel's live list) does not stick forever.
+    expect(
+      botRowLine(
+        sampleBot({ id: 'bot_1', status: 'idle', needsYouCount: 0 }),
+        [{ ...baseReq, createdAt: yesterday, updatedAt: yesterday, endedAt: yesterday }],
+        now,
+      ),
+    ).toEqual({ kind: 'idle' })
+  })
 })

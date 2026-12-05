@@ -476,6 +476,7 @@ function CopyDialog({
 interface TaskActions {
   busy: string | null
   restart(request: BotRequest): void
+  dismiss(request: BotRequest): void
   cancel(request: BotRequest): void
   moveToFront(request: BotRequest): void
   move(request: BotRequest, hostId: string | null): void
@@ -487,6 +488,7 @@ interface TaskActions {
 
 function useTaskActions(bot: BotView, setCopy: (request: BotRequest) => void): TaskActions {
   const retryPending = useBotsStore((s) => s.retryPending)
+  const archiveRequest = useBotsStore((s) => s.archiveRequest)
   const cancelRequest = useBotsStore((s) => s.cancelRequest)
   const moveToFront = useBotsStore((s) => s.moveToFront)
   const moveRequest = useBotsStore((s) => s.moveRequest)
@@ -502,6 +504,7 @@ function useTaskActions(bot: BotView, setCopy: (request: BotRequest) => void): T
   return {
     busy,
     restart: (request) => act(request.id, () => retryPending(request.id)),
+    dismiss: (request) => act(request.id, () => archiveRequest(request.id)),
     cancel: (request) => act(request.id, () => cancelRequest(request.id)),
     moveToFront: (request) => act(request.id, () => moveToFront(request.id)),
     move: (request, hostId) => act(request.id, () => moveRequest(request.id, hostId)),
@@ -1111,6 +1114,11 @@ function TaskRow({
         <TaskButton variant="ghost" onClick={() => actions.openChat(request)}>
           {t('tasks.seeInChat')}
         </TaskButton>
+        {request.archivedAt === null && (
+          <TaskButton variant="ghost" disabled={busy} onClick={() => actions.dismiss(request)}>
+            {t('tasks.dismiss')}
+          </TaskButton>
+        )}
       </>
     )
   } else if (status === 'failed') {
@@ -1138,6 +1146,11 @@ function TaskRow({
             {t('tasks.openSession')}
           </TaskButton>
         )}
+        {request.archivedAt === null && (
+          <TaskButton variant="ghost" disabled={busy} onClick={() => actions.dismiss(request)}>
+            {t('tasks.dismiss')}
+          </TaskButton>
+        )}
       </>
     )
   } else if (status === 'expired' || status === 'cancelled') {
@@ -1152,6 +1165,13 @@ function TaskRow({
         )}
       </>
     )
+    if (status === 'expired' && request.archivedAt === null) {
+      acts = (
+        <TaskButton variant="ghost" disabled={busy} onClick={() => actions.dismiss(request)}>
+          {t('tasks.dismiss')}
+        </TaskButton>
+      )
+    }
   } else if (choosing) {
     meta = (
       <>
@@ -1665,16 +1685,27 @@ function TaskDetail({
             {t('tasks.copyAsMine')}
           </TaskButton>
         )}
-        {released && (
+        {(released || status === 'failed') && (
           <TaskButton
             size="md"
             icon={RefreshIcon}
             disabled={actions.busy === request.id || status === 'queued'}
             onClick={() => actions.restart(request)}
           >
-            {t('tasks.restart')}
+            {status === 'failed' ? t('tasks.retry') : t('tasks.restart')}
           </TaskButton>
         )}
+        {request.archivedAt === null &&
+          (status === 'failed' || status === 'approval_timeout' || status === 'expired') && (
+            <TaskButton
+              size="md"
+              variant="ghost"
+              disabled={actions.busy === request.id}
+              onClick={() => actions.dismiss(request)}
+            >
+              {t('tasks.dismiss')}
+            </TaskButton>
+          )}
         {!ended && (
           <TaskButton
             size="md"

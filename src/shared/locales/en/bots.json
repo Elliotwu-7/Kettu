@@ -1009,6 +1009,7 @@
     "restart": "Start again",
     "seeInChat": "See in chat",
     "retry": "Try again",
+    "dismiss": "Dismiss",
     "openSession": "Open session",
     "copyAsMine": "Copy as my session",
     "today": "Today {{count}} / {{max}}",

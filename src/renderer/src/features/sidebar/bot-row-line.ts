@@ -32,23 +32,38 @@ const hostOf = (request: BotRequest): BotLineHost => ({
   platform: request.targetPlatform,
 })
 
+function startOfLocalDay(at: number): number {
+  const d = new Date(at)
+  d.setHours(0, 0, 0, 0)
+  return d.getTime()
+}
+
 /**
- * The loudest state first: waiting for the user, failed, paused, working, waiting for a computer,
- * done and unseen, idle. Retries count once, as their latest attempt.
+ * The loudest state first: waiting for the user, paused, working, today's unarchived failure,
+ * waiting for a computer, done and unseen, idle. Retries count once, as their latest attempt.
  */
-export function botRowLine(bot: BotView, requests: readonly BotRequest[]): BotLine {
+export function botRowLine(
+  bot: BotView,
+  requests: readonly BotRequest[],
+  now = Date.now(),
+): BotLine {
   const open = requests.filter((r) => r.archivedAt === null)
   const { rows } = groupBotAttempts(open)
   const newest = (list: BotRequest[]) => list.sort((a, b) => b.updatedAt - a.updatedAt)[0]
+  const today = startOfLocalDay(now)
+  const isTodayFailed = (r: BotRequest) =>
+    r.status === 'failed' && (r.endedAt ?? r.updatedAt) >= today
 
   // The host counts the main chat's own question in `needsYouCount` beside the work's.
-  const workAsking = open.filter((r) => r.status === 'waiting_user' || r.status === 'failed')
+  const workAsking = open.filter(
+    (r) =>
+      !r.supersededBy &&
+      (r.status === 'waiting_user' || r.status === 'approval_timeout' || isTodayFailed(r)),
+  )
   const waiting = newest(rows.filter((r) => r.status === 'waiting_user'))
   if (waiting || bot.needsYouCount > workAsking.length) {
     return { kind: 'needs', title: waiting?.waitingTitle ?? waiting?.title ?? null }
   }
-  const failed = newest(rows.filter((r) => r.status === 'failed'))
-  if (failed) return { kind: 'failed', title: failed.title }
 
   const working = rows.filter((r) => r.status === 'running' || r.status === 'received')
   if (bot.paused) return { kind: 'paused', finishing: working.length }
@@ -65,6 +80,9 @@ export function botRowLine(bot: BotView, requests: readonly BotRequest[]): BotLi
       host: sameHost ? hostOf(working[0]!) : null,
     }
   }
+
+  const failed = newest(rows.filter(isTodayFailed))
+  if (failed) return { kind: 'failed', title: failed.title }
 
   const waitingHost = newest(rows.filter((r) => r.status === 'waiting_host'))
   if (waitingHost) return { kind: 'waiting-host', host: hostOf(waitingHost) }

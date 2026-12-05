@@ -2655,9 +2655,10 @@ export class BotManager {
       if (lastActivityAt === null || req.updatedAt > lastActivityAt) lastActivityAt = req.updatedAt
       if (req.archivedAt !== null) continue
       if (
-        req.status === 'waiting_user' ||
-        req.status === 'approval_timeout' ||
-        req.status === 'failed'
+        !req.supersededBy &&
+        (req.status === 'waiting_user' ||
+          req.status === 'approval_timeout' ||
+          (req.status === 'failed' && sameLocalDay(req.endedAt ?? req.updatedAt, now)))
       ) {
         needsYouCount++
       }

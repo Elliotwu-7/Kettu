@@ -248,6 +248,7 @@ interface BotsStore {
   moveRequest(requestId: string, hostId: string | null): Promise<BotRequest>
   moveHome(botId: string, hostId: string): Promise<void>
   archiveDone(botId: string): Promise<number>
+  archiveRequest(requestId: string): Promise<BotRequest>
   detachSession(sessionId: string): Promise<boolean>
   copyAsMySession(sessionId: string, botId?: string | null): Promise<SessionSummary>
   configureChannel(channelKey: string, config: Partial<BotChannelConfig>): Promise<BotChannelView>
@@ -876,6 +877,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     const res = await host('bots.archiveDone', { botId })
     await get().load(botHost(botId))
     return res.archived
+  },
+
+  async archiveRequest(requestId) {
+    const req = await host('bots.archiveRequest', { requestId })
+    get().receiveRequest(req)
+    return req
   },
 
   async detachSession(sessionId) {

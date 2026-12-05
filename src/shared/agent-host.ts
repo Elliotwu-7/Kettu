@@ -2130,6 +2130,7 @@ export interface HostContract {
   // From the computer a Bot moves away from: takes the Bot in here.
   'bots.moveIn': { params: BotMoveBundle; result: BotView }
   'bots.archiveDone': { params: { botId: string }; result: { archived: number } }
+  'bots.archiveRequest': { params: { requestId: string }; result: BotRequest }
   'bots.answerChange': {
     params: {
       sessionId: string
@@ -3958,6 +3959,7 @@ export const HOST_METHODS = [
   'bots.moveHome',
   'bots.moveIn',
   'bots.archiveDone',
+  'bots.archiveRequest',
   'bots.answerChange',
   'bots.dismissIdle',
   'bots.uploadAvatar',

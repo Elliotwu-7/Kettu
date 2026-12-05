@@ -8331,4 +8331,101 @@ describe('Bots hand work along a chain started by the user, and private Bots (#4
     ])
     expect((await manager.get(chief.id)).handoffs).toEqual([])
   })
+
+  it('archives sessionless failed requests via archiveRequest and excludes prior-day failures from needsYouCount', async () => {
+    const projectDir = path.join(tmpDir, 'repo')
+    const bot = await manager.create({
+      name: 'Baobao',
+      handle: 'baobao',
+      agentId: 'codex',
+      grants: [
+        {
+          kind: 'project',
+          hostId: null,
+          hostName: 'This Computer',
+          path: projectDir,
+          name: 'repo',
+          level: 'full',
+        },
+      ],
+    })
+    await manager.dispose()
+    await mkdir(path.join(tmpDir, 'state'), { recursive: true })
+    const yesterday = clock - 36 * 60 * 60 * 1000
+    await writeFile(
+      path.join(tmpDir, 'state', 'bots-requests.json'),
+      JSON.stringify({
+        version: 1,
+        requests: [
+          {
+            id: 'req-fail-today',
+            botId: bot.id,
+            source: { kind: 'main' },
+            title: 'Init timeout today',
+            prompt: 'Fix APVP',
+            targetHostId: null,
+            targetHostName: 'This Computer',
+            targetPlatform: 'darwin',
+            projectPath: projectDir,
+            projectName: 'repo',
+            agentId: 'codex',
+            model: null,
+            branch: null,
+            worktree: false,
+            dedupKey: null,
+            scope: { level: 'full', web: true },
+            sessionId: null,
+            status: 'failed',
+            summary: null,
+            error: 'initialize timed out',
+            createdAt: clock - 10_000,
+            updatedAt: clock - 10_000,
+            startedAt: null,
+            endedAt: clock - 10_000,
+            archivedAt: null,
+          },
+          {
+            id: 'req-fail-yesterday',
+            botId: bot.id,
+            source: { kind: 'main' },
+            title: 'Stale failure from yesterday',
+            prompt: 'Old task',
+            targetHostId: null,
+            targetHostName: 'This Computer',
+            targetPlatform: 'darwin',
+            projectPath: projectDir,
+            projectName: 'repo',
+            agentId: 'codex',
+            model: null,
+            branch: null,
+            worktree: false,
+            dedupKey: null,
+            scope: { level: 'full', web: true },
+            sessionId: null,
+            status: 'failed',
+            summary: null,
+            error: 'quota reached',
+            createdAt: yesterday,
+            updatedAt: yesterday,
+            startedAt: null,
+            endedAt: yesterday,
+            archivedAt: null,
+          },
+        ],
+      }),
+    )
+    manager = makeManager()
+    await manager.load()
+
+    // Only today's unarchived failure counts toward needsYouCount; yesterday's does not stick.
+    const before = await manager.get(bot.id)
+    expect(before.needsYouCount).toBe(1)
+
+    const archived = await manager.archiveRequest('req-fail-today')
+    expect(archived.archivedAt).toEqual(expect.any(Number))
+
+    const after = await manager.get(bot.id)
+    expect(after.needsYouCount).toBe(0)
+    expect(after.status).toBe('idle')
+  })
 })

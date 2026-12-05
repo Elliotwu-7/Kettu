@@ -4030,6 +4030,9 @@ export function createValidators(platform: Platform): Validators {
     },
     'bots.moveIn': (params) => botMoveBundle(params),
     'bots.archiveDone': (params) => ({ botId: string(fields(params), 'botId', ID_CHARS) }),
+    'bots.archiveRequest': (params) => ({
+      requestId: string(fields(params), 'requestId', ID_CHARS),
+    }),
     'bots.answerChange': (params) => {
       const o = fields(params)
       if (o.decision !== 'confirm' && o.decision !== 'decline') {

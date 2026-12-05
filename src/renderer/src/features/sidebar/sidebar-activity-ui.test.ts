@@ -505,6 +505,7 @@ describe('Activity Recently completed section and unread dot (#3448)', () => {
       projects: [fakeProject('/work/kettu', 'Kettu'), fakeProject('/work/docs', 'Docs')],
       loaded: true,
     })
+    const now = Date.now()
     useSessionsStore.setState({
       byId: {
         run: fakeSession('run', {
@@ -512,21 +513,21 @@ describe('Activity Recently completed section and unread dot (#3448)', () => {
           projectPath: '/work/kettu',
           status: 'running',
           phase: 'writing',
-          updatedAt: 300,
+          updatedAt: now - 700,
         }),
         done: fakeSession('done', {
           title: 'Completed background task',
           projectPath: '/work/docs',
           status: 'ready',
           attention: 'unread',
-          updatedAt: 400,
+          updatedAt: now - 600,
         }),
         read: fakeSession('read', {
           title: 'Already read task',
           projectPath: '/work/docs',
           status: 'ready',
           attention: 'none',
-          updatedAt: 900,
+          updatedAt: now - 100,
         }),
       },
       loaded: true,

@@ -551,6 +551,18 @@ export class OpenCodeConnection implements AgentConnection {
     return this.sessions.has(sessionId)
   }
 
+  /** Drops cached folder offers so the next session or options read queries OpenCode again. */
+  invalidateOffers(cwd?: string): void {
+    if (cwd === undefined) {
+      this.globalOfferGeneration++
+      this.offers.clear()
+      return
+    }
+    const key = this.folderKey(cwd)
+    this.offerGenerations.set(key, (this.offerGenerations.get(key) ?? 0) + 1)
+    this.offers.delete(key)
+  }
+
   get hiddenSessions(): boolean {
     return true
   }
@@ -1313,9 +1325,10 @@ export class OpenCodeConnection implements AgentConnection {
     }
   }
 
-  unregister(sessionId: string, target?: SessionTarget): void {
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
+    if (options?.unload) return
     this.dropPending(sessionId)
     this.closedSession(sessionId)
   }

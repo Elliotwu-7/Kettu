@@ -38,13 +38,6 @@ const BRANCH_INSTRUCTION =
   "whatever the message's language, such as fix-rss-feed-timezones. Answer with only a JSON " +
   'object that maps each id to its branch name.'
 
-const CONVERSATION_TITLE_INSTRUCTION =
-  'Summarize the conversation below into one short plain-text title (<=16 Chinese chars or <=6 ' +
-  'English words) in its primary language. No emoji, symbols, quotes, or trailing punctuation. ' +
-  'Output ONLY JSON: {"0":"<title>"}.'
-
-const CONVERSATION_EXCERPT_CHARS = 700
-
 const NON_LATIN_LANGUAGES: ReadonlySet<string> = new Set([
   'zh',
   'ja',
@@ -401,7 +394,7 @@ export function titleMessageText(message: readonly UserContent[]): string {
  * Rejects when the agent cannot open one that leaves no trace, fails, takes longer than the
  * timeout or answers with no title.
  */
-export async function writeSessionTitle(
+export function writeSessionTitle(
   runtime: HiddenRuntime,
   request: SessionTitleRequest,
 ): Promise<string> {
@@ -482,79 +475,6 @@ async function writeOneText(
   const title = titles.find((entry) => entry.pos === 0)?.title
   if (!title) throw new Error(`its reply held no ${what}`)
   return title
-}
-
-const EMOJI_RE = /(?:\p{Extended_Pictographic}|\p{Emoji_Presentation}|[\u{FE0E}\u{FE0F}\u{200D}])/gu
-
-/** Strips emojis, wrapping quotes/backticks, and redundant whitespace from an AI-generated title. */
-export function sanitizeGeneratedTitle(raw: string): string {
-  let out = raw.replace(EMOJI_RE, '').replace(/\s+/g, ' ').trim()
-  out = out.replace(/^[`"'\u201c\u2018\u300c\u300e]+|[`"'\u201d\u2019\u300d\u300f]+$/g, '').trim()
-  return Array.from(out).slice(0, 60).join('')
-}
-
-/**
- * Builds a concise conversation excerpt from thread entries (first + latest user turns and brief
- * assistant responses) suitable for generating an accurate AI session title.
- */
-export function buildConversationTitleExcerpt(
-  entries: readonly ThreadEntry[],
-  fallbackTitle: string | null = null,
-): string {
-  const userLines: string[] = []
-  const assistantLines: string[] = []
-  for (const entry of entries) {
-    if (entry.kind === 'user') {
-      const text = titleMessageText(entry.content).replace(/\s+/g, ' ').trim()
-      if (text) userLines.push(Array.from(text).slice(0, 200).join(''))
-    } else if (entry.kind === 'agent') {
-      const text = entry.markdown.replace(/\s+/g, ' ').trim()
-      if (text) assistantLines.push(Array.from(text).slice(0, 120).join(''))
-    }
-  }
-  const pickedUsers: string[] = []
-  if (userLines.length <= 3) {
-    pickedUsers.push(...userLines)
-  } else {
-    pickedUsers.push(...userLines.slice(0, 2), userLines.at(-1)!)
-  }
-  const parts: string[] = pickedUsers.map((line) => `User: ${line}`)
-  const lastAssistant = assistantLines.at(-1)
-  if (lastAssistant) parts.push(`Assistant: ${lastAssistant}`)
-  if (parts.length === 0 && fallbackTitle?.trim()) {
-    parts.push(`Topic: ${fallbackTitle.trim()}`)
-  }
-  return Array.from(parts.join('\n')).slice(0, CONVERSATION_EXCERPT_CHARS).join('')
-}
-
-/**
- * Asks a lightweight model in a hidden session to generate a concise title for a conversation
- * excerpt when the user triggers AI rename.
- */
-export async function writeConversationTitle(
-  runtime: HiddenRuntime,
-  request: {
-    dir: string
-    model: ModelPick
-    excerpt: string
-    log(message: string): void
-    timeoutMs?: number
-  },
-): Promise<string> {
-  const titles = await writeTitles(runtime, {
-    dir: request.dir,
-    model: request.model,
-    messages: [{ pos: 0, text: request.excerpt }],
-    cut: TITLE_PROMPT_CHARS,
-    name: 'the AI rename title',
-    instruction: CONVERSATION_TITLE_INSTRUCTION,
-    log: request.log,
-    ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
-  })
-  const raw = titles.find((entry) => entry.pos === 0)?.title
-  const cleaned = raw ? sanitizeGeneratedTitle(raw) : ''
-  if (!cleaned) throw new Error('its reply held no title')
-  return cleaned
 }
 
 /**

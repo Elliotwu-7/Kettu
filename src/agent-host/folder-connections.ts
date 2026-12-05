@@ -52,7 +52,7 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   readContext?: Optional<'readContext'>
   readContextEstimates?: Optional<'readContextEstimates'>
   protected readonly held: C
-  private open: C | null = null
+  protected open: C | null = null
   private opening: Promise<C> | null = null
   private appVersion = ''
   /** Which connection runs each session the host opened through this one. */
@@ -255,10 +255,10 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     this.open?.register(sessionId, target)
   }
 
-  unregister(sessionId: string, target?: SessionTarget): void {
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void {
     if (!target || this.targets.get(sessionId) === target) this.targets.delete(sessionId)
-    this.held.unregister(sessionId, target)
-    this.open?.unregister(sessionId, target)
+    this.held.unregister(sessionId, target, options)
+    this.open?.unregister(sessionId, target, options)
   }
 
   reopen(sessionId: string): void {

@@ -88,12 +88,14 @@ import type { ArtifactPosition } from './artifact-positions'
 import type { PreviewStyle } from './artifact-runtime/page-messages'
 import type { ArtifactExportFormat, ArtifactTypeInfo } from './artifact-types'
 import type { SheetResults } from './artifact-sheet'
+import type { BotDeliveryAction } from './bot-delivery'
 import type {
   BotAvatarMimeType,
-  BotChannelBinding,
+  BotChannelBindingPatch,
   BotChannelConfig,
   BotChannelView,
   BotChanges,
+  BotChatStart,
   BotCheckFolderResult,
   BotDraft,
   BotGrantLevel,
@@ -104,9 +106,15 @@ import type {
   BotPairingCode,
   BotRequest,
   BotSessionRef,
+  BotSshGrantLevel,
   BotTargetAccessDecision,
   BotView,
   BotWebhookInput,
+  BotWorkDeliveryAnswer,
+  BotWorkDeliveryOp,
+  BotMemoryProposal,
+  BotSpaceList,
+  BotWorkspaceEntry,
   BotWorkspaceFileContent,
   BotWorkspaceList,
 } from './bots'
@@ -281,6 +289,7 @@ import type {
 import type { ClockRequest, UsageScope, UsageStatus, UsageSummary, UsageTotal } from './usage'
 import type {
   AgentId,
+  BotSshAccessDecision,
   HarnessId,
   Attachment,
   ConfigOption,
@@ -885,6 +894,8 @@ export interface AgentOptions {
   agentId: AgentId
   config: ConfigOption[] // from the agent's last `session/new`, at the agent's own values
   levels: Record<string, ConfigOption> // the `thought_level` option each model offered, by model
+  /** 已观测到不提供 `thought_level` 的模型值列表，避免回退显示默认模型的思考等级。 */
+  noLevels?: string[]
   remembered: Record<string, string | boolean> // the user's last values, by option id
   // The agent's own values in each folder, by `pathKey`, as its last `session/new` there gave them.
   defaults?: Record<string, Record<string, string | boolean>>
@@ -1290,22 +1301,25 @@ export interface SessionSummary {
   phase?: TurnPhase['phase'] | null
   // How its last turn ended; null while a turn runs and before any ended; absent from older hosts
   lastTurn?: LastTurn | null
-  // What runs on after its turn ended; null while a turn runs or nothing does; absent from older
-  // hosts
+  // Background work currently running for this session (between turns and during active turns);
+  // null when nothing runs in the background; absent from older hosts
   stillRunning?: StillRunning | null
   // Set on a Bot's session between turns while sub-sessions it started, its subagents or reports
   // owed to it still run, so its work is not done yet; absent otherwise and from older hosts
   workPending?: true
+  // When a Bot's work session for another computer last reported its change ready to deliver,
+  // which that computer then reads; absent otherwise and from older hosts
+  botDeliveryAt?: number
   // Set when an actively running turn was interrupted by a restart, update, or crash; absent when
   // cleared or on older hosts
   interrupted?: SessionInterrupted | null
 }
 
 /**
- * What a session's agent still runs between turns, by its own reports: the background tasks the
- * session board lists and the subagents at work. Agents that list no tasks count subagents alone,
- * or mark `unnamed` when waiting on background work without listed commands or sub-agents (such
- * as scheduled timers).
+ * What a session's agent currently runs in the background, by its own reports: the background
+ * tasks the session board lists and the subagents at work. Agents that list no tasks count
+ * subagents alone, or mark `unnamed` when idle-waiting on background work without listed commands
+ * or sub-agents (such as scheduled timers).
  */
 export interface StillRunning {
   commands: number
@@ -2004,6 +2018,8 @@ export interface HostContract {
       permissionMode?: WorkflowPermissionMode | null
       // Optional Bot ownership metadata for remote Bot work sessions (`origin: 'bot_work'`).
       bot?: BotSessionRef
+      // What a remote Bot work session is told about delivering its change, as its home would.
+      botContext?: string
       // Set false to skip adding the folder to the main sidebar project list (used by Bot extra folders).
       registerProject?: boolean
       // 跨主机创建会话时的来源标注（携带源主机与源会话标题）。
@@ -2037,11 +2053,20 @@ export interface HostContract {
   // Bots: persistent coordinators, external channels, and dispatch ledger.
   'bots.list': { params: void; result: BotList }
   'bots.get': { params: { botId: string }; result: BotView }
-  /** Reports which Bot workbench this port currently shows (null when viewing another page). */
-  'bots.show': { params: { botId: string | null }; result: void }
+  /**
+   * Reports which Bot workbench this port currently shows (null when viewing another page), and
+   * which of its chats by session ID (the main chat when absent).
+   */
+  'bots.show': { params: { botId: string | null; chatSessionId?: string | null }; result: void }
   'bots.create': { params: BotDraft; result: BotView }
   'bots.update': { params: { botId: string; changes: BotChanges }; result: BotView }
+  /**
+   * Deletes a Bot with its chats, memory, space, entries and work record. The work sessions it ran
+   * in projects stay as the user's own unless `keepSessions` is false; work in its space goes too.
+   */
   'bots.delete': { params: { botId: string; keepSessions?: boolean }; result: void }
+  /** A zip of the Bot's definition, ROLE.md, chats, memory and space, for keeping before a delete. */
+  'bots.export': { params: { botId: string }; result: { fileName: string; bytes: ArrayBuffer } }
   'bots.setPaused': { params: { botId: string; paused: boolean }; result: BotView }
   'bots.sendMain': {
     params: {
@@ -2054,6 +2079,27 @@ export interface HostContract {
     result: { sessionId: string; bot: BotView }
   }
   'bots.resetMain': { params: { botId: string }; result: BotView }
+  /** Opens a new chat beside the main one, or the empty one already open. */
+  'bots.newChat': { params: { botId: string }; result: { chatId: string; bot: BotView } }
+  /** Sends the user's message into one of a Bot's chats; the first one can pick its agent. */
+  'bots.sendChat': {
+    params: {
+      botId: string
+      chatId: string
+      text: string
+      content?: UserContent[]
+      start?: BotChatStart
+    }
+    result: { sessionId: string; bot: BotView }
+  }
+  /** Archives a chat other than the main one; the work it handed out reports to the main chat. */
+  'bots.archiveChat': { params: { botId: string; chatId: string }; result: BotView }
+  'bots.restoreChat': { params: { botId: string; chatId: string }; result: BotView }
+  /** Sets one chat's level; the Bot's default for new chats stays as it is. */
+  'bots.setChatLevel': {
+    params: { botId: string; chatId: string; level: BotGrantLevel }
+    result: BotView
+  }
   'bots.dispatch': {
     params: {
       botId: string
@@ -2071,8 +2117,14 @@ export interface HostContract {
   }
   'bots.retryPending': { params: { requestId: string }; result: BotRequest }
   'bots.cancelRequest': { params: { requestId: string }; result: BotRequest }
+  /** The user's answer on a delivery card. */
+  'bots.deliveryAction': {
+    params: { requestId: string; action: BotDeliveryAction }
+    result: BotRequest
+  }
   // Moves work waiting for its computer to another computer, null for this one.
   'bots.moveRequest': { params: { requestId: string; hostId: string | null }; result: BotRequest }
+  'bots.moveToFront': { params: { requestId: string }; result: BotRequest }
   // Moves a Bot whose work has finished to another home computer.
   'bots.moveHome': { params: { botId: string; hostId: string }; result: void }
   // From the computer a Bot moves away from: takes the Bot in here.
@@ -2130,20 +2182,59 @@ export interface HostContract {
     params: { channelKey: string; config: Partial<BotChannelConfig> }
     result: BotChannelView
   }
-  /** Updates a single Bot's binding (enabled, replyMode, scope) for an installed channel plugin. */
+  /**
+   * Updates a single Bot's entry on an installed channel plugin: on or off, how group replies go
+   * back, its ceiling, scope, the agent its new chats start on and its project.
+   */
   'bots.channelBind': {
-    params: { botId: string; channelKey: string; binding: Partial<BotChannelBinding> }
+    params: { botId: string; channelKey: string; binding: BotChannelBindingPatch }
     result: BotView
   }
-  /** Runs the channel plugin's `botChannel.test` hook to verify its configured credentials. */
-  'bots.channelTest': {
-    params: { channelKey: string }
-    result: { ok: boolean; label?: string; error?: string }
+  /** Joins, or declines, a group the Bot's own bot was mentioned in; joining takes that mention. */
+  'bots.channelGroupAnswer': {
+    params: { botId: string; channelKey: string; chatId: string; join: boolean }
+    result: { ok: true }
   }
-  /** Generates a 6-digit `/pair <code>` token shared across all Bots using this channel plugin. */
+  /** Takes a group off an entry's list; a later mention there asks the owner again. */
+  'bots.channelGroupRemove': {
+    params: { botId: string; channelKey: string; chatId: string }
+    result: { ok: true }
+  }
+  /** Sends a group reply kept for the owner, with the owner's copy when given, or keeps it in Kettu. */
+  'bots.channelReplyAnswer': {
+    params: { botId: string; replyId: string; action: 'send' | 'keep'; text?: string }
+    result: BotView
+  }
+  /**
+   * Runs the channel plugin's `botChannel.test` hook: on that Bot's own connection when `botId` is
+   * given, else on a shared app's settings.
+   */
+  'bots.channelTest': {
+    params: { channelKey: string; botId?: string }
+    result: { ok: boolean; label?: string; error?: string; conflict?: boolean }
+  }
+  /** Makes a 6-digit `/pair <code>` code for that Bot's own connection, or for a shared app. */
   'bots.channelPairStart': {
-    params: { channelKey: string }
+    params: { channelKey: string; botId?: string }
     result: BotPairingCode
+  }
+  /**
+   * Connects a Bot's own bot or app to a chat channel with its credentials, which go to the key
+   * store; credentials left out keep what is kept. Refused for a bot another Bot uses.
+   */
+  'bots.channelConnect': {
+    params: { botId: string; channelKey: string; credentials: Record<string, string> }
+    result: BotView
+  }
+  /** Disconnects a Bot's own bot or app and forgets its credentials. */
+  'bots.channelDisconnect': {
+    params: { botId: string; channelKey: string }
+    result: BotView
+  }
+  /** Unbinds an owner account from a Bot's own connection. */
+  'bots.channelOwnerUnbind': {
+    params: { botId: string; channelKey: string; ownerId: string }
+    result: { ok: true }
   }
   /** Adds a webhook entry; the result holds its secret, which nothing shows again. */
   'bots.webhookCreate': {
@@ -2182,6 +2273,20 @@ export interface HostContract {
   'bots.workspaceReveal': {
     params: { botId: string; path?: string }
     result: { ok: boolean }
+  }
+  /** The three parts of a Bot's space: notes, what the user sent and temporary files. */
+  'bots.spaceList': { params: { botId: string }; result: BotSpaceList }
+  /** Hands a file the user dropped into the Bot's space, kept with what the user sent. */
+  'bots.spaceAdd': {
+    params: { botId: string; name: string; bytes: ArrayBuffer }
+    result: BotWorkspaceEntry
+  }
+  /** Bot memories outside sessions proposed, waiting for the user's answer. */
+  'bots.memoryProposals': { params: { botId: string }; result: BotMemoryProposal[] }
+  /** Answers a proposed Bot memory from the Bot's panel, as its card in the thread would. */
+  'bots.answerMemoryProposal': {
+    params: { botId: string; sessionId: string; entryId: string; decision: MemoryDecision }
+    result: void
   }
   // Kettu's plugins: packages in the Agent Plugins format, installed on the host. See plugins.
   'plugins.list': { params: void; result: { plugins: InstalledKettuPlugin[] } }
@@ -2768,6 +2873,16 @@ export interface HostContract {
     params: { sessionId: string }
     result: { session: SessionSummary }
   }
+  /** Permanently deletes a local Bot work session without bypassing user read-only guards for regular callers. */
+  'sessions.deleteBotWork': {
+    params: { sessionId: string }
+    result: void
+  }
+  /** The delivery of a Bot work session another computer started: read, answered or cleaned up there. */
+  'sessions.botWorkDelivery': {
+    params: { sessionId: string } & BotWorkDeliveryOp
+    result: BotWorkDeliveryAnswer
+  }
   // 主机侧统一手动跨机委派入口（收编原前端 localStorage 跨机委派逻辑）。
   'sessions.dispatchRemote': {
     params: RemoteDispatchParams
@@ -2832,7 +2947,6 @@ export interface HostContract {
   }
   // title null: back to the agent's title.
   'sessions.rename': { params: { sessionId: string; title: string | null }; result: void }
-  'sessions.generateTitle': { params: { sessionId: string }; result: { title: string } }
   // Regenerates the session's title with the configured lightweight model from its conversation
   // context in `language` (or the host's UI language when omitted), overriding any previous title.
   'sessions.regenerateTitle': {
@@ -3433,6 +3547,17 @@ export interface HostContract {
     }
     result: void
   }
+  // The user's answer to a Bot's ask for an SSH server: Deny, Just this once or Add to grants.
+  'sessions.answerBotSshAccess': {
+    params: {
+      sessionId: string
+      entryId: string
+      decision: BotSshAccessDecision
+      /** Read-only instead of the exec the card asked for; the card's level when absent. */
+      level?: BotSshGrantLevel
+    }
+    result: void
+  }
   // Takes an agent's project memory write back, while the entry is as that write left it.
   'sessions.undoMemory': {
     params: { sessionId: string; entryId: string }
@@ -3769,6 +3894,8 @@ export const HOST_METHODS = [
   'sessions.toolRename',
   'sessions.toolRespondPermission',
   'sessions.copyBotWork',
+  'sessions.deleteBotWork',
+  'sessions.botWorkDelivery',
   'sessions.dispatchRemote',
   'sessions.context',
   'sessions.contextEstimates',
@@ -3787,7 +3914,6 @@ export const HOST_METHODS = [
   'sessions.mcpServers',
   'sessions.mcpServer',
   'sessions.rename',
-  'sessions.generateTitle',
   'sessions.regenerateTitle',
   'sessions.close',
   'sessions.pin',
@@ -3814,13 +3940,21 @@ export const HOST_METHODS = [
   'bots.create',
   'bots.update',
   'bots.delete',
+  'bots.export',
   'bots.setPaused',
   'bots.sendMain',
   'bots.resetMain',
+  'bots.newChat',
+  'bots.sendChat',
+  'bots.archiveChat',
+  'bots.restoreChat',
+  'bots.setChatLevel',
   'bots.dispatch',
   'bots.retryPending',
   'bots.cancelRequest',
+  'bots.deliveryAction',
   'bots.moveRequest',
+  'bots.moveToFront',
   'bots.moveHome',
   'bots.moveIn',
   'bots.archiveDone',
@@ -3838,6 +3972,12 @@ export const HOST_METHODS = [
   'bots.channelBind',
   'bots.channelTest',
   'bots.channelPairStart',
+  'bots.channelConnect',
+  'bots.channelDisconnect',
+  'bots.channelOwnerUnbind',
+  'bots.channelGroupAnswer',
+  'bots.channelGroupRemove',
+  'bots.channelReplyAnswer',
   'bots.webhookCreate',
   'bots.webhookUpdate',
   'bots.webhookRotate',
@@ -3846,6 +3986,10 @@ export const HOST_METHODS = [
   'bots.workspaceRead',
   'bots.workspaceClean',
   'bots.workspaceReveal',
+  'bots.spaceList',
+  'bots.spaceAdd',
+  'bots.memoryProposals',
+  'bots.answerMemoryProposal',
   'plugins.list',
   'plugins.inspect',
   'plugins.install',
@@ -4039,6 +4183,7 @@ export const HOST_METHODS = [
   'sessions.answerReport',
   'sessions.answerMemory',
   'sessions.answerBotTargetAccess',
+  'sessions.answerBotSshAccess',
   'sessions.undoMemory',
   'memory.overview',
   'memory.list',
@@ -4165,6 +4310,7 @@ export type HostEvent =
   | { type: 'bot.changed'; bot: BotView } // Bot definition, role, channels or aggregate status changed
   | { type: 'bot.removed'; botId: string }
   | { type: 'bot.request'; request: BotRequest } // Dispatched work or offline pending item updated
+  | { type: 'bot.memoryProposals'; botId: string; proposals: BotMemoryProposal[] } // Bot memories waiting for the user
   | { type: 'bot.channelsChanged'; channels: BotChannelView[] } // Plugin Bot channel states or config changed
   | { type: 'bot.targetsChanged' } // This computer's target metadata (such as its display name) changed
   // To the port of the desktop app that sent the turn: a call for its main to run on the session's

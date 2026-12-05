@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Alert02Icon,
   GitBranchIcon,
@@ -112,7 +112,7 @@ import { draftMentions } from './composer/plugin-mentions'
 import { mentionSurfacesOf } from './composer/mention-surfaces'
 import {
   hasMessage,
-  NEW_SESSION_DRAFT,
+  newSessionDraftId,
   readDraft,
   readDraftArtifacts,
   readDraftAttachments,
@@ -234,16 +234,37 @@ export function NewSessionView({
     return !!status && canStart(status)
   })
   const agentId = installed ? chosenId : null
+  const draftKey = newSessionDraftId({
+    projectPath: startPath,
+    noProject: noProject || !!parent?.scratch,
+    hostId,
+    parentId,
+  })
   // From the kept draft, so a draft left on an earlier visit hides Pick up from the start.
-  const [holdsMessage, setHoldsMessage] = useState(() =>
-    hasMessage(
-      readDraft(NEW_SESSION_DRAFT),
-      readDraftAttachments(NEW_SESSION_DRAFT),
-      readDraftArtifacts(NEW_SESSION_DRAFT),
-    ),
+  const [holdsMessageState, setHoldsMessageState] = useState<{ key: string; holds: boolean }>(
+    () => ({
+      key: draftKey,
+      holds: hasMessage(
+        readDraft(draftKey),
+        readDraftAttachments(draftKey),
+        readDraftArtifacts(draftKey),
+      ),
+    }),
+  )
+  const holdsMessage =
+    holdsMessageState.key === draftKey
+      ? holdsMessageState.holds
+      : hasMessage(
+          readDraft(draftKey),
+          readDraftAttachments(draftKey),
+          readDraftArtifacts(draftKey),
+        )
+  const handleInput = useCallback(
+    (holds: boolean) => setHoldsMessageState({ key: draftKey, holds }),
+    [draftKey],
   )
 
-  const drop = useFileDrop(NEW_SESSION_DRAFT, false)
+  const drop = useFileDrop(draftKey, false)
   const cornered = usePane()?.cornered
 
   useEffect(() => {
@@ -287,6 +308,8 @@ export function NewSessionView({
           <StartStyles />
           <WelcomeHeading />
           <DraftComposer
+            key={draftKey}
+            draftKey={draftKey}
             paneId={paneId}
             agentId={agentId}
             hostId={hostId}
@@ -294,7 +317,7 @@ export function NewSessionView({
             folder={folder}
             noProject={noProject}
             parent={parent}
-            onInput={setHoldsMessage}
+            onInput={handleInput}
           >
             {!inWorkflowMode && <StartList hidden={holdsMessage} />}
           </DraftComposer>
@@ -341,6 +364,7 @@ function WelcomeHeading() {
 const NO_COMMANDS: SlashCommand[] = []
 
 function DraftComposer({
+  draftKey,
   paneId,
   agentId,
   hostId,
@@ -351,6 +375,7 @@ function DraftComposer({
   onInput,
   children,
 }: {
+  draftKey: string
   paneId: string | null
   agentId: AgentId | null
   /** The other host the session will be on, null for this computer. */
@@ -404,7 +429,7 @@ function DraftComposer({
   const sending = useRef(false)
   const [submitting, setSubmitting] = useState(false)
   const box = usePromptBox({
-    draft: NEW_SESSION_DRAFT,
+    draft: draftKey,
     sessionId: null,
     projectPath,
     noProject: inScratch,
@@ -414,8 +439,8 @@ function DraftComposer({
   })
   const { attachments, artifacts, editor } = box
   useEffect(() => {
-    keepHostArtifactAttachments(NEW_SESSION_DRAFT, hostId)
-  }, [hostId])
+    keepHostArtifactAttachments(draftKey, hostId)
+  }, [draftKey, hostId])
   const ready = inScratch || (!!project && !folderMissing)
   // Read as values, so typing renders New session only when one of them changes.
   const heldBy = useBoxText(box, (text) => attachmentsBlock(attachments, text)?.message ?? null)
@@ -745,10 +770,9 @@ function DraftComposer({
           type: 'ref' as const,
           ref,
         })),
-        ...pluginRefs(
-          rawText,
-          mentionResolver([], null, NO_SURFACES, draftMentions(NEW_SESSION_DRAFT)),
-        ).map((ref) => ({ type: 'ref' as const, ref: { kind: 'plugin' as const, ...ref } })),
+        ...pluginRefs(rawText, mentionResolver([], null, NO_SURFACES, draftMentions(draftKey))).map(
+          (ref) => ({ type: 'ref' as const, ref: { kind: 'plugin' as const, ...ref } }),
+        ),
       ]
       // A worktree chosen before the project's status is read is still a worktree.
       const resolvedBaseStatus =
@@ -783,6 +807,7 @@ function DraftComposer({
         role?.ref ?? null,
         hostId,
         paneId,
+        { draft: draftKey, text: baseText },
       )
     } finally {
       sending.current = false
@@ -982,7 +1007,7 @@ function DraftComposer({
       <div
         className="ui-as-start__composer kettu-composer"
         data-composer=""
-        data-composer-session={NEW_SESSION_DRAFT}
+        data-composer-session={draftKey}
         data-variant="new"
       >
         <ChatComposer

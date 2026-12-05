@@ -6,7 +6,9 @@ import {
   draftedSessions,
   flushDraft,
   getDraftedSessionIds,
+  isNewSessionDraft,
   NEW_SESSION_DRAFT,
+  newSessionDraftId,
   parseDraft,
   readDraft,
   readDraftArtifacts,
@@ -47,7 +49,7 @@ const comment = (id: string, entryId = 'e1'): DraftComment => ({
 
 beforeEach(() => {
   store.clear()
-  for (const id of ['s1', 's2', botDraftId('bot-1')]) clearDraft(id)
+  for (const id of draftIds()) clearDraft(id)
 })
 
 describe('a draft with comments', () => {
@@ -203,10 +205,14 @@ describe('a Bot empty composer draft (#3221)', () => {
 
 describe('reactive drafted session tracking', () => {
   it('notifies subscribers only on empty <-> non-empty transitions and ignores non-session drafts', () => {
+    clearDraft('s1')
+    clearDraft('s2')
+    const scopedNewDraft = newSessionDraftId({ projectPath: '/work/demo' })
     const listener = vi.fn()
     const unsubscribe = subscribeDraftSessions(listener)
     try {
       writeDraft(NEW_SESSION_DRAFT, 'new session text')
+      writeDraft(scopedNewDraft, 'scoped new session text')
       writeDraft(botDraftId('bot-1'), 'bot text')
       expect(listener).not.toHaveBeenCalled()
 
@@ -234,6 +240,7 @@ describe('reactive drafted session tracking', () => {
     } finally {
       unsubscribe()
       clearDraft(NEW_SESSION_DRAFT)
+      clearDraft(scopedNewDraft)
       clearDraft(botDraftId('bot-1'))
       clearDraft('s1')
       clearDraft('s2')
@@ -306,5 +313,40 @@ describe('a draft with inline quotes (#3558)', () => {
 
     expect(store.has('draft:s1')).toBe(false)
     expect(readDraftQuotes('s1')).toEqual([])
+  })
+})
+
+describe('scoped New session drafts (#3962)', () => {
+  it('isolates drafts per project, scratch host, and sub-session while excluding them from draftedSessions', () => {
+    const projA = newSessionDraftId({ projectPath: '/work/project-a' })
+    const projB = newSessionDraftId({ projectPath: '/work/project-b' })
+    const scratchLocal = newSessionDraftId({ noProject: true, hostId: null })
+    const scratchRemote = newSessionDraftId({ noProject: true, hostId: 'host-b' })
+    const sub = newSessionDraftId({ projectPath: '/work/project-a', parentId: 'parent-1' })
+
+    expect(new Set([projA, projB, scratchLocal, scratchRemote, sub]).size).toBe(5)
+    expect(newSessionDraftId()).toBe(NEW_SESSION_DRAFT)
+    expect(newSessionDraftId({ projectPath: null, noProject: false })).toBe(NEW_SESSION_DRAFT)
+
+    for (const id of [NEW_SESSION_DRAFT, projA, projB, scratchLocal, scratchRemote, sub]) {
+      expect(isNewSessionDraft(id)).toBe(true)
+    }
+    expect(isNewSessionDraft('s1')).toBe(false)
+    expect(isNewSessionDraft(botDraftId('bot-1'))).toBe(false)
+
+    writeDraft(projA, 'Project A prompt')
+    writeDraft(projB, 'Project B draft')
+    writeDraft('s1', 'Regular session draft')
+    flushDraft(projA)
+    flushDraft(projB)
+    flushDraft('s1')
+
+    expect(readDraft(projA)).toBe('Project A prompt')
+    expect(readDraft(projB)).toBe('Project B draft')
+    expect(draftedSessions()).toEqual(['s1'])
+
+    clearDraft(projA)
+    expect(readDraft(projA)).toBe('')
+    expect(readDraft(projB)).toBe('Project B draft')
   })
 })

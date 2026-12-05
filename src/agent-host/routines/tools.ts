@@ -9,6 +9,7 @@ import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type { AgentOptions, AgentStatus, RoutineList } from '@shared/agent-host'
 import { harnessOf, type AgentId, type HarnessId } from '@shared/agents'
 import { CONTROL_WAIT_MS } from '@shared/control'
+import { modelHasNoLevels } from '@shared/effort'
 import {
   isWorkflowPermissionMode,
   WORKFLOW_PERMISSION_MODES,
@@ -293,6 +294,8 @@ export interface RoutineToolsDeps {
   agents(): readonly AgentStatus[]
   /** The agent's cached options, which list its models and efforts; null before a read. */
   agentOptions(agentId: AgentId): AgentOptions | null
+  /** Whether the agent's cached options are stale due to an external config change. */
+  optionsStale?(agentId: AgentId): Promise<boolean>
   /** Reads the agent's options in a hidden session, as New session does for a new agent. */
   readOptions(agentId: AgentId): Promise<void>
   sessionAgent(sessionId: string): AgentId | null
@@ -732,15 +735,18 @@ export class RoutineTools {
   /** The agent's options, read first when Kettu has none and a model or effort is asked for. */
   private async optionsOf(agentId: AgentId, pick: StartPick): Promise<AgentOptions | null> {
     const cached = this.deps.agentOptions(agentId)
-    if (cached || (pick.model === undefined && pick.effort === undefined)) return cached
+    if (pick.model === undefined && pick.effort === undefined) return cached
+    if (cached && !((await this.deps.optionsStale?.(agentId)) ?? false)) return cached
     const name = this.agentName(agentId)
     try {
       await this.deps.readOptions(agentId)
     } catch (error) {
-      throw new Refusal(
-        `Kettu could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
-          'Leave model and effort out, or try again.',
-      )
+      if (!cached) {
+        throw new Refusal(
+          `Kettu could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
+            'Leave model and effort out, or try again.',
+        )
+      }
     }
     const options = this.deps.agentOptions(agentId)
     if (!options) {
@@ -795,12 +801,15 @@ export class RoutineTools {
     }
     const model = modelOption(cached)
     const modelValue = model ? values.get(model.id) : undefined
-    const level = [
-      ...(typeof modelValue === 'string' && cached?.levels[modelValue]
-        ? [cached.levels[modelValue]]
-        : []),
-      ...(cached?.config.filter((o) => o.category === 'thought_level') ?? []),
-    ].find((o) => values.has(o.id))
+    const level =
+      typeof modelValue === 'string' && modelHasNoLevels(cached?.noLevels, modelValue)
+        ? undefined
+        : [
+            ...(typeof modelValue === 'string' && cached?.levels[modelValue]
+              ? [cached.levels[modelValue]]
+              : []),
+            ...(cached?.config.filter((o) => o.category === 'thought_level') ?? []),
+          ].find((o) => values.has(o.id))
     return { model: named(model), effort: named(level) }
   }
 

@@ -140,6 +140,8 @@ export async function dispatchRemoteBotSession(params: {
       scope: call.scope,
       ...(ownerTier ? { permissionMode: ownerTier } : {}),
       bot: call.bot,
+      // Hosts before it ignore it, and their work just has no delivery card.
+      ...(useWorktree && call.context ? { botContext: call.context } : {}),
       ...(call.extraFolder ? { registerProject: false } : {}),
       ...(Object.keys(options).length > 0 ? { options } : {}),
       ...(useWorktree ? { worktree: { base: 'HEAD' } } : {}),
@@ -289,10 +291,25 @@ export async function checkRemoteBotFolder(params: {
 export type BotStopRemoteCall = Extract<BotRemoteCall, { kind: 'stop_session' }>
 export type BotSendRemoteCall = Extract<BotRemoteCall, { kind: 'send_session' }>
 export type BotArchiveRemoteCall = Extract<BotRemoteCall, { kind: 'archive_session' }>
+export type BotDeleteRemoteCall = Extract<BotRemoteCall, { kind: 'delete_session' }>
+export type BotDetachRemoteCall = Extract<BotRemoteCall, { kind: 'detach_session' }>
 export type BotSessionStateRemoteCall = Extract<BotRemoteCall, { kind: 'session_state' }>
 export type BotReadWorkRequestsRemoteCall = Extract<BotRemoteCall, { kind: 'read_work_requests' }>
 export type BotRespondPermissionRemoteCall = Extract<BotRemoteCall, { kind: 'respond_permission' }>
 export type BotCopyWorkRemoteCall = Extract<BotRemoteCall, { kind: 'copy_work_session' }>
+export type BotWorkDeliveryRemoteCall = Extract<BotRemoteCall, { kind: 'work_delivery' }>
+
+/** Reads, answers or cleans up the delivery of a Bot's work session on another computer. */
+export async function remoteBotWorkDelivery(params: {
+  call: BotWorkDeliveryRemoteCall
+  callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+}): Promise<BotRemoteAnswer> {
+  const { call, callHost } = params
+  const payload: Partial<BotWorkDeliveryRemoteCall> = { ...call }
+  delete payload.kind
+  delete payload.hostId
+  return { ok: true, data: await callHost(call.hostId, 'sessions.botWorkDelivery', payload) }
+}
 
 /** Sends a follow-up message from a Bot to its remote work session, falling back on older hosts. */
 export async function sendRemoteBotSession(params: {
@@ -304,6 +321,7 @@ export async function sendRemoteBotSession(params: {
     await callHost(call.hostId, 'sessions.toolSend', {
       sessionId: call.sessionId,
       text: call.text,
+      ...(call.from ? { from: call.from } : {}),
       now: false,
     })
   } catch (error) {
@@ -334,6 +352,36 @@ export async function archiveRemoteBotSession(params: {
       subSessions: true,
     })
   }
+  return { ok: true, data: null }
+}
+
+/** Permanently deletes a remote Bot work session, falling back to archiving on older hosts. */
+export async function deleteRemoteBotSession(params: {
+  call: BotDeleteRemoteCall
+  callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+}): Promise<BotRemoteAnswer> {
+  const { call, callHost } = params
+  try {
+    await callHost(call.hostId, 'sessions.deleteBotWork', {
+      sessionId: call.sessionId,
+    })
+  } catch (error) {
+    if (!isUnknownRemoteMethod(error)) throw error
+    return archiveRemoteBotSession({
+      call: { kind: 'archive_session', hostId: call.hostId, sessionId: call.sessionId },
+      callHost,
+    })
+  }
+  return { ok: true, data: null }
+}
+
+/** Hands a deleted Bot's work session on another computer to the user there, as their own. */
+export async function detachRemoteBotSession(params: {
+  call: BotDetachRemoteCall
+  callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+}): Promise<BotRemoteAnswer> {
+  const { call, callHost } = params
+  await callHost(call.hostId, 'bots.detachSession', { sessionId: call.sessionId })
   return { ok: true, data: null }
 }
 
@@ -416,6 +464,7 @@ export async function readRemoteBotSessionState(params: {
     permissionCount: summary.permissionCount,
     error: lastTurnError(summary.lastTurn),
     lastTurnEndedAt: summary.lastTurn?.endedAt ?? null,
+    lastTurnReason: summary.lastTurn?.reason ?? null,
     workPending: summary.workPending === true,
     ...(summary.archivedAt !== null ? { archivedAt: summary.archivedAt } : {}),
     ...(summary.interrupted ? { interrupted: summary.interrupted } : {}),

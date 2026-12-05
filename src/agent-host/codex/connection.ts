@@ -99,6 +99,7 @@ import {
 import { estimateMcpServers, estimateSkills } from './context'
 import { CodexRolloutContextTracker, resolveCodexActiveContextTokens } from './context-usage'
 import { configWarningDedupeKey, parseConfigWarningNotification } from './config-warning'
+import { readCodexGeneratedImage } from './generated-image'
 import { childThreads, childTurnEffect, ThreadMapper } from './mapper'
 import {
   errorDetail,
@@ -1201,15 +1202,46 @@ export class CodexConnection implements AgentConnection {
   private async replay(record: ThreadRecord): Promise<string[]> {
     const entries = await this.items(record.id)
     const children: string[] = []
+    const codexHome = this.effectiveCodexHome()
     for (const { item } of entries) {
       for (const child of childThreads(item)) {
         this.learnChild(child, record.id)
         if (!children.includes(child)) children.push(child)
       }
+      const hydrated = await this.hydrateGeneratedImage(record.id, codexHome, item)
       const target = this.targets.get(record.id)
-      if (target) target.apply(record.mapper.replay(item, target.context()))
+      if (target) target.apply(record.mapper.replay(hydrated, target.context()))
     }
     return children
+  }
+
+  /**
+   * Hydrates a replayed `imageGeneration` item that carries only `savedPath` (no inline `result`)
+   * from its thread-scoped folder inside `CODEX_HOME`, keeping the media authorization boundary
+   * untouched.
+   */
+  private async hydrateGeneratedImage(
+    threadId: string,
+    codexHome: string | null,
+    item: ThreadItem,
+  ): Promise<ThreadItem> {
+    if (
+      item.type !== 'imageGeneration' ||
+      item.status !== 'completed' ||
+      item.failure != null ||
+      (typeof item.result === 'string' && item.result.trim() !== '') ||
+      !item.savedPath ||
+      !codexHome
+    ) {
+      return item
+    }
+    const data = await readCodexGeneratedImage({
+      codexHome,
+      threadId,
+      savedPath: item.savedPath,
+      platform: this.launch?.platform ?? process.platform,
+    })
+    return data !== null ? { ...item, result: data } : item
   }
 
   async forkSession(
@@ -1457,9 +1489,10 @@ export class CodexConnection implements AgentConnection {
     void this.publishCommands(sessionId)
   }
 
-  unregister(sessionId: string, target?: SessionTarget): void {
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
+    if (options?.unload) return
     this.pending.delete(sessionId)
     const record = this.threads.get(sessionId)
     if (record) record.commands = null

@@ -1,6 +1,5 @@
-// 统一跨会话与跨主机调度内核（SessionDispatcher）：
-// 驻留在 AgentHost 中，负责已配对主机与项目目标发现、跨主机新建与协同会话（含 Full access）、
-// 持久化跨机派发账本、事件驱动完成/失败回报唤醒，以及收编主机侧手动跨机委派（#2581）。
+// Cross-session and cross-host dispatch in the agent host: finds paired hosts and their projects,
+// starts and messages sessions there, and keeps a persisted ledger that drives completion reports.
 
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
@@ -43,7 +42,7 @@ const MAX_PREVIEW_CHARS = 200
 const MAX_SUMMARY_CHARS = 320
 const MAX_ERROR_CHARS = 320
 
-/** 持久化在主机磁盘上的单条跨机派发追踪记录。 */
+/** One cross-host dispatch in the ledger the host persists. */
 export interface PersistedRemoteDispatch {
   id: string
   kind: 'agent' | 'manual'
@@ -61,7 +60,7 @@ export interface PersistedRemoteDispatch {
   report: boolean
   startedAt: number
   sawActive: boolean
-  /** 发起派发或发送消息前目标会话的上一轮结束时间，用于识别已有会话的新一轮完结。 */
+  /** Target's last turn end before the dispatch, to tell a new turn of an existing session. */
   baseLastTurnAt: number | null
   settled: boolean
   settledAt?: number
@@ -84,15 +83,14 @@ export interface SessionDispatcherDeps {
   localWorkingSessions(): number
   agentOptions?(agentId: AgentId): AgentOptions | null
   roles?(): Promise<KettuRole[]>
-  /** 调用主进程通用跨机桥（Daemon 未配置时可省略，仅本地可用）。 */
+  /** Main's cross-host bridge; absent without a daemon, leaving only the local host. */
   bridge?(call: HostBridgeCall): Promise<HostBridgeAnswer>
-  /** 通知主进程是否需要持续向本机转发远端主机/会话事件。 */
+  /** Tells main whether remote host and session events must keep being forwarded here. */
   onEventsNeeded?(needed: boolean): void
-  /** 读取本机源会话标题。 */
   sessionTitle(sessionId: string): string
-  /** 在本机源会话记录跨机派发 started / report 卡片。 */
+  /** Records a dispatch's started or report card in the local origin session. */
   recordDelegation(params: RemoteDelegationRecordParams): Promise<{ entryId: string }>
-  /** 向本机源会话投递跨主机完成/失败结构化回报，自动唤醒源会话。 */
+  /** Delivers a remote completion or failure report to the local origin session, waking it. */
   deliverRemoteReport(params: {
     originSessionId: string
     targetHostId: string
@@ -103,7 +101,7 @@ export interface SessionDispatcherDeps {
     stopReason: StopReason | null
     round: number
   }): Promise<void>
-  /** 在本机直接创建会话（供手动委派目标为本机跨项目时复用）。 */
+  /** Creates a local session, for a manual delegation to another local project. */
   createLocalSession(params: {
     agentId: AgentId
     projectPath: string | null
@@ -161,14 +159,31 @@ export class SessionDispatcher {
   private readonly now: () => number
   private readonly ledgerFile: string
   private readonly dispatches = new Map<string, PersistedRemoteDispatch>()
-  /** 短时缓存刚刚到达的远端摘要，消除 create/send RPC 返回晚于首批 session_update 事件的竞态。 */
+  /** Short-lived cache of recent remote summaries to avoid create/send vs session_update races. */
   private readonly recentSummaries = new Map<string, { summary: SessionSummary; at: number }>()
+  /** In-flight `stopRemoteSession` guards keyed by `${originSessionId ?? '*'}\0${hostId}\0${sessionId}`. */
+  private readonly stoppingRemote = new Map<string, number>()
   private loaded = false
   private eventsNeeded = false
   private saveChain: Promise<void> = Promise.resolve()
 
   private summaryCacheKey(hostId: string, sessionId: string): string {
     return `${hostId}\0${sessionId}`
+  }
+
+  private stoppingRemoteKey(
+    originSessionId: string | null,
+    hostId: string,
+    sessionId: string,
+  ): string {
+    return `${originSessionId ?? '*'}\0${hostId}\0${sessionId}`
+  }
+
+  private isStoppingRemote(originSessionId: string, hostId: string, sessionId: string): boolean {
+    return (
+      (this.stoppingRemote.get(this.stoppingRemoteKey(originSessionId, hostId, sessionId)) ?? 0) >
+        0 || (this.stoppingRemote.get(this.stoppingRemoteKey(null, hostId, sessionId)) ?? 0) > 0
+    )
   }
 
   private replayCachedSummary(hostId: string, sessionId: string): void {
@@ -186,7 +201,7 @@ export class SessionDispatcher {
     this.ledgerFile = path.join(deps.userDataPath, 'state', 'dispatches.json')
   }
 
-  /** 启动时加载持久化跨机账本，并按是否存在未结项任务决定是否订阅远端事件。 */
+  /** Loads the ledger; remote events are subscribed to only while a dispatch is unsettled. */
   async load(): Promise<void> {
     if (this.loaded) return
     this.loaded = true
@@ -207,12 +222,12 @@ export class SessionDispatcher {
         }
       }
     } catch {
-      // 首次启动或账本文件不存在时保持为空。
+      // No ledger yet on first start.
     }
     this.syncEventsNeeded()
   }
 
-  /** 列出本机与所有已配对远程主机的统一目标快照（已配对即互通，不隐藏项目与 Agent）。 */
+  /** The local host and every paired host; pairing grants access, so nothing is hidden. */
   async listTargets(): Promise<HostBridgeTarget[]> {
     const localProjects = this.deps
       .projects()
@@ -256,7 +271,7 @@ export class SessionDispatcher {
     return [localTarget, ...remotes]
   }
 
-  /** 将 host 参数（ID、显示名称、local/null）解析为具体目标主机。 */
+  /** Resolves a host reference (id, display name, `local` or null) to a target. */
   async resolveHost(hostRef: string | null | undefined): Promise<HostBridgeTarget> {
     const targets = await this.listTargets()
     const local = targets[0]!
@@ -278,7 +293,7 @@ export class SessionDispatcher {
     )
   }
 
-  /** 将项目参数（路径、项目名或 null）解析到目标主机上的绝对路径或 null（无项目）。 */
+  /** Resolves a project reference (path, name or null) to an absolute path on the host, or null. */
   resolveProject(
     host: HostBridgeTarget,
     projectRef: string | null | undefined,
@@ -307,7 +322,7 @@ export class SessionDispatcher {
       (p) => p.name.trim().toLowerCase() === lower || basenameOf(p.path).toLowerCase() === lower,
     )
     if (byName) return byName
-    // 允许传入目标主机上的显式绝对路径（例如未预先登记的目录）。
+    // An absolute path on the target host is accepted even when it is not a registered project.
     if (clean.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(clean) || clean.startsWith('\\\\')) {
       return { path: clean, name: basenameOf(clean) }
     }
@@ -318,7 +333,7 @@ export class SessionDispatcher {
     )
   }
 
-  /** 调用远端桥并在失败时抛出清晰错误。 */
+  /** Turns a missing bridge or a failed answer into a HostError. */
   private async callBridge<T>(call: HostBridgeCall): Promise<T> {
     if (!this.deps.bridge) {
       throw new HostError(
@@ -371,7 +386,7 @@ export class SessionDispatcher {
     })
   }
 
-  /** 返回某源会话发起的全部跨机派发记录（供并发与自然日限额统计统一计入）。 */
+  /** Agent dispatches this origin started, counted toward its concurrent and daily limits. */
   remoteStartedCandidates(
     originSessionId: string,
   ): { status: SessionStatus; createdAt: number; startedBy: string | null }[] {
@@ -387,7 +402,6 @@ export class SessionDispatcher {
     return out
   }
 
-  /** 判断目标远端会话是否由本机 `originSessionId` 派生。 */
   isRemoteStartedBy(originSessionId: string, hostId: string, sessionId: string): boolean {
     for (const item of this.dispatches.values()) {
       if (
@@ -401,7 +415,7 @@ export class SessionDispatcher {
     return false
   }
 
-  /** 通过 Agent 工具在远端已配对主机新建会话并纳入主机持久化追踪。 */
+  /** Starts a session on a paired host from an agent's tool call and tracks it in the ledger. */
   async startRemoteFromTool(params: {
     originSessionId: string
     targetHost: HostBridgeTarget
@@ -485,7 +499,7 @@ export class SessionDispatcher {
     this.pruneAndPersist()
     this.syncEventsNeeded()
 
-    // 在源会话写入统一的跨机派发卡片，方便用户一眼看到并一键跳转目标会话。
+    // The dispatch card in the origin session lets the user jump to the target session.
     await this.deps
       .recordDelegation({
         sessionId: params.originSessionId,
@@ -511,7 +525,7 @@ export class SessionDispatcher {
     return { summary: created, delegationId }
   }
 
-  /** 向远端已配对主机的任意已有会话发送消息或紧急插话，并按需追踪新一轮完成回报。 */
+  /** Sends to a session on a paired host, now or queued; tracks its next turn for a report. */
   async sendRemoteFromTool(params: {
     originSessionId: string
     targetHost: HostBridgeTarget
@@ -608,13 +622,45 @@ export class SessionDispatcher {
     hostId: string,
     sessionId: string,
     cascade: boolean,
+    originSessionId?: string,
   ): Promise<RemoteToolStopResult> {
-    return this.callBridge<RemoteToolStopResult>({
-      kind: 'stop_session',
-      hostId,
-      sessionId,
-      cascade,
-    })
+    await this.load()
+    const stopKey = this.stoppingRemoteKey(originSessionId ?? null, hostId, sessionId)
+    this.stoppingRemote.set(stopKey, (this.stoppingRemote.get(stopKey) ?? 0) + 1)
+    try {
+      const outcome = await this.callBridge<RemoteToolStopResult>({
+        kind: 'stop_session',
+        hostId,
+        sessionId,
+        cascade,
+      })
+      const stoppedIds = new Set<string>([
+        sessionId,
+        ...outcome.stoppedSessions.map((item) => item.id),
+      ])
+      for (const id of stoppedIds) {
+        this.recentSummaries.delete(this.summaryCacheKey(hostId, id))
+      }
+      // Settle matching unsettled dispatches as stopped without waking the caller that initiated
+      // `stop_session`, preventing late or racing remote completion reports.
+      const matching = [...this.dispatches.values()].filter(
+        (item) =>
+          !item.settled &&
+          item.targetHostId === hostId &&
+          stoppedIds.has(item.targetSessionId) &&
+          (originSessionId === undefined || item.originSessionId === originSessionId),
+      )
+      for (const item of matching) {
+        await this.settleDispatch(item, 'stopped', 'cancelled', 'The remote turn was stopped.', {
+          deliverReport: false,
+        })
+      }
+      return outcome
+    } finally {
+      const next = (this.stoppingRemote.get(stopKey) ?? 1) - 1
+      if (next > 0) this.stoppingRemote.set(stopKey, next)
+      else this.stoppingRemote.delete(stopKey)
+    }
   }
 
   async archiveRemoteSession(
@@ -629,7 +675,7 @@ export class SessionDispatcher {
       sessionId,
       byAgent,
     })
-    // 归档后将对应的未结项追踪标为已结项，不再唤醒源会话。
+    // An archived target settles its open dispatches, so the origin is not woken.
     let changed = false
     for (const item of this.dispatches.values()) {
       if (
@@ -659,8 +705,8 @@ export class SessionDispatcher {
   }
 
   /**
-   * 主机侧统一手动跨机委派入口（收编 #2581）：
-   * 支持完整权限模式（含 Full access）与独立 worktree，追踪与回报完全持久化在主机侧。
+   * Manual cross-host delegation, run on the host. Takes every permission mode, Full access
+   * included, and a worktree of its own; tracking and reports persist on the host.
    */
   async dispatchRemoteManual(params: RemoteDispatchParams): Promise<RemoteDispatchResult> {
     await this.load()
@@ -844,7 +890,7 @@ export class SessionDispatcher {
     }
   }
 
-  /** 处理来自主进程 HostSessions 的跨机主机上下线与远端会话事件。 */
+  /** Host online/offline and remote session events forwarded by main's HostSessions. */
   async onHostBridgeEvent(event: HostBridgeEvent): Promise<void> {
     await this.load()
     if (event.kind === 'session_update') {
@@ -879,7 +925,7 @@ export class SessionDispatcher {
       return
     }
     if (event.kind === 'host_online') {
-      // 主机重新上线后主动对账所有未结项记录，防止断网期间完成但错失推送。
+      // Reconcile open dispatches on reconnect, in case one ended while the host was offline.
       const pending = [...this.dispatches.values()].filter(
         (item) => !item.settled && item.targetHostId === event.hostId,
       )
@@ -915,6 +961,9 @@ export class SessionDispatcher {
 
     let dirty = false
     for (const item of matched) {
+      if (hostId !== null && this.isStoppingRemote(item.originSessionId, hostId, summary.id)) {
+        continue
+      }
       if (summary.title && summary.title !== item.targetTitle) {
         item.targetTitle = summary.title
         dirty = true
@@ -969,6 +1018,7 @@ export class SessionDispatcher {
     outcome: 'completed' | 'failed' | 'stopped',
     stopReason: StopReason | null,
     errorText: string | null,
+    options?: { deliverReport?: boolean },
   ): Promise<void> {
     if (item.settled) return
     item.settled = true
@@ -993,7 +1043,7 @@ export class SessionDispatcher {
       }
     }
 
-    // 1. 写入/更新源会话的跨机派发完成/失败卡片（manual 和新建 agent 均写卡片）。
+    // 1. Write or update the origin's completion or failure card, for manual and agent dispatches.
     if (item.kind === 'manual' || item.id.startsWith('rdisp-')) {
       await this.deps
         .recordDelegation({
@@ -1019,8 +1069,13 @@ export class SessionDispatcher {
         })
     }
 
-    // 2. 若由 Agent 发起且要求回报，自动向源会话发送结构化完成回报唤醒模型。
-    if (item.kind === 'agent' && item.report && item.targetHostId !== null) {
+    // 2. Wake the originating agent session with a structured report unless suppressed by stop_session.
+    if (
+      options?.deliverReport !== false &&
+      item.kind === 'agent' &&
+      item.report &&
+      item.targetHostId !== null
+    ) {
       await this.deps
         .deliverRemoteReport({
           originSessionId: item.originSessionId,
@@ -1078,7 +1133,7 @@ export class SessionDispatcher {
       })
   }
 
-  /** 测试或关闭前等待所有写盘完成。 */
+  /** Waits for pending ledger writes, for tests and shutdown. */
   async flush(): Promise<void> {
     await this.saveChain
   }

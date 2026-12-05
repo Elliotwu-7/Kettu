@@ -763,7 +763,7 @@ export const SessionLiveDock = memo(function SessionLiveDock({
   computerView: ComputerUseView | null
   /** Whether browser, device and terminal controls may render (user session, online, unarchived). */
   showSurfaces: boolean
-  /** Whether background still-running tasks may render (idle/waiting_background, online, unarchived). */
+  /** Whether active background work may render (hidden when the floating board is already open). */
   showBackground: boolean
   /** Whether the tray shows this kind opened; the tray opens one kind at a time. */
   open: boolean
@@ -892,7 +892,10 @@ export const SessionLiveDock = memo(function SessionLiveDock({
   const openBoard = useCallback(() => {
     close()
     if (pane && !pane.focused) focusPane(pane.paneId)
-    toggleBoard(sessionId, true)
+    const isBotMain = useSessionsStore.getState().byId[sessionId]?.origin === 'bot_main'
+    // Bot 主对话禁用悬浮看板，点击后台运行提示时直接在右侧边面板打开可关闭的看板标签。
+    if (isBotMain) toggleBoard(sessionId, true, { allowFloating: false })
+    else toggleBoard(sessionId, true)
   }, [close, pane, sessionId])
 
   const stopTitle =

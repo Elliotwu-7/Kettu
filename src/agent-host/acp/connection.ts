@@ -1489,9 +1489,10 @@ export class AcpConnection implements AgentConnection {
     }
   }
 
-  unregister(sessionId: string, target?: SessionTarget): void {
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
+    if (options?.unload) return
     this.pending.delete(sessionId)
     this.prompting.delete(sessionId)
     const access = this.agyAccess.get(sessionId)
@@ -1528,6 +1529,10 @@ export class AcpConnection implements AgentConnection {
 
   get systemPromptAppend(): boolean {
     return this.appendsSystemPrompt
+  }
+
+  get reportsBack(): boolean {
+    return this.agy
   }
 
   close(): void {

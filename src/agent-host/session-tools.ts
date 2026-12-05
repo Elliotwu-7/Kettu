@@ -1,6 +1,6 @@
-// 统一会话与跨主机调度 MCP 工具（SESSION_TOOLS）：
-// 原地支持本机同项目、本机跨项目、已配对跨主机（含 Full access 继承）以及协同任意已有会话，
-// 并供普通会话与 Bot 主对话共同复用，同时守住最大跳数 = 1 与并发/日上限防跑飞底线。
+// The session tools (SESSION_TOOLS) for ordinary sessions and a Bot's main chat: start and work
+// with sessions in this project, another local project or a paired host, within a depth of one
+// and the concurrent and daily limits.
 
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type {
@@ -20,6 +20,7 @@ import {
   BOT_GRANT_LEVELS,
   botProjectBasename,
   normalizeBotProjectPath,
+  resolveOfflineBotProject,
   type BotAvatar,
   type BotGrantLevel,
   type BotHostTarget,
@@ -126,7 +127,7 @@ export interface ToolSession {
   routineAllowSubsessions?: boolean
 }
 
-/** Bot 主对话复用统一 start_session 时挂接 Bot 队列/离线 Pending/工作台账的桥接接口。 */
+/** What start_session returns for a Bot, whose work goes through its queue and work record. */
 export interface BotDispatchBridgeResult {
   requestId: string
   sessionId: string | null
@@ -135,6 +136,8 @@ export interface BotDispatchBridgeResult {
   projectName: string
   branch: string | null
   error: string | null
+  /** The earlier work it waits for while queued. */
+  waitsFor?: string | null
 }
 
 export interface SessionToolsDeps {
@@ -142,7 +145,7 @@ export interface SessionToolsDeps {
   info(sessionId: string): ToolSession | null
   /** The project's top-level sessions and their sub-sessions, newest first. */
   list(projectPath: string): ToolSession[]
-  /** 列出本机全部项目的普通会话（支持跨项目 list_sessions 与已有会话协同）。 */
+  /** Ordinary sessions of every local project, for list_sessions across projects. */
   listAll?(): ToolSession[]
   /** The latest agent message, whole, from memory or the stored thread. */
   lastReply(sessionId: string): Promise<string | null>
@@ -168,9 +171,9 @@ export interface SessionToolsDeps {
       report: boolean
       /** The role it starts as, by its reference. */
       role?: string
-      /** 可选目标项目绝对路径，或 null 表示无项目临时目录。 */
+      /** Absolute project path, or null for a scratch folder. */
       projectPath?: string | null
-      /** 可选：是否在独立 git worktree 中启动。 */
+      /** Start in a worktree of its own. */
       worktree?: boolean
     },
   ): Promise<string>
@@ -181,6 +184,8 @@ export interface SessionToolsDeps {
   carried(callerId: string, agentId: AgentId): Record<string, string | boolean>
   /** The agent's cached options, which list its models and their efforts; null before a read. */
   agentOptions(agentId: AgentId): AgentOptions | null
+  /** Whether the agent's cached options are stale due to an external config change. */
+  optionsStale?(agentId: AgentId): Promise<boolean>
   /** Reads the agent's options in a hidden session, as New session does for a new agent. */
   readOptions(agentId: AgentId): Promise<void>
   /** A session's model and effort, from memory or its stored thread. */
@@ -198,6 +203,35 @@ export interface SessionToolsDeps {
    * immediately afterward.
    */
   stop(sessionId: string, cascade: boolean): Promise<ToolStopResult>
+  /** Notifies work tracking that `stop_session` is starting for a local or remote target. */
+  beginStop?(params: {
+    callerSessionId: string
+    targetHostId: string | null
+    sessionId: string
+    cascade: boolean
+  }): string
+  /**
+   * Finalizes work tracking once `stop_session` succeeds, cancelling matching work requests and
+   * suppressing pending or queued completion reports.
+   */
+  finishStop?(params: {
+    stopId?: string
+    callerSessionId: string
+    targetHostId: string | null
+    sessionIds: readonly string[]
+    cascade: boolean
+  }): Promise<void>
+  /** Releases a `beginStop` guard if `stop_session` fails before stopping the target. */
+  cancelStop?(stopId: string): void
+  /**
+   * Removes already-queued completion reports from `stoppedSessionIds` waiting in
+   * `targetSessionId`'s inter-session channel or composer queue.
+   */
+  dropPendingReports?(
+    targetSessionId: string,
+    stoppedSessionIds: readonly string[],
+    hostId?: string | null,
+  ): number
   /** The sessions the caller started, for the limits. */
   started(callerId: string): ToolSession[]
   /** Live or stored context usage for sessions, for idle child summaries on limit refusal. */
@@ -236,9 +270,9 @@ export interface SessionToolsDeps {
    * resolved in the caller's working folder; falls back to `defaultMode(harness)`.
    */
   defaultMode?(agentId: AgentId, callerId: string): Promise<string | null>
-  /** 统一跨主机调度内核；存在时启用跨主机目标发现、新建与协同会话。 */
+  /** Cross-host dispatch; without it only the local host is a target. */
   dispatcher?: SessionDispatcher
-  /** 返回 Bot 主对话或工作会话所属的 Bot ID，普通会话返回 null。 */
+  /** The Bot a main chat or work session belongs to; null for any other session. */
   botIdOfSession?(sessionId: string): string | null
   /**
    * Whether a Bot work session works in the Bot's own folder rather than a project; such a session
@@ -267,6 +301,15 @@ export interface SessionToolsDeps {
   botSender?(botId: string): { name: string; avatar?: BotAvatar } | null
   /** Sends a Bot's message into one of the user's sessions on this host, as a turn of its own. */
   sendFromBot?(sessionId: string, text: string, from: FromSession): Promise<ToolDelivery>
+  /**
+   * Sends a follow-up to the session running a job the caller handed to a Bot while that job is
+   * open; null when the target runs no job the caller handed over.
+   */
+  handoffFollowUp?(
+    callerSessionId: string,
+    targetSessionId: string,
+    text: string,
+  ): Promise<true | null>
   /** Lists authorized computers, projects, and extra folders for a Bot main session. */
   botTargets?(botId: string, sessionId: string): Promise<BotHostTarget[]>
   /** Routes `start_session` from a Bot main conversation through Bot quotas, queue, and ledger. */
@@ -287,6 +330,8 @@ export interface SessionToolsDeps {
     fromFolderWork?: true
     /** An earlier request this work redoes. */
     retryOf?: string
+    /** Earlier work that must be done before this work starts. */
+    after?: string
   }): Promise<BotDispatchBridgeResult>
   now?(): number
 }
@@ -371,7 +416,7 @@ export function canTarget(
 }
 
 /**
- * 判断 `target` 是否是 `callerId` 的祖先会话（防止子会话反过来停止或破坏自己的父会话）。
+ * Whether `targetId` is an ancestor of `callerId`, so a sub-session cannot stop its parent.
  */
 export function isAncestorOf(
   callerId: string,
@@ -398,8 +443,8 @@ export function isAncestorOf(
 }
 
 /**
- * 判断 `callerId` 是否可停止目标会话：
- * 禁止停止自己或自身祖先会话，也禁止停止 Bot 主对话；可停止自己派出的子树以及协同中的普通会话。
+ * Whether `callerId` may stop the target: never itself, an ancestor or a Bot's main chat; its own
+ * subtree and other sessions it works with are fine.
  */
 export function canStop(
   target: Pick<ToolSession, 'id' | 'startedBy' | 'parentId' | 'origin'>,
@@ -627,6 +672,10 @@ const EFFORTS: Schema = { type: ['array', 'null'], items: { type: 'string' } }
 const RETRY_OF: Schema = {
   type: 'string',
   description: 'Bot work: request id this redoes; older tries are superseded',
+}
+const AFTER: Schema = {
+  type: 'string',
+  description: 'Bot work: request id that must be done first; waits queued till then',
 }
 const REPORT: Schema = {
   type: 'boolean',
@@ -970,6 +1019,7 @@ export const SESSION_TOOLS: Tool[] = [
         role: ROLE,
         report: REPORT,
         retry_of: RETRY_OF,
+        after: AFTER,
       },
       ['prompt'],
     ),
@@ -1086,7 +1136,7 @@ const LEVEL_NAMES: Record<BotGrantLevel, string> = {
   full: 'full access',
 }
 
-/** 派生子会话（叶子节点）允许使用的受控自管理会话工具集合。 */
+/** The self-management tools a started (leaf) sub-session may use. */
 const CHILD_SESSION_TOOL_NAMES: ReadonlySet<string> = new Set([
   'get_session',
   HISTORY_TOOL,
@@ -1354,6 +1404,15 @@ function retryOfArg(o: Args): string | undefined {
   return value
 }
 
+function afterArg(o: Args): string | undefined {
+  const value = o.after
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string' || value.length === 0 || longer(value, ID_CHARS)) {
+    throw invalid('after must be a request id, as start_session or read_bot_work gives it.')
+  }
+  return value
+}
+
 function roleRef(o: Args): string | undefined {
   const value = o.role
   if (value === undefined || value === null) return undefined
@@ -1595,7 +1654,7 @@ export class SessionTools {
     }
   }
 
-  /** 解析可选 host 参数；返回 null 代表本机，返回 HostBridgeTarget 代表已配对远程主机。 */
+  /** Resolves the optional host argument: null for the local host, else a paired host. */
   private async resolveRemoteHost(
     host: string | null | undefined,
     requireOnline = true,
@@ -1625,7 +1684,7 @@ export class SessionTools {
     return resolved
   }
 
-  /** 本机查找目标会话：支持任意项目已有会话，不再硬锁到调用者同一项目。 */
+  /** Finds a local target session in any project, not only the caller's. */
   private localTarget(caller: Caller, sessionId: string | undefined): ToolSession {
     const id = sessionId ?? caller.sessionId
     const session = this.deps.info(id)
@@ -1896,9 +1955,13 @@ export class SessionTools {
         `No agent ${only} can be started here. list_agents without agent lists the ones that can.`,
       )
     }
-    const first = listed[0]
-    if (only !== undefined && first?.state === 'ready' && !this.deps.agentOptions(only)) {
-      await this.deps.readOptions(only).catch(() => {})
+    for (const { status, state } of listed) {
+      if (state !== 'ready') continue
+      const missing = only !== undefined && !this.deps.agentOptions(status.id)
+      const stale = !missing && ((await this.deps.optionsStale?.(status.id)) ?? false)
+      if (missing || stale) {
+        await this.deps.readOptions(status.id).catch(() => {})
+      }
     }
     const agents = await Promise.all(
       listed.map(async ({ status, state }) => {
@@ -2044,15 +2107,17 @@ export class SessionTools {
     pick: StartPick,
   ): Promise<Record<string, string | boolean>> {
     const name = this.deps.agents().find((status) => status.id === agentId)?.name ?? agentId
-    if (!this.deps.agentOptions(agentId)) {
+    if (!this.deps.agentOptions(agentId) || (await this.deps.optionsStale?.(agentId))) {
       try {
         await this.deps.readOptions(agentId)
       } catch (error) {
-        throw new SessionToolError(
-          'not_allowed',
-          `Kettu could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
-            'Leave model and effort out, or try again.',
-        )
+        if (!this.deps.agentOptions(agentId)) {
+          throw new SessionToolError(
+            'not_allowed',
+            `Kettu could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
+              'Leave model and effort out, or try again.',
+          )
+        }
       }
     }
     const options = this.deps.agentOptions(agentId)
@@ -2089,7 +2154,7 @@ export class SessionTools {
     }
     const info = this.deps.info(caller.sessionId)
     if (!info || info.startedBy !== null) return 'cross-scope'
-    // 主人顶层会话跨项目/跨主机默认允许继承有效权限（含 Full access）。
+    // The user's top-level session passes its mode on across projects and hosts, Full access too.
     return info.origin === undefined || info.origin === 'user' ? 'same-scope' : 'cross-scope'
   }
 
@@ -2176,7 +2241,7 @@ export class SessionTools {
     const harness = harnessOf(agentId)
     const name = this.deps.agents().find((status) => status.id === agentId)?.name ?? agentId
     if (!isRanked(harness)) {
-      if (!this.deps.agentOptions(agentId)) {
+      if (!this.deps.agentOptions(agentId) || (await this.deps.optionsStale?.(agentId))) {
         await this.deps.readOptions(agentId).catch(() => {})
       }
       const unranked = unrankedModesOf(this.deps.agentOptions(agentId))
@@ -2540,6 +2605,7 @@ export class SessionTools {
     const projectParam = projectTargetArg(o)
     const useWorktree = worktreeArg(o)
     const retryOf = retryOfArg(o)
+    const after = afterArg(o)
 
     const callerInfo = this.deps.info(caller.sessionId)
     if (!callerInfo) throw notFound(caller.sessionId)
@@ -2589,13 +2655,18 @@ export class SessionTools {
         serviceTier: pick.serviceTier,
         worktree: useWorktree,
         ...(retryOf ? { retryOf } : {}),
+        ...(after ? { after } : {}),
       })
     }
     if (retryOf) {
       throw new SessionToolError('invalid', 'retry_of applies only to work a Bot starts.')
     }
+    if (after) {
+      throw new SessionToolError('invalid', 'after applies only to work a Bot starts.')
+    }
 
-    // 防跨机环路套娃底线：派生子会话禁止再开下一跳；Bot 工作会话仅允许同机同项目开本地子会话。
+    // A started session may not start another, which rules out loops across hosts; a Bot work
+    // session may start only a local sub-session in its own project.
     if (callerInfo.origin === 'bot_work') {
       if (remoteHost !== null || projectParam !== undefined) {
         throw new SessionToolError(
@@ -2643,7 +2714,7 @@ export class SessionTools {
       })
     }
 
-    // 本机启动（同项目或本机跨项目）。
+    // Local start, in this project or another local one.
     let targetProjectPath: string | null | undefined = undefined
     if (projectParam !== undefined) {
       if (projectParam === null) {
@@ -2827,6 +2898,7 @@ export class SessionTools {
       worktree: boolean
       fromFolderWork?: true
       retryOf?: string
+      after?: string
     },
   ): Promise<CallToolResult> {
     let targetHost: HostBridgeTarget
@@ -2840,27 +2912,25 @@ export class SessionTools {
     }
     let projectPath: string
     let matchedExtraFolder: string | null = null
-    if (
-      typeof params.projectParam === 'string' &&
-      params.projectParam.trim() !== '' &&
-      this.deps.botTargets
-    ) {
-      const cleanParam = params.projectParam.trim()
+    let hostEntry: BotHostTarget | undefined
+    const cleanParam = typeof params.projectParam === 'string' ? params.projectParam.trim() : ''
+    if (cleanParam !== '' && this.deps.botTargets) {
       const botTargets = await this.deps.botTargets(botId, caller.sessionId)
-      const hostEntry = botTargets.find((h) => h.hostId === targetHost.hostId)
-      if (hostEntry?.extraFolders && hostEntry.extraFolders.length > 0) {
-        const wantKey = normalizeBotProjectPath(cleanParam, hostEntry.platform)
+      const entry = botTargets.find((h) => h.hostId === targetHost.hostId)
+      hostEntry = entry
+      if (entry?.extraFolders && entry.extraFolders.length > 0) {
+        const wantKey = normalizeBotProjectPath(cleanParam, entry.platform)
         const lower = cleanParam.toLowerCase()
-        const exactExtra = hostEntry.extraFolders.find(
-          (f) => normalizeBotProjectPath(f.path, hostEntry.platform) === wantKey,
+        const exactExtra = entry.extraFolders.find(
+          (f) => normalizeBotProjectPath(f.path, entry.platform) === wantKey,
         )
         const byNameExtra =
           exactExtra ??
-          hostEntry.extraFolders.find((f) => {
-            const label = f.name ?? botProjectBasename(f.path, hostEntry.platform)
+          entry.extraFolders.find((f) => {
+            const label = f.name ?? botProjectBasename(f.path, entry.platform)
             return (
               label.toLowerCase() === lower ||
-              botProjectBasename(f.path, hostEntry.platform).toLowerCase() === lower
+              botProjectBasename(f.path, entry.platform).toLowerCase() === lower
             )
           })
         if (byNameExtra) matchedExtraFolder = byNameExtra.path
@@ -2868,6 +2938,18 @@ export class SessionTools {
     }
     if (matchedExtraFolder !== null) {
       projectPath = matchedExtraFolder
+    } else if (targetHost.hostId !== null && !targetHost.online && cleanParam !== '') {
+      // An offline computer lists no projects, so a name resolves against what the Bot knows there.
+      const known = resolveOfflineBotProject(
+        cleanParam,
+        hostEntry ?? {
+          name: targetHost.name,
+          platform: targetHost.platform,
+          projects: targetHost.projects,
+        },
+      )
+      if (!known.ok) throw new SessionToolError('not_found', known.reason)
+      projectPath = known.path
     } else if (this.deps.dispatcher) {
       try {
         const resolved = this.deps.dispatcher.resolveProject(targetHost, params.projectParam, null)
@@ -2899,6 +2981,7 @@ export class SessionTools {
       sourceSessionId: caller.sessionId,
       ...(params.fromFolderWork ? { fromFolderWork: true as const } : {}),
       ...(params.retryOf ? { retryOf: params.retryOf } : {}),
+      ...(params.after ? { after: params.after } : {}),
     })
     if (outcome.status === 'failed') {
       throw new SessionToolError('not_allowed', outcome.error ?? 'Failed to dispatch Bot session.')
@@ -2907,10 +2990,12 @@ export class SessionTools {
     const nowIso = iso(this.now())
     const message =
       outcome.status === 'waiting_host'
-        ? `Target computer "${outcome.targetHostName}" is offline. Saved locally as pending request ${outcome.requestId}; the user will be prompted once it returns online.`
-        : outcome.status === 'queued'
-          ? `Concurrency limit reached. Queued request ${outcome.requestId} for "${dispatchTitle}" on ${outcome.targetHostName} / ${outcome.projectName}.`
-          : `Started "${dispatchTitle}" (id: ${sessionId}, request: ${outcome.requestId}) on "${outcome.targetHostName}" / ${outcome.projectName}. Kettu will report back when it finishes.`
+        ? `Target computer "${outcome.targetHostName}" is offline. Saved request ${outcome.requestId} for "${dispatchTitle}" on ${outcome.projectName} as waiting for the computer: it starts by itself once the computer is back online, or expires if it is not back within 24 hours, and the user is notified once at each. Kettu will report back when it finishes.`
+        : outcome.status === 'queued' && outcome.waitsFor
+          ? `Queued request ${outcome.requestId} for "${dispatchTitle}" on ${outcome.targetHostName} / ${outcome.projectName}; it starts once request ${outcome.waitsFor} is done, and fails if that is not done. Kettu will report back when it finishes.`
+          : outcome.status === 'queued'
+            ? `Concurrency limit reached. Queued request ${outcome.requestId} for "${dispatchTitle}" on ${outcome.targetHostName} / ${outcome.projectName}.`
+            : `Started "${dispatchTitle}" (id: ${sessionId}, request: ${outcome.requestId}) on "${outcome.targetHostName}" / ${outcome.projectName}. Kettu will report back when it finishes.`
     return result(message, {
       id: sessionId,
       request_id: outcome.requestId,
@@ -2929,7 +3014,7 @@ export class SessionTools {
     })
   }
 
-  /** 在已配对远程主机上启动新会话（支持 Full access 继承、显式指定、worktree 与自动回报）。 */
+  /** Starts a session on a paired host, with an inherited or named mode, a worktree and a report. */
   private async startRemote(
     caller: Caller,
     callerInfo: ToolSession,
@@ -3131,7 +3216,9 @@ export class SessionTools {
     const set: string[] = []
     const left: string[] = []
     if (suggests.model === undefined && suggests.effort === undefined) return { pick, set, left }
-    if (!this.deps.agentOptions(agentId)) await this.deps.readOptions(agentId).catch(() => {})
+    if (!this.deps.agentOptions(agentId) || (await this.deps.optionsStale?.(agentId))) {
+      await this.deps.readOptions(agentId).catch(() => {})
+    }
     const offer = offered(this.deps.agentOptions(agentId))
     let chosen: OfferedModel | undefined
     if (pick.model === undefined && suggests.model !== undefined) {
@@ -3172,7 +3259,7 @@ export class SessionTools {
       : this.picked(agentId, carried, pick)
   }
 
-  /** 分页读取本会话或本机/已配对远端主机的任意已有会话历史。 */
+  /** Reads a page of history of the caller or any session on this or a paired host. */
   private async history(caller: Caller, o: Args): Promise<CallToolResult> {
     const before =
       o.before_turn === undefined || o.before_turn === null
@@ -3329,6 +3416,21 @@ export class SessionTools {
     if (session.origin === 'bot_main') {
       throw notAllowed('Use handoff_to_bot instead of sending directly to a Bot main conversation.')
     }
+    if (session.origin === 'bot_work' && this.deps.handoffFollowUp) {
+      let followed: true | null
+      try {
+        followed = await this.deps.handoffFollowUp(caller.sessionId, session.id, value)
+      } catch (error) {
+        mapHostError(error)
+      }
+      if (followed) {
+        return result(
+          `Passed on to "${titleOf(session)}" (id: ${session.id}) as a follow-up for the job you ` +
+            'handed over; its answer still comes back here as one report.',
+          { id: session.id },
+        )
+      }
+    }
     if (botId) {
       const level = await this.guardBot(
         caller,
@@ -3435,21 +3537,38 @@ export class SessionTools {
       let outcome: ToolStopResult
       let updatedTitle = targetId
       let updatedStatus: ToolSessionStatus = 'ready'
+      const stopId = this.deps.beginStop?.({
+        callerSessionId: caller.sessionId,
+        targetHostId: remoteHost.hostId,
+        sessionId: targetId,
+        cascade,
+      })
       try {
         outcome = await this.deps.dispatcher!.stopRemoteSession(
           remoteHost.hostId,
           targetId,
           cascade,
+          caller.sessionId,
         )
-        const inspected = await this.deps
-          .dispatcher!.inspectRemoteSession(remoteHost.hostId, targetId)
-          .catch(() => null)
-        if (inspected) {
-          updatedTitle = inspected.summary.title ?? targetId
-          updatedStatus = toolStatus(inspected.summary.status)
-        }
       } catch (error) {
+        if (stopId !== undefined) this.deps.cancelStop?.(stopId)
         mapHostError(error)
+      }
+      const stoppedIds = [targetId, ...outcome.stoppedSessions.map((item) => item.id)]
+      await this.deps.finishStop?.({
+        ...(stopId !== undefined ? { stopId } : {}),
+        callerSessionId: caller.sessionId,
+        targetHostId: remoteHost.hostId,
+        sessionIds: stoppedIds,
+        cascade,
+      })
+      this.deps.dropPendingReports?.(caller.sessionId, stoppedIds, remoteHost.hostId)
+      const inspected = await this.deps
+        .dispatcher!.inspectRemoteSession(remoteHost.hostId, targetId)
+        .catch(() => null)
+      if (inspected) {
+        updatedTitle = inspected.summary.title ?? targetId
+        updatedStatus = toolStatus(inspected.summary.status)
       }
       return this.formatStopResult(
         targetId,
@@ -3472,7 +3591,28 @@ export class SessionTools {
       )
     }
     if (botId) await this.guardBot(caller, botId, session, null, 'manage')
-    const outcome = await this.deps.stop(session.id, cascade)
+    const stopId = this.deps.beginStop?.({
+      callerSessionId: caller.sessionId,
+      targetHostId: null,
+      sessionId: session.id,
+      cascade,
+    })
+    let outcome: ToolStopResult
+    try {
+      outcome = await this.deps.stop(session.id, cascade)
+    } catch (error) {
+      if (stopId !== undefined) this.deps.cancelStop?.(stopId)
+      throw error
+    }
+    const stoppedIds = [session.id, ...outcome.stoppedSessions.map((item) => item.id)]
+    await this.deps.finishStop?.({
+      ...(stopId !== undefined ? { stopId } : {}),
+      callerSessionId: caller.sessionId,
+      targetHostId: null,
+      sessionIds: stoppedIds,
+      cascade,
+    })
+    this.deps.dropPendingReports?.(caller.sessionId, stoppedIds, null)
     const updated = this.deps.info(session.id) ?? session
     return this.formatStopResult(
       updated.id,
@@ -3545,20 +3685,24 @@ export function reportText(
   stopReason: StopReason | null,
   round?: number,
 ): string {
-  const how =
-    stopReason === 'end_turn'
-      ? 'has ended'
-      : stopReason === 'cancelled'
-        ? 'was stopped'
-        : stopReason === 'refusal'
-          ? 'ended in a refusal'
-          : stopReason === null
-            ? 'failed'
-            : 'ended at a limit'
   const turnLabel =
     typeof round === 'number' && Number.isSafeInteger(round) && round >= 1
       ? `the turn (round ${round})`
       : 'the turn'
+  if (stopReason === 'cancelled') {
+    return (
+      `Kettu: ${turnLabel} you asked the ${agent} session ${sessionId} for was stopped (cancelled; partial/incomplete). ` +
+      'Do not treat it as completed or start duplicate follow-up work unless needed; inspect with get_session if relevant.'
+    )
+  }
+  const how =
+    stopReason === 'end_turn'
+      ? 'has ended'
+      : stopReason === 'refusal'
+        ? 'ended in a refusal'
+        : stopReason === null
+          ? 'failed'
+          : 'ended at a limit'
   return (
     `Kettu: ${turnLabel} you asked the ${agent} session ${sessionId} for ${how}. ` +
     'Read its reply with get_session.'

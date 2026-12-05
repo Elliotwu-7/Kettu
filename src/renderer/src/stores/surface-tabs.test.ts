@@ -21,9 +21,12 @@ function storageMock() {
 
 let useSettingsStore: typeof import('./settings-store').useSettingsStore
 let useViewStore: typeof import('./view').useViewStore
+let botPanel: typeof import('./view').botPanel
+let closeSidePanel: typeof import('./view').closeSidePanel
 let openSession: typeof import('./view').openSession
 let openDoc: typeof import('./view').openDoc
 let closeDoc: typeof import('./view').closeDoc
+let seedBotSidePanel: typeof import('./view').seedBotSidePanel
 let toggleSidePane: typeof import('./view').toggleSidePane
 let removeSideTab: typeof import('./view').removeSideTab
 let leaveEmptySidePanel: typeof import('./view').leaveEmptySidePanel
@@ -58,6 +61,9 @@ function resetStores(closeSidePanelWithLastTab = false): void {
     sideOrder: {},
     sideDocs: {},
     sideDoc: {},
+    sideFile: {},
+    seededBotPanels: {},
+    seededBots: {},
     sidePaneMaximized: false,
   })
   useTerminalsStore.setState({
@@ -99,9 +105,12 @@ beforeAll(async () => {
   ;({ useSettingsStore } = await import('./settings-store'))
   ;({
     useViewStore,
+    botPanel,
+    closeSidePanel,
     openSession,
     openDoc,
     closeDoc,
+    seedBotSidePanel,
     toggleSidePane,
     removeSideTab,
     leaveEmptySidePanel,
@@ -303,6 +312,59 @@ describe('closeDoc', () => {
 
     closeDoc(PANEL, 'file:src/a.ts')
     expect(useViewStore.getState().sidePane[PANEL]).toBe('files')
+  })
+})
+
+describe('seedBotSidePanel', () => {
+  it('adds no tabs, hands the pre-session panel to the main session and keeps manual reopen working', () => {
+    const draft = botPanel('bot-a')
+
+    seedBotSidePanel('bot-a', draft)
+    expect(useViewStore.getState().sidePane[draft]).toBeUndefined()
+    expect(useViewStore.getState().sideTabs[draft]).toBeUndefined()
+
+    toggleSidePane(draft, 'files', true)
+    seedBotSidePanel('bot-a', 'sess-a1')
+    const state = useViewStore.getState()
+    expect(state.sidePane['sess-a1']).toBe('files')
+    expect(state.sidePane[draft]).toBeUndefined()
+    expect(state.seededBotPanels['sess-a1']).toBe(true)
+
+    closeSidePanel('sess-a1')
+    // It opens on the tab it showed, not on the side panel's list.
+    expect(reopenSidePanel('sess-a1', PROJECT)).toBe(false)
+    expect(useViewStore.getState().sidePane['sess-a1']).toBe('files')
+  })
+
+  it('does not overwrite panels that already hold state', () => {
+    useViewStore.setState({
+      sideLast: { 'sess-legacy': 'files' },
+      sideTabs: { 'sess-legacy': ['files'] },
+    })
+
+    seedBotSidePanel('bot-legacy', 'sess-legacy')
+    const state = useViewStore.getState()
+    expect(state.sidePane['sess-legacy']).toBeUndefined()
+    expect(state.sideTabs['sess-legacy']).toEqual(['files'])
+    expect(state.seededBotPanels['sess-legacy']).toBe(true)
+    expect(state.seededBots['bot-legacy']).toBe(true)
+  })
+
+  it('persists seededBotPanels and seededBots across restarts', () => {
+    seedBotSidePanel('bot-persist', 'sess-persist')
+
+    // Advance debounce timer (300ms) so useViewStore flushes view:v1 to localStorage.
+    vi.advanceTimersByTime(350)
+    const raw = localStorage.getItem('view:v1')
+    expect(raw).toBeTruthy()
+    const saved = JSON.parse(raw!) as {
+      seededBotPanels?: Record<string, true>
+      seededBots?: Record<string, true>
+      sidePanes?: Record<string, string>
+    }
+    expect(saved.seededBotPanels?.['sess-persist']).toBe(true)
+    expect(saved.seededBots?.['bot-persist']).toBe(true)
+    expect(saved.sidePanes?.['sess-persist']).toBeUndefined()
   })
 })
 

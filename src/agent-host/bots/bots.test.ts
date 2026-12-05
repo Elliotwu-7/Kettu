@@ -5,12 +5,14 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import JSZip from 'jszip'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentStatus, HostEvent, Project } from '@shared/agent-host'
 import {
   BOT_WORKSPACE_READ_MAX_BYTES,
   DEFAULT_BOT_LIMITS,
   groupBotAttempts,
+  type BotChangeOutcome,
   type BotHostTarget,
   type BotRemoteAnswer,
   type BotRemoteCall,
@@ -134,8 +136,10 @@ function makeFakeSessionBridge() {
     cause?: string
   }> = []
   const refreshReleases: string[] = []
-  const detachedBots: string[] = []
   const deletedBots: string[] = []
+  const releasedBots: string[] = []
+  const detached: string[] = []
+  const reboundHomes: Array<{ botId: string; hostId: string }> = []
   const createdMainTitles: Array<{ sessionId: string; title: string }> = []
   const handoffs: Array<{
     sessionId: string
@@ -155,9 +159,13 @@ function makeFakeSessionBridge() {
   const reports: { sessionId: string; text: string; from: FromSession }[] = []
   const stopped: string[] = []
 
+  const shownReports: { sessionId: string; text: string; from: FromSession }[] = []
   const bridge: BotSessionBridge = {
     deliverReport: vi.fn(async (sessionId, text, from) => {
       reports.push({ sessionId, text, from })
+    }),
+    showReport: vi.fn(async (sessionId, text, from) => {
+      shownReports.push({ sessionId, text, from })
     }),
     stopSession: vi.fn(async (sessionId) => {
       stopped.push(sessionId)
@@ -206,19 +214,37 @@ function makeFakeSessionBridge() {
       deleted.push(sessionId)
       mainSessions.delete(sessionId)
     }),
-    detachBotSessions: vi.fn(async (botId) => {
-      detachedBots.push(botId)
-      let mainKept = 0
-      for (const [sid, meta] of [...mainSessions.entries()]) {
-        if (meta.botId !== botId) continue
-        if (meta.nonEmpty) mainKept++
-        else deleted.push(sid)
-        mainSessions.delete(sid)
-      }
-      return (workCount.get(botId) ?? 0) + mainKept
-    }),
     deleteBotSessions: vi.fn(async (botId) => {
       deletedBots.push(botId)
+      const removed: string[] = []
+      for (const [sid, meta] of [...mainSessions.entries()]) {
+        if (meta.botId === botId) {
+          mainSessions.delete(sid)
+          deleted.push(sid)
+          removed.push(sid)
+        }
+      }
+      return removed
+    }),
+    // Like the host: chats go, work sessions stay as the user's own.
+    releaseBotSessions: vi.fn(async (botId) => {
+      releasedBots.push(botId)
+      const removed: string[] = []
+      for (const [sid, meta] of [...mainSessions.entries()]) {
+        if (meta.botId === botId) {
+          mainSessions.delete(sid)
+          deleted.push(sid)
+          removed.push(sid)
+        }
+      }
+      return removed
+    }),
+    detachSession: vi.fn((sessionId) => {
+      detached.push(sessionId)
+      return true
+    }),
+    rebindBotSessionsHome: vi.fn(async (botId, hostId) => {
+      reboundHomes.push({ botId, hostId })
       const removed: string[] = []
       for (const [sid, meta] of [...mainSessions.entries()]) {
         if (meta.botId === botId) {
@@ -238,7 +264,7 @@ function makeFakeSessionBridge() {
     markRead: vi.fn((sessionId) => {
       markedRead.push(sessionId)
     }),
-    upsertDispatchEntry: vi.fn((sessionId, entry) => {
+    upsertReceiptJob: vi.fn((sessionId, _botId, entry) => {
       dispatches.push({ sessionId, requestId: entry.requestId, status: entry.status })
     }),
     addHandoffEntry: vi.fn((sessionId, entry) => {
@@ -275,8 +301,10 @@ function makeFakeSessionBridge() {
     dirtyMainSessions,
     notices,
     refreshReleases,
-    detachedBots,
     deletedBots,
+    releasedBots,
+    detached,
+    reboundHomes,
     createdMainTitles,
     handoffs,
     repliesBySession,
@@ -285,6 +313,7 @@ function makeFakeSessionBridge() {
     markedRead,
     handoffUpdateErrors,
     reports,
+    shownReports,
     stopped,
   }
 }
@@ -298,8 +327,10 @@ describe('BotManager & BotTools', () => {
   let sessions: ReturnType<typeof makeFakeSessionBridge>
   let settings: HostSettings
   let revealed: Array<{ targetPath: string; isDirectory: boolean }>
+  let remoteHook: ((call: BotRemoteCall) => BotRemoteAnswer | undefined) | null
 
   beforeEach(async () => {
+    remoteHook = null
     tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bots-test-'))
     events = []
     remoteCalls = []
@@ -337,6 +368,8 @@ describe('BotManager & BotTools', () => {
       sessions: sessions.bridge,
       remote: async (call): Promise<BotRemoteAnswer> => {
         remoteCalls.push(call)
+        const hooked = remoteHook?.(call)
+        if (hooked) return hooked
         if (call.kind === 'list_targets') return { ok: true, data: remoteTargets }
         if (call.kind === 'dispatch_session') {
           const target = remoteTargets.find((t) => t.hostId === call.hostId)
@@ -366,7 +399,7 @@ describe('BotManager & BotTools', () => {
     await rm(tmpDir, { recursive: true, force: true })
   })
 
-  it('支持自由选择任意启用且支持 MCP 的 Harness，并拒绝重复 handle 与无 MCP 的 Harness', async () => {
+  it('creates a Bot on any enabled harness with MCP, refusing a taken handle or a harness without MCP', async () => {
     const bot = await manager.create({
       name: '研发管家',
       handle: 'dev',
@@ -396,7 +429,7 @@ describe('BotManager & BotTools', () => {
     expect(dataUrl?.dataUrl).toMatch(/^data:image\/png;base64,/)
   })
 
-  it('实现 6 步管线：去重、并发排队、离线待办落盘、上线自动开始与合并回报', async () => {
+  it('dedupes, queues, keeps work for an offline host, starts it on reconnect and merges reports', async () => {
     const bot = await manager.create({
       name: '管家',
       handle: 'mgr',
@@ -516,13 +549,31 @@ describe('BotManager & BotTools', () => {
     const arch = await manager.archiveDone(bot.id)
     expect(arch.archived).toBe(2)
 
-    // 9. Deleting a Bot defaults to keeping historical work sessions as regular sessions.
-    await manager.delete(bot.id, true)
-    expect(sessions.detachedBots).toContain(bot.id)
-    expect(sessions.deleted).toHaveLength(0)
+    // 9. Deleting a Bot stops the work it still runs and hands the work sessions it ran in
+    // projects, here and on other computers, to the user; nothing of them is deleted.
+    const r2SessionId = work.find((w) => w.id === r2.id)!.sessionId!
+    const remoteSessionId = (await manager.workOf(bot.id)).find(
+      (w) => w.id === rOffline.id,
+    )!.sessionId!
+    await manager.delete(bot.id)
+    expect(sessions.releasedBots).toContain(bot.id)
+    expect(sessions.deletedBots).not.toContain(bot.id)
+    expect(sessions.deleted).not.toContain(r1.sessionId)
+    expect(sessions.deleted).not.toContain(r2SessionId)
+    expect(remoteCalls).toContainEqual({
+      kind: 'stop_session',
+      hostId: 'host-linux',
+      sessionId: remoteSessionId,
+    })
+    expect(remoteCalls).toContainEqual({
+      kind: 'detach_session',
+      hostId: 'host-linux',
+      sessionId: remoteSessionId,
+    })
+    expect(remoteCalls.some((call) => call.kind === 'delete_session')).toBe(false)
   })
 
-  it('受控 MCP 工具 create_bot / update_bot / delete_bot 强制弹出确认卡片且单次限提议 1 个', async () => {
+  it('makes create_bot, update_bot and delete_bot wait for a confirmation card, one proposal at a time', async () => {
     let pendingResolve: ((answer: BotAnswer) => void) | null = null
     const asks: BotAsk[] = []
     const settled: Array<{ entryId: string; kind: string }> = []
@@ -550,7 +601,7 @@ describe('BotManager & BotTools', () => {
       },
       create: (d) => manager.create(d),
       update: (id, c) => manager.update(id, c),
-      delete: (id, keep) => manager.delete(id, keep),
+      delete: (id) => manager.delete(id),
       workOf: (id) => manager.workOf(id),
       handoff: (p) => manager.handoff(p),
       countSessions: (id) => manager.countSessions(id),
@@ -608,18 +659,75 @@ describe('BotManager & BotTools', () => {
     })
     expect(deniedHandoff.isError).toBe(true)
 
-    // delete_bot defaults keepSessions=true and removes the Bot upon confirmation.
+    // delete_bot proposes permanent deletion without a keepSessions toggle and removes the Bot upon confirmation.
     const delPromise = tools.call(caller, DELETE_BOT, { bot: 'reviewer' })
     await new Promise((r) => setTimeout(r, 0))
     expect(asks.at(-1)?.action).toBe('delete')
-    expect(asks.at(-1)?.bot.keepSessions).toBe(true)
-    pendingResolve!({ decision: 'confirm', keepSessions: true })
+    expect(asks.at(-1)?.bot.keepSessions).toBeUndefined()
+    pendingResolve!({ decision: 'confirm' })
     const delRes = await delPromise
     expect(delRes.isError).toBeUndefined()
     expect(manager.findByHandle('reviewer')).toBeNull()
   })
 
-  it('支持第 3 层 Bot 记忆读写、索引生成与撤销回滚', async () => {
+  it('refuses a create_bot or update_bot the host would refuse before any card, and tags a late failure', async () => {
+    const asks: BotAsk[] = []
+    const settled: BotChangeOutcome[] = []
+    let pendingResolve: ((answer: BotAnswer) => void) | null = null
+    const tools = new BotTools({
+      list: () => manager.list(),
+      get: (id) => manager.get(id),
+      findByHandle: () => null,
+      create: (d) => manager.create(d),
+      update: (id, c) => manager.update(id, c),
+      checkCreate: (d) => manager.checkCreate(d),
+      checkUpdate: (id, c) => manager.checkUpdate(id, c),
+      delete: (id) => manager.delete(id),
+      workOf: (id) => manager.workOf(id),
+      handoff: (p) => manager.handoff(p),
+      countSessions: (id) => manager.countSessions(id),
+      allowAgentHandoff: () => true,
+      botIdOfSession: () => null,
+      sessionAgent: () => 'claude-code',
+      agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+      ask: (_sid, ask) => {
+        asks.push(ask)
+        const answer = new Promise<BotAnswer>((resolve) => {
+          pendingResolve = resolve
+        })
+        return { entryId: `card-${asks.length}`, answer }
+      },
+      settle: (_sid, _entryId, outcome) => settled.push(outcome),
+    })
+    const caller = { sessionId: 'user-sess-1', project: '/Users/dev/app' }
+    const scout = await manager.create({ name: 'Scout', handle: 'scout', agentId: 'claude-code' })
+    const other = await manager.create({ name: 'Other', handle: 'other', agentId: 'claude-code' })
+
+    const taken = await tools.call(caller, CREATE_BOT, { name: 'Scout 2', handle: 'scout' })
+    expect(taken.isError).toBe(true)
+    expect((taken.content[0] as { text: string }).text).toContain('@scout already exists')
+
+    const rename = await tools.call(caller, UPDATE_BOT, { bot: other.id, handle: 'scout' })
+    expect(rename.isError).toBe(true)
+
+    const unsafe = await tools.call(caller, CREATE_BOT, {
+      name: 'Rooted',
+      grants: [{ kind: 'folder', hostId: null, path: '/', level: 'read' }],
+    })
+    expect(unsafe.isError).toBe(true)
+    expect(asks).toHaveLength(0)
+    expect((await manager.list()).bots.map((b) => b.id).sort()).toEqual([scout.id, other.id].sort())
+
+    // A handle taken while the card waits still fails, tagged so the card says why.
+    const late = tools.call(caller, CREATE_BOT, { name: 'Late', handle: 'late' })
+    await vi.waitFor(() => expect(asks).toHaveLength(1))
+    await manager.update(other.id, { handle: 'late' })
+    pendingResolve!({ decision: 'confirm' })
+    expect((await late).isError).toBe(true)
+    expect(settled.at(-1)).toMatchObject({ kind: 'failed', reason: 'handle_taken', handle: 'late' })
+  })
+
+  it("reads and writes a Bot's memory layer, builds its index and undoes a save", async () => {
     const memory = new MemoryService({
       root: path.join(tmpDir, 'memory'),
       log: () => {},
@@ -650,7 +758,7 @@ describe('BotManager & BotTools', () => {
     expect(await memory.list(scope)).toHaveLength(0)
   })
 
-  it('tracks non-empty main threads across resetMain, delete(keepSessions=true/false), and countSessions (#3116)', async () => {
+  it('tracks non-empty main threads across resetMain and countSessions, and keeps work sessions on delete', async () => {
     const bot = await manager.create({
       name: 'Release Lead',
       handle: 'rel',
@@ -678,14 +786,15 @@ describe('BotManager & BotTools', () => {
     })
     expect(manager.countSessions(bot.id)).toBe(1)
 
-    // Resetting a non-empty main thread archives it while keeping it counted as a historical session.
+    // Resetting a non-empty main thread keeps it as a chat to carry on, still counted.
     await manager.resetMain(bot.id)
-    expect(sessions.archived).toContain(first.sessionId)
+    expect(sessions.archived).not.toContain(first.sessionId)
     expect(manager.countSessions(bot.id)).toBe(1)
 
     // Starting a second main thread + dispatching a local work session counts all 3.
     const second = await manager.sendMain({ botId: bot.id, text: 'Audit CI failures' })
-    await manager.dispatch({
+    // Deleting a Bot removes its active and reset-archived chats; its work session stays.
+    const workReq = await manager.dispatch({
       botId: bot.id,
       targetHostId: null,
       projectPath: '/Users/dev/app',
@@ -694,26 +803,116 @@ describe('BotManager & BotTools', () => {
     })
     expect(manager.countSessions(bot.id)).toBe(3)
 
-    // Deleting with keepSessions=true delegates detaching without force-archiving active main first.
-    const archivedBeforeDelete = [...sessions.archived]
-    await manager.delete(bot.id, true)
-    expect(sessions.archived).toEqual(archivedBeforeDelete)
-    expect(sessions.archived).not.toContain(second.sessionId)
-    expect(sessions.detachedBots).toContain(bot.id)
+    await manager.delete(bot.id)
+    expect(sessions.releasedBots).toContain(bot.id)
+    expect(sessions.deleted).toContain(first.sessionId)
+    expect(sessions.deleted).toContain(second.sessionId)
+    expect(sessions.deleted).not.toContain(workReq.sessionId)
 
-    // Deleting another Bot with keepSessions=false removes both current and reset-archived main sessions.
+    // Asked not to keep them, deleting a Bot also deletes its work, here and on other computers.
+    remoteTargets[0]!.online = true
     const bot2 = await manager.create({
       name: 'Temp Bot',
       handle: 'temp',
       agentId: 'claude-code',
+      grants: [{ kind: 'computer', hostId: 'host-linux', level: 'write' }],
     })
     const m1 = await manager.sendMain({ botId: bot2.id, text: 'First main turn' })
     await manager.resetMain(bot2.id)
     const m2 = await manager.sendMain({ botId: bot2.id, text: 'Second main turn' })
+    const remoteReq = await manager.dispatch({
+      botId: bot2.id,
+      targetHostId: 'host-linux',
+      projectPath: '/srv/api',
+      title: 'Remote check',
+      prompt: 'Inspect remote logs',
+    })
     await manager.delete(bot2.id, false)
     expect(sessions.deletedBots).toContain(bot2.id)
     expect(sessions.deleted).toContain(m1.sessionId)
     expect(sessions.deleted).toContain(m2.sessionId)
+    expect(remoteCalls).toContainEqual({
+      kind: 'delete_session',
+      hostId: 'host-linux',
+      sessionId: remoteReq.sessionId,
+    })
+  })
+
+  it('exports a Bot with its chats, memory and space, then deletes its memory and turns off its Routines', async () => {
+    const isolatedDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bots-export-'))
+    const memoryRoot = path.join(isolatedDir, 'memory')
+    const isolatedSessions = makeFakeSessionBridge()
+    const offRoutines: string[] = []
+    const local = new BotManager({
+      userDataPath: isolatedDir,
+      platform: 'darwin',
+      hostName: () => 'Local Mac',
+      settings: () => settings,
+      projects: () => [],
+      agents: () => [fakeAgent('claude-code', 'Claude Code')],
+      sessions: {
+        ...isolatedSessions.bridge,
+        botChatTurns: async () => [
+          {
+            title: 'Fix login',
+            createdAt: 1_700_000_000_000,
+            turns: [
+              {
+                number: 1,
+                user: 'Fix the login retry',
+                assistant: 'Done.',
+                agentId: 'claude-code',
+              },
+            ],
+          },
+        ],
+      },
+      remote: async (): Promise<BotRemoteAnswer> => ({ ok: true, data: null }),
+      memoryDir: (botId) => path.join(memoryRoot, botId),
+      disableRoutines: async (botId) => {
+        offRoutines.push(botId)
+      },
+      emit: () => {},
+      log: () => {},
+    })
+    try {
+      await local.load()
+      const bot = await local.create({
+        name: 'Dev',
+        handle: 'dev',
+        agentId: 'claude-code',
+        roleMarkdown: 'You run the app repository.',
+      })
+      const memoryDir = path.join(memoryRoot, bot.id)
+      await mkdir(memoryDir, { recursive: true })
+      await writeFile(path.join(memoryDir, 'release.md'), 'Ship on Fridays')
+      const space = path.join(isolatedDir, 'bots', bot.id, 'workspace')
+      await mkdir(space, { recursive: true })
+      await writeFile(path.join(space, 'notes.md'), 'todo')
+
+      const { fileName, bytes } = await local.export(bot.id)
+      expect(fileName).toMatch(/^Dev-\d{4}-\d{2}-\d{2}\.zip$/)
+      const zip = await JSZip.loadAsync(bytes)
+      const definition = JSON.parse(await zip.file('bot.json')!.async('string')) as Record<
+        string,
+        unknown
+      >
+      expect(definition.handle).toBe('dev')
+      expect(definition).not.toHaveProperty('mainSessionId')
+      expect(await zip.file('ROLE.md')!.async('string')).toContain('app repository')
+      expect(await zip.file('memory/release.md')!.async('string')).toBe('Ship on Fridays')
+      expect(await zip.file('space/notes.md')!.async('string')).toBe('todo')
+      const chat = await zip.file('chats/01 Fix login.md')!.async('string')
+      expect(chat).toContain('Fix the login retry')
+      expect(chat).toContain('Done.')
+
+      await local.delete(bot.id)
+      await expect(stat(memoryDir)).rejects.toThrow()
+      expect(offRoutines).toEqual([bot.id])
+    } finally {
+      await local.dispose()
+      await rm(isolatedDir, { recursive: true, force: true })
+    }
   })
 
   it('migrates legacy targets to grants and enforces grants on dispatch, preamble and external routing', async () => {
@@ -1012,7 +1211,7 @@ describe('BotManager & BotTools', () => {
     }
   })
 
-  it('支持 Bot 专属 workspace 的列举、文本/二进制/截断读取、清理、定位及防穿越与防软链接逃逸', async () => {
+  it("lists, reads, cleans and reveals a Bot's workspace, refusing traversal and links out of it", async () => {
     const bot = await manager.create({
       name: '文件管家',
       handle: 'filer',
@@ -1033,11 +1232,11 @@ describe('BotManager & BotTools', () => {
       'utf8',
     )
     await writeFile(path.join(outsideDir, 'secret.txt'), 'TOP_SECRET', 'utf8')
-    // 构造指向工作域外部文件和外部目录的软链接
+    // Links to a file and a folder outside the workspace.
     await symlink(path.join(outsideDir, 'secret.txt'), path.join(workspaceRoot, 'escape-file.txt'))
     await symlink(outsideDir, path.join(workspaceRoot, 'escape-dir'))
 
-    // 1. workspaceList：文件夹优先、忽略逃逸软链接、递归总字节数准确
+    // 1. workspaceList: folders first, links out left out, every byte counted.
     const rootList = await manager.listWorkspace(bot.id)
     expect(rootList.botId).toBe(bot.id)
     const canonicalWorkspace = await realpath(path.join(tmpDir, 'bots', bot.id, 'workspace'))
@@ -1048,8 +1247,11 @@ describe('BotManager & BotTools', () => {
     )
     expect(await manager.isWorkspaceDir(await realpath(outsideDir))).toBe(false)
     expect(rootList.currentPath).toBe('')
+    // The space's notes and temporary parts exist from the start, empty.
     expect(rootList.entries.map((e) => `${e.kind}:${e.name}`)).toEqual([
       'folder:inbox',
+      'folder:notes',
+      'folder:tmp',
       'file:large.log',
       'file:notes.md',
       'file:nul.dat',
@@ -1059,7 +1261,7 @@ describe('BotManager & BotTools', () => {
     expect(rootList.entries[0]?.size).toBe(0)
     expect(rootList.totalBytes).toBeGreaterThan(BOT_WORKSPACE_READ_MAX_BYTES)
 
-    // 子目录列出
+    // A subfolder.
     const subList = await manager.listWorkspace(bot.id, 'inbox')
     expect(subList.currentPath).toBe('inbox')
     expect(subList.entries.map((e) => `${e.kind}:${e.path}`)).toEqual([
@@ -1067,7 +1269,7 @@ describe('BotManager & BotTools', () => {
       'file:inbox/todo.txt',
     ])
 
-    // 2. workspaceRead：普通 UTF-8 文本、超 512KB 截断、二进制后缀、NUL 字节
+    // 2. workspaceRead: UTF-8 text, truncation past 512 KB, a binary extension and a NUL byte.
     const note = await manager.readWorkspaceFile(bot.id, 'notes.md')
     expect(note).toMatchObject({
       path: 'notes.md',
@@ -1087,7 +1289,7 @@ describe('BotManager & BotTools', () => {
     const nul = await manager.readWorkspaceFile(bot.id, 'nul.dat')
     expect(nul).toMatchObject({ path: 'nul.dat', content: '', binary: true, truncated: false })
 
-    // 3. 路径穿越与软链接逃逸全部被严密拒绝
+    // 3. Traversal and links out of the workspace are refused.
     await expect(manager.listWorkspace(bot.id, '..')).rejects.toThrow(/workspace|"\.\."/i)
     await expect(manager.readWorkspaceFile(bot.id, '../bot.json')).rejects.toThrow(
       /workspace|"\.\."/i,
@@ -1100,7 +1302,7 @@ describe('BotManager & BotTools', () => {
     )
     expect(await readFile(path.join(outsideDir, 'secret.txt'), 'utf8')).toBe('TOP_SECRET')
 
-    // 4. workspaceReveal：目录与文件分别传参；无回调时安全返回 { ok: false }
+    // 4. workspaceReveal: folders and files told apart; { ok: false } without a callback.
     expect(await manager.revealWorkspace(bot.id)).toEqual({ ok: true })
     expect(revealed.at(-1)?.isDirectory).toBe(true)
     expect(await manager.revealWorkspace(bot.id, 'notes.md')).toEqual({ ok: true })
@@ -1124,7 +1326,8 @@ describe('BotManager & BotTools', () => {
       await headlessManager.dispose()
     }
 
-    // 5. workspaceClean：删除单条软链接只删链接本身绝不伤及外部文件；删除单文件与清空根目录保留 workspace/ 本身
+    // 5. workspaceClean: removing a link leaves its target alone; removing a file or emptying the
+    // root keeps workspace/ itself.
     expect(await manager.cleanWorkspace(bot.id, 'escape-dir')).toEqual({ removed: 1 })
     expect(await readFile(path.join(outsideDir, 'secret.txt'), 'utf8')).toBe('TOP_SECRET')
 
@@ -1133,7 +1336,12 @@ describe('BotManager & BotTools', () => {
     expect(cleanedAll.removed).toBeGreaterThanOrEqual(4)
     expect((await stat(workspaceRoot)).isDirectory()).toBe(true)
     const afterClean = await manager.listWorkspace(bot.id)
-    expect(afterClean.entries).toEqual([])
+    // Only the space's three parts come back, empty.
+    expect(afterClean.entries.map((e) => `${e.kind}:${e.name}:${e.itemCount}`)).toEqual([
+      'folder:inbox:0',
+      'folder:notes:0',
+      'folder:tmp:0',
+    ])
     expect(afterClean.totalBytes).toBe(0)
   })
 
@@ -1237,6 +1445,77 @@ describe('BotManager & BotTools', () => {
     }
   })
 
+  it('tells work on another computer how to deliver, reads its delivery and sends the answer back', async () => {
+    remoteTargets[0]!.online = true
+    const bot = await manager.create({
+      name: 'Dev',
+      handle: 'dev',
+      agentId: 'claude-code',
+      roleMarkdown: 'Open a PR into dev.',
+      grants: [{ kind: 'computer', hostId: 'host-linux', level: 'commands' }],
+    })
+    const work = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: 'host-linux',
+      projectPath: '/srv/api',
+      title: 'Fix the API',
+      prompt: 'Fix the API',
+      agentId: 'codex',
+    })
+    expect(work.worktree).toBe(true)
+    const sent = remoteCalls.find((c) => c.kind === 'dispatch_session')
+    expect(sent?.kind === 'dispatch_session' ? sent.context : '').toMatch(
+      /report_delivery[\s\S]*Open a PR into dev\./,
+    )
+
+    const reported = {
+      summary: 'Fixed the retry',
+      checks: [{ name: 'Tests', ok: true }],
+      checksMs: null,
+      rule: null,
+      steps: [],
+      base: 'dev',
+      added: 3,
+      removed: 1,
+      files: 1,
+      reportedAt: 123,
+    }
+    remoteHook = (call) =>
+      call.kind === 'work_delivery' && call.op === 'read'
+        ? { ok: true, data: { delivery: reported } }
+        : call.kind === 'work_delivery' && call.op === 'clean'
+          ? { ok: true, data: { result: call.why === 'merged' ? 'kept' : 'removed' } }
+          : undefined
+    await manager.onRemoteEvent({
+      kind: 'session_update',
+      hostId: 'host-linux',
+      sessionId: work.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      deliveryAt: 123,
+    })
+    const read = (await manager.workOf(bot.id)).find((w) => w.id === work.id)!
+    expect(read.delivery).toMatchObject({ summary: 'Fixed the retry', reportedAt: 123 })
+    // Not merged there, so its worktree stays until the user answers.
+    await vi.waitFor(() =>
+      expect(remoteCalls.some((c) => c.kind === 'work_delivery' && c.op === 'clean')).toBe(true),
+    )
+
+    const done = await manager.deliveryAction(work.id, 'discard')
+    expect(done.delivery).toMatchObject({ choice: 'discard' })
+    expect(done.delivery?.cleanedAt).toBeDefined()
+    const deliveryCalls = remoteCalls.filter((c) => c.kind === 'work_delivery')
+    expect(
+      deliveryCalls.map((c) =>
+        c.kind !== 'work_delivery' ? null : c.op === 'clean' ? `clean ${c.why}` : c.op,
+      ),
+    ).toEqual(['read', 'clean merged', 'clean discarded', 'sync'])
+    const sync = deliveryCalls.at(-1)
+    expect(sync?.kind === 'work_delivery' && sync.op === 'sync' && sync.delivery.choice).toBe(
+      'discard',
+    )
+  })
+
   it('settles direct-reply handoffs on first main turn and cleans up persisted tracking (#3214)', async () => {
     const bot = await manager.create({
       name: 'Direct Bot',
@@ -1244,6 +1523,7 @@ describe('BotManager & BotTools', () => {
       agentId: 'claude-code',
     })
     const { botSessionId, entryId } = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'user-sess-direct',
       text: 'Explain how retry backoff works',
@@ -1276,6 +1556,7 @@ describe('BotManager & BotTools', () => {
       agentId: 'claude-code',
     })
     const { botSessionId, entryId } = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'user-sess-1',
       text: 'Fix flaky auth tests in app',
@@ -1352,6 +1633,7 @@ describe('BotManager & BotTools', () => {
       limits: { maxConcurrent: 3, maxDaily: 20, timeLimitMinutes: 30, maxUnattendedRounds: 10 },
     })
     const { botSessionId, entryId } = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'user-sess-multi',
       text: 'Update API and CLI docs',
@@ -1436,6 +1718,7 @@ describe('BotManager & BotTools', () => {
 
     // Case 1: dispatched work session fails.
     const hFail = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'user-sess-fail',
       text: 'Run broken migration',
@@ -1480,6 +1763,7 @@ describe('BotManager & BotTools', () => {
 
     // Case 2: dispatched work session is cancelled by user (no main report scheduled).
     const hCancel = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'user-sess-cancel',
       text: 'Long running refactor',
@@ -1516,11 +1800,13 @@ describe('BotManager & BotTools', () => {
 
     // Case 1: H1 (dispatches R1) and H2 (direct reply) arrive back-to-back while main is busy.
     const h1 = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'sess-alpha',
       text: 'Deploy staging',
     })
     const h2 = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'sess-beta',
       text: 'What is our Node version?',
@@ -1610,11 +1896,13 @@ describe('BotManager & BotTools', () => {
         limits: { maxConcurrent: 4, maxDaily: 20, timeLimitMinutes: 30, maxUnattendedRounds: 10 },
       })
       const hA = await batchManager.handoff({
+        byUser: true,
         botId: batchBot.id,
         sessionId: 'sess-concurrent-a',
         text: 'Audit billing',
       })
       const hB = await batchManager.handoff({
+        byUser: true,
         botId: batchBot.id,
         sessionId: 'sess-concurrent-b',
         text: 'Audit search',
@@ -1695,6 +1983,7 @@ describe('BotManager & BotTools', () => {
     // Main is busy with an unrelated user turn when handoff arrives.
     sessions.runningSessions.add(mainSessionId)
     const { entryId } = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'sess-busy-main',
       text: 'Fix build and verify',
@@ -1785,6 +2074,7 @@ describe('BotManager & BotTools', () => {
 
     // H1 stays active across restart (work session finishes after restart).
     const h1 = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'sess-restart-live',
       text: 'Run nightly benchmark',
@@ -1806,6 +2096,7 @@ describe('BotManager & BotTools', () => {
 
     // H2 points to a source session whose update throws (simulating a deleted source session).
     const h2 = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'sess-deleted',
       text: 'Inspect logs',
@@ -1889,6 +2180,7 @@ describe('BotManager & BotTools', () => {
       // Also verify restart recovery when a work request already reached terminal state before restart
       // (e.g. crash occurred during the debounce window before main summary ran).
       const h3 = await restarted.handoff({
+        byUser: true,
         botId: bot.id,
         sessionId: 'sess-restart-terminal',
         text: 'Generate changelog',
@@ -2199,7 +2491,7 @@ describe('BotManager & BotTools', () => {
         },
         create: (d) => isolatedMgr.create(d),
         update: (id, c) => isolatedMgr.update(id, c),
-        delete: (id, keep) => isolatedMgr.delete(id, keep),
+        delete: (id) => isolatedMgr.delete(id),
         inspectTargetAccess: (p) => isolatedMgr.inspectTargetAccess(p),
         applyTargetAccessGrant: (p) => isolatedMgr.applyTargetAccessGrant(p),
         workOf: (id) => isolatedMgr.workOf(id),
@@ -2348,6 +2640,204 @@ describe('BotManager & BotTools', () => {
     }
   })
 
+  it('matches a local target typed through a symlink against registered projects and grants', async () => {
+    const base = await realpath(tmpDir)
+    const realProj = path.join(base, 'real', 'proj')
+    await mkdir(realProj, { recursive: true })
+    const typed = path.join(base, 'alias')
+    await symlink(realProj, typed)
+    const projects: Project[] = [
+      { path: realProj, name: 'proj', missing: false, lastOpenedAt: 1000 },
+    ]
+    const linkedMgr = new BotManager({
+      userDataPath: path.join(base, 'data'),
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => settings,
+      projects: () => projects,
+      agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+      sessions: sessions.bridge,
+      remote: async (): Promise<BotRemoteAnswer> => ({ ok: true, data: [] }),
+      emit: (event) => events.push(event),
+      log: () => {},
+      reportDebounceMs: 10,
+    })
+    try {
+      await linkedMgr.load()
+      const granted = await linkedMgr.create({
+        name: 'Dev',
+        handle: 'dev',
+        agentId: 'claude-code',
+        grants: [
+          { kind: 'project', hostId: null, path: realProj, name: 'proj', level: 'commands' },
+        ],
+      })
+      const checked = await linkedMgr.checkDispatchTarget({
+        botId: granted.id,
+        targetHostId: null,
+        projectPath: typed,
+      })
+      expect(checked.verdict).toMatchObject({ ok: true, project: { path: realProj } })
+
+      const inspected = await linkedMgr.inspectTargetAccess({
+        botId: granted.id,
+        sessionId: 'main',
+        hostId: null,
+        projectPath: typed,
+        reason: 'Start',
+        level: 'full',
+      })
+      expect(inspected).toMatchObject({ kind: 'ask', card: { requestedProjectPath: realProj } })
+
+      const request = await linkedMgr.dispatch({
+        botId: granted.id,
+        targetHostId: null,
+        projectPath: typed,
+        title: 'Fix add',
+        prompt: 'Fix the add function',
+      })
+      expect(request.projectPath).toBe(realProj)
+
+      // "Just this once" for the path as the agent typed it.
+      const ungranted = await linkedMgr.create({
+        name: 'Ops',
+        handle: 'ops',
+        agentId: 'claude-code',
+      })
+      const once = await linkedMgr.dispatch({
+        botId: ungranted.id,
+        targetHostId: null,
+        projectPath: typed,
+        title: 'Check add',
+        prompt: 'Check the add function',
+        once: 'commands',
+      })
+      expect(once.projectPath).toBe(realProj)
+
+      // A path that does not exist is still refused.
+      const missing = await linkedMgr.checkDispatchTarget({
+        botId: granted.id,
+        targetHostId: null,
+        projectPath: path.join(base, 'missing'),
+      })
+      expect(missing.verdict.ok).toBe(false)
+    } finally {
+      await linkedMgr.dispose()
+    }
+  })
+
+  it('asks for a plain folder as a folder grant and returns a refused start as a reason', async () => {
+    const base = await realpath(tmpDir)
+    const proj = path.join(base, 'proj')
+    const other = path.join(base, 'other')
+    await mkdir(proj, { recursive: true })
+    await mkdir(other, { recursive: true })
+    const projects: Project[] = [{ path: proj, name: 'proj', missing: false, lastOpenedAt: 1000 }]
+    const mgr = new BotManager({
+      userDataPath: path.join(base, 'data'),
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => settings,
+      projects: () => projects,
+      agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+      sessions: sessions.bridge,
+      remote: async (): Promise<BotRemoteAnswer> => ({ ok: true, data: [] }),
+      emit: (event) => events.push(event),
+      log: () => {},
+      reportDebounceMs: 10,
+    })
+    try {
+      await mgr.load()
+      const bot = await mgr.create({
+        name: 'Dev',
+        handle: 'dev',
+        agentId: 'claude-code',
+        grants: [{ kind: 'project', hostId: null, path: proj, name: 'proj', level: 'commands' }],
+      })
+      const mainSessionId = await mgr.ensureMainSession(bot.id)
+      const cards: BotTargetAccessAsk[] = []
+      let answer: BotTargetAccessAnswer = { decision: 'decline' }
+      const tools = new BotTools({
+        list: () => mgr.list(),
+        get: (id) => mgr.get(id),
+        findByHandle: () => null,
+        create: (d) => mgr.create(d),
+        update: (id, c) => mgr.update(id, c),
+        delete: (id) => mgr.delete(id),
+        inspectTargetAccess: (p) => mgr.inspectTargetAccess(p),
+        applyTargetAccessGrant: (p) => mgr.applyTargetAccessGrant(p),
+        workOf: (id) => mgr.workOf(id),
+        handoff: (p) => mgr.handoff(p),
+        countSessions: (id) => mgr.countSessions(id),
+        allowAgentHandoff: () => true,
+        botIdOfSession: (sid) => (sid === mainSessionId ? bot.id : null),
+        sessionAgent: () => 'claude-code',
+        agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+        ask: () => null,
+        settle: () => {},
+        askTargetAccess: (_sessionId, ask) => {
+          cards.push(ask)
+          return { entryId: `card-${cards.length}`, answer: Promise.resolve(answer) }
+        },
+      })
+      const start = (projectPath: string) =>
+        mgr.dispatchAsking(
+          {
+            botId: bot.id,
+            targetHostId: null,
+            projectPath,
+            title: 'Look',
+            prompt: 'Look around',
+            source: { kind: 'main', sessionId: mainSessionId, hostId: null },
+          },
+          mainSessionId,
+          (target) =>
+            tools.requestForDispatch(
+              { sessionId: mainSessionId, project: '' },
+              { ...target, level: 'commands', reason: 'Start "Look"' },
+            ),
+        )
+      const folderGrants = async () =>
+        (await mgr.get(bot.id)).grants.filter((grant) => grant.kind === 'folder')
+
+      // Deny comes back as a reason, not an error.
+      const denied = await start(other)
+      expect(denied.ok).toBe(false)
+      expect(cards[0]).toMatchObject({
+        requestedFolder: true,
+        requestedProjectPath: other,
+        requestedProjectName: 'other',
+        availableProjects: [],
+      })
+
+      // Just this once starts the work and keeps nothing.
+      answer = { decision: 'allow_once', projectMode: 'selected_projects', projectPaths: [] }
+      const once = await start(other)
+      expect(once).toMatchObject({ ok: true, request: { projectPath: other } })
+      expect(await folderGrants()).toEqual([])
+
+      // Add to grants keeps the folder at the level answered.
+      answer = {
+        decision: 'allow_permanent',
+        projectMode: 'selected_projects',
+        projectPaths: [],
+        level: 'write',
+      }
+      expect((await start(other)).ok).toBe(true)
+      expect(await folderGrants()).toEqual([
+        expect.objectContaining({ kind: 'folder', hostId: null, path: other, level: 'write' }),
+      ])
+
+      // A missing or unsafe folder is refused without a card.
+      const asked = cards.length
+      expect(await start(path.join(base, 'missing'))).toMatchObject({ ok: false })
+      expect(await start('/etc')).toMatchObject({ ok: false })
+      expect(cards.length).toBe(asked)
+    } finally {
+      await mgr.dispose()
+    }
+  })
+
   it('resets unattendedRounds on real user main messages, posts one pause notice at limit, and resumes reports', async () => {
     const bot = await manager.create({
       name: 'Coord Bot',
@@ -2458,7 +2948,7 @@ describe('BotManager & BotTools', () => {
       findByHandle: () => null,
       create: (d) => manager.create(d),
       update: (id, c) => manager.update(id, c),
-      delete: (id, keep) => manager.delete(id, keep),
+      delete: (id) => manager.delete(id),
       workOf: (id) => manager.workOf(id),
       readWorkReply: (botId, requestId) => manager.readRequestReply(botId, requestId),
       handoff: (p) => manager.handoff(p),
@@ -3793,6 +4283,7 @@ describe('Bot work finishes, reports and times out reliably (#3692)', () => {
     const bot = await makeBot(manager)
 
     const direct = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'user-sess-a',
       text: 'Explain the retry policy',
@@ -3819,6 +4310,7 @@ describe('Bot work finishes, reports and times out reliably (#3692)', () => {
     expect(sessions.reports[0]!.text).toContain('Retries back off up to 30s.')
 
     const failing = await manager.handoff({
+      byUser: true,
       botId: bot.id,
       sessionId: 'user-sess-b',
       text: 'Summarize the incident',
@@ -4189,7 +4681,7 @@ describe('Work in the Bot own folder reaches granted projects (#3711)', () => {
     expect(sessions.reports).toHaveLength(2)
     expect(sessions.reports[1]).toMatchObject({
       sessionId: folder.sessionId,
-      from: { hostId: 'host-linux', ended: { stopReason: null } },
+      from: { hostId: 'host-linux', ended: { stopReason: 'cancelled' } },
     })
 
     await manager.onLocalSessionUpdate({
@@ -4633,7 +5125,8 @@ describe('Bot topics and grouped retries (#3696)', () => {
 
     const reset = await manager.resetMain(bot.id)
     expect(reset.mainSessionId).toBeNull()
-    expect(sessions.archived).toContain(first.sessionId)
+    expect(sessions.archived).not.toContain(first.sessionId)
+    expect(reset.chats?.find((chat) => chat.sessionId === first.sessionId)?.kind).toBe('user')
     expect(reset.roleMarkdown).toContain('Review pull requests.')
     expect((await manager.workOf(bot.id)).map((r) => r.id)).toEqual([req.id])
 
@@ -5417,6 +5910,8 @@ describe('Bot folder work restart and dropped report guards (#3753)', () => {
               id: 'main',
               title: { en: 'Chat' },
               shortLabel: 'CH',
+              // A chat plugin without per-Bot connections does not run, so this one is a shared app.
+              capabilities: { sharedApp: true },
             },
             permissions: [],
             missingRequiredSettings: [],
@@ -5458,7 +5953,7 @@ describe('Bot folder work restart and dropped report guards (#3753)', () => {
       agentId: 'claude-code',
       grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
       channels: {
-        'plugin:chat:main': { enabled: true, replyMode: 'summary' },
+        'plugin:chat:main': { enabled: true, replyMode: 'auto', replyLength: 'summary' },
       },
     })
     await first.sendMain({ botId: bot.id, text: 'Standing by' })
@@ -6700,7 +7195,7 @@ describe('Peer Bot-to-Bot handoff, provenance and 30-day idle dismissal (#3905)'
     if (tmpDir) await rm(tmpDir, { recursive: true, force: true })
   })
 
-  it('hands off peer-to-peer from Bot main chat with fromBot=true, enforces 1-hop limit, and reports back', async () => {
+  it('hands off peer-to-peer from Bot main chat with fromBot=true, refuses handing back, and reports back', async () => {
     const dev = await manager.create({
       name: 'Dev',
       handle: 'dev',
@@ -6727,7 +7222,7 @@ describe('Peer Bot-to-Bot handoff, provenance and 30-day idle dismissal (#3905)'
       manager.handoff({ botId: dev.id, sessionId: devMain, text: 'Loop to self' }),
     ).rejects.toThrow('cannot hand off work to itself')
 
-    // Peer handoff Dev -> Docs records fromBot=true on Dev's main thread and marks Docs main turn as a handoff.
+    // Peer handoff Dev -> Docs records fromBot=true on Dev's main thread and runs as Docs's own job.
     const handoff = await manager.handoff({
       botId: docs.id,
       sessionId: devMain,
@@ -6738,56 +7233,50 @@ describe('Peer Bot-to-Bot handoff, provenance and 30-day idle dismissal (#3905)'
       fromBot: true,
       status: 'sent',
     })
-    expect(manager.isHandoffMainTurn(handoff.botSessionId)).toBe(true)
+    const jobSessionId = handoff.botSessionId!
+    expect(jobSessionId).toMatch(/^work-/)
+    expect(manager.isHandoffMainTurn(jobSessionId)).toBe(false)
 
-    // 2nd-hop handoff from Docs's main chat during the handoff turn is refused.
+    // Handing it back to Dev, already on the chain, is refused.
     await expect(
-      manager.handoff({ botId: qa.id, sessionId: handoff.botSessionId, text: 'Pass to QA' }),
-    ).rejects.toThrow('one hop only')
+      manager.handoff({ botId: dev.id, sessionId: jobSessionId, text: 'Back to Dev' }),
+    ).rejects.toThrow("Dev is already on this job's chain (Dev → Docs)")
+    expect(qa.id).toBeTruthy()
 
-    // Work dispatched by Docs during the handoff turn inherits Docs's own grant (write, not clamped to Ask)
-    // and is marked handedOff=true so it cannot hand off a 2nd hop either.
+    // Work the job starts in a project inherits Docs's own grant (write, not clamped to Ask) and
+    // the job's chain, so it cannot go back to Dev either.
     const req = await manager.dispatch({
       botId: docs.id,
       targetHostId: null,
       projectPath: '/Users/dev/website',
       title: 'Update pairing docs',
       prompt: 'Update pairing docs for the new port',
-      source: { kind: 'main', sessionId: handoff.botSessionId, hostId: null },
+      parentSessionId: jobSessionId,
     })
     expect(req.handedOff).toBe(true)
+    expect(req.handoffChain).toEqual([dev.id, docs.id])
     expect(req.level).toBe('write')
     await expect(
-      manager.handoff({ botId: qa.id, sessionId: req.sessionId!, text: 'Second hop from work' }),
-    ).rejects.toThrow('one hop only')
+      manager.handoff({ botId: dev.id, sessionId: req.sessionId!, text: 'Back from work' }),
+    ).rejects.toThrow("Dev is already on this job's chain")
 
-    // Docs main ends dispatch turn -> work session finishes -> Docs main reports conclusion -> Dev main gets report.
-    sessions.repliesBySession.set(handoff.botSessionId, 'Dispatched docs update.')
-    await manager.onLocalSessionUpdate({
-      sessionId: handoff.botSessionId,
-      status: 'ready',
-      permissionCount: 0,
-    })
-    const sentBeforeWorkDone = sessions.sent.length
+    // The project work ends -> it reports to the job -> the job ends -> Dev main gets the report.
     sessions.repliesBySession.set(req.sessionId!, 'Updated docs/relay-pairing.md.')
     await manager.onLocalSessionUpdate({
       sessionId: req.sessionId!,
       status: 'ready',
       permissionCount: 0,
     })
-    await vi.waitFor(() => expect(sessions.sent.length).toBeGreaterThan(sentBeforeWorkDone))
+    expect(sessions.reports.some((r) => r.sessionId === jobSessionId)).toBe(true)
+    expect(sessions.handoffs.find((h) => h.entryId === handoff.entryId)?.status).toBe('sent')
 
-    // During summary turn, Docs main is still handling the handoff -> still blocks create_bot / 2nd hop.
-    expect(manager.isHandoffMainTurn(handoff.botSessionId)).toBe(true)
-
-    sessions.repliesBySession.set(handoff.botSessionId, 'Updated the relay pairing guide.')
+    sessions.repliesBySession.set(jobSessionId, 'Updated the relay pairing guide.')
     await manager.onLocalSessionUpdate({
-      sessionId: handoff.botSessionId,
+      sessionId: jobSessionId,
       status: 'ready',
       permissionCount: 0,
     })
 
-    expect(manager.isHandoffMainTurn(handoff.botSessionId)).toBe(false)
     expect(sessions.handoffs.find((h) => h.entryId === handoff.entryId)).toMatchObject({
       status: 'completed',
       summary: 'Updated the relay pairing guide.',
@@ -6797,6 +7286,9 @@ describe('Peer Bot-to-Bot handoff, provenance and 30-day idle dismissal (#3905)'
         (r) => r.sessionId === devMain && r.text.includes('Updated the relay pairing guide.'),
       ),
     ).toBe(true)
+    // Docs's main chat never took the job.
+    const docsMain = (await manager.get(docs.id)).mainSessionId
+    expect(sessions.sent.filter((m) => docsMain !== null && m.sessionId === docsMain)).toEqual([])
   })
 
   it('persists createdBy provenance and idleDismissedAt across restart and clears dismissal on new work', async () => {
@@ -6875,5 +7367,968 @@ describe('Peer Bot-to-Bot handoff, provenance and 30-day idle dismissal (#3905)'
     const worked = await manager.get(docs.id)
     expect(worked.lastWorkAt).toBe(clock)
     expect(worked.idleDismissedAt).toBeUndefined()
+  })
+})
+
+describe('Stopped child work terminal state and late report suppression (#3953)', () => {
+  let tmpDir: string
+  let events: HostEvent[]
+  let sessions: ReturnType<typeof makeFakeSessionBridge>
+  let manager: BotManager
+  let settings: HostSettings
+  let clock: number
+  let remoteTargets: BotHostTarget[]
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bots-stop-report-'))
+    events = []
+    sessions = makeFakeSessionBridge()
+    clock = Date.UTC(2026, 11, 4, 6, 0, 0)
+    const baseSettings = makeHostSettings()
+    settings = {
+      ...baseSettings,
+      bots: { allowAgentHandoff: true, ...baseSettings.bots, maxConcurrent: 4 },
+    }
+    remoteTargets = [
+      {
+        hostId: 'host-linux',
+        name: 'Linux Build Box',
+        platform: 'linux',
+        online: true,
+        self: false,
+        projects: [{ path: '/srv/api', name: 'api' }],
+        agents: [{ id: 'claude-code', name: 'Claude Code', ready: true, mcp: true }],
+        load: null,
+      },
+    ]
+    const localProjects: Project[] = [
+      { path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1000 },
+    ]
+    manager = new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => settings,
+      projects: () => localProjects,
+      agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+      sessions: sessions.bridge,
+      remote: async (call) => {
+        if (call.kind === 'list_targets') return { ok: true, data: remoteTargets }
+        if (call.kind === 'dispatch_session') {
+          return { ok: true, data: { sessionId: 'remote-work-1', branch: 'main' } }
+        }
+        if (call.kind === 'read_session_reply') {
+          return { ok: true, data: 'Next I will verify remote logs...' }
+        }
+        return { ok: true, data: null }
+      },
+      emit: (event) => events.push(event),
+      log: () => {},
+      now: () => clock,
+      reportDebounceMs: 150,
+    })
+    await manager.load()
+  })
+
+  afterEach(async () => {
+    await manager.dispose()
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  async function makeBot() {
+    return manager.create({
+      name: 'Ops Bot',
+      handle: 'ops',
+      agentId: 'claude-code',
+      grants: [
+        { kind: 'project', hostId: null, path: '/Users/dev/app', level: 'read' },
+        { kind: 'project', hostId: 'host-linux', path: '/srv/api', level: 'read' },
+      ],
+      limits: { ...DEFAULT_BOT_LIMITS, maxConcurrent: 4 },
+    })
+  }
+
+  it('marks a Bot work session cancelled on stop_session and never emits a partial completed report', async () => {
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Investigate the issue' })
+    const mainSessionId = (await manager.get(bot.id)).mainSessionId!
+
+    const req = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Read-only audit',
+      prompt: 'Inspect logs',
+    })
+    expect(req.status).toBe('running')
+    // Simulate mid-turn intermediate progress text left in the stopped child session.
+    sessions.repliesBySession.set(req.sessionId!, 'Next I will verify the remaining files...')
+
+    // Parent Bot main stops the read-only child after answering from existing evidence.
+    const stopId = manager.beginSessionStop({
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionId: req.sessionId!,
+      cascade: true,
+    })
+    await manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'cancelled',
+    })
+    await manager.finishSessionStop({
+      stopId,
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionIds: [req.sessionId!],
+      cascade: true,
+    })
+
+    // Even a late passive session update arriving afterward cannot reopen or report the stopped work.
+    await manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock + 50,
+      lastTurnReason: 'end_turn',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    const updated = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
+    expect(updated.status).toBe('cancelled')
+    expect(updated.summary).toBeNull()
+    expect(updated.error).toBeNull()
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+    ).toHaveLength(0)
+    expect(sessions.dispatches.at(-1)).toMatchObject({
+      requestId: req.id,
+      status: 'cancelled',
+    })
+  })
+
+  it('cancels a pending debounced report when stop_session races after turn end while preserving sibling reports', async () => {
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Run two checks' })
+    const mainSessionId = (await manager.get(bot.id)).mainSessionId!
+
+    const stoppedReq = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Check A (stopped in debounce window)',
+      prompt: 'Check A',
+    })
+    const keptReq = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Check B (completed)',
+      prompt: 'Check B',
+    })
+    sessions.repliesBySession.set(stoppedReq.sessionId!, 'Partial progress on A...')
+    sessions.repliesBySession.set(keptReq.sessionId!, 'Final result for B.')
+
+    // Both finish and enter the debounce window before flushMainReports fires.
+    await Promise.all([
+      manager.onLocalSessionUpdate({
+        sessionId: stoppedReq.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: clock,
+        lastTurnReason: 'end_turn',
+      }),
+      manager.onLocalSessionUpdate({
+        sessionId: keptReq.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: clock,
+        lastTurnReason: 'end_turn',
+      }),
+    ])
+
+    // Parent stops Check A inside the debounce window.
+    const stopId = manager.beginSessionStop({
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionId: stoppedReq.sessionId!,
+      cascade: true,
+    })
+    await manager.finishSessionStop({
+      stopId,
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionIds: [stoppedReq.sessionId!],
+      cascade: true,
+    })
+
+    await vi.waitFor(() => {
+      expect(
+        sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+      ).toHaveLength(1)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    const reports = sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report'))
+    expect(reports).toHaveLength(1)
+    expect(reports[0]!.text).toContain(keptReq.id)
+    expect(reports[0]!.text).not.toContain(stoppedReq.id)
+    expect(reports[0]!.text).not.toContain('Partial progress on A')
+
+    const ledger = await manager.workOf(bot.id)
+    expect(ledger.find((r) => r.id === stoppedReq.id)?.status).toBe('cancelled')
+    expect(ledger.find((r) => r.id === stoppedReq.id)?.summary).toBeNull()
+    expect(ledger.find((r) => r.id === keptReq.id)?.status).toBe('delivered')
+  })
+
+  it('suppresses report delivery when stop_session races with an in-flight readWorkReply', async () => {
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Investigate' })
+    const mainSessionId = (await manager.get(bot.id)).mainSessionId!
+
+    const req = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'In-flight reply race',
+      prompt: 'Check status',
+    })
+
+    let resolveReply!: (value: string | null) => void
+    vi.mocked(sessions.bridge.readLatestReply).mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveReply = resolve
+        }),
+    )
+
+    // Session transitions to ready and yields inside readWorkReply.
+    const updatePromise = manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'end_turn',
+    })
+    await Promise.resolve()
+
+    // While readWorkReply is in flight, parent calls stop_session.
+    const stopId = manager.beginSessionStop({
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionId: req.sessionId!,
+      cascade: true,
+    })
+    // Reply resolves mid-stop before finishSessionStop runs.
+    resolveReply('Next I will check module X...')
+    await updatePromise
+
+    await manager.finishSessionStop({
+      stopId,
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionIds: [req.sessionId!],
+      cascade: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    const updated = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
+    expect(updated.status).toBe('cancelled')
+    expect(updated.summary).toBeNull()
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+    ).toHaveLength(0)
+  })
+
+  it('drops already-queued main-session reports via dropPendingReports when stop_session arrives after debounce', async () => {
+    const dropSpy = vi.fn(() => 1)
+    sessions.bridge.dropPendingReports = dropSpy
+
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Investigate' })
+    const mainSessionId = (await manager.get(bot.id)).mainSessionId!
+    sessions.runningSessions.add(mainSessionId)
+
+    const req = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Already-queued report race',
+      prompt: 'Check files',
+    })
+
+    await manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'end_turn',
+    })
+    await vi.waitFor(() => {
+      expect(
+        sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+      ).toHaveLength(1)
+    })
+
+    const stopId = manager.beginSessionStop({
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionId: req.sessionId!,
+      cascade: true,
+    })
+    await manager.finishSessionStop({
+      stopId,
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionIds: [req.sessionId!],
+      cascade: true,
+    })
+
+    expect(dropSpy).toHaveBeenCalledWith(mainSessionId, [req.sessionId!], null)
+    const updated = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
+    expect(updated.status).toBe('cancelled')
+    expect(updated.summary).toBeNull()
+  })
+
+  it('marks work cancelled without reporting when a local or remote session ends with lastTurnReason cancelled', async () => {
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Run work' })
+
+    const localReq = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Local user-stopped work',
+      prompt: 'Inspect',
+    })
+    sessions.repliesBySession.set(localReq.sessionId!, 'Mid-turn progress text...')
+    await manager.onLocalSessionUpdate({
+      sessionId: localReq.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'cancelled',
+    })
+
+    const remoteReq = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: 'host-linux',
+      projectPath: '/srv/api',
+      title: 'Remote user-stopped work',
+      prompt: 'Inspect remote',
+    })
+    expect(remoteReq.status).toBe('running')
+    expect(remoteReq.sessionId).toBe('remote-work-1')
+    await manager.onRemoteEvent({
+      kind: 'session_update',
+      hostId: 'host-linux',
+      sessionId: remoteReq.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'cancelled',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    const ledger = await manager.workOf(bot.id)
+    expect(ledger.find((r) => r.id === localReq.id)).toMatchObject({
+      status: 'cancelled',
+      summary: null,
+    })
+    expect(ledger.find((r) => r.id === remoteReq.id)).toMatchObject({
+      status: 'cancelled',
+      summary: null,
+    })
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+    ).toHaveLength(0)
+  })
+
+  it('never marks cancelled work delivered when cancelRequest triggers synchronous session ready updates', async () => {
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Start work' })
+    const req = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Sync teardown race',
+      prompt: 'Check',
+    })
+    sessions.repliesBySession.set(req.sessionId!, 'Partial step 1...')
+
+    // Simulate stopSession emitting a ready summary without lastTurnReason mid-teardown.
+    vi.mocked(sessions.bridge.stopSession!).mockImplementationOnce(async (sessionId) => {
+      sessions.stopped.push(sessionId)
+      await manager.onLocalSessionUpdate({
+        sessionId,
+        status: 'ready',
+        permissionCount: 0,
+      })
+    })
+
+    const cancelled = await manager.cancelRequest(req.id)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    expect(cancelled.status).toBe('cancelled')
+    expect(cancelled.summary).toBeNull()
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+    ).toHaveLength(0)
+  })
+
+  it('suppresses folder-work child report when the parent folder session stops it and marks external cancel non-actionable', async () => {
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Triage' })
+
+    const folder = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '',
+      title: 'Folder triage',
+      prompt: 'Investigate',
+      workspace: true,
+    })
+    const selfStoppedChild = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Read-only child',
+      prompt: 'Check logs',
+      parentSessionId: folder.sessionId!,
+    })
+    sessions.repliesBySession.set(selfStoppedChild.sessionId!, 'Next I will verify...')
+
+    // Folder work itself calls stop_session on its child: no report should wake the folder session.
+    const stopId = manager.beginSessionStop({
+      callerSessionId: folder.sessionId!,
+      targetHostId: null,
+      sessionId: selfStoppedChild.sessionId!,
+      cascade: true,
+    })
+    await manager.onLocalSessionUpdate({
+      sessionId: selfStoppedChild.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'cancelled',
+    })
+    await manager.finishSessionStop({
+      stopId,
+      callerSessionId: folder.sessionId!,
+      targetHostId: null,
+      sessionIds: [selfStoppedChild.sessionId!],
+      cascade: true,
+    })
+
+    expect(sessions.reports).toHaveLength(0)
+    expect((await manager.workOf(bot.id)).find((r) => r.id === selfStoppedChild.id)?.status).toBe(
+      'cancelled',
+    )
+
+    // External cancellation while folder work is waiting delivers a clearly-marked stopped report without partial summary.
+    const externallyStoppedChild = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Externally cancelled child',
+      prompt: 'Check more logs',
+      parentSessionId: folder.sessionId!,
+    })
+    sessions.repliesBySession.set(externallyStoppedChild.sessionId!, 'Incomplete partial note...')
+    await manager.cancelRequest(externallyStoppedChild.id)
+
+    expect(sessions.reports).toHaveLength(1)
+    expect(sessions.reports[0]!.sessionId).toBe(folder.sessionId)
+    expect(sessions.reports[0]!.from.ended?.stopReason).toBe('cancelled')
+    expect(sessions.reports[0]!.text).toContain('[Bot work report — 1 item stopped]')
+    expect(sessions.reports[0]!.text).toContain('cancelled (stopped')
+    expect(sessions.reports[0]!.text).not.toContain('Incomplete partial note')
+    expect(sessions.reports[0]!.text).not.toContain('(completed)')
+  })
+
+  it('blocks racing remote session_update during stop_session and re-arms deferred reports on cancelSessionStop', async () => {
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Check remote' })
+    const mainSessionId = (await manager.get(bot.id)).mainSessionId!
+
+    const remoteReq = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: 'host-linux',
+      projectPath: '/srv/api',
+      title: 'Remote read-only check',
+      prompt: 'Inspect remote logs',
+    })
+    expect(remoteReq.status).toBe('running')
+    expect(remoteReq.sessionId).toBe('remote-work-1')
+
+    // Remote stop begins; a racing `end_turn` remote event arrives while stop RPC is in flight.
+    const stopId = manager.beginSessionStop({
+      callerSessionId: mainSessionId,
+      targetHostId: 'host-linux',
+      sessionId: remoteReq.sessionId!,
+      cascade: true,
+    })
+    await manager.onRemoteEvent({
+      kind: 'session_update',
+      hostId: 'host-linux',
+      sessionId: remoteReq.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'end_turn',
+    })
+    await manager.finishSessionStop({
+      stopId,
+      callerSessionId: mainSessionId,
+      targetHostId: 'host-linux',
+      sessionIds: [remoteReq.sessionId!],
+      cascade: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    const updated = (await manager.workOf(bot.id)).find((r) => r.id === remoteReq.id)!
+    expect(updated.status).toBe('cancelled')
+    expect(updated.summary).toBeNull()
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+    ).toHaveLength(0)
+
+    // Contrast: if a stop guard is rolled back via cancelSessionStop, a deferred pending report flushes.
+    const localReq = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Rollback test',
+      prompt: 'Run check',
+    })
+    await manager.onLocalSessionUpdate({
+      sessionId: localReq.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'end_turn',
+    })
+    const rollbackStopId = manager.beginSessionStop({
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionId: localReq.sessionId!,
+      cascade: true,
+    })
+    // Wait past debounce while guard holds the report deferred, then roll back.
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+    ).toHaveLength(0)
+
+    manager.cancelSessionStop(rollbackStopId)
+    await vi.waitFor(() => {
+      expect(
+        sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+      ).toHaveLength(1)
+    })
+  })
+})
+
+describe('Bots hand work along a chain started by the user, and private Bots (#4061, #4062)', () => {
+  let tmpDir: string
+  let sessions: ReturnType<typeof makeFakeSessionBridge>
+  let settings: HostSettings
+  let manager: BotManager
+  let clock: number
+
+  function makeManager(): BotManager {
+    return new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => settings,
+      projects: () => [
+        { path: '/Users/dev/KettuAI', name: 'KettuAI', missing: false, lastOpenedAt: 1000 },
+      ],
+      agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+      sessions: sessions.bridge,
+      emit: () => {},
+      log: () => {},
+      now: () => clock,
+      reportDebounceMs: 10,
+    })
+  }
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bots-4061-'))
+    sessions = makeFakeSessionBridge()
+    settings = makeHostSettings({ bots: { maxConcurrent: 6, allowAgentHandoff: true } })
+    clock = Date.UTC(2026, 11, 4, 9, 0, 0)
+    manager = makeManager()
+    await manager.load()
+  })
+
+  afterEach(async () => {
+    await manager?.dispose()
+    if (tmpDir) await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  const grant = [{ kind: 'computer' as const, hostId: null, level: 'commands' as const }]
+  const make = (name: string, handle: string) =>
+    manager.create({ name, handle, agentId: 'claude-code', grants: grant })
+
+  async function endTurn(sessionId: string, reply: string) {
+    sessions.repliesBySession.set(sessionId, reply)
+    await manager.onLocalSessionUpdate({ sessionId, status: 'ready', permissionCount: 0 })
+  }
+
+  /** The prompt a hand-off's own session started with. */
+  async function jobPrompt(sessionId: string): Promise<string> {
+    const mock = vi.mocked(sessions.bridge.createWorkSession)
+    for (let i = 0; i < mock.mock.calls.length; i++) {
+      const created = await mock.mock.results[i]!.value
+      if (created.sessionId === sessionId) return mock.mock.calls[i]![0].prompt
+    }
+    return ''
+  }
+
+  it('passes the user’s work on along a chain, never back to a Bot already on it', async () => {
+    const chief = await make('Chief', 'chief')
+    const x = await make('X Ops', 'x-ops')
+    const dev = await make('Dev', 'dev')
+    const chiefMain = await manager.ensureMainSession(chief.id)
+
+    const first = await manager.handoff({
+      botId: x.id,
+      sessionId: chiefMain,
+      text: 'Write this week’s report on the account.\nUse last week’s as the model.',
+      title: 'Write the weekly report',
+    })
+    expect(manager.handoffTrailOf(first.botSessionId!)).toEqual({
+      origin: 'owner',
+      chain: [chief.id, x.id],
+      botId: x.id,
+    })
+    const forwarded = await jobPrompt(first.botSessionId!)
+    expect(forwarded).toContain('[Handed to you by Bot "Chief" (@chief)')
+    expect(forwarded).toContain('job: Write the weekly report]')
+    expect(forwarded).toContain(
+      "Bots already on this job's chain, which cannot be handed it again: Chief.",
+    )
+
+    // X Ops passes part of it on to Dev.
+    const second = await manager.handoff({
+      botId: dev.id,
+      sessionId: first.botSessionId!,
+      text: 'Check the follower numbers',
+    })
+    expect(manager.handoffTrailOf(second.botSessionId!).chain).toEqual([chief.id, x.id, dev.id])
+    expect(await jobPrompt(second.botSessionId!)).toContain(
+      "Bots already on this job's chain, which cannot be handed it again: Chief, X Ops.",
+    )
+
+    // Neither Chief nor X Ops can be handed it back.
+    await expect(
+      manager.handoff({ botId: chief.id, sessionId: second.botSessionId!, text: 'Back to you' }),
+    ).rejects.toThrow(
+      "Chief is already on this job's chain (Chief → X Ops → Dev), so it cannot be handed back " +
+        'to it. Finish it here, or hand it to a Bot not on the chain.',
+    )
+    await expect(
+      manager.handoff({ botId: x.id, sessionId: second.botSessionId!, text: 'Back to you' }),
+    ).rejects.toThrow("X Ops is already on this job's chain")
+
+    // Work Dev starts for it keeps the chain.
+    const work = await manager.dispatch({
+      botId: dev.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/KettuAI',
+      title: 'Count followers',
+      prompt: 'Count followers',
+      parentSessionId: second.botSessionId!,
+    })
+    expect(work.handoffChain).toEqual([chief.id, x.id, dev.id])
+    await expect(
+      manager.handoff({ botId: chief.id, sessionId: work.sessionId!, text: 'Back to Chief' }),
+    ).rejects.toThrow("Chief is already on this job's chain")
+
+    // Both jobs show in Chief's view, which started the chain, and the second in Dev's.
+    const chiefView = await manager.get(chief.id)
+    expect(chiefView.handoffs?.map((h) => [h.fromBotId, h.toBotId, h.status, h.title])).toEqual(
+      expect.arrayContaining([
+        [chief.id, x.id, 'running', 'Write the weekly report'],
+        [x.id, dev.id, 'running', 'Check the follower numbers'],
+      ]),
+    )
+    expect((await manager.get(dev.id)).handoffs?.map((h) => h.toBotId)).toEqual([dev.id])
+
+    // A fresh turn the user starts in a chat begins a new chain.
+    expect(manager.handoffTrailOf(chiefMain)).toEqual({
+      origin: 'owner',
+      chain: [chief.id],
+      botId: chief.id,
+    })
+  })
+
+  it('never hands on outside work, and lets the user’s own Routine pass its work on', async () => {
+    const dev = await make('Dev', 'dev')
+    const ops = await make('Ops', 'ops')
+    const fromComment = await manager.dispatch({
+      botId: dev.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/KettuAI',
+      title: 'Answer the review comment',
+      prompt: 'Answer the review comment',
+      source: { kind: 'channel', channelKey: 'plugin:p1:github', chatId: 'KettuAI/Kettu' },
+    })
+    expect(manager.handoffTrailOf(fromComment.sessionId!).origin).toBe('outside')
+    await expect(
+      manager.handoff({ botId: ops.id, sessionId: fromComment.sessionId!, text: 'Take this' }),
+    ).rejects.toThrow('This work came from outside')
+
+    const fromRoutine = await manager.dispatch({
+      botId: dev.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/KettuAI',
+      title: 'Nightly build',
+      prompt: 'Run the nightly build',
+      source: { kind: 'routine', routineId: 'rt-1', runId: 'run-1' },
+    })
+    expect(manager.handoffTrailOf(fromRoutine.sessionId!)).toEqual({
+      origin: 'routine',
+      chain: [dev.id],
+      botId: dev.id,
+    })
+    const passed = await manager.handoff({
+      botId: ops.id,
+      sessionId: fromRoutine.sessionId!,
+      text: 'Deploy the nightly build',
+    })
+    expect(manager.handoffTrailOf(passed.botSessionId!)).toEqual({
+      origin: 'routine',
+      chain: [dev.id, ops.id],
+      botId: ops.id,
+    })
+  })
+
+  it('refuses work from other Bots when the Bot turns it off, but not the user’s own sessions', async () => {
+    const chief = await make('Chief', 'chief')
+    const dev = await make('Dev', 'dev')
+    await manager.update(dev.id, { collab: { acceptHandoffs: false } })
+    const chiefMain = await manager.ensureMainSession(chief.id)
+    await expect(
+      manager.handoff({ botId: dev.id, sessionId: chiefMain, text: 'Fix the build' }),
+    ).rejects.toThrow(
+      'Dev does not take work from other Bots; the user turned that off in its settings. Do it ' +
+        'here, or tell the user.',
+    )
+    await expect(
+      manager.handoff({ botId: dev.id, sessionId: 'user-sess-1', text: 'Fix the build' }),
+    ).resolves.toMatchObject({ entryId: expect.any(String) })
+  })
+
+  it('hides a private Bot from all but its exceptions, and only when the user asked in person', async () => {
+    const chief = await make('Chief', 'chief')
+    const dev = await make('Dev', 'dev')
+    const life = await make('Life', 'life')
+    await manager.update(life.id, { collab: { private: true, exceptions: [chief.id] } })
+    const chiefMain = await manager.ensureMainSession(chief.id)
+    const devMain = await manager.ensureMainSession(dev.id)
+    const lifeMain = await manager.ensureMainSession(life.id)
+
+    expect(manager.canSeeBot('user-sess-1', life.id)).toBe(false)
+    expect(manager.canSeeBot(devMain, life.id)).toBe(false)
+    expect(manager.canSeeBot(chiefMain, life.id)).toBe(true)
+    expect(manager.canSeeBot(lifeMain, life.id)).toBe(true)
+    expect(manager.canSeeBot('user-sess-1', dev.id)).toBe(true)
+
+    const notFound = `Bot ${life.id} not found`
+    await expect(
+      manager.handoff({ botId: life.id, sessionId: devMain, text: 'Book dinner' }),
+    ).rejects.toThrow(notFound)
+    await expect(
+      manager.handoff({ botId: life.id, sessionId: 'user-sess-1', text: 'Book dinner' }),
+    ).rejects.toThrow(notFound)
+
+    // Chief's Routine is not the user asking in person.
+    const routineWork = await manager.dispatch({
+      botId: chief.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/KettuAI',
+      title: 'Weekly accounts',
+      prompt: 'Weekly accounts',
+      source: { kind: 'routine', routineId: 'rt-2', runId: 'run-2' },
+    })
+    await expect(
+      manager.handoff({ botId: life.id, sessionId: routineWork.sessionId!, text: 'Accounts' }),
+    ).rejects.toThrow(notFound)
+
+    // Its exceptions get through even with the switch for other Bots off.
+    await manager.update(life.id, { collab: { acceptHandoffs: false } })
+    await expect(
+      manager.handoff({ botId: life.id, sessionId: chiefMain, text: 'Book dinner' }),
+    ).resolves.toMatchObject({ entryId: expect.any(String) })
+    // The user's own @handle in a composer reaches it.
+    await expect(
+      manager.handoff({ botId: life.id, sessionId: 'user-sess-2', text: 'Pay rent', byUser: true }),
+    ).resolves.toMatchObject({ entryId: expect.any(String) })
+
+    // Through the tools: not listed, and not found.
+    const tools = new BotTools({
+      list: () => manager.list(),
+      get: (id) => manager.get(id),
+      findByHandle: () => null,
+      create: (d) => manager.create(d),
+      update: (id, c) => manager.update(id, c),
+      delete: (id) => manager.delete(id),
+      workOf: (id) => manager.workOf(id),
+      handoff: (p) => manager.handoff(p),
+      canSeeBot: (sid, id) => manager.canSeeBot(sid, id),
+      countSessions: (id) => manager.countSessions(id),
+      allowAgentHandoff: () => true,
+      botIdOfSession: (sid) => manager.botIdOfChat(sid),
+      sessionAgent: () => 'claude-code',
+      agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+      ask: () => null,
+      settle: () => {},
+    })
+    const listed = await tools.call({ sessionId: devMain, project: '' }, LIST_BOTS, {})
+    const text = (listed.content[0] as { text: string }).text
+    expect(text).toContain('@chief')
+    expect(text).not.toContain('@life')
+    const refused = await tools.call({ sessionId: devMain, project: '' }, HANDOFF_TO_BOT, {
+      bot: life.id,
+      text: 'Book dinner',
+    })
+    expect(refused.isError).toBe(true)
+    expect((refused.content[0] as { text: string }).text).toBe(`Bot ${life.id} not found`)
+    const seen = await tools.call({ sessionId: chiefMain, project: '' }, LIST_BOTS, {})
+    expect((seen.content[0] as { text: string }).text).toContain('@life')
+  })
+
+  it('keeps the collaboration switches in the Bot’s definition, and old Bots load unchanged', async () => {
+    const chief = await make('Chief', 'chief')
+    const life = await make('Life', 'life')
+    const file = path.join(tmpDir, 'bots', life.id, 'bot.json')
+    expect(JSON.parse(await readFile(file, 'utf8'))).not.toHaveProperty('collab')
+    expect(life.collab).toBeUndefined()
+
+    await manager.update(life.id, {
+      collab: { private: true, exceptions: [chief.id, life.id, 'bot-gone-0000'] },
+    })
+    expect((await manager.get(life.id)).collab).toEqual({
+      acceptHandoffs: true,
+      private: true,
+      exceptions: [chief.id],
+    })
+
+    await manager.dispose()
+    manager = makeManager()
+    await manager.load()
+    expect((await manager.get(life.id)).collab).toEqual({
+      acceptHandoffs: true,
+      private: true,
+      exceptions: [chief.id],
+    })
+
+    // Back to the defaults stores nothing again.
+    await manager.update(life.id, { collab: { private: false, exceptions: [] } })
+    expect(JSON.parse(await readFile(file, 'utf8'))).not.toHaveProperty('collab')
+  })
+
+  it('brings back only the job’s answer and the files saved for it, and keeps it once it ends', async () => {
+    const chief = await make('Chief', 'chief')
+    const x = await make('X Ops', 'x-ops')
+    const chiefMain = await manager.ensureMainSession(chief.id)
+    const job = await manager.handoff({
+      botId: x.id,
+      sessionId: chiefMain,
+      text: 'Write the weekly report',
+    })
+    const forwarded = await jobPrompt(job.botSessionId!)
+    const dir = /with the files you save in (.+?); they never see/.exec(forwarded)?.[1]
+    expect(dir).toBeTruthy()
+    await mkdir(dir!, { recursive: true })
+    await writeFile(path.join(dir!, 'report.md'), '# Week 49\n')
+    await symlink('/etc/hosts', path.join(dir!, 'linked.txt'))
+
+    clock += 6 * 60_000
+    await endTurn(job.botSessionId!, '5 posts this week; the draft is attached.')
+
+    const report = sessions.reports.find((r) => r.sessionId === chiefMain)
+    expect(report?.from.handoff).toMatchObject({
+      botId: x.id,
+      name: 'X Ops',
+      title: 'Write the weekly report',
+      status: 'completed',
+      result: '5 posts this week; the draft is attached.',
+      tookMs: 6 * 60_000,
+    })
+    const id = report!.from.handoff!.id
+    expect(report?.from.handoff?.files).toEqual([
+      { name: 'report.md', path: `notes/handoffs/${id}/report.md`, bytes: 10 },
+    ])
+    expect(report?.text).toContain(path.join(await realpath(dir!), 'report.md'))
+    expect(report?.text).not.toContain('linked.txt')
+
+    // The ended hand-off stays in both Bots' views across a restart.
+    await manager.dispose()
+    manager = makeManager()
+    await manager.load()
+    expect((await manager.get(chief.id)).handoffs).toEqual([
+      expect.objectContaining({ id, status: 'completed', fromBotId: chief.id, toBotId: x.id }),
+    ])
+    expect((await manager.get(x.id)).handoffs?.[0]).toMatchObject({ id, status: 'completed' })
+  })
+
+  it("still shows a hand-off's result card where reports are paused, without waking the chat", async () => {
+    const chief = await make('Chief', 'chief')
+    const x = await make('X Ops', 'x-ops')
+    const chiefMain = await manager.ensureMainSession(chief.id)
+    const job = await manager.handoff({ botId: x.id, sessionId: chiefMain, text: 'Count posts' })
+    vi.mocked(sessions.bridge.deliverReport!).mockResolvedValueOnce(false)
+    await endTurn(job.botSessionId!, '5 posts this week.')
+    const shown = sessions.shownReports.find((r) => r.sessionId === chiefMain)
+    expect(shown?.from.handoff).toMatchObject({
+      botId: x.id,
+      status: 'completed',
+      result: '5 posts this week.',
+    })
+    expect(shown?.text).toContain('5 posts this week.')
+  })
+
+  it('reads a hand-off ledger written before chains and history', async () => {
+    const chief = await make('Chief', 'chief')
+    const x = await make('X Ops', 'x-ops')
+    await manager.dispose()
+    await mkdir(path.join(tmpDir, 'state'), { recursive: true })
+    await writeFile(
+      path.join(tmpDir, 'state', 'bots-handoffs.json'),
+      JSON.stringify({
+        version: 1,
+        handoffs: [
+          {
+            id: 'ho_old1',
+            botId: x.id,
+            sourceSessionId: 'user-sess-9',
+            entryId: 'handoff-9',
+            prompt: 'Draft the launch post\nwith screenshots',
+            phase: 'waiting_requests',
+            requestIds: [],
+            callerLevel: 'commands',
+            createdAt: clock - 1000,
+            updatedAt: clock - 1000,
+          },
+        ],
+      }),
+    )
+    manager = makeManager()
+    await manager.load()
+    expect((await manager.get(x.id)).handoffs).toEqual([
+      expect.objectContaining({
+        id: 'ho_old1',
+        fromBotId: null,
+        chain: [x.id],
+        title: 'Draft the launch post',
+      }),
+    ])
+    expect((await manager.get(chief.id)).handoffs).toEqual([])
   })
 })

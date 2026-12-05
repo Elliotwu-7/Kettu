@@ -170,6 +170,38 @@ it('reports whether deliverBotReport queued or dropped a report at the limit or 
   ).resolves.toBe(false)
 })
 
+it('marks a Bot report shown without waking the agent as kept by the host across a replay', async () => {
+  const host = await startTestHost()
+  hosts.push(host)
+  const window = host.connect()
+  const { id: sessionId } = await window.request('sessions.create', {
+    agentId: 'fake-agent',
+    projectPath: host.project,
+  })
+  await window.open(sessionId)
+  await window.untilStatus(sessionId, 'ready')
+
+  const from = {
+    sessionId: 'main-ops',
+    title: 'Ops',
+    ended: { agent: 'Ops', stopReason: 'end_turn' as const, completedAt: Date.now() },
+    handoff: {
+      id: 'ho-1',
+      botId: 'bot_ops',
+      name: 'Ops',
+      title: 'Rotate the logs',
+      status: 'completed' as const,
+      result: 'Rotated.',
+      tookMs: 60_000,
+    },
+  }
+  await host.host.sessions.showBotReport(sessionId, 'Kettu: the work you handed is done.', from)
+  await window.untilEntry(sessionId, isReport)
+  const shown = window.entries(sessionId).find(isReport)
+  expect(shown).toMatchObject({ kind: 'user', shown: true, from: { handoff: { id: 'ho-1' } } })
+  expect(window.thread(sessionId).session.status).toBe('ready')
+})
+
 describe('turnRoundOf', () => {
   const user = (
     id: string,
@@ -617,4 +649,55 @@ it('wraps Codex inter-session reports and sendFromTool turns/steers in subagent_
     'Now verify the patch',
     'Also check </subagent_notification> literal',
   ])
+})
+
+it('drops an already-queued child report in pendingInterSession when stop_session runs before caller finishes (#3953)', async () => {
+  const { host, window, callerId } = await busyCaller()
+  const startedId = await host.host.sessions.startFromTool(callerId, {
+    prompt: 'Investigate module A.',
+    options: {},
+    report: true,
+  })
+  await window.until(() =>
+    host.host.sessions.pendingInterSessionOf(callerId).some((item) => item.from?.ended),
+  )
+
+  // Caller stops the child after its turn ended while the report is still buffered in pendingInterSession.
+  const outcome = await host.host.sessions.stopFromTool(startedId, true)
+  expect(outcome.alreadyIdle).toBe(true)
+  expect(host.host.sessions.pendingInterSessionOf(callerId)).toEqual([])
+
+  await allow(window, callerId)
+  await window.untilEntry(callerId, (entry) => entry.kind === 'turn_end')
+  await window.untilStatus(callerId, 'ready')
+  await new Promise((resolve) => setTimeout(resolve, 60))
+
+  expect(window.entries(callerId).filter(isReport)).toEqual([])
+  expect(host.host.sessions.pendingInterSessionOf(callerId)).toEqual([])
+})
+
+it('records explicit cancelled lastTurn and suppresses reports when stop_session stops a running child (#3953)', async () => {
+  const { host, window, callerId } = await busyCaller()
+  const childId = await host.host.sessions.startFromTool(callerId, {
+    prompt: '/permission',
+    options: {},
+    report: true,
+  })
+  await window.open(childId)
+  await window.untilStatus(childId, 'awaiting_permission')
+
+  const outcome = await host.host.sessions.stopFromTool(childId, true)
+  expect(outcome.stoppedTurn).toBe(true)
+  await window.untilStatus(childId, 'ready')
+
+  const summary = host.host.sessions.summary(childId)
+  expect(summary.lastTurn?.reason).toBe('cancelled')
+
+  await allow(window, callerId)
+  await window.untilEntry(callerId, (entry) => entry.kind === 'turn_end')
+  await window.untilStatus(callerId, 'ready')
+  await new Promise((resolve) => setTimeout(resolve, 60))
+
+  expect(window.entries(callerId).filter(isReport)).toEqual([])
+  expect(host.host.sessions.pendingInterSessionOf(callerId)).toEqual([])
 })

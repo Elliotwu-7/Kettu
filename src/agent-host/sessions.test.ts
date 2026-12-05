@@ -6027,7 +6027,7 @@ describe('Bot main session history, scratch detach, delete, and safe unarchive (
     }
   }
 
-  it('distinguishes empty vs non-empty bot_main, detaches non-empty to scratch on Bot delete, and deletes empty shells', async () => {
+  it('distinguishes empty vs non-empty bot_main, removes all main sessions on home move while keeping bot_work owned by the Bot', async () => {
     const scratch = new ScratchFolders(path.join(dir, 'scratch'), 'darwin')
     await scratch.ready()
     const botWorkspace = path.join(dir, 'bots', 'bot-alpha', 'workspace')
@@ -6085,32 +6085,19 @@ describe('Bot main session history, scratch detach, delete, and safe unarchive (
     expect(sessions.countBotMainSessions('bot-alpha')).toBe(2)
     expect(sessions.countBotSessions('bot-alpha')).toBe(3)
 
-    // Detaching preserves work sessions in their real project, moves non-empty main sessions into
-    // scratch folders, preserves archived state, and deletes empty main shells without adding projects.
-    const detached = await sessions.detachBotSessions('bot-alpha')
-    expect(detached).toBe(3)
+    // Rebinding after moveHome removes every local bot_main (never turning them into scratch user
+    // sessions) and keeps bot_work owned by the Bot with homeHostId updated to the new host.
+    const deletedMain = await sessions.rebindBotSessionsHome('bot-alpha', 'devbox')
+    expect(deletedMain.sort()).toEqual(['main-active', 'main-archived', 'main-empty'])
     expect(sessions.has('main-empty')).toBe(false)
+    expect(sessions.has('main-active')).toBe(false)
+    expect(sessions.has('main-archived')).toBe(false)
     expect(added).toEqual([])
 
-    const activeSummary = sessions.summary('main-active')
-    expect(activeSummary.origin).toBe('user')
-    expect(activeSummary.bot).toBeNull()
-    expect(activeSummary.scratch).toBe(true)
-    expect(activeSummary.archivedAt).toBeNull()
-    expect(activeSummary.projectPath).not.toBe(botWorkspace)
-    expect(scratch.contains(activeSummary.projectPath)).toBe(true)
-
-    const archivedSummary = sessions.summary('main-archived')
-    expect(archivedSummary.origin).toBe('user')
-    expect(archivedSummary.bot).toBeNull()
-    expect(archivedSummary.scratch).toBe(true)
-    expect(archivedSummary.archivedAt).toBe(2_000)
-    expect(archivedSummary.projectPath).not.toBe(botWorkspace)
-    expect(scratch.contains(archivedSummary.projectPath)).toBe(true)
-
     const workSummary = sessions.summary('work-1')
-    expect(workSummary.origin).toBe('user')
-    expect(workSummary.bot).toBeNull()
+    expect(workSummary.origin).toBe('bot_work')
+    expect(workSummary.bot?.botId).toBe('bot-alpha')
+    expect(workSummary.bot?.homeHostId).toBe('devbox')
     expect(workSummary.scratch).toBe(false)
     expect(workSummary.projectPath).toBe(workRepo)
   })
@@ -6207,7 +6194,41 @@ describe('Bot main session history, scratch detach, delete, and safe unarchive (
     expect(sessions.has('other-bot-main')).toBe(true)
   })
 
-  it('marks a live bot_main as non-empty once a message or dispatch arrives and detaches it cleanly into scratch', async () => {
+  it('deleteBotWorkSession deletes a single bot_work session and rejects regular user sessions', async () => {
+    const file = sessionsFile(dir, log)
+    file.save({
+      version: 1,
+      sessions: [
+        seedRecord({
+          id: 'remote-work',
+          origin: 'bot_work',
+          projectPath: '/repo-work',
+          bot: { botId: 'bot-remote', role: 'work', homeHostId: 'home-host' },
+        }),
+        seedRecord({
+          id: 'regular-user',
+          origin: 'user',
+          projectPath: '/repo-work',
+          bot: undefined,
+        }),
+      ],
+    })
+    await file.flush()
+
+    const { sessions } = manager()
+    await sessions.load()
+
+    await expect(sessions.deleteBotWorkSession('regular-user')).rejects.toThrow()
+    expect(sessions.has('regular-user')).toBe(true)
+
+    await sessions.deleteBotWorkSession('remote-work')
+    expect(sessions.has('remote-work')).toBe(false)
+
+    // Deleting an already-gone session is idempotent.
+    await expect(sessions.deleteBotWorkSession('remote-work')).resolves.toBeUndefined()
+  })
+
+  it('marks a live bot_main as non-empty once a message or dispatch arrives and removes it cleanly when Bot is deleted', async () => {
     const scratch = new ScratchFolders(path.join(dir, 'scratch'), 'darwin')
     await scratch.ready()
     const botWorkspace = path.join(dir, 'bots', 'bot-live', 'workspace')
@@ -6276,27 +6297,17 @@ describe('Bot main session history, scratch detach, delete, and safe unarchive (
     expect(sessions.countBotSessions('bot-live')).toBe(0)
 
     // Recording conversation content flips it to non-empty immediately and persists hasMessages.
-    sessions.upsertBotDispatchEntry(sessionId, {
-      kind: 'bot_dispatch',
+    sessions.upsertBotReceiptJob(sessionId, 'bot-live', {
       requestId: 'req-live-1',
-      botId: 'bot-live',
       title: 'Run checks',
+      agentId: 'claude-code',
       targetHostId: null,
       targetHostName: 'Mac',
-      targetPlatform: 'darwin',
       projectPath: '/repo',
       projectName: 'repo',
-      agentId: 'claude-code',
-      model: null,
       branch: null,
-      scope: { level: 'edit', web: true },
       sessionId: 'work-live-1',
       status: 'running',
-      sourceKind: 'main',
-      sourceLabel: null,
-      repliedAt: null,
-      summary: null,
-      error: null,
     })
 
     expect(sessions.isBotMainNonEmpty(sessionId)).toBe(true)
@@ -6354,18 +6365,12 @@ describe('Bot main session history, scratch detach, delete, and safe unarchive (
       /already answered/i,
     )
 
-    // Detaching closes the live session and re-homes it into scratch storage.
-    const detached = await sessions.detachBotSessions('bot-live')
-    expect(detached).toBe(1)
+    // Deleting the Bot closes and removes the live bot_main session without turning it into a scratch session.
+    const removed = await sessions.deleteBotSessions('bot-live')
+    expect(removed).toEqual([sessionId])
     expect(closeSession).toHaveBeenCalledWith('acp-bot-live')
     expect(added).toEqual([])
-    const summary = sessions.summary(sessionId)
-    expect(summary.origin).toBe('user')
-    expect(summary.bot).toBeNull()
-    expect(summary.scratch).toBe(true)
-    expect(summary.status).toBe('closed')
-    expect(summary.archivedAt).toBeNull()
-    expect(scratch.contains(summary.projectPath)).toBe(true)
+    expect(sessions.has(sessionId)).toBe(false)
   })
 })
 
@@ -13197,5 +13202,133 @@ describe('sessions.stopTask capability routing', () => {
       code: 'restricted',
     })
     sessions.shutdown()
+  })
+})
+
+describe('subagent unread attention', () => {
+  it('never marks finished or updated subagents unread, while keeping error attention', async () => {
+    const repo = path.join(dir, 'repo-subagent-unread')
+    await mkdir(repo, { recursive: true })
+    let now = 1_000
+    const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const targets = new Map<string, SessionTarget>()
+    const conn = {
+      newSession: async () => ({ sessionId: 'acp-parent-1', config: [] }),
+      loadSession: async () => ({ config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      closeSession: async () => {},
+      register: (id: string, target: SessionTarget) => {
+        targets.set(id, target)
+      },
+      unregister: (id: string) => {
+        targets.delete(id)
+      },
+      reopen: () => {},
+      rootOf: (id: string) => id,
+      prompt: async () => ({ stopReason: 'end_turn', tokens: null, models: [] }),
+      collect: async () => [],
+      steer: async () => 'promptRequired',
+      cancel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => [],
+      hiddenSessions: false,
+      unpromptedSessions: false,
+      removeHidden: async () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: conn,
+    }
+    const agents = {
+      name: () => 'Claude Code',
+      has: () => true,
+      hasContext: () => false,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown) => config,
+    }
+
+    const { sessions, file } = manager({}, { agents })
+    let reloaded: ReturnType<typeof manager> | null = null
+    try {
+      const parent = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+      await sessions.open(parent.id)
+      sessions.show([parent.id], 'port-1')
+      const target = targets.get('acp-parent-1')!
+
+      const emitSubagent = (sessionId: string, state: unknown) =>
+        target.apply({
+          patches: [],
+          effects: [
+            {
+              kind: 'subagent',
+              sessionId,
+              title: `Worker ${sessionId}`,
+              description: 'Background work',
+              canCancel: true,
+              state,
+            } as never,
+          ],
+        })
+
+      emitSubagent('sub-1', { kind: 'running' })
+      const sub1 = sessions.list().find((s) => s.origin === 'subagent' && s.parentId === parent.id)!
+      expect(sub1.status).toBe('running')
+
+      now = 2_000
+      emitSubagent('sub-1', { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null })
+      expect(sessions.summary(sub1.id).status).toBe('ready')
+      expect(sessions.summary(sub1.id).attention).toBe('none')
+
+      now = 3_000
+      sessions.show([sub1.id], 'port-1')
+      sessions.show([parent.id], 'port-1')
+      now = 4_000
+      emitSubagent('sub-1', { kind: 'running' })
+      now = 5_000
+      emitSubagent('sub-1', { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null })
+      expect(sessions.summary(sub1.id).attention).toBe('none')
+
+      sessions.markUnread(sub1.id, true)
+      expect(sessions.summary(sub1.id).attention).toBe('none')
+
+      emitSubagent('sub-err', { kind: 'running' })
+      const subErr = sessions
+        .list()
+        .find((s) => s.origin === 'subagent' && s.parentId === parent.id && s.id !== sub1.id)!
+      now = 6_000
+      emitSubagent('sub-err', {
+        kind: 'idle',
+        stopReason: 'end_turn',
+        error: 'Tool failed',
+        tokens: null,
+      })
+      expect(sessions.summary(subErr.id).status).toBe('failed')
+      expect(sessions.summary(subErr.id).attention).toBe('error')
+
+      await file.flush()
+      reloaded = manager({}, { agents })
+      await reloaded.sessions.load()
+      expect(reloaded.sessions.summary(sub1.id).attention).toBe('none')
+    } finally {
+      sessions.shutdown()
+      reloaded?.sessions.shutdown()
+      dateNow.mockRestore()
+    }
   })
 })

@@ -2795,6 +2795,7 @@ export class AgentHost {
       botMainScope: (botId, agentId, sessionId) =>
         this.bots?.mainSessionScope(botId, agentId, sessionId) ?? null,
       botChatLevel: (botId, sessionId) => this.bots?.chatLevel(botId, sessionId) ?? null,
+      botChatCeiling: (botId, sessionId) => this.bots?.chatCeiling(botId, sessionId) ?? 'full',
       botChatName: (botId, sessionId) => this.bots?.chatName(botId, sessionId) ?? null,
       botReadRoots: (botId, sessionId) => this.bots?.readRoots(botId, sessionId) ?? [],
       restoreBotChat: (sessionId) =>
@@ -3045,6 +3046,7 @@ export class AgentHost {
         setBotChatLevel: (sessionId, level) => this.sessions.setBotChatLevel(sessionId, level),
         sessionTitle: (sessionId) =>
           this.sessions.has(sessionId) ? this.sessions.summary(sessionId).title : null,
+        renameSession: (sessionId, title) => this.sessions.rename(sessionId, title),
         createWorkSession: async (params) => {
           if (params.worktree || params.level !== 'read') await this.env.ready()
           return this.sessions.createBotWorkSession(params)
@@ -7278,6 +7280,11 @@ export class AgentHost {
         return sessions.stopTask(sessionId, taskId)
       },
       'sessions.taskOutput': ({ sessionId, taskId }) => sessions.taskOutput(sessionId, taskId),
+      'sessions.taskLog': ({ sessionId, taskId, maxBytes, beforeOffset }) =>
+        sessions.taskLog(sessionId, taskId, {
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(beforeOffset !== undefined ? { beforeOffset } : {}),
+        }),
       'sessions.retry': ({ sessionId }, { portId }) => {
         sessions.assertUserWritable(sessionId)
         return sessions.retry(sessionId, portId)
@@ -7634,6 +7641,9 @@ export class AgentHost {
       'bots.newChat': ({ botId }) => this.bots.newChat(botId),
       'bots.sendChat': (params) => this.bots.sendChat(params),
       'bots.archiveChat': ({ botId, chatId }) => this.bots.archiveChat(botId, chatId),
+      'bots.deleteChat': ({ botId, chatId }) => this.bots.deleteChat(botId, chatId),
+      'bots.renameChat': ({ botId, chatId, title }) => this.bots.renameChat(botId, chatId, title),
+      'bots.setDefaultChat': ({ botId, chatId }) => this.bots.setDefaultChat(botId, chatId),
       'bots.restoreChat': ({ botId, chatId }) => this.bots.restoreChat(botId, chatId),
       'bots.setChatLevel': ({ botId, chatId, level }) =>
         this.bots.setChatLevel(botId, chatId, level),
@@ -7660,7 +7670,8 @@ export class AgentHost {
         return this.bots.moveIn(bundle, device.id)
       },
       'bots.archiveDone': ({ botId }) => this.bots.archiveDone(botId),
-      'bots.archiveRequest': ({ requestId }) => this.bots.archiveRequest(requestId),
+      'bots.archiveRequests': ({ requestIds }) => this.bots.archiveRequests(requestIds),
+      'bots.unarchiveRequests': ({ requestIds }) => this.bots.unarchiveRequests(requestIds),
       'bots.answerChange': (
         { sessionId, entryId, decision, keepSessions, createdBotId },
         { device },

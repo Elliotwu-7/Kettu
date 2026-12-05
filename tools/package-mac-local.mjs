@@ -23,6 +23,11 @@ for (const key of [
 ]) {
   delete cleanEnv[key]
 }
+if (!cleanEnv.NODE_OPTIONS?.includes('--max-old-space-size')) {
+  cleanEnv.NODE_OPTIONS = [cleanEnv.NODE_OPTIONS, '--max-old-space-size=8192']
+    .filter(Boolean)
+    .join(' ')
+}
 
 function resolveMacIdentity() {
   if (process.platform !== 'darwin') return '-'

@@ -1,10 +1,10 @@
-// 侧边栏 Bot 列表：单主机时独立成「Bots」分区，多主机时列在各自电脑的项目之上。
-// 采用方案 A 舒适轻边界卡片：大折纸头像 + 实时摘要/最新回复 + Agent·模型·渠道元信息 + 可选展开多对话，
-// 并支持 S/M/L 三档密度切换与侧边栏宽度 CSS 容器查询自适应缩放。
+// 侧边栏 Bots 分区：单机视图中独立置于项目列表上方，多机视图中置于每台电脑项目上方。
+// 每条 Bot 为与会话行一致的平铺两行结构，右键与 `...` 菜单完全对齐 ProjectMenuItems 视觉规范。
 
-import { useMemo, useState, type ReactNode } from 'react'
+import { memo, useMemo, useState, type ReactNode } from 'react'
 import {
   Add01Icon,
+  Archive01Icon,
   ArrowRight01Icon,
   BubbleChatIcon,
   Home01Icon,
@@ -17,11 +17,10 @@ import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
 import {
   BOT_WORKING_STATUSES,
-  botChannelConnection,
   botChats,
   botDefaultChat,
   botRequestChatSession,
-  channelModeOf,
+  isBotDefaultChat,
   isBotPrivate,
   type BotChannelView,
   type BotChat,
@@ -30,14 +29,18 @@ import {
 } from '@shared/bots'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuTrigger,
+} from '@renderer/components/ui/context-menu'
+import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
 import { toast } from '@renderer/components/ui/toast'
 import { BotAvatar, type BotAvatarSize } from '@renderer/features/bots/bot-avatar'
+import { DeleteBotDialog } from '@renderer/features/bots/delete-bot-dialog'
 import { useBotChannels } from '@renderer/features/bots/bot-page-model'
 import { ChannelMark } from '@renderer/features/bots/channel-mark'
 import { TurnDots } from '@renderer/features/session/turn-dots'
@@ -49,23 +52,31 @@ import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { agentName } from '@renderer/stores/agents'
-import { botsOn, isBotBoundToChannel, requestsOfBot, useBotsStore } from '@renderer/stores/bots'
+import { botsOn, requestsOfBot, useBotsStore } from '@renderer/stores/bots'
 import { useOtherHost } from '@renderer/stores/hosts'
-import { botWorkTrees, sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
 import {
-  cycleBotDensity,
+  botWorkTrees,
+  sessionTitle,
+  useSessionsStore,
+  type SessionNode,
+} from '@renderer/stores/sessions'
+import {
+  closeBotManage,
   openBot,
   openBotEditor,
+  openNewSession,
+  setBotDensity,
   THIS_COMPUTER,
   toggleBotExpanded,
   useViewStore,
   type BotSidebarDensity,
 } from '@renderer/stores/view'
+import { BotMenuItems, BotSizeMenuItems, BotSubChatDialogs, BotSubChatMenuItems } from './bot-menu'
+import { startNewBotChat } from './bot-menu-model'
 import {
   botIdleSummary,
   botLastActivityAt,
   botRowLine,
-  botScopeSummary,
   botStatus,
   botUnreadState,
   formatBotModelShort,
@@ -73,7 +84,6 @@ import {
   type BotIdleSummary,
   type BotLine,
   type BotLineHost,
-  type BotScopeSummary,
   type BotUnreadState,
 } from './bot-row-line'
 import { hasSessionIndicator } from './row-status'
@@ -83,18 +93,11 @@ import { SortableGroup, SortableList } from './sortable-list'
 /** 侧边栏单 Bot 展开后最多展示的对话条数，超出部分通过底行直达全部。 */
 const MAX_EXPANDED_CHATS = 6
 
-/** 三档密度对应的基准头像像素尺寸，容器查询会在此基础上按侧栏宽窄做微调。 */
+/** 各行尺寸档位下与两行文字总高度严格对齐的头像边长（S 32 / M 38 / L 44）。 */
 const DENSITY_AVATAR_SIZE: Record<BotSidebarDensity, BotAvatarSize> = {
-  compact: 30,
+  compact: 32,
   comfortable: 38,
   detailed: 44,
-}
-
-/** 标题栏密度胶囊的简码标签。 */
-const DENSITY_BADGE: Record<BotSidebarDensity, string> = {
-  compact: 'S',
-  comfortable: 'M',
-  detailed: 'L',
 }
 
 /** 单个主机下 Bot 分区的折叠存储键。 */
@@ -125,20 +128,6 @@ function moveBot(hostId: string | null, bots: readonly BotView[], from: number, 
   }))
 }
 
-/** 筛选出当前 Bot 已绑定且启用的外部渠道，用于卡片第三行微标展示。 */
-function boundChannelsForCard(bot: BotView, channels: readonly BotChannelView[]): BotChannelView[] {
-  return channels
-    .filter((ch) => {
-      if (!isBotBoundToChannel(bot, ch)) return false
-      if (channelModeOf(ch) === 'connections') {
-        const conn = botChannelConnection(ch, bot.id)
-        return Boolean(conn && (conn.state === 'connected' || conn.active))
-      }
-      return ch.state === 'connected' || ch.config.enabled
-    })
-    .slice(0, 3)
-}
-
 /** 筛选点击卡片时应落入的对话：若存在未读对话且当前未查看，自动跳至最新未读对话。 */
 function openBotSmart(botId: string, unreadState: BotUnreadState, viewing: boolean): void {
   if (!viewing && unreadState.latestUnreadChatId) {
@@ -148,7 +137,7 @@ function openBotSmart(botId: string, unreadState: BotUnreadState, viewing: boole
 }
 
 /**
- * 单主机视图下位于项目列表上方的 Bots 分区：支持折叠、一键切换 S/M/L 密度以及新建 Bot。
+ * 单主机视图下位于项目列表上方的 Bots 分区：支持折叠、对齐 Pinned 的悬停行尺寸菜单（含右键）及新建 Bot。
  */
 export function BotsGroup({
   hostId = null,
@@ -163,41 +152,83 @@ export function BotsGroup({
   const density = useViewStore((s) => s.botDensity)
   const key = botsGroup(hostId)
   const open = useViewStore((s) => !s.collapsedProjects[key])
+  const [sizeOpen, setSizeOpen] = useState(false)
+  const [sizeMounted, setSizeMounted] = useState(false)
+  const [ctxOpen, setCtxOpen] = useState(false)
+  const [ctxMounted, setCtxMounted] = useState(false)
   if (!loaded) return null
   const toggle = () => toggleFold(key)
-  const densityTitle = t(`sidebar.density.${density}`)
+  const showSizeControl = botCount > 0
+  const sizeMenuItems =
+    sizeMounted || ctxMounted ? <BotSizeMenuItems value={density} onChange={setBotDensity} /> : null
+
+  const headerButton = (
+    <button
+      type="button"
+      data-sidebar-row=""
+      tabIndex={-1}
+      aria-expanded={open}
+      onClick={toggle}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowRight' && !open) toggle()
+        else if (event.key === 'ArrowLeft' && open) toggle()
+      }}
+      className="ui-as-side__label kettu-host-label kettu-side-label"
+    >
+      <span className="kettu-host-label__name">{t('sidebar.section')}</span>
+      <span className="kettu-side-label__arrow" aria-hidden>
+        <Glyph icon={ArrowRight01Icon} size={12} />
+      </span>
+    </button>
+  )
+
   return (
     <section aria-label={t('sidebar.section')} className="ui-as-side__group">
-      <div className="kettu-host-head">
-        <button
-          type="button"
-          data-sidebar-row=""
-          tabIndex={-1}
-          aria-expanded={open}
-          onClick={toggle}
-          onKeyDown={(event) => {
-            if (event.key === 'ArrowRight' && !open) toggle()
-            else if (event.key === 'ArrowLeft' && open) toggle()
-          }}
-          className="ui-as-side__label kettu-host-label kettu-side-label"
-        >
-          <span className="kettu-host-label__name">{t('sidebar.section')}</span>
-          <span className="kettu-side-label__arrow" aria-hidden>
-            <Glyph icon={ArrowRight01Icon} size={12} />
-          </span>
-        </button>
-        {botCount > 0 && (
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label={t('sidebar.densityToggle', { mode: densityTitle })}
-            title={t('sidebar.densityToggle', { mode: densityTitle })}
-            onClick={cycleBotDensity}
-            className="kettu-bot-density-btn"
+      <div className="kettu-host-head" data-menu={sizeOpen || ctxOpen || undefined}>
+        {showSizeControl ? (
+          <ContextMenu
+            onOpenChange={(next) => {
+              setCtxOpen(next)
+              if (next) setCtxMounted(true)
+            }}
+            onOpenChangeComplete={(next) => {
+              if (!next) setCtxMounted(false)
+            }}
           >
-            <Glyph icon={UnfoldMoreIcon} size={12} />
-            <span>{DENSITY_BADGE[density]}</span>
-          </button>
+            <ContextMenuTrigger render={headerButton} />
+            {ctxMounted && <ContextMenuContent>{sizeMenuItems}</ContextMenuContent>}
+          </ContextMenu>
+        ) : (
+          headerButton
+        )}
+        {showSizeControl && (
+          <DropdownMenu
+            open={sizeOpen}
+            onOpenChange={(next) => {
+              setSizeOpen(next)
+              if (next) setSizeMounted(true)
+            }}
+            onOpenChangeComplete={(next) => {
+              if (!next) setSizeMounted(false)
+            }}
+          >
+            <DropdownMenuTrigger
+              render={
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={t('sidebar.menu.rowSize')}
+                  title={t('sidebar.menu.rowSize')}
+                  className="ui-as-chat-row__tool kettu-bot-size-tool"
+                />
+              }
+            >
+              <Glyph icon={UnfoldMoreIcon} size={13.5} />
+            </DropdownMenuTrigger>
+            {sizeMounted && (
+              <DropdownMenuContent align="start">{sizeMenuItems}</DropdownMenuContent>
+            )}
+          </DropdownMenu>
         )}
         {!away && (
           <button
@@ -231,7 +262,7 @@ export function HostBots({ hostId, away }: { hostId: string | null; away: boolea
   )
 }
 
-/** 主机下的 Bot 卡片列表，挂 CSS Container Query 容器以便随侧边栏宽度自适应缩放。 */
+/** 单台电脑下的 Bot 列表，支持拖拽排序。 */
 function BotList({ hostId, away }: { hostId: string | null; away: boolean }) {
   const bots = useHostBots(hostId)
   const density = useViewStore((s) => s.botDensity)
@@ -239,6 +270,7 @@ function BotList({ hostId, away }: { hostId: string | null; away: boolean }) {
   return (
     <div className="kettu-bot-list" data-density={density}>
       <SortableList
+        className="kettu-bot-rows"
         onMove={(from, to) => moveBot(hostId, bots, from, to)}
         onPress={(id) => openBot(id)}
       >
@@ -254,14 +286,34 @@ function BotList({ hostId, away }: { hostId: string | null; away: boolean }) {
   )
 }
 
+const EMPTY_BOT_TREES: SessionNode[] = []
+
+/** 独立时间叶子组件，避免每 30 秒时钟刷新带动整张 Bot 卡片重渲染。 */
+const BotRowTime = memo(function BotRowTime({
+  away,
+  running,
+  lastActivityAt,
+}: {
+  away: boolean
+  running: boolean
+  lastActivityAt: number | null
+}) {
+  const { t } = useTranslation('bots')
+  const now = useNow()
+  if (away) return null
+  const text = running
+    ? t('sidebar.activeNow')
+    : lastActivityAt
+      ? shortAgo(lastActivityAt, now)
+      : null
+  if (!text) return null
+  return <span className="kettu-bot-row__time">{text}</span>
+})
+
 /**
- * 方案 A Bot 侧边栏卡片：
- * 1. 大折纸头像（S 30px / M 38px / L 44px，并随侧栏宽度自动缩放）
- * 2. 顶行：名字 + 私密锁 + 相对时间 + 精准状态指示（无 bot_work 幽灵未读）
- * 3. 主体行：实时状态或最新回复摘要 / 职责首句（彻底告别干瘪 Idle）
- * 4. 元信息行（M/L 档）：Agent 图标 + 短模型名 + 渠道微标 + 宽栏范围标 + 多对话按需展开胶囊
+ * 侧边栏单条 Bot 行：平铺两行结构，支持右键菜单、`...` 更多菜单与 `+` 一键新建对话。
  */
-function BotRow({
+const BotRow = memo(function BotRow({
   bot,
   away,
   density,
@@ -311,9 +363,10 @@ function BotRow({
       return map
     }),
   )
-  const tree = useSessionsStore(useShallow((s) => botWorkTrees(s.byId).get(bot.id) ?? []))
+  const tree = useSessionsStore(
+    useShallow((s) => botWorkTrees(s.byId).get(bot.id) ?? EMPTY_BOT_TREES),
+  )
   const channels = useBotChannels(bot.id)
-  const boundChannels = useMemo(() => boundChannelsForCard(bot, channels), [bot, channels])
 
   const modelChoices = useAgentOptionsStore(
     (s) =>
@@ -342,29 +395,110 @@ function BotRow({
     () => botLastActivityAt(bot, openChats, chatSummaries, requests),
     [bot, openChats, chatSummaries, requests],
   )
-  const scope = useMemo(() => botScopeSummary(bot), [bot])
-  const now = useNow()
-  const timeText = useMemo(() => {
-    if (away) return null
-    if (status.running) return t('bots:sidebar.activeNow')
-    return lastActivityAt ? shortAgo(lastActivityAt, now) : null
-  }, [away, status.running, lastActivityAt, now, t])
 
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuMounted, setMenuMounted] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
-  const setPaused = (paused: boolean) =>
-    void useBotsStore
-      .getState()
-      .setPaused(bot.id, paused)
-      .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
-  const assign = t('bots:sidebar.assign', { name: bot.name })
+  const [moreMounted, setMoreMounted] = useState(false)
+  const [deleteOpen, setDeleteOpen] = useState(false)
+
+  const newChatLabel = t('bots:sidebar.newChatIn', { name: bot.name })
   const hasMultipleChats = openChats.length > 1
   const showExpandPill = hasMultipleChats && density !== 'compact'
   const showSubchats = hasMultipleChats && expanded
+  const orderedChats = useMemo(
+    () => (showSubchats ? sortBotSidebarChats(bot, openChats, chatSummaries) : []),
+    [showSubchats, bot, openChats, chatSummaries],
+  )
+  const defaultChatId = botDefaultChat(bot)?.id ?? null
+  const activeChatId = shownChatId ?? defaultChatId ?? orderedChats[0]?.id ?? null
+  // 展开子对话时选中高亮落在当前打开的子对话上，与项目会话行一致。
+  const chatSelected =
+    viewing && orderedChats.slice(0, MAX_EXPANDED_CHATS).some((chat) => chat.id === activeChatId)
   const avatarSize = DENSITY_AVATAR_SIZE[density]
-  const nextDensityLabel = t(
-    `bots:sidebar.density.${
-      density === 'compact' ? 'comfortable' : density === 'comfortable' ? 'detailed' : 'compact'
-    }`,
+
+  const menuItems =
+    menuMounted || moreMounted ? (
+      <BotMenuItems
+        bot={bot}
+        home={home}
+        away={away}
+        hasMultipleChats={hasMultipleChats}
+        expanded={expanded}
+        density={density}
+        onRequestDelete={() => setDeleteOpen(true)}
+      />
+    ) : null
+
+  const rowButton = (
+    <button
+      ref={handleRef}
+      type="button"
+      data-sidebar-row=""
+      tabIndex={-1}
+      title={bot.name}
+      aria-current={current && !chatSelected ? 'page' : undefined}
+      onClick={(event) => {
+        // 拖拽结束在行上时会触发一次带 defaultPrevented 的点击，交由 SortableList 判定。
+        if (!event.defaultPrevented) openBotSmart(bot.id, unreadState, viewing)
+      }}
+      onKeyDown={(event) => {
+        if (event.defaultPrevented) return
+        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+          event.preventDefault()
+          setMoreMounted(true)
+          setMoreOpen(true)
+        } else if (hasMultipleChats && event.key === 'ArrowRight' && !expanded) {
+          event.preventDefault()
+          toggleBotExpanded(bot.id)
+        } else if (hasMultipleChats && event.key === 'ArrowLeft' && expanded) {
+          event.preventDefault()
+          toggleBotExpanded(bot.id)
+        }
+      }}
+      className="ui-as-side__item ui-as-chat-folder kettu-bot-row__item"
+    >
+      <span className="kettu-bot-row__avatar-wrap">
+        <BotAvatar
+          avatar={bot.avatar}
+          name={bot.name}
+          botId={bot.id}
+          size={avatarSize}
+          status={bot.status}
+          surface="sidebar"
+          className={cn(
+            'kettu-bot-card__avatar',
+            away && !bot.paused && 'kettu-bot-row__avatar--dim',
+          )}
+        />
+      </span>
+      <span className="kettu-bot-row__text">
+        <span className="kettu-bot-row__head">
+          <span className="ui-as-side__text kettu-bot-row__name">{bot.name}</span>
+          <span className="kettu-bot-row__agent" title={modelShort}>
+            <AgentMark agent={bot.agentId} hostId={home} size={12} className="shrink-0" />
+          </span>
+          {isBotPrivate(bot) && (
+            <span className="kettu-bot-row__lock" title={t('bots:collab.privateMark')}>
+              <Glyph icon={SquareLock01Icon} size={12} />
+            </span>
+          )}
+          <span className="kettu-bot-row__top-end">
+            <BotRowTime away={away} running={status.running} lastActivityAt={lastActivityAt} />
+            <RowEnd empty={!hasSessionIndicator(status, null)}>
+              <SessionIndicator status={status} expiring={null} />
+            </RowEnd>
+          </span>
+        </span>
+        <BotRowSub
+          line={line}
+          idleSummary={idleSummary}
+          away={away}
+          homeName={homeName}
+          unread={status.unread}
+        />
+      </span>
+    </button>
   )
 
   return (
@@ -372,92 +506,22 @@ function BotRow({
       <div
         className="ui-as-chat-folder-row kettu-bot-row"
         data-has-tools=""
-        data-menu={moreOpen || undefined}
+        data-menu={moreOpen || menuOpen || undefined}
         data-away={away || undefined}
         data-expandable={showExpandPill ? '' : undefined}
       >
-        <button
-          ref={handleRef}
-          type="button"
-          data-sidebar-row=""
-          tabIndex={-1}
-          title={bot.name}
-          aria-current={current ? 'page' : undefined}
-          onClick={(event) => {
-            // 拖拽结束在行上时会触发一次带 defaultPrevented 的点击，交由 SortableList 判定。
-            if (!event.defaultPrevented) openBotSmart(bot.id, unreadState, viewing)
+        <ContextMenu
+          onOpenChange={(next) => {
+            setMenuOpen(next)
+            if (next) setMenuMounted(true)
           }}
-          onKeyDown={(event) => {
-            if (event.defaultPrevented) return
-            if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
-              event.preventDefault()
-              setMoreOpen(true)
-            } else if (hasMultipleChats && event.key === 'ArrowRight' && !expanded) {
-              event.preventDefault()
-              toggleBotExpanded(bot.id)
-            } else if (hasMultipleChats && event.key === 'ArrowLeft' && expanded) {
-              event.preventDefault()
-              toggleBotExpanded(bot.id)
-            }
+          onOpenChangeComplete={(next) => {
+            if (!next) setMenuMounted(false)
           }}
-          className="ui-as-side__item ui-as-chat-folder kettu-bot-row__item"
         >
-          <span className="kettu-bot-row__avatar-wrap">
-            <BotAvatar
-              avatar={bot.avatar}
-              name={bot.name}
-              botId={bot.id}
-              size={avatarSize}
-              status={bot.status}
-              surface="sidebar"
-              className={cn(
-                'kettu-bot-card__avatar',
-                away && !bot.paused && 'kettu-bot-row__avatar--dim',
-              )}
-            />
-          </span>
-          <span className="kettu-bot-row__text">
-            <span className="kettu-bot-row__head">
-              <span className="ui-as-side__text kettu-bot-row__name">{bot.name}</span>
-              {isBotPrivate(bot) && (
-                <span className="kettu-bot-row__lock" title={t('bots:collab.privateMark')}>
-                  <Glyph icon={SquareLock01Icon} size={12} />
-                </span>
-              )}
-              <span className="kettu-bot-row__top-end">
-                {timeText && <span className="kettu-bot-row__time">{timeText}</span>}
-                <RowEnd empty={!hasSessionIndicator(status, null)}>
-                  <SessionIndicator status={status} expiring={null} />
-                </RowEnd>
-              </span>
-            </span>
-            <BotRowSub
-              line={line}
-              idleSummary={idleSummary}
-              away={away}
-              homeName={homeName}
-              unread={status.unread}
-            />
-            {density !== 'compact' && (
-              <span className="kettu-bot-row__meta">
-                <span className="kettu-bot-row__agent">
-                  <AgentMark agent={bot.agentId} hostId={home} size={12} className="shrink-0" />
-                  <span className="kettu-bot-row__model">{modelShort}</span>
-                </span>
-                {boundChannels.length > 0 && (
-                  <span className="kettu-bot-row__channels">
-                    {boundChannels.map((ch) => (
-                      <span key={ch.channelKey} className="kettu-bot-row__ch" title={ch.shortLabel}>
-                        <ChannelMark channel={ch} size={12} />
-                      </span>
-                    ))}
-                  </span>
-                )}
-                <BotScopeChip scope={scope} />
-              </span>
-            )}
-          </span>
-        </button>
+          <ContextMenuTrigger render={rowButton} />
+          {menuMounted && <ContextMenuContent>{menuItems}</ContextMenuContent>}
+        </ContextMenu>
 
         {showExpandPill && (
           <button
@@ -485,7 +549,16 @@ function BotRow({
         )}
 
         <span className="ui-as-chat-row__tools">
-          <DropdownMenu open={moreOpen} onOpenChange={setMoreOpen}>
+          <DropdownMenu
+            open={moreOpen}
+            onOpenChange={(next) => {
+              setMoreOpen(next)
+              if (next) setMoreMounted(true)
+            }}
+            onOpenChangeComplete={(next) => {
+              if (!next) setMoreMounted(false)
+            }}
+          >
             <DropdownMenuTrigger
               render={
                 <button
@@ -499,33 +572,15 @@ function BotRow({
             >
               <Glyph icon={MoreHorizontalIcon} size={15} />
             </DropdownMenuTrigger>
-            {moreOpen && (
-              <DropdownMenuContent align="start">
-                <DropdownMenuItem onClick={() => openBotEditor(bot.id)}>
-                  {t('bots:editBot')}
-                </DropdownMenuItem>
-                <DropdownMenuItem disabled={away} onClick={() => setPaused(!bot.paused)}>
-                  {bot.paused ? t('bots:resume') : t('bots:pause')}
-                </DropdownMenuItem>
-                {hasMultipleChats && (
-                  <DropdownMenuItem onClick={() => toggleBotExpanded(bot.id)}>
-                    {expanded ? t('bots:sidebar.collapseChats') : t('bots:sidebar.expandChats')}
-                  </DropdownMenuItem>
-                )}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={cycleBotDensity}>
-                  {t('bots:sidebar.switchDensityTo', { mode: nextDensityLabel })}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            )}
+            {moreMounted && <DropdownMenuContent align="start">{menuItems}</DropdownMenuContent>}
           </DropdownMenu>
           {!away && (
             <button
               type="button"
               tabIndex={-1}
-              aria-label={assign}
-              title={assign}
-              onClick={() => openBotSmart(bot.id, unreadState, viewing)}
+              aria-label={newChatLabel}
+              title={newChatLabel}
+              onClick={() => startNewBotChat(bot.id)}
               className="ui-as-chat-row__tool"
             >
               <Glyph icon={Add01Icon} size={14} />
@@ -537,40 +592,35 @@ function BotRow({
       {showSubchats && (
         <BotSubChats
           bot={bot}
+          away={away}
           openChats={openChats}
+          ordered={orderedChats}
+          activeChatId={activeChatId}
           chatSummaries={chatSummaries}
           requests={requests}
           channels={channels}
           viewing={viewing}
-          shownChatId={shownChatId}
           unreadChatIds={unreadState.unreadChatIds}
-          now={now}
+        />
+      )}
+
+      {deleteOpen && (
+        <DeleteBotDialog
+          bot={bot}
+          open={deleteOpen}
+          onOpenChange={setDeleteOpen}
+          onDeleted={() => {
+            const main = useViewStore.getState().main
+            if ((main.kind === 'bot' || main.kind === 'bot-edit') && main.botId === bot.id) {
+              closeBotManage()
+              openNewSession(null, null)
+            }
+          }}
         />
       )}
     </div>
   )
-}
-
-/** 宽侧栏时渐进展示的授权范围标签。 */
-function BotScopeChip({ scope }: { scope: BotScopeSummary }) {
-  const { t } = useTranslation('bots')
-  let label: string
-  switch (scope.kind) {
-    case 'hosts':
-      label = t('sidebar.scope.hosts', { count: scope.count })
-      break
-    case 'projects':
-      label = t('sidebar.scope.projects', { count: scope.count })
-      break
-    case 'servers':
-      label = t('sidebar.scope.servers', { count: scope.count })
-      break
-    case 'workspace':
-      label = t('sidebar.scope.workspace')
-      break
-  }
-  return <span className="kettu-bot-row__scope">{label}</span>
-}
+})
 
 /** 卡片第二行：高可读实时状态、最新消息预览或职责摘要。 */
 function BotRowSub({
@@ -712,37 +762,85 @@ function BotRowSub({
   )
 }
 
-/** 单 Bot 展开后的子对话快捷树：每条对话独立展示运行九点阵、待批橙点或未读蓝点，点选直达。 */
+/** 单 Bot 展开后的子对话快捷树：每条对话独立展示状态标，并支持右键与悬浮 `...` 统一菜单。 */
 function BotSubChats({
   bot,
+  away,
   openChats,
+  ordered,
+  activeChatId,
   chatSummaries,
   requests,
   channels,
   viewing,
-  shownChatId,
   unreadChatIds,
-  now,
 }: {
   bot: BotView
+  away: boolean
   openChats: readonly BotChat[]
+  ordered: readonly BotChat[]
+  activeChatId: string | null
   chatSummaries: Record<string, SessionSummary>
   requests: readonly BotRequest[]
   channels: readonly BotChannelView[]
   viewing: boolean
-  shownChatId: string | null
   unreadChatIds: ReadonlySet<string>
-  now: number
 }) {
   const { t } = useTranslation('bots')
+  const now = useNow()
+  const archiveChat = useBotsStore((s) => s.archiveChat)
+  const restoreChat = useBotsStore((s) => s.restoreChat)
+  const setDefaultChat = useBotsStore((s) => s.setDefaultChat)
+  const [renameTarget, setRenameTarget] = useState<BotChat | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<BotChat | null>(null)
+
   const defaultChat = botDefaultChat(bot)
-  const ordered = useMemo(
-    () => sortBotSidebarChats(bot, openChats, chatSummaries),
-    [bot, openChats, chatSummaries],
-  )
   const visible = ordered.slice(0, MAX_EXPANDED_CHATS)
   const hiddenCount = ordered.length - visible.length
-  const activeChatId = shownChatId ?? defaultChat?.id ?? ordered[0]?.id ?? null
+
+  const titleOf = (chat: BotChat) => {
+    const summary = chat.sessionId ? chatSummaries[chat.sessionId] : undefined
+    return chat.title || (summary ? sessionTitle(summary) : t('chats.untitled'))
+  }
+
+  const handleArchive = async (target: BotChat) => {
+    const wasDefault = isBotDefaultChat(bot, target)
+    const isEmpty = target.sessionId === null
+    const title = titleOf(target)
+    try {
+      const updated = await archiveChat(bot.id, target.id)
+      // 空对话直接静默关闭，避免多余提示。
+      if (isEmpty) return
+      const nextDefault = wasDefault ? botDefaultChat(updated) : null
+      const message =
+        wasDefault && nextDefault && nextDefault.sessionId !== null
+          ? t('chats.archivedDefaultToast', { title, next: titleOf(nextDefault) })
+          : t('chats.archivedToast', { title })
+      toast(
+        message,
+        {
+          label: t('chats.archivedUndo'),
+          onClick: () =>
+            void restoreChat(bot.id, target.id).catch((error: unknown) =>
+              toast(errorMessage(error), undefined, { tone: 'warning' }),
+            ),
+        },
+        { icon: Archive01Icon },
+      )
+    } catch (error) {
+      toast(errorMessage(error), undefined, { tone: 'warning' })
+    }
+  }
+
+  const handleSetDefault = async (target: BotChat) => {
+    const title = titleOf(target)
+    try {
+      await setDefaultChat(bot.id, target.id)
+      toast(t('chats.setDefaultDone', { title }), undefined, { icon: Home01Icon })
+    } catch (error) {
+      toast(errorMessage(error), undefined, { tone: 'warning' })
+    }
+  }
 
   // 预计算每个对话关联的运行中/待审批工作请求，便于子对话行显示精准状态标。
   const chatReqState = useMemo(() => {
@@ -761,71 +859,217 @@ function BotSubChats({
   }, [bot, openChats, requests])
 
   return (
-    <div className="kettu-bot-subchats" role="group" aria-label={t('chats.strip')}>
-      {visible.map((chat) => {
-        const summary = chat.sessionId ? chatSummaries[chat.sessionId] : undefined
-        const title = chat.title || (summary ? sessionTitle(summary) : t('chats.untitled'))
-        const isDefault = defaultChat?.id === chat.id
-        const selected = viewing && activeChatId === chat.id
-        const isWaiting = (summary?.permissionCount ?? 0) > 0 || chatReqState.waiting.has(chat.id)
-        const isRunning =
-          summary?.status === 'running' ||
-          summary?.status === 'starting' ||
-          summary?.status === 'awaiting_permission' ||
-          chatReqState.working.has(chat.id)
-        const isUnread = !selected && unreadChatIds.has(chat.id)
-        const at = Math.max(chat.updatedAt, summary?.lastTurn?.endedAt ?? summary?.updatedAt ?? 0)
-        const channelView = chat.channel
-          ? channels.find((item) => item.channelKey === chat.channel!.channelKey)
-          : undefined
+    <>
+      <div className="kettu-bot-subchats" role="group" aria-label={t('chats.strip')}>
+        {visible.map((chat) => {
+          const summary = chat.sessionId ? chatSummaries[chat.sessionId] : undefined
+          const title = titleOf(chat)
+          const isDefault = defaultChat?.id === chat.id
+          const selected = viewing && activeChatId === chat.id
+          const isWaiting = (summary?.permissionCount ?? 0) > 0 || chatReqState.waiting.has(chat.id)
+          const isRunning =
+            summary?.status === 'running' ||
+            summary?.status === 'starting' ||
+            summary?.status === 'awaiting_permission' ||
+            chatReqState.working.has(chat.id)
+          const isUnread = !selected && unreadChatIds.has(chat.id)
+          const at = Math.max(chat.updatedAt, summary?.lastTurn?.endedAt ?? summary?.updatedAt ?? 0)
+          const channelView = chat.channel
+            ? channels.find((item) => item.channelKey === chat.channel!.channelKey)
+            : undefined
 
-        return (
+          return (
+            <BotSubChatRow
+              key={chat.id}
+              botId={bot.id}
+              chat={chat}
+              title={title}
+              isDefault={isDefault}
+              openChatCount={openChats.length}
+              away={away}
+              selected={selected}
+              isWaiting={isWaiting}
+              isRunning={isRunning}
+              isUnread={isUnread}
+              at={at}
+              now={now}
+              channelView={channelView}
+              onRename={() => setRenameTarget(chat)}
+              onSetDefault={() => void handleSetDefault(chat)}
+              onArchive={() => void handleArchive(chat)}
+              onRequestDelete={() => setDeleteTarget(chat)}
+            />
+          )
+        })}
+        {hiddenCount > 0 && (
           <button
-            key={chat.id}
             type="button"
             tabIndex={-1}
-            title={title}
-            aria-current={selected ? 'page' : undefined}
-            onClick={() => {
-              useBotsStore.getState().showChat(bot.id, chat.id)
-              openBot(bot.id)
-            }}
-            className="kettu-bot-subchat"
+            onClick={() => openBot(bot.id)}
+            className="kettu-bot-subchat kettu-bot-subchat--more"
           >
-            <span className="kettu-bot-subchat__icon" aria-hidden>
-              {chat.channel ? (
-                <ChannelMark channel={channelView} size={13} />
-              ) : (
-                <Glyph icon={isDefault ? Home01Icon : BubbleChatIcon} size={13} />
-              )}
-            </span>
-            <span className="kettu-bot-subchat__title">{title}</span>
-            <span className="kettu-bot-subchat__end">
-              {isWaiting ? (
-                <span className="kettu-bot-subchat__dot kettu-bot-subchat__dot--attention" />
-              ) : isRunning ? (
-                <TurnDots phase="working" />
-              ) : isUnread ? (
-                <span className="kettu-bot-subchat__dot kettu-bot-subchat__dot--unread" />
-              ) : at > 0 ? (
-                <span className="kettu-bot-subchat__time">{shortAgo(at, now)}</span>
-              ) : null}
+            <span className="kettu-bot-subchat__title">
+              {t('sidebar.moreChats', { count: hiddenCount })}
             </span>
           </button>
-        )
-      })}
-      {hiddenCount > 0 && (
-        <button
-          type="button"
-          tabIndex={-1}
-          onClick={() => openBot(bot.id)}
-          className="kettu-bot-subchat kettu-bot-subchat--more"
-        >
-          <span className="kettu-bot-subchat__title">
-            {t('sidebar.moreChats', { count: hiddenCount })}
-          </span>
-        </button>
+        )}
+      </div>
+
+      {(renameTarget !== null || deleteTarget !== null) && (
+        <BotSubChatDialogs
+          bot={bot}
+          chatSummaries={chatSummaries}
+          renameTarget={renameTarget}
+          deleteTarget={deleteTarget}
+          onCloseRename={() => setRenameTarget(null)}
+          onCloseDelete={() => setDeleteTarget(null)}
+          onArchive={handleArchive}
+        />
       )}
+    </>
+  )
+}
+
+/** 展开子对话树的单行：对齐普通会话行，支持右键菜单与悬停 `...` 菜单。 */
+function BotSubChatRow({
+  botId,
+  chat,
+  title,
+  isDefault,
+  openChatCount,
+  away,
+  selected,
+  isWaiting,
+  isRunning,
+  isUnread,
+  at,
+  now,
+  channelView,
+  onRename,
+  onSetDefault,
+  onArchive,
+  onRequestDelete,
+}: {
+  botId: string
+  chat: BotChat
+  title: string
+  isDefault: boolean
+  openChatCount: number
+  away: boolean
+  selected: boolean
+  isWaiting: boolean
+  isRunning: boolean
+  isUnread: boolean
+  at: number
+  now: number
+  channelView: BotChannelView | undefined
+  onRename: () => void
+  onSetDefault: () => void
+  onArchive: () => void
+  onRequestDelete: () => void
+}) {
+  const { t } = useTranslation('sidebar')
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuMounted, setMenuMounted] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [moreMounted, setMoreMounted] = useState(false)
+
+  const menuItems =
+    menuMounted || moreMounted ? (
+      <BotSubChatMenuItems
+        chat={chat}
+        isDefault={isDefault}
+        openChatCount={openChatCount}
+        away={away}
+        onRename={onRename}
+        onSetDefault={onSetDefault}
+        onArchive={onArchive}
+        onRequestDelete={onRequestDelete}
+      />
+    ) : null
+
+  const rowButton = (
+    <button
+      type="button"
+      tabIndex={-1}
+      title={title}
+      aria-current={selected ? 'page' : undefined}
+      onClick={() => {
+        useBotsStore.getState().showChat(botId, chat.id)
+        openBot(botId)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+          event.preventDefault()
+          setMoreMounted(true)
+          setMoreOpen(true)
+        }
+      }}
+      className="kettu-bot-subchat"
+    >
+      <span className="kettu-bot-subchat__icon" aria-hidden>
+        {chat.channel ? (
+          <ChannelMark channel={channelView} size={13} />
+        ) : (
+          <Glyph icon={isDefault ? Home01Icon : BubbleChatIcon} size={13} />
+        )}
+      </span>
+      <span className="kettu-bot-subchat__title">{title}</span>
+      <span className="kettu-bot-subchat__end">
+        {isWaiting ? (
+          <span className="kettu-bot-subchat__dot kettu-bot-subchat__dot--attention" />
+        ) : isRunning ? (
+          <TurnDots phase="working" />
+        ) : isUnread ? (
+          <span className="kettu-bot-subchat__dot kettu-bot-subchat__dot--unread" />
+        ) : at > 0 ? (
+          <span className="kettu-bot-subchat__time">{shortAgo(at, now)}</span>
+        ) : null}
+      </span>
+    </button>
+  )
+
+  return (
+    <div className="kettu-bot-subchat-row" data-menu={moreOpen || menuOpen || undefined}>
+      <ContextMenu
+        onOpenChange={(next) => {
+          setMenuOpen(next)
+          if (next) setMenuMounted(true)
+        }}
+        onOpenChangeComplete={(next) => {
+          if (!next) setMenuMounted(false)
+        }}
+      >
+        <ContextMenuTrigger render={rowButton} />
+        {menuMounted && <ContextMenuContent>{menuItems}</ContextMenuContent>}
+      </ContextMenu>
+      <span className="kettu-bot-subchat__tools">
+        <DropdownMenu
+          open={moreOpen}
+          onOpenChange={(next) => {
+            setMoreOpen(next)
+            if (next) setMoreMounted(true)
+          }}
+          onOpenChangeComplete={(next) => {
+            if (!next) setMoreMounted(false)
+          }}
+        >
+          <DropdownMenuTrigger
+            render={
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={t('row.moreFor', { title })}
+                title={t('row.more')}
+                className="ui-as-chat-row__tool"
+              />
+            }
+          >
+            <Glyph icon={MoreHorizontalIcon} size={14} />
+          </DropdownMenuTrigger>
+          {moreMounted && <DropdownMenuContent align="start">{menuItems}</DropdownMenuContent>}
+        </DropdownMenu>
+      </span>
     </div>
   )
 }

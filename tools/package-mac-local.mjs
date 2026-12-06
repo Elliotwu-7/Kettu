@@ -1,15 +1,20 @@
 #!/usr/bin/env node
-// Local macOS packaging helper that signs with the persistent self-signed "Kettu Local Dev"
-// certificate whenever it is present in the user's login keychain, keeping macOS TCC permissions
-// (Screen Recording, Accessibility, folder access, Automation) intact across rebuilds.
+// Local macOS packaging helper that:
+// 1. Auto-injects the latest merged upstream release version (e.g. v0.1.53 -> 0.1.53) when
+//    package.json stays at 0.0.0, restoring package.json afterward so main never drifts.
+// 2. Signs with the persistent self-signed "Kettu Local Dev" certificate whenever it is present in
+//    the user's login keychain, keeping macOS TCC permissions intact across rebuilds.
 
 import { execFileSync, spawnSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const args = new Set(process.argv.slice(2))
-const skipBuild = args.has('--skip-build')
+const packageJsonPath = path.join(rootDir, 'package.json')
+const argv = process.argv.slice(2)
+const skipBuild = argv.includes('--skip-build')
+const versionArg = argv.find((arg) => arg.startsWith('--version='))?.slice('--version='.length)
 const preferredIdentity = process.env.KETTU_MAC_IDENTITY?.trim() || 'Kettu Local Dev'
 
 const cleanEnv = { ...process.env }
@@ -27,6 +32,32 @@ if (!cleanEnv.NODE_OPTIONS?.includes('--max-old-space-size')) {
   cleanEnv.NODE_OPTIONS = [cleanEnv.NODE_OPTIONS, '--max-old-space-size=8192']
     .filter(Boolean)
     .join(' ')
+}
+
+function resolveAppVersion() {
+  const explicit = versionArg?.trim() || process.env.KETTU_APP_VERSION?.trim()
+  if (explicit) return explicit.replace(/^v/, '')
+
+  const pkg = JSON.parse(readFileSync(packageJsonPath, 'utf8'))
+  if (typeof pkg.version === 'string' && pkg.version && pkg.version !== '0.0.0') {
+    return pkg.version
+  }
+
+  try {
+    const tags = execFileSync(
+      'git',
+      ['tag', '--merged', 'HEAD', '--sort=-v:refname', 'v[0-9]*.[0-9]*.[0-9]*'],
+      { cwd: rootDir, encoding: 'utf8' },
+    )
+    for (const line of tags.split(/\r?\n/)) {
+      const match = /^v(\d+\.\d+\.\d+)$/.exec(line.trim())
+      if (match) return match[1]
+    }
+  } catch {
+    // Keep 0.0.0 if git tags are unavailable.
+  }
+
+  return typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0'
 }
 
 function resolveMacIdentity() {
@@ -51,22 +82,61 @@ function run(command, commandArgs) {
     stdio: 'inherit',
   })
   if (result.status !== 0) {
-    process.exit(result.status ?? 1)
+    const error = new Error(`${command} exited with status ${result.status ?? 1}`)
+    error.exitCode = result.status ?? 1
+    throw error
   }
 }
 
+const appVersion = resolveAppVersion()
 const identity = resolveMacIdentity()
+console.log(`[package:mac:local] Using app version: ${appVersion}`)
 console.log(`[package:mac:local] Using macOS signing identity: ${identity}`)
 
-if (!skipBuild) {
-  run('pnpm', ['build'])
+const originalPackageJson = readFileSync(packageJsonPath, 'utf8')
+const currentPkgVersion = JSON.parse(originalPackageJson).version
+let patchedPackageJson = false
+
+function restorePackageJson() {
+  if (!patchedPackageJson) return
+  writeFileSync(packageJsonPath, originalPackageJson, 'utf8')
+  patchedPackageJson = false
 }
 
-run('npx', [
-  'electron-builder',
-  '--dir',
-  '-c.mac.icon=build/icon.png',
-  '-c.electronDist=node_modules/electron/dist',
-  `-c.mac.identity=${identity}`,
-  ...(identity !== '-' ? ['-c.mac.timestamp=none'] : []),
-])
+const handleSignal = (signal) => {
+  restorePackageJson()
+  process.exit(signal === 'SIGINT' ? 130 : 143)
+}
+process.on('SIGINT', handleSignal)
+process.on('SIGTERM', handleSignal)
+
+try {
+  if (appVersion !== currentPkgVersion) {
+    const updated = originalPackageJson.replace(
+      /"version"\s*:\s*"[^"]+"/,
+      `"version": "${appVersion}"`,
+    )
+    if (updated !== originalPackageJson) {
+      writeFileSync(packageJsonPath, updated, 'utf8')
+      patchedPackageJson = true
+    }
+  }
+
+  if (!skipBuild) {
+    run('pnpm', ['build'])
+  }
+
+  run('npx', [
+    'electron-builder',
+    '--dir',
+    `-c.extraMetadata.version=${appVersion}`,
+    '-c.mac.icon=build/icon.png',
+    '-c.electronDist=node_modules/electron/dist',
+    `-c.mac.identity=${identity}`,
+    ...(identity !== '-' ? ['-c.mac.timestamp=none'] : []),
+  ])
+} catch (error) {
+  process.exitCode = typeof error?.exitCode === 'number' ? error.exitCode : 1
+} finally {
+  restorePackageJson()
+}

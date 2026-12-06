@@ -15,6 +15,7 @@ import { ATTENTION_SETTING } from '@shared/attention'
 import { electronApp, optimizer } from '@electron-toolkit/utils'
 import { ARTIFACT_ID, parseArtifactRef } from '@shared/artifacts'
 import { BROWSER_PARTITION, sessionBrowserTabsOf } from '@shared/browser'
+import { browserHostFile } from '@shared/browser-host'
 import { IDLE_CONTROL } from '@shared/control'
 import { guardKettuFetch } from '@shared/kettu-hosts'
 import { matchLocale, resolveLocale, type Locale } from '@shared/locale'
@@ -78,6 +79,7 @@ import { handleHostBridgeCall } from './host-bridge'
 import { RemoteBrowser } from './browser/remote'
 import { BrowserTabsReporter } from './browser/tabs-reporter'
 import { BrowserViews } from './browser/views'
+import { ExternalBrowserManager } from './browser/external'
 import { BrowserTools } from './browser/tools'
 import { BrowserOriginStore } from './browser/origins'
 import { SiteIcons } from './browser/site-icons'
@@ -95,15 +97,22 @@ import { broadcast, sendCommand } from './events'
 import { HostAdmin } from './host-admin'
 import { HostMedia } from './host-media'
 import { HostSessions } from './host-sessions'
-import { lastTurnError, type BotRemoteAnswer, type BotRemoteCall } from '@shared/bots'
+import {
+  lastTurnError,
+  type BotAccountContextData,
+  type BotRemoteAnswer,
+  type BotRemoteCall,
+} from '@shared/bots'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
 import type { HostEvent } from '@shared/agent-host'
 import type { SessionSnapshot } from '@shared/thread'
+import { DYNAMIC_ISLAND_PLUGIN_ID } from '@shared/native-plugins'
 import { locale as currentLocale, islandHelperStrings, islandT, setLocale, t } from './i18n'
 import { IslandBridge } from './island/bridge'
 import { appUpdate } from './island/notices'
-import { spawnIslandHelper } from './island/helper'
+import { bundledIslandHelperFile, spawnIslandHelper } from './island/helper'
 import { IslandHostPort } from './island/host-port'
+import { ClientNativePluginHost } from './native-plugins/host'
 import { mainDiagnostics } from './diagnostics'
 import {
   appInfo,
@@ -559,8 +568,47 @@ async function start(): Promise<void> {
     createDevToolsWindow: (title) => createDevToolsWindow(title),
   })
   browserViewsRef.current = browserViews
+  const externalBrowser = new ExternalBrowserManager({
+    env: {
+      platform: process.platform,
+      home: app.getPath('home'),
+      localAppData: process.env.LOCALAPPDATA ?? null,
+      configHome: process.env.XDG_CONFIG_HOME ?? null,
+      programFiles: [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(
+        (dir): dir is string => !!dir,
+      ),
+    },
+    appVersion: app.getVersion(),
+    helperBinaryPath: app.isPackaged
+      ? join(process.resourcesPath, 'helpers', browserHostFile(process.platform))
+      : join(app.getAppPath(), 'out', 'helpers', browserHostFile(process.platform)),
+    settings: () => settings.get(),
+    control: (sessionId) => browserTools?.control(sessionId) ?? IDLE_CONTROL,
+    isInjecting: (tabId) => browserTools?.isInjecting(tabId) ?? false,
+    checkOrigin: (sessionId, url) => browserViews.checkOrigin(sessionId, url),
+    watchTarget: (tabId, target) => browserTools?.watch(tabId, target),
+    reattachedTarget: (tabId, target) => browserTools?.reattached(tabId, target),
+    forgetTarget: (tabId) => browserTools?.forgetTab(tabId),
+    dialogOpened: (tabId, type, accepted) => browserTools?.dialogOpened(tabId, type, accepted),
+    userTakeOver: (sessionId) => browserTools?.takeOver(sessionId),
+    userHandBack: (sessionId) => browserTools?.handBack(sessionId),
+    userAnswerAsk: (sessionId, outcome) => browserTools?.answerAsk(sessionId, outcome),
+    agentTabClosed: (sessionId) => browserTools?.agentTabClosed(sessionId),
+    focusKettu: () => {
+      const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
+      if (win) {
+        if (win.isMinimized()) win.restore()
+        win.show()
+        win.focus()
+      }
+    },
+    onSessionState: (state) => broadcast('browser:external-state', state),
+    log: (level, message) => log[level](`external-browser: ${message}`),
+  })
+  void externalBrowser.startExtensionHost()
   browserTools = new BrowserTools({
     views: browserViews,
+    external: externalBrowser,
     controlChanged: (sessionId) => browserViews.controlChanged(sessionId),
     acted: (sessionId, at, click) => browserViews.acted(sessionId, at, click),
     handedBack: (sessionId, ms) => {
@@ -670,12 +718,31 @@ async function start(): Promise<void> {
   // Made with the updater, further down; the island reads it only once it runs.
   let updaterMade: Updater | null = null
   const islandLog = createLogger('island')
+  const nativePluginsLog = createLogger('native-plugins')
+  // 客户端原生插件（Tier 3）通用宿主：负责按 OS 过滤目录、受管目录装卸、验签与生命周期管理。
+  const nativePlugins = new ClientNativePluginHost({
+    baseDir: join(app.getPath('userData'), 'native-plugins'),
+    appVersion: app.getVersion(),
+    route: () => ({
+      downloadSource: settings.get().updates.source,
+      cloudEnabled: settings.get().cloud.enabled,
+    }),
+    bundledSource: (id) => (id === DYNAMIC_ISLAND_PLUGIN_ID ? bundledIslandHelperFile() : null),
+    legacyDynamicIslandEnabled: () => settings.get().notifications.island,
+    log: nativePluginsLog,
+    onChanged: (snapshot) => broadcast('native-plugins:changed', snapshot),
+  })
+  // 防止 nativePlugins 与 settings.notifications.island 双向同步时产生重入循环。
+  let syncingIslandSetting = false
   // Every host signed in to an account says its plan limit notices; this computer says each once.
   const repeatedNotices = new RepeatedNotices()
   const colorMode = (): 'light' | 'dark' => (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
-  // The notch island: macOS only, started once the first window shows.
+  // The notch island: macOS only, managed as Tier 3 native plugin, started once the first window shows.
   const island = new IslandBridge({
-    enabled: () => process.platform === 'darwin' && settings.get().notifications.island,
+    enabled: () =>
+      process.platform === 'darwin' &&
+      nativePlugins.isEnabled(DYNAMIC_ISLAND_PLUGIN_ID) &&
+      settings.get().notifications.island,
     allowed: (kind) =>
       kind === 'update'
         ? settings.get().notifications.updates
@@ -685,7 +752,10 @@ async function start(): Promise<void> {
     version: app.getVersion(),
     locale: () => currentLocale(),
     strings: () => islandHelperStrings(),
-    spawn: () => spawnIslandHelper(),
+    spawn: () =>
+      spawnIslandHelper({
+        resolveBinary: () => nativePlugins.getInstalledBinaryPath(DYNAMIC_ISLAND_PLUGIN_ID),
+      }),
     connectLocal: (onEvent, onClose) => {
       const port = agentHost.connectMain()
       if (!port) return null
@@ -723,12 +793,58 @@ async function start(): Promise<void> {
         islandLog.warn(`Could not restart to update: ${String(error)}`)
       }
     },
-    status: (state) => broadcast('island:changed', state),
+    status: (state) => {
+      broadcast('island:changed', state)
+      nativePlugins.notifyDriverStateChanged(DYNAMIC_ISLAND_PLUGIN_ID)
+    },
     log: islandLog,
+  })
+  // 将 Dynamic Island 注册为 ClientNativePluginHost 的首个官方 Tier 3 试点驱动。
+  nativePlugins.registerDriver({
+    id: DYNAMIC_ISLAND_PLUGIN_ID,
+    getRunState: () => island.state(),
+    sync: ({ installed, enabled }) => {
+      const active = installed && enabled
+      if (settings.get().notifications.island !== active) {
+        syncingIslandSetting = true
+        try {
+          settings.update({ notifications: { island: active } })
+        } finally {
+          syncingIslandSetting = false
+        }
+      }
+      island.settingsChanged()
+    },
+    restart: async ({ installed, enabled }) => {
+      if (!installed) return
+      if (enabled && !settings.get().notifications.island) {
+        syncingIslandSetting = true
+        try {
+          settings.update({ notifications: { island: true } })
+        } finally {
+          syncingIslandSetting = false
+        }
+      }
+      if (island.state().state === 'failed') {
+        island.retry()
+        return
+      }
+      await island.stopAndWait()
+      island.settingsChanged()
+    },
+    stop: async () => {
+      await island.stopAndWait()
+    },
+  })
+  const nativePluginsReady = nativePlugins.init().catch((error: unknown) => {
+    nativePluginsLog.error('初始化客户端原生插件宿主失败', error)
   })
   nativeTheme.on('updated', () => island.appearanceChanged())
   nativeTheme.on('updated', () => agentHost.pushColorMode(colorMode()))
-  app.on('will-quit', () => island.quit())
+  app.on('will-quit', () => {
+    island.quit()
+    void nativePlugins.dispose()
+  })
   let botRemoteHandler: (call: BotRemoteCall) => Promise<BotRemoteAnswer> = async () => ({
     ok: false,
     code: 'offline',
@@ -881,6 +997,7 @@ async function start(): Promise<void> {
         withToken: (run) =>
           account.withAccessToken(run, (error) => error instanceof MarketUnauthorized),
         signedOut: (error) => error instanceof NotSignedIn,
+        allowAnonymous: () => cloudOn(),
       }),
     pluginHost: (run) => pluginHost.setWanted(run),
     device: (call) =>
@@ -1204,14 +1321,12 @@ async function start(): Promise<void> {
   }
   botRemoteHandler = async (call: BotRemoteCall): Promise<BotRemoteAnswer> => {
     if (call.kind === 'account_context') {
-      const token = accountInUse() ? await account.currentToken().catch(() => null) : null
-      return {
-        ok: true,
-        data: {
-          hostId: hostName() || hostname(),
-          accessToken: token,
-        },
+      const current = accountInUse() ? await account.currentToken().catch(() => null) : null
+      const data: BotAccountContextData = {
+        hostId: hostName() || hostname(),
+        accessToken: current?.token ?? null,
       }
+      return { ok: true, data }
     }
     const open = new Set(hostSessions.openHosts())
     if (call.kind === 'list_targets') {
@@ -1822,6 +1937,18 @@ async function start(): Promise<void> {
       terminalHost.localeChanged()
       deviceHost.localeChanged()
     }
+    if (
+      !syncingIslandSetting &&
+      changed.has('notifications') &&
+      nativePlugins.isInstalled(DYNAMIC_ISLAND_PLUGIN_ID) &&
+      nativePlugins.isEnabled(DYNAMIC_ISLAND_PLUGIN_ID) !== next.notifications.island
+    ) {
+      void nativePlugins
+        .setEnabled(DYNAMIC_ISLAND_PLUGIN_ID, next.notifications.island)
+        .catch((error: unknown) => {
+          nativePluginsLog.warn(`同步灵动岛启用状态失败: ${String(error)}`)
+        })
+    }
     island.settingsChanged()
     // The agent host reads `general.sessionTitles`, `general.lightModel`,
     // `general.localizeUpstreamTitles`, `general.sessionTitleConstraints` and
@@ -1906,6 +2033,7 @@ async function start(): Promise<void> {
     artifacts,
     genUiFrames,
     browserViews,
+    externalBrowser,
     siteIcons,
     mediaGrants,
     sharing,
@@ -1926,6 +2054,7 @@ async function start(): Promise<void> {
     quit: quitFlow,
     reports,
     island,
+    nativePlugins,
     onPageVisibility: (windowId, hidden) => {
       pageHiddenByWindow.set(windowId, hidden)
       syncAllWindowPaces()
@@ -1964,6 +2093,7 @@ async function start(): Promise<void> {
   app.on('will-quit', () => {
     idleSleepBlocker.dispose()
     windowsSessionEnd?.stop()
+    void externalBrowser.shutdown()
     browserViews.closeAll()
   })
 
@@ -2018,6 +2148,9 @@ async function start(): Promise<void> {
     }
     // 真实主窗口打开后，将后台隐藏宿主窗口中存活的内置浏览器视图平滑迁回可见窗口
     browserViews.attachWindow(window)
+    // 主窗口进入/退出 HTML 全屏（如视频全屏）时暂隐并无损恢复内置浏览器视图，防止原生子视图压盖全屏内容。
+    window.on('enter-html-full-screen', () => browserViews.setHtmlFullscreen(window, true))
+    window.on('leave-html-full-screen', () => browserViews.setHtmlFullscreen(window, false))
     // A real app window receives Windows session-end directly, so the tray-only fallback is not needed.
     windowsSessionEnd?.dispose()
     // F12 toggles DevTools in development; reload shortcuts are disabled in production. Without
@@ -2060,6 +2193,7 @@ async function start(): Promise<void> {
     // 初始以隐藏或最小化方式启动时立即写入节拍，防止窗口首连期间全速推流。
     syncWindowPace(window, process.platform === 'darwin' && app.isHidden())
     window.on('closed', () => {
+      browserViews.setHtmlFullscreen(window, false)
       pageHiddenByWindow.delete(window.id)
       agentHost.forgetWindowPace(window.id)
       remoteHost.forgetWindowPace(window.id)
@@ -2125,7 +2259,7 @@ async function start(): Promise<void> {
   const window = createMainWindow(start)
   window.once('show', () => {
     updater.start()
-    island.firstWindowShown()
+    void nativePluginsReady.finally(() => island.firstWindowShown())
   })
   ready = true
 

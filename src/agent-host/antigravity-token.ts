@@ -144,6 +144,17 @@ export function resolveAgyTokenLayout(
   return { geminiRoot: p.join(home, '.gemini'), appDataDir: 'antigravity-cli' }
 }
 
+/** 独立账号运行 `agy usage --json` 时使用的轻量隔离目录名，不含 conversations 以规避上游 antigravity-cli#1884。 */
+export const AGY_USAGE_PROBE_DIR = '.kettu-usage-probe'
+
+/** 返回独立账号配额探针专用的隔离 HOME 目录路径。 */
+export function antigravityUsageProbeHome(
+  targetHome: string,
+  platform: Platform = process.platform as Platform,
+): string {
+  return pathMod(platform).join(targetHome, AGY_USAGE_PROBE_DIR)
+}
+
 /** Path to the file-backed OAuth token inside an Antigravity home folder. */
 export function antigravityTokenFile(
   home: string,
@@ -323,7 +334,13 @@ export async function removeAgyLocalSignIn(
     p.join(geminiRoot, AGY_LEGACY_TOKEN_FILENAME),
     p.join(geminiRoot, appDataDir, 'cache', 'acp-auth-state.json'),
   ]
-  await Promise.all(files.map((file) => rm(file, { force: true }).catch(() => {})))
+  await Promise.all([
+    ...files.map((file) => rm(file, { force: true }).catch(() => {})),
+    // 登出时同步清理配额探针目录，避免残留临时日志或旧状态。
+    rm(antigravityUsageProbeHome(targetHome, platform), { recursive: true, force: true }).catch(
+      () => {},
+    ),
+  ])
 }
 
 /** Probes an existing folder selected by the user for pre-existing Antigravity tokens, config, and sessions. */

@@ -149,14 +149,11 @@ export function Composer({
   session,
   agentName: ownName,
   mustSwitch = false,
-  floatingBoardVisible = false,
   top,
 }: {
   session: SessionView
   agentName: string
   mustSwitch?: boolean
-  /** True while the floating right-hand board is open (not closed, not Side mode, not phone). */
-  floatingBoardVisible?: boolean
   /** Rows in the tray above the input: the queue and who is operating. */
   top?: ReactNode
 }) {
@@ -165,7 +162,6 @@ export function Composer({
   const { t: tBots } = useTranslation('bots')
   const sessionId = session.id
   const isBotMain = session.origin === 'bot_main'
-  const hideTrayPlace = floatingBoardVisible
   const botsById = useBotsStore((s) => s.byId)
   // A task this conversation started still runs; what is said here goes to this agent alone.
   const taskRunning = useTasksStore((s) => taskFrom(s.summaries, sessionId)?.status === 'running')
@@ -218,8 +214,13 @@ export function Composer({
   const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
   const runningSend = useSettingsStore((s) => s.settings.general.runningSend)
   const agent = useAgentsStore((s) => agentsOn(s, hostId).byId[session.agentId])
+  // 待切换智能体（或原智能体已移除）时，套餐限额与账号信息跟随即将接手的目标智能体，避免与新模型错配。
+  const limitAgentId = pending?.agentId ?? (mustSwitch ? null : session.agentId)
+  const limitAgent = useAgentsStore((s) =>
+    limitAgentId ? agentsOn(s, hostId).byId[limitAgentId] : undefined,
+  )
   const readings = usePlanReadings()
-  const limits = agent ? newestLimits(readings, agent) : undefined
+  const limits = limitAgent ? newestLimits(readings, limitAgent) : undefined
   const steering = !!agent?.capabilities.steering
   const steerDefault = steering && runningSend === 'steer'
   // A phone has no keys to name.
@@ -469,8 +470,9 @@ export function Composer({
   const modelLimits = limitsForModel(limits ?? [], limitModel)
   const heldLimit = holdingLimit(limits ?? [], limitModel, now)
   const reached = heldLimit?.reached ? heldLimit.limit : undefined
-  // The host carries the session on by itself once the window that stopped it resets.
+  // 待切换智能体或必须切换时，不沿用旧智能体上次回合留下的限额自动续跑倒计时。
   const continuesAt = useSessionsStore((s) => {
+    if (pending || mustSwitch) return undefined
     const turn = s.byId[sessionId]?.lastTurn
     return turn?.reason === 'limit' ? turn.continuesAt : undefined
   })
@@ -515,31 +517,32 @@ export function Composer({
                   !botModeAllowedByCeiling(modeAgentId, choice, botCeiling),
               }
             : {}),
-          foot: botOutside ? (
-            <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
-              {tBots('chats.modeNoteGroup', { level: tBots(`grants.levels.${botCeiling}`) })}{' '}
-              <button
-                type="button"
-                className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
-                onClick={() => openBotManage(ownBot.id, 'entries')}
-              >
-                {tBots('chats.modeNoteGroupLink')}
-              </button>
-              {tBots('chats.modeNoteEnd')}
-            </span>
-          ) : (
-            <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
-              {tBots('chats.modeNote')}{' '}
-              <button
-                type="button"
-                className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
-                onClick={() => openBotManage(ownBot.id, 'resources')}
-              >
-                {tBots('chats.modeNoteLink')}
-              </button>
-              {tBots('chats.modeNoteEnd')}
-            </span>
-          ),
+          foot:
+            botOutside && botCeiling !== 'full' ? (
+              <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
+                {tBots('chats.modeNoteGroup', { level: tBots(`grants.levels.${botCeiling}`) })}{' '}
+                <button
+                  type="button"
+                  className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
+                  onClick={() => openBotManage(ownBot.id, 'triggers')}
+                >
+                  {tBots('chats.modeNoteGroupLink')}
+                </button>
+                {tBots('chats.modeNoteEnd')}
+              </span>
+            ) : (
+              <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
+                {tBots('chats.modeNote')}{' '}
+                <button
+                  type="button"
+                  className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
+                  onClick={() => openBotManage(ownBot.id, 'access')}
+                >
+                  {tBots('chats.modeNoteLink')}
+                </button>
+                {tBots('chats.modeNoteEnd')}
+              </span>
+            ),
         }
       : undefined
   const modeControl = useModeControl(mode, set, botModeOptions)
@@ -1350,12 +1353,8 @@ export function Composer({
           <div className="ui-as-composer__tray kettu-tray">
             <TrayStyles />
             <span className="kettu-tray__group">
-              {!hideTrayPlace && (
-                <>
-                  <SessionPlace sessionId={sessionId} projectPath={session.projectPath} />
-                  {!isBotMain && <BranchTrayLink projectPath={folder} sessionId={sessionId} />}
-                </>
-              )}
+              <SessionPlace sessionId={sessionId} projectPath={session.projectPath} />
+              {!isBotMain && <BranchTrayLink projectPath={folder} sessionId={sessionId} />}
               <AntigravityAccountSwitcher
                 agentId={pending?.agentId ?? session.agentId}
                 hostId={hostId}
@@ -1370,13 +1369,7 @@ export function Composer({
                 {shownError}
               </p>
             )}
-            <span
-              className={
-                hideTrayPlace
-                  ? 'kettu-tray__group kettu-tray__group--end ml-auto'
-                  : 'kettu-tray__group kettu-tray__group--end'
-              }
-            >
+            <span className="kettu-tray__group kettu-tray__group--end">
               <SpeedButton speed={session.speed} />
               <CacheButton
                 cache={timed}
@@ -1389,6 +1382,7 @@ export function Composer({
                 <ContextButton
                   sessionId={sessionId}
                   agentId={session.agentId}
+                  limitAgentId={limitAgentId}
                   agentName={ownName}
                   idle={!activeRunning && !starting}
                   closed={status === 'closed'}
@@ -1400,7 +1394,7 @@ export function Composer({
                   context={session.context}
                   limits={limits ?? []}
                   holding={modelLimits}
-                  account={agent?.account ?? null}
+                  account={limitAgent?.account ?? null}
                   model={modelName}
                 />
               </AgentMarkHost.Provider>

@@ -174,12 +174,6 @@
   --bot-avatar-cyan-fg: #146375;
   --bot-avatar-plum-bg: #f5effa;
   --bot-avatar-plum-fg: #6b3d96;
-  /* 侧边栏 Bot 卡片轻边界与标签令牌（方案 A）。 */
-  --bot-card-bg: rgb(255 255 255 / 72%);
-  --bot-card-active: #ffffff;
-  --bot-card-border: rgb(0 0 0 / 6.5%);
-  --bot-card-active-border: rgb(0 0 0 / 11%);
-  --bot-pill-bg: rgb(0 0 0 / 4.5%);
   /* Bot Tasks bottom not-done dock surface, scrim and upward sheet shadow. */
   --bot-dock-bg: #fafafa;
   --bot-dock-bg-hover: #f3f3f5;
@@ -685,7 +679,7 @@
   --pane-tab-icon-active: var(--text-primary);
   --pane-tab-card: var(--bg-app);
   --pane-tab-card-shadow:
-    0 0 0 1px var(--border-default), 0 1px 2px rgb(0 0 0 / 5%), 0 2px 6px -2px rgb(0 0 0 / 7%);
+    0 0 0 1px var(--border-default), 0 1px 2px rgb(0 0 0 / 4%), 0 2px 4px -2px rgb(0 0 0 / 6%);
   --pane-tab-tool-hover: rgb(0 0 0 / 6.5%);
   --pane-tab-x-hover: rgb(0 0 0 / 9%);
   --pane-tab-drag-shadow: 0 4px 12px -2px rgb(0 0 0 / 16%), 0 0 0 1px var(--border-default);
@@ -1039,11 +1033,6 @@
     --bot-avatar-cyan-fg: #72cfe0;
     --bot-avatar-plum-bg: #2c2136;
     --bot-avatar-plum-fg: #cca2f0;
-    --bot-card-bg: rgb(255 255 255 / 3%);
-    --bot-card-active: rgb(255 255 255 / 7.5%);
-    --bot-card-border: rgb(255 255 255 / 7%);
-    --bot-card-active-border: rgb(255 255 255 / 13%);
-    --bot-pill-bg: rgb(255 255 255 / 6.5%);
     --bot-dock-bg: #19191c;
     --bot-dock-bg-hover: #202024;
     --bot-dock-scrim: rgb(0 0 0 / 32%);
@@ -1597,11 +1586,6 @@
   --bot-avatar-cyan-fg: #72cfe0;
   --bot-avatar-plum-bg: #2c2136;
   --bot-avatar-plum-fg: #cca2f0;
-  --bot-card-bg: rgb(255 255 255 / 3%);
-  --bot-card-active: rgb(255 255 255 / 7.5%);
-  --bot-card-border: rgb(255 255 255 / 7%);
-  --bot-card-active-border: rgb(255 255 255 / 13%);
-  --bot-pill-bg: rgb(255 255 255 / 6.5%);
   --bot-dock-bg: #19191c;
   --bot-dock-bg-hover: #202024;
   --bot-dock-scrim: rgb(0 0 0 / 32%);
@@ -2054,8 +2038,8 @@
   );
   --pane-tab-card-shadow:
     0 0 0 1px light-dark(var(--border-default), var(--border-strong)),
-    0 1px 2px light-dark(rgb(0 0 0 / 5%), rgb(0 0 0 / 45%)),
-    0 2px 6px -2px light-dark(rgb(0 0 0 / 7%), rgb(0 0 0 / 40%));
+    0 1px 2px light-dark(rgb(0 0 0 / 4%), rgb(0 0 0 / 45%)),
+    0 2px 4px -2px light-dark(rgb(0 0 0 / 6%), rgb(0 0 0 / 40%));
   --pane-tab-tool-hover: var(--bg-hover);
   --pane-tab-x-hover: var(--bg-selected);
   --pane-tab-drag-shadow: var(--elevation-float);
@@ -2253,6 +2237,9 @@
   --attention-foreground: var(--bg-surface);
   --destructive-tint: var(--danger-tint);
   --destructive-tint-hover: color-mix(in srgb, var(--danger) 13%, transparent);
+  /* 工作流卡片状态描边：已接受/已批准使用成功色，已拒绝/加载失败使用危险色，随主题自动派生。 */
+  --workflow-good-edge: color-mix(in srgb, var(--success) 35%, transparent);
+  --workflow-bad-edge: color-mix(in srgb, var(--danger) 35%, transparent);
   /* The line a reference points at, in the Files pane's editor. */
   --marked-line: color-mix(in srgb, var(--info) 7%, transparent);
   /* Branch graph lanes: semantic palette derived from the theme's icon hues. */

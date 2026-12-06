@@ -8,10 +8,12 @@ import {
   Delete02Icon,
   Folder01Icon,
   Home01Icon,
+  Idea01Icon,
   Note01Icon,
   PencilEdit01Icon,
   Settings02Icon,
   Shield01Icon,
+  SidebarRightIcon,
   SparklesIcon,
   SquareLock01Icon,
   Task01Icon,
@@ -109,8 +111,8 @@ import {
 import { SessionView } from '@renderer/features/session/session-view'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
-import { Glyph } from '@renderer/features/shell/glyph'
-import { isPhoneWindow, useNarrowWindow, usePhoneWindow } from '@renderer/features/shell/narrow'
+import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
+import { isPhoneWindow } from '@renderer/features/shell/narrow'
 import { ProjectMark } from '@renderer/features/shell/project-icon'
 import { SHEET } from '@renderer/features/shell/sheet'
 import { SidePanelArea } from '@renderer/features/shell/side-panel-area'
@@ -123,7 +125,7 @@ import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { agentName } from '@renderer/stores/agents'
-import { useBotPanelStore } from '@renderer/stores/bot-panel'
+import { closeBotMemoryDoc, setBotRecord, useBotPanelStore } from '@renderer/stores/bot-panel'
 import { useBotsStore } from '@renderer/stores/bots'
 import { isAway, useHostsStore, useLocalHostLabel, useOtherHost } from '@renderer/stores/hosts'
 import { sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
@@ -132,18 +134,20 @@ import { useWebHostStore } from '@renderer/stores/web-host'
 import {
   botPanel,
   closeBotManage,
+  closeSidePanel,
   openBotEditor,
   openBotManage,
+  openSingleTab,
   seedBotSidePanel,
+  toggleBotSideTab,
   toggleSidePane,
   useViewStore,
 } from '@renderer/stores/view'
 import { AgentModelPicker } from './agent-model-picker'
 import { BotAvatar } from './bot-avatar'
 import { buildBotFirstPromptContent } from './bot-first-prompt'
+import { BotMemoryDocPage } from './bot-memory-doc'
 import { useBotChannels } from './bot-page-model'
-import { BotPanel, BotPanelOpenButton } from './bot-panel'
-import { ResizableBotPanel } from './bot-panel-resizer'
 import { BotWorkRecord } from './bot-work-record'
 import { BotLockedComposer, BotStateBanner } from './bot-state-banner'
 import { ChannelMark } from './channel-mark'
@@ -155,9 +159,9 @@ const NO_COMMANDS: SlashCommand[] = []
 const BotSettings = lazy(() => import('./bot-settings'))
 
 /**
- * A Bot's page: the chat it shows on the standard composer, under a top bar of its own and, once
- * it has more than one chat, a strip to move between them, with its work in the real side panel.
- * The panel is the main chat's once it has one, shared by every chat.
+ * Bot 工作台主页面：
+ * 顶栏提供身份直达配置 + 新对话 + 任务/记忆/工作区/配置快捷控制；单对话彻底隐藏冗余对话条；
+ * 所有 Bot 附属视图（任务/记忆/工作区）全部融入原生 SidePanelArea 32px 标签行，与产物/改动/终端并排共存。
  */
 export default function BotWorkbench({ botId }: { botId: string }) {
   const { t } = useTranslation('bots')
@@ -182,11 +186,13 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   const webHostName = useWebHostStore((s) => s.host?.name?.trim() || null)
   const hostName = home?.name ?? selfName ?? webHostName ?? localName
   const settingsPage = useViewStore((s) => (s.botManage?.botId === botId ? s.botManage.page : null))
+  const memoryDoc = useBotPanelStore((s) => (s.memoryDoc?.botId === botId ? s.memoryDoc : null))
+  const recordShown =
+    useBotPanelStore((s) => s.record === botId) && settingsPage === null && memoryDoc === null
   const [folder, setFolder] = useState<{ botId: string; path: string } | null>(null)
   const [syncedChatKey, setSyncedChatKey] = useState<string | null>(null)
 
-  // If a chat points to a session absent from the local session cache (e.g. startup/first-message
-  // race or an earlier remote sessions.list failure), trigger one refresh before falling back.
+  // 若对话引用的会话尚未出现在本地缓存（如首启竞态或远程拉取延迟），先补拉一次再回退。
   const missingChatKey =
     chatSessionId && !chatSummary ? `${homeHostId ?? ''}\0${chatSessionId}` : null
   const waitingInitialLocalSessions = homeHostId === null && !sessionsLoaded
@@ -229,23 +235,15 @@ export default function BotWorkbench({ botId }: { botId: string }) {
     if (!hasBot) return
     seedBotSidePanel(botId, panel)
   }, [botId, hasBot, panel])
-  // The Bot panel gives way to the side panel while that shows what the chat opened.
-  const sideOpen = useViewStore((s) => !!s.sidePane[panel])
-  const panelClosed = useBotPanelStore((s) => s.closed[botId] === true)
-  const overlayOpen = useBotPanelStore((s) => s.overlay === botId)
-  const recordShown = useBotPanelStore((s) => s.record === botId) && settingsPage === null
-  // A task opened from a card in the chat shows in the Bot panel, which the side panel would hide.
+
+  // 当对话中的卡片拉起某条任务时，同步在原生侧栏切换到「任务」标签。
   const focusHere = useBotPanelStore((s) => s.focus?.botId === botId)
   useEffect(() => {
     if (!focusHere) return
-    const pane = useViewStore.getState().sidePane[panel]
-    if (pane) toggleSidePane(panel, pane, false)
+    openSingleTab(panel, 'botTasks')
   }, [focusHere, panel])
-  const narrow = useNarrowWindow()
-  const phone = usePhoneWindow()
-  const pageRef = useRef<HTMLDivElement>(null)
 
-  // Before any chat has a session, the side panel works in the Bot's own folder.
+  // 首条消息发出前，侧栏工作路径先回退到 Bot 自己的工作区文件夹。
   const placeSummary = mainSummary ?? chatSummary
   const needsFolder = !!bot && !placeSummary
   useEffect(() => {
@@ -281,30 +279,33 @@ export default function BotWorkbench({ botId }: { botId: string }) {
     )
   }
 
-  const panelShown =
-    !panelClosed && !sideOpen && settingsPage === null && !recordShown && !(narrow || phone)
+  const archivedCount = chats.length - openChats.length
+  const showHistoryOnTopBar =
+    openChats.length < 2 &&
+    archivedCount > 0 &&
+    settingsPage === null &&
+    memoryDoc === null &&
+    !recordShown
+
   const topBar = (
     <BotTopBar
       bot={bot}
-      panelButton={
-        !sideOpen &&
-        settingsPage === null &&
-        !recordShown &&
-        (narrow || phone ? !overlayOpen : panelClosed)
-      }
-      overlay={narrow || phone}
+      panel={panel}
       settingsShown={settingsPage !== null}
+      memoryDocShown={memoryDoc !== null}
+      historyTrigger={
+        showHistoryOnTopBar ? (
+          <TopBarHistoryMenu bot={bot} openChats={openChats} shown={chat} />
+        ) : null
+      }
     />
   )
-  const archivedCount = chats.length - openChats.length
-  const strip = (
-    <ChatStrip bot={bot} chats={openChats} shown={chat} hasArchived={archivedCount > 0} />
-  )
+  const strip = <ChatStrip bot={bot} chats={openChats} shown={chat} />
   const banner = <BotStateBanner bot={bot} home={home} hostName={hostName} />
   const awayBar = offline ? (
     <BotLockedComposer placeholder={t('state.offlineComposer', { host: hostName })} />
   ) : undefined
-  // A turn still running in the chat keeps its composer, so it can be answered or stopped.
+  // 正在运行或等待审批的对话保留输入框，便于继续回答或终止。
   const chatIdle =
     chatSummary?.status !== 'running' && chatSummary?.status !== 'awaiting_permission'
   const lockedBar =
@@ -313,12 +314,21 @@ export default function BotWorkbench({ botId }: { botId: string }) {
     ) : undefined
 
   let content: ReactNode
-  if (settingsPage) {
+  if (memoryDoc) {
+    const docKey =
+      memoryDoc.mode === 'edit' ? `edit:${memoryDoc.entryId}` : `create:${memoryDoc.from}`
+    content = (
+      <div className="ks-session relative flex h-full min-h-0 flex-col">
+        {topBar}
+        <BotMemoryDocPage key={docKey} bot={bot} target={memoryDoc} />
+      </div>
+    )
+  } else if (settingsPage) {
     content = (
       <div className="ks-session relative flex h-full min-h-0 flex-col">
         {topBar}
         <Suspense fallback={null}>
-          <BotSettings botId={botId} page={settingsPage} />
+          <BotSettings botId={botId} page={settingsPage} panel={panel} />
         </Suspense>
       </div>
     )
@@ -375,12 +385,17 @@ export default function BotWorkbench({ botId }: { botId: string }) {
     )
   }
 
-  // Offline, the page keeps its last records, greyed.
-  const bodyResetKey = `${bot.id}:${settingsPage ?? ''}:${recordShown ? 'record' : ''}:${chat.id}:${chatSessionId ?? ''}`
+  // 主电脑离线时保留历史记录并置灰提示。
+  const memoryDocKey = memoryDoc
+    ? memoryDoc.mode === 'edit'
+      ? `edit:${memoryDoc.entryId}`
+      : 'create'
+    : ''
+  const bodyResetKey = `${bot.id}:${memoryDocKey}:${settingsPage ?? ''}:${recordShown ? 'record' : ''}:${chat.id}:${chatSessionId ?? ''}`
   const chatSheet = (
     <div
       className={cn(
-        'h-full min-w-0 flex-1',
+        'kbw-chat-sheet',
         SHEET,
         offline &&
           '[&_.ks-thread]:opacity-60 [&_.ks-thread]:grayscale [&_.ks-thread]:transition-[opacity,filter]',
@@ -401,86 +416,183 @@ export default function BotWorkbench({ botId }: { botId: string }) {
       </ErrorBoundary>
     </div>
   )
-  // Narrow windows have no room for both, so the panel lies over the chat once opened there.
-  const overlayShown =
-    (narrow || phone) && overlayOpen && !sideOpen && settingsPage === null && !recordShown
-  const page = (
-    <div ref={pageRef} className="kbw-page relative flex h-full min-w-0">
+  return (
+    <SidePanelArea projectPath={projectPath ?? ''} panel={panel}>
       {chatSheet}
-      {panelShown && (
-        <ResizableBotPanel containerRef={pageRef}>
-          <BotPanel bot={bot} offlineHost={offline ? hostName : null} overlay={false} />
-        </ResizableBotPanel>
-      )}
-      {overlayShown && (
-        <div className="kbp-col kbp-col--overlay">
-          <BotPanel bot={bot} offlineHost={offline ? hostName : null} overlay />
-        </div>
-      )}
-    </div>
-  )
-  return projectPath ? (
-    <SidePanelArea projectPath={projectPath} panel={panel}>
-      {page}
     </SidePanelArea>
-  ) : (
-    page
   )
 }
 
 /**
- * The page's top bar: the Bot's avatar, name and handle, then New chat, the settings toggle and
- * the side panel's button.
+ * Bot 顶栏：
+ * 左侧为可点击的 Bot 身份入口（直达配置中心）；
+ * 右侧依次为 + 新对话（单对话有归档时附低调历史入口）｜ 任务 · 记忆 · 工作区 · 配置 ｜ 侧栏总开关。
  */
 export function BotTopBar({
   bot,
-  panelButton,
-  overlay = false,
+  panel,
   settingsShown = false,
+  memoryDocShown = false,
+  historyTrigger = null,
 }: {
   bot: BotView
-  /** Whether the Bot panel is closed here, so the bar offers to open it. */
-  panelButton: boolean
-  /** The window is too narrow for the panel beside the chat: it opens over it. */
-  overlay?: boolean
+  /** 当前 Bot 绑定的原生侧栏 panel key。 */
+  panel: string
   settingsShown?: boolean
+  memoryDocShown?: boolean
+  /** 单对话且存在已归档记录时展示的低调历史入口。 */
+  historyTrigger?: ReactNode
 }) {
   const { t } = useTranslation('bots')
   const newChat = useNewChat(bot.id)
+  const activePane = useViewStore((s) => s.sidePane[panel])
+  const taskCounts = useBotsStore(
+    useShallow((s) => {
+      let active = 0
+      let waiting = bot.channelReplies?.length ?? 0
+      for (const req of Object.values(s.requestsById)) {
+        if (req.botId !== bot.id || req.archivedAt !== null) continue
+        if (req.status === 'waiting_user') {
+          waiting++
+          active++
+        } else if (
+          BOT_WORKING_STATUSES.has(req.status) ||
+          req.status === 'queued' ||
+          req.status === 'waiting_host'
+        ) {
+          active++
+        }
+      }
+      return { active, waiting }
+    }),
+  )
+  const memoryProposals = useBotsStore((s) => s.memoryProposals[bot.id]?.length ?? 0)
+  const sideOpen = Boolean(activePane)
+
+  const toggleSettings = () => {
+    closeBotMemoryDoc()
+    setBotRecord(bot.id, false)
+    if (settingsShown) closeBotManage()
+    else openBotManage(bot.id, 'brain')
+  }
+
+  const toggleSide = () => {
+    if (sideOpen) {
+      closeSidePanel(panel)
+      return
+    }
+    const last = useViewStore.getState().sideLast[panel]
+    if (last) toggleSidePane(panel, last, true)
+    else openSingleTab(panel, 'botTasks')
+  }
 
   return (
     <TopBar>
-      <NoDrag className="kbw-ident">
-        <BotAvatar
-          avatar={bot.avatar}
-          name={bot.name}
-          botId={bot.id}
-          size={22}
-          status={bot.status}
-        />
-        <h1 className="kbw-ident__name">{bot.name}</h1>
-        {isBotPrivate(bot) && (
-          <span className="kbw-ident__lock" title={t('collab.privateMark')}>
-            <Glyph icon={SquareLock01Icon} size={13} />
-          </span>
-        )}
-        <span className="kbw-ident__handle">@{bot.handle}</span>
+      <NoDrag className="min-w-0">
+        <button
+          type="button"
+          className="kbw-ident"
+          aria-label={t('page.settings')}
+          data-active={settingsShown ? '' : undefined}
+          onClick={toggleSettings}
+        >
+          <BotAvatar
+            avatar={bot.avatar}
+            name={bot.name}
+            botId={bot.id}
+            size={22}
+            status={bot.status}
+          />
+          <h1 className="kbw-ident__name">{bot.name}</h1>
+          {isBotPrivate(bot) && (
+            <span className="kbw-ident__lock" title={t('collab.privateMark')}>
+              <Glyph icon={SquareLock01Icon} size={13} />
+            </span>
+          )}
+          <span className="kbw-ident__handle">@{bot.handle}</span>
+        </button>
       </NoDrag>
       <span className="flex-1" />
       <NoDrag className="kbw-bar-actions">
-        {!settingsShown && (
-          <button
-            type="button"
-            disabled={newChat.busy}
-            aria-label={t('newChat')}
-            title={t('newChat')}
-            className="kbw-bar-btn"
-            onClick={newChat.open}
-          >
-            <Glyph icon={Add01Icon} size={15} />
-            <span className="@max-[520px]/top-bar:hidden">{t('newChat')}</span>
-          </button>
+        {!settingsShown && !memoryDocShown && (
+          <>
+            {historyTrigger}
+            <button
+              type="button"
+              disabled={newChat.busy}
+              aria-label={t('newChat')}
+              title={t('newChat')}
+              className="kbw-bar-btn"
+              onClick={newChat.open}
+            >
+              <Glyph icon={Add01Icon} size={15} />
+              <span className="@max-[520px]/top-bar:hidden">{t('newChat')}</span>
+            </button>
+            <span aria-hidden className="kbw-bar-sep" />
+          </>
         )}
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={t('panel.tasks')}
+                aria-pressed={activePane === 'botTasks'}
+                data-active={activePane === 'botTasks' ? '' : undefined}
+                className={cn('kbw-bar-icon', taskCounts.active > 0 && 'kbw-bar-icon--count')}
+                onClick={() => toggleBotSideTab(panel, 'botTasks')}
+              />
+            }
+          >
+            <Glyph icon={Task01Icon} size={15} />
+            {taskCounts.active > 0 && <span className="kbw-bar-count">{taskCounts.active}</span>}
+            {taskCounts.waiting > 0 && <span aria-hidden className="kbw-bar-dot" />}
+          </TooltipTrigger>
+          <TooltipContent>
+            {taskCounts.waiting > 0
+              ? t('panel.tasksWaiting', { count: taskCounts.waiting })
+              : t('panel.tasks')}
+          </TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={t('panel.memory')}
+                aria-pressed={activePane === 'botMemory'}
+                data-active={activePane === 'botMemory' ? '' : undefined}
+                className="kbw-bar-icon"
+                onClick={() => toggleBotSideTab(panel, 'botMemory')}
+              />
+            }
+          >
+            <Glyph icon={Idea01Icon} size={15} />
+            {memoryProposals > 0 && <span aria-hidden className="kbw-bar-dot" />}
+          </TooltipTrigger>
+          <TooltipContent>
+            {memoryProposals > 0
+              ? t('panel.memoryWaiting', { count: memoryProposals })
+              : t('panel.memory')}
+          </TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={t('panel.space')}
+                aria-pressed={activePane === 'botWorkspace'}
+                data-active={activePane === 'botWorkspace' ? '' : undefined}
+                className="kbw-bar-icon"
+                onClick={() => toggleBotSideTab(panel, 'botWorkspace')}
+              />
+            }
+          >
+            <Glyph icon={Folder01Icon} size={15} />
+          </TooltipTrigger>
+          <TooltipContent>{t('panel.space')}</TooltipContent>
+        </Tooltip>
         <Tooltip>
           <TooltipTrigger
             render={
@@ -488,8 +600,9 @@ export function BotTopBar({
                 type="button"
                 aria-label={t('page.settings')}
                 aria-pressed={settingsShown}
+                data-active={settingsShown ? '' : undefined}
                 className="kbw-bar-icon"
-                onClick={() => (settingsShown ? closeBotManage() : openBotManage(bot.id))}
+                onClick={toggleSettings}
               />
             }
           >
@@ -497,18 +610,30 @@ export function BotTopBar({
           </TooltipTrigger>
           <TooltipContent>{t('page.settings')}</TooltipContent>
         </Tooltip>
-        {panelButton && (
-          <>
-            <span aria-hidden className="kbw-bar-sep" />
-            <BotPanelOpenButton botId={bot.id} overlay={overlay} />
-          </>
-        )}
+        <span aria-hidden className="kbw-bar-sep" />
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={sideOpen ? t('panel.close') : t('panel.open')}
+                aria-pressed={sideOpen}
+                data-active={sideOpen ? '' : undefined}
+                className="kbw-bar-icon"
+                onClick={toggleSide}
+              />
+            }
+          >
+            <Glyph icon={SidebarRightIcon} size={15} />
+          </TooltipTrigger>
+          <TooltipContent>{sideOpen ? t('panel.close') : t('panel.open')}</TooltipContent>
+        </Tooltip>
       </NoDrag>
     </TopBar>
   )
 }
 
-/** Opens a new chat of the Bot and shows it, closing its settings. */
+/** 开启 Bot 新对话，并自动退出配置中心与记忆文档视图。 */
 function useNewChat(botId: string): { busy: boolean; open: () => void } {
   const newChat = useBotsStore((s) => s.newChat)
   const [busy, setBusy] = useState(false)
@@ -516,6 +641,8 @@ function useNewChat(botId: string): { busy: boolean; open: () => void } {
     if (busy) return
     setBusy(true)
     closeBotManage()
+    closeBotMemoryDoc()
+    setBotRecord(botId, false)
     newChat(botId)
       .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
       .finally(() => setBusy(false))
@@ -614,17 +741,114 @@ function isIdleChat(state: ChatState | undefined): boolean {
   return !state.running && !state.waiting && state.working === 0 && state.queued === 0
 }
 
-/**
- * 对话条：只要存在多于一个对话、单个已发消息的对话、或存在已归档对话时即显示；
- * 仅在全新空白对话（且无归档记录）时隐藏，保持 0 噪音欢迎页。
- */
-function ChatStrip(props: {
+/** 单对话隐藏对话条，仅在存在已归档对话时于顶栏提供低调历史恢复入口。 */
+function TopBarHistoryMenu({
+  bot,
+  openChats,
+  shown,
+}: {
   bot: BotView
-  chats: readonly BotChat[]
+  openChats: readonly BotChat[]
   shown: BotChat
-  hasArchived: boolean
 }) {
-  if (props.chats.length < 2 && props.chats[0]?.sessionId === null && !props.hasArchived) {
+  const { t } = useTranslation('bots')
+  const archiveChat = useBotsStore((s) => s.archiveChat)
+  const deleteChat = useBotsStore((s) => s.deleteChat)
+  const restoreChat = useBotsStore((s) => s.restoreChat)
+  const states = useChatStates(bot, openChats)
+  const [deleteTarget, setDeleteTarget] = useState<BotChat | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const defaultChat = botDefaultChat(bot)
+  const fail = (error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' })
+  const titleOf = (target: BotChat): string => {
+    const summary = target.sessionId
+      ? useSessionsStore.getState().byId[target.sessionId]
+      : undefined
+    return chatTitleText(target, summary, t('chats.untitled'))
+  }
+  const handleArchive = async (target: BotChat) => {
+    const title = titleOf(target)
+    try {
+      await archiveChat(bot.id, target.id)
+      if (target.sessionId === null) return
+      toast(
+        t('chats.archivedToast', { title }),
+        {
+          label: t('chats.archivedUndo'),
+          icon: Undo02Icon,
+          onClick: () => void restoreChat(bot.id, target.id).catch(fail),
+        },
+        { icon: Archive01Icon },
+      )
+    } catch (error) {
+      fail(error)
+    }
+  }
+  const confirmDelete = async () => {
+    if (!deleteTarget || deleting) return
+    const target = deleteTarget
+    const title = titleOf(target)
+    setDeleting(true)
+    try {
+      await deleteChat(bot.id, target.id)
+      setDeleteTarget(null)
+      toast(t('chats.deletedToast', { title }))
+    } catch (error) {
+      fail(error)
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  return (
+    <>
+      <AllChatsMenu
+        bot={bot}
+        chats={openChats}
+        shown={shown}
+        states={states}
+        defaultChatId={defaultChat?.id ?? null}
+        compact
+        onArchive={(target) => void handleArchive(target)}
+        onRequestDelete={(target) => setDeleteTarget(target)}
+      />
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !deleting) setDeleteTarget(null)
+        }}
+      >
+        <AlertDialogContent className="sm:max-w-[420px]">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {deleteTarget ? t('chats.deleteTitle', { title: titleOf(deleteTarget) }) : ''}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t('chats.deleteBody', { name: bot.name })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>{t('chats.cancel')}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={deleting}
+              onClick={() => void confirmDelete()}
+            >
+              {t('chats.deleteConfirm')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  )
+}
+
+/**
+ * 极简多对话条：仅当存在 ≥2 个开放对话时显示，单对话时彻底隐藏以消除多余噪音；
+ * 且移除重复的第二个「+」按钮，新建统一收口于顶栏。
+ */
+function ChatStrip(props: { bot: BotView; chats: readonly BotChat[]; shown: BotChat }) {
+  if (props.chats.length < 2) {
     return null
   }
   return <ChatStripRow bot={props.bot} chats={props.chats} shown={props.shown} />
@@ -646,7 +870,6 @@ function ChatStripRow({
   const deleteChat = useBotsStore((s) => s.deleteChat)
   const renameChat = useBotsStore((s) => s.renameChat)
   const setDefaultChat = useBotsStore((s) => s.setDefaultChat)
-  const newChat = useNewChat(bot.id)
   const states = useChatStates(bot, chats)
 
   const [renameTarget, setRenameTarget] = useState<BotChat | null>(null)
@@ -800,22 +1023,6 @@ function ChatStripRow({
             />
           )
         })}
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <button
-                type="button"
-                className="kbw-chats__add"
-                aria-label={t('newChat')}
-                disabled={newChat.busy}
-                onClick={newChat.open}
-              />
-            }
-          >
-            <Glyph icon={Add01Icon} size={15} />
-          </TooltipTrigger>
-          <TooltipContent>{t('newChat')}</TooltipContent>
-        </Tooltip>
         <AllChatsMenu
           bot={bot}
           chats={chats}
@@ -1029,28 +1236,28 @@ function ChatChip({
         <ContextMenuSeparator />
         {isEmpty ? (
           <ContextMenuItem disabled={!canDismiss} onClick={onArchive}>
-            <Glyph icon={Cancel01Icon} size={14} />
+            <MenuGlyph icon={Cancel01Icon} />
             <span>{t('chats.closeEmpty')}</span>
           </ContextMenuItem>
         ) : (
           <>
             <ContextMenuItem onClick={onRename}>
-              <Glyph icon={PencilEdit01Icon} size={14} />
+              <MenuGlyph icon={PencilEdit01Icon} />
               <span>{t('chats.rename')}</span>
             </ContextMenuItem>
             {canSetDefault && (
               <ContextMenuItem onClick={onSetDefault}>
-                <Glyph icon={Home01Icon} size={14} />
+                <MenuGlyph icon={Home01Icon} />
                 <span>{t('chats.setDefault')}</span>
               </ContextMenuItem>
             )}
             <ContextMenuSeparator />
             <ContextMenuItem onClick={onArchive}>
-              <Glyph icon={Archive01Icon} size={14} />
+              <MenuGlyph icon={Archive01Icon} />
               <span>{t('chats.archiveThis')}</span>
             </ContextMenuItem>
             <ContextMenuItem variant="destructive" onClick={onRequestDelete}>
-              <Glyph icon={Delete02Icon} size={14} />
+              <Glyph icon={Delete02Icon} size={15} />
               <span>{t('chats.deleteMenu')}</span>
             </ContextMenuItem>
           </>
@@ -1059,7 +1266,7 @@ function ChatChip({
           <>
             <ContextMenuSeparator />
             <ContextMenuItem onClick={onArchiveOthers}>
-              <Glyph icon={Archive01Icon} size={14} />
+              <MenuGlyph icon={Archive01Icon} />
               <span>{t('chats.archiveOthers', { count: otherIdleCount })}</span>
             </ContextMenuItem>
           </>
@@ -1108,6 +1315,7 @@ function AllChatsMenu({
   shown,
   states,
   defaultChatId,
+  compact = false,
   onArchive,
   onRequestDelete,
 }: {
@@ -1116,6 +1324,7 @@ function AllChatsMenu({
   shown: BotChat
   states: Record<string, ChatState>
   defaultChatId: string | null
+  compact?: boolean
   onArchive: (chat: BotChat) => void
   onRequestDelete: (chat: BotChat) => void
 }) {
@@ -1168,11 +1377,26 @@ function AllChatsMenu({
 
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger render={<button type="button" className="kbw-chats__end" />}>
-        <Glyph icon={Clock01Icon} size={13} />
-        <span>{t('chats.all', { count: chats.length })}</span>
-        <Glyph icon={ArrowDown01Icon} size={12} />
-      </DropdownMenuTrigger>
+      {compact ? (
+        <DropdownMenuTrigger
+          render={
+            <button
+              type="button"
+              className="kbw-bar-icon"
+              aria-label={t('chats.archived')}
+              title={t('chats.archived')}
+            />
+          }
+        >
+          <Glyph icon={Clock01Icon} size={15} />
+        </DropdownMenuTrigger>
+      ) : (
+        <DropdownMenuTrigger render={<button type="button" className="kbw-chats__end" />}>
+          <Glyph icon={Clock01Icon} size={13} />
+          <span>{t('chats.all', { count: chats.length })}</span>
+          <Glyph icon={ArrowDown01Icon} size={12} />
+        </DropdownMenuTrigger>
+      )}
       <DropdownMenuContent align="end" sideOffset={6} className="w-[340px]">
         <DropdownMenuGroup>
           <DropdownMenuLabel className="flex items-center gap-1.5">
@@ -1240,9 +1464,7 @@ function AllChatsMenu({
         <DropdownMenuSeparator />
         {shownCanDismiss && (
           <DropdownMenuItem onClick={() => onArchive(shown)}>
-            <span className="grid w-4 shrink-0 place-items-center text-(--icon-default)">
-              <Glyph icon={shown.sessionId === null ? Cancel01Icon : Archive01Icon} size={14} />
-            </span>
+            <MenuGlyph icon={shown.sessionId === null ? Cancel01Icon : Archive01Icon} />
             <span className="min-w-0 flex-1 truncate">
               {shown.sessionId === null ? t('chats.closeEmpty') : t('chats.archiveThis')}
             </span>
@@ -1250,17 +1472,13 @@ function AllChatsMenu({
         )}
         {shown.sessionId !== null && (
           <DropdownMenuItem variant="destructive" onClick={() => onRequestDelete(shown)}>
-            <span className="grid w-4 shrink-0 place-items-center">
-              <Glyph icon={Delete02Icon} size={14} />
-            </span>
+            <Glyph icon={Delete02Icon} size={15} />
             <span className="min-w-0 flex-1 truncate">{t('chats.deleteMenu')}</span>
           </DropdownMenuItem>
         )}
         <DropdownMenuSub>
           <DropdownMenuSubTrigger disabled={archived.length === 0}>
-            <span className="grid w-4 shrink-0 place-items-center text-(--icon-default)">
-              <Glyph icon={Archive01Icon} size={14} />
-            </span>
+            <MenuGlyph icon={Archive01Icon} />
             <span className="min-w-0 flex-1 truncate">{t('chats.archived')}</span>
             <span className="text-[11.5px] text-tertiary tabular-nums">{archived.length}</span>
           </DropdownMenuSubTrigger>
@@ -1421,31 +1639,32 @@ export function BotEmptyComposer({
               !botModeAllowedByCeiling(start.agentId, choice, chatCeiling),
           }
         : {}),
-      foot: chatOutside ? (
-        <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
-          {t('chats.modeNoteGroup', { level: t(`grants.levels.${chatCeiling}`) })}{' '}
-          <button
-            type="button"
-            className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
-            onClick={() => openBotManage(bot.id, 'entries')}
-          >
-            {t('chats.modeNoteGroupLink')}
-          </button>
-          {t('chats.modeNoteEnd')}
-        </span>
-      ) : (
-        <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
-          {t('chats.modeNote')}{' '}
-          <button
-            type="button"
-            className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
-            onClick={() => openBotManage(bot.id, 'resources')}
-          >
-            {t('chats.modeNoteLink')}
-          </button>
-          {t('chats.modeNoteEnd')}
-        </span>
-      ),
+      foot:
+        chatOutside && chatCeiling !== 'full' ? (
+          <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
+            {t('chats.modeNoteGroup', { level: t(`grants.levels.${chatCeiling}`) })}{' '}
+            <button
+              type="button"
+              className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
+              onClick={() => openBotManage(bot.id, 'triggers')}
+            >
+              {t('chats.modeNoteGroupLink')}
+            </button>
+            {t('chats.modeNoteEnd')}
+          </span>
+        ) : (
+          <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
+            {t('chats.modeNote')}{' '}
+            <button
+              type="button"
+              className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
+              onClick={() => openBotManage(bot.id, 'access')}
+            >
+              {t('chats.modeNoteLink')}
+            </button>
+            {t('chats.modeNoteEnd')}
+          </span>
+        ),
     },
   )
 
@@ -1685,9 +1904,7 @@ export function BotEmptyComposer({
               <HostChip hostId={hostId} />
               <span className="ui-as-tray-link kettu-tray-link--project" data-static="">
                 <ProjectMark open />
-                <span className="kettu-tray-link__text">
-                  {t('workbench.space', { name: bot.name })}
-                </span>
+                <span className="kettu-tray-link__text">{t('workbench.space')}</span>
               </span>
             </span>
             {shownError && (
@@ -1763,7 +1980,7 @@ export function BotEmptyComposer({
               <button
                 type="button"
                 className="kbw-hero__meta-link"
-                onClick={() => openBotManage(bot.id, 'resources')}
+                onClick={() => openBotManage(bot.id, 'access')}
               >
                 <Glyph icon={Folder01Icon} size={13} />
                 <span>{grantsLabel}</span>

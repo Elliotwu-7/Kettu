@@ -707,10 +707,22 @@
       "description": "What needs you comes out of the Dynamic Island at the top of the screen, where you can answer it. While it is on, those kinds come there instead of as notifications.",
       "keywords": "notch menu bar",
       "retry": "Try again",
+      "manage": "Manage in Marketplace",
+      "install": "Install in Marketplace",
+      "openAria": "Manage Dynamic Island in Marketplace",
+      "installAria": "Open Marketplace to install Dynamic Island",
+      "status": {
+        "running": "Running · Replaces system notifications while active",
+        "starting": "Starting · System notifications stay active until ready",
+        "off": "Off · System notifications are active",
+        "notInstalled": "Not installed · Available in Marketplace › Discover › Plugins",
+        "failed": "Stopped · System notifications are active"
+      },
       "failed": {
         "crashed": "The Dynamic Island stopped after it quit three times within a minute. Notifications show as before.",
         "protocol": "This build’s Dynamic Island does not match Kettu. Notifications show as before.",
-        "missing": "This build has no Dynamic Island. Notifications show as before."
+        "missing": "This build has no Dynamic Island. Notifications show as before.",
+        "untrusted": "The Dynamic Island binary failed signature verification. Notifications show as before."
       }
     },
     "alsoSent": {
@@ -809,6 +821,82 @@
     }
   },
   "browser": {
+    "engine": {
+      "defaultName": "Default browser",
+      "defaultDescription": "Built-in by default; switch to your desktop browser in any session.",
+      "connectionName": "Desktop browser connection",
+      "connectionDescription": "Connect through the official Kettu browser extension (Native Messaging) or Chrome 144+ direct remote debugging.",
+      "keywords": "browser engine external chrome edge brave arc extension download website install autoconnect remote debugging cdp native messaging",
+      "warning": "Allows agents in new sessions to use your desktop browser instead of Kettu’s isolated built-in browser.",
+      "modes": {
+        "builtin": "Kettu built-in",
+        "extension": "Desktop extension",
+        "autoconnect": "Chrome direct"
+      },
+      "extensionDownloadTitle": "Kettu browser extension",
+      "extensionDownloadHint": "Download the official Chrome & Edge package from kettu.sh with setup steps.",
+      "extensionDownloadConnectedHint": "Get the latest package from kettu.sh for another browser or read the setup guide.",
+      "extensionDownloadAutoconnectHint": "Want orange Kettu tab groups or Edge support? Download the official extension from kettu.sh.",
+      "downloadExtension": "Download",
+      "extensionSetupGuide": "Setup guide",
+      "defaultExternalTarget": "Default target",
+      "setDefault": "Set default",
+      "ping": "Test",
+      "pingOk": "{{ms}} ms",
+      "pingFailed": "No reply",
+      "extensionConnectedMeta": "Extension v{{version}} connected · Native Messaging · {{tabs}} active tabs",
+      "extensionConnectedIdleMeta": "Extension v{{version}} connected · Native Messaging",
+      "nativeHostReady": "Native Messaging host ready",
+      "nativeHostMissing": "Native Messaging host not registered",
+      "registerHost": "Register host",
+      "registeringHost": "Registering…",
+      "extensionNotConnected": "Enable Kettu Browser Connector in Chrome or Edge to connect.",
+      "unpackedHint": "Developer mode: load the built browser-extension/dist folder in chrome://extensions or edge://extensions.",
+      "notOpen": "Not connected",
+      "registeredWaiting": "Native Messaging registered · Extension not connected",
+      "notRegisteredWaiting": "Installed · Native Messaging not registered",
+      "step1Title": "Enable remote debugging in Chrome (once)",
+      "step1Body": "Chrome 144+ supports one-time native authorization without restarting or passing command-line flags.",
+      "step2Title": "Verify DevToolsActivePort and click Allow in Chrome",
+      "step2Body": "On first connection Chrome displays a native prompt asking you to allow remote debugging.",
+      "copyUrl": "Copy address",
+      "copied": "Copied",
+      "testConnection": "Test connection",
+      "testing": "Waiting for Chrome…",
+      "disconnect": "Disconnect",
+      "recheck": "Re-check",
+      "connectedSummary": "Connected to {{browser}} ({{version}}) · port {{port}}",
+      "readySummary": "Found DevToolsActivePort on port {{port}} · click Test connection to authorize",
+      "notReadySummary": "No active DevToolsActivePort found. Open Chrome 144+ and enable remote debugging above.",
+      "extensionComingSoon": "The Kettu Chrome/Edge extension (Native Messaging + orange Kettu tab groups) is coming soon. Use Chrome direct above today.",
+      "detectedBrowsers": "Detected Chromium browsers",
+      "portReady": "Remote debugging on",
+      "installed": "Installed",
+      "notInstalled": "Not detected",
+      "chromiumNote": "Supports Chrome, Edge, Brave and Arc (Chromium). For Firefox and Safari, continue using Kettu built-in or Bring sign-ins below."
+    },
+    "externalSafety": {
+      "isolateTabs": {
+        "name": "Only expose Kettu tabs and tabs you share",
+        "description": "By default agents never see or list your other private tabs and URLs in desktop Chrome.",
+        "keywords": "external browser tabs privacy isolate share private chrome",
+        "warning": "Lets agents list all open tabs in your desktop Chrome window (they still ask before using one)."
+      },
+      "autoTakeOver": {
+        "name": "Auto take over when you click in Chrome",
+        "description": "Automatically pauses the agent and hands control back as soon as you click or type in the Chrome tab.",
+        "keywords": "external browser takeover click pause hand back control chrome"
+      },
+      "idleDetach": {
+        "name": "Auto-detach debugging when idle",
+        "description": "Releases the CDP attachment after a turn finishes so Chrome clears its debugging indicator.",
+        "keywords": "external browser detach idle infobar debugging chrome",
+        "immediate": "Right after turn",
+        "60s": "After 60 seconds",
+        "5m": "After 5 minutes",
+        "manual": "Manual only"
+      }
+    },
     "signIns": {
       "name": "Bring sign-ins from another browser",
       "description": "Copies the sign-ins of the sites you pick. Passwords and passkeys stay where they are.",
@@ -832,6 +920,8 @@
       "cleared": "Browsing data cleared"
     },
     "groups": {
+      "engine": "Browser engine",
+      "externalSafety": "External browser safety & control",
       "signIns": "Sign-ins",
       "links": "Links from agents",
       "siteData": "Site data",
@@ -1638,7 +1728,11 @@
     },
     "workflow": {
       "group": "Workflows",
-      "keywords": "Workflow suggest auto pick steps tasks flow",
+      "keywords": "Workflow suggest auto pick steps tasks flow custom model",
+      "enabled": {
+        "name": "Enable Workflows",
+        "description": "Show workflow triggers, tools and the built-in kettu-workflows skill in regular sessions. Turning this off keeps existing tasks readable while hiding workflow suggestions."
+      },
       "suggest": {
         "name": "Agents can suggest a workflow",
         "description": "In a regular session, an agent offers a workflow when it thinks the work needs one, and it starts only when you click Start. Turned off, agents don’t see the feature."
@@ -1650,15 +1744,31 @@
       "defaultStepAgent": {
         "name": "Default step agent",
         "description": "Applies to workflow steps without an explicit pin or role. Steps with a pinned agent or role still follow their own configuration.",
-        "keywords": "workflow step default agent model auto follow starting session pinned inherit",
+        "keywords": "workflow step default agent model auto follow starting session pinned inherit custom",
         "auto": "Auto",
         "autoHint": "Pick automatically from the allowed list below",
         "session": "Follow starting session",
-        "sessionHint": "Use the starting session’s agent, model and reasoning effort",
+        "sessionHint": "Use the starting session’s agent, model (including custom models) and effort",
         "pinned": "A specific model",
+        "customModelPlaceholder": "Enter custom model ID (e.g. relay/gpt-5.4)…",
+        "effortPlaceholder": "Effort (optional, e.g. high)",
+        "applyCustom": "Use custom",
         "noStepAgents": "No enabled agent available",
         "unavailableAgent": "{{agent}} is unavailable — falls back to Auto",
         "unavailableModel": "{{model}} is unavailable on {{agent}} — falls back to Auto"
+      },
+      "customModels": {
+        "name": "Custom & gateway models",
+        "description": "Save custom model IDs per agent so they appear in model pickers and can be labeled with Fast / Balanced / Strong tiers for Auto mode.",
+        "placeholder": "Model ID (e.g. xingchiapi/gpt-6.1-sol)",
+        "add": "Add",
+        "empty": "No custom models saved yet.",
+        "remove": "Remove",
+        "tier": {
+          "fast": "Fast",
+          "balanced": "Balanced",
+          "strong": "Strong"
+        }
       },
       "auto": {
         "group": "Agents Auto can pick",
@@ -1882,7 +1992,7 @@
     "sharing": "Publish artifacts to links, on Kettu or through your own Cloudflare account; choose who can open a page on Kettu.",
     "remote": "Use this computer’s sessions from Kettu on an iPhone, an iPad, an Android phone or another computer.",
     "remote_web": "Use {{host}}’s sessions from Kettu on an iPhone, an iPad, an Android phone or another computer.",
-    "browser": "Sign-ins, how links from agents open, and the sites they may use.",
+    "browser": "Built-in browser, desktop browser extension, sign-ins, and site access.",
     "browserWeb": "Links in agents’ replies open in a new tab.",
     "harnesses": "The programs agents run on: Claude Code, Codex and the rest. Kettu uses what is already on your computer, and installs a copy only when there is none.",
     "memory": "What agents learn about you and about each project, kept on this computer and handed to every agent.",

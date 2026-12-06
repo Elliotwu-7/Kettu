@@ -272,12 +272,13 @@ export function NewSessionView({
     return () => leaveNewSession()
   }, [])
 
+  const workflowEnabled = useSettingsStore((s) => s.settings.workflow.enabled !== false)
   const taskProject = !parent && !noProject && project && !folderMissing ? project : null
   const taskPathForMode = taskProject ? (startPath ?? taskProject.path) : null
   const sessionMode = useWorkflowChoice((s) =>
     taskPathForMode ? (s.modes[taskPathForMode] ?? 'chat') : 'chat',
   )
-  const inWorkflowMode = !!taskPathForMode && sessionMode === 'workflow'
+  const inWorkflowMode = workflowEnabled && !!taskPathForMode && sessionMode === 'workflow'
 
   return (
     <div className="relative flex h-full min-h-0 flex-col" {...drop.handlers}>
@@ -337,7 +338,12 @@ function WelcomeHeading() {
   )
   // Self-hosted, there is no account to name.
   const name = cloudOff ? null : account
-  const lastStarted = useSessionsStore((s) => (s.loaded ? lastStartedAt(s.byId) : undefined))
+  // 仅在会话列表首次加载完成时计算一次 lastStartedAt，不跟随每次后台心跳全表扫描数百会话。
+  const loaded = useSessionsStore((s) => s.loaded)
+  const lastStarted = useMemo(
+    () => (loaded ? lastStartedAt(useSessionsStore.getState().byId) : undefined),
+    [loaded],
+  )
   // A primitive, so the heading re-renders only when the period or the moment changes.
   const key = useClock(
     (now) => `${greetingPeriod(new Date(now))}:${greetingMoment(now, lastStarted)}`,
@@ -504,13 +510,14 @@ function DraftComposer({
   // A task runs in a project of its own host, never as a sub-session or with No project.
   const taskProject = !parent && !inScratch && project && !folderMissing ? project : null
   const taskPath = taskProject ? (workingPath ?? taskProject.path) : null
+  const workflowEnabled = useSettingsStore((s) => s.settings.workflow.enabled !== false)
   const workflows = useHostWorkflows(hostId)
   const sessionMode = useWorkflowChoice((s) => (taskPath ? (s.modes[taskPath] ?? 'chat') : 'chat'))
   const storedSelection = useWorkflowChoice((s) => (taskPath ? s.selections[taskPath] : undefined))
   const modelPolicy = useWorkflowChoice((s) => s.modelPolicy)
   const draftStepPins = useWorkflowChoice((s) => s.stepPins)
   const aiPrefs = useWorkflowChoice((s) => s.aiPrefs)
-  const workflowMode = !!taskPath && sessionMode === 'workflow'
+  const workflowMode = workflowEnabled && !!taskPath && sessionMode === 'workflow'
   const selection = useMemo(
     () => (workflowMode ? resolveWorkflowSelection(storedSelection, workflows.entries) : null),
     [workflowMode, storedSelection, workflows.entries],
@@ -1171,6 +1178,13 @@ function DraftComposer({
                     )}
                   </>
                 )}
+                {/* Workflow 模式下始终保留统一双栏模型选择器（含自定义模型输入），旁侧附策略胶囊。 */}
+                <AgentPicker
+                  agentId={agentId}
+                  onChoose={choose}
+                  onChooseRole={chooseRole}
+                  hostId={hostId}
+                />
                 {workflowMode ? (
                   <WorkflowModelPicker
                     hostId={hostId}
@@ -1178,20 +1192,12 @@ function DraftComposer({
                     onChooseManual={choose}
                   />
                 ) : (
-                  <>
-                    <AgentPicker
-                      agentId={agentId}
-                      onChoose={choose}
-                      onChooseRole={chooseRole}
-                      hostId={hostId}
-                    />
-                    <AntigravityAccountSwitcher
-                      agentId={agentId}
-                      hostId={hostId}
-                      mode="new-session"
-                      onSwitchAgent={choose}
-                    />
-                  </>
+                  <AntigravityAccountSwitcher
+                    agentId={agentId}
+                    hostId={hostId}
+                    mode="new-session"
+                    onSwitchAgent={choose}
+                  />
                 )}
                 {startingTask && gitStatus ? (
                   <TaskWorktreeTag base={currentBase(gitStatus)} />
@@ -1210,7 +1216,7 @@ function DraftComposer({
                   !inScratch && workingPath && <BranchLabel projectPath={workingPath} />
                 )}
               </span>
-              {!parent && (
+              {!parent && workflowEnabled && (
                 <ModeSwitch
                   taskPath={taskPath}
                   mode={sessionMode}
@@ -1519,20 +1525,28 @@ function StartList({ hidden }: { hidden: boolean }) {
  */
 function PickUp({ hidden }: { hidden: boolean }) {
   const { t } = useTranslation('session')
-  const byId = useSessionsStore((s) => s.byId)
+  // 用户开始输入隐藏该区块后停止订阅 s.byId，避免后台并发心跳反复触发 O(N) 过滤排序，同时保留旧节点完成淡出动画。
+  const byId = useSessionsStore((s) => (hidden ? null : s.byId))
   const others = useOtherHosts()
   const hostFilter = useViewStore((s) => s.hostFilter)
   const projects = useProjectsStore((s) => s.projects)
-  const sessions = useMemo(
+  const liveSessions = useMemo(
     () =>
-      pickupSessions(
-        byId,
-        others.length > 0 ? shownHosts(others, hostFilter) : null,
-        undefined,
-        projects,
-      ),
+      byId === null
+        ? null
+        : pickupSessions(
+            byId,
+            others.length > 0 ? shownHosts(others, hostFilter) : null,
+            undefined,
+            projects,
+          ),
     [byId, others, hostFilter, projects],
   )
+  const [cachedSessions, setCachedSessions] = useState<SessionSummary[]>([])
+  if (liveSessions !== null && liveSessions !== cachedSessions) {
+    setCachedSessions(liveSessions)
+  }
+  const sessions = liveSessions ?? cachedSessions
   const now = useNow()
   if (sessions.length === 0) return null
   return (

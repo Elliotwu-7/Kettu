@@ -290,13 +290,12 @@ interface Browser {
 }
 
 /**
- * Whether a mouse event on a page is held back while the agent has it: a press, a release or a
- * click; a hover moves nothing and the wheel goes through.
+ * 判断在 Agent 接管页面期间是否应拦截派发到底层网页的鼠标事件。
+ * Agent 控制期间全面拦截用户的点击、滚动与悬停输入，防止滚动视口或触发 hover 菜单导致 Agent 点错元素；
+ * Agent 自身通过 CDP 注入的输入在 holdsInput 中会因 isInjecting 为 true 而放行。
  */
 export function isHeldMouse(type: string): boolean {
-  return (
-    type !== 'mouseMove' && type !== 'mouseEnter' && type !== 'mouseLeave' && type !== 'mouseWheel'
-  )
+  return type.length > 0
 }
 
 /** Input event types that represent an explicit user pointer or touch activation of a page. */
@@ -463,6 +462,9 @@ function deviceCommands(size: PageSize | null): [string, Record<string, unknown>
   ]
 }
 
+/** 底层页面兜底拦截滚轮时触发胶囊轻弹提示的节流间隔（毫秒）。 */
+const HELD_WHEEL_THROTTLE_MS = 700
+
 let nextTab = 1
 
 export class BrowserViews {
@@ -477,6 +479,8 @@ export class BrowserViews {
   >()
   readonly origins: BrowserOrigins
   private readonly overlay: PageOverlay
+  /** 上一次因拦截滚轮向遮罩发送提示的时间戳，用于避免触控板惯性滚动高频触发胶囊抖动。 */
+  private lastHeldWheelAt = 0
   /** The tab the overlay covers or last covered. */
   private overlayTab: string | null = null
   /** Takes the overlay off its page once its leaving has played. */
@@ -488,6 +492,8 @@ export class BrowserViews {
   private lastBounds: BrowserBounds | null = null
   /** 桌面无可见窗口时按需创建的隐藏宿主窗口 */
   private hiddenHostWindow: BrowserWindow | null = null
+  /** 当前处于 HTML 全屏态的主窗口集合，用于暂隐其上的内置浏览器视图避免压盖视频全屏。 */
+  private readonly htmlFullscreenWindows = new Set<BrowserWindow>()
   /** Focus ownership tracked per visible host window so background/reloading views never steal focus. */
   private readonly hostFocus = new WeakMap<BrowserWindow, HostFocusState>()
 
@@ -512,8 +518,7 @@ export class BrowserViews {
       themes: () => deps.themes!(),
       zoom: () => deps.settings?.().appearance.zoom ?? 1,
       request: (sessionId, request) => {
-        if (request.type === 'wheel') this.wheel(sessionId, request)
-        else if (!this.isReadOnly(sessionId)) deps.overlayRequest?.(sessionId, request)
+        if (!this.isReadOnly(sessionId)) deps.overlayRequest?.(sessionId, request)
       },
       key: (sessionId, input) => this.appKey(sessionId, input),
     })
@@ -548,6 +553,21 @@ export class BrowserViews {
   /** The pane's or the card's answer to a new origin; both show the one request. */
   answerOrigin(sessionId: string, requestId: number, decision: BrowserOriginDecision): void {
     this.origins.answer(sessionId, requestId, decision)
+  }
+
+  /**
+   * Checks whether `sessionId` may open `url` under the shared origin policy, asking the user in
+   * the session's thread when needed. Used by external browser backends alongside built-in views.
+   */
+  async checkOrigin(sessionId: string, url: string): Promise<'allow' | 'deny' | 'timeout'> {
+    if (!this.origins.needsAsking(sessionId, url)) return 'allow'
+    const origin = originOf(url)
+    if (origin === null) return 'allow'
+    this.originWaiters(sessionId, true)
+    const decision = await this.origins.ask(sessionId, origin)
+    this.originWaiters(sessionId, false)
+    if (decision === 'session' || decision === 'project') return 'allow'
+    return decision === 'timeout' ? 'timeout' : 'deny'
   }
 
   /** Settings' always-allowed sites, and what its Remove takes away. */
@@ -894,6 +914,19 @@ export class BrowserViews {
       if (tab.view && tab.hostWindow === hidden) return
     }
     this.disposeHiddenWindow()
+  }
+
+  /**
+   * 当主窗口进入或退出 HTML 全屏（例如 `<video>` 全屏播放）时，暂隐或无损恢复该窗口上的
+   * 内置浏览器页面视图、内嵌 DevTools 与控制浮层，不改变标签与 Agent 状态。
+   */
+  setHtmlFullscreen(window: BrowserWindow, fullscreen: boolean): void {
+    const changed = fullscreen
+      ? !this.htmlFullscreenWindows.has(window) && (this.htmlFullscreenWindows.add(window), true)
+      : this.htmlFullscreenWindows.delete(window)
+    if (!changed) return
+    for (const browser of this.browsers.values()) this.present(browser)
+    this.syncOverlay()
   }
 
   /**
@@ -2024,12 +2057,14 @@ export class BrowserViews {
    */
   private present(browser: Browser): void {
     const selected = browser.strip.selected
-    const visible = browser.shown && !browser.frozen && browser.framed
     const window = this.visibleWindow()
+    const visible = browser.shown && !browser.frozen && browser.framed
     this.syncHostFocus(window)
     this.preservingHostFocus(window, () => {
       for (const tab of this.tabsOf(browser)) {
-        const on = visible && tab.id === selected
+        const host = tab.hostWindow ?? window
+        const hostFullscreen = Boolean(host && this.htmlFullscreenWindows.has(host))
+        const on = visible && !hostFullscreen && tab.id === selected
         if (on) {
           tab.lastShown = Date.now()
           if (tab.released && !tab.view && tab.lastUrl) {
@@ -2219,11 +2254,13 @@ export class BrowserViews {
   /** Whether the pane shows this tab now. */
   private isShown(tab: Tab): boolean {
     const browser = this.browsers.get(tab.sessionId)
+    const hostWindow = tab.hostWindow ?? this.visibleWindow()
     return (
       !!browser &&
       browser.shown &&
       !browser.frozen &&
       browser.framed &&
+      !(hostWindow && this.htmlFullscreenWindows.has(hostWindow)) &&
       browser.strip.selected === tab.id
     )
   }
@@ -3073,7 +3110,16 @@ export class BrowserViews {
       if (isUserActivationInput(mouse.type)) this.noteUserActivation(tab)
       if (!isHeldMouse(mouse.type) || !this.holdsInput(tab)) return
       event.preventDefault()
-      if (mouse.type === 'mouseDown') this.held(tab, this.toOverlay(tab, mouse, 1))
+      if (mouse.type === 'mouseDown') {
+        // 左键在点击处弹出接管提示气泡；中键/右键等非左键仅抖动胶囊提示。
+        if (mouse.button === undefined || mouse.button === 'left') {
+          this.held(tab, this.toOverlay(tab, mouse, 1))
+        } else {
+          this.held(tab, null)
+        }
+      } else if (mouse.type === 'mouseWheel') {
+        this.heldWheel(tab)
+      }
     })
     contents.on('input-event', (_event, input) => {
       if (isUserActivationInput(input.type)) this.noteUserActivation(tab)
@@ -3598,6 +3644,14 @@ export class BrowserViews {
     if (this.overlayTab === tab.id) this.overlay.send({ type: 'held', at })
   }
 
+  /** 滚轮事件被底层页面兜底拦截时，按节流周期通知遮罩抖动胶囊提示。 */
+  private heldWheel(tab: Tab): void {
+    const now = Date.now()
+    if (now - this.lastHeldWheelAt < HELD_WHEEL_THROTTLE_MS) return
+    this.lastHeldWheelAt = now
+    this.held(tab, null)
+  }
+
   /** Escape on the page itself dismisses any open held-input bubble on its overlay. */
   private dismissBubble(tab: Tab): void {
     if (this.overlayTab === tab.id) this.overlay.dismissBubble()
@@ -3646,23 +3700,6 @@ export class BrowserViews {
     return this.deps.settings?.().appearance.zoom ?? 1
   }
 
-  /** A wheel over the overlay goes through to the page under it, where it would have gone. */
-  private wheel(sessionId: string, wheel: Extract<ControlOverlayRequest, { type: 'wheel' }>): void {
-    const tab = this.overlayTab ? this.tabs.get(this.overlayTab) : undefined
-    const contents = this.contentsOf(tab)
-    if (!tab || tab.sessionId !== sessionId || !contents || !contents.debugger.isAttached()) return
-    const scale = this.overlayZoom() / this.zoomOf(tab)
-    void contents.debugger
-      .sendCommand('Input.dispatchMouseEvent', {
-        type: 'mouseWheel',
-        x: wheel.x * scale,
-        y: wheel.y * scale,
-        deltaX: wheel.deltaX * scale,
-        deltaY: wheel.deltaY * scale,
-      })
-      .catch(() => {})
-  }
-
   /** Where the overlay goes for a tab: beside the page, over the same box. */
   private overlayParent(tab: Tab): OverlayParent | null {
     const window = this.deps.window()
@@ -3685,7 +3722,11 @@ export class BrowserViews {
    * user's other tabs never get it.
    */
   private syncOverlay(): void {
-    const browser = [...this.browsers.values()].find((b) => b.shown && !b.frozen)
+    const window = this.visibleWindow()
+    const hostFullscreen = Boolean(window && this.htmlFullscreenWindows.has(window))
+    const browser = hostFullscreen
+      ? undefined
+      : [...this.browsers.values()].find((b) => b.shown && !b.frozen)
     const agentId = browser?.strip.agent ?? null
     const shown =
       browser && agentId !== null && browser.strip.selected === agentId

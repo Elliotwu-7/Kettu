@@ -13,7 +13,8 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { gunzipSync, gzipSync } from 'node:zlib'
 
-const ENTRY_GZIP_PREFIX = '__kettu_gz_b64__:'
+const ENTRY_GZIP_PREFIX = 'KTGZ:'
+const LEGACY_ENTRY_GZIP_PREFIX = '__kettu_gz_b64__:'
 const MAX_DIFF_CHARS = 32_768
 const MAX_SIDE_CHARS = 32_768
 const MAX_TOOL_TEXT_CHARS = 32_768
@@ -136,9 +137,13 @@ function compactThreadsDb(file) {
     if (!dryRun) db.exec('BEGIN')
     for (const row of rows) {
       const rawStr = String(row.json)
-      const isGz = rawStr.startsWith(ENTRY_GZIP_PREFIX)
-      const decoded = isGz
-        ? gunzipSync(Buffer.from(rawStr.slice(ENTRY_GZIP_PREFIX.length), 'base64')).toString('utf8')
+      const gzPrefix = rawStr.startsWith(ENTRY_GZIP_PREFIX)
+        ? ENTRY_GZIP_PREFIX
+        : rawStr.startsWith(LEGACY_ENTRY_GZIP_PREFIX)
+          ? LEGACY_ENTRY_GZIP_PREFIX
+          : null
+      const decoded = gzPrefix
+        ? gunzipSync(Buffer.from(rawStr.slice(gzPrefix.length), 'base64')).toString('utf8')
         : rawStr
       let parsed
       try {

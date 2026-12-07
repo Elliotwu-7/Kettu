@@ -2638,7 +2638,7 @@ describe("the thread database's token counts", () => {
   it('transparently compresses large text-only tool entries as KTGZ blobs while reading back losslessly across all paths', () => {
     const file = tempFile()
     const db = open(file)
-    const bigLog = 'BUILD_LOG_TOKEN compiling module alpha-beta-gamma\n'.repeat(1_800)
+    const bigLog = 'BUILD_LOG_TOKEN compiling module alpha-beta-gamma\n'.repeat(550)
     const bigTool: ThreadEntry = {
       ...(tool('tool-big') as Extract<ThreadEntry, { kind: 'tool' }>),
       title: 'Run full build',
@@ -2696,5 +2696,20 @@ describe("the thread database's token counts", () => {
     expect(compressedTool.length).toBeLessThan(bigLog.length * 0.15)
     expect(typeof rawReply).toBe('string')
     expect((rawReply as string).startsWith('{')).toBe(true)
+
+    // 兼容早期离线压缩工具写入的 `__kettu_gz_b64__:` 前缀，确保所有历史线程均可无损加载
+    const rawUpdate = new DatabaseSync(file)
+    rawUpdate
+      .prepare("UPDATE entries SET json = ? WHERE entry_id = 'tool-big'")
+      .run(`__kettu_gz_b64__:${compressedTool.slice('KTGZ:'.length)}`)
+    rawUpdate.close()
+
+    const reopened = open(file)
+    try {
+      expect(reopened.page('s-gz', null)?.entries).toEqual([bigTool, bigReply])
+      expect(reopened.load('s-gz')?.entries.map((item) => item.entry)).toEqual([bigTool, bigReply])
+    } finally {
+      reopened.close()
+    }
   })
 })

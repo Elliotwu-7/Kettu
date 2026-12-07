@@ -503,6 +503,8 @@ const FAILURE_CHECK_MS = 60_000
 const HOST_BRIDGE_DISCOVERY_TIMEOUT_MS = 10_000
 /** Timeout for remote bridge RPC calls forwarded to another host. */
 const HOST_BRIDGE_CALL_TIMEOUT_MS = 45_000
+/** Timeout for remote Git clone / fetch / push fleet & project preparation calls. */
+const HOST_BRIDGE_GIT_PREPARE_TIMEOUT_MS = 300_000
 
 /** The address of Kettu's connector service, which development may point elsewhere. */
 function connectorUrl(): string {
@@ -6451,7 +6453,9 @@ export class AgentHost {
     const timeoutMs =
       call.kind === 'list_targets' || call.kind === 'account_context'
         ? HOST_BRIDGE_DISCOVERY_TIMEOUT_MS
-        : HOST_BRIDGE_CALL_TIMEOUT_MS
+        : call.kind === 'prepare_fleet_repo' || call.kind === 'sync_fleet_branch'
+          ? HOST_BRIDGE_GIT_PREPARE_TIMEOUT_MS
+          : HOST_BRIDGE_CALL_TIMEOUT_MS
     return new Promise<BotRemoteAnswer>((resolve) => {
       const timer = setTimeout(() => {
         if (!this.botRemoteCalls.delete(callId)) return

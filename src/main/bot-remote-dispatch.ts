@@ -71,7 +71,7 @@ export async function listRemoteBotTargets(params: {
       const agents =
         agentRes.status === 'fulfilled' && Array.isArray(agentRes.value)
           ? agentRes.value
-              .filter((a) => !a.disabled && !a.uninstalled)
+              .filter((a) => !a.disabled && !a.uninstalled && a.registered !== false && !a.hidden)
               .map((a) => ({
                 id: a.id,
                 name: a.name,
@@ -149,7 +149,7 @@ export async function dispatchRemoteBotSession(params: {
       ...(useWorktree && call.context ? { botContext: call.context } : {}),
       ...(call.extraFolder ? { registerProject: false } : {}),
       ...(Object.keys(options).length > 0 ? { options } : {}),
-      ...(useWorktree ? { worktree: { base: 'HEAD' } } : {}),
+      ...(useWorktree ? { worktree: { base: call.worktreeBase || 'HEAD' } } : {}),
     })) as SessionSummary
     return { ok: true, data: { sessionId: created.id, branch: created.branch } }
   } catch (error) {

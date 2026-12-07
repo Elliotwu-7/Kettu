@@ -2011,6 +2011,8 @@ export type BotRemoteCall =
       /** Optional speed tier requested by `start_session`. */
       serviceTier?: string | null
       worktree?: boolean
+      /** Optional Git ref/SHA to cut the worktree from (used by fleet batches with explicit baseRef). */
+      worktreeBase?: string
       /** True when dispatching to a Bot-only extra folder (must not be added to sidebar projects). */
       extraFolder?: boolean
       bot: BotSessionRef

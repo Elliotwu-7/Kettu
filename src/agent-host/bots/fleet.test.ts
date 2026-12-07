@@ -181,6 +181,49 @@ describe('fleet load balancing & git sync', () => {
       agentId: 'claude-code',
       model: null,
     })
+
+    // Stale bare-harness host override ("antigravity") on a multi-account host automatically resolves
+    // to a registered multi-account instance ("antigravity~antigravity-soderman") instead of failing.
+    const multiAccountTarget = makeTarget({
+      hostId: null,
+      self: true,
+      name: 'Elliots-Mini',
+      agents: [
+        { id: 'claude-code', name: 'Claude Code', ready: true, mcp: true },
+        {
+          id: 'antigravity~antigravity-soderman',
+          name: 'Antigravity · soderman',
+          ready: true,
+          mcp: true,
+        },
+      ],
+    })
+    const multiAssigned = assignFleetTasks({
+      targets: [multiAccountTarget],
+      approvedHostKeys: new Set([BOT_LOCAL_HOST_KEY]),
+      lbSettings: {
+        enabled: true,
+        syncFeatureUpdates: true,
+        autoPushBranches: true,
+        hosts: {
+          [BOT_LOCAL_HOST_KEY]: {
+            enabled: true,
+            agentId: 'antigravity',
+            model: null,
+            maxConcurrent: null,
+          },
+        },
+      },
+      remoteKey,
+      tasks: [{ title: 'Track 1', prompt: 'Optimize network' }],
+      defaultAgentId: 'antigravity~antigravity-tony',
+      defaultModel: 'gemini-4-neon',
+      globalMaxConcurrent: 6,
+    })
+    expect(multiAssigned[0]).toMatchObject({
+      agentId: 'antigravity~antigravity-soderman',
+      model: 'gemini-4-neon',
+    })
   })
 
   describe('real git repo pool & peer branch sync', () => {

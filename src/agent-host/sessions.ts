@@ -5981,6 +5981,8 @@ export class SessionManager {
     options?: Record<string, string | boolean>
     /** Legacy hint; worktree allocation is decided from `level` and target folder. */
     worktree?: boolean
+    /** Optional Git ref/SHA to cut the worktree from (e.g. fleet batch baseSha/baseRef). */
+    worktreeBase?: string | null
     /** Set false for Bot-only extra folders so they are never added to the sidebar project list. */
     registerProject?: boolean
     bot: BotSessionRef
@@ -5999,7 +6001,7 @@ export class SessionManager {
     let worktree: WorktreeRecord | undefined
     let newWorktree = false
     if (botWorktreeForLevel(level, { extraFolder: params.registerProject === false })) {
-      worktree = await this.createBotWorktree(projectPath, params.title)
+      worktree = await this.createBotWorktree(projectPath, params.title, params.worktreeBase)
       newWorktree = worktree !== undefined
     }
     const now = this.now()
@@ -10716,7 +10718,7 @@ export class SessionManager {
             : 'read'
       if (botWorktreeForLevel(botLevel, { extraFolder: params.registerProject === false })) {
         const text = params.title?.trim() || (prompt && fallbackTitle(prompt)) || ''
-        worktree = await this.createBotWorktree(projectPath, text)
+        worktree = await this.createBotWorktree(projectPath, text, params.worktree?.base)
         newWorktree = worktree !== undefined
       }
     } else if (params.worktree !== undefined) {
@@ -25751,9 +25753,19 @@ export class SessionManager {
   private async createBotWorktree(
     projectPath: string,
     text: string,
+    baseRef?: string | null,
   ): Promise<WorktreeRecord | undefined> {
     const manager = this.deps.worktrees
     if (!manager || this.deps.scratch.contains(projectPath)) return undefined
+    const explicitBase = baseRef?.trim()
+    if (explicitBase && explicitBase !== 'HEAD') {
+      try {
+        const worktree = await manager.create(projectPath, { base: explicitBase, text })
+        if (worktree) return worktree
+      } catch {
+        // Fall back to default branch if the requested ref does not exist locally.
+      }
+    }
     const worktree =
       typeof manager.createDefault === 'function'
         ? await manager.createDefault(projectPath, { text })

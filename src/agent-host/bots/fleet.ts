@@ -3,7 +3,7 @@
 // Agent/Model settings, and syncs feature branches across sibling devices.
 
 import { execFile } from 'node:child_process'
-import { access, mkdir } from 'node:fs/promises'
+import { access, mkdir, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import {
@@ -20,8 +20,11 @@ import { harnessOf, type AgentId } from '@shared/thread'
 
 const execFileAsync = promisify(execFile)
 const GIT_TIMEOUT_MS = 90_000
+const GIT_CLONE_TIMEOUT_MS = 240_000
 const GIT_FAST_TIMEOUT_MS = 5_000
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'HEAD'])
+/** Coalesces concurrent clone/fetch calls for the same pool path on this host. */
+const inflightFleetPrepares = new Map<string, Promise<BotPrepareFleetRepoResult>>()
 
 /** Canonical host key used in load-balancing settings (`'local'` for Home Host, else `hostId`). */
 export function fleetHostKey(hostId: string | null | undefined): string {
@@ -153,11 +156,63 @@ async function resolveBaseSha(repoPath: string, baseRef: string): Promise<{ ref:
   return { ref: baseRef || 'HEAD', sha: null }
 }
 
+function formatGitCloneError(repoUrl: string, error: unknown): Error {
+  const err = error as { stderr?: string; message?: string }
+  const detail = (err?.stderr?.trim() || err?.message || String(error)).trim()
+  if (
+    /authentication failed|could not read username|permission denied|repository not found|access denied|403|401/i.test(
+      detail,
+    )
+  ) {
+    return new Error(
+      `Git authentication failed when cloning ${repoUrl}. Sync Git/SSH credentials to this device via Settings > Hosts > Sync Config, then retry. (${detail.slice(0, 260)})`,
+    )
+  }
+  return error instanceof Error ? error : new Error(detail)
+}
+
+async function clonePoolRepo(repoUrl: string, poolPath: string): Promise<void> {
+  // Clean up any partial directory left behind by a previously aborted/timed-out clone.
+  if (await exists(poolPath)) {
+    await rm(poolPath, { recursive: true, force: true })
+  }
+  try {
+    // Blobless partial clone dramatically speeds up large repos (5-20x) while staying 100%
+    // compatible with git worktree, fetch, push, log, and diff.
+    await runGit(['clone', '--filter=blob:none', '--origin', 'origin', repoUrl, poolPath], {
+      timeoutMs: GIT_CLONE_TIMEOUT_MS,
+    })
+    return
+  } catch (error) {
+    const err = error as { stderr?: string; message?: string }
+    const text = `${err?.stderr ?? ''} ${err?.message ?? ''}`
+    // Only fall back to full clone when the remote/git rejects `--filter=blob:none`.
+    const unsupportedFilter =
+      /filtering not recognized|does not support.*filter|unknown option.*filter|invalid filter-spec/i.test(
+        text,
+      )
+    if (!unsupportedFilter) {
+      await rm(poolPath, { recursive: true, force: true }).catch(() => {})
+      throw formatGitCloneError(repoUrl, error)
+    }
+    await rm(poolPath, { recursive: true, force: true }).catch(() => {})
+  }
+  try {
+    await runGit(['clone', '--origin', 'origin', repoUrl, poolPath], {
+      timeoutMs: GIT_CLONE_TIMEOUT_MS,
+    })
+  } catch (error) {
+    await rm(poolPath, { recursive: true, force: true }).catch(() => {})
+    throw formatGitCloneError(repoUrl, error)
+  }
+}
+
 /**
  * Ensures this host has an up-to-date local copy of a shared GitHub/Gitee repository suitable for
  * creating isolated worktrees:
  * - Reuses an already-registered local project with the same `origin` remoteKey (fetch-only).
- * - Otherwise clones once into `~/.kettu/repo-pool/<remoteKey>` and fetches updates on reuse.
+ * - Otherwise clones once into `~/.kettu/repo-pool/<remoteKey>` (using blobless partial clone when
+ *   supported) and fetches updates on reuse.
  */
 export async function prepareLocalFleetRepo(params: {
   repoUrl: string
@@ -177,7 +232,9 @@ export async function prepareLocalFleetRepo(params: {
   for (const project of params.projects) {
     const remote = await readProjectGitRemote(project.path)
     if (remote && remote.key === remoteKey) {
-      await runGit(['-C', project.path, 'fetch', '--prune', 'origin']).catch(() => {})
+      await runGit(['-C', project.path, 'fetch', '--prune', 'origin'], {
+        timeoutMs: GIT_TIMEOUT_MS,
+      }).catch(() => {})
       const resolved = await resolveBaseSha(project.path, requestedBase)
       return {
         repoPath: project.path,
@@ -194,23 +251,42 @@ export async function prepareLocalFleetRepo(params: {
   // 2. Managed per-host repo pool (`~/.kettu/repo-pool/<safeKey>`) keeps a single shared clone.
   const poolRoot = path.join(params.homeDir, '.kettu', 'repo-pool')
   const poolPath = path.join(poolRoot, safePoolDirName(remoteKey))
-  let cloned = false
-  if (await exists(path.join(poolPath, '.git'))) {
-    await runGit(['-C', poolPath, 'fetch', '--prune', 'origin'])
-  } else {
-    await mkdir(poolRoot, { recursive: true })
-    await runGit(['clone', '--origin', 'origin', params.repoUrl, poolPath])
-    cloned = true
-  }
-  const resolved = await resolveBaseSha(poolPath, requestedBase)
-  return {
-    repoPath: poolPath,
-    repoUrl: params.repoUrl,
-    remoteKey,
-    baseRef: resolved.ref,
-    baseSha: resolved.sha,
-    cloned,
-    canPush: true,
+  const inflightKey = `${poolPath}\0${requestedBase}`
+  const existingTask = inflightFleetPrepares.get(inflightKey)
+  if (existingTask) return existingTask
+
+  const task = (async (): Promise<BotPrepareFleetRepoResult> => {
+    let cloned = false
+    if (await exists(path.join(poolPath, '.git', 'HEAD'))) {
+      await runGit(['-C', poolPath, 'fetch', '--prune', 'origin'], {
+        timeoutMs: GIT_CLONE_TIMEOUT_MS,
+      }).catch((error) => {
+        throw formatGitCloneError(params.repoUrl, error)
+      })
+    } else {
+      await mkdir(poolRoot, { recursive: true })
+      await clonePoolRepo(params.repoUrl, poolPath)
+      cloned = true
+    }
+    const resolved = await resolveBaseSha(poolPath, requestedBase)
+    return {
+      repoPath: poolPath,
+      repoUrl: params.repoUrl,
+      remoteKey,
+      baseRef: resolved.ref,
+      baseSha: resolved.sha,
+      cloned,
+      canPush: true,
+    }
+  })()
+
+  inflightFleetPrepares.set(inflightKey, task)
+  try {
+    return await task
+  } finally {
+    if (inflightFleetPrepares.get(inflightKey) === task) {
+      inflightFleetPrepares.delete(inflightKey)
+    }
   }
 }
 

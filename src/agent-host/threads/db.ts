@@ -94,6 +94,8 @@ export const SCHEMA_VERSION = 16
 /** 超过该长度且不含媒体 blob 引用的工具条目落盘时透明启用 gzip+base64 压缩（KTGZ: 前缀），严格兼容 STRICT TEXT 列与历史明文行。 */
 const COMPRESS_TOOL_MIN_CHARS = 16 * 1024
 const ENTRY_GZIP_PREFIX = 'KTGZ:'
+/** Legacy prefix written by early offline compaction script; still decoded transparently. */
+const LEGACY_ENTRY_GZIP_PREFIX = '__kettu_gz_b64__:'
 
 function encodeStoredEntryJson(entry: ThreadEntry, json: string): string {
   if (entry.kind !== 'tool' || json.length < COMPRESS_TOOL_MIN_CHARS || json.includes('"blob"')) {
@@ -107,9 +109,14 @@ function encodeStoredEntryJson(entry: ThreadEntry, json: string): string {
 
 function decodeStoredEntryJson(value: SQLOutputValue | undefined): string | null {
   if (typeof value !== 'string') return null
-  if (!value.startsWith(ENTRY_GZIP_PREFIX)) return value
+  const prefix = value.startsWith(ENTRY_GZIP_PREFIX)
+    ? ENTRY_GZIP_PREFIX
+    : value.startsWith(LEGACY_ENTRY_GZIP_PREFIX)
+      ? LEGACY_ENTRY_GZIP_PREFIX
+      : null
+  if (!prefix) return value
   try {
-    return gunzipSync(Buffer.from(value.slice(ENTRY_GZIP_PREFIX.length), 'base64')).toString('utf8')
+    return gunzipSync(Buffer.from(value.slice(prefix.length), 'base64')).toString('utf8')
   } catch {
     return null
   }

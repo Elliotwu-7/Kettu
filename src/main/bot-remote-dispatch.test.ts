@@ -417,6 +417,17 @@ describe('listRemoteBotTargets workingSessions consistency (#3272)', () => {
             state: 'ready',
             disabled: false,
             uninstalled: false,
+            registered: true,
+            kettuServer: { runs: true },
+            capabilities: { mcpHttp: true },
+          },
+          {
+            id: 'antigravity',
+            name: 'Google Antigravity',
+            state: 'available',
+            disabled: false,
+            uninstalled: false,
+            registered: false,
             kettuServer: { runs: true },
             capabilities: { mcpHttp: true },
           },
@@ -439,6 +450,7 @@ describe('listRemoteBotTargets workingSessions consistency (#3272)', () => {
       online: true,
       self: false,
       projects: [{ path: '/srv/api', name: 'api' }],
+      agents: [{ id: 'codex', name: 'Codex', ready: true, mcp: true }],
       load: { cpuPct: null, memPct: null, workingSessions: 3 },
     })
     expect(targets[0]?.load?.workingSessions).toBe(countHostWorkingSessions(sampleSessions))

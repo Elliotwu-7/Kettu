@@ -408,6 +408,8 @@ export interface BotSessionBridge {
     mode?: string | null
     options?: Record<string, string | boolean>
     worktree: boolean
+    /** Optional Git ref/SHA to cut the worktree from (e.g. fleet batch baseSha/baseRef). */
+    worktreeBase?: string | null
     /** Set false for Bot-only extra folders so they are never added to the sidebar project list. */
     registerProject?: boolean
     bot: BotSessionRef
@@ -4556,7 +4558,7 @@ export class BotManager {
       projects: localProjects,
       agents: this.deps
         .agents()
-        .filter((a) => !a.disabled && !a.uninstalled)
+        .filter((a) => !a.disabled && !a.uninstalled && a.registered !== false && !a.hidden)
         .map((a) => ({
           id: a.id,
           name: a.name,
@@ -7513,6 +7515,11 @@ export class BotManager {
     const writer = this.writesFiles(request)
     if (writer) this.launchingWriters.add(request.id)
     try {
+      const fleetWorktreeBase =
+        request.fleet?.baseSha?.trim() ||
+        (request.fleet?.baseRef?.trim() && request.fleet.baseRef.trim() !== 'HEAD'
+          ? `origin/${request.fleet.baseRef.trim()}`
+          : undefined)
       if (request.targetHostId === null) {
         const extraOptions: Record<string, string | boolean> = {}
         if (request.serviceTier) {
@@ -7538,6 +7545,7 @@ export class BotManager {
           ...(launchRequestedMode ? { mode: launchRequestedMode } : {}),
           ...(Object.keys(extraOptions).length > 0 ? { options: extraOptions } : {}),
           worktree: useWorktree,
+          ...(fleetWorktreeBase ? { worktreeBase: fleetWorktreeBase } : {}),
           ...(request.extraFolder || request.workspace ? { registerProject: false } : {}),
           bot: botRef,
         })
@@ -7563,6 +7571,7 @@ export class BotManager {
           ...(launchRequestedMode ? { mode: launchRequestedMode } : {}),
           ...(request.serviceTier ? { serviceTier: request.serviceTier } : {}),
           worktree: useWorktree,
+          ...(fleetWorktreeBase ? { worktreeBase: fleetWorktreeBase } : {}),
           ...(request.extraFolder ? { extraFolder: true } : {}),
           bot: botRef,
           ...(useWorktree

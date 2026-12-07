@@ -81,6 +81,7 @@ import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { openSession, openTask } from '@renderer/stores/view'
 import { CancelTaskDialog } from '@renderer/features/tasks/task-menu'
+import { BotBoardView } from './bot-board'
 import { BotAvatar } from './bot-avatar'
 import { useBotLastSync } from './bot-last-sync'
 import { BotLastSyncShort } from './bot-last-sync-line'
@@ -227,17 +228,25 @@ export function BotPanel({
   }, [bot.id, loadProposals])
 
   const waiting = {
+    board: lists.you.length + extras.filter((row) => row.group === 'you').length + (proposals?.length ?? 0),
     tasks: lists.you.length + extras.filter((row) => row.group === 'you').length,
     memory: proposals?.length ?? 0,
     space: 0,
   }
-  const names = { tasks: t('panel.tasks'), memory: t('panel.memory'), space: t('panel.space') }
+  const names = {
+    board: t('panel.board'),
+    tasks: t('panel.tasks'),
+    memory: t('panel.memory'),
+    space: t('panel.space'),
+  }
   const active = lists.you.length + lists.running.length + lists.queued.length + lists.host.length
   const shownChat = chatFilter && chats.some((chat) => chat.sessionId === chatFilter)
   const filter = shownChat ? chatFilter : null
 
   let after: ReactNode = null
-  if (view === 'tasks') {
+  if (view === 'board') {
+    after = <span className="kbp-sub">{t('tasks.inProgress', { count: active })}</span>
+  } else if (view === 'tasks') {
     if (page.kind === 'task' || page.kind === 'workflow') after = null
     else if (offline) {
       after = <BotLastSyncShort botId={bot.id} />
@@ -258,7 +267,7 @@ export function BotPanel({
         ? t('panel.memoryWaiting', { count: waiting[id] })
         : t('panel.tasksWaiting', { count: waiting[id] })
       : null
-  const option = (id: 'tasks' | 'memory' | 'space', icon: typeof Task01Icon) => {
+  const option = (id: 'board' | 'tasks' | 'memory' | 'space', icon: typeof Task01Icon) => {
     const note = tip(id)
     return {
       value: id,
@@ -298,6 +307,7 @@ export function BotPanel({
               if (next === 'tasks') setPage({ kind: 'list' })
             }}
             options={[
+              option('board', WorkflowSquare01Icon),
               option('tasks', Task01Icon),
               option('memory', Idea01Icon),
               option('space', Folder01Icon),
@@ -316,7 +326,19 @@ export function BotPanel({
           </PanelButton>
         </div>
       </div>
-      {view === 'tasks' ? (
+      {view === 'board' ? (
+        <BotBoardView
+          key={bot.id}
+          bot={bot}
+          requests={requests}
+          proposals={proposals ?? []}
+          now={now}
+          onSelectRequest={(requestId) => {
+            setBotPanelView(bot.id, 'tasks')
+            setPage({ kind: 'task', id: requestId })
+          }}
+        />
+      ) : view === 'tasks' ? (
         <TasksView
           key={bot.id}
           bot={bot}

@@ -1076,6 +1076,7 @@
     "placeholderChannel": "在「{{title}}」里接着说…在这里说的，回答只留在 Kettu"
   },
   "panel": {
+    "board": "看板",
     "tasks": "任务",
     "memory": "记忆",
     "space": "工作区",
@@ -1087,6 +1088,25 @@
     "tasksWaiting_other": "{{count}} 件等你",
     "memoryWaiting_one": "{{count}} 条等你点头",
     "memoryWaiting_other": "{{count}} 条等你点头"
+  },
+  "board": {
+    "completedNow": "本次已完成",
+    "modified": "修改了哪些（分支与改动）",
+    "toAdvance": "还需要推进",
+    "needsReview": "需要审核",
+    "attention": "需要注意",
+    "completedBefore": "之前已经做完",
+    "emptyCompletedNow": "本轮暂未交付新任务",
+    "emptyModified": "暂无代码分支改动",
+    "emptyToAdvance": "当前没有待推进或进行中的任务",
+    "emptyReview": "暂无待审批或待确认的项",
+    "emptyAttention": "目前没有失败或异常项",
+    "emptyCompletedBefore": "暂无更早历史记录",
+    "badgeApproval": "待审批",
+    "badgeDelivery": "待验收",
+    "badgeMemory": "记忆待确认",
+    "badgeWorktree": "工作树改动",
+    "badgeWaitingDep": "等待前置"
   },
   "tasks": {
     "inProgress_one": "{{count}} 件进行中",

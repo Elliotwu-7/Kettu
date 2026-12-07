@@ -1076,6 +1076,7 @@
     "placeholderChannel": "Carry on in “{{title}}”… What you say here is answered only in Kettu"
   },
   "panel": {
+    "board": "Board",
     "tasks": "Tasks",
     "memory": "Memory",
     "space": "Workspace",
@@ -1087,6 +1088,25 @@
     "tasksWaiting_other": "{{count}} waiting for you",
     "memoryWaiting_one": "{{count}} waiting for your OK",
     "memoryWaiting_other": "{{count}} waiting for your OK"
+  },
+  "board": {
+    "completedNow": "Completed now",
+    "modified": "Modified (branches & changes)",
+    "toAdvance": "Next to advance",
+    "needsReview": "Needs review",
+    "attention": "Attention",
+    "completedBefore": "Previously completed",
+    "emptyCompletedNow": "No tasks finished in this session yet",
+    "emptyModified": "No modified branches or worktrees yet",
+    "emptyToAdvance": "No running or queued tasks left",
+    "emptyReview": "Nothing waiting for review or approval",
+    "emptyAttention": "No failures or warnings",
+    "emptyCompletedBefore": "No earlier completed history",
+    "badgeApproval": "Approval",
+    "badgeDelivery": "Delivery",
+    "badgeMemory": "Memory",
+    "badgeWorktree": "Worktree",
+    "badgeWaitingDep": "Waiting"
   },
   "tasks": {
     "inProgress_one": "{{count}} in progress",

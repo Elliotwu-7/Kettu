@@ -19083,6 +19083,17 @@ export class SessionManager {
         this.turnEntries(live, turn).some(
           (entry) => entry.kind === 'compaction' && entry.status === 'failed',
         ))
+    const completedCompaction =
+      stopReason === 'end_turn' &&
+      ((autoCompact !== undefined && !autoCompactFailed) ||
+        this.turnEntries(live, turn).some(
+          (entry) => entry.kind === 'compaction' && entry.status === 'completed',
+        ))
+    // Re-inject refreshed Bot context (role + Bot memory index + recent compressed work digest)
+    // immediately after any compaction so Bot chats never suffer post-compact amnesia.
+    if (completedCompaction && live.record.origin === 'bot_main') {
+      this.markBotContextDirty(live.id)
+    }
     if (!autoCompact && stopReason === 'end_turn' && !contextFull) {
       live.contextOverflowCompactTried = false
       live.contextOverflowNoticeShown = false
@@ -19216,6 +19227,21 @@ export class SessionManager {
         this.persist(live)
         this.touch(live.id)
       }
+    } else if (
+      !autoCompact &&
+      !contextFull &&
+      stopReason === 'end_turn' &&
+      live.record.origin === 'bot_main' &&
+      !isCompactCommand(turn.content) &&
+      effectiveUsage !== null &&
+      effectiveUsage.size > 0 &&
+      effectiveUsage.used / effectiveUsage.size >= 0.65 &&
+      this.canAutoCompact(live) &&
+      !this.hasRealBackgroundWork(live)
+    ) {
+      // Proactively compact Bot main chat once a task finishes and context crosses 65%, then
+      // seamlessly continue queued user prompts or inter-session work reports with fresh Bot memory.
+      this.startAutoCompact(live, { chosen, chosenInterSession })
     } else if (chosenInterSession) {
       if (!this.drainInterSessionSync(live)) this.drainQueue(live, chosen)
     } else if (chosen) {

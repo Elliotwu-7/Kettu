@@ -638,6 +638,8 @@ export interface BotManagerDeps {
   memoryIndex?(botId: string): Promise<string>
   /** Records a delivered Bot work summary into the target project's Project Memory. */
   recordProjectWorkMemory?(record: BotDeliveredWorkMemoryRecord): Promise<void>
+  /** Distills a delivered Bot work summary into the Bot's own rolling memory (`layer: 'bot'`). */
+  recordBotWorkMemory?(record: BotDeliveredWorkMemoryRecord): Promise<void>
   /** Fetches a project's remote, so a change merged there is seen as merged here. */
   fetchProject?(projectPath: string): Promise<void>
   /** Opens a folder or reveals a file in the file manager; absent without a GUI, as in the daemon. */
@@ -5921,6 +5923,18 @@ export class BotManager {
       (r) =>
         `- [${r.id}] ${r.title} (${r.targetHostName} / ${r.projectName}, status=${r.status}${r.waitsFor ? `, after ${r.waitsFor}` : ''})`,
     )
+    const recentDone = [...this.requests.values()]
+      .filter((r) => r.botId === bot.id && r.status === 'delivered')
+      .sort((a, b) => (b.endedAt ?? b.updatedAt) - (a.endedAt ?? a.updatedAt))
+      .slice(0, 6)
+    const recentDoneLines = recentDone.map((r) => {
+      const brief = r.summary
+        ? ` — ${r.summary.replace(/\s+/g, ' ').trim().slice(0, 140)}`
+        : ''
+      const branch = r.fleet?.pushedBranch ?? r.branch
+      const branchPart = branch ? `, branch=${branch}` : ''
+      return `- [${r.id}] ${r.title} (${r.targetHostName} / ${r.projectName}${branchPart})${brief}`
+    })
     return [
       '<kettu-bot-context>',
       `You are Kettu Bot "${bot.name}" (@${bot.handle}, id=${bot.id}).`,
@@ -5942,6 +5956,10 @@ export class BotManager {
       bot.description ? `Summary: ${bot.description}` : '',
       role ? `\n## Role instructions (ROLE.md)\n${role}` : '',
       memory ? `\n## Bot memory (layer: bot, priority: project > bot > global)\n${memory}` : '',
+      recentDoneLines.length > 0
+        ? `\n## Recent completed work (compressed digest; persists across /compact & chats)\n${recentDoneLines.join('\n')}`
+        : '',
+      'After completing a task or after context compaction, review your Bot memory and recent completed work digest above, persist durable decisions with remember(layer="bot"), and keep advancing remaining work without repeating finished tasks.',
       `\n## Computers & projects\n${targetLines.join('\n') || '(none)'}`,
       `\n## Grants\n${describeGrants(bot.grants) || '(none)'}`,
       workLines.length > 0 ? `\n## Active & pending work\n${workLines.join('\n')}` : '',
@@ -11123,32 +11141,44 @@ export class BotManager {
       await this.setBotUnread(latestBot.id, true, { emit: false })
     }
     await this.emitBotChanged(this.bots.get(request.botId) ?? bot)
-    if (
-      request.status === 'delivered' &&
-      prevStatus !== 'delivered' &&
-      request.targetHostId === null &&
-      !request.extraFolder &&
-      request.projectPath &&
-      this.deps.recordProjectWorkMemory
-    ) {
-      void this.deps
-        .recordProjectWorkMemory({
-          projectPath: request.projectPath,
-          botId: bot.id,
-          botName: bot.name,
-          requestId: request.id,
-          sessionId: request.sessionId,
-          title: request.title,
-          summary: request.summary,
-          branch: request.branch,
-          completedAt: request.endedAt ?? this.now(),
+    if (request.status === 'delivered' && prevStatus !== 'delivered') {
+      const workMemoryRecord = {
+        projectPath: request.projectPath,
+        projectName: request.projectName,
+        targetHostName: request.targetHostName,
+        botId: bot.id,
+        botName: bot.name,
+        requestId: request.id,
+        sessionId: request.sessionId,
+        title: request.title,
+        summary: request.summary,
+        branch: request.fleet?.pushedBranch ?? request.branch,
+        completedAt: request.endedAt ?? this.now(),
+      }
+      if (this.deps.recordBotWorkMemory) {
+        void this.deps.recordBotWorkMemory(workMemoryRecord).catch((error: unknown) => {
+          this.deps.log(
+            'warn',
+            `Could not distill Bot work ${request.id} into Bot memory: ${String(error)}`,
+          )
         })
-        .catch((error: unknown) => {
+      }
+      for (const chatSessionId of this.openChatSessions(this.bots.get(request.botId) ?? bot)) {
+        this.deps.sessions.markBotContextDirty?.(chatSessionId)
+      }
+      if (
+        request.targetHostId === null &&
+        !request.extraFolder &&
+        request.projectPath &&
+        this.deps.recordProjectWorkMemory
+      ) {
+        void this.deps.recordProjectWorkMemory(workMemoryRecord).catch((error: unknown) => {
           this.deps.log(
             'warn',
             `Could not sync Bot work ${request.id} to project memory: ${String(error)}`,
           )
         })
+      }
     }
     void this.deliverExternalOutcome(bot, request)
     const scheduled = request.parentRequestId ? false : this.scheduleMainReport(bot, request)

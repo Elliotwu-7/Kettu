@@ -6,14 +6,14 @@ import { botPanel, closeBotManage, openSingleTab, useViewStore } from './view'
 
 // 管理 Bot 原生侧栏的任务聚焦、工作记录全量台账与 720px 宽屏文档化记忆编辑状态。
 
-export type BotPanelView = 'tasks' | 'memory' | 'space'
+export type BotPanelView = 'board' | 'tasks' | 'memory' | 'space'
 
 /** 宽屏文档化记忆编辑器的打开目标：新建或编辑某条 Bot 记忆，并记住返回来源。 */
 export type BotMemoryDocTarget =
   | { botId: string; mode: 'create'; from: 'chat' | 'settings' }
   | { botId: string; mode: 'edit'; entryId: string; from: 'chat' | 'settings' }
 
-const VIEWS: readonly BotPanelView[] = ['tasks', 'memory', 'space']
+const VIEWS: readonly BotPanelView[] = ['board', 'tasks', 'memory', 'space']
 
 /** Default Bot panel width in px when no custom width is stored. */
 export const DEFAULT_BOT_PANEL_WIDTH = 352

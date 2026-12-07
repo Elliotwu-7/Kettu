@@ -254,7 +254,10 @@ import {
   encryptConfigSyncBundle,
   generateSyncVerificationCode,
 } from './bots/config-sync'
-import { syncDeliveredBotWorkToProjectMemory } from './bots/project-memory-sync'
+import {
+  syncDeliveredBotWorkToBotMemory,
+  syncDeliveredBotWorkToProjectMemory,
+} from './bots/project-memory-sync'
 import { WebhookConnector, webhookHostId } from './bots/webhooks'
 import { BotTools } from './bots/tools'
 import {
@@ -3239,6 +3242,8 @@ export class AgentHost {
       memoryIndex: (botId) => this.memory.botIndex(botId),
       recordProjectWorkMemory: (record) =>
         syncDeliveredBotWorkToProjectMemory(this.memory, record, log),
+      recordBotWorkMemory: (record) =>
+        syncDeliveredBotWorkToBotMemory(this.memory, record, log),
       fetchProject: async (projectPath) => {
         await this.git?.fetch(projectPath)
       },

@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import type { MemoryDraft, MemoryEntry, MemoryScope, MemorySource } from '@shared/memory'
 import { MemoryError } from '../memory/errors'
 import {
+  BOT_OWN_WORK_MEMORY_TITLE,
   BOT_PROJECT_WORK_MEMORY_TITLE,
   mergeBotProjectWorkBody,
+  syncDeliveredBotWorkToBotMemory,
   syncDeliveredBotWorkToProjectMemory,
   type BotDeliveredWorkMemoryRecord,
 } from './project-memory-sync'
@@ -133,5 +135,34 @@ describe('project-memory-sync', () => {
     expect(saved).toHaveLength(3)
     expect(saved[2]!.draft.body).toContain('req-004')
     expect(saved[2]!.draft.body).not.toContain('sk-secret-token')
+
+    // 5. Distills completed tasks into the Bot's own rolling compressed memory (`layer: 'bot'`).
+    const botEntries = new Map<string, MemoryEntry>()
+    const botMemory = {
+      list: async () => [...botEntries.values()],
+      save: async (_scope: unknown, id: string | null, draft: MemoryDraft, by: MemorySource) => {
+        const entryId = id ?? 'bot-recent-work-digest'
+        const entry: MemoryEntry = {
+          id: entryId,
+          title: draft.title,
+          description: draft.description,
+          body: draft.body,
+          createdAt: 1,
+          updatedAt: 2,
+          source: by,
+        }
+        botEntries.set(entryId, entry)
+        return { entry, undo: 'undo-bot' }
+      },
+    }
+    await syncDeliveredBotWorkToBotMemory(
+      botMemory,
+      sampleRecord({ requestId: 'req-101', projectName: 'Kettu', targetHostName: 'MacMini' }),
+      log,
+    )
+    const digest = botEntries.get('bot-recent-work-digest')
+    expect(digest?.title).toBe(BOT_OWN_WORK_MEMORY_TITLE)
+    expect(digest?.body).toContain('req-101')
+    expect(digest?.body).toContain('MacMini / Kettu')
   })
 })

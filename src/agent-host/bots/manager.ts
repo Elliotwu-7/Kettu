@@ -5683,6 +5683,46 @@ export class BotManager {
     return this.emitBotChanged(this.bots.get(botId) ?? next)
   }
 
+  /**
+   * Automatically names the Bot's originating personal chat after its latest dispatched or reworked
+   * task, keeping the underlying `bot_main` session title in sync. External channel chats,
+   * background triggers, and archived chats are left untouched.
+   */
+  private async syncChatTitleFromTask(
+    bot: Bot,
+    request: BotRequest,
+  ): Promise<{
+    bot: Bot
+    previousTitle?: { chatId: string; title: string; sessionId: string | null }
+  }> {
+    const latest = this.bots.get(bot.id) ?? bot
+    if (request.source.kind !== 'main') return { bot: latest }
+    const clean = request.title.trim().replace(/\s+/g, ' ').slice(0, BOT_CHAT_TITLE_CHARS)
+    if (!clean) return { bot: latest }
+    const rootRequest = request.parentRequestId
+      ? (this.requests.get(request.parentRequestId) ?? request)
+      : request
+    if (rootRequest.source.kind !== 'main') return { bot: latest }
+    const chatSessionId = this.chatSessionOfRequest(latest, rootRequest)
+    const chat = botChatOfSession(latest, chatSessionId)
+    if (!chat || !isBotDefaultCandidate(chat)) return { bot: latest }
+    if (chat.title === clean) return { bot: latest }
+    const previousTitle = { chatId: chat.id, title: chat.title, sessionId: chat.sessionId }
+    const now = this.now()
+    const next = this.withChat(latest, { ...chat, title: clean, updatedAt: now })
+    next.updatedAt = now
+    this.bots.set(latest.id, next)
+    await this.persistBot(latest.id)
+    if (chat.sessionId) {
+      try {
+        this.deps.sessions.renameSession?.(chat.sessionId, clean)
+      } catch {
+        // Ignore if the underlying session record was already retired or deleted.
+      }
+    }
+    return { bot: next, previousTitle }
+  }
+
   /** 将指定未归档非群聊对话设为当前默认对话（接收 @mention 与后台汇报）。 */
   async setDefaultChat(botId: string, chatId: string): Promise<BotView> {
     await this.load()
@@ -6686,14 +6726,15 @@ export class BotManager {
     this.requests.set(request.id, request)
     this.recordBotWork(bot.id, now)
     if (retried) this.supersede(retried, request)
+    const { bot: titledBot } = await this.syncChatTitleFromTask(bot, request)
     this.syncRemoteEventsNeeded()
     const linkedHandoff = fromMainChat
-      ? this.attachRequestIdToActiveHandoff(bot.id, request.id)
+      ? this.attachRequestIdToActiveHandoff(titledBot.id, request.id)
       : null
 
     // Work that comes after other work waits for it first, wherever it runs.
     if (before) {
-      await this.queueBehind(bot, request, before, linkedHandoff)
+      await this.queueBehind(titledBot, request, before, linkedHandoff)
       return request
     }
 
@@ -6705,33 +6746,33 @@ export class BotManager {
         await this.persistHandoffs()
         await this.syncHandoffEntry(linkedHandoff)
       }
-      this.syncMainDispatchCard(bot, request)
+      this.syncMainDispatchCard(titledBot, request)
       this.emitRequest(request)
-      await this.emitBotChanged(bot)
+      await this.emitBotChanged(titledBot)
       return request
     }
 
     // A folder without a worktree takes one change at a time; this waits for the one under way.
     if (writerAhead) {
-      await this.queueBehind(bot, request, writerAhead, linkedHandoff, { writer: true })
+      await this.queueBehind(titledBot, request, writerAhead, linkedHandoff, { writer: true })
       return request
     }
 
     // Concurrency limits: queue if either per-Bot or host-wide slot is full.
-    if (!this.hasConcurrencySlot(bot)) {
+    if (!this.hasConcurrencySlot(titledBot)) {
       this.markQueued(request)
       await this.persistRequests()
       if (linkedHandoff) {
         await this.persistHandoffs()
         await this.syncHandoffEntry(linkedHandoff)
       }
-      this.syncMainDispatchCard(bot, request)
+      this.syncMainDispatchCard(titledBot, request)
       this.emitRequest(request)
-      await this.emitBotChanged(bot)
+      await this.emitBotChanged(titledBot)
       return request
     }
 
-    const launched = await this.launchRequest(bot, request, { fromDispatch: true })
+    const launched = await this.launchRequest(titledBot, request, { fromDispatch: true })
     if (linkedHandoff) {
       await this.persistHandoffs()
       await this.syncHandoffEntry(linkedHandoff)
@@ -6938,28 +6979,29 @@ export class BotManager {
     this.requests.set(request.id, request)
     this.recordBotWork(bot.id, now)
     if (retried) this.supersede(retried, request)
+    const { bot: titledBot } = await this.syncChatTitleFromTask(bot, request)
     const linkedHandoff = served
       ? this.linkWorkHandoff(served, request.id)
       : fromMainChat
-        ? this.attachRequestIdToActiveHandoff(bot.id, request.id)
+        ? this.attachRequestIdToActiveHandoff(titledBot.id, request.id)
         : null
     if (before) {
-      await this.queueBehind(bot, request, before, linkedHandoff)
+      await this.queueBehind(titledBot, request, before, linkedHandoff)
       return request
     }
-    if (!this.hasConcurrencySlot(bot)) {
+    if (!this.hasConcurrencySlot(titledBot)) {
       this.markQueued(request)
       await this.persistRequests()
       if (linkedHandoff) {
         await this.persistHandoffs()
         await this.syncHandoffEntry(linkedHandoff)
       }
-      this.syncMainDispatchCard(bot, request)
+      this.syncMainDispatchCard(titledBot, request)
       this.emitRequest(request)
-      await this.emitBotChanged(bot)
+      await this.emitBotChanged(titledBot)
       return request
     }
-    const launched = await this.launchRequest(bot, request, { fromDispatch: true })
+    const launched = await this.launchRequest(titledBot, request, { fromDispatch: true })
     if (linkedHandoff) {
       await this.persistHandoffs()
       await this.syncHandoffEntry(linkedHandoff)
@@ -8062,9 +8104,10 @@ export class BotManager {
       request.updatedAt = this.now()
       await this.persistRequests()
       const bot = this.bots.get(request.botId)
-      if (bot) this.syncMainDispatchCard(bot, request)
+      const titledBot = bot ? (await this.syncChatTitleFromTask(bot, request)).bot : undefined
+      if (titledBot) this.syncMainDispatchCard(titledBot, request)
       this.emitRequest(request)
-      if (bot) await this.emitBotChanged(this.bots.get(request.botId) ?? bot)
+      if (titledBot) await this.emitBotChanged(this.bots.get(request.botId) ?? titledBot)
       await this.reconcileHandoffsForRequest(request, { allowSettle: false })
     }
     return request
@@ -8111,9 +8154,12 @@ export class BotManager {
     request.updatedAt = this.now()
     await this.persistRequests()
     const bot = this.bots.get(request.botId)
-    if (bot) this.syncMainDispatchCard(bot, request)
+    const titleSync = bot ? await this.syncChatTitleFromTask(bot, request) : null
+    const titledBot = titleSync?.bot ?? bot
+    const previousChatTitle = titleSync?.previousTitle
+    if (titledBot) this.syncMainDispatchCard(titledBot, request)
     this.emitRequest(request)
-    if (bot) await this.emitBotChanged(this.bots.get(request.botId) ?? bot)
+    if (titledBot) await this.emitBotChanged(this.bots.get(request.botId) ?? titledBot)
     await this.reconcileHandoffsForRequest(request, { allowSettle: false })
 
     return {
@@ -8123,7 +8169,31 @@ export class BotManager {
         if (beforeReconnectedAt !== undefined) request.reconnectedAt = beforeReconnectedAt
         if (hadFolderReported) this.folderReported.add(request.id)
         await this.persistRequests()
-        const latestBot = this.bots.get(request.botId)
+        let latestBot = this.bots.get(request.botId)
+        if (latestBot && previousChatTitle) {
+          const targetChat = botChats(latestBot).find((c) => c.id === previousChatTitle.chatId)
+          if (targetChat) {
+            const restored = this.withChat(latestBot, {
+              ...targetChat,
+              title: previousChatTitle.title,
+              updatedAt: this.now(),
+            })
+            restored.updatedAt = this.now()
+            this.bots.set(latestBot.id, restored)
+            await this.persistBot(latestBot.id)
+            if (previousChatTitle.sessionId) {
+              try {
+                this.deps.sessions.renameSession?.(
+                  previousChatTitle.sessionId,
+                  previousChatTitle.title || null,
+                )
+              } catch {
+                // Ignore if the underlying session record is gone.
+              }
+            }
+            latestBot = restored
+          }
+        }
         if (latestBot) this.syncMainDispatchCard(latestBot, request)
         this.emitRequest(request)
         if (latestBot) await this.emitBotChanged(latestBot)

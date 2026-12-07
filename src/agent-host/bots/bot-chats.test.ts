@@ -741,4 +741,79 @@ describe('BotManager chats', () => {
     expect(h.sessions.has(first.sessionId)).toBe(false)
     expect(botChats(afterDeleteArchived).some((c) => c.id === 'main' && c.archived)).toBe(false)
   })
+
+  it('根据最新派发或返工的任务自动更新个人对话名称，不影响后台任务或外部渠道对话', async () => {
+    const manager = h.makeManager()
+    const bot = await manager.create({
+      name: 'Dev',
+      handle: 'dev',
+      agentId: 'claude-code',
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+    })
+    const main = await manager.sendMain({ botId: bot.id, text: '你好' })
+    const { chatId: secondId } = await manager.newChat(bot.id)
+    const second = await manager.sendChat({ botId: bot.id, chatId: secondId, text: '先随便聊两句' })
+
+    // 在 second 对话派发第一个任务：仅更新 second 的标题与底层会话标题，不影响 main。
+    const firstWork = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: '接入鸿蒙模拟器',
+      prompt: '实现鸿蒙模拟器支持',
+      source: { kind: 'main', sessionId: second.sessionId, hostId: null },
+    })
+    let view = await manager.get(bot.id)
+    expect(botChats(view).find((c) => c.id === secondId)?.title).toBe('接入鸿蒙模拟器')
+    expect(h.sessions.get(second.sessionId)?.title).toBe('接入鸿蒙模拟器')
+    expect(botChats(view).find((c) => c.sessionId === main.sessionId)?.title).toBe('你好')
+
+    // 同一对话继续派发新任务（含工作区任务）：标题自动切换为最新任务名称。
+    await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      workspace: true,
+      title: '整理实车验收报告',
+      prompt: '整理测试数据并输出报告',
+      source: { kind: 'main', sessionId: second.sessionId, hostId: null },
+    })
+    view = await manager.get(bot.id)
+    expect(botChats(view).find((c) => c.id === secondId)?.title).toBe('整理实车验收报告')
+    expect(h.sessions.get(second.sessionId)?.title).toBe('整理实车验收报告')
+
+    // 完成第一个任务后，对其进行返工：标题切回被返工任务的标题，若返工发送失败则回滚标题。
+    await manager.onLocalSessionUpdate({
+      sessionId: firstWork.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    await vi.waitFor(async () => {
+      expect((await manager.workOf(bot.id)).find((r) => r.id === firstWork.id)?.status).toBe(
+        'delivered',
+      )
+    })
+    const rearmed = await manager.rearmForRework(null, firstWork.sessionId!)
+    expect(rearmed).not.toBeNull()
+    view = await manager.get(bot.id)
+    expect(botChats(view).find((c) => c.id === secondId)?.title).toBe('接入鸿蒙模拟器')
+    expect(h.sessions.get(second.sessionId)?.title).toBe('接入鸿蒙模拟器')
+
+    await rearmed!.rollback()
+    view = await manager.get(bot.id)
+    expect(botChats(view).find((c) => c.id === secondId)?.title).toBe('整理实车验收报告')
+    expect(h.sessions.get(second.sessionId)?.title).toBe('整理实车验收报告')
+
+    // 定时任务（routine）或 webhook 派发不覆盖个人主对话名称。
+    await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: '凌晨自动巡检',
+      prompt: '检查日志',
+      source: { kind: 'routine', routineId: 'rt-1' },
+    })
+    view = await manager.get(bot.id)
+    expect(botChats(view).find((c) => c.sessionId === main.sessionId)?.title).toBe('你好')
+  })
 })

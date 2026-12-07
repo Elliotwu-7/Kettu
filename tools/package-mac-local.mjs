@@ -140,7 +140,7 @@ try {
     run('pnpm', ['build'])
   }
 
-  const isSelfSigned = identity === 'Kettu Local Dev'
+  const needsTimestamp = identity.startsWith('Developer ID Application:')
   run('npx', [
     'electron-builder',
     '--dir',
@@ -148,7 +148,7 @@ try {
     '-c.mac.icon=build/icon.png',
     '-c.electronDist=node_modules/electron/dist',
     `-c.mac.identity=${identity}`,
-    ...(isSelfSigned ? ['-c.mac.timestamp=none'] : []),
+    ...(identity !== '-' && !needsTimestamp ? ['-c.mac.timestamp=none'] : []),
   ])
 } catch (error) {
   process.exitCode = typeof error?.exitCode === 'number' ? error.exitCode : 1

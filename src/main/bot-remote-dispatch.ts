@@ -13,8 +13,10 @@ import {
   lastTurnError,
   type BotCheckFolderResult,
   type BotHostTarget,
+  type BotPrepareFleetRepoResult,
   type BotRemoteAnswer,
   type BotRemoteCall,
+  type BotSyncFleetBranchResult,
   type BotWorkSessionState,
 } from '@shared/bots'
 import { botWorktreeForLevel, grantLevelOfScope } from '@shared/bot-grants'
@@ -26,6 +28,9 @@ import { SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
 
 export type BotDispatchRemoteCall = Extract<BotRemoteCall, { kind: 'dispatch_session' }>
 export type BotCheckFolderRemoteCall = Extract<BotRemoteCall, { kind: 'check_folder' }>
+export type BotPrepareFleetRepoRemoteCall = Extract<BotRemoteCall, { kind: 'prepare_fleet_repo' }>
+export type BotSyncFleetBranchRemoteCall = Extract<BotRemoteCall, { kind: 'sync_fleet_branch' }>
+export type BotConfigSyncOfferRemoteCall = Extract<BotRemoteCall, { kind: 'config_sync_offer' }>
 
 /**
  * Builds live `BotHostTarget` snapshots for paired remote hosts. `load.workingSessions` uses
@@ -470,4 +475,60 @@ export async function readRemoteBotSessionState(params: {
     ...(summary.interrupted ? { interrupted: summary.interrupted } : {}),
   }
   return { ok: true, data: state }
+}
+
+/** Prepares (finds or clones + fetches) a shared GitHub/Gitee repository on a paired remote host. */
+export async function prepareRemoteFleetRepo(params: {
+  call: BotPrepareFleetRepoRemoteCall
+  callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+}): Promise<BotRemoteAnswer> {
+  const { call, callHost } = params
+  try {
+    const result = (await callHost(call.hostId, 'bots.prepareFleetRepo', {
+      repoUrl: call.repoUrl,
+      remoteKey: call.remoteKey,
+      ...(call.baseRef ? { baseRef: call.baseRef } : {}),
+    })) as BotPrepareFleetRepoResult
+    return { ok: true, data: result }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { ok: false, code: 'failed', message }
+  }
+}
+
+/** Pushes a fleet worktree branch or fetches a peer device's branch on a paired remote host. */
+export async function syncRemoteFleetBranch(params: {
+  call: BotSyncFleetBranchRemoteCall
+  callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+}): Promise<BotRemoteAnswer> {
+  const { call, callHost } = params
+  try {
+    const result = (await callHost(call.hostId, 'bots.syncFleetBranch', {
+      sessionId: call.sessionId,
+      mode: call.mode,
+      ...(call.remoteBranch ? { remoteBranch: call.remoteBranch } : {}),
+      ...(call.commitMessage ? { commitMessage: call.commitMessage } : {}),
+    })) as BotSyncFleetBranchResult
+    return { ok: true, data: result }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { ok: false, code: 'failed', message }
+  }
+}
+
+/** Delivers an encrypted, verification-code-protected config sync offer to a paired remote host. */
+export async function sendRemoteConfigSyncOffer(params: {
+  call: BotConfigSyncOfferRemoteCall
+  callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+}): Promise<BotRemoteAnswer> {
+  const { call, callHost } = params
+  try {
+    const data = await callHost(call.hostId, 'configSync.receiveOffer', {
+      envelope: call.envelope,
+    })
+    return { ok: true, data }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { ok: false, code: 'failed', message }
+  }
 }

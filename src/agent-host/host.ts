@@ -247,6 +247,13 @@ import { MarketCallError, MarketTools } from './marketplace/publish-tools'
 import { ROUTINE_WAIT_MS, RoutineTools } from './routines/tools'
 import { MCP_WAIT_MS, McpStaleUndo, McpTools } from './marketplace/mcp-tools'
 import { BotManager, legacyView } from './bots/manager'
+import {
+  applyLocalConfigSyncBundle,
+  collectLocalConfigSyncBundle,
+  ConfigSyncVault,
+  encryptConfigSyncBundle,
+  generateSyncVerificationCode,
+} from './bots/config-sync'
 import { syncDeliveredBotWorkToProjectMemory } from './bots/project-memory-sync'
 import { WebhookConnector, webhookHostId } from './bots/webhooks'
 import { BotTools } from './bots/tools'
@@ -771,6 +778,7 @@ export class AgentHost {
   private readonly terminalCalls = new Map<number, (answer: TerminalCallAnswer) => void>()
   private readonly botRemoteCalls = new Map<number, (answer: BotRemoteAnswer) => void>()
   private nextBotRemoteCall = 1
+  private readonly configSync = new ConfigSyncVault()
   private readonly hostBridgeCalls = new Map<number, (answer: HostBridgeAnswer) => void>()
   private nextHostBridgeCall = 1
   private dispatcherNeedsBridgeEvents = false
@@ -1436,6 +1444,9 @@ export class AgentHost {
       delete: (botId) => this.bots.delete(botId),
       inspectTargetAccess: (params) => this.bots.inspectTargetAccess(params),
       applyTargetAccessGrant: (params) => this.bots.applyTargetAccessGrant(params),
+      inspectFleetDispatch: (params) => this.bots.inspectFleetDispatch(params),
+      executeFleetDispatch: (params) => this.bots.executeFleetDispatch(params),
+      syncFleetFeatureUpdate: (params) => this.bots.syncFleetFeatureUpdate(params),
       accessWaitMs: (sessionId) =>
         this.bots.accessWaitMs(this.sessions.botRefOf(sessionId), sessionId),
       workOf: (botId) => this.bots.workOf(botId),
@@ -3083,12 +3094,26 @@ export class AgentHost {
         setBotChatLevel: (sessionId, level) => this.sessions.setBotChatLevel(sessionId, level),
         sessionTitle: (sessionId) =>
           this.sessions.has(sessionId) ? this.sessions.summary(sessionId).title : null,
+        sessionWorkDir: (sessionId) => this.sessions.sessionWorkDir(sessionId),
         renameSession: (sessionId, title) => this.sessions.rename(sessionId, title),
         createWorkSession: async (params) => {
           if (params.worktree || params.level !== 'read') await this.env.ready()
           return this.sessions.createBotWorkSession(params)
         },
         sendMessage: async (sessionId, content, options) => {
+          // Bot work completion reports route through the independent inter-session steering
+          // channel so finishing Task A wakes or steers a busy Bot chat immediately instead of
+          // blocking behind user composer queues while Task B is being orchestrated.
+          if (options?.kettu === true && options.from?.ended !== undefined) {
+            const text = content
+              .map((item) => (item.type === 'text' ? item.text : ''))
+              .filter(Boolean)
+              .join('\n')
+            if (text) {
+              const delivered = await this.sessions.deliverBotReport(sessionId, text, options.from)
+              if (delivered) return
+            }
+          }
           await this.sessions.queue(sessionId, content, undefined, undefined, undefined, options)
         },
         markBotContextDirty: (sessionId) => this.sessions.markBotContextDirty(sessionId),
@@ -7778,6 +7803,104 @@ export class AgentHost {
         if (!device) throw new HostError('restricted', 'A Bot moves in only from another computer.')
         return this.bots.moveIn(bundle, device.id)
       },
+      'bots.prepareFleetRepo': ({ repoUrl, remoteKey, baseRef }) =>
+        this.bots.prepareFleetRepoOnHost({
+          hostId: null,
+          repoUrl,
+          remoteKey,
+          ...(baseRef ? { baseRef } : {}),
+        }),
+      'bots.syncFleetBranch': ({ sessionId, mode, remoteBranch, commitMessage }) =>
+        this.bots.syncFleetBranchOnHost({
+          hostId: null,
+          sessionId,
+          mode,
+          ...(remoteBranch ? { remoteBranch } : {}),
+          ...(commitMessage ? { commitMessage } : {}),
+        }),
+      'configSync.pushToHosts': async ({ hostIds, scopes }) => {
+        const homeDir = this.options.homeDir ?? os.homedir()
+        const senderName = this.localHostName() || os.hostname()
+        const agentSettings: Record<string, unknown> = {
+          agents: this.settings.agents,
+          defaultAgent: this.settings.defaultAgent,
+          bots: this.settings.bots,
+        }
+        const { bundle, summary } = await collectLocalConfigSyncBundle({
+          homeDir,
+          scopes,
+          agentSettings,
+        })
+        const syncId = `sync_${mcpId().slice(0, 12)}`
+        const code = generateSyncVerificationCode()
+        const envelope = encryptConfigSyncBundle({
+          syncId,
+          senderName,
+          bundle,
+          summary,
+          code,
+        })
+        const allTargets = await this.bots.listTargets()
+        const targetName = (id: string) =>
+          allTargets.find((item) => item.hostId === id)?.name ?? id
+        const deliveredHosts = await Promise.all(
+          hostIds.map(async (hostId) => {
+            const res = await this.botRemoteCall({
+              kind: 'config_sync_offer',
+              hostId,
+              envelope,
+            })
+            return {
+              hostId,
+              hostName: targetName(hostId),
+              ok: res.ok,
+              ...(res.ok ? {} : { error: res.message }),
+            }
+          }),
+        )
+        return {
+          syncId,
+          code,
+          expiresAt: envelope.expiresAt,
+          summary,
+          deliveredHosts,
+        }
+      },
+      'configSync.receiveOffer': ({ envelope }) => this.configSync.receive(envelope),
+      'configSync.listPending': () => this.configSync.listPending(),
+      'configSync.applyPending': async ({ syncId, code }) => {
+        const homeDir = this.options.homeDir ?? os.homedir()
+        const bundle = this.configSync.unlockAndConsume(syncId, code)
+        return applyLocalConfigSyncBundle({
+          syncId,
+          homeDir,
+          bundle,
+          onApplyAgentSettings: async (incoming) => {
+            const nextAgents =
+              incoming.agents && typeof incoming.agents === 'object'
+                ? { ...this.settings.agents, ...(incoming.agents as HostSettings['agents']) }
+                : this.settings.agents
+            const baseBots = this.settings.bots ?? { maxConcurrent: null, allowAgentHandoff: true }
+            const nextBots =
+              incoming.bots && typeof incoming.bots === 'object'
+                ? { ...baseBots, ...(incoming.bots as Partial<typeof baseBots>) }
+                : this.settings.bots
+            const nextDefaultAgent =
+              typeof incoming.defaultAgent === 'string'
+                ? (incoming.defaultAgent as HostSettings['defaultAgent'])
+                : this.settings.defaultAgent
+            await this.updateSettings({
+              ...this.settings,
+              agents: nextAgents,
+              bots: nextBots,
+              defaultAgent: nextDefaultAgent,
+            })
+          },
+        })
+      },
+      'configSync.rejectPending': ({ syncId }) => {
+        this.configSync.reject(syncId)
+      },
       'bots.archiveDone': ({ botId }) => this.bots.archiveDone(botId),
       'bots.archiveRequests': ({ requestIds }) => this.bots.archiveRequests(requestIds),
       'bots.cleanupRequests': ({ requestIds }) => this.bots.cleanupRequests(requestIds),
@@ -8566,7 +8689,7 @@ export class AgentHost {
         this.bots.dropMemoryProposal(sessionId, entryId)
       },
       'sessions.answerBotTargetAccess': (
-        { sessionId, entryId, decision, projectMode, projectPaths, level },
+        { sessionId, entryId, decision, projectMode, projectPaths, level, selectedHostIds },
         { device },
       ) =>
         sessions.answerBotTargetAccess(
@@ -8577,6 +8700,7 @@ export class AgentHost {
           projectPaths,
           fromDevice(device),
           level,
+          selectedHostIds,
         ),
       'sessions.undoMemory': ({ sessionId, entryId }) => {
         sessions.assertUserWritable(sessionId)

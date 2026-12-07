@@ -5240,6 +5240,7 @@ export class SessionManager {
     projectPaths?: string[],
     device?: FromDevice,
     level?: BotGrantLevel,
+    selectedHostIds?: string[],
   ): void {
     this.recordOf(sessionId)
     const live = this.live.get(sessionId)
@@ -5255,6 +5256,33 @@ export class SessionManager {
     }
     if (decision === 'decline') {
       this.settleBotTargetAccess(sessionId, entryId, { decision: 'decline' }, device)
+      return
+    }
+    if (entry.fleet) {
+      const validKeys = new Set(
+        entry.fleet.candidates.filter((c) => c.online).map((c) => c.hostKey),
+      )
+      const picked =
+        selectedHostIds && selectedHostIds.length > 0
+          ? selectedHostIds.filter((id) => validKeys.has(id))
+          : entry.fleet.candidates.filter((c) => c.defaultSelected).map((c) => c.hostKey)
+      if (picked.length === 0) {
+        throw invalidParams('Select at least one online device for fleet load balancing.')
+      }
+      const asked = entry.level ?? 'commands'
+      const allowed = level ? minGrantLevel(asked, level) : asked
+      this.settleBotTargetAccess(
+        sessionId,
+        entryId,
+        {
+          decision,
+          projectMode: 'selected_projects',
+          projectPaths: [],
+          level: allowed,
+          selectedHostIds: picked,
+        },
+        device,
+      )
       return
     }
     // A plain folder's card grants that folder alone, whatever the answer names.
@@ -7206,6 +7234,12 @@ export class SessionManager {
   /** The Bot a session belongs to, with its role and where its work came from. */
   botRefOf(sessionId: string): BotSessionRef | null {
     return this.records.get(sessionId)?.bot ?? null
+  }
+
+  /** Returns the effective working directory (worktree path if active, else projectPath) of a session. */
+  sessionWorkDir(sessionId: string): string | null {
+    const record = this.records.get(sessionId)
+    return record ? workDir(record) : null
   }
 
   /**
@@ -25220,15 +25254,18 @@ export class SessionManager {
   ): Promise<boolean> {
     if (isStillValid && !isStillValid()) return false
     if (!this.has(sessionId) || this.isArchived(this.recordOf(sessionId))) return false
+    const record = this.recordOf(sessionId)
+    const isBotMain = record.origin === 'bot_main'
     const sent = this.reportsSent.get(sessionId) ?? 0
-    if (sent === PAUSED) return false
-    // A limit lowered below what already went pauses at the next report.
-    const paused = sent >= this.deps.settings().startedSessions.reports
-    const nextSent = paused ? PAUSED : sent + 1
-    this.reportsSent.set(sessionId, nextSent)
+    if (!isBotMain && sent === PAUSED) return false
+    // Bot main chats enforce their own unattended-rounds guardrail in BotManager, so do not block
+    // parallel work reports behind the regular startedSessions.reports cap.
+    const paused = !isBotMain && sent >= this.deps.settings().startedSessions.reports
+    const nextSent = isBotMain ? sent : paused ? PAUSED : sent + 1
+    if (!isBotMain) this.reportsSent.set(sessionId, nextSent)
     const live = await this.revive(sessionId)
     if (isStillValid && !isStillValid()) {
-      if (this.reportsSent.get(sessionId) === nextSent) {
+      if (!isBotMain && this.reportsSent.get(sessionId) === nextSent) {
         if (sent === 0) this.reportsSent.delete(sessionId)
         else this.reportsSent.set(sessionId, sent)
       }
@@ -25258,7 +25295,7 @@ export class SessionManager {
     const content: UserContent[] = [{ type: 'text', text }]
     const item: QueuedPrompt = { id: randomUUID(), content, at: this.now(), from }
     this.enqueueInterSession(live, item)
-    this.scheduleInterSessionDelivery(live)
+    this.scheduleInterSessionDelivery(live, isBotMain)
     return true
   }
 

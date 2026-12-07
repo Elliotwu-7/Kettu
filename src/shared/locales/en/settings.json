@@ -1802,6 +1802,35 @@
       "allowHandoff": {
         "name": "Agents can hand off to Bots",
         "description": "Allow regular sessions to call handoff_to_bot to delegate work to your Bots."
+      },
+      "loadBalancing": {
+        "name": "Multi-device load balancing (worktrees)",
+        "description": "Configure the preferred Agent and Model per device for fleet load balancing. Once approved on a Bot card, devices work in parallel worktrees from the same GitHub/Gitee repo.",
+        "syncFeatureUpdates": "Auto-sync sibling branches on shared features",
+        "autoPushBranches": "Auto-push worktree branches when done",
+        "noTargets": "No available devices found yet.",
+        "thisDevice": "This device",
+        "onlineLoad": "Online · {{count}} active",
+        "offline": "Offline",
+        "followBot": "Follow Bot default",
+        "notReady": "Not ready",
+        "modelPlaceholder": "Model ID (default if empty)",
+        "concurrencyPlaceholder": "Slots",
+        "configSyncTitle": "Verified Encrypted Config & Credential Sync",
+        "configSyncDesc": "Generate a one-time 8-character verification code (AES-256-GCM, 5 min TTL) to sync GitHub/Gitee credentials, SSH keys, and Agent account configs across paired devices.",
+        "refreshPending": "Refresh pending",
+        "scopeGit": "GitHub / Gitee credentials",
+        "scopeSsh": "SSH keys & config",
+        "scopeAgent": "Agent accounts & settings",
+        "syncSendBtn": "Generate code & send",
+        "syncSending": "Encrypting & sending…",
+        "syncCodeLabel": "One-time verification code (enter on target device):",
+        "pendingInboundTitle": "Pending inbound sync requests",
+        "pendingFrom": "Config sync from {{sender}}",
+        "enterCodePlaceholder": "8-char code",
+        "verifyApplyBtn": "Verify & apply",
+        "rejectBtn": "Reject",
+        "syncApplied": "Synced successfully (Git: {{git}}, SSH: {{ssh}}, Agent files: {{agent}})."
       }
     },
     "signOutShared": {

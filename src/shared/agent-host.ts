@@ -105,9 +105,11 @@ import type {
   BotList,
   BotMoveBundle,
   BotPairingCode,
+  BotPrepareFleetRepoResult,
   BotRequest,
   BotSessionRef,
   BotSshGrantLevel,
+  BotSyncFleetBranchResult,
   BotTargetAccessDecision,
   BotView,
   BotWebhookInput,
@@ -128,6 +130,13 @@ import type {
 } from './browser'
 export type { SessionBrowserTab } from './browser'
 import type { ComputerAppDecision } from './computer-use'
+import type {
+  ConfigSyncApplyResult,
+  ConfigSyncEnvelope,
+  ConfigSyncPendingView,
+  ConfigSyncPushResult,
+  ConfigSyncScope,
+} from './config-sync'
 import type { ControlOutcome, SurfaceAccessDecision } from './control'
 import type { ContextBreakdown, ContextEstimates } from './context'
 import type {
@@ -2188,6 +2197,46 @@ export interface HostContract {
   'bots.moveHome': { params: { botId: string; hostId: string }; result: void }
   // From the computer a Bot moves away from: takes the Bot in here.
   'bots.moveIn': { params: BotMoveBundle; result: BotView }
+  /** Prepares (finds or clones + fetches) a shared GitHub/Gitee repository on this host for fleet worktrees. */
+  'bots.prepareFleetRepo': {
+    params: { repoUrl: string; remoteKey: string; baseRef?: string }
+    result: BotPrepareFleetRepoResult
+  }
+  /** Pushes a Bot worktree branch to origin or fetches a peer device's branch for feature sync. */
+  'bots.syncFleetBranch': {
+    params: {
+      sessionId: string
+      mode: 'push' | 'fetch'
+      remoteBranch?: string
+      commitMessage?: string
+    }
+    result: BotSyncFleetBranchResult
+  }
+  /** Encrypts selected credentials/agent configs with a one-time verification code and sends to paired hosts. */
+  'configSync.pushToHosts': {
+    params: { hostIds: string[]; scopes: ConfigSyncScope[] }
+    result: ConfigSyncPushResult
+  }
+  /** Receives an encrypted config sync envelope from another paired host (awaits user verification code). */
+  'configSync.receiveOffer': {
+    params: { envelope: ConfigSyncEnvelope }
+    result: ConfigSyncPendingView
+  }
+  /** Lists pending inbound encrypted config sync offers on this host. */
+  'configSync.listPending': {
+    params: undefined
+    result: ConfigSyncPendingView[]
+  }
+  /** Verifies the 8-character code, decrypts, and merges the pending config sync bundle on this host. */
+  'configSync.applyPending': {
+    params: { syncId: string; code: string }
+    result: ConfigSyncApplyResult
+  }
+  /** Rejects and discards a pending inbound config sync offer. */
+  'configSync.rejectPending': {
+    params: { syncId: string }
+    result: void
+  }
   'bots.archiveDone': { params: { botId: string }; result: { archived: number } }
   /** Dismisses finished or approval-timed-out requests from the Tasks panel without deleting history. */
   'bots.archiveRequests': {
@@ -3639,6 +3688,8 @@ export interface HostContract {
       projectPaths?: string[]
       /** A lower level than the card asked for; the card's level when absent. */
       level?: BotGrantLevel
+      /** 多机负载均衡授权卡中用户勾选允许参与并行的设备 key 列表（'local' 或配对 hostId）。 */
+      selectedHostIds?: string[]
     }
     result: void
   }
@@ -4066,6 +4117,13 @@ export const HOST_METHODS = [
   'bots.moveToFront',
   'bots.moveHome',
   'bots.moveIn',
+  'bots.prepareFleetRepo',
+  'bots.syncFleetBranch',
+  'configSync.pushToHosts',
+  'configSync.receiveOffer',
+  'configSync.listPending',
+  'configSync.applyPending',
+  'configSync.rejectPending',
   'bots.archiveDone',
   'bots.archiveRequests',
   'bots.cleanupRequests',

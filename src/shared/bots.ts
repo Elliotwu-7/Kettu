@@ -4,6 +4,7 @@
 
 import { isAgentId, type AgentId } from './agents'
 import type { BotDelivery } from './bot-delivery'
+import type { ConfigSyncEnvelope } from './config-sync'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { Platform } from './platform'
 import {
@@ -601,12 +602,94 @@ export interface BotLimits {
   maxUnattendedRounds: number | null
 }
 
+/** 负载均衡配置中代表本机（Home Host）的键名。 */
+export const BOT_LOCAL_HOST_KEY = 'local'
+
+/** 单台设备在多机负载均衡模式下的专属运行配置。 */
+export interface BotLoadBalancingHostConfig {
+  /** 是否允许该设备参与多机负载均衡派发。 */
+  enabled: boolean
+  /** 该设备在负载均衡模式下优先使用的智能体；null 表示跟随 Bot 默认智能体。 */
+  agentId: AgentId | null
+  /** 该设备在负载均衡模式下优先使用的模型；null 表示跟随智能体或 Bot 默认模型。 */
+  model: string | null
+  /** 可选思考强度覆盖；null/undefined 表示跟随默认。 */
+  effort?: string | null
+  /** 该设备的并发上限；null 表示跟随全局设置或无限制。 */
+  maxConcurrent: number | null
+}
+
+/** 全局 Bot 多机负载均衡与同功能跨机同步配置。 */
+export interface BotLoadBalancingSettings {
+  /** 是否开启多机负载均衡并行模式。 */
+  enabled: boolean
+  /** 同一个功能在多台设备并行改代码时，是否自动将 A 的新提交同步通知并 fetch 给 B。 */
+  syncFeatureUpdates: boolean
+  /** 负载均衡工作树任务完成后是否自动推送任务分支到远端仓库（GitHub/Gitee）。 */
+  autoPushBranches: boolean
+  /** 按设备 ID（本机为 `'local'`，远端为 `hostId`）保存的智能体与模型配置。 */
+  hosts: Record<string, BotLoadBalancingHostConfig>
+}
+
+export const DEFAULT_BOT_LOAD_BALANCING: Readonly<BotLoadBalancingSettings> = {
+  enabled: true,
+  syncFeatureUpdates: true,
+  autoPushBranches: true,
+  hosts: {},
+}
+
+export function normalizeBotLoadBalancing(raw: unknown): BotLoadBalancingSettings {
+  const o =
+    typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {}
+  const rawHosts =
+    typeof o.hosts === 'object' && o.hosts !== null && !Array.isArray(o.hosts)
+      ? (o.hosts as Record<string, unknown>)
+      : {}
+  const hosts: Record<string, BotLoadBalancingHostConfig> = {}
+  for (const [hostKey, entry] of Object.entries(rawHosts)) {
+    const cleanKey = hostKey.trim()
+    if (!cleanKey || typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+    const h = entry as Record<string, unknown>
+    const agentId =
+      typeof h.agentId === 'string' && h.agentId.trim().length > 0
+        ? (h.agentId.trim() as AgentId)
+        : null
+    const model = typeof h.model === 'string' && h.model.trim().length > 0 ? h.model.trim() : null
+    const effort =
+      typeof h.effort === 'string' && h.effort.trim().length > 0 ? h.effort.trim() : null
+    const maxConcurrent =
+      typeof h.maxConcurrent === 'number' &&
+      Number.isInteger(h.maxConcurrent) &&
+      h.maxConcurrent >= BOT_GLOBAL_CONCURRENT_MIN &&
+      h.maxConcurrent <= BOT_GLOBAL_CONCURRENT_MAX
+        ? h.maxConcurrent
+        : null
+    hosts[cleanKey] = {
+      enabled: h.enabled !== false,
+      agentId,
+      model,
+      ...(effort !== null ? { effort } : {}),
+      maxConcurrent,
+    }
+  }
+  return {
+    enabled: o.enabled !== false,
+    syncFeatureUpdates: o.syncFeatureUpdates !== false,
+    autoPushBranches: o.autoPushBranches !== false,
+    hosts,
+  }
+}
+
 /** 持久化在 SettingsFile.bots 中的整机全局 Bot 配置。 */
 export interface BotGlobalSettings {
   /** 本机所有 Bot 合起来最多同时运行的工作会话数；null 表示无限制。 */
   maxConcurrent: number | null
   /** 普通会话中的智能体是否允许调用 handoff_to_bot。 */
   allowAgentHandoff: boolean
+  /** 多机负载均衡（A/B/C/D/E 设备智能体与模型池、跨机同功能同步）配置。 */
+  loadBalancing?: BotLoadBalancingSettings
 }
 
 export const DEFAULT_BOT_LIMITS: Readonly<BotLimits> = {
@@ -723,6 +806,7 @@ export function botHandoffTitle(title: string | null | undefined, text: string):
 export const DEFAULT_BOT_GLOBAL_SETTINGS: Readonly<BotGlobalSettings> = {
   maxConcurrent: null,
   allowAgentHandoff: true,
+  loadBalancing: { ...DEFAULT_BOT_LOAD_BALANCING, hosts: {} },
 }
 
 export const BOT_NAME_CHARS = 60
@@ -1454,6 +1538,81 @@ export interface BotRequestSource {
 }
 
 /** Single work dispatch / offline pending item recorded in the Home Host ledger. */
+/** 多机负载均衡批次中的单设备候选快照（展示在 Bot 审批弹窗上供用户勾选）。 */
+export interface BotFleetHostCandidate {
+  /** 设备 ID；本机为 `'local'`，远端为配对 `hostId`。 */
+  hostKey: string
+  hostId: string | null
+  hostName: string
+  platform: Platform
+  online: boolean
+  /** 该设备在设置中配置的负载均衡智能体（未配则为 Bot 默认）。 */
+  agentId: AgentId
+  /** 该设备在设置中配置的模型；null 表示跟随智能体默认。 */
+  model: string | null
+  /** 当前活跃工作会话数。 */
+  workingSessions: number
+  /** 该设备是否已有同源本地仓库，false 表示允许后将自动克隆到受管缓存池。 */
+  hasLocalRepo: boolean
+  /** 该设备是否默认勾选参与本次并行。 */
+  defaultSelected: boolean
+}
+
+/** 多机负载均衡批次中的单个子任务摘要。 */
+export interface BotFleetTaskPlan {
+  title: string
+  featureKey?: string
+  scopePaths?: string[]
+  /** 预分配的目标设备 key（用户改选设备池后会按负载重排）。 */
+  suggestedHostKey?: string
+}
+
+/** Bot 发起多机并行工作树任务时附着在 `bot_target_access` 卡片上的集群审批信息。 */
+export interface BotFleetApprovalData {
+  batchId: string
+  repoUrl: string
+  remoteKey: string
+  baseRef: string
+  featureKey?: string
+  candidates: BotFleetHostCandidate[]
+  tasks: BotFleetTaskPlan[]
+}
+
+/** 记录在 `BotRequest.fleet` 上的多机并行与同功能跨机同步元数据。 */
+export interface BotFleetRequestMeta {
+  batchId: string
+  featureKey?: string
+  repoUrl: string
+  remoteKey: string
+  baseRef: string
+  baseSha?: string | null
+  /** 该任务自动推送到远端的分支名（用于汇合与同功能节点同步）。 */
+  pushedBranch?: string | null
+  /** 最近一次推送到远端的 commit SHA。 */
+  pushedSha?: string | null
+  /** 已同步过的同功能兄弟任务 commit（peerRequestId -> sha）。 */
+  syncedPeers?: Record<string, string>
+}
+
+/** 单台设备准备同源 GitHub/Gitee 仓库后的返回结果。 */
+export interface BotPrepareFleetRepoResult {
+  repoPath: string
+  repoUrl: string
+  remoteKey: string
+  baseRef: string
+  baseSha: string | null
+  cloned: boolean
+  canPush: boolean
+}
+
+/** 单台设备推送或拉取多机并行工作树分支的返回结果。 */
+export interface BotSyncFleetBranchResult {
+  branch: string | null
+  sha: string | null
+  changed: boolean
+  summary?: string | null
+}
+
 export interface BotRequest {
   id: string
   botId: string
@@ -1497,6 +1656,8 @@ export interface BotRequest {
   serviceTier?: string | null
   worktree: boolean
   branch: string | null
+  /** 多机负载均衡工作树并行批次与同功能同步元数据。 */
+  fleet?: BotFleetRequestMeta
   /** Real session ID created on the target host once dispatched. */
   sessionId: string | null
   status: BotRequestStatus
@@ -1620,7 +1781,12 @@ export interface BotHostTarget {
   platform: Platform
   online: boolean
   self: boolean
-  projects: { path: string; name: string }[]
+  projects: {
+    path: string
+    name: string
+    gitRemoteUrl?: string | null
+    gitRemoteKey?: string | null
+  }[]
   /** Extra non-project folders authorized for the Bot on this computer (populated when filtered for a Bot). */
   extraFolders?: BotAuthorizedFolder[]
   agents: { id: AgentId; name: string; ready: boolean; mcp: boolean }[]
@@ -1874,6 +2040,26 @@ export type BotRemoteCall =
   | { kind: 'copy_work_session'; hostId: string; sessionId: string }
   | { kind: 'session_state'; hostId: string; sessionId: string }
   | { kind: 'move_bot'; hostId: string; bundle: BotMoveBundle }
+  | {
+      kind: 'prepare_fleet_repo'
+      hostId: string
+      repoUrl: string
+      remoteKey: string
+      baseRef?: string
+    }
+  | {
+      kind: 'sync_fleet_branch'
+      hostId: string
+      sessionId: string
+      mode: 'push' | 'fetch'
+      remoteBranch?: string
+      commitMessage?: string
+    }
+  | {
+      kind: 'config_sync_offer'
+      hostId: string
+      envelope: ConfigSyncEnvelope
+    }
   | ({ kind: 'work_delivery'; hostId: string; sessionId: string } & BotWorkDeliveryOp)
 
 /**
@@ -3519,6 +3705,37 @@ export function isBotLimits(value: unknown): value is BotLimits {
   )
 }
 
+export function isBotLoadBalancingSettings(value: unknown): value is BotLoadBalancingSettings {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const o = value as Record<string, unknown>
+  if (
+    typeof o.enabled !== 'boolean' ||
+    typeof o.syncFeatureUpdates !== 'boolean' ||
+    typeof o.autoPushBranches !== 'boolean'
+  ) {
+    return false
+  }
+  if (typeof o.hosts !== 'object' || o.hosts === null || Array.isArray(o.hosts)) return false
+  for (const entry of Object.values(o.hosts as Record<string, unknown>)) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return false
+    const h = entry as Record<string, unknown>
+    if (typeof h.enabled !== 'boolean') return false
+    if (h.agentId !== null && (typeof h.agentId !== 'string' || !h.agentId.trim())) return false
+    if (h.model !== null && (typeof h.model !== 'string' || !h.model.trim())) return false
+    if (h.effort !== undefined && h.effort !== null && typeof h.effort !== 'string') return false
+    if (
+      h.maxConcurrent !== null &&
+      (typeof h.maxConcurrent !== 'number' ||
+        !Number.isInteger(h.maxConcurrent) ||
+        h.maxConcurrent < BOT_GLOBAL_CONCURRENT_MIN ||
+        h.maxConcurrent > BOT_GLOBAL_CONCURRENT_MAX)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 export function isBotGlobalSettings(value: unknown): value is BotGlobalSettings {
   if (typeof value !== 'object' || value === null) return false
   const o = value as Record<string, unknown>
@@ -3528,7 +3745,8 @@ export function isBotGlobalSettings(value: unknown): value is BotGlobalSettings 
         Number.isInteger(o.maxConcurrent) &&
         o.maxConcurrent >= BOT_GLOBAL_CONCURRENT_MIN &&
         o.maxConcurrent <= BOT_GLOBAL_CONCURRENT_MAX)) &&
-    typeof o.allowAgentHandoff === 'boolean'
+    typeof o.allowAgentHandoff === 'boolean' &&
+    (o.loadBalancing === undefined || isBotLoadBalancingSettings(o.loadBalancing))
   )
 }
 

@@ -1885,6 +1885,16 @@ const ENTRIES = {
     access: 'change',
     ...flag('bots', 'allowAgentHandoff', (file) => file.bots.allowAgentHandoff),
   },
+  'agents.bots-load-balancing': {
+    section: 'agents',
+    row: 'bots-load-balancing',
+    group: 'agents.bots.group',
+    name: 'agents.bots.loadBalancing.name',
+    description: 'agents.bots.loadBalancing.description',
+    keywords: 'agents.bots.keywords',
+    part: 'host',
+    kind: 'list',
+  },
 
   // ---- Harnesses
   'harnesses.installed': {

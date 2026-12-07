@@ -549,7 +549,13 @@
     "askRow": "Allow {{what}} {{name}}",
     "askRead": "reading",
     "askWrite": "changing",
-    "askHost": "using"
+    "askHost": "using",
+    "wantsFleet": "run parallel worktrees across multiple devices",
+    "fleetTaskCount": "{{count}} parallel tasks",
+    "fleetLocalRepo": "Local repo · {{count}} active",
+    "fleetAutoClone": "Auto-clone pool · {{count}} active",
+    "fleetOffline": "Offline",
+    "fleetPickHint": "Select at least one online device for parallel execution."
   },
   "sshAccess": {
     "wantsExec": "run commands on a server",

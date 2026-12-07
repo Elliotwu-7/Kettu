@@ -68,12 +68,15 @@ import {
   detachRemoteBotSession,
   dispatchRemoteBotSession,
   listRemoteBotTargets,
+  prepareRemoteFleetRepo,
   readRemoteBotSessionState,
   readRemoteBotWorkRequests,
   remoteBotWorkDelivery,
   respondRemoteBotPermission,
   sendRemoteBotSession,
+  sendRemoteConfigSyncOffer,
   stopRemoteBotSession,
+  syncRemoteFleetBranch,
 } from './bot-remote-dispatch'
 import { handleHostBridgeCall } from './host-bridge'
 import { RemoteBrowser } from './browser/remote'
@@ -1377,6 +1380,24 @@ async function start(): Promise<void> {
       if (call.kind === 'move_bot') {
         await hostSessions.call(call.hostId, 'bots.moveIn', call.bundle)
         return { ok: true, data: null }
+      }
+      if (call.kind === 'prepare_fleet_repo') {
+        return await prepareRemoteFleetRepo({
+          call,
+          callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
+        })
+      }
+      if (call.kind === 'sync_fleet_branch') {
+        return await syncRemoteFleetBranch({
+          call,
+          callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
+        })
+      }
+      if (call.kind === 'config_sync_offer') {
+        return await sendRemoteConfigSyncOffer({
+          call,
+          callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
+        })
       }
       if (call.kind === 'session_state') {
         return await readRemoteBotSessionState({

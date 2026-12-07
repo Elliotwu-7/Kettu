@@ -97,6 +97,10 @@ function BotTargetAccessCard({
   // Without a named project, the user picks the whole computer or some of its projects.
   const [whole, setWhole] = useState(false)
   const [selectedPaths, setSelectedPaths] = useState<string[]>([])
+  const fleet = entry.fleet ?? null
+  const [selectedHosts, setSelectedHosts] = useState<string[]>(() =>
+    fleet ? fleet.candidates.filter((c) => c.defaultSelected).map((c) => c.hostKey) : [],
+  )
 
   useEffect(() => {
     revealWaiting(card.current)
@@ -121,10 +125,34 @@ function BotTargetAccessCard({
     )
   }
 
+  const toggleHost = (hostKey: string) => {
+    setHint(false)
+    setSelectedHosts((prev) =>
+      prev.includes(hostKey) ? prev.filter((k) => k !== hostKey) : [...prev, hostKey],
+    )
+  }
+
   const busy = answering !== null || away
 
   const submit = async (decision: BotTargetAccessDecision) => {
     if (busy) return
+    if (fleet) {
+      if (decision !== 'decline' && selectedHosts.length === 0) {
+        setHint(true)
+        return
+      }
+      const focused = !!card.current?.contains(document.activeElement)
+      const sent = await send(decision, () =>
+        host('sessions.answerBotTargetAccess', {
+          sessionId,
+          entryId: entry.id,
+          decision,
+          ...(decision === 'decline' ? {} : { level, selectedHostIds: selectedHosts }),
+        }),
+      )
+      if (sent && focused) emitAppEvent({ kind: 'focus-composer' })
+      return
+    }
     const projectMode: BotHostProjectMode =
       !requested && whole ? 'all_projects' : 'selected_projects'
     const projectPaths = requested ? [requested.path] : whole ? [] : selectedPaths
@@ -144,17 +172,23 @@ function BotTargetAccessCard({
     if (sent && focused) emitAppEvent({ kind: 'focus-composer' })
   }
 
-  const place = requested ? `${requested.name} · ${entry.hostName}` : entry.hostName
+  const place = fleet
+    ? `${fleet.remoteKey} · ${t('bots:targetAccess.fleetTaskCount', { count: fleet.tasks.length })} · ${fleet.baseRef}`
+    : requested
+      ? `${requested.name} · ${entry.hostName}`
+      : entry.hostName
   const levelWord = t(`bots:grants.levels.${level}`)
-  const action = !requested
-    ? t('bots:targetAccess.wantsHost')
-    : entry.requestedFolder
-      ? askedLevel === 'read'
-        ? t('bots:targetAccess.wantsReadFolder')
-        : t('bots:targetAccess.wantsWriteFolder')
-      : askedLevel === 'read'
-        ? t('bots:targetAccess.wantsRead')
-        : t('bots:targetAccess.wantsWrite')
+  const action = fleet
+    ? t('bots:targetAccess.wantsFleet')
+    : !requested
+      ? t('bots:targetAccess.wantsHost')
+      : entry.requestedFolder
+        ? askedLevel === 'read'
+          ? t('bots:targetAccess.wantsReadFolder')
+          : t('bots:targetAccess.wantsWriteFolder')
+        : askedLevel === 'read'
+          ? t('bots:targetAccess.wantsRead')
+          : t('bots:targetAccess.wantsWrite')
 
   return (
     <div ref={card} data-entry-id={entry.id} className={cn('min-w-0', className)}>
@@ -213,9 +247,36 @@ function BotTargetAccessCard({
           ),
         }}
       >
-        {(levels.length > 1 || !requested) && (
+        {(levels.length > 1 || !requested || fleet !== null) && (
           <div className="ks-bot-access__body">
-            {!requested && (
+            {fleet && (
+              <div className="ks-bot-access__picks">
+                {fleet.candidates.map((node) => {
+                  const checked = selectedHosts.includes(node.hostKey)
+                  const modelTag = node.model ? `${node.agentId} / ${node.model}` : node.agentId
+                  return (
+                    <label key={node.hostKey} className="ks-bot-access__pick">
+                      <Checkbox
+                        checked={checked}
+                        disabled={busy || !node.online}
+                        onCheckedChange={() => toggleHost(node.hostKey)}
+                      />
+                      <Icon icon={ComputerIcon} size={14} />
+                      <span>{node.hostName}</span>
+                      <small>
+                        {modelTag} ·{' '}
+                        {node.online
+                          ? node.hasLocalRepo
+                            ? t('bots:targetAccess.fleetLocalRepo', { count: node.workingSessions })
+                            : t('bots:targetAccess.fleetAutoClone', { count: node.workingSessions })
+                          : t('bots:targetAccess.fleetOffline')}
+                      </small>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
+            {!fleet && !requested && (
               <div className="ks-bot-access__picks">
                 <label className="ks-bot-access__pick">
                   <Checkbox
@@ -276,7 +337,11 @@ function BotTargetAccessCard({
                 />
               </div>
             )}
-            {hint && <p className="ks-bot-access__hint">{t('bots:targetAccess.pickHint')}</p>}
+            {hint && (
+              <p className="ks-bot-access__hint">
+                {fleet ? t('bots:targetAccess.fleetPickHint') : t('bots:targetAccess.pickHint')}
+              </p>
+            )}
           </div>
         )}
       </PermissionRequest>
@@ -294,8 +359,9 @@ function BotTargetAccessLine({ entry, className }: { entry: Entry; className?: s
   const outcome = entry.outcome!
 
   if (outcome.decision === 'allow_once' || outcome.decision === 'allow_permanent') {
-    const names =
-      outcome.projectMode === 'all_projects'
+    const names = entry.fleet
+      ? `${entry.fleet.remoteKey} (${t('targetAccess.fleetTaskCount', { count: entry.fleet.tasks.length })})`
+      : outcome.projectMode === 'all_projects'
         ? `${entry.hostName} · ${t('targetAccess.wholeComputer')}`
         : outcome.projectPaths
             .map((path) => {

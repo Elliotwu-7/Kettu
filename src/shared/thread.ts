@@ -20,6 +20,7 @@ import {
   type BotRequestStatus,
   type BotSessionRef,
   type BotSshGrantLevel,
+  type BotFleetApprovalData,
   type BotTargetAccessOutcome,
 } from './bots'
 import { parseBotDelivery, type BotDelivery } from './bot-delivery'
@@ -1775,6 +1776,8 @@ export interface BotTargetAccessEntry {
   reason: string
   /** Level the work asks for; the user may allow it or a lower one. Read-only when absent. */
   level?: BotGrantLevel
+  /** 存在时表示这是一张多机负载均衡并行授权卡（A/B/C/D/E 设备从同一 GitHub/Gitee 仓库并行工作树修改）。 */
+  fleet?: BotFleetApprovalData
   expiresAt: number
   outcome: BotTargetAccessOutcome | null
   device?: FromDevice

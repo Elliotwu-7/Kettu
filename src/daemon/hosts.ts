@@ -82,6 +82,9 @@ import {
   detachRemoteBotSession,
   dispatchRemoteBotSession,
   listRemoteBotTargets,
+  prepareRemoteFleetRepo,
+  sendRemoteConfigSyncOffer,
+  syncRemoteFleetBranch,
 } from '../main/bot-remote-dispatch'
 import { handleHostBridgeCall } from '../main/host-bridge'
 import { t } from '../main/i18n'
@@ -1540,6 +1543,24 @@ export class Hosts {
           ok: true,
           data: lastAgent && lastAgent.kind === 'agent' ? lastAgent.markdown : null,
         }
+      }
+      if (call.kind === 'prepare_fleet_repo') {
+        return await prepareRemoteFleetRepo({
+          call,
+          callHost: (hostId, method, payload) => this.hostPool.call(hostId, method, payload),
+        })
+      }
+      if (call.kind === 'sync_fleet_branch') {
+        return await syncRemoteFleetBranch({
+          call,
+          callHost: (hostId, method, payload) => this.hostPool.call(hostId, method, payload),
+        })
+      }
+      if (call.kind === 'config_sync_offer') {
+        return await sendRemoteConfigSyncOffer({
+          call,
+          callHost: (hostId, method, payload) => this.hostPool.call(hostId, method, payload),
+        })
       }
       return { ok: false, code: 'failed', message: 'Unknown remote Bot call' }
     } catch (error) {

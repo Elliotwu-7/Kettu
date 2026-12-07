@@ -69,6 +69,7 @@ import {
   normalizeBotChannels,
   normalizeBotCreatedBy,
   normalizeBotLimits,
+  normalizeBotLoadBalancing,
   normalizeBotNotify,
   normalizeBotCollab,
   isDefaultBotCollab,
@@ -99,6 +100,7 @@ import {
   type BotCheckFolderResult,
   type BotCreatedBy,
   type BotDraft,
+  type BotFleetRequestMeta,
   type BotFolderAccess,
   type BotGrant,
   type BotGrantAsk,
@@ -109,6 +111,7 @@ import {
   type BotMoveBundle,
   type BotMoveFile,
   type BotPairingCode,
+  type BotPrepareFleetRepoResult,
   type BotProposerInfo,
   type BotRemoteAnswer,
   type BotRemoteCall,
@@ -116,6 +119,7 @@ import {
   type BotRequest,
   type BotMemoryProposal,
   type BotSpaceList,
+  type BotSyncFleetBranchResult,
   type BotWorkspaceEntry,
   type BotRequestSource,
   type BotRequestStatus,
@@ -161,6 +165,17 @@ import {
   type BotEntry,
   type BotGrantTarget,
 } from '@shared/bot-grants'
+import {
+  assignFleetTasks,
+  buildFleetCandidates,
+  fleetBranchName,
+  fleetHostKey,
+  normalizeGitRemoteKey,
+  prepareLocalFleetRepo,
+  readProjectGitRemote,
+  syncLocalFleetBranch,
+  type FleetTaskInput,
+} from './fleet'
 import {
   botDeliveryMerged,
   botDeliveryStuck,
@@ -375,6 +390,8 @@ export interface BotSessionBridge {
   setBotChatLevel?(sessionId: string, level: BotGrantLevel): Promise<void>
   /** A session's title, null when it is gone. */
   sessionTitle?(sessionId: string): string | null
+  /** A session's effective working directory (worktree path if active, else projectPath). */
+  sessionWorkDir?(sessionId: string): string | null
   /** 同步重命名本地会话标题。 */
   renameSession?(sessionId: string, title: string | null): void
   /** Creates a local Bot work session (optionally in a git worktree). */
@@ -667,6 +684,8 @@ export interface DispatchParams {
   /** Level the user allowed for this one target from a "Just this once" card. */
   once?: BotGrantLevel
   worktree?: boolean
+  /** 多机负载均衡工作树批次与同功能同步元数据。 */
+  fleet?: BotFleetRequestMeta
   dedupKey?: string | null
   source?: BotRequestSource
   /** Runs in the Bot's own folder on its home computer instead of a granted target. */
@@ -718,6 +737,7 @@ export type BotTargetAccessCardDraft = Pick<
   | 'existingProjects'
   | 'reason'
   | 'level'
+  | 'fleet'
 >
 
 type MainTurnSlot = BotMainTurnSlot
@@ -4509,16 +4529,26 @@ export class BotManager {
       : [...this.requests.values()].filter(
           (r) => r.targetHostId === null && BOT_WORKING_STATUSES.has(r.status),
         ).length
+    const localProjects = await Promise.all(
+      this.deps
+        .projects()
+        .filter((p) => !p.missing)
+        .map(async (p) => {
+          const remote = await readProjectGitRemote(p.path).catch(() => null)
+          return {
+            path: p.path,
+            name: p.name,
+            ...(remote ? { gitRemoteUrl: remote.url, gitRemoteKey: remote.key } : {}),
+          }
+        }),
+    )
     const selfTarget: BotHostTarget = {
       hostId: null,
       name: this.deps.hostName().trim() || os.hostname(),
       platform: this.deps.platform,
       online: true,
       self: true,
-      projects: this.deps
-        .projects()
-        .filter((p) => !p.missing)
-        .map((p) => ({ path: p.path, name: p.name })),
+      projects: localProjects,
       agents: this.deps
         .agents()
         .filter((a) => !a.disabled && !a.uninstalled)
@@ -6709,7 +6739,8 @@ export class BotManager {
       ...(params.once ? { once: true as const } : {}),
       ...(requestedMode ? { requestedMode } : {}),
       ...(requestedServiceTier ? { serviceTier: requestedServiceTier } : {}),
-      worktree: botWorktreeForLevel(level, { extraFolder: isExtraFolder }),
+      worktree: params.worktree === true || botWorktreeForLevel(level, { extraFolder: isExtraFolder }),
+      ...(params.fleet ? { fleet: params.fleet } : {}),
       ...(writesInPlace ? { inPlace: true as const } : {}),
       branch: null,
       sessionId: null,
@@ -6759,7 +6790,7 @@ export class BotManager {
     }
 
     // Concurrency limits: queue if either per-Bot or host-wide slot is full.
-    if (!this.hasConcurrencySlot(titledBot)) {
+    if (!this.hasConcurrencySlot(titledBot, targetHostId)) {
       this.markQueued(request)
       await this.persistRequests()
       if (linkedHandoff) {
@@ -7337,21 +7368,35 @@ export class BotManager {
     return request
   }
 
-  private hasConcurrencySlot(bot: Bot): boolean {
+  private hasConcurrencySlot(bot: Bot, targetHostId?: string | null): boolean {
+    const lb = normalizeBotLoadBalancing(this.globalSettings().loadBalancing)
+    const hostKey = targetHostId !== undefined ? fleetHostKey(targetHostId) : null
+    const hostCap = hostKey ? (lb.hosts[hostKey]?.maxConcurrent ?? null) : null
     const botLimit = bot.limits.maxConcurrent
     const globalLimit = this.globalSettings().maxConcurrent
-    if (botLimit === null && globalLimit === null) return true
+    if (botLimit === null && globalLimit === null && hostCap === null) return true
     let botRunning = 0
     let globalRunning = 0
+    let hostRunning = 0
     for (const r of this.requests.values()) {
       if (holdsBotSlot(r)) {
         globalRunning++
         if (r.botId === bot.id) botRunning++
+        if (hostKey !== null && fleetHostKey(r.targetHostId) === hostKey) hostRunning++
       }
     }
+    if (hostCap !== null && hostRunning >= hostCap) return false
+    // When dispatching across multiple hosts in load-balancing mode, per-host capacity governs
+    // horizontal fan-out so A/B/C/D/E can run concurrently without hitting a single-host cap.
+    const multiHostConfigured =
+      lb.enabled && targetHostId !== undefined && Object.keys(lb.hosts).length > 0
+    const effectiveGlobal =
+      multiHostConfigured && globalLimit !== null
+        ? Math.max(globalLimit, globalLimit * Math.max(1, Object.keys(lb.hosts).length))
+        : globalLimit
     return (
       (botLimit === null || botRunning < botLimit) &&
-      (globalLimit === null || globalRunning < globalLimit)
+      (effectiveGlobal === null || globalRunning < effectiveGlobal)
     )
   }
 
@@ -11050,6 +11095,18 @@ export class BotManager {
     request: BotRequest,
     prevStatus: BotRequest['status'],
   ): Promise<void> {
+    if (
+      request.status === 'delivered' &&
+      prevStatus !== 'delivered' &&
+      request.fleet
+    ) {
+      await this.onFleetTaskDelivered(request).catch((error: unknown) => {
+        this.deps.log(
+          'warn',
+          `Fleet post-delivery sync failed for request ${request.id}: ${String(error)}`,
+        )
+      })
+    }
     this.recordBotWork(bot.id, request.endedAt ?? this.now())
     await this.persistRequests()
     this.syncMainDispatchCard(bot, request)
@@ -11544,8 +11601,9 @@ export class BotManager {
       .sort((a, b) => a.createdAt - b.createdAt)
 
     const bot = this.bots.get(botId)
+    const chatDeliveries: Promise<void>[] = []
     if (bot && !bot.paused) {
-      // Work a chat other than the main one handed out reports back to that chat.
+      // Work a chat other than the main one handed out reports back to that chat in parallel.
       const byChat = new Map<string, BotRequest[]>()
       for (let i = items.length - 1; i >= 0; i--) {
         const item = items[i]!
@@ -11555,11 +11613,11 @@ export class BotManager {
         byChat.set(chatSessionId, [item, ...(byChat.get(chatSessionId) ?? [])])
       }
       for (const [chatSessionId, chatItems] of byChat) {
-        if (this.disposed) return
-        await this.reportToChat(bot, chatSessionId, chatItems)
+        chatDeliveries.push(this.reportToChat(bot, chatSessionId, chatItems))
       }
     }
     if (items.length === 0) {
+      if (chatDeliveries.length > 0) await Promise.allSettled(chatDeliveries)
       if (bot?.mainSessionId) this.deps.sessions.refreshRelease?.(bot.mainSessionId)
       for (const handoff of readyHandoffs) {
         await this.settleHandoffFromRequests(handoff)
@@ -11568,6 +11626,7 @@ export class BotManager {
     }
 
     if (!bot || !bot.mainSessionId || bot.paused) {
+      if (chatDeliveries.length > 0) await Promise.allSettled(chatDeliveries)
       if (bot?.mainSessionId) this.deps.sessions.refreshRelease?.(bot.mainSessionId)
       for (const handoff of readyHandoffs) {
         await this.settleHandoffFromRequests(handoff)
@@ -11577,6 +11636,7 @@ export class BotManager {
 
     const rounds = this.unattendedRounds.get(botId) ?? 0
     if (bot.limits.maxUnattendedRounds !== null && rounds >= bot.limits.maxUnattendedRounds) {
+      if (chatDeliveries.length > 0) await Promise.allSettled(chatDeliveries)
       this.deps.log(
         'warn',
         `Bot ${bot.id} reached unattended report limit (${bot.limits.maxUnattendedRounds}); waiting for user input.`,
@@ -11627,16 +11687,20 @@ export class BotManager {
       })
       this.mainTurnArmed.add(bot.id)
       try {
-        await this.deps.sessions.sendMessage(
-          bot.mainSessionId,
-          [{ type: 'text', text: reportText }],
-          { kettu: true, from: reportFrom },
-        )
-      } catch (error: unknown) {
-        if (this.disposed) return
-        this.deps.log('warn', `Failed to deliver report to bot ${bot.id}: ${String(error)}`)
-        this.removeHandoffFromMainQueue(bot.id, exclusiveHandoff.id)
-        await this.settleHandoffFromRequests(exclusiveHandoff)
+        await Promise.allSettled([
+          ...chatDeliveries,
+          this.deps.sessions
+            .sendMessage(bot.mainSessionId, [{ type: 'text', text: reportText }], {
+              kettu: true,
+              from: reportFrom,
+            })
+            .catch(async (error: unknown) => {
+              if (this.disposed) return
+              this.deps.log('warn', `Failed to deliver report to bot ${bot.id}: ${String(error)}`)
+              this.removeHandoffFromMainQueue(bot.id, exclusiveHandoff.id)
+              await this.settleHandoffFromRequests(exclusiveHandoff)
+            }),
+        ])
       } finally {
         this.deps.sessions.refreshRelease?.(bot.mainSessionId)
       }
@@ -11653,14 +11717,17 @@ export class BotManager {
     if (this.disposed) return
     this.enqueueMainTurn(bot.id, bot.mainSessionId, { kind: 'other' })
     this.mainTurnArmed.add(bot.id)
-    await this.deps.sessions
-      .sendMessage(bot.mainSessionId, [{ type: 'text', text: reportText }], {
-        kettu: true,
-        from: reportFrom,
-      })
-      .catch((error: unknown) => {
-        this.deps.log('warn', `Failed to deliver report to bot ${bot.id}: ${String(error)}`)
-      })
+    await Promise.allSettled([
+      ...chatDeliveries,
+      this.deps.sessions
+        .sendMessage(bot.mainSessionId, [{ type: 'text', text: reportText }], {
+          kettu: true,
+          from: reportFrom,
+        })
+        .catch((error: unknown) => {
+          this.deps.log('warn', `Failed to deliver report to bot ${bot.id}: ${String(error)}`)
+        }),
+    ])
     this.deps.sessions.refreshRelease?.(bot.mainSessionId)
   }
 
@@ -12520,6 +12587,524 @@ export class BotManager {
     }
     if (dirty) {
       await this.persistHandoffs()
+    }
+  }
+
+  // ---- Multi-device Fleet Load Balancing & Cross-Device Feature Sync ----
+
+  /** Prepares (finds or clones + fetches) a shared GitHub/Gitee repository on a local or paired host. */
+  async prepareFleetRepoOnHost(params: {
+    hostId: string | null
+    repoUrl: string
+    remoteKey: string
+    baseRef?: string
+  }): Promise<BotPrepareFleetRepoResult> {
+    if (params.hostId === null) {
+      return prepareLocalFleetRepo({
+        repoUrl: params.repoUrl,
+        remoteKey: params.remoteKey,
+        baseRef: params.baseRef,
+        projects: this.deps.projects().filter((p) => !p.missing),
+        homeDir: this.deps.homeDir ?? os.homedir(),
+      })
+    }
+    const res = await this.callRemote({
+      kind: 'prepare_fleet_repo',
+      hostId: params.hostId,
+      repoUrl: params.repoUrl,
+      remoteKey: params.remoteKey,
+      ...(params.baseRef ? { baseRef: params.baseRef } : {}),
+    })
+    if (!res.ok) throw new HostError('conflict', res.message)
+    return res.data as BotPrepareFleetRepoResult
+  }
+
+  /** Pushes a fleet worktree branch or fetches a peer device's branch on a local or paired host. */
+  async syncFleetBranchOnHost(params: {
+    hostId: string | null
+    sessionId: string
+    mode: 'push' | 'fetch'
+    remoteBranch?: string
+    commitMessage?: string
+  }): Promise<BotSyncFleetBranchResult> {
+    if (params.hostId === null) {
+      const workDir = this.deps.sessions.sessionWorkDir?.(params.sessionId)
+      if (!workDir) {
+        throw notFound(`Work directory for session ${params.sessionId} is unavailable.`)
+      }
+      return syncLocalFleetBranch({
+        workDir,
+        mode: params.mode,
+        remoteBranch: params.remoteBranch,
+        commitMessage: params.commitMessage,
+      })
+    }
+    const res = await this.callRemote({
+      kind: 'sync_fleet_branch',
+      hostId: params.hostId,
+      sessionId: params.sessionId,
+      mode: params.mode,
+      ...(params.remoteBranch ? { remoteBranch: params.remoteBranch } : {}),
+      ...(params.commitMessage ? { commitMessage: params.commitMessage } : {}),
+    })
+    if (!res.ok) throw new HostError('conflict', res.message)
+    return res.data as BotSyncFleetBranchResult
+  }
+
+  /**
+   * Builds the interactive multi-device Fleet Approval Card for `dispatch_fleet`.
+   * Resolves the GitHub/Gitee repository URL, inspects online devices A/B/C/D/E with their
+   * configured load-balancing Agent & Model, and returns a single card for user confirmation.
+   */
+  async inspectFleetDispatch(params: {
+    botId: string
+    sessionId: string
+    repoUrl?: string
+    projectPath?: string
+    baseRef?: string
+    featureKey?: string
+    reason: string
+    level: BotGrantLevel
+    tasks: FleetTaskInput[]
+    preferredHostKeys?: string[]
+  }): Promise<
+    | { kind: 'denied'; reason: string }
+    | {
+        kind: 'ask'
+        batchId: string
+        repoUrl: string
+        remoteKey: string
+        baseRef: string
+        card: BotTargetAccessCardDraft
+      }
+  > {
+    await this.load()
+    const bot = this.bots.get(params.botId)
+    if (!bot) return { kind: 'denied', reason: `Bot ${params.botId} not found.` }
+    if (bot.paused) return { kind: 'denied', reason: `Bot "${bot.name}" is paused.` }
+    const lb = normalizeBotLoadBalancing(this.globalSettings().loadBalancing)
+    if (!lb.enabled) {
+      return {
+        kind: 'denied',
+        reason: 'Multi-device Bot load balancing is disabled in Settings > Agents > Bots.',
+      }
+    }
+
+    let repoUrl = params.repoUrl?.trim() || ''
+    let remoteKey = normalizeGitRemoteKey(repoUrl)
+    if (!remoteKey && params.projectPath?.trim()) {
+      const detected = await readProjectGitRemote(params.projectPath.trim())
+      if (detected) {
+        repoUrl = detected.url
+        remoteKey = detected.key
+      }
+    }
+    if (!remoteKey || !repoUrl) {
+      return {
+        kind: 'denied',
+        reason:
+          'dispatch_fleet requires a valid GitHub/Gitee repository URL (or a local projectPath with an origin Git remote).',
+      }
+    }
+
+    const targets = await this.discoverAllTargets()
+    const candidates = buildFleetCandidates({
+      targets,
+      lbSettings: lb,
+      remoteKey,
+      defaultAgentId: bot.agentId,
+      defaultModel: bot.model,
+      preferredHostKeys: params.preferredHostKeys,
+    })
+    const onlineCandidates = candidates.filter((c) => c.online)
+    if (onlineCandidates.length === 0) {
+      return { kind: 'denied', reason: 'No online devices are available for fleet dispatch.' }
+    }
+
+    const batchId = `fleet_${randomUUID().slice(0, 12)}`
+    const baseRef = params.baseRef?.trim() || 'main'
+    const previewAssignments = assignFleetTasks({
+      targets,
+      approvedHostKeys: new Set(
+        (onlineCandidates.some((c) => c.defaultSelected)
+          ? onlineCandidates.filter((c) => c.defaultSelected)
+          : onlineCandidates
+        ).map((c) => c.hostKey),
+      ),
+      lbSettings: lb,
+      remoteKey,
+      tasks: params.tasks,
+      defaultAgentId: bot.agentId,
+      defaultModel: bot.model,
+      defaultEffort: bot.effort ?? null,
+      globalMaxConcurrent: this.globalSettings().maxConcurrent,
+    })
+
+    const primaryHost = targets[0]!
+    const card: BotTargetAccessCardDraft = {
+      botId: bot.id,
+      botName: bot.name,
+      botHandle: bot.handle,
+      hostId: primaryHost.hostId,
+      hostName: primaryHost.name,
+      platform: primaryHost.platform,
+      online: true,
+      alreadyAuthorizedHost: false,
+      requestedProjectPath: repoUrl,
+      requestedProjectName: remoteKey,
+      availableProjects: [],
+      existingProjects: [],
+      reason: params.reason,
+      level: params.level,
+      fleet: {
+        batchId,
+        repoUrl,
+        remoteKey,
+        baseRef,
+        ...(params.featureKey?.trim() ? { featureKey: params.featureKey.trim() } : {}),
+        candidates,
+        tasks: params.tasks.map((task, idx) => ({
+          title: task.title,
+          ...(task.featureKey ? { featureKey: task.featureKey } : {}),
+          ...(task.scopePaths?.length ? { scopePaths: task.scopePaths } : {}),
+          suggestedHostKey: previewAssignments[idx]?.hostKey,
+        })),
+      },
+    }
+    return { kind: 'ask', batchId, repoUrl, remoteKey, baseRef, card }
+  }
+
+  /**
+   * Executes an approved multi-device fleet batch:
+   * 1. Prepares (reuses or clones + fetches) the shared GitHub/Gitee repo across approved devices in parallel.
+   * 2. Grants scoped access to each device's repo path at the approved level.
+   * 3. Assigns tasks by live load & each device's configured Agent/Model, then dispatches all worktrees in parallel.
+   */
+  async executeFleetDispatch(params: {
+    botId: string
+    sessionId: string
+    batchId: string
+    repoUrl: string
+    remoteKey: string
+    baseRef: string
+    featureKey?: string
+    decision: 'allow_once' | 'allow_permanent'
+    level: BotGrantLevel
+    selectedHostKeys: readonly string[]
+    tasks: FleetTaskInput[]
+  }): Promise<{
+    batchId: string
+    dispatched: BotRequest[]
+    failures: { hostKey?: string; taskTitle?: string; error: string }[]
+  }> {
+    await this.load()
+    const bot = this.bots.get(params.botId)
+    if (!bot) throw notFound(`Bot ${params.botId} not found`)
+    const lb = normalizeBotLoadBalancing(this.globalSettings().loadBalancing)
+    const targets = await this.discoverAllTargets()
+    const selectedSet = new Set(params.selectedHostKeys)
+    const selectedTargets = targets.filter((t) => t.online && selectedSet.has(fleetHostKey(t.hostId)))
+    if (selectedTargets.length === 0) {
+      throw new HostError('conflict', 'None of the selected fleet devices are currently online.')
+    }
+
+    // Step 1: Prepare repos across all approved hosts in parallel.
+    const preparedByHost = new Map<string, BotPrepareFleetRepoResult>()
+    const failures: { hostKey?: string; taskTitle?: string; error: string }[] = []
+    await Promise.all(
+      selectedTargets.map(async (target) => {
+        const hostKey = fleetHostKey(target.hostId)
+        try {
+          const prep = await this.prepareFleetRepoOnHost({
+            hostId: target.hostId,
+            repoUrl: params.repoUrl,
+            remoteKey: params.remoteKey,
+            baseRef: params.baseRef,
+          })
+          preparedByHost.set(hostKey, prep)
+        } catch (error) {
+          failures.push({
+            hostKey,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }),
+    )
+
+    if (preparedByHost.size === 0) {
+      throw new HostError(
+        'conflict',
+        `Failed to prepare repository on all selected devices: ${failures.map((f) => `${f.hostKey}: ${f.error}`).join('; ')}`,
+      )
+    }
+
+    // Step 2: Grant access to each prepared host's repository path so worktree dispatch passes guards.
+    await Promise.all(
+      [...preparedByHost.entries()].map(async ([hostKey, prep]) => {
+        const target = selectedTargets.find((t) => fleetHostKey(t.hostId) === hostKey)
+        if (!target) return
+        const isRegistered = target.projects.some(
+          (p) => normalizeBotProjectPath(p.path, target.platform) === normalizeBotProjectPath(prep.repoPath, target.platform),
+        )
+        await this.applyTargetAccessGrant({
+          botId: bot.id,
+          sessionId: params.sessionId,
+          hostId: target.hostId,
+          decision: params.decision,
+          projectMode: 'selected_projects',
+          projectPaths: [prep.repoPath],
+          level: params.level,
+          ...(!isRegistered
+            ? { folder: { path: prep.repoPath, name: botProjectBasename(prep.repoPath, target.platform) } }
+            : {}),
+        })
+      }),
+    )
+
+    // Step 3: Load-balance tasks across ready prepared hosts with each host's configured Agent & Model.
+    const assignments = assignFleetTasks({
+      targets: selectedTargets,
+      approvedHostKeys: new Set(preparedByHost.keys()),
+      lbSettings: lb,
+      remoteKey: params.remoteKey,
+      tasks: params.tasks,
+      defaultAgentId: bot.agentId,
+      defaultModel: bot.model,
+      defaultEffort: bot.effort ?? null,
+      globalMaxConcurrent: this.globalSettings().maxConcurrent,
+    })
+
+    // Step 4: Dispatch all worktree sessions in parallel across A/B/C/D/E.
+    const dispatched: BotRequest[] = []
+    await Promise.all(
+      assignments.map(async (item, index) => {
+        const prep = preparedByHost.get(item.hostKey)!
+        const branch = fleetBranchName(params.batchId, item.task.title, item.hostName, index)
+        const featureKey = item.task.featureKey?.trim() || params.featureKey?.trim()
+        const scopeHint =
+          item.task.scopePaths && item.task.scopePaths.length > 0
+            ? `\n- Suggested scope paths: ${item.task.scopePaths.join(', ')}`
+            : ''
+        const syncHint = lb.syncFeatureUpdates
+          ? `\n- Feature sync is enabled (batch ${params.batchId}${featureKey ? `, feature "${featureKey}"` : ''}): call \`sync_fleet_progress\` after key milestones to push branch \`${branch}\` and notify sibling devices immediately.`
+          : ''
+        const fleetPrompt = [
+          item.task.prompt.trim(),
+          '',
+          '[Kettu Multi-Device Fleet Context]',
+          `- Repository: ${params.repoUrl} (base: ${prep.baseRef}${prep.baseSha ? ` @ ${prep.baseSha.slice(0, 8)}` : ''})`,
+          `- Assigned node: ${item.hostName} (${item.agentId}${item.model ? ` / ${item.model}` : ''})`,
+          `- Target push branch: ${branch} (work strictly in your isolated git worktree; commit your changes cleanly before finishing).${scopeHint}${syncHint}`,
+        ].join('\n')
+
+        try {
+          const req = await this.dispatch({
+            botId: bot.id,
+            targetHostId: item.hostId,
+            projectPath: prep.repoPath,
+            title: item.task.title,
+            prompt: fleetPrompt,
+            agentId: item.agentId,
+            model: item.model,
+            ...(item.effort !== null ? { effort: item.effort } : {}),
+            level: params.level,
+            ...(params.decision === 'allow_once' ? { once: params.level } : {}),
+            worktree: true,
+            source: { kind: 'main', sessionId: params.sessionId, hostId: null },
+            fleet: {
+              batchId: params.batchId,
+              ...(featureKey ? { featureKey } : {}),
+              repoUrl: params.repoUrl,
+              remoteKey: params.remoteKey,
+              baseRef: prep.baseRef,
+              baseSha: prep.baseSha,
+              pushedBranch: branch,
+            },
+          })
+          dispatched.push(req)
+        } catch (error) {
+          failures.push({
+            hostKey: item.hostKey,
+            taskTitle: item.task.title,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }),
+    )
+
+    return { batchId: params.batchId, dispatched, failures }
+  }
+
+  /**
+   * Pushes a fleet work session's current branch to `origin` and synchronizes it in parallel
+   * (git fetch + non-blocking inter-session notification) to sibling devices working on the same
+   * feature/batch.
+   */
+  async syncFleetFeatureUpdate(params: {
+    workSessionId: string
+    commitMessage?: string
+    note?: string
+  }): Promise<{
+    branch: string | null
+    sha: string | null
+    notifiedPeers: { requestId: string; hostName: string; title: string; fetched: boolean }[]
+  }> {
+    await this.load()
+    const sourceReq = [...this.requests.values()].find(
+      (r) => r.sessionId === params.workSessionId && r.fleet !== undefined,
+    )
+    if (!sourceReq || !sourceReq.fleet || !sourceReq.sessionId) {
+      throw notFound(`Session ${params.workSessionId} is not part of an active fleet batch.`)
+    }
+    const targetBranch =
+      sourceReq.fleet.pushedBranch ||
+      fleetBranchName(sourceReq.fleet.batchId, sourceReq.title, sourceReq.targetHostName, 0)
+    const pushed = await this.syncFleetBranchOnHost({
+      hostId: sourceReq.targetHostId,
+      sessionId: sourceReq.sessionId,
+      mode: 'push',
+      remoteBranch: targetBranch,
+      commitMessage: params.commitMessage?.trim() || `fleet(${sourceReq.targetHostName}): ${sourceReq.title}`,
+    })
+    sourceReq.fleet = {
+      ...sourceReq.fleet,
+      pushedBranch: pushed.branch ?? targetBranch,
+      pushedSha: pushed.sha ?? sourceReq.fleet.pushedSha ?? null,
+    }
+    sourceReq.updatedAt = this.now()
+    await this.persistRequests()
+    this.emitRequest(sourceReq)
+
+    const notifiedPeers = await this.broadcastFleetSyncToPeers(sourceReq, {
+      branch: sourceReq.fleet.pushedBranch!,
+      sha: pushed.sha,
+      summary: params.note?.trim() || pushed.summary || sourceReq.summary,
+    })
+    return { branch: sourceReq.fleet.pushedBranch ?? null, sha: pushed.sha, notifiedPeers }
+  }
+
+  private async broadcastFleetSyncToPeers(
+    sourceReq: BotRequest,
+    update: { branch: string; sha: string | null; summary?: string | null },
+  ): Promise<{ requestId: string; hostName: string; title: string; fetched: boolean }[]> {
+    const fleet = sourceReq.fleet
+    if (!fleet) return []
+    const peers = [...this.requests.values()].filter((r) => {
+      if (r.id === sourceReq.id || !r.fleet || !r.sessionId) return false
+      if (r.fleet.batchId !== fleet.batchId) return false
+      if (!BOT_WORKING_STATUSES.has(r.status)) return false
+      // If both tasks carry an explicit featureKey, only sync across matching feature peers.
+      if (fleet.featureKey && r.fleet.featureKey && fleet.featureKey !== r.fleet.featureKey) {
+        return false
+      }
+      if (update.sha && r.fleet.syncedPeers?.[sourceReq.id] === update.sha) return false
+      return true
+    })
+    if (peers.length === 0) return []
+
+    const shortSha = update.sha ? update.sha.slice(0, 8) : 'latest'
+    const message = [
+      `[Fleet Feature Sync — ${sourceReq.targetHostName} 更新了 "${sourceReq.title}"]`,
+      `- 远端分支: origin/${update.branch} (${shortSha})`,
+      ...(update.summary ? [`- 变更说明: ${update.summary.slice(0, 800)}`] : []),
+      `- 已为你自动执行 \`git fetch origin ${update.branch}\`。如涉及同一功能接口或文件，请先参考/对齐 \`origin/${update.branch}\` 的改动再继续修改，避免后续合并冲突。`,
+    ].join('\n')
+
+    const results: { requestId: string; hostName: string; title: string; fetched: boolean }[] = []
+    await Promise.allSettled(
+      peers.map(async (peer) => {
+        let fetched = false
+        try {
+          await this.syncFleetBranchOnHost({
+            hostId: peer.targetHostId,
+            sessionId: peer.sessionId!,
+            mode: 'fetch',
+            remoteBranch: update.branch,
+          })
+          fetched = true
+        } catch (error) {
+          this.deps.log(
+            'warn',
+            `Fleet peer fetch failed for ${peer.id} (${peer.targetHostName}): ${String(error)}`,
+          )
+        }
+        const from: FromSession = {
+          sessionId: sourceReq.sessionId ?? sourceReq.id,
+          title: `Fleet sync · ${sourceReq.title}`,
+          ...(sourceReq.targetHostId
+            ? { hostId: sourceReq.targetHostId, hostName: sourceReq.targetHostName }
+            : {}),
+        }
+        try {
+          if (peer.targetHostId === null) {
+            if (this.deps.sessions.deliverReport) {
+              await this.deps.sessions.deliverReport(peer.sessionId!, message, from)
+            } else {
+              await this.deps.sessions.sendMessage(peer.sessionId!, [{ type: 'text', text: message }], {
+                kettu: true,
+                from,
+              })
+            }
+          } else {
+            await this.callRemote({
+              kind: 'send_session',
+              hostId: peer.targetHostId,
+              sessionId: peer.sessionId!,
+              text: message,
+              from,
+            })
+          }
+          if (update.sha && peer.fleet) {
+            peer.fleet = {
+              ...peer.fleet,
+              syncedPeers: { ...(peer.fleet.syncedPeers ?? {}), [sourceReq.id]: update.sha },
+            }
+          }
+          results.push({
+            requestId: peer.id,
+            hostName: peer.targetHostName,
+            title: peer.title,
+            fetched,
+          })
+        } catch (error) {
+          this.deps.log(
+            'warn',
+            `Fleet peer sync notify failed for ${peer.id} (${peer.targetHostName}): ${String(error)}`,
+          )
+        }
+      }),
+    )
+    if (results.length > 0) await this.persistRequests()
+    return results
+  }
+
+  private async onFleetTaskDelivered(request: BotRequest): Promise<void> {
+    if (!request.fleet || !request.sessionId) return
+    const lb = normalizeBotLoadBalancing(this.globalSettings().loadBalancing)
+    if (!lb.autoPushBranches) return
+    const targetBranch =
+      request.fleet.pushedBranch ||
+      fleetBranchName(request.fleet.batchId, request.title, request.targetHostName, 0)
+    const pushed = await this.syncFleetBranchOnHost({
+      hostId: request.targetHostId,
+      sessionId: request.sessionId,
+      mode: 'push',
+      remoteBranch: targetBranch,
+      commitMessage: `fleet(${request.targetHostName}): ${request.title}`,
+    })
+    request.fleet = {
+      ...request.fleet,
+      pushedBranch: pushed.branch ?? targetBranch,
+      pushedSha: pushed.sha ?? request.fleet.pushedSha ?? null,
+    }
+    const branchNote = `[Fleet branch pushed: origin/${request.fleet.pushedBranch}${pushed.sha ? ` @ ${pushed.sha.slice(0, 8)}` : ''}]`
+    request.summary = request.summary ? `${request.summary}\n\n${branchNote}` : branchNote
+    if (lb.syncFeatureUpdates && request.fleet.pushedBranch) {
+      await this.broadcastFleetSyncToPeers(request, {
+        branch: request.fleet.pushedBranch,
+        sha: pushed.sha,
+        summary: pushed.summary || request.summary,
+      })
     }
   }
 }

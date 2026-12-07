@@ -1792,6 +1792,35 @@
       "allowHandoff": {
         "name": "智能体能把活交接给 Bot",
         "description": "允许普通会话里的智能体调用 handoff_to_bot 把任务委派给你的 Bot。"
+      },
+      "loadBalancing": {
+        "name": "多机负载均衡（工作树并行）",
+        "description": "提前为每台设备配置负载均衡模式下调用的智能体与模型，Bot 弹窗获批后可从同一 GitHub/Gitee 仓库并行修改并同步进度。",
+        "syncFeatureUpdates": "同功能跨设备自动同步分支改动",
+        "autoPushBranches": "任务完成后自动推送工作树分支",
+        "noTargets": "暂未发现可用设备，请先配对设备或刷新列表。",
+        "thisDevice": "本机",
+        "onlineLoad": "在线 · {{count}} 进行中",
+        "offline": "离线",
+        "followBot": "跟随 Bot 默认",
+        "notReady": "未就绪",
+        "modelPlaceholder": "模型 ID（留空跟随默认）",
+        "concurrencyPlaceholder": "并发",
+        "configSyncTitle": "多设备凭证与智能体配置加密同步",
+        "configSyncDesc": "生成一次性 8 位验证码（AES-256-GCM 端到端加密，5 分钟有效），安全同步 GitHub/Gitee 凭证、SSH 密钥与智能体账号配置。",
+        "refreshPending": "刷新待确认",
+        "scopeGit": "GitHub / Gitee 凭证",
+        "scopeSsh": "SSH 密钥与配置",
+        "scopeAgent": "智能体账号与模型配置",
+        "syncSendBtn": "生成验证码并发送",
+        "syncSending": "加密发送中…",
+        "syncCodeLabel": "一次性同步验证码（请在目标设备输入）：",
+        "pendingInboundTitle": "待本机验证码确认的同步请求",
+        "pendingFrom": "来自设备「{{sender}}」的配置同步",
+        "enterCodePlaceholder": "输入 8 位验证码",
+        "verifyApplyBtn": "校验并导入",
+        "rejectBtn": "拒绝",
+        "syncApplied": "同步成功（Git 项 {{git}}、SSH 文件 {{ssh}}、智能体配置 {{agent}}）。"
       }
     },
     "signOutShared": {

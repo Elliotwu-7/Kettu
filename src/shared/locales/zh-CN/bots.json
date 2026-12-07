@@ -549,7 +549,13 @@
     "askRow": "允许{{what}} {{name}}",
     "askRead": "读取",
     "askWrite": "修改",
-    "askHost": "使用"
+    "askHost": "使用",
+    "wantsFleet": "跨多台设备通过工作树并行修改仓库",
+    "fleetTaskCount": "{{count}} 个并行子任务",
+    "fleetLocalRepo": "已有本地仓库 · {{count}} 进行中",
+    "fleetAutoClone": "自动克隆到缓存池 · {{count}} 进行中",
+    "fleetOffline": "离线",
+    "fleetPickHint": "请至少勾选一台在线设备参与并行修改。"
   },
   "sshAccess": {
     "wantsExec": "在服务器上执行命令",

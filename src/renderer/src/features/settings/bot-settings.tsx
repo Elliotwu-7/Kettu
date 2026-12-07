@@ -2,6 +2,7 @@
 
 import { useTranslation } from 'react-i18next'
 import type { GroupDef, RowDef } from './model'
+import { BotLoadBalancingBlock } from './bot-load-balancing-settings'
 import { BotAllowHandoffSwitch, BotManageRow, BotMaxConcurrentField } from './bot-settings-rows'
 import { GroupNote } from './rows'
 
@@ -32,6 +33,13 @@ export function useBotSettingsRows(): RowDef[] {
       setting: 'agents.bots-allow-handoff',
       group,
       render: () => <BotAllowHandoffSwitch label={t('settings:agents.bots.allowHandoff.name')} />,
+    },
+    {
+      id: 'bots-load-balancing',
+      setting: 'agents.bots-load-balancing',
+      group,
+      layout: 'block',
+      render: (text) => <BotLoadBalancingBlock text={text} />,
     },
   ]
 }

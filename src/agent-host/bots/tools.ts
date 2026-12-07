@@ -62,9 +62,12 @@ import type { BotChangeEntry, BotTargetAccessEntry, QuestionAnswer } from '@shar
 import type { Caller } from '../artifacts/tools'
 import { MAX_REPLY_LIMIT, sliceReply } from '../session-tools'
 import { parseDeliveryReport, REPORT_DELIVERY, type BotDeliveryReport } from './delivery'
+import type { FleetTaskInput } from './fleet'
 
 export const LIST_BOTS = 'list_bots'
 export const REQUEST_BOT_TARGET_ACCESS = 'request_bot_target_access'
+export const DISPATCH_FLEET = 'dispatch_fleet'
+export const SYNC_FLEET_PROGRESS = 'sync_fleet_progress'
 export const READ_BOT_WORK = 'read_bot_work'
 export const ANSWER_WORK_REQUEST = 'answer_work_request'
 export const ESCALATE_WORK_REQUEST = 'escalate_work_request'
@@ -76,6 +79,8 @@ export const DELETE_BOT = 'delete_bot'
 export const BOT_TOOL_NAMES = [
   LIST_BOTS,
   REQUEST_BOT_TARGET_ACCESS,
+  DISPATCH_FLEET,
+  SYNC_FLEET_PROGRESS,
   READ_BOT_WORK,
   ANSWER_WORK_REQUEST,
   ESCALATE_WORK_REQUEST,
@@ -89,6 +94,7 @@ export const BOT_TOOL_NAMES = [
 /** Tools that always show a mandatory confirmation card regardless of permission mode. */
 export const BOT_ASKING_TOOLS = [
   REQUEST_BOT_TARGET_ACCESS,
+  DISPATCH_FLEET,
   CREATE_BOT,
   UPDATE_BOT,
   DELETE_BOT,
@@ -116,6 +122,7 @@ const BOT_MAIN_BOT_TOOLS: ReadonlySet<string> = new Set([
   ANSWER_WORK_REQUEST,
   ESCALATE_WORK_REQUEST,
   REQUEST_BOT_TARGET_ACCESS,
+  DISPATCH_FLEET,
   CREATE_BOT,
   UPDATE_BOT,
   DELETE_BOT,
@@ -127,6 +134,7 @@ const BOT_WORK_BOT_TOOLS: ReadonlySet<string> = new Set([
   READ_BOT_WORK,
   HANDOFF_TO_BOT,
   REQUEST_BOT_TARGET_ACCESS,
+  SYNC_FLEET_PROGRESS,
   REPORT_DELIVERY,
 ])
 
@@ -625,6 +633,107 @@ export const BOT_TOOLS: Tool[] = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
+  {
+    name: DISPATCH_FLEET,
+    title: 'Dispatch parallel multi-device worktrees on a shared Git repo',
+    description:
+      'Proposes a single interactive approval card to the user so multiple paired devices (A/B/C/D/E) ' +
+      'can clone/fetch the same GitHub or Gitee repository and execute independent worktree tasks in ' +
+      "parallel using each device's configured load-balancing Agent and Model. Completion reports return " +
+      'in parallel and sibling devices working on the same feature stay synced via Git branches.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoUrl: {
+          type: 'string',
+          description:
+            'GitHub/Gitee repository URL (SSH or HTTPS). Optional if projectPath points to a local Git repo with an origin remote.',
+        },
+        projectPath: {
+          type: 'string',
+          description:
+            'Optional local project path to infer the origin GitHub/Gitee repository URL from.',
+        },
+        baseRef: {
+          type: 'string',
+          description: 'Base branch or ref to branch all worktrees from (defaults to main).',
+        },
+        featureKey: {
+          type: 'string',
+          description:
+            'Shared feature identifier so sibling devices modifying the same feature automatically sync progress.',
+        },
+        reason: {
+          type: 'string',
+          description: 'Short explanation shown on the user approval card for why multi-device parallel execution is requested.',
+        },
+        level: {
+          type: 'string',
+          enum: ['read', 'write', 'commands', 'full'],
+          description: 'Permission level requested for the parallel worktree sessions (defaults to commands).',
+        },
+        preferredHosts: {
+          type: 'array',
+          items: { type: 'string' },
+          description: "Optional default-selected host keys ('local' or paired hostId) on the approval card.",
+        },
+        tasks: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          description: 'Parallel sub-tasks to load-balance across the approved devices.',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Short descriptive task title.' },
+              prompt: { type: 'string', description: 'Complete instructions for this sub-task.' },
+              featureKey: {
+                type: 'string',
+                description: 'Optional per-task feature group key for peer branch sync.',
+              },
+              scopePaths: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Suggested directories or files this sub-task owns to minimize merge conflicts.',
+              },
+              preferredHostKey: {
+                type: 'string',
+                description: "Optional preferred host key ('local' or hostId) for this sub-task.",
+              },
+            },
+            required: ['title', 'prompt'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['reason', 'tasks'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: SYNC_FLEET_PROGRESS,
+    title: 'Sync current fleet worktree progress to sibling devices',
+    description:
+      'For a Bot work session running inside a multi-device fleet batch: commits (if needed) and pushes ' +
+      "the current worktree branch to origin, then automatically runs `git fetch` and notifies active " +
+      'sibling devices working on the same feature so they immediately see your latest changes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        commitMessage: {
+          type: 'string',
+          description: 'Optional commit message if there are uncommitted changes in the worktree.',
+        },
+        note: {
+          type: 'string',
+          description: 'Short summary of what changed so sibling devices can align interfaces or files.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
 ]
 
 export type BotAsk = Pick<
@@ -653,6 +762,7 @@ export type BotTargetAccessAsk = Pick<
   | 'existingProjects'
   | 'reason'
   | 'level'
+  | 'fleet'
 >
 
 export type BotTargetAccessAnswer =
@@ -661,6 +771,7 @@ export type BotTargetAccessAnswer =
       projectMode: BotHostProjectMode
       projectPaths: string[]
       level?: BotGrantLevel
+      selectedHostIds?: string[]
     }
   | { decision: 'decline' | 'expired' | 'ended' }
 
@@ -707,6 +818,54 @@ export interface BotToolsDeps {
     projectMode: BotHostProjectMode
     unlockedProjects: { path: string; name: string }[]
     level: BotGrantLevel
+  }>
+  inspectFleetDispatch?(params: {
+    botId: string
+    sessionId: string
+    repoUrl?: string
+    projectPath?: string
+    baseRef?: string
+    featureKey?: string
+    reason: string
+    level: BotGrantLevel
+    tasks: FleetTaskInput[]
+    preferredHostKeys?: string[]
+  }): Promise<
+    | { kind: 'denied'; reason: string }
+    | {
+        kind: 'ask'
+        batchId: string
+        repoUrl: string
+        remoteKey: string
+        baseRef: string
+        card: BotTargetAccessAsk
+      }
+  >
+  executeFleetDispatch?(params: {
+    botId: string
+    sessionId: string
+    batchId: string
+    repoUrl: string
+    remoteKey: string
+    baseRef: string
+    featureKey?: string
+    decision: 'allow_once' | 'allow_permanent'
+    level: BotGrantLevel
+    selectedHostKeys: readonly string[]
+    tasks: FleetTaskInput[]
+  }): Promise<{
+    batchId: string
+    dispatched: BotRequest[]
+    failures: { hostKey?: string; taskTitle?: string; error: string }[]
+  }>
+  syncFleetFeatureUpdate?(params: {
+    workSessionId: string
+    commitMessage?: string
+    note?: string
+  }): Promise<{
+    branch: string | null
+    sha: string | null
+    notifiedPeers: { requestId: string; hostName: string; title: string; fetched: boolean }[]
   }>
   /** How long a grant card waits: a day for work from outside, otherwise ten minutes. */
   accessWaitMs?(sessionId: string): number
@@ -1109,6 +1268,10 @@ export class BotTools {
           return await this.listBots(caller)
         case REQUEST_BOT_TARGET_ACCESS:
           return await this.requestTargetAccess(caller, o)
+        case DISPATCH_FLEET:
+          return await this.dispatchFleet(caller, o)
+        case SYNC_FLEET_PROGRESS:
+          return await this.syncFleetProgress(caller, o)
         case READ_BOT_WORK:
           return await this.readWork(caller, o)
         case ANSWER_WORK_REQUEST:
@@ -1910,6 +2073,7 @@ export class BotTools {
           projectMode: BotHostProjectMode
           projectPaths: string[]
           level?: BotGrantLevel
+          selectedHostIds?: string[]
         },
         context: { late: boolean },
       ): Promise<CallToolResult>
@@ -2027,6 +2191,164 @@ export class BotTools {
     if (this.targetJobs.get(sessionId) === job) {
       this.targetJobs.delete(sessionId)
     }
+  }
+
+  private async dispatchFleet(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
+    const botId = this.resolveCallerBotId(caller, o.botId)
+    if (
+      !this.deps.inspectFleetDispatch ||
+      !this.deps.executeFleetDispatch ||
+      !this.deps.askTargetAccess
+    ) {
+      throw new Refusal('Multi-device fleet load balancing is unavailable in this session.')
+    }
+    if (typeof o.reason !== 'string' || !o.reason.trim()) {
+      throw new Refusal('reason is required when proposing a multi-device fleet dispatch.')
+    }
+    const reason = o.reason.trim().slice(0, 500)
+    const level = o.level === undefined ? 'commands' : parseLevelArg(o.level)
+    if (!Array.isArray(o.tasks) || o.tasks.length === 0) {
+      throw new Refusal('tasks must be a non-empty array of sub-tasks.')
+    }
+    const tasks: FleetTaskInput[] = o.tasks.map((raw, index) => {
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+        throw new Refusal(`tasks[${index}] must be an object with title and prompt.`)
+      }
+      const item = raw as Record<string, unknown>
+      const title = typeof item.title === 'string' ? item.title.trim() : ''
+      const prompt = typeof item.prompt === 'string' ? item.prompt.trim() : ''
+      if (!title || !prompt) {
+        throw new Refusal(`tasks[${index}] requires non-empty title and prompt.`)
+      }
+      const scopePaths = Array.isArray(item.scopePaths)
+        ? item.scopePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        : undefined
+      return {
+        title: title.slice(0, 120),
+        prompt,
+        ...(typeof item.featureKey === 'string' && item.featureKey.trim()
+          ? { featureKey: item.featureKey.trim() }
+          : {}),
+        ...(scopePaths && scopePaths.length > 0 ? { scopePaths } : {}),
+        ...(typeof item.preferredHostKey === 'string' && item.preferredHostKey.trim()
+          ? { preferredHostKey: item.preferredHostKey.trim() }
+          : {}),
+      }
+    })
+    const preferredHostKeys = Array.isArray(o.preferredHosts)
+      ? o.preferredHosts.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+      : undefined
+    const repoUrl = typeof o.repoUrl === 'string' ? o.repoUrl.trim() : undefined
+    const projectPath = typeof o.projectPath === 'string' ? o.projectPath.trim() : undefined
+    const baseRef = typeof o.baseRef === 'string' ? o.baseRef.trim() : undefined
+    const featureKey = typeof o.featureKey === 'string' ? o.featureKey.trim() : undefined
+
+    const inspected = await this.deps.inspectFleetDispatch({
+      botId,
+      sessionId: caller.sessionId,
+      ...(repoUrl ? { repoUrl } : {}),
+      ...(projectPath ? { projectPath } : {}),
+      ...(baseRef ? { baseRef } : {}),
+      ...(featureKey ? { featureKey } : {}),
+      reason,
+      level,
+      tasks,
+      ...(preferredHostKeys && preferredHostKeys.length > 0 ? { preferredHostKeys } : {}),
+    })
+    if (inspected.kind === 'denied') {
+      throw new Refusal(inspected.reason)
+    }
+
+    const key = `fleet:${botId}:${inspected.remoteKey}:${tasks.map((t) => t.title).join('|')}`
+    const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
+    return this.runTargetAccessCard(caller, key, inspected.card, waitMs, {
+      onApproved: async (grant) => {
+        const allowed =
+          grant.level && grantLevelRank(grant.level) < grantLevelRank(level) ? grant.level : level
+        const selectedHostKeys =
+          grant.selectedHostIds && grant.selectedHostIds.length > 0
+            ? grant.selectedHostIds
+            : (inspected.card.fleet?.candidates
+                .filter((c) => c.defaultSelected)
+                .map((c) => c.hostKey) ?? [])
+        const executed = await this.deps.executeFleetDispatch!({
+          botId,
+          sessionId: caller.sessionId,
+          batchId: inspected.batchId,
+          repoUrl: inspected.repoUrl,
+          remoteKey: inspected.remoteKey,
+          baseRef: inspected.baseRef,
+          ...(featureKey ? { featureKey } : {}),
+          decision: grant.decision,
+          level: allowed,
+          selectedHostKeys,
+          tasks,
+        })
+        const summaryLines = executed.dispatched.map(
+          (r) =>
+            `- [${r.id}] "${r.title}" -> ${r.targetHostName} (${r.agentId}${r.model ? ` / ${r.model}` : ''}, branch=${r.fleet?.pushedBranch ?? r.branch ?? 'worktree'})`,
+        )
+        const failLines = executed.failures.map(
+          (f) => `- FAILED (${f.taskTitle ?? f.hostKey ?? 'node'}): ${f.error}`,
+        )
+        const text = [
+          `Fleet batch ${executed.batchId} approved and dispatched (${executed.dispatched.length}/${tasks.length} tasks started in parallel):`,
+          ...summaryLines,
+          ...failLines,
+        ].join('\n')
+        return okResult(text, {
+          outcome: 'approved',
+          batchId: executed.batchId,
+          dispatched: executed.dispatched.map((r) => ({
+            requestId: r.id,
+            sessionId: r.sessionId,
+            title: r.title,
+            hostId: r.targetHostId,
+            hostName: r.targetHostName,
+            agentId: r.agentId,
+            model: r.model,
+            branch: r.fleet?.pushedBranch ?? r.branch,
+          })),
+          failures: executed.failures,
+        })
+      },
+      onRejected: (decision) =>
+        okResult(
+          decision === 'decline'
+            ? `The user declined multi-device fleet dispatch for ${inspected.remoteKey}.`
+            : `Multi-device fleet approval for ${inspected.remoteKey} ended (${decision}) before the user responded.`,
+          { outcome: decision },
+        ),
+    })
+  }
+
+  private async syncFleetProgress(
+    caller: Caller,
+    o: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    if (!this.deps.syncFleetFeatureUpdate) {
+      throw new Refusal('Fleet feature sync is unavailable in this session.')
+    }
+    const commitMessage =
+      typeof o.commitMessage === 'string' && o.commitMessage.trim()
+        ? o.commitMessage.trim()
+        : undefined
+    const note = typeof o.note === 'string' && o.note.trim() ? o.note.trim() : undefined
+    const res = await this.deps.syncFleetFeatureUpdate({
+      workSessionId: caller.sessionId,
+      ...(commitMessage ? { commitMessage } : {}),
+      ...(note ? { note } : {}),
+    })
+    const peersText =
+      res.notifiedPeers.length > 0
+        ? res.notifiedPeers
+            .map((p) => `${p.hostName} ("${p.title}", fetched=${p.fetched})`)
+            .join(', ')
+        : 'none (no active sibling tasks right now)'
+    return okResult(
+      `Pushed fleet progress to origin/${res.branch ?? '(unknown)'} (${res.sha?.slice(0, 8) ?? 'HEAD'}). Synced to sibling devices: ${peersText}.`,
+      res,
+    )
   }
 
   private waitForJob(job: CardJob): Promise<CallToolResult> {

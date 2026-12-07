@@ -88,6 +88,7 @@ import {
   BOT_GLOBAL_CONCURRENT_MAX,
   BOT_GLOBAL_CONCURRENT_MIN,
   DEFAULT_BOT_GLOBAL_SETTINGS,
+  isBotLoadBalancingSettings,
 } from '@shared/bots'
 import { MAX_REGIONS } from '@shared/remote/relay'
 import { isTrayWidgetList, readTrayWidgets } from '@shared/tray-widgets'
@@ -528,6 +529,10 @@ const SECTION_FIELDS = {
         ? null
         : `${path} must be null or an integer between ${BOT_GLOBAL_CONCURRENT_MIN} and ${BOT_GLOBAL_CONCURRENT_MAX}`,
     allowAgentHandoff: isBoolean,
+    loadBalancing: (value: unknown, path: string): string | null =>
+      value === undefined || isBotLoadBalancingSettings(value)
+        ? null
+        : `${path} must be a valid Bot load balancing configuration`,
   },
   computerUse: {
     enabled: isBoolean,
@@ -2471,7 +2476,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     idleSessions: { ...settings.idleSessions },
     workflow: structuredClone(settings.workflow),
     startedSessions: { ...settings.startedSessions },
-    bots: { ...(settings.bots ?? DEFAULT_BOT_GLOBAL_SETTINGS) },
+    bots: structuredClone(settings.bots ?? DEFAULT_BOT_GLOBAL_SETTINGS),
     usage: {
       fromComputer: settings.usage.fromComputer,
     },

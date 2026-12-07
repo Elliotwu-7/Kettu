@@ -7,6 +7,11 @@ import { isLocalApiMaxMode, type LocalApiSaveInput } from '@shared/local-api'
 
 import { START_MODE_CHARS } from '@shared/agents'
 import {
+  isConfigSyncScope,
+  type ConfigSyncEnvelope,
+  type ConfigSyncScope,
+} from '@shared/config-sync'
+import {
   isPinnedSessionSortMode,
   isSessionSortMode,
   MAX_PINNED_MODELS,
@@ -4199,6 +4204,103 @@ export function createValidators(platform: Platform): Validators {
       return { botId: string(o, 'botId', ID_CHARS), hostId: string(o, 'hostId', ID_CHARS) }
     },
     'bots.moveIn': (params) => botMoveBundle(params),
+    'bots.prepareFleetRepo': (params) => {
+      const o = fields(params)
+      const repoUrl = string(o, 'repoUrl', 2048)
+      const remoteKey = string(o, 'remoteKey', 512)
+      const baseRef = o.baseRef === undefined ? undefined : string(o, 'baseRef', 256)
+      return { repoUrl, remoteKey, ...(baseRef !== undefined ? { baseRef } : {}) }
+    },
+    'bots.syncFleetBranch': (params) => {
+      const o = fields(params)
+      if (o.mode !== 'push' && o.mode !== 'fetch') {
+        throw invalidParams('mode must be push or fetch')
+      }
+      const remoteBranch =
+        o.remoteBranch === undefined ? undefined : string(o, 'remoteBranch', 256)
+      const commitMessage =
+        o.commitMessage === undefined ? undefined : string(o, 'commitMessage', 500)
+      return {
+        sessionId: sessionId(o),
+        mode: o.mode,
+        ...(remoteBranch !== undefined ? { remoteBranch } : {}),
+        ...(commitMessage !== undefined ? { commitMessage } : {}),
+      }
+    },
+    'configSync.pushToHosts': (params) => {
+      const o = fields(params)
+      if (!Array.isArray(o.hostIds) || o.hostIds.length === 0 || o.hostIds.length > 50) {
+        throw invalidParams('hostIds must be a non-empty array of target host IDs')
+      }
+      const hostIds: string[] = []
+      for (const item of o.hostIds) {
+        if (typeof item !== 'string' || !item.trim() || item.length > ID_CHARS) {
+          throw invalidParams('Each hostId must be a non-empty string')
+        }
+        hostIds.push(item.trim())
+      }
+      if (!Array.isArray(o.scopes) || o.scopes.length === 0 || o.scopes.length > 10) {
+        throw invalidParams('scopes must be a non-empty array of config sync scopes')
+      }
+      const scopes: ConfigSyncScope[] = []
+      for (const item of o.scopes) {
+        if (!isConfigSyncScope(item)) {
+          throw invalidParams(`Unsupported config sync scope: ${String(item)}`)
+        }
+        if (!scopes.includes(item)) scopes.push(item)
+      }
+      return { hostIds, scopes }
+    },
+    'configSync.receiveOffer': (params) => {
+      const o = fields(params)
+      const env = fields(o.envelope)
+      const syncId = string(env, 'syncId', ID_CHARS)
+      const senderName = string(env, 'senderName', 120)
+      const salt = string(env, 'salt', 256)
+      const iv = string(env, 'iv', 256)
+      const authTag = string(env, 'authTag', 256)
+      const ciphertext = string(env, 'ciphertext', 2 * 1024 * 1024)
+      if (!Array.isArray(env.scopes) || env.scopes.length === 0) {
+        throw invalidParams('envelope.scopes must be a non-empty array')
+      }
+      const scopes = env.scopes.filter((s): s is ConfigSyncScope => isConfigSyncScope(s))
+      if (scopes.length === 0) throw invalidParams('envelope.scopes contains no valid scopes')
+      const createdAt = typeof env.createdAt === 'number' ? env.createdAt : Date.now()
+      const expiresAt = typeof env.expiresAt === 'number' ? env.expiresAt : createdAt + 300_000
+      const sum = fields(env.summary)
+      const strList = (v: unknown) =>
+        Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, 100) : []
+      const envelope: ConfigSyncEnvelope = {
+        syncId,
+        senderName,
+        scopes,
+        summary: {
+          gitCredentialHosts: strList(sum.gitCredentialHosts),
+          sshFiles: strList(sum.sshFiles),
+          agentFiles: strList(sum.agentFiles),
+          hasAgentSettings: sum.hasAgentSettings === true,
+        },
+        createdAt,
+        expiresAt,
+        salt,
+        iv,
+        authTag,
+        ciphertext,
+      }
+      return { envelope }
+    },
+    'configSync.listPending': () => undefined,
+    'configSync.applyPending': (params) => {
+      const o = fields(params)
+      return {
+        syncId: string(o, 'syncId', ID_CHARS),
+        code: string(o, 'code', 32),
+      }
+    },
+    'configSync.rejectPending': (params) => {
+      const o = fields(params)
+      return { syncId: string(o, 'syncId', ID_CHARS) }
+    },
     'bots.archiveDone': (params) => ({ botId: string(fields(params), 'botId', ID_CHARS) }),
     'bots.archiveRequests': (params) => {
       const o = fields(params)
@@ -5762,10 +5864,26 @@ export function createValidators(platform: Platform): Validators {
           projectPaths.push(item.trim())
         }
       }
+      let selectedHostIds: string[] | undefined
+      if (o.selectedHostIds !== undefined) {
+        if (!Array.isArray(o.selectedHostIds) || o.selectedHostIds.length > BOT_MAX_AUTHORIZED_HOSTS) {
+          throw invalidParams(
+            `selectedHostIds must be an array of at most ${BOT_MAX_AUTHORIZED_HOSTS} host keys`,
+          )
+        }
+        selectedHostIds = []
+        for (const item of o.selectedHostIds) {
+          if (typeof item !== 'string' || item.trim().length === 0 || item.length > ID_CHARS) {
+            throw invalidParams('selectedHostIds entries must be non-empty host key strings')
+          }
+          selectedHostIds.push(item.trim())
+        }
+      }
       if (
         decision !== 'decline' &&
         (projectMode ?? 'selected_projects') === 'selected_projects' &&
-        (!projectPaths || projectPaths.length === 0)
+        (!projectPaths || projectPaths.length === 0) &&
+        (!selectedHostIds || selectedHostIds.length === 0)
       ) {
         throw invalidParams('Select at least one project when authorizing selected_projects')
       }
@@ -5776,6 +5894,7 @@ export function createValidators(platform: Platform): Validators {
         ...(projectMode === undefined ? {} : { projectMode }),
         ...(projectPaths === undefined ? {} : { projectPaths }),
         ...(o.level === undefined ? {} : { level: grantLevel(o.level) }),
+        ...(selectedHostIds === undefined ? {} : { selectedHostIds }),
       }
     },
     'sessions.undoMemory': (params) => {

@@ -15,7 +15,7 @@ const packageJsonPath = path.join(rootDir, 'package.json')
 const argv = process.argv.slice(2)
 const skipBuild = argv.includes('--skip-build')
 const versionArg = argv.find((arg) => arg.startsWith('--version='))?.slice('--version='.length)
-const preferredIdentity = process.env.KETTU_MAC_IDENTITY?.trim() || 'Kettu Local Dev'
+const preferredIdentity = process.env.KETTU_MAC_IDENTITY?.trim() || ''
 
 const cleanEnv = { ...process.env }
 for (const key of [
@@ -66,9 +66,23 @@ function resolveMacIdentity() {
     const output = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
       encoding: 'utf8',
     })
-    if (output.includes(`"${preferredIdentity}"`)) {
-      return preferredIdentity
+    const names = [...output.matchAll(/^\s*\d+\)\s+[0-9A-Fa-f]{40}\s+"([^"]+)"/gm)].map(
+      (match) => match[1],
+    )
+    if (preferredIdentity) {
+      const exact = names.find((name) => name === preferredIdentity)
+      if (exact) return exact
+      const partial = names.find((name) => name.includes(preferredIdentity))
+      if (partial) return partial
     }
+    // Prefer Apple-issued signing certificates so paired Macs trust the signature natively and
+    // macOS Keychain "Always Allow" persists across rebuilds without repeated password prompts.
+    const developerId = names.find((name) => name.startsWith('Developer ID Application:'))
+    if (developerId) return developerId
+    const appleDev = names.find((name) => name.startsWith('Apple Development:'))
+    if (appleDev) return appleDev
+    const localDev = names.find((name) => name === 'Kettu Local Dev')
+    if (localDev) return localDev
   } catch {
     // Fall back to ad-hoc signing when keychain lookup is unavailable.
   }
@@ -126,6 +140,7 @@ try {
     run('pnpm', ['build'])
   }
 
+  const isSelfSigned = identity === 'Kettu Local Dev'
   run('npx', [
     'electron-builder',
     '--dir',
@@ -133,7 +148,7 @@ try {
     '-c.mac.icon=build/icon.png',
     '-c.electronDist=node_modules/electron/dist',
     `-c.mac.identity=${identity}`,
-    ...(identity !== '-' ? ['-c.mac.timestamp=none'] : []),
+    ...(isSelfSigned ? ['-c.mac.timestamp=none'] : []),
   ])
 } catch (error) {
   process.exitCode = typeof error?.exitCode === 'number' ? error.exitCode : 1

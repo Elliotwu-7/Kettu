@@ -1452,6 +1452,8 @@ export const BOT_APPROVAL_EXPIRE_MS = 24 * 60 * 60_000
 
 /** How long files stay in the temporary part of a Bot's space. */
 export const BOT_SPACE_TEMP_KEEP_MS = 7 * 24 * 60 * 60_000
+/** Maximum retained size of a Bot's `workspace/tmp` directory before oldest entries are evicted. */
+export const BOT_SPACE_TEMP_MAX_BYTES = 256 * 1024 * 1024
 
 /** The most requests one Bot keeps in line; more are not taken. */
 export const BOT_QUEUE_MAX = 20

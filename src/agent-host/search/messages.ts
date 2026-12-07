@@ -28,7 +28,8 @@ const ARTIFACT_WRITE_TOOLS: ReadonlySet<string> = new Set([
 ])
 
 // Bound indexed text for ordinary tool steps so huge file reads or logs do not bloat search.db.
-const MAX_ORDINARY_TOOL_CHARS = 65_536
+// Global search (user/agent/plan) stays unlimited; ordinary tool rows are in-session only.
+const MAX_ORDINARY_TOOL_CHARS = 4_096
 // Bound recursive JSON extraction depth and string collection for rawInput/structured payloads.
 const MAX_JSON_DEPTH = 6
 // Context lines retained on each side of a diff hunk when extracting searchable diff text.

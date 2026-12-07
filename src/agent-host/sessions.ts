@@ -2315,6 +2315,8 @@ export class SessionManager {
   private runningHeartbeatTimer: ReturnType<typeof setInterval> | null = null
   /** Guards against double-click duplicate prompts while an interrupted session is resuming. */
   private readonly resumingInterrupted = new Set<string>()
+  /** Recent ungraceful crash timestamps carried across restarts to break crash/OOM auto-resume loops. */
+  private recentCrashes: number[] = []
   /** Sessions currently applying a turn undo, preventing concurrent disk writes. */
   private readonly turnUndos = new Set<string>()
   /** A look at the idle limit is due once the current work is done. */
@@ -27077,6 +27079,9 @@ export class SessionManager {
       updatedAt: this.now(),
       gracefulShutdown,
       sessions,
+      ...(!gracefulShutdown && this.recentCrashes.length > 0
+        ? { recentCrashes: this.recentCrashes }
+        : {}),
     })
   }
 
@@ -27154,18 +27159,34 @@ export class SessionManager {
       marked.push(sessionId)
     }
 
+    const CRASH_LOOP_WINDOW_MS = 10 * 60_000
+    const carriedCrashes = (previous?.recentCrashes ?? []).filter(
+      (at) => now - at >= 0 && now - at <= CRASH_LOOP_WINDOW_MS,
+    )
+    if (previous?.gracefulShutdown) {
+      this.recentCrashes = []
+    } else if (previous && previous.sessions.length > 0) {
+      this.recentCrashes = [...carriedCrashes, now].slice(-5)
+    } else {
+      this.recentCrashes = carriedCrashes
+    }
+
     if (this.deps.runningSessions) {
       const emptyKey = JSON.stringify({ gracefulShutdown: false, sessions: [] })
       this.lastRunningSnapshotKey = emptyKey
       if (
         previous &&
-        (previous.sessions.length > 0 || previous.gracefulShutdown || previous.updatedAt > 0)
+        (previous.sessions.length > 0 ||
+          previous.gracefulShutdown ||
+          previous.updatedAt > 0 ||
+          this.recentCrashes.length > 0)
       ) {
         this.deps.runningSessions.save({
           version: 1,
           updatedAt: now,
           gracefulShutdown: false,
           sessions: [],
+          ...(this.recentCrashes.length > 0 ? { recentCrashes: this.recentCrashes } : {}),
         })
         await this.deps.runningSessions.flush()
       }
@@ -27254,10 +27275,14 @@ export class SessionManager {
 
   /**
    * When `general.autoResumeInterrupted` is enabled, automatically resumes non-waiting
-   * interrupted sessions once host subsystems are ready. Leaves approval-blocked sessions, paused
-   * Bots, and failures marked `interrupted` for explicit inspection.
+   * interrupted sessions once host subsystems are ready. Protects against post-crash thundering
+   * herds by tripping a crash-loop circuit breaker (>=2 ungraceful crashes in 10 minutes),
+   * deduplicating same-title duplicates, and capping concurrent startup resumes to 2 sessions.
    */
   async autoResumeInterruptedSessions(sessionIds: readonly string[]): Promise<string[]> {
+    const CRASH_LOOP_THRESHOLD = 2
+    const MAX_AUTO_RESUME_ON_START = 2
+
     if (this.stopped || !this.deps.settings().autoResumeInterrupted || sessionIds.length === 0) {
       this.deps.diagnostics.log(
         'info',
@@ -27265,9 +27290,16 @@ export class SessionManager {
       )
       return []
     }
-    const resumedIds: string[] = []
+    if (this.recentCrashes.length >= CRASH_LOOP_THRESHOLD) {
+      this.deps.diagnostics.log(
+        'warn',
+        `Auto-resume paused by crash-loop circuit breaker (${this.recentCrashes.length} ungraceful crashes in the last 10m); leaving ${sessionIds.length} interrupted session(s) for manual resume.`,
+      )
+      return []
+    }
+
+    const eligible: { sessionId: string; updatedAt: number; titleKey: string | null }[] = []
     for (const sessionId of new Set(sessionIds)) {
-      if (this.stopped || !this.deps.settings().autoResumeInterrupted) break
       const record = this.records.get(sessionId)
       if (
         !record?.interrupted ||
@@ -27290,6 +27322,40 @@ export class SessionManager {
         this.deps.diagnostics.log('info', `Auto-resume skipped paused Bot session ${sessionId}`)
         continue
       }
+      const cleanTitle = (record.customTitle || record.title || '').trim().toLowerCase()
+      eligible.push({
+        sessionId,
+        updatedAt: record.updatedAt ?? 0,
+        titleKey: cleanTitle.length >= 6 ? cleanTitle : null,
+      })
+    }
+
+    // Prioritize most recently active sessions, deduplicate identical titles, and bound startup fan-out.
+    eligible.sort((a, b) => b.updatedAt - a.updatedAt)
+    const seenTitles = new Set<string>()
+    const selected: string[] = []
+    for (const item of eligible) {
+      if (item.titleKey && seenTitles.has(item.titleKey)) {
+        this.deps.diagnostics.log(
+          'info',
+          `Auto-resume skipped duplicate-title session ${item.sessionId} ("${item.titleKey}")`,
+        )
+        continue
+      }
+      if (item.titleKey) seenTitles.add(item.titleKey)
+      if (selected.length >= MAX_AUTO_RESUME_ON_START) {
+        this.deps.diagnostics.log(
+          'info',
+          `Auto-resume deferred session ${item.sessionId} (startup cap ${MAX_AUTO_RESUME_ON_START} reached; left for manual resume)`,
+        )
+        continue
+      }
+      selected.push(item.sessionId)
+    }
+
+    const resumedIds: string[] = []
+    for (const sessionId of selected) {
+      if (this.stopped || !this.deps.settings().autoResumeInterrupted) break
       try {
         const result = await this.resumeInterrupted(sessionId)
         this.deps.diagnostics.log(

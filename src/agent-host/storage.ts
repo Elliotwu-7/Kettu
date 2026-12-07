@@ -867,6 +867,8 @@ export interface RunningSessionsFile {
   /** True only when written during `SessionManager.shutdown()`, distinguishing restart from crash. */
   gracefulShutdown: boolean
   sessions: RunningSessionSnapshot[]
+  /** Epoch timestamps of recent ungraceful crashes used to trip the auto-resume crash-loop breaker. */
+  recentCrashes?: number[]
 }
 
 /** Agent processes, and what they left behind, not yet seen gone; the next host stops them. */
@@ -2100,11 +2102,15 @@ export function parseRunningSessionsFile(
       })
     }
   }
+  const recentCrashes = Array.isArray(data.recentCrashes)
+    ? data.recentCrashes.filter((t): t is number => isTime(t)).slice(-10)
+    : undefined
   return {
     version: 1,
     updatedAt,
     gracefulShutdown,
     sessions: [...byId.values()],
+    ...(recentCrashes && recentCrashes.length > 0 ? { recentCrashes } : {}),
   }
 }
 

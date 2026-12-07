@@ -23,6 +23,7 @@ import {
   BOT_ROLE_CHARS,
   BOT_SPACE_ADD_MAX_BYTES,
   BOT_SPACE_FOLDERS,
+  BOT_SPACE_TEMP_MAX_BYTES,
   BOT_WORKSPACE_READ_MAX_BYTES,
   DEFAULT_BOT_LIMITS,
   authorizedHostsFromLegacy,
@@ -1197,7 +1198,13 @@ export class BotStorage {
   }
 
   /** Removes what lay in the temporary part longer than `keepMs`; returns how many went. */
-  async sweepTemp(botId: string, now: number, keepMs: number, platform: Platform): Promise<number> {
+  async sweepTemp(
+    botId: string,
+    now: number,
+    keepMs: number,
+    platform: Platform,
+    maxBytes: number = BOT_SPACE_TEMP_MAX_BYTES,
+  ): Promise<number> {
     const rootReal = await realpath(await this.ensureWorkspace(botId))
     const tempPath = path.join(rootReal, BOT_SPACE_FOLDERS.temp)
     const tempInfo = await lstat(tempPath).catch(() => null)
@@ -1206,14 +1213,45 @@ export class BotStorage {
     const tempReal = await realpath(tempPath)
     if (!withinWorkspaceRoot(tempReal, rootReal, platform)) return 0
     let removed = 0
+    const kept: { full: string; mtimeMs: number; size: number; isSymlink: boolean }[] = []
     for (const item of await readdir(tempReal, { withFileTypes: true })) {
       const full = path.join(tempReal, item.name)
       const info = await lstat(full).catch(() => null)
-      if (!info || now - info.mtimeMs < keepMs) continue
-      await rm(full, { recursive: !info.isSymbolicLink(), force: true }).catch(() => {})
-      removed++
+      if (!info) continue
+      if (now - info.mtimeMs >= keepMs) {
+        await rm(full, { recursive: !info.isSymbolicLink(), force: true }).catch(() => {})
+        removed++
+        continue
+      }
+      const size =
+        info.isDirectory() && !info.isSymbolicLink() ? await this.dirBytes(full) : info.size
+      kept.push({ full, mtimeMs: info.mtimeMs, size, isSymlink: info.isSymbolicLink() })
+    }
+    // Enforce byte budget by evicting oldest entries first so workspace/tmp cannot grow to gigabytes.
+    let totalBytes = kept.reduce((acc, entry) => acc + entry.size, 0)
+    if (maxBytes > 0 && totalBytes > maxBytes) {
+      kept.sort((a, b) => a.mtimeMs - b.mtimeMs)
+      for (const entry of kept) {
+        if (totalBytes <= maxBytes) break
+        await rm(entry.full, { recursive: !entry.isSymlink, force: true }).catch(() => {})
+        totalBytes -= entry.size
+        removed++
+      }
     }
     return removed
+  }
+
+  private async dirBytes(dirPath: string, depth = 0): Promise<number> {
+    if (depth > 8) return 0
+    let total = 0
+    const items = await readdir(dirPath, { withFileTypes: true }).catch(() => [])
+    for (const item of items) {
+      const full = path.join(dirPath, item.name)
+      const info = await lstat(full).catch(() => null)
+      if (!info || info.isSymbolicLink()) continue
+      total += info.isDirectory() ? await this.dirBytes(full, depth + 1) : info.size
+    }
+    return total
   }
 
   /**

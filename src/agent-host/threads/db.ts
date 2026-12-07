@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, renameSync, statfsSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
 import { gunzipSync, gzipSync } from 'node:zlib'
+import { compactEntryForStorage } from './compact'
 import { AUTOFIX_PHASES, type AutoFixPhase, type AutoFixWatch } from '@shared/autofix'
 import { RUNTIME_VERSION } from '@shared/artifact-capabilities'
 import { ARTIFACT_ENTRY } from '@shared/artifact-files'
@@ -1026,7 +1027,7 @@ export class ThreadDb {
         this.log('info', `Migrated ${path.basename(this.file)} from schema version ${version}`)
       }
       db.exec(
-        'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;',
+        'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -32000; PRAGMA temp_store = FILE;',
       )
       this.sql = prepareAll(db)
       this.db = db
@@ -1630,7 +1631,8 @@ export class ThreadDb {
 
   /** The entry's JSON, with large images, sounds and clips moved into the session's blobs. */
   private storedJson(sql: Statements, sessionId: string, entry: ThreadEntry): string {
-    const stored = mapRefs(entry as unknown as Record<string, unknown>, (ref) => {
+    const compacted = compactEntryForStorage(entry)
+    const stored = mapRefs(compacted as unknown as Record<string, unknown>, (ref) => {
       if (
         !CARRIED_KINDS.has(String(ref.kind)) ||
         typeof ref.data !== 'string' ||

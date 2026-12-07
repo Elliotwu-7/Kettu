@@ -205,10 +205,16 @@ export class SearchIndex {
   private static connect(file: string, log: IndexLog, withFts: boolean): SearchIndex {
     const db = new DatabaseSync(file)
     try {
+      const empty = db.prepare('SELECT count(*) AS n FROM sqlite_master').get()?.n === 0
+      if (empty) {
+        // auto_vacuum must be enabled before the first table is created so deleted rows can shrink the file.
+        db.exec('PRAGMA auto_vacuum = INCREMENTAL')
+      }
       db.exec('PRAGMA journal_mode = WAL')
       db.exec('PRAGMA synchronous = NORMAL')
       db.exec('PRAGMA busy_timeout = 5000')
-      const empty = db.prepare('SELECT count(*) AS n FROM sqlite_master').get()?.n === 0
+      db.exec('PRAGMA cache_size = -16000')
+      db.exec('PRAGMA temp_store = FILE')
       if (!empty) {
         const { fts } = SearchIndex.readMeta(db)
         if (fts && !runsTrigram(db)) {

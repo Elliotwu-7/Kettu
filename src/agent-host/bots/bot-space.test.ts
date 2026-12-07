@@ -119,4 +119,19 @@ describe('BotStorage space', () => {
     expect(await storage.sweepTemp(BOT, now + 8 * DAY_MS, BOT_SPACE_TEMP_KEEP_MS, 'darwin')).toBe(0)
     expect(await readdir(outside)).toEqual(['keep.txt'])
   })
+
+  it('evicts oldest temporary entries when workspace/tmp exceeds its byte quota', async () => {
+    const temp = path.join(root, 'tmp')
+    const now = Date.now()
+    await writeFile(path.join(temp, 'oldest.bin'), 'x'.repeat(600))
+    await writeFile(path.join(temp, 'middle.bin'), 'y'.repeat(600))
+    await writeFile(path.join(temp, 'newest.bin'), 'z'.repeat(600))
+    await utimes(path.join(temp, 'oldest.bin'), (now - 30_000) / 1000, (now - 30_000) / 1000)
+    await utimes(path.join(temp, 'middle.bin'), (now - 20_000) / 1000, (now - 20_000) / 1000)
+    await utimes(path.join(temp, 'newest.bin'), (now - 10_000) / 1000, (now - 10_000) / 1000)
+
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', 1000)
+    expect(removed).toBe(2)
+    expect(await readdir(temp)).toEqual(['newest.bin'])
+  })
 })

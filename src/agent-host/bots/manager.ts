@@ -173,6 +173,7 @@ import {
   normalizeGitRemoteKey,
   prepareLocalFleetRepo,
   readProjectGitRemote,
+  safePoolDirName,
   syncLocalFleetBranch,
   type FleetTaskInput,
 } from './fleet'
@@ -1219,6 +1220,8 @@ export class BotManager {
   private readonly temporarySshGrants = new WatchedMap<string, BotTemporarySshGrant[]>(() =>
     this.saveRuntimeSoon(),
   )
+  /** Cooldown per chat session after user declines an automatic multi-device fleet offer. */
+  private readonly fleetAutoOfferDeclinedAt = new Map<string, number>()
   /** What came from a channel or a webhook while each Bot was paused, the newest first. */
   private readonly pausedCalls = new WatchedMap<string, BotPausedCall[]>(() =>
     this.saveRuntimeSoon(),
@@ -5945,6 +5948,7 @@ export class BotManager {
       `Your current working directory is this Bot’s own folder, where this chat runs at ${chatLevelLabel(level)}; keep your notes in notes/, find what the user sent you in inbox/, and put scratch files and command output in tmp/, which is cleared after 7 days.`,
       'You may read the granted projects and folders on this computer, and operate the granted SSH servers with the Kettu SSH tools.',
       'Do NOT modify project code from this chat. To change a project, run long or parallel work, or use another agent, start a work session there with the unified Kettu session tools (list_targets, list_agents, list_sessions, start_session, get_session, read_session_history, send_message, stop_session, archive_session) together with read_bot_work, then report clearly to the user.',
+      'When multi-device load balancing is enabled and multiple paired computers are online (check list_targets working counts), proactively use dispatch_fleet for multi-subtask or parallelizable GitHub/Gitee repository work instead of stacking start_session calls on one machine: dispatch_fleet automatically shows an interactive confirmation card asking the user whether to run with multi-device load balancing and which devices to use, so the user never has to ask for load balancing manually.',
       isBotOutsideChat(chat)
         ? ''
         : 'Bots are peers: you may hand one job belonging to another Bot’s role to it with list_bots and handoff_to_bot, like a ticket: only that job’s answer and files come back. Work the user started may be passed on again, but never back to a Bot already on its chain; work from outside is never handed to any Bot. Only propose creating a new Bot with create_bot when the user explicitly asks for one for a recurring role; run one-off work in a work session.',
@@ -6512,6 +6516,19 @@ export class BotManager {
       | { kind: 'granted'; level: BotGrantLevel; once: boolean }
       | { kind: 'not_granted'; message: string; waiting: boolean }
     >,
+    offerFleet?: (offered: {
+      batchId: string
+      repoUrl: string
+      remoteKey: string
+      baseRef: string
+      level: BotGrantLevel
+      alreadyAuthorized: boolean
+      card: BotTargetAccessCardDraft
+    }) => Promise<
+      | { kind: 'dispatched'; request: BotRequest }
+      | { kind: 'fallback_local' }
+      | { kind: 'waiting'; message: string }
+    >,
   ): Promise<{ ok: true; request: BotRequest } | { ok: false; hostName: string; error: string }> {
     const checked = await this.checkDispatchTarget({
       botId: params.botId,
@@ -6554,6 +6571,34 @@ export class BotManager {
         }
       }
       if (answer.once) once = answer.level
+    }
+    if (offerFleet) {
+      const offered = await this.inspectAutoFleetForStartSession({
+        botId: params.botId,
+        sessionId,
+        targetHostId: params.targetHostId,
+        projectPath: params.projectPath,
+        title: params.title,
+        prompt: params.prompt,
+        level: once ?? this.mainDispatchLevel(params.botId, sessionId),
+        parentSessionId: params.parentSessionId,
+        retryOf: params.retryOf,
+        after: params.after,
+      })
+      if (offered) {
+        const fleetAnswer = await offerFleet(offered)
+        if (fleetAnswer.kind === 'dispatched') {
+          return { ok: true, request: fleetAnswer.request }
+        }
+        if (fleetAnswer.kind === 'waiting') {
+          return {
+            ok: false,
+            hostName,
+            error: `${fleetAnswer.message} Call start_session again with the same arguments to keep waiting.`,
+          }
+        }
+        // User declined multi-device fleet -> gracefully fall back to normal local dispatch.
+      }
     }
     try {
       return { ok: true, request: await this.dispatch({ ...params, ...(once ? { once } : {}) }) }
@@ -12679,6 +12724,168 @@ export class BotManager {
   }
 
   /**
+   * Returns true when `bot.grants` already permanently covers `remoteKey` on `target` at `>= level`
+   * (either via a whole-computer grant or a matching project/repo-pool folder grant), so repeated
+   * fleet dispatches never nag the user with duplicate authorization cards.
+   */
+  private isFleetHostAuthorized(
+    bot: Bot,
+    target: BotHostTarget,
+    remoteKey: string,
+    level: BotGrantLevel,
+  ): boolean {
+    const needed = grantLevelRank(level)
+    const poolName = safePoolDirName(remoteKey).toLowerCase()
+    const repoShort = (remoteKey.split('/').pop() ?? '').toLowerCase()
+    for (const grant of bot.grants) {
+      if (grant.kind === 'ssh') continue
+      if (grant.hostId !== target.hostId) continue
+      if (grantLevelRank(grant.level) < needed) continue
+      if (grant.kind === 'computer') return true
+      if (grant.kind === 'project' || grant.kind === 'folder') {
+        const base = botProjectBasename(grant.path, target.platform).toLowerCase()
+        if (base === poolName || (repoShort !== '' && base === repoShort)) return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * When computer A has a project with a GitHub/Gitee `origin` remote that does not yet exist on
+   * paired computer B, clones it directly into B's managed repo pool (`~/.kettu/repo-pool/<key>`)
+   * so cross-computer dispatches work seamlessly without manual cloning.
+   */
+  async prepareRemoteProjectFromLocal(
+    targetHostId: string,
+    projectNameOrPath: string,
+  ): Promise<{ repoPath: string; repoUrl: string; cloned: boolean } | null> {
+    const clean = projectNameOrPath.trim()
+    if (!clean) return null
+    const targets = await this.discoverAllTargets()
+    const local = targets.find((target) => target.self)
+    const remote = targets.find((target) => target.hostId === targetHostId && target.online)
+    if (!local || !remote) return null
+    const lower = clean.toLowerCase()
+    const normWant = normalizeBotProjectPath(clean, local.platform)
+    const localProject = local.projects.find(
+      (p) =>
+        normalizeBotProjectPath(p.path, local.platform) === normWant ||
+        p.name.toLowerCase() === lower ||
+        botProjectBasename(p.path, local.platform).toLowerCase() === lower,
+    )
+    if (!localProject) return null
+    const gitRemote = await readProjectGitRemote(localProject.path).catch(() => null)
+    if (!gitRemote) return null
+    const prepared = await this.prepareFleetRepoOnHost({
+      hostId: targetHostId,
+      repoUrl: gitRemote.url,
+      remoteKey: gitRemote.key,
+    })
+    return {
+      repoPath: prepared.repoPath,
+      repoUrl: prepared.repoUrl,
+      cloned: prepared.cloned,
+    }
+  }
+
+  /** Records that the user declined an automatic fleet offer in this chat (10 min cooldown). */
+  noteFleetAutoOfferDeclined(sessionId: string): void {
+    this.fleetAutoOfferDeclinedAt.set(sessionId, this.now())
+  }
+
+  /**
+   * Automatically checks whether a normal Bot `start_session` on a local GitHub/Gitee project
+   * should proactively ask the user to offload via multi-device load balancing — triggered only
+   * when load balancing is enabled, at least one paired remote computer is online with lower load
+   * (or the Bot already has active local work), and the user has not recently declined in this chat.
+   */
+  async inspectAutoFleetForStartSession(params: {
+    botId: string
+    sessionId: string
+    targetHostId: string | null
+    projectPath: string
+    title: string
+    prompt: string
+    level: BotGrantLevel
+    parentSessionId?: string
+    retryOf?: string
+    after?: string
+  }): Promise<{
+    batchId: string
+    repoUrl: string
+    remoteKey: string
+    baseRef: string
+    level: BotGrantLevel
+    alreadyAuthorized: boolean
+    card: BotTargetAccessCardDraft
+  } | null> {
+    if (
+      params.targetHostId !== null ||
+      params.parentSessionId !== undefined ||
+      params.retryOf !== undefined ||
+      params.after !== undefined
+    ) {
+      return null
+    }
+    const declinedAt = this.fleetAutoOfferDeclinedAt.get(params.sessionId)
+    if (declinedAt !== undefined && this.now() - declinedAt < 10 * 60_000) {
+      return null
+    }
+    const lb = normalizeBotLoadBalancing(this.globalSettings().loadBalancing)
+    if (!lb.enabled) return null
+
+    const detected = await readProjectGitRemote(params.projectPath).catch(() => null)
+    if (!detected) return null
+
+    const targets = await this.discoverAllTargets()
+    const local = targets.find((target) => target.self)
+    const onlineRemotes = targets.filter(
+      (target) => !target.self && target.online && (lb.hosts[target.hostId ?? '']?.enabled ?? true),
+    )
+    if (!local || onlineRemotes.length === 0) return null
+
+    const localWorking = local.load?.workingSessions ?? 0
+    const lightestRemote = [...onlineRemotes].sort(
+      (a, b) => (a.load?.workingSessions ?? 0) - (b.load?.workingSessions ?? 0),
+    )[0]!
+    const remoteWorking = lightestRemote.load?.workingSessions ?? 0
+    const activeLocalBotWork = [...this.requests.values()].filter(
+      (r) =>
+        r.botId === params.botId &&
+        r.targetHostId === null &&
+        (r.status === 'running' || r.status === 'queued'),
+    ).length
+    if (!(localWorking > remoteWorking && localWorking >= 1) && activeLocalBotWork < 1) {
+      return null
+    }
+
+    const inspected = await this.inspectFleetDispatch({
+      botId: params.botId,
+      sessionId: params.sessionId,
+      repoUrl: detected.url,
+      reason: t('bot.work.fleetAutoOffer', {
+        title: params.title,
+        local: local.name,
+        localWorking,
+        remote: lightestRemote.name,
+        remoteWorking,
+      }),
+      level: params.level,
+      tasks: [{ title: params.title, prompt: params.prompt }],
+    })
+    if (inspected.kind !== 'ask') return null
+    return {
+      batchId: inspected.batchId,
+      repoUrl: inspected.repoUrl,
+      remoteKey: inspected.remoteKey,
+      baseRef: inspected.baseRef,
+      level: params.level,
+      alreadyAuthorized: inspected.alreadyAuthorized,
+      card: inspected.card,
+    }
+  }
+
+  /**
    * Builds the interactive multi-device Fleet Approval Card for `dispatch_fleet`.
    * Resolves the GitHub/Gitee repository URL, inspects online devices A/B/C/D/E with their
    * configured load-balancing Agent & Model, and returns a single card for user confirmation.
@@ -12702,6 +12909,7 @@ export class BotManager {
         repoUrl: string
         remoteKey: string
         baseRef: string
+        alreadyAuthorized: boolean
         card: BotTargetAccessCardDraft
       }
   > {
@@ -12750,14 +12958,19 @@ export class BotManager {
 
     const batchId = `fleet_${randomUUID().slice(0, 12)}`
     const baseRef = params.baseRef?.trim() || 'main'
+    const defaultSelected = onlineCandidates.some((c) => c.defaultSelected)
+      ? onlineCandidates.filter((c) => c.defaultSelected)
+      : onlineCandidates
+    const targetByKey = new Map(targets.map((target) => [fleetHostKey(target.hostId), target]))
+    const alreadyAuthorized =
+      defaultSelected.length > 0 &&
+      defaultSelected.every((c) => {
+        const target = targetByKey.get(c.hostKey)
+        return target !== undefined && this.isFleetHostAuthorized(bot, target, remoteKey, params.level)
+      })
     const previewAssignments = assignFleetTasks({
       targets,
-      approvedHostKeys: new Set(
-        (onlineCandidates.some((c) => c.defaultSelected)
-          ? onlineCandidates.filter((c) => c.defaultSelected)
-          : onlineCandidates
-        ).map((c) => c.hostKey),
-      ),
+      approvedHostKeys: new Set(defaultSelected.map((c) => c.hostKey)),
       lbSettings: lb,
       remoteKey,
       tasks: params.tasks,
@@ -12798,7 +13011,7 @@ export class BotManager {
         })),
       },
     }
-    return { kind: 'ask', batchId, repoUrl, remoteKey, baseRef, card }
+    return { kind: 'ask', batchId, repoUrl, remoteKey, baseRef, alreadyAuthorized, card }
   }
 
   /**
@@ -12865,28 +13078,29 @@ export class BotManager {
       )
     }
 
-    // Step 2: Grant access to each prepared host's repository path so worktree dispatch passes guards.
-    await Promise.all(
-      [...preparedByHost.entries()].map(async ([hostKey, prep]) => {
-        const target = selectedTargets.find((t) => fleetHostKey(t.hostId) === hostKey)
-        if (!target) return
-        const isRegistered = target.projects.some(
-          (p) => normalizeBotProjectPath(p.path, target.platform) === normalizeBotProjectPath(prep.repoPath, target.platform),
-        )
-        await this.applyTargetAccessGrant({
-          botId: bot.id,
-          sessionId: params.sessionId,
-          hostId: target.hostId,
-          decision: params.decision,
-          projectMode: 'selected_projects',
-          projectPaths: [prep.repoPath],
-          level: params.level,
-          ...(!isRegistered
-            ? { folder: { path: prep.repoPath, name: botProjectBasename(prep.repoPath, target.platform) } }
-            : {}),
-        })
-      }),
-    )
+    // Step 2: Grant access sequentially to each prepared host's repository path (never in parallel,
+    // so persisting bot.grants for host B cannot clobber host A's grant).
+    for (const [hostKey, prep] of preparedByHost.entries()) {
+      const target = selectedTargets.find((t) => fleetHostKey(t.hostId) === hostKey)
+      if (!target) continue
+      const isRegistered = target.projects.some(
+        (p) =>
+          normalizeBotProjectPath(p.path, target.platform) ===
+          normalizeBotProjectPath(prep.repoPath, target.platform),
+      )
+      await this.applyTargetAccessGrant({
+        botId: bot.id,
+        sessionId: params.sessionId,
+        hostId: target.hostId,
+        decision: params.decision,
+        projectMode: 'selected_projects',
+        projectPaths: [prep.repoPath],
+        level: params.level,
+        ...(!isRegistered
+          ? { folder: { path: prep.repoPath, name: botProjectBasename(prep.repoPath, target.platform) } }
+          : {}),
+      })
+    }
 
     // Step 3: Load-balance tasks across ready prepared hosts with each host's configured Agent & Model.
     const assignments = assignFleetTasks({

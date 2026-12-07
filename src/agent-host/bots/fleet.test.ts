@@ -145,6 +145,44 @@ describe('fleet load balancing & git sync', () => {
     )
   })
 
+  it('matches same-harness agents across multi-account instances and never leaks an incompatible model across harnesses', () => {
+    const remoteKey = 'github.com/org/app'
+    const targets: BotHostTarget[] = [
+      makeTarget({
+        hostId: 'mbp-with-agy',
+        name: 'MacbookPro',
+        agents: [
+          { id: 'claude-code', name: 'Claude Code', ready: true, mcp: true },
+          { id: 'antigravity', name: 'Antigravity', ready: true, mcp: true },
+        ],
+      }),
+      makeTarget({
+        hostId: 'box-claude-only',
+        name: 'ClaudeOnlyBox',
+        agents: [{ id: 'claude-code', name: 'Claude Code', ready: true, mcp: true }],
+      }),
+    ]
+    const candidates = buildFleetCandidates({
+      targets,
+      lbSettings: { enabled: true, syncFeatureUpdates: true, autoPushBranches: true, hosts: {} },
+      remoteKey,
+      defaultAgentId: 'antigravity~antigravity-tony',
+      defaultModel: 'gemini-4-neon',
+    })
+    // Multi-account antigravity~tony matches antigravity on MacbookPro and keeps gemini-4-neon.
+    expect(candidates[0]).toMatchObject({
+      hostKey: 'mbp-with-agy',
+      agentId: 'antigravity',
+      model: 'gemini-4-neon',
+    })
+    // Host with only claude-code MUST NOT inherit gemini-4-neon (falls back to null -> agent default).
+    expect(candidates[1]).toMatchObject({
+      hostKey: 'box-claude-only',
+      agentId: 'claude-code',
+      model: null,
+    })
+  })
+
   describe('real git repo pool & peer branch sync', () => {
     let tmpDir: string
     let bareOrigin: string

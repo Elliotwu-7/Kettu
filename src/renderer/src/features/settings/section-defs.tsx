@@ -132,6 +132,7 @@ import {
   OtherAccountHosts,
   SelfRow,
 } from './hosts-section'
+import { SyncConfigButton } from './config-sync-dialog'
 import { ClientRelayNodesSummary } from './client-relay-nodes'
 import {
   AutoPublishSwitch,
@@ -1534,6 +1535,7 @@ function useDesktopHostsSection(): SectionDef {
     actions: (
       <>
         {hasRemoteHosts && <CheckAllUpdatesButton />}
+        <SyncConfigButton />
         <ConnectPhoneButton />
         <AddHostButton />
       </>

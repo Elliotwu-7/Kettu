@@ -2186,7 +2186,8 @@
       "queueFull": "{{name}} 排满了（{{max}} 件在排队），这件没收下，稍后再来。",
       "queueExpiredBody": "「{{title}}」排了 24 小时还没轮到，已过期。",
       "queueExpiredError": "排了 24 小时还没轮到",
-      "startAsk": "开始「{{title}}」"
+      "startAsk": "开始「{{title}}」",
+      "fleetAutoOffer": "检测到 {{local}} 当前运行 {{localWorking}} 个任务，而 {{remote}} 较空闲（{{remoteWorking}} 个任务），是否启用多机负载均衡执行「{{title}}」？（拒绝则直接在本机运行）"
     },
     "channel": {
       "notInstalled": "这个渠道插件没装，或者关着。",

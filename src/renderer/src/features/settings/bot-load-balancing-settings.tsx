@@ -2,8 +2,8 @@
 // lets users configure per-device (A/B/C/D/E) Agent, Model, concurrency cap, and feature-sync
 // behavior ahead of time so Bot fleet dispatches automatically pick each device's preferred setup.
 
-import { useCallback, useEffect, useState, type KeyboardEvent } from 'react'
-import { ArrowDown01Icon, ComputerIcon } from '@hugeicons/core-free-icons'
+import { useEffect, useState, type KeyboardEvent } from 'react'
+import { ArrowDown01Icon, ComputerIcon, Share08Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
   BOT_GLOBAL_CONCURRENT_MAX,
@@ -13,17 +13,12 @@ import {
   type BotLoadBalancingHostConfig,
   type BotLoadBalancingSettings,
 } from '@shared/bots'
-import type {
-  ConfigSyncPendingView,
-  ConfigSyncPushResult,
-  ConfigSyncScope,
-} from '@shared/config-sync'
 import type { AgentId } from '@shared/thread'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Checkbox } from '@renderer/components/ui/checkbox'
-import { hostAt } from '@renderer/lib/host'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useHostScope } from '@renderer/stores/host-scope'
+import { SyncConfigDialog } from './config-sync-dialog'
 import { ControlError, SetButton, SetInput, SettingSwitch } from './controls'
 import { BlockLine } from './rows'
 import { useApply } from './use-apply'
@@ -49,6 +44,7 @@ export function BotLoadBalancingBlock({ text }: { text: React.ReactNode }) {
   const targets = useBotsStore((s) => s.targets)
   const refreshTargets = useBotsStore((s) => s.refreshTargets)
   const [apply, error] = useApply()
+  const [syncOpen, setSyncOpen] = useState(false)
 
   useEffect(() => {
     void refreshTargets(hostId)
@@ -138,272 +134,22 @@ export function BotLoadBalancingBlock({ text }: { text: React.ReactNode }) {
             </div>
           )}
 
-          <CrossDeviceConfigSyncCard
-            hostId={hostId}
-            remoteTargets={targets.filter((target) => target.hostId !== null)}
-          />
-        </div>
-      )}
-    </div>
-  )
-}
-
-function CrossDeviceConfigSyncCard({
-  hostId,
-  remoteTargets,
-}: {
-  hostId: string | null
-  remoteTargets: { hostId: string | null; name: string; online: boolean }[]
-}) {
-  const { t } = useTranslation('settings')
-  const [scopes, setScopes] = useState<ConfigSyncScope[]>([
-    'git_credentials',
-    'ssh',
-    'agent_accounts',
-  ])
-  const [selectedHostIds, setSelectedHostIds] = useState<string[]>([])
-  const [sending, setSending] = useState(false)
-  const [offerResult, setOfferResult] = useState<ConfigSyncPushResult | null>(null)
-  const [pending, setPending] = useState<ConfigSyncPendingView[]>([])
-  const [codeDrafts, setCodeDrafts] = useState<Record<string, string>>({})
-  const [syncError, setSyncError] = useState<string | null>(null)
-  const [syncSuccess, setSyncSuccess] = useState<string | null>(null)
-  const [busySyncId, setBusySyncId] = useState<string | null>(null)
-
-  const refreshPending = useCallback(async () => {
-    try {
-      const list = await hostAt(hostId, 'configSync.listPending', undefined)
-      setPending(list)
-    } catch {
-      // Older hosts without configSync RPC ignore cleanly.
-    }
-  }, [hostId])
-
-  useEffect(() => {
-    let cancelled = false
-    hostAt(hostId, 'configSync.listPending', undefined)
-      .then((list) => {
-        if (!cancelled) setPending(list)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [hostId])
-
-  const onlineRemotes = remoteTargets.filter((item) => item.online && item.hostId !== null)
-
-  const toggleScope = (scope: ConfigSyncScope) => {
-    setScopes((prev) =>
-      prev.includes(scope) ? prev.filter((item) => item !== scope) : [...prev, scope],
-    )
-  }
-
-  const toggleTarget = (id: string) => {
-    setSelectedHostIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
-    )
-  }
-
-  const sendOffer = async () => {
-    const picked =
-      selectedHostIds.length > 0
-        ? selectedHostIds
-        : onlineRemotes.map((item) => item.hostId!).filter(Boolean)
-    if (picked.length === 0 || scopes.length === 0 || sending) return
-    setSending(true)
-    setSyncError(null)
-    setSyncSuccess(null)
-    try {
-      const res = await hostAt(hostId, 'configSync.pushToHosts', { hostIds: picked, scopes })
-      setOfferResult(res)
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSending(false)
-    }
-  }
-
-  const applyPending = async (syncId: string) => {
-    const code = (codeDrafts[syncId] ?? '').trim()
-    if (!code || busySyncId) return
-    setBusySyncId(syncId)
-    setSyncError(null)
-    setSyncSuccess(null)
-    try {
-      const res = await hostAt(hostId, 'configSync.applyPending', { syncId, code })
-      setSyncSuccess(
-        t('agents.bots.loadBalancing.syncApplied', {
-          git: res.writtenGitHosts,
-          ssh: res.writtenSshFiles,
-          agent: res.writtenAgentFiles,
-        }),
-      )
-      await refreshPending()
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : String(err))
-      await refreshPending()
-    } finally {
-      setBusySyncId(null)
-    }
-  }
-
-  const rejectPending = async (syncId: string) => {
-    if (busySyncId) return
-    setBusySyncId(syncId)
-    try {
-      await hostAt(hostId, 'configSync.rejectPending', { syncId })
-      await refreshPending()
-    } finally {
-      setBusySyncId(null)
-    }
-  }
-
-  return (
-    <div className="flex flex-col gap-2.5 rounded-md border border-[var(--border-subtle)] p-3 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <div className="font-medium text-[var(--text-primary)]">
-            {t('agents.bots.loadBalancing.configSyncTitle')}
-          </div>
-          <div className="text-[var(--text-tertiary)]">
-            {t('agents.bots.loadBalancing.configSyncDesc')}
-          </div>
-        </div>
-        <SetButton size="sm" variant="secondary" onClick={() => void refreshPending()}>
-          {t('agents.bots.loadBalancing.refreshPending')}
-        </SetButton>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-3 text-[var(--text-secondary)]">
-        <label className="inline-flex items-center gap-1.5 cursor-pointer">
-          <Checkbox
-            checked={scopes.includes('git_credentials')}
-            onCheckedChange={() => toggleScope('git_credentials')}
-          />
-          <span>{t('agents.bots.loadBalancing.scopeGit')}</span>
-        </label>
-        <label className="inline-flex items-center gap-1.5 cursor-pointer">
-          <Checkbox
-            checked={scopes.includes('ssh')}
-            onCheckedChange={() => toggleScope('ssh')}
-          />
-          <span>{t('agents.bots.loadBalancing.scopeSsh')}</span>
-        </label>
-        <label className="inline-flex items-center gap-1.5 cursor-pointer">
-          <Checkbox
-            checked={scopes.includes('agent_accounts')}
-            onCheckedChange={() => toggleScope('agent_accounts')}
-          />
-          <span>{t('agents.bots.loadBalancing.scopeAgent')}</span>
-        </label>
-      </div>
-
-      {onlineRemotes.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          {onlineRemotes.map((item) => {
-            const id = item.hostId!
-            const checked = selectedHostIds.length === 0 || selectedHostIds.includes(id)
-            return (
-              <label key={id} className="inline-flex items-center gap-1.5 cursor-pointer">
-                <Checkbox checked={checked} onCheckedChange={() => toggleTarget(id)} />
-                <span className="text-[var(--text-primary)]">{item.name}</span>
-              </label>
-            )
-          })}
-          <SetButton
-            size="sm"
-            disabled={sending || scopes.length === 0}
-            onClick={() => void sendOffer()}
-          >
-            {sending
-              ? t('agents.bots.loadBalancing.syncSending')
-              : t('agents.bots.loadBalancing.syncSendBtn')}
-          </SetButton>
-        </div>
-      )}
-
-      {offerResult && (
-        <div className="rounded border border-[var(--border-subtle)] px-3 py-2 flex flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[var(--text-secondary)]">
-              {t('agents.bots.loadBalancing.syncCodeLabel')}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <span className="text-xs text-[var(--text-tertiary)]">
+              {t('settings:agents.bots.loadBalancing.configSyncDesc')}
             </span>
-            <code className="font-mono text-sm font-semibold tracking-wider text-[var(--text-primary)]">
-              {offerResult.code}
-            </code>
-          </div>
-          <div className="text-[var(--text-tertiary)]">
-            {offerResult.deliveredHosts
-              .map((h) => `${h.hostName}: ${h.ok ? 'OK' : (h.error ?? 'Failed')}`)
-              .join(' · ')}
-          </div>
-        </div>
-      )}
-
-      {pending.length > 0 && (
-        <div className="flex flex-col gap-2 pt-1">
-          <div className="font-medium text-[var(--text-primary)]">
-            {t('agents.bots.loadBalancing.pendingInboundTitle')}
-          </div>
-          {pending.map((item) => (
-            <div
-              key={item.syncId}
-              className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border-subtle)] px-2.5 py-2"
+            <SetButton
+              size="sm"
+              variant="secondary"
+              icon={<Icon icon={Share08Icon} size={13} />}
+              onClick={() => setSyncOpen(true)}
             >
-              <div className="flex flex-col gap-0.5">
-                <span className="font-medium text-[var(--text-primary)]">
-                  {t('agents.bots.loadBalancing.pendingFrom', { sender: item.senderName })}
-                </span>
-                <span className="text-[var(--text-tertiary)]">
-                  {[
-                    item.summary.gitCredentialHosts.length > 0
-                      ? `Git: ${item.summary.gitCredentialHosts.join(', ')}`
-                      : null,
-                    item.summary.sshFiles.length > 0
-                      ? `SSH: ${item.summary.sshFiles.length}`
-                      : null,
-                    item.summary.agentFiles.length > 0 || item.summary.hasAgentSettings
-                      ? `Agents: ${item.summary.agentFiles.length}`
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <SetInput
-                  aria-label={t('agents.bots.loadBalancing.enterCodePlaceholder')}
-                  value={codeDrafts[item.syncId] ?? ''}
-                  placeholder={t('agents.bots.loadBalancing.enterCodePlaceholder')}
-                  className="w-32 font-mono uppercase"
-                  onChange={(e) =>
-                    setCodeDrafts((prev) => ({ ...prev, [item.syncId]: e.target.value }))
-                  }
-                />
-                <SetButton
-                  size="sm"
-                  disabled={busySyncId === item.syncId || !(codeDrafts[item.syncId] ?? '').trim()}
-                  onClick={() => void applyPending(item.syncId)}
-                >
-                  {t('agents.bots.loadBalancing.verifyApplyBtn')}
-                </SetButton>
-                <SetButton
-                  size="sm"
-                  variant="secondary"
-                  disabled={busySyncId === item.syncId}
-                  onClick={() => void rejectPending(item.syncId)}
-                >
-                  {t('agents.bots.loadBalancing.rejectBtn')}
-                </SetButton>
-              </div>
-            </div>
-          ))}
+              {t('settings:agents.bots.loadBalancing.syncConfigButton')}
+            </SetButton>
+          </div>
+          <SyncConfigDialog open={syncOpen} onOpenChange={setSyncOpen} />
         </div>
       )}
-
-      {syncSuccess && <p className="text-[var(--text-secondary)]">{syncSuccess}</p>}
-      <ControlError error={syncError} />
     </div>
   )
 }

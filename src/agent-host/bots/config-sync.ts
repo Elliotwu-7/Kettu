@@ -3,7 +3,7 @@
 // wrong attempts) so GitHub/Gitee credentials, SSH keys/config, and Agent account configs transfer
 // cleanly across paired devices (A/B/C/D/E) without ever exposing plaintext on the wire.
 
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto'
+import { createCipheriv, createDecipheriv, randomBytes, randomInt, scryptSync } from 'node:crypto'
 import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
@@ -17,7 +17,6 @@ import type {
 export const CONFIG_SYNC_TTL_MS = 5 * 60_000
 export const CONFIG_SYNC_MAX_ATTEMPTS = 5
 const MAX_SYNC_FILE_BYTES = 256 * 1024
-const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 
 export interface SyncFileBlob {
   /** Relative path under the user's home directory (e.g. `.ssh/id_ed25519`, `.config/gh/hosts.yml`). */
@@ -37,14 +36,12 @@ export interface ConfigSyncPlaintextBundle {
   agentSettings?: Record<string, unknown>
 }
 
-/** Generates an unambiguous 8-character verification code formatted as `XXXX-XXXX`. */
+/**
+ * Generates a 6-digit one-time verification code matching Kettu's phone pairing code format
+ * (`000000`–`999999`, rendered as `123 456` by `<PairCode />`).
+ */
 export function generateSyncVerificationCode(): string {
-  const bytes = randomBytes(8)
-  let raw = ''
-  for (let i = 0; i < 8; i++) {
-    raw += CODE_ALPHABET[bytes[i]! % CODE_ALPHABET.length]!
-  }
-  return `${raw.slice(0, 4)}-${raw.slice(4)}`
+  return String(randomInt(0, 1_000_000)).padStart(6, '0')
 }
 
 export function normalizeVerificationCode(input: string): string {

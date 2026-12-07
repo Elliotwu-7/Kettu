@@ -63,6 +63,7 @@ import type { Caller } from '../artifacts/tools'
 import { MAX_REPLY_LIMIT, sliceReply } from '../session-tools'
 import { parseDeliveryReport, REPORT_DELIVERY, type BotDeliveryReport } from './delivery'
 import type { FleetTaskInput } from './fleet'
+import type { BotTargetAccessCardDraft } from './manager'
 
 export const LIST_BOTS = 'list_bots'
 export const REQUEST_BOT_TARGET_ACCESS = 'request_bot_target_access'
@@ -838,6 +839,7 @@ export interface BotToolsDeps {
         repoUrl: string
         remoteKey: string
         baseRef: string
+        alreadyAuthorized?: boolean
         card: BotTargetAccessAsk
       }
   >
@@ -1388,6 +1390,114 @@ export class BotTools {
       return { kind: 'granted', level: params.level, once: false }
     }
     return { kind: 'not_granted', message: text, waiting: data.outcome === 'waiting' }
+  }
+
+  /**
+   * Automatically shows the multi-device Fleet Approval Card during a normal Bot `start_session`
+   * when this computer is busy and an idle paired remote computer is available. Approving runs
+   * the task through `executeFleetDispatch`; declining gracefully falls back to local execution.
+   */
+  async offerAutoFleetForDispatch(
+    caller: Caller,
+    params: {
+      botId: string
+      title: string
+      prompt: string
+      offered: {
+        batchId: string
+        repoUrl: string
+        remoteKey: string
+        baseRef: string
+        level: BotGrantLevel
+        alreadyAuthorized?: boolean
+        card: BotTargetAccessCardDraft
+      }
+      onDeclined?: () => void
+    },
+  ): Promise<
+    | { kind: 'dispatched'; request: BotRequest }
+    | { kind: 'fallback_local' }
+    | { kind: 'waiting'; message: string }
+  > {
+    if (!this.deps.executeFleetDispatch || !this.deps.askTargetAccess) {
+      return { kind: 'fallback_local' }
+    }
+    const { offered } = params
+    // Already permanently granted for these devices + repo -> load-balance directly without nagging.
+    if (offered.alreadyAuthorized) {
+      const selectedHostKeys =
+        offered.card.fleet?.candidates.filter((c) => c.defaultSelected).map((c) => c.hostKey) ?? []
+      if (selectedHostKeys.length > 0) {
+        try {
+          const executed = await this.deps.executeFleetDispatch({
+            botId: params.botId,
+            sessionId: caller.sessionId,
+            batchId: offered.batchId,
+            repoUrl: offered.repoUrl,
+            remoteKey: offered.remoteKey,
+            baseRef: offered.baseRef,
+            decision: 'allow_permanent',
+            level: offered.level,
+            selectedHostKeys,
+            tasks: [{ title: params.title, prompt: params.prompt }],
+          })
+          if (executed.dispatched[0]) {
+            return { kind: 'dispatched', request: executed.dispatched[0] }
+          }
+        } catch {
+          return { kind: 'fallback_local' }
+        }
+      }
+    }
+    const key = `fleet-auto:${params.botId}:${offered.remoteKey}:${params.title}`
+    const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
+    let dispatched: BotRequest | null = null
+    let result: CallToolResult
+    try {
+      result = await this.runTargetAccessCard(caller, key, offered.card, waitMs, {
+        onApproved: async (grant) => {
+          const allowed =
+            grant.level && grantLevelRank(grant.level) < grantLevelRank(offered.level)
+              ? grant.level
+              : offered.level
+          const selectedHostKeys =
+            grant.selectedHostIds && grant.selectedHostIds.length > 0
+              ? grant.selectedHostIds
+              : (offered.card.fleet?.candidates
+                  .filter((c) => c.defaultSelected)
+                  .map((c) => c.hostKey) ?? [])
+          const executed = await this.deps.executeFleetDispatch!({
+            botId: params.botId,
+            sessionId: caller.sessionId,
+            batchId: offered.batchId,
+            repoUrl: offered.repoUrl,
+            remoteKey: offered.remoteKey,
+            baseRef: offered.baseRef,
+            decision: grant.decision,
+            level: allowed,
+            selectedHostKeys,
+            tasks: [{ title: params.title, prompt: params.prompt }],
+          })
+          dispatched = executed.dispatched[0] ?? null
+          return okResult(dispatched ? 'Fleet dispatch approved.' : 'Fallback to local dispatch.', {
+            outcome: dispatched ? 'approved' : 'fallback_local',
+          })
+        },
+        onRejected: (decision) => {
+          if (decision === 'decline') params.onDeclined?.()
+          return okResult(`Auto fleet offer ${decision}.`, { outcome: decision })
+        },
+      })
+    } catch {
+      return { kind: 'fallback_local' }
+    }
+    if (dispatched) return { kind: 'dispatched', request: dispatched }
+    const data = (result.structuredContent ?? {}) as Record<string, unknown>
+    if (data.outcome === 'waiting') {
+      const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n')
+      return { kind: 'waiting', message: text }
+    }
+    return { kind: 'fallback_local' }
   }
 
   private async requestTargetAccess(
@@ -2259,6 +2369,63 @@ export class BotTools {
       throw new Refusal(inspected.reason)
     }
 
+    const executeApproved = async (
+      decision: 'allow_once' | 'allow_permanent',
+      allowed: BotGrantLevel,
+      selectedHostKeys: string[],
+    ): Promise<CallToolResult> => {
+      const executed = await this.deps.executeFleetDispatch!({
+        botId,
+        sessionId: caller.sessionId,
+        batchId: inspected.batchId,
+        repoUrl: inspected.repoUrl,
+        remoteKey: inspected.remoteKey,
+        baseRef: inspected.baseRef,
+        ...(featureKey ? { featureKey } : {}),
+        decision,
+        level: allowed,
+        selectedHostKeys,
+        tasks,
+      })
+      const summaryLines = executed.dispatched.map(
+        (r) =>
+          `- [${r.id}] "${r.title}" -> ${r.targetHostName} (${r.agentId}${r.model ? ` / ${r.model}` : ''}, branch=${r.fleet?.pushedBranch ?? r.branch ?? 'worktree'})`,
+      )
+      const failLines = executed.failures.map(
+        (f) => `- FAILED (${f.taskTitle ?? f.hostKey ?? 'node'}): ${f.error}`,
+      )
+      const text = [
+        `Fleet batch ${executed.batchId} approved and dispatched (${executed.dispatched.length}/${tasks.length} tasks started in parallel):`,
+        ...summaryLines,
+        ...failLines,
+      ].join('\n')
+      return okResult(text, {
+        outcome: 'approved',
+        batchId: executed.batchId,
+        dispatched: executed.dispatched.map((r) => ({
+          requestId: r.id,
+          sessionId: r.sessionId,
+          title: r.title,
+          hostId: r.targetHostId,
+          hostName: r.targetHostName,
+          agentId: r.agentId,
+          model: r.model,
+          branch: r.fleet?.pushedBranch ?? r.branch,
+        })),
+        failures: executed.failures,
+      })
+    }
+
+    if (inspected.alreadyAuthorized) {
+      const defaultKeys =
+        inspected.card.fleet?.candidates
+          .filter((c) => c.defaultSelected)
+          .map((c) => c.hostKey) ?? []
+      if (defaultKeys.length > 0) {
+        return executeApproved('allow_permanent', level, defaultKeys)
+      }
+    }
+
     const key = `fleet:${botId}:${inspected.remoteKey}:${tasks.map((t) => t.title).join('|')}`
     const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
     return this.runTargetAccessCard(caller, key, inspected.card, waitMs, {
@@ -2271,46 +2438,7 @@ export class BotTools {
             : (inspected.card.fleet?.candidates
                 .filter((c) => c.defaultSelected)
                 .map((c) => c.hostKey) ?? [])
-        const executed = await this.deps.executeFleetDispatch!({
-          botId,
-          sessionId: caller.sessionId,
-          batchId: inspected.batchId,
-          repoUrl: inspected.repoUrl,
-          remoteKey: inspected.remoteKey,
-          baseRef: inspected.baseRef,
-          ...(featureKey ? { featureKey } : {}),
-          decision: grant.decision,
-          level: allowed,
-          selectedHostKeys,
-          tasks,
-        })
-        const summaryLines = executed.dispatched.map(
-          (r) =>
-            `- [${r.id}] "${r.title}" -> ${r.targetHostName} (${r.agentId}${r.model ? ` / ${r.model}` : ''}, branch=${r.fleet?.pushedBranch ?? r.branch ?? 'worktree'})`,
-        )
-        const failLines = executed.failures.map(
-          (f) => `- FAILED (${f.taskTitle ?? f.hostKey ?? 'node'}): ${f.error}`,
-        )
-        const text = [
-          `Fleet batch ${executed.batchId} approved and dispatched (${executed.dispatched.length}/${tasks.length} tasks started in parallel):`,
-          ...summaryLines,
-          ...failLines,
-        ].join('\n')
-        return okResult(text, {
-          outcome: 'approved',
-          batchId: executed.batchId,
-          dispatched: executed.dispatched.map((r) => ({
-            requestId: r.id,
-            sessionId: r.sessionId,
-            title: r.title,
-            hostId: r.targetHostId,
-            hostName: r.targetHostName,
-            agentId: r.agentId,
-            model: r.model,
-            branch: r.fleet?.pushedBranch ?? r.branch,
-          })),
-          failures: executed.failures,
-        })
+        return executeApproved(grant.decision, allowed, selectedHostKeys)
       },
       onRejected: (decision) =>
         okResult(

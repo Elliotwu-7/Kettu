@@ -2170,6 +2170,8 @@ export class AgentHost {
         rearmBotWork: (targetHostId, sessionId) =>
           this.bots.rearmForRework(targetHostId, sessionId),
         botTargets: (botId, sessionId) => this.bots.listTargets(botId, sessionId),
+        botPrepareRemoteProject: (targetHostId, projectNameOrPath) =>
+          this.bots.prepareRemoteProjectFromLocal(targetHostId, projectNameOrPath),
         botDispatch: async (params) => {
           const started = await this.bots.dispatchAsking(
             {
@@ -2202,6 +2204,19 @@ export class AgentHost {
                   reason: t('bot.work.startAsk', { title: params.title }),
                 },
               ),
+            params.fromFolderWork
+              ? undefined
+              : (offered) =>
+                  this.botTools.offerAutoFleetForDispatch(
+                    { sessionId: params.sourceSessionId, project: '' },
+                    {
+                      botId: params.botId,
+                      title: params.title,
+                      prompt: params.prompt,
+                      offered,
+                      onDeclined: () => this.bots.noteFleetAutoOfferDeclined(params.sourceSessionId),
+                    },
+                  ),
           )
           if (!started.ok) {
             return {

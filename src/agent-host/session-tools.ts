@@ -320,6 +320,14 @@ export interface SessionToolsDeps {
   ): Promise<{ rollback: () => Promise<void> } | null>
   /** Lists authorized computers, projects, and extra folders for a Bot main session. */
   botTargets?(botId: string, sessionId: string): Promise<BotHostTarget[]>
+  /**
+   * When a Bot dispatches a project that exists on this computer (A) to a paired remote computer
+   * (B) that does not have it yet, clones its GitHub/Gitee `origin` directly onto B.
+   */
+  botPrepareRemoteProject?(
+    targetHostId: string,
+    projectNameOrPath: string,
+  ): Promise<{ repoPath: string; repoUrl: string; cloned: boolean } | null>
   /** Routes `start_session` from a Bot main conversation through Bot quotas, queue, and ledger. */
   botDispatch?(params: {
     botId: string
@@ -2968,7 +2976,18 @@ export class SessionTools {
         }
         projectPath = resolved.path
       } catch (error) {
-        mapHostError(error)
+        if (targetHost.hostId !== null && cleanParam !== '' && this.deps.botPrepareRemoteProject) {
+          const cloned = await this.deps
+            .botPrepareRemoteProject(targetHost.hostId, cleanParam)
+            .catch(() => null)
+          if (cloned?.repoPath) {
+            projectPath = cloned.repoPath
+          } else {
+            mapHostError(error)
+          }
+        } else {
+          mapHostError(error)
+        }
       }
     } else if (typeof params.projectParam === 'string' && params.projectParam.trim() !== '') {
       projectPath = params.projectParam.trim()

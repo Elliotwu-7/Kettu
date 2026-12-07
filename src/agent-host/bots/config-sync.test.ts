@@ -61,7 +61,7 @@ describe('verification-code encrypted cross-device config sync', () => {
     expect(summary.hasAgentSettings).toBe(true)
 
     const code = generateSyncVerificationCode()
-    expect(code).toMatch(/^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/)
+    expect(code).toMatch(/^\d{6}$/)
 
     const envelope = encryptConfigSyncBundle({
       syncId: 'sync-1',
@@ -82,8 +82,8 @@ describe('verification-code encrypted cross-device config sync', () => {
     // Wrong code fails without consuming all attempts.
     expect(() => vault.unlockAndConsume('sync-1', 'WRONG-CODE')).toThrow(/Invalid verification code/)
 
-    // Correct code unlocks (case/hyphen insensitive) and consumes the envelope once.
-    const unlocked = vault.unlockAndConsume('sync-1', code.toLowerCase().replace('-', ''))
+    // Correct code unlocks (space/hyphen insensitive) and consumes the envelope once.
+    const unlocked = vault.unlockAndConsume('sync-1', `${code.slice(0, 3)} ${code.slice(3)}`)
     expect(vault.listPending()).toHaveLength(0)
 
     let appliedSettings: Record<string, unknown> | null = null

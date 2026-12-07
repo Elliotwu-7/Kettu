@@ -16,7 +16,7 @@ import {
   type BotPrepareFleetRepoResult,
   type BotSyncFleetBranchResult,
 } from '@shared/bots'
-import type { AgentId } from '@shared/thread'
+import { harnessOf, type AgentId } from '@shared/thread'
 
 const execFileAsync = promisify(execFile)
 const GIT_TIMEOUT_MS = 90_000
@@ -68,7 +68,7 @@ function cleanRepoPath(raw: string): string | null {
   return cleaned
 }
 
-function safePoolDirName(remoteKey: string): string {
+export function safePoolDirName(remoteKey: string): string {
   return remoteKey.replace(/[^a-z0-9._-]+/gi, '__').slice(0, 120)
 }
 
@@ -306,13 +306,49 @@ function resolveAgentForTarget(
     // Allow fallback when targets come from simplified unit tests without agent lists.
     return target.agents.length === 0 ? (preferredAgentId ?? fallbackAgentId) : null
   }
-  if (preferredAgentId && readyAgents.some((a) => a.id === preferredAgentId)) {
-    return preferredAgentId
+  if (preferredAgentId) {
+    if (readyAgents.some((a) => a.id === preferredAgentId)) return preferredAgentId
+    const prefHarness = harnessOf(preferredAgentId)
+    const samePrefHarness = readyAgents.find((a) => harnessOf(a.id) === prefHarness)
+    if (samePrefHarness) return samePrefHarness.id
   }
   if (readyAgents.some((a) => a.id === fallbackAgentId)) {
     return fallbackAgentId
   }
+  // Match same harness across multi-account instances (e.g. antigravity~tony -> antigravity).
+  const fallbackHarness = harnessOf(fallbackAgentId)
+  const sameFallbackHarness = readyAgents.find((a) => harnessOf(a.id) === fallbackHarness)
+  if (sameFallbackHarness) return sameFallbackHarness.id
   return readyAgents[0]!.id
+}
+
+/**
+ * Resolves a harness-compatible model and effort for `effectiveAgent` so a Bot's default model
+ * (e.g. `gemini-4-neon` on Antigravity) is never leaked onto a different harness (e.g. Claude Code).
+ */
+function resolveModelAndEffort(
+  cfg: BotLoadBalancingHostConfig,
+  effectiveAgent: AgentId,
+  defaultAgentId: AgentId,
+  defaultModel: string | null,
+  defaultEffort: string | null,
+): { model: string | null; effort: string | null } {
+  const effectiveHarness = harnessOf(effectiveAgent)
+  const cfgMatchesHarness = !cfg.agentId || harnessOf(cfg.agentId) === effectiveHarness
+  const sameHarnessAsDefault = effectiveHarness === harnessOf(defaultAgentId)
+  const model =
+    cfgMatchesHarness && cfg.model
+      ? cfg.model
+      : sameHarnessAsDefault && (!cfg.agentId || harnessOf(cfg.agentId) === harnessOf(defaultAgentId))
+        ? defaultModel
+        : null
+  const effort =
+    cfgMatchesHarness && cfg.effort !== undefined && cfg.effort !== null
+      ? cfg.effort
+      : sameHarnessAsDefault && (!cfg.agentId || harnessOf(cfg.agentId) === harnessOf(defaultAgentId))
+        ? defaultEffort
+        : null
+  return { model, effort }
 }
 
 /**
@@ -338,7 +374,13 @@ export function buildFleetCandidates(params: {
     const cfg = resolveHostConfig(lb, hostKey)
     const resolvedAgent = resolveAgentForTarget(target, cfg.agentId, params.defaultAgentId)
     const effectiveAgent = resolvedAgent ?? cfg.agentId ?? params.defaultAgentId
-    const effectiveModel = cfg.model ?? (cfg.agentId && cfg.agentId !== params.defaultAgentId ? null : params.defaultModel)
+    const { model: effectiveModel } = resolveModelAndEffort(
+      cfg,
+      effectiveAgent,
+      params.defaultAgentId,
+      params.defaultModel,
+      null,
+    )
     const hasLocalRepo = target.projects.some((p) => p.gitRemoteKey === params.remoteKey)
     const enabledByPrefs = preferredSet ? preferredSet.has(hostKey) : cfg.enabled
     return {
@@ -379,14 +421,13 @@ export function assignFleetTasks(params: {
       const cfg = resolveHostConfig(lb, hostKey)
       const agentId = resolveAgentForTarget(target, cfg.agentId, params.defaultAgentId)
       if (!agentId) return null
-      const model =
-        cfg.model ?? (cfg.agentId && cfg.agentId !== params.defaultAgentId ? null : params.defaultModel)
-      const effort =
-        cfg.effort !== undefined
-          ? cfg.effort
-          : cfg.agentId && cfg.agentId !== params.defaultAgentId
-            ? null
-            : (params.defaultEffort ?? null)
+      const { model, effort } = resolveModelAndEffort(
+        cfg,
+        agentId,
+        params.defaultAgentId,
+        params.defaultModel,
+        params.defaultEffort ?? null,
+      )
       const capacity = cfg.maxConcurrent ?? params.globalMaxConcurrent ?? 4
       const hasLocalRepo = target.projects.some((p) => p.gitRemoteKey === params.remoteKey)
       return {

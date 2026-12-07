@@ -12,7 +12,7 @@ export class ValidationError extends Error {}
 
 const MAX_ID = 256
 const MAX_SEQ = Number.MAX_SAFE_INTEGER
-const DEVICE_ID = /^(ios-sim|ios|android|avd):[\w.:\-@]+$/
+const DEVICE_ID = /^(ios-sim|ios|android|avd|harmony|hvd):[\w.:\-@]+$/
 const KEY_CODE = /^[A-Za-z0-9]{1,32}$/
 /** The names serve-sim gives the buttons on a frame, such as `volume-up`. */
 const FRAME_BUTTON = /^[\w .+-]{1,96}$/

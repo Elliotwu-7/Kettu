@@ -265,6 +265,7 @@ function useSurfaceKinds(panel: string, projectPath: string): SurfaceKinds {
       (!s.environment ||
         s.environment.ios ||
         s.environment.android ||
+        s.environment.harmony ||
         s.devices.some((device) => device.sessionId === sessionId)),
   )
   // The browser runs in the desktop app, for another host's agents too; a web page has none.

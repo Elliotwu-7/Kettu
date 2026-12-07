@@ -5636,7 +5636,7 @@ export function createValidators(platform: Platform): Validators {
     'devices.forget': (params) => {
       const o = fields(params)
       const deviceId = string(o, 'deviceId', 256)
-      if (!/^(ios-sim|ios|android|avd):[\w.:\-@]+$/.test(deviceId)) {
+      if (!/^(ios-sim|ios|android|avd|harmony|hvd):[\w.:\-@]+$/.test(deviceId)) {
         throw invalidParams('deviceId is not a device id')
       }
       return { deviceId }
@@ -5644,7 +5644,7 @@ export function createValidators(platform: Platform): Validators {
     'devices.revokeAccess': (params) => {
       const o = fields(params)
       const deviceId = string(o, 'deviceId', 256)
-      if (!/^(ios-sim|ios|android|avd):[\w.:\-@]+$/.test(deviceId)) {
+      if (!/^(ios-sim|ios|android|avd|harmony|hvd):[\w.:\-@]+$/.test(deviceId)) {
         throw invalidParams('deviceId is not a device id')
       }
       return { sessionId: sessionId(o), deviceId }

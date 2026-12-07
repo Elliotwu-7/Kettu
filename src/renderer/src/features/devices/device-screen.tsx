@@ -213,7 +213,7 @@ export function DeviceScreen({
     }
 
     const configure = (): void => {
-      if (!description || !canDecode) return
+      if (!description || !canDecode || screen?.codec.startsWith('image/')) return
       const codec = screen?.codec ?? avcCodec(description)
       decoder?.close()
       decoder = new VideoDecoder({
@@ -270,6 +270,32 @@ export function DeviceScreen({
         if (event.kind === 'description') {
           description = data
           configure()
+          ack(event.seq)
+          return
+        }
+        const imageCodec = screen?.codec.startsWith('image/')
+          ? screen.codec
+          : data.length >= 4 &&
+              data[0] === 0x89 &&
+              data[1] === 0x50 &&
+              data[2] === 0x4e &&
+              data[3] === 0x47
+            ? 'image/png'
+            : null
+        if (imageCodec) {
+          void createImageBitmap(new Blob([data], { type: imageCodec }))
+            .then((bitmap) => {
+              if (!closed) {
+                draw(bitmap, bitmap.width, bitmap.height)
+                if (!drewFrame) {
+                  drewFrame = true
+                  setDrawn(true)
+                }
+                setStream((now) => (now.state === 'live' ? now : { ...now, state: 'live' }))
+              }
+              bitmap.close()
+            })
+            .catch(() => undefined)
           ack(event.seq)
           return
         }
@@ -382,7 +408,8 @@ export function DeviceScreen({
     }
   }
 
-  const fingers = device.platform === 'android' || device.kind === 'physical'
+  const fingers =
+    device.platform === 'android' || device.platform === 'harmony' || device.kind === 'physical'
 
   const touch = (event: PointerEvent<HTMLCanvasElement>, phase: 'begin' | 'move' | 'end'): void => {
     const { x, y } = point(event)

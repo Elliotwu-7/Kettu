@@ -216,6 +216,8 @@ describe('AgentActions.run', () => {
         xcrun: null,
         adb: 'C:\\Users\\alice\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe',
         emulator: null,
+        hdc: null,
+        harmonyEmulator: null,
       }),
       () => undefined,
       'win32',

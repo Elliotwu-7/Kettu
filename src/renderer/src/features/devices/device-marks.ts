@@ -15,7 +15,7 @@ import {
 /** A device's mark: one for simulators and emulators, the device's form for a physical one. */
 export function markOf(device: DeviceInfo): IconSvgElement {
   if (device.kind !== 'physical') return ComputerPhoneSyncIcon
-  return /ipad|tablet|tab\b/i.test(`${device.name} ${device.model ?? ''}`)
+  return /ipad|matepad|tablet|tab\b|pc\b|matebook/i.test(`${device.name} ${device.model ?? ''}`)
     ? Tablet01Icon
     : SmartPhone01Icon
 }
@@ -52,6 +52,7 @@ export function useAddable(sessionId: string): { title: string; devices: DeviceI
   return [
     { title: 'iOS', devices: others.filter((device) => device.platform === 'ios') },
     { title: 'Android', devices: others.filter((device) => device.platform === 'android') },
+    { title: 'HarmonyOS', devices: others.filter((device) => device.platform === 'harmony') },
   ].filter((group) => group.devices.length > 0)
 }
 

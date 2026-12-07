@@ -90,16 +90,16 @@ const BUTTONS: {
   icon: IconSvgElement
 }[][] = [
   [
-    { button: 'back', platforms: ['android'], icon: ArrowTurnBackwardIcon },
-    { button: 'home', platforms: ['ios', 'android'], icon: Home01Icon },
-    { button: 'recents', platforms: ['android'], icon: DashboardSquare01Icon },
-    { button: 'lock', platforms: ['ios', 'android'], icon: SquareLock02Icon },
+    { button: 'back', platforms: ['android', 'harmony'], icon: ArrowTurnBackwardIcon },
+    { button: 'home', platforms: ['ios', 'android', 'harmony'], icon: Home01Icon },
+    { button: 'recents', platforms: ['android', 'harmony'], icon: DashboardSquare01Icon },
+    { button: 'lock', platforms: ['ios', 'android', 'harmony'], icon: SquareLock02Icon },
   ],
   [
-    { button: 'volumeDown', platforms: ['ios', 'android'], icon: VolumeLowIcon },
-    { button: 'volumeUp', platforms: ['ios', 'android'], icon: VolumeHighIcon },
+    { button: 'volumeDown', platforms: ['ios', 'android', 'harmony'], icon: VolumeLowIcon },
+    { button: 'volumeUp', platforms: ['ios', 'android', 'harmony'], icon: VolumeHighIcon },
   ],
-  [{ button: 'rotate', platforms: ['ios', 'android'], icon: RotateClockwiseIcon }],
+  [{ button: 'rotate', platforms: ['ios', 'android', 'harmony'], icon: RotateClockwiseIcon }],
 ]
 
 /**
@@ -263,7 +263,12 @@ export function DevicesPane({ panel }: { panel: string }) {
             <b>{selected.name}</b>
             {selected.osVersion && (
               <span>
-                {selected.platform === 'ios' ? 'iOS' : 'Android'} {selected.osVersion}
+                {selected.platform === 'ios'
+                  ? 'iOS'
+                  : selected.platform === 'harmony'
+                    ? 'HarmonyOS'
+                    : 'Android'}{' '}
+                {selected.osVersion}
               </span>
             )}
           </span>
@@ -570,10 +575,11 @@ function NoDevice({ sessionId, readOnly }: { sessionId: string; readOnly: boolea
       ))}
     </div>
   )
-  // A Mac without Xcode, or a computer with neither system's tools, is set up first.
+  // A Mac without Xcode, or a computer with no mobile SDK tools, is set up first.
   const setUp =
     environment !== null &&
     !environment.ios &&
+    !environment.harmony &&
     (environment.platform === 'darwin' || !environment.android)
   if (setUp) {
     return (

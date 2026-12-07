@@ -30,6 +30,7 @@ import { AndroidDriver, bootEmulator } from './android'
 import {
   findTools,
   listAndroid,
+  listHarmony,
   listPhysicalIos,
   listSimulators,
   run,
@@ -37,6 +38,7 @@ import {
   type Tools,
 } from './discovery'
 import { DriverError, type DeviceDriver } from './driver'
+import { bootHarmonyEmulator, HarmonyDriver, shutdownHarmonyEmulator } from './harmony'
 import { IosDeviceDriver } from './ios-device'
 import {
   findDevelopmentTeam,
@@ -146,6 +148,8 @@ export class DeviceManager {
   /** Active background runner probes for physical iOS devices. */
   private readonly runnerProbes = new Map<DeviceId, AbortController>()
 
+  /** Maps a HarmonyOS emulator's active hdc target (`127.0.0.1:<port>`) to its instance name. */
+  private readonly harmonyPorts = new Map<string, string>()
   private readonly restored: Promise<void>
 
   constructor(private readonly deps: DeviceManagerDeps) {
@@ -220,6 +224,7 @@ export class DeviceManager {
       ios: !!tools.xcrun,
       iosStream: !!tools.xcrun && process.arch === 'arm64',
       android: !!tools.adb,
+      harmony: !!(tools.hdc || tools.harmonyEmulator),
       problems,
     }
   }
@@ -283,6 +288,34 @@ export class DeviceManager {
           t('devices.simulatorBoot', { reason: reasonOf(error) }),
         )
       }
+      if (this.leases.get(id) !== sessionId) {
+        throw new DeviceError('unavailable', t('devices.closedWhileStarting'), {
+          reason: 'closed',
+        })
+      }
+    } else if (
+      found.platform === 'harmony' &&
+      found.kind === 'emulator' &&
+      (found.state === 'shutdown' || this.boots.has(id))
+    ) {
+      if (!tools.harmonyEmulator || !tools.hdc) {
+        throw new DeviceError('unavailable', t('devices.harmonyEmulatorMissing'))
+      }
+      this.setState(id, 'booting')
+      const hvd = id
+      id = await this.bootHarmonyEmulatorOnce(
+        hvd,
+        tools.harmonyEmulator,
+        tools.hdc,
+        found.target,
+        env,
+      ).catch((error: unknown) => {
+        this.setState(hvd, 'shutdown')
+        throw new DeviceError(
+          'unavailable',
+          t('devices.emulatorStart', { reason: reasonOf(error) }),
+        )
+      })
       if (this.leases.get(id) !== sessionId) {
         throw new DeviceError('unavailable', t('devices.closedWhileStarting'), {
           reason: 'closed',
@@ -386,6 +419,41 @@ export class DeviceManager {
         this.saveLeases()
       } else {
         await run(adb, ['-s', serial, 'emu', 'kill'], env).catch(() => undefined)
+      }
+      this.booting.add(id)
+      try {
+        await this.list()
+      } finally {
+        this.booting.delete(id)
+      }
+      return id
+    })
+  }
+
+  /**
+   * Starts a HarmonyOS emulator from its HVD name; once booted on its assigned `-hdcPort`, moves
+   * the lease to `harmony:127.0.0.1:<port>` and remembers the port->name mapping.
+   */
+  private bootHarmonyEmulatorOnce(
+    hvd: DeviceId,
+    emulator: string,
+    hdc: string,
+    name: string,
+    env: Env,
+  ): Promise<DeviceId> {
+    return this.bootOnce(hvd, async () => {
+      const target = await bootHarmonyEmulator(emulator, hdc, name, env)
+      const id: DeviceId = `harmony:${target}`
+      this.harmonyPorts.set(target, name)
+      const holder = this.leases.get(hvd)
+      if (holder) {
+        this.leases.delete(hvd)
+        this.leases.set(id, holder)
+        this.booted.set(id, hvd)
+        this.saveLeases()
+      } else {
+        this.harmonyPorts.delete(target)
+        await shutdownHarmonyEmulator(emulator, hdc, name, target, env)
       }
       this.booting.add(id)
       try {
@@ -507,6 +575,22 @@ export class DeviceManager {
     const env = await this.deps.env()
     if (found.kind === 'simulator' && tools.xcrun) {
       await shutdownSimulator(tools.xcrun, found.target, env)
+    }
+    if (found.kind === 'emulator' && found.platform === 'harmony') {
+      const bootedDown = this.booted.get(id)
+      const emulatorName =
+        found.emulatorName ??
+        this.harmonyPorts.get(found.target) ??
+        (bootedDown?.startsWith('hvd:') ? bootedDown.slice(4) : null)
+      this.harmonyPorts.delete(found.target)
+      await shutdownHarmonyEmulator(
+        tools.harmonyEmulator,
+        tools.hdc,
+        emulatorName,
+        found.target,
+        env,
+      )
+      return
     }
     if (found.kind === 'emulator' && tools.adb) {
       await run(tools.adb, ['-s', found.target, 'emu', 'kill'], env).catch(() => undefined)
@@ -744,8 +828,8 @@ export class DeviceManager {
     const { width, height } = live.screen
     const sideways = live.screen.orientation.startsWith('landscape')
     let scale: number | null = null
-    // Android's tools speak the screen's own pixels; an iOS simulator's frame its points.
-    if (found.platform === 'android') scale = 1
+    // Android and HarmonyOS tools speak the screen's own pixels; an iOS simulator's frame its points.
+    if (found.platform === 'android' || found.platform === 'harmony') scale = 1
     else {
       const frame = await live.driver.frame?.().catch(() => null)
       const portraitWidth = Math.min(width, height)
@@ -824,6 +908,9 @@ export class DeviceManager {
       tools.xcrun ? listSimulators(tools.xcrun, env).catch(warn('simulators')) : [],
       tools.xcrun ? listPhysicalIos(tools.xcrun, env).catch(warn('iOS devices')) : [],
       tools.adb || tools.emulator ? listAndroid(tools, env).catch(warn('Android devices')) : [],
+      tools.hdc || tools.harmonyEmulator
+        ? listHarmony(tools, env, this.harmonyPorts).catch(warn('HarmonyOS devices'))
+        : [],
     ])
     const physicalIos = lists[1]
     if (physicalIos.length > 0) {
@@ -1028,6 +1115,17 @@ export class DeviceManager {
     if (found.platform === 'ios') {
       return new IosDeviceDriver(found.target, found.osVersion, this.deps.resourcesPath, env, log)
     }
+    if (found.platform === 'harmony') {
+      if (!tools.hdc) throw new DeviceError('unavailable', t('devices.noHdc'))
+      return new HarmonyDriver(
+        found.target,
+        found.emulatorName ?? this.harmonyPorts.get(found.target) ?? null,
+        tools.hdc,
+        tools.harmonyEmulator,
+        env,
+        log,
+      )
+    }
     if (!tools.adb) throw new DeviceError('unavailable', t('devices.noAdb'))
     return new AndroidDriver(found.target, tools.adb, this.deps.resourcesPath, env, log)
   }
@@ -1170,6 +1268,6 @@ export class DeviceManager {
 }
 
 function order(device: DeviceInfo): number {
-  const platform = device.platform === 'ios' ? 0 : 2
+  const platform = device.platform === 'ios' ? 0 : device.platform === 'android' ? 2 : 4
   return platform + (device.kind === 'physical' ? 0 : 1)
 }

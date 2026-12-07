@@ -5,11 +5,11 @@ import { JsonFile, type LogFn } from '../storage'
 
 export interface DeviceAccessFile {
   version: 1
-  /** Device ids: `ios-sim:<udid>`, `ios:<udid>`, `android:<serial>` or `avd:<name>`. */
+  /** Device ids: `ios-sim:<udid>`, `ios:<udid>`, `android:<serial>`, `avd:<name>`, `harmony:<target>` or `hvd:<name>`. */
   allowed: string[]
 }
 
-const DEVICE_ID = /^(ios-sim|ios|android|avd):[\w.:\-@]+$/
+const DEVICE_ID = /^(ios-sim|ios|android|avd|harmony|hvd):[\w.:\-@]+$/
 const MAX_DEVICES = 500
 
 export function parseDeviceAccessFile(data: Record<string, unknown>): DeviceAccessFile | string {

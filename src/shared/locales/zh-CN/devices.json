@@ -31,7 +31,7 @@
     "title": "打开一台设备",
     "hint": "已关机的模拟器选中后会启动。",
     "none": "没有找到设备",
-    "noneHint": "装上 Xcode 才有 iOS 模拟器，装上 Android SDK 才有 Android 模拟器；真机用数据线连到这台电脑。"
+    "noneHint": "装上 Xcode 才有 iOS 模拟器，装上 Android SDK 才有 Android 模拟器，装上 DevEco Studio 才有鸿蒙模拟器；真机用数据线连到这台电脑。"
   },
   "empty": {
     "noSession": "设备属于会话，先发一条消息。",
@@ -58,6 +58,7 @@
     "xcode-missing": "从 App Store 装上 Xcode，才能用 iOS 模拟器和 iPhone。",
     "apple-silicon-required": "模拟器的画面要 Apple 芯片的 Mac；智能体仍然能操作模拟器。",
     "android-sdk-missing": "装上 Android SDK（Android Studio 或它的命令行工具），才能用 Android 模拟器和手机。",
+    "harmony-sdk-missing": "装上 DevEco Studio（含 hdc 与鸿蒙模拟器），才能用鸿蒙模拟器和真机。",
     "developer-mode-off": "在设备上打开开发者模式：设置 › 隐私与安全性 › 开发者模式。",
     "not-paired": "解锁设备，在关于这台电脑的提示上点“信任”。",
     "ddi-not-mounted": "设备解锁时 Kettu 会挂载开发者磁盘映像，请保持解锁。",
@@ -142,6 +143,12 @@
         "todo": "模拟器和 Android 手机需要 Android SDK，它随 Android Studio 一起安装。",
         "done": "已找到，带 adb。",
         "link": "获取 Android Studio"
+      },
+      "harmony-sdk-missing": {
+        "label": "DevEco Studio / 鸿蒙 SDK",
+        "todo": "鸿蒙模拟器和真机需要安装 DevEco Studio（自带 hdc 与 Emulator）。",
+        "done": "已找到，带 hdc。",
+        "link": "获取 DevEco Studio"
       },
       "usb-required": {
         "label": "用数据线连接",

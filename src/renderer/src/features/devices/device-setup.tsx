@@ -12,6 +12,7 @@ type Check = Extract<
   DeviceProblem,
   | 'xcode-missing'
   | 'android-sdk-missing'
+  | 'harmony-sdk-missing'
   | 'usb-required'
   | 'not-paired'
   | 'developer-mode-off'
@@ -27,6 +28,7 @@ type Check = Extract<
 const LINKS = {
   'xcode-missing': 'https://apps.apple.com/app/xcode/id497799835',
   'android-sdk-missing': 'https://developer.android.com/studio',
+  'harmony-sdk-missing': 'https://developer.huawei.com/consumer/cn/deveco-studio/',
   'developer-mode-off':
     'https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device',
   'usb-debugging-unauthorized': 'https://developer.android.com/studio/debug/dev-options',
@@ -127,7 +129,12 @@ export function DeviceSetup({
   }
   const mine = environment ? hostGroup(t, environment) : null
   // Only the tool this device's system needs counts for it.
-  const needed = device.platform === 'ios' ? 'xcode-missing' : 'android-sdk-missing'
+  const needed =
+    device.platform === 'ios'
+      ? 'xcode-missing'
+      : device.platform === 'harmony'
+        ? 'harmony-sdk-missing'
+        : 'android-sdk-missing'
   const hostTasks = mine?.tasks.filter((entry) => entry.id === needed) ?? []
   return (
     <Guide

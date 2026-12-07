@@ -10,6 +10,7 @@ import { deleteEnv, getEnv, type Env } from '../agent-host/find-command'
 import type { DeviceAction, DeviceActionResult } from '@shared/device-agent'
 import type { Platform } from '@shared/platform'
 import type { FoundDevice, Tools } from './discovery'
+import { HarmonyAgentActions } from './harmony-agent'
 import {
   classifyPhysicalIosRunnerFailure,
   extractDiagnosticLogPath,
@@ -128,6 +129,7 @@ export function buildAgentDeviceEnv(input: AgentDeviceEnvInput): Env {
 export class AgentActions {
   /** The sessions agent-device has open, so the first action on a device opens one. */
   private readonly opened = new Set<string>()
+  private readonly harmony: HarmonyAgentActions
 
   constructor(
     private readonly dataDir: string,
@@ -135,7 +137,9 @@ export class AgentActions {
     private readonly tools: () => Promise<Tools>,
     private readonly log: (message: string) => void,
     private readonly platform: Platform = process.platform,
-  ) {}
+  ) {
+    this.harmony = new HarmonyAgentActions(env, tools)
+  }
 
   async run(
     sessionId: string,
@@ -143,6 +147,15 @@ export class AgentActions {
     action: DeviceAction,
     signal: AbortSignal,
   ): Promise<DeviceActionResult> {
+    if (device.platform === 'harmony') {
+      try {
+        return await this.harmony.run(sessionId, device, action, signal)
+      } catch (error) {
+        if (error instanceof ActionError) throw error
+        const message = error instanceof Error ? error.message : String(error)
+        throw new ActionError('command_failed', message)
+      }
+    }
     const session = this.sessionName(sessionId, device)
     const selector = this.selector(device)
     if (action.type === 'launch') {
@@ -345,7 +358,12 @@ export class AgentActions {
 
   /** Ends the agent-device sessions of a Kettu session, leaving the devices as they are. */
   async endSession(sessionId: string, devices: FoundDevice[]): Promise<void> {
+    this.harmony.forgetSession(
+      sessionId,
+      devices.filter((device) => device.platform === 'harmony'),
+    )
     for (const device of devices) {
+      if (device.platform === 'harmony') continue
       const session = this.sessionName(sessionId, device)
       if (!this.opened.delete(session)) continue
       await this.cli(

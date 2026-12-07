@@ -5,12 +5,12 @@ import type { ActiveControl } from './control'
 import type { Platform } from './platform'
 import type { PortConnectionState } from './port-rpc'
 
-export type DevicePlatform = 'ios' | 'android'
+export type DevicePlatform = 'ios' | 'android' | 'harmony'
 export type DeviceKind = 'simulator' | 'emulator' | 'physical'
 
 /**
- * `ios-sim:<udid>`, `ios:<udid>`, `android:<serial>` or `avd:<name>` for an emulator that is not
- * running; a running emulator is listed by its serial.
+ * `ios-sim:<udid>`, `ios:<udid>`, `android:<serial>`, `avd:<name>`, `harmony:<connectKey>`,
+ * or `hvd:<name>` for an emulator that is not running; a running emulator is listed by its target.
  */
 export type DeviceId = string
 
@@ -21,6 +21,7 @@ export type DeviceProblem =
   | 'xcode-missing'
   | 'apple-silicon-required'
   | 'android-sdk-missing'
+  | 'harmony-sdk-missing'
   | 'developer-mode-off'
   | 'not-paired'
   | 'ddi-not-mounted'
@@ -79,6 +80,8 @@ export interface DeviceEnvironment {
   /** iOS simulators can stream: Apple silicon as well. */
   iosStream: boolean
   android: boolean
+  /** HarmonyOS emulators and devices can be used: DevEco Studio Emulator or hdc. */
+  harmony?: boolean
   problems: DeviceProblem[]
 }
 
@@ -89,7 +92,10 @@ export interface DeviceScreen {
   width: number
   height: number
   orientation: DeviceOrientation
-  /** WebCodecs' codec string, such as `avc1.640033` or `hvc1.1.6.L153.B0`. */
+  /**
+   * WebCodecs' codec string, such as `avc1.640033` or `hvc1.1.6.L153.B0`, or an image MIME type
+   * (`image/png`, `image/jpeg`) when the driver sends still image frames directly.
+   */
   codec: string
 }
 

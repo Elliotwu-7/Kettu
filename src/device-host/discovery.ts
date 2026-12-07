@@ -13,6 +13,8 @@ export interface Tools {
   xcrun: string | null
   adb: string | null
   emulator: string | null
+  hdc: string | null
+  harmonyEmulator: string | null
 }
 
 /** A device as a tool lists it, before the host adds who holds it. */
@@ -26,8 +28,10 @@ export interface FoundDevice {
   state: DeviceState
   connection: 'usb' | 'network' | null
   problems: DeviceProblem[]
-  /** The UDID or adb serial the tools take; an AVD's name while it is not running. */
+  /** The UDID, adb serial, or hdc connect key; an AVD/HVD name while it is not running. */
   target: string
+  /** For a running HarmonyOS emulator, its instance name in DevEco Emulator (`-stop` / `-instance`). */
+  emulatorName?: string | null
 }
 
 const LIST_TIMEOUT_MS = 15_000
@@ -81,14 +85,90 @@ async function inSdk(env: Env, platform: Platform, relative: string): Promise<st
   return null
 }
 
+/** Common locations where DevEco Studio and the OpenHarmony/HarmonyOS SDK install `hdc` and `Emulator`. */
+function harmonyHdcCandidates(env: Env, platform: Platform): string[] {
+  const home = os.homedir()
+  const fromEnv = ['DEVECO_SDK_HOME', 'OHOS_SDK_HOME', 'HOS_SDK_HOME', 'HARMONYOS_SDK_HOME']
+    .map((name) => getEnv(env, name, platform))
+    .filter((value): value is string => !!value)
+  const exe = platform === 'win32' ? 'hdc.exe' : 'hdc'
+  const candidates: string[] = []
+  for (const root of fromEnv) {
+    candidates.push(
+      path.join(root, 'default', 'openharmony', 'toolchains', exe),
+      path.join(root, 'openharmony', 'toolchains', exe),
+      path.join(root, 'toolchains', exe),
+    )
+  }
+  if (platform === 'darwin') {
+    candidates.push(
+      '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc',
+      path.join(home, 'Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'),
+      path.join(home, 'Library/Huawei/Sdk/openharmony/toolchains/hdc'),
+      path.join(home, 'Library/OpenHarmony/Sdk/toolchains/hdc'),
+    )
+  } else if (platform === 'win32') {
+    const local = getEnv(env, 'LOCALAPPDATA', platform)
+    const programFiles = getEnv(env, 'ProgramFiles', platform)
+    if (programFiles) {
+      candidates.push(
+        path.win32.join(programFiles, 'Huawei', 'DevEco Studio', 'sdk', 'default', 'openharmony', 'toolchains', exe),
+      )
+    }
+    if (local) {
+      candidates.push(path.win32.join(local, 'Huawei', 'Sdk', 'openharmony', 'toolchains', exe))
+    }
+  }
+  return candidates
+}
+
+function harmonyEmulatorCandidates(env: Env, platform: Platform): string[] {
+  const home = os.homedir()
+  const exe = platform === 'win32' ? 'Emulator.exe' : 'Emulator'
+  const candidates: string[] = []
+  const devecoHome = getEnv(env, 'DEVECO_HOME', platform)
+  if (devecoHome) candidates.push(path.join(devecoHome, 'tools', 'emulator', exe))
+  if (platform === 'darwin') {
+    candidates.push(
+      '/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator',
+      path.join(home, 'Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator'),
+    )
+  } else if (platform === 'win32') {
+    const programFiles = getEnv(env, 'ProgramFiles', platform)
+    if (programFiles) {
+      candidates.push(path.win32.join(programFiles, 'Huawei', 'DevEco Studio', 'tools', 'emulator', exe))
+    }
+  }
+  return candidates
+}
+
+async function firstExecutable(candidates: string[], platform: Platform): Promise<string | null> {
+  for (const file of candidates) {
+    if (await isExecutableFile(file, platform)) return file
+  }
+  return null
+}
+
 export async function findTools(env: Env, platform: Platform): Promise<Tools> {
   const isExecutable = (file: string): Promise<boolean> => isExecutableFile(file, platform)
   const onPath = (command: string): Promise<string | null> =>
     findCommand(command, { platform, env, isExecutable })
   const xcrun = platform === 'darwin' ? await hasXcode(env) : null
   const adb = (await inSdk(env, platform, 'platform-tools/adb')) ?? (await onPath('adb'))
-  const emulator = (await inSdk(env, platform, 'emulator/emulator')) ?? (await onPath('emulator'))
-  return { xcrun, adb, emulator }
+  const hdc = (await firstExecutable(harmonyHdcCandidates(env, platform), platform)) ?? (await onPath('hdc'))
+  const harmonyEmulator =
+    (await firstExecutable(harmonyEmulatorCandidates(env, platform), platform)) ??
+    (await onPath('Emulator'))
+  let emulator = (await inSdk(env, platform, 'emulator/emulator')) ?? (await onPath('emulator'))
+  // On case-insensitive macOS/Windows, DevEco's `tools/emulator/Emulator` can shadow `emulator` on PATH.
+  if (
+    emulator &&
+    harmonyEmulator &&
+    (emulator.toLowerCase() === harmonyEmulator.toLowerCase() || /DevEco-Studio/i.test(emulator))
+  ) {
+    emulator = null
+  }
+  return { xcrun, adb, emulator, hdc, harmonyEmulator }
 }
 
 /** `xcrun` when Xcode itself is installed, not only the command-line tools, which have no simctl. */
@@ -286,6 +366,204 @@ export async function listAndroid(tools: Tools, env: Env): Promise<FoundDevice[]
         target: avd,
       })
     }
+  }
+  return found
+}
+
+export interface HdcTargetRow {
+  target: string
+  transport: string
+  state: 'Connected' | 'Offline' | 'Unauthorized' | string
+}
+
+/** `hdc list targets -v`: `<connectKey>\t<TCP|USB>\t<Connected|Offline|Unauthorized>\t...` */
+export function parseHdcTargets(text: string): HdcTargetRow[] {
+  const rows: HdcTargetRow[] = []
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line === '[Empty]') continue
+    const cols = line.split(/\s+/)
+    if (cols.length >= 3) {
+      rows.push({ target: cols[0]!, transport: cols[1]!, state: cols[2]! })
+    } else if (cols.length === 1 && /^[\w.:-]+$/.test(cols[0]!)) {
+      rows.push({
+        target: cols[0]!,
+        transport: cols[0]!.includes(':') ? 'TCP' : 'USB',
+        state: 'Connected',
+      })
+    }
+  }
+  return rows
+}
+
+export interface HarmonyEmulatorDetail {
+  name: string
+  uuid: string | null
+  deviceType: string | null
+  model: string | null
+  osVersion: string | null
+  isRunning: boolean
+  hdcPort: string | null
+}
+
+function parseHarmonyOsVersion(raw: string | undefined): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  const match = /HarmonyOS\s+([\d.]+)/i.exec(trimmed)
+  if (match) return match[1]!
+  const ohos = /OpenHarmony-([\d.]+)/i.exec(trimmed)
+  if (ohos) return ohos[1]!
+  const plain = /^([\d.]+)/.exec(trimmed)
+  return plain ? plain[1]! : trimmed || null
+}
+
+/** Parses JSON returned by `Emulator -list -details`. */
+export function parseHarmonyEmulatorList(json: string): HarmonyEmulatorDetail[] {
+  const trimmed = json.trim()
+  if (!trimmed.startsWith('[')) return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return []
+  }
+  if (!Array.isArray(parsed)) return []
+  const items: HarmonyEmulatorDetail[] = []
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object') continue
+    const record = entry as Record<string, unknown>
+    const name = typeof record.name === 'string' ? record.name.trim() : ''
+    if (!name || !/^[\w.-]+$/.test(name)) continue
+    const rawPort = typeof record['hw.hdc.port'] === 'string' ? record['hw.hdc.port'].trim() : ''
+    const hdcPort = /^\d+$/.test(rawPort) ? rawPort : null
+    const rawOs =
+      typeof record['os.osVersion'] === 'string'
+        ? record['os.osVersion']
+        : typeof record['os.softwareVersion'] === 'string'
+          ? record['os.softwareVersion']
+          : undefined
+    const productModel =
+      typeof record.productModel === 'string' && record.productModel.trim()
+        ? record.productModel.trim()
+        : typeof record.deviceModel === 'string' && record.deviceModel.trim()
+          ? record.deviceModel.trim()
+          : null
+    items.push({
+      name,
+      uuid: typeof record.uuid === 'string' ? record.uuid : null,
+      deviceType: typeof record.deviceType === 'string' ? record.deviceType : null,
+      model: productModel,
+      osVersion: parseHarmonyOsVersion(rawOs),
+      isRunning: record.isRunning === 'true' || record.isRunning === true,
+      hdcPort,
+    })
+  }
+  return items
+}
+
+export async function listHarmony(
+  tools: Tools,
+  env: Env,
+  knownPorts?: ReadonlyMap<string, string>,
+): Promise<FoundDevice[]> {
+  const found: FoundDevice[] = []
+  const details = tools.harmonyEmulator
+    ? parseHarmonyEmulatorList(
+        await run(tools.harmonyEmulator, ['-list', '-details'], env).catch(() => ''),
+      )
+    : []
+  const byName = new Map(details.map((item) => [item.name, item]))
+  const runningDetails = details.filter((item) => item.isRunning)
+  const matchedNames = new Set<string>()
+
+  if (tools.hdc) {
+    const rows = parseHdcTargets(await run(tools.hdc, ['list', 'targets', '-v'], env).catch(() => ''))
+    const connectedLocal = rows.filter(
+      (row) => row.state === 'Connected' && /^127\.0\.0\.1:\d+$/.test(row.target),
+    )
+    for (const row of rows) {
+      const loopback = /^127\.0\.0\.1:(\d+)$/.exec(row.target)
+      // hdc retains stale `127.0.0.1:<port> Offline` TCP entries after an emulator stops.
+      if (loopback && row.state !== 'Connected') continue
+
+      let matched: HarmonyEmulatorDetail | null = null
+      if (loopback) {
+        const port = loopback[1]!
+        const knownName = knownPorts?.get(row.target)
+        if (knownName && byName.has(knownName)) {
+          matched = byName.get(knownName)!
+        } else {
+          matched =
+            runningDetails.find((item) => item.hdcPort === port && !matchedNames.has(item.name)) ??
+            (runningDetails.length === 1 && connectedLocal.length === 1
+              ? runningDetails[0]!
+              : null)
+        }
+        if (matched) matchedNames.add(matched.name)
+      }
+
+      const isEmulator = !!loopback || matched !== null
+      let name = matched?.name ?? row.target
+      let model = matched?.model ?? null
+      let osVersion = matched?.osVersion ?? null
+
+      if (row.state === 'Connected' && (!osVersion || !model)) {
+        const props = await run(
+          tools.hdc,
+          [
+            '-t',
+            row.target,
+            'shell',
+            'param get const.ohos.fullname; param get const.product.model',
+          ],
+          env,
+          5_000,
+        ).catch(() => '')
+        const [fullname, rawModel] = props.split(/\r?\n/).map((line) => line.trim())
+        if (!osVersion && fullname && !/fail!/i.test(fullname)) {
+          osVersion = parseHarmonyOsVersion(fullname)
+        }
+        if (!model && rawModel && !/fail!/i.test(rawModel) && rawModel !== 'emulator') {
+          model = rawModel
+        }
+        if (!matched && model) name = model
+      }
+
+      const problems: DeviceProblem[] = []
+      if (row.state === 'Unauthorized') problems.push('usb-debugging-unauthorized')
+      if (row.state === 'Offline') problems.push('offline')
+
+      found.push({
+        id: `harmony:${row.target}`,
+        platform: 'harmony',
+        kind: isEmulator ? 'emulator' : 'physical',
+        name,
+        osVersion,
+        model,
+        state: row.state === 'Connected' ? (isEmulator ? 'booted' : 'connected') : 'unavailable',
+        connection: isEmulator ? null : row.transport === 'TCP' ? 'network' : 'usb',
+        problems,
+        target: row.target,
+        emulatorName: matched?.name ?? knownPorts?.get(row.target) ?? null,
+      })
+    }
+  }
+
+  for (const item of details) {
+    if (matchedNames.has(item.name)) continue
+    found.push({
+      id: `hvd:${item.name}`,
+      platform: 'harmony',
+      kind: 'emulator',
+      name: item.name,
+      osVersion: item.osVersion,
+      model: item.model,
+      state: item.isRunning ? 'booting' : 'shutdown',
+      connection: null,
+      problems: [],
+      target: item.name,
+      emulatorName: item.name,
+    })
   }
   return found
 }

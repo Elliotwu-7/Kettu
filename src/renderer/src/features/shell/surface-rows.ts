@@ -148,9 +148,9 @@ export function useSurfaceRows(panel: string, projectPath: string): SurfaceRow[]
   const held = useDevicesStore(
     (s) => !!sessionId && s.devices.some((device) => device.sessionId === sessionId),
   )
-  // Unknown until the host has looked for Xcode and the Android SDK.
+  // Unknown until the host has looked for Xcode, Android SDK and DevEco Studio.
   const noDevices = useDevicesStore((s) =>
-    s.environment ? !s.environment.ios && !s.environment.android : false,
+    s.environment ? !s.environment.ios && !s.environment.android && !s.environment.harmony : false,
   )
   const computer = !isWeb && !!session?.computer && !!summary && hostOfSession(summary) === null
   const tabs = useViewStore((s) => s.sideTabs[panel])

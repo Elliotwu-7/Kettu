@@ -24,7 +24,8 @@ function object(properties: Record<string, Schema>, required: string[] = []): To
 
 const DEVICE_ID: Schema = {
   type: 'string',
-  description: 'The device id that device_list gives, such as ios-sim:<udid> or android:<serial>.',
+  description:
+    'The device id that device_list gives, such as ios-sim:<udid>, android:<serial>, harmony:<target>, or hvd:<name>.',
 }
 const REF: Schema = {
   type: 'string',
@@ -38,7 +39,7 @@ export const DEVICE_TOOLS: Tool[] = [
     name: 'device_list',
     title: 'List mobile devices',
     description:
-      'Lists the iOS simulators, Android emulators and connected phones on this host, with their ids, state and anything they still need.',
+      'Lists the iOS simulators, Android emulators, HarmonyOS emulators and connected phones on this host, with their ids, state and anything they still need.',
     inputSchema: object({}),
     annotations: { ...READ_ONLY },
   },

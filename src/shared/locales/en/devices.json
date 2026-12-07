@@ -31,7 +31,7 @@
     "title": "Open a device",
     "hint": "Simulators that are shut down start when you choose them.",
     "none": "No devices found",
-    "noneHint": "Install Xcode for iOS simulators, or the Android SDK for emulators, and connect a phone with a cable."
+    "noneHint": "Install Xcode for iOS simulators, Android SDK for Android emulators, or DevEco Studio for HarmonyOS emulators, and connect a phone with a cable."
   },
   "empty": {
     "noSession": "Devices belong to a session. Send a message first.",
@@ -58,6 +58,7 @@
     "xcode-missing": "Install Xcode from the App Store to use iOS simulators and iPhones.",
     "apple-silicon-required": "Simulator video needs a Mac with Apple silicon; agents can still use the simulator.",
     "android-sdk-missing": "Install the Android SDK (Android Studio, or its command-line tools) for emulators and Android phones.",
+    "harmony-sdk-missing": "Install DevEco Studio (with hdc and Emulator) for HarmonyOS emulators and devices.",
     "developer-mode-off": "Turn on Developer Mode on the device: Settings › Privacy & Security › Developer Mode.",
     "not-paired": "Unlock the device and tap Trust on the prompt about this computer.",
     "ddi-not-mounted": "Kettu mounts the developer disk image when the device is unlocked; keep it unlocked.",
@@ -142,6 +143,12 @@
         "todo": "Emulators and Android phones need the Android SDK, which comes with Android Studio.",
         "done": "Found, with adb.",
         "link": "Get Android Studio"
+      },
+      "harmony-sdk-missing": {
+        "label": "DevEco Studio / HarmonyOS SDK",
+        "todo": "HarmonyOS emulators and devices need DevEco Studio (with hdc and Emulator).",
+        "done": "Found, with hdc.",
+        "link": "Get DevEco Studio"
       },
       "usb-required": {
         "label": "Connect with a cable",

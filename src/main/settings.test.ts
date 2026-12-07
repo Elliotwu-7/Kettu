@@ -28,6 +28,7 @@ import {
   withAddedAgent,
   withoutAgent,
   withOwnRelay,
+  withRenamedAgent,
 } from './settings-schema'
 
 let dir: string
@@ -1836,6 +1837,40 @@ describe('closing the side panel with its last tab', () => {
   })
 })
 
+describe('window always on top', () => {
+  it('defaults to false and keeps a stored boolean on load', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(false)
+    await save({ version: 1, appearance: { alwaysOnTop: true } })
+    expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(true)
+    await save({ version: 1, appearance: { alwaysOnTop: false } })
+    expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(false)
+    for (const bad of ['yes', 1, null, {}]) {
+      await save({ version: 1, appearance: { alwaysOnTop: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(false)
+    }
+  })
+
+  it('validates, merges, persists and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ appearance: { alwaysOnTop: true } })
+    expect(patch).toEqual({ appearance: { alwaysOnTop: true } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.appearance.alwaysOnTop).toBe(true)
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.alwaysOnTop).toBe(
+      true,
+    )
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(true)
+
+    for (const bad of ['true', 1, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { alwaysOnTop: bad } })).toThrow()
+    }
+  })
+})
+
 describe('selectable desktop app icon', () => {
   it('defaults to kettu, accepts all six icons and legacy default alias, and falls back on invalid values', async () => {
     expect((await SettingsStore.load(dir)).get().appearance.appIcon).toBe('kettu')
@@ -3038,5 +3073,67 @@ describe('appearance.trayWidgets setting', () => {
     for (const bad of ['compact', 123, null, {}, [{ kind: 'usage', size: '1x1' }]]) {
       expect(() => validateSettingsPatch({ appearance: { trayWidgets: bad } })).toThrow()
     }
+  })
+})
+
+describe('renaming default and added agents', () => {
+  it('supports renaming a default agent, preserves harness fields, and persists across reload', async () => {
+    const store = await SettingsStore.load(dir)
+    store.update({ agents: { 'claude-code': { enabled: true } } })
+    store.setAgentBinary('claude-code', '/usr/local/bin/claude')
+
+    const renamed = store.renameAgent('claude-code', '  Claude 主号  ')
+    expect(renamed.agents['claude-code']).toEqual({
+      enabled: true,
+      binaryPath: '/usr/local/bin/claude',
+      name: 'Claude 主号',
+    })
+    await store.flush()
+
+    const reloaded = await SettingsStore.load(dir)
+    expect(reloaded.get().agents['claude-code']).toEqual({
+      enabled: true,
+      binaryPath: '/usr/local/bin/claude',
+      name: 'Claude 主号',
+    })
+
+    // 校验空名称和非法控制字符会被拒绝。
+    expect(() => withRenamedAgent(reloaded.get(), 'claude-code', '   ')).toThrow()
+    expect(() => withRenamedAgent(reloaded.get(), 'claude-code', 'bad\nname')).toThrow()
+
+    // 移除默认智能体时会清理自定义展示名，但保留可执行文件路径。
+    const removed = withoutAgent(reloaded.get(), 'claude-code')
+    expect(removed.agents['claude-code']).toEqual({
+      enabled: false,
+      binaryPath: '/usr/local/bin/claude',
+    })
+  })
+
+  it('drops invalid default agent names on load without discarding other harness settings', async () => {
+    await save({
+      version: 1,
+      agents: {
+        'claude-code': { enabled: true, name: '   ' },
+        codex: { enabled: true, name: 'Codex 主力' },
+      },
+    })
+    const loaded = await SettingsStore.load(dir)
+    expect(loaded.get().agents['claude-code']).toEqual({ enabled: true })
+    expect(loaded.get().agents.codex).toEqual({ enabled: true, name: 'Codex 主力' })
+  })
+
+  it('still renames added agents and rejects unknown added ids', () => {
+    const withAdded = withAddedAgent(DEFAULT_SETTINGS, {
+      id: 'claude-code~work',
+      name: 'Work',
+      configDir: '/tmp/claude-work',
+      created: true,
+    })
+    expect(withRenamedAgent(withAdded, 'claude-code~work', 'Work Pro').addedAgents[0]?.name).toBe(
+      'Work Pro',
+    )
+    expect(() => withRenamedAgent(withAdded, 'claude-code~missing', 'Other')).toThrow(
+      'No added agent "claude-code~missing"',
+    )
   })
 })

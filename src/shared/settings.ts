@@ -190,7 +190,7 @@ export interface SettingsFile {
   browser: {
     defaultEngine: BrowserEngineMode // built-in by default; sessions may switch on demand
     isolateTabs: boolean // only expose Kettu-created and user-shared external tabs to agents
-    autoTakeOverOnInteract: boolean // auto-pause agent when user clicks/types in external tab
+    autoTakeOverOnInteract: boolean // 历史兼容字段（外部浏览器已统一为严格锁屏 + 显式接管，不再自动穿透接管）
     idleDetach: BrowserIdleDetachMode // when to detach external CDP after a turn goes idle
   }
   appearance: {
@@ -204,6 +204,7 @@ export interface SettingsFile {
     codeBlockExpand: boolean // show long markdown code blocks expanded instead of auto-collapsing
     reduceMotion: 'system' | 'always'
     zoom: ZoomLevel // Chromium's page zoom of the whole window
+    alwaysOnTop: boolean // 主窗口是否始终置顶于其他应用窗口之上
     sidebarHover: boolean // pointing at the toggle of a collapsed sidebar shows it over the page
     closeSidePanelWithLastTab: boolean // closing the last tab in the side panel collapses it instead of showing the panel list
     sidebarOrder: SidebarPage[] // every page once, as the sidebar lists them; replaced whole
@@ -227,13 +228,15 @@ export interface SettingsFile {
     // kinds it shows, while it runs
     island: boolean
   }
-  // Keyed by harness: the program picked for it, and its default agent's folder and visibility.
-  // configDir: a folder picked before agents could be added, which the default agent keeps.
-  // autoUpdate: false when Kettu's own install no longer follows the Registry's versions by itself.
+  // 按 Harness 存储：所选可执行文件、默认 Agent 的自定义名称/目录与可见性。
+  // name: 默认 Agent 的自定义展示名，缺省时回退为 Harness 原名。
+  // configDir: 历史遗留的默认 Agent 自定义配置目录。
+  // autoUpdate: 设为 false 时不再自动跟随 Registry 更新内置安装。
   agents: Partial<
     Record<
       HarnessId,
       {
+        name?: string
         binaryPath?: string
         configDir?: string
         hidden?: true
@@ -437,6 +440,7 @@ export const CONFIG_VARIABLES: Partial<Record<HarnessId, string>> = {
   codex: 'CODEX_HOME',
   deepseek: 'DSH_HOME',
   codebuddy: 'CODEBUDDY_CONFIG_DIR',
+  zcode: 'ZCODE_DATA_BASE_DIR',
 }
 
 /** The six classic selectable desktop app icons, in picker order. */
@@ -566,7 +570,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   browser: {
     defaultEngine: 'builtin',
     isolateTabs: true,
-    autoTakeOverOnInteract: true,
+    autoTakeOverOnInteract: false,
     idleDetach: '60s',
   },
   appearance: {
@@ -580,6 +584,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     codeBlockExpand: false,
     reduceMotion: 'system',
     zoom: 1.1,
+    alwaysOnTop: false,
     sidebarHover: true,
     closeSidePanelWithLastTab: false,
     sidebarOrder: [...SIDEBAR_PAGES],

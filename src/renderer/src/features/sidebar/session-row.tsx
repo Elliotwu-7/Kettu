@@ -30,13 +30,7 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { isMac, isMod } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
-import {
-  awayHosts,
-  isAway,
-  sidebarHosts,
-  useLocalHostLabel,
-  useOtherHost,
-} from '@renderer/stores/hosts'
+import { awayHosts, isAway, sidebarHosts, useOtherHost } from '@renderer/stores/hosts'
 import { sessionDirectoryTag } from '@renderer/stores/project-repos'
 import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
 import {
@@ -64,6 +58,8 @@ import { allPanes, paneWithSession } from '@renderer/features/split/layout'
 import { useBotsStore } from '@renderer/stores/bots'
 import { openBot, openSession, useViewStore } from '@renderer/stores/view'
 import { firstWaiting } from '@renderer/features/session/waiting-card'
+import { RemoteHostPill } from './host-pill'
+import { resolveRemoteHostPill } from './host-pill-model'
 import { RenameHints } from './rename-hints'
 import { useRenameHints } from './rename-scope'
 import { isReturning, rowVariants } from './row-exit'
@@ -142,8 +138,13 @@ export const SessionRow = memo(function SessionRow({
   const otherHost = useOtherHost(hostId)
   // What an offline host's session last said is not known to hold, so it shows no state.
   const away = isAway(otherHost?.connection ?? null)
-  const localHostName = useLocalHostLabel(t('hosts.thisComputer'))
-  const hostName = hostId === null ? localHostName : (otherHost?.name ?? '')
+  // 多机视图采用方案 A：本机免标零噪音，仅远端会话行尾展示 OS 图标轻胶囊。
+  const remoteHostPill = resolveRemoteHostPill({
+    showHost,
+    hostId,
+    remoteHost: otherHost,
+    away,
+  })
   // A sub-agent has no row, so its parent's stands for it while it shows. Selecting a boolean
   // directly avoids re-rendering every sidebar row whenever the active session changes.
   const current = useViewStore((s) => {
@@ -281,7 +282,7 @@ export const SessionRow = memo(function SessionRow({
   const hasEndContent =
     Boolean(dirTag) ||
     hasDraft ||
-    Boolean(showHost && hostName) ||
+    Boolean(remoteHostPill) ||
     (!away && hasSessionIndicator(status, expiring))
 
   // Mod-click and Shift-click pick rows for a menu that acts on all of them; a plain click opens
@@ -403,10 +404,13 @@ export const SessionRow = memo(function SessionRow({
             <span className="truncate">{dirTag.label}</span>
           </span>
         )}
-        {showHost && hostName && (
-          <span className="max-w-24 truncate text-[12px] font-normal text-(--faint)">
-            {hostName}
-          </span>
+        {remoteHostPill && <RemoteHostPill host={remoteHostPill} />}
+        {!away && (
+          <SessionIndicator
+            status={status}
+            expiring={expiring}
+            collapseEmpty={Boolean(remoteHostPill) || Boolean(dirTag) || hasDraft}
+          />
         )}
         {hasDraft && (
           <span
@@ -420,7 +424,6 @@ export const SessionRow = memo(function SessionRow({
             {t('row.draft')}
           </span>
         )}
-        {!away && <SessionIndicator status={status} expiring={expiring} />}
       </RowEnd>
     </RowBody>
   )

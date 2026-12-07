@@ -454,6 +454,11 @@
       "always": "Always",
       "descriptionOther": "System follows your operating system. Always removes movement everywhere."
     },
+    "alwaysOnTop": {
+      "name": "Always on top",
+      "description": "Keep the Kettu window above other apps. {{shortcut}} toggles it from anywhere.",
+      "keywords": "always on top pin float window topmost sticky overlay"
+    },
     "sidebarHover": {
       "name": "Show the sidebar on hover",
       "description": "With the sidebar collapsed, pointing at its button shows it over the page until the pointer leaves.",
@@ -480,6 +485,7 @@
       "appIcon": "App icon",
       "scale": "Zoom and text",
       "conversation": "Conversation",
+      "window": "Window",
       "sidebar": "Sidebar",
       "motion": "Motion",
       "fonts": "Fonts",
@@ -882,11 +888,6 @@
         "keywords": "external browser tabs privacy isolate share private chrome",
         "warning": "Lets agents list all open tabs in your desktop Chrome window (they still ask before using one)."
       },
-      "autoTakeOver": {
-        "name": "Auto take over when you click in Chrome",
-        "description": "Automatically pauses the agent and hands control back as soon as you click or type in the Chrome tab.",
-        "keywords": "external browser takeover click pause hand back control chrome"
-      },
       "idleDetach": {
         "name": "Auto-detach debugging when idle",
         "description": "Releases the CDP attachment after a turn finishes so Chrome clears its debugging indicator.",
@@ -1220,7 +1221,8 @@
         "claude-code": "Follow Claude Code",
         "codex": "Follow Codex (Auto review)",
         "deepseek": "Follow DeepSeek Harness",
-        "antigravity": "Follow Antigravity (Default)"
+        "antigravity": "Follow Antigravity (Default)",
+        "grok": "Follow Grok (Ask before edits)"
       },
       "unused": "Available once this agent has been used.",
       "unoffered": "{{mode}} (no longer offered)",
@@ -1785,16 +1787,17 @@
     },
     "bots": {
       "group": "Bots",
-      "note": "Limits apply across every Bot on this computer.",
+      "note": "Optional guardrails apply across every Bot on this computer.",
       "keywords": "bot bots coordinator dispatch concurrent handoff",
-      "invalid": "Enter a whole number from {{min}} to {{max}}.",
+      "unlimited": "Unlimited",
+      "invalid": "Leave empty for unlimited, or enter a whole number from {{min}} to {{max}}.",
       "manage": {
         "name": "Your Bots",
         "description": "Create persistent Bots to coordinate projects and connect Telegram, Feishu, GitHub or Routines."
       },
       "maxConcurrent": {
         "name": "Bot sessions working at once",
-        "description": "Maximum active work sessions across all Bots on this computer at the same time."
+        "description": "Optional cap on active work sessions across all Bots on this computer at the same time (leave empty for unlimited)."
       },
       "allowHandoff": {
         "name": "Agents can hand off to Bots",
@@ -1843,7 +1846,6 @@
         "acpNoRewind": "ACP does not provide a session rewind method",
         "acpStdioAlwaysHttpDepends": "Stdio always works; HTTP MCP depends on the ACP adapter",
         "acpStdioOnlyNoHttp": "Stdio only; adapter does not advertise HTTP MCP",
-        "agyNoSilentDelete": "Antigravity keeps prompted sessions in history after closing",
         "clineModelRequestsOnly": "Session model requests are tracked; Usage page history is not wired yet",
         "clineSdkOnly": "Available in Cline SDK mode only (not on ACP fallback or compacted sessions)",
         "codexEstimatesOnly": "Skills and MCP definition estimates only; no full category breakdown",
@@ -3470,6 +3472,7 @@
     "system": "System",
     "set": "Set",
     "notSet": "Not set",
+    "unlimited": "Unlimited",
     "agent": {
       "account": "Signed in",
       "followAgent": "Follow the agent",

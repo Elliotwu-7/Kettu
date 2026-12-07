@@ -28,7 +28,7 @@ import { ProjectMark } from '@renderer/features/shell/project-icon'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import { hostPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
-import { agentsOn, readHostAgents, useAgentsStore } from '@renderer/stores/agents'
+import { agentsOn, NO_AGENTS, readHostAgents, useAgentsStore } from '@renderer/stores/agents'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { openSession } from '@renderer/stores/view'
 import {
@@ -186,7 +186,7 @@ export function CrossHostDelegateDialog({
     [projects, projectQuery],
   )
   const hostAgents = useAgentsStore((s) =>
-    selectedHost ? agentsOn(s, activeHostId) : { byId: {}, order: [] },
+    selectedHost ? agentsOn(s, activeHostId) : NO_AGENTS,
   )
   const agents = useMemo<RemoteTargetAgent[]>(
     () => selectDelegatableHostAgents(hostAgents),

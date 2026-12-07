@@ -123,7 +123,7 @@ export function LocalApiBlock({ text }: { text: ReactNode }) {
       <ControlError error={error} wrap />
 
       {status && (
-        <div className="space-y-3 border-t border-(--shell-hairline) pt-3">
+        <div className="space-y-3 border-t border-(--border-subtle) pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[13px] font-medium text-(--shell-ink)">

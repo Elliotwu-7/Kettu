@@ -182,6 +182,8 @@ export interface CatalogEntry {
   /** A number's bounds and the unit it reads in. */
   min?: number
   max?: number
+  /** 对数值型设置项，允许设为 null 表示无限制。 */
+  nullable?: true
   /** A text's length at most. */
   chars?: number
   check?(value: string): boolean
@@ -954,6 +956,18 @@ const ENTRIES = {
     access: 'change',
     ...flag('appearance', 'codeBlockExpand', (file) => file.appearance.codeBlockExpand),
   },
+  'appearance.always-on-top': {
+    section: 'appearance',
+    row: 'always-on-top',
+    group: 'appearance.groups.window',
+    name: 'appearance.alwaysOnTop.name',
+    description: 'appearance.alwaysOnTop.description',
+    params: (platform) => ({ shortcut: platform === 'darwin' ? '⇧⌘P' : 'Ctrl+Shift+P' }),
+    keywords: 'appearance.alwaysOnTop.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('appearance', 'alwaysOnTop', (file) => file.appearance.alwaysOnTop),
+  },
   'appearance.sidebar-hover': {
     section: 'appearance',
     row: 'sidebar-hover',
@@ -1365,17 +1379,6 @@ const ENTRIES = {
     access: 'ask',
     warning: 'browser.externalSafety.isolateTabs.warning',
     ...flag('browser', 'isolateTabs', (file) => file.browser.isolateTabs),
-  },
-  'browser.auto-takeover': {
-    section: 'browser',
-    row: 'auto-takeover',
-    group: 'browser.groups.externalSafety',
-    name: 'browser.externalSafety.autoTakeOver.name',
-    description: 'browser.externalSafety.autoTakeOver.description',
-    keywords: 'browser.externalSafety.autoTakeOver.keywords',
-    part: 'desktop',
-    access: 'change',
-    ...flag('browser', 'autoTakeOverOnInteract', (file) => file.browser.autoTakeOverOnInteract),
   },
   'browser.idle-detach': {
     section: 'browser',
@@ -1867,8 +1870,9 @@ const ENTRIES = {
     kind: 'number',
     min: 1,
     max: 50,
+    nullable: true,
     get: (file) => file.bots.maxConcurrent,
-    patch: (value) => ({ bots: { maxConcurrent: Number(value) } }),
+    patch: (value) => ({ bots: { maxConcurrent: value === null ? null : Number(value) } }),
   },
   'agents.bots-allow-handoff': {
     section: 'agents',
@@ -2709,6 +2713,11 @@ export function changeable(entry: CatalogEntry): boolean {
 export function asksAlways(entry: CatalogEntry, from: SettingScalar, to: SettingScalar): boolean {
   if (entry.access === 'ask') return true
   if (entry.access !== 'raise') return false
+  // 对支持 null 表示无限制的限额项：收紧（null -> 数字）不强弹窗，放宽或解除上限（数字 -> null）始终询问。
+  if (entry.nullable) {
+    if (to === null) return from !== null
+    if (from === null) return false
+  }
   return typeof to === 'number' && (typeof from !== 'number' || to > from)
 }
 
@@ -2844,6 +2853,12 @@ export function coerce(
       }
     }
     case 'number': {
+      if (
+        entry.nullable &&
+        (value === null || value === '' || value === 'null' || value === 'unlimited')
+      ) {
+        return { value: null }
+      }
       const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
       if (
         typeof number !== 'number' ||
@@ -2851,7 +2866,11 @@ export function coerce(
         (entry.min !== undefined && number < entry.min) ||
         (entry.max !== undefined && number > entry.max)
       ) {
-        return { error: `takes a whole number from ${entry.min} to ${entry.max}` }
+        return {
+          error: entry.nullable
+            ? `takes a whole number from ${entry.min} to ${entry.max}, or null for unlimited`
+            : `takes a whole number from ${entry.min} to ${entry.max}`,
+        }
       }
       return { value: number }
     }

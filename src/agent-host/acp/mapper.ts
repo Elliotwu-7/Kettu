@@ -502,18 +502,31 @@ function mapToolCall(
   if (!ctx.replaying && startsBackgroundWork(update)) out.effects.push({ kind: 'background' })
 
   if (existing?.kind === 'tool') {
+    const nextStatus = changes.status ?? existing.status
+    const becameTerminal =
+      (nextStatus === 'completed' || nextStatus === 'failed' || nextStatus === 'cancelled') &&
+      existing.timing &&
+      existing.timing.durationMs === undefined
+    if (becameTerminal && existing.timing && !ctx.replaying) {
+      changes.timing = {
+        ...existing.timing,
+        durationMs: Math.max(0, ctx.now - existing.timing.startedAt),
+      }
+    }
     if (Object.keys(changes).length > 0) {
       out.patches.push({ op: 'entry.update', id, changes: changes as EntryChanges })
     }
     toolEffects(out, update.toolCallId, id, existing.status, { ...existing, ...changes })
     return id
   }
+  const initialStatus = changes.status ?? 'pending'
+  const startedAt = !ctx.replaying && typeof ctx.now === 'number' ? ctx.now : undefined
   const entry: ToolEntry = {
     kind: 'tool',
     id,
     title: changes.title ?? t('content.toolCall'),
     toolKind: changes.toolKind ?? 'other',
-    status: changes.status ?? 'pending',
+    status: initialStatus,
     content: changes.content ?? [],
     locations: changes.locations ?? [],
     permission: null,
@@ -521,6 +534,18 @@ function mapToolCall(
     ...(raw !== undefined ? { rawInput: raw } : {}),
     ...(description !== undefined ? { description } : {}),
     ...(question !== undefined ? { question } : {}),
+    ...(startedAt !== undefined
+      ? {
+          timing: {
+            startedAt,
+            ...(initialStatus === 'completed' ||
+            initialStatus === 'failed' ||
+            initialStatus === 'cancelled'
+              ? { durationMs: 0 }
+              : {}),
+          },
+        }
+      : {}),
   }
   addEntry(ctx, out, entry)
   toolEffects(out, update.toolCallId, id, null, entry)

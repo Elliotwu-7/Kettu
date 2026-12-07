@@ -449,6 +449,24 @@ export class SshClientPool {
     return closed
   }
 
+  /** Acquires a verified leaf ssh2 Client (with jump chain if configured) for port forwarding. */
+  async openLeafClient(options: {
+    sessionId: string
+    server: ManagedSshServer
+    allServers: readonly ManagedSshServer[]
+    credentials: readonly SshCredentialMeta[]
+    secrets: SshSecretsPush
+  }): Promise<Client> {
+    const pooled = await this.acquire(
+      options.sessionId,
+      options.server,
+      options.allServers,
+      options.credentials,
+      options.secrets,
+    )
+    return pooled.leaf
+  }
+
   async exec(options: {
     sessionId: string
     server: ManagedSshServer

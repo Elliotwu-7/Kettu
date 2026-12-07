@@ -200,6 +200,16 @@ describe('checkBotExtraFolderSafety', () => {
       ok: false,
       code: 'kettu_data_directory',
     })
+    expect(checkBotExtraFolderSafety('/Users/alice/.kettu/repo-pool', 'darwin')).toMatchObject({
+      ok: false,
+      code: 'kettu_data_directory',
+    })
+    expect(
+      checkBotExtraFolderSafety('/Users/alice/.kettu/repo-pool/github.com__org__plus', 'darwin'),
+    ).toEqual({
+      ok: true,
+      normalizedPath: '/Users/alice/.kettu/repo-pool/github.com__org__plus',
+    })
     expect(
       checkBotExtraFolderSafety('/Users/alice/Library/Application Support/Kettu/bots', 'darwin', {
         userDataPath: '/Users/alice/Library/Application Support/Kettu',

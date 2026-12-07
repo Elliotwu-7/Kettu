@@ -118,6 +118,7 @@ import {
   type SelectionScope,
 } from './batch-selection'
 import { growInto, shrinkFrom } from './glide'
+import { DesignTemplatesGalleryButton } from './design-templates-dialog'
 import { isEditable } from './keys'
 import { KIND_ICON } from './kinds'
 import {
@@ -1147,6 +1148,7 @@ export default function ArtifactsPage({ deleted }: { deleted: boolean }) {
               }
               right={
                 <>
+                  <DesignTemplatesGalleryButton />
                   <FilterButton
                     label={t('page.filterLabel')}
                     groups={filterGroups}

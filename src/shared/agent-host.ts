@@ -9,6 +9,24 @@ import type {
   McpTerminalTarget,
 } from './mcp-terminal'
 import type { SkillTerminalRow } from './skill-terminal'
+import type {
+  DesignTemplateDetail,
+  DesignTemplateListResult,
+  DesignTemplateVibe,
+} from './design-templates'
+import type {
+  StorageCleanResult,
+  StorageCleanupCandidateId,
+  StorageScanResult,
+} from './storage-cleanup'
+import type {
+  KbManifestEntry,
+  KbPage,
+  KbScanResult,
+  KbStatusSummary,
+  KbWritePageInput,
+} from './knowledge'
+import type { BatchTaskRun, CreateBatchTaskInput } from './batch-tasks'
 // The contract between the renderer and the agent host, over the agent host port.
 
 import type { CodebuddyShellOverride, CodebuddySite, PromptCacheTtl } from './agents'
@@ -3390,6 +3408,40 @@ export interface HostContract {
   'usage.clearRecord': { params: void; result: void }
   // Every artifact, newest first, or those in Recently deleted, the latest deletion first.
   'artifacts.list': { params: { deleted?: boolean }; result: ArtifactSummary[] }
+  // Curated MIT design system templates gallery & one-click multi-device Canvas creation.
+  'designTemplates.list': {
+    params: { query?: string; category?: string; vibe?: DesignTemplateVibe; forceRefresh?: boolean }
+    result: DesignTemplateListResult
+  }
+  'designTemplates.get': { params: { slug: string }; result: DesignTemplateDetail | null }
+  'designTemplates.createCanvas': {
+    params: { slug: string; projectPath?: string; deviceIds?: string[]; title?: string }
+    result: { id: string; version: number; title: string }
+  }
+  // Scannable storage cleanup analyzer & safe online compaction.
+  'storage.scan': { params: void; result: StorageScanResult }
+  'storage.clean': {
+    params: { candidateIds: StorageCleanupCandidateId[] }
+    result: StorageCleanResult
+  }
+  // LLM Wiki Knowledge Base (~/.kettu/knowledges/)
+  'knowledge.status': { params: void; result: KbStatusSummary }
+  'knowledge.scan': { params: void; result: KbScanResult }
+  'knowledge.rebuildIndex': { params: void; result: { totalPages: number; totalTags: number } }
+  'knowledge.search': {
+    params: { query: string; limit?: number }
+    result: (KbManifestEntry & { snippet: string })[]
+  }
+  'knowledge.readPage': { params: { idOrPath: string }; result: KbPage | null }
+  'knowledge.writePage': { params: KbWritePageInput; result: KbPage }
+  'knowledge.filterByTags': {
+    params: { all?: string[]; any?: string[]; none?: string[] }
+    result: KbManifestEntry[]
+  }
+  // Multi-folder Batch Tasks runner
+  'batchTasks.list': { params: void; result: BatchTaskRun[] }
+  'batchTasks.start': { params: CreateBatchTaskInput; result: BatchTaskRun }
+  'batchTasks.cancel': { params: { id: string }; result: { cancelled: boolean } }
   // Opaque ids of artifacts owned by another Kettu account and hidden from the current account.
   'artifacts.hidden': { params: void; result: string[] }
   // The latest version without `version`.
@@ -4294,6 +4346,21 @@ export const HOST_METHODS = [
   'usage.reimport',
   'usage.clearRecord',
   'artifacts.list',
+  'designTemplates.list',
+  'designTemplates.get',
+  'designTemplates.createCanvas',
+  'storage.scan',
+  'storage.clean',
+  'knowledge.status',
+  'knowledge.scan',
+  'knowledge.rebuildIndex',
+  'knowledge.search',
+  'knowledge.readPage',
+  'knowledge.writePage',
+  'knowledge.filterByTags',
+  'batchTasks.list',
+  'batchTasks.start',
+  'batchTasks.cancel',
   'artifacts.hidden',
   'artifacts.read',
   'artifacts.file',

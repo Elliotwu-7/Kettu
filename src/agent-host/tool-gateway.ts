@@ -36,6 +36,7 @@ export const CORE_TOOLS: ReadonlySet<string> = new Set([
   'suggest_next_message',
   'list_targets',
   'start_session',
+  'dispatch_fleet',
   'send_message',
   'list_agents',
   'get_session',

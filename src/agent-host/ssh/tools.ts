@@ -37,14 +37,30 @@ import type {
 } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
 import { SshClientPool, SshHostKeyMismatchError, SshUnverifiedHostError } from './client-pool'
+import {
+  parseRemoteListeningPorts,
+  REMOTE_PORT_PROBE_COMMAND,
+  SshPortForwardManager,
+} from './port-forward'
 import { evaluateSshExecPolicy, SshLeaseManager, type SshSessionMode } from './policy'
 
 export const SSH_LIST_SERVERS = 'ssh_list_servers'
 export const SSH_REQUEST_ACCESS = 'ssh_request_access'
 export const SSH_READ_FILE = 'ssh_read_file'
 export const SSH_EXEC = 'ssh_exec'
+export const SSH_LIST_PORTS = 'ssh_list_ports'
+export const SSH_FORWARD_PORT = 'ssh_forward_port'
+export const SSH_STOP_FORWARD = 'ssh_stop_forward'
 
-export const SSH_TOOL_NAMES = [SSH_LIST_SERVERS, SSH_REQUEST_ACCESS, SSH_READ_FILE, SSH_EXEC]
+export const SSH_TOOL_NAMES = [
+  SSH_LIST_SERVERS,
+  SSH_REQUEST_ACCESS,
+  SSH_READ_FILE,
+  SSH_EXEC,
+  SSH_LIST_PORTS,
+  SSH_FORWARD_PORT,
+  SSH_STOP_FORWARD,
+]
 
 const NAMES = new Set(SSH_TOOL_NAMES)
 
@@ -205,6 +221,52 @@ export const SSH_TOOLS: Tool[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  },
+  {
+    name: SSH_LIST_PORTS,
+    title: 'List listening TCP ports on a managed SSH server',
+    description:
+      'Probes active TCP LISTEN ports, PIDs, and processes on a managed SSH server (Linux ss/netstat or macOS lsof) so you can inspect services or forward one locally for preview.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', minLength: 1, maxLength: 80, description: 'Server alias.' },
+      },
+      required: ['server'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: SSH_FORWARD_PORT,
+    title: 'Forward a remote SSH port to localhost',
+    description:
+      'Creates a local 127.0.0.1 TCP tunnel to a remote port over the managed SSH connection and returns a local preview URL (e.g. http://127.0.0.1:xxxxx) usable in Kettu browser_navigate.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', minLength: 1, maxLength: 80, description: 'Server alias.' },
+        remotePort: { type: 'integer', minimum: 1, maximum: 65535 },
+        remoteHost: { type: 'string', description: 'Optional remote bind host (default 127.0.0.1).' },
+        localPort: { type: 'integer', minimum: 1, maximum: 65535, description: 'Optional fixed local port; omit for auto-assigned.' },
+      },
+      required: ['server', 'remotePort'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: SSH_STOP_FORWARD,
+    title: 'Stop a local SSH port forward',
+    description: 'Stops an active local port forward created by ssh_forward_port (or lists active forwards when id is omitted).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Forward id from ssh_forward_port; omit to list active forwards.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
 ]
 
@@ -368,6 +430,7 @@ const BOT_ASK_HINT =
 
 export class SshTools {
   readonly pool = new SshClientPool()
+  readonly portForwards = new SshPortForwardManager()
   readonly leases: SshLeaseManager
   private readonly pendingJobs = new Map<string, PendingJob>()
   private readonly sessionAborts = new Map<string, Set<AbortController>>()
@@ -416,6 +479,7 @@ export class SshTools {
     this.sessionAborts.clear()
     this.leases.revokeAll()
     this.pool.disconnectAll()
+    void this.portForwards.stopAll()
   }
 
   /** Called when a session stops, archives, or is deleted. */
@@ -471,6 +535,12 @@ export class SshTools {
         return this.handleReadFile(args, caller, snap, bot)
       case SSH_EXEC:
         return this.handleExec(args, caller, snap, bot)
+      case SSH_LIST_PORTS:
+        return this.handleListPorts(args, caller, snap, bot)
+      case SSH_FORWARD_PORT:
+        return this.handleForwardPort(args, caller, snap, bot)
+      case SSH_STOP_FORWARD:
+        return this.handleStopForward(args)
       default:
         return failed(`Unknown SSH tool: ${name}`)
     }
@@ -1400,5 +1470,108 @@ export class SshTools {
     if (!set) return
     set.delete(ac)
     if (set.size === 0) this.sessionAborts.delete(sessionId)
+  }
+
+  private async handleListPorts(
+    args: Record<string, unknown>,
+    caller: Caller,
+    snap: SessionVault,
+    bot: BotSshContext,
+  ): Promise<CallToolResult> {
+    const alias = typeof args.server === 'string' ? args.server.trim() : ''
+    if (!alias) return failed('"server" alias is required.')
+    const server = snap.servers.find((s) => s.alias.toLowerCase() === alias.toLowerCase())
+    if (!server) return failed(`Unknown managed SSH server "${alias}".${bot ? BOT_ASK_HINT : ''}`)
+    if (!bot && !this.leases.hasAccess(caller.sessionId, [server.id], 'read')) {
+      return failed(`No active SSH access lease for "${server.alias}". Call ssh_request_access first.`)
+    }
+    try {
+      const res = await this.pool.exec({
+        sessionId: caller.sessionId,
+        server,
+        allServers: snap.routes,
+        credentials: snap.credentials,
+        secrets: this.deps.secrets(),
+        command: REMOTE_PORT_PROBE_COMMAND,
+        timeoutSec: 15,
+      })
+      const ports = parseRemoteListeningPorts(res.stdout)
+      const lines = ports.map(
+        (p) => `- :${p.port} (${p.bindAddress}) pid=${p.pid ?? '?'} process=${p.process}`,
+      )
+      return reply(
+        ports.length > 0
+          ? `Listening TCP ports on ${server.alias} (${ports.length}):\n${lines.join('\n')}`
+          : `No listening TCP ports detected on ${server.alias}.`,
+        { server: server.alias, ports },
+      )
+    } catch (error) {
+      return failed(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  private async handleForwardPort(
+    args: Record<string, unknown>,
+    caller: Caller,
+    snap: SessionVault,
+    bot: BotSshContext,
+  ): Promise<CallToolResult> {
+    const alias = typeof args.server === 'string' ? args.server.trim() : ''
+    const remotePort = typeof args.remotePort === 'number' ? Math.floor(args.remotePort) : 0
+    if (!alias || remotePort < 1 || remotePort > 65535) {
+      return failed('Valid "server" alias and "remotePort" (1..65535) are required.')
+    }
+    const server = snap.servers.find((s) => s.alias.toLowerCase() === alias.toLowerCase())
+    if (!server) return failed(`Unknown managed SSH server "${alias}".${bot ? BOT_ASK_HINT : ''}`)
+    if (!bot && !this.leases.hasAccess(caller.sessionId, [server.id], 'read')) {
+      return failed(`No active SSH access lease for "${server.alias}". Call ssh_request_access first.`)
+    }
+    const remoteHost = typeof args.remoteHost === 'string' ? args.remoteHost.trim() : '127.0.0.1'
+    const localPort =
+      typeof args.localPort === 'number' && Number.isInteger(args.localPort)
+        ? args.localPort
+        : undefined
+    try {
+      const info = await this.portForwards.start({
+        serverId: server.id,
+        serverAlias: server.alias,
+        remoteHost,
+        remotePort,
+        ...(localPort ? { localPort } : {}),
+        openClient: () =>
+          this.pool.openLeafClient({
+            sessionId: caller.sessionId,
+            server,
+            allServers: snap.routes,
+            credentials: snap.credentials,
+            secrets: this.deps.secrets(),
+          }),
+      })
+      return reply(
+        `Forwarded ${server.alias} ${info.remoteHost}:${info.remotePort} -> ${info.previewUrl} (id: ${info.id}). Open ${info.previewUrl} with browser_navigate or stop with ssh_stop_forward.`,
+        info as unknown as Record<string, unknown>,
+      )
+    } catch (error) {
+      return failed(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  private async handleStopForward(args: Record<string, unknown>): Promise<CallToolResult> {
+    const id = typeof args.id === 'string' ? args.id.trim() : ''
+    if (!id) {
+      const active = this.portForwards.list()
+      const lines = active.map(
+        (f) => `- ${f.id}: ${f.serverAlias} ${f.remoteHost}:${f.remotePort} -> ${f.previewUrl}`,
+      )
+      return reply(
+        active.length > 0 ? `Active SSH port forwards:\n${lines.join('\n')}` : 'No active SSH port forwards.',
+        { forwards: active },
+      )
+    }
+    const stopped = await this.portForwards.stop(id)
+    return reply(
+      stopped ? `Stopped SSH port forward ${id}.` : `SSH port forward ${id} was not found.`,
+      { id, stopped },
+    )
   }
 }

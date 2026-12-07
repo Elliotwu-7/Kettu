@@ -71,13 +71,15 @@ export interface StepFacts {
 export function stepFacts(sessionId: string, entry: ThreadEntry): StepFacts | null {
   if (entry.kind === 'tool') {
     const status = toolCallStatus(entry.status)
-    const time = toolTime(sessionId, entry.id)
+    const liveTime = toolTime(sessionId, entry.id)
+    const startedAt = entry.timing?.startedAt ?? liveTime.startedAt
+    const duration = entry.timing?.durationMs ?? liveTime.durationMs
     return {
       glyph: KIND_GLYPH[entry.toolKind],
       status,
-      startedAt: time.startedAt,
-      duration: time.durationMs,
-      time: status === 'running' ? time.startedAt !== undefined : time.durationMs !== undefined,
+      startedAt,
+      duration,
+      time: status === 'running' ? startedAt !== undefined : duration !== undefined,
     }
   }
   if (entry.kind === 'thought') {

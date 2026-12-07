@@ -61,6 +61,13 @@ import { readSource, SourceError } from './sources'
 import { HostError } from '../errors'
 import { ArtifactError, type ArtifactStore, type FoundVersion, type SessionTurn } from './store'
 import type { PluginTemplate, PluginTemplates } from './plugin-templates'
+import {
+  buildCanvasFilesFromDesignTemplate,
+  wrapDesignSpecAsReferenceData,
+  type DesignTemplateStore,
+} from './design-templates'
+import type { KnowledgeBaseService } from '../knowledge/service'
+import type { BatchTaskManager } from '../batch-tasks/manager'
 import { ArtifactTypes, ContentError } from './types/registry'
 import { readSheetFile, readSlidesFile } from './import'
 import { changedPlaces, placeFields, placesOf, placesText } from './places'
@@ -122,6 +129,12 @@ export interface ArtifactToolsDeps {
   types?: ArtifactTypes
   /** The templates of the plugins that are on; without it no template is listed. */
   templates?: Pick<PluginTemplates, 'list' | 'starters'>
+  /** Curated MIT design system templates catalog (61+ styles with DESIGN.md & theme.css). */
+  designTemplates?: DesignTemplateStore
+  /** LLM Wiki Knowledge Base (~/.kettu/knowledges/). */
+  knowledge?: KnowledgeBaseService
+  /** Multi-folder Batch Tasks runner. */
+  batchTasks?: BatchTaskManager
   /**
    * A session made a document: the path in its project it was also saved at and is kept in sync
    * with, or null when the host saves no new document into its project.
@@ -729,6 +742,140 @@ TOOLS.push(
     outputSchema: output({ id: ID, thread: THREAD }),
     annotations: { ...ON_ARTIFACTS, destructiveHint: false, idempotentHint: true },
   },
+  {
+    name: 'list_design_templates',
+    title: 'List curated design system templates',
+    description:
+      'Lists curated MIT design systems (61+ styles such as Linear, Apple, iOS Liquid Glass, Cyber HUD, Bento Grid, Stripe) with category, light/dark vibe, and summary. Call before apply_design_template when building UI pages, dashboards, or multi-device Canvases.',
+    inputSchema: object(
+      {
+        query: { type: 'string', description: 'Optional keyword filter (e.g. dark, glass, cockpit, mobile).' },
+        category: { type: 'string', description: 'Optional category filter (e.g. dev, fintech, mobile, editorial).' },
+        vibe: { type: 'string', enum: ['light', 'dark'], description: 'Optional light or dark aesthetic filter.' },
+      },
+      [],
+    ),
+    annotations: { ...ON_ARTIFACTS, readOnlyHint: true },
+  },
+  {
+    name: 'apply_design_template',
+    title: 'Apply curated design template',
+    description:
+      'Applies a curated MIT design system by slug: returns its DESIGN.md spec (as reference data) and theme.css tokens, optionally writes them into design-resources/<slug>/ in the current project, or directly creates a multi-device Canvas artifact (desktop, iphone, ipad, watch, car-cockpit, slide, poster).',
+    inputSchema: object(
+      {
+        slug: { type: 'string', minLength: 1, maxLength: 64, description: 'Template slug from list_design_templates.' },
+        mode: {
+          type: 'string',
+          enum: ['read', 'project', 'canvas'],
+          description: 'read: return spec/tokens only; project: write into design-resources/<slug>/; canvas: create a multi-device Canvas artifact.',
+        },
+        devices: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional device frame ids for canvas mode (desktop, iphone, ipad, watch, car-cockpit, slide, poster).',
+        },
+        title: OPTIONAL_TITLE,
+      },
+      ['slug'],
+    ),
+    annotations: { ...ON_ARTIFACTS, destructiveHint: false, idempotentHint: false },
+  },
+  {
+    name: 'kb_scan',
+    title: 'Scan LLM Wiki knowledge base raws',
+    description:
+      'Scans ~/.kettu/knowledges/raws/ by SHA-256 content hash: detects added/modified files, silently updates moved files in place, marks newly missing raws as orphans (n+1 grace), and lists previous-round orphans ready for review/retirement.',
+    inputSchema: object({}, []),
+    annotations: { ...ON_ARTIFACTS, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'kb_write_page',
+    title: 'Write or upsert LLM Wiki page',
+    description:
+      'Unique write tool for ~/.kettu/knowledges/wiki/: writes a markdown page with closed 10-field frontmatter, upserts in place when id is provided, and automatically refreshes tags.json and manifest.json.',
+    inputSchema: object(
+      {
+        id: { type: 'string', description: 'Optional existing stable page id for in-place upsert.' },
+        path: { type: 'string', description: 'Relative .md path under wiki/, e.g. car/e371-vhal.md.' },
+        title: { type: 'string' },
+        source: { type: 'string', description: 'Source group under raws/<source>/.' },
+        sourcePath: { type: 'string', description: 'Relative path under raws/.' },
+        sourceHash: { type: 'string', description: 'SHA-256 content hash from kb_scan.' },
+        tags: { type: 'array', items: { type: 'string' } },
+        summary: { type: 'string' },
+        body: { type: 'string', description: 'Markdown content; cross-link sibling pages with [[id]].' },
+      },
+      ['path', 'title', 'source', 'sourcePath', 'sourceHash', 'body'],
+    ),
+    annotations: { ...ON_ARTIFACTS, destructiveHint: false, idempotentHint: false },
+  },
+  {
+    name: 'kb_read_page',
+    title: 'Read LLM Wiki page',
+    description: 'Reads a wiki page from ~/.kettu/knowledges/wiki/ by stable id or relative path.',
+    inputSchema: object({ idOrPath: { type: 'string' } }, ['idOrPath']),
+    annotations: { ...ON_ARTIFACTS, readOnlyHint: true },
+  },
+  {
+    name: 'kb_filter_by_tags',
+    title: 'Filter LLM Wiki pages by tags',
+    description:
+      'Set-algebra tag filter over ~/.kettu/knowledges/: matches pages containing all `all` tags, at least one `any` tag, and none of `none` tags.',
+    inputSchema: object(
+      {
+        all: { type: 'array', items: { type: 'string' } },
+        any: { type: 'array', items: { type: 'string' } },
+        none: { type: 'array', items: { type: 'string' } },
+      },
+      [],
+    ),
+    annotations: { ...ON_ARTIFACTS, readOnlyHint: true },
+  },
+  {
+    name: 'kb_search',
+    title: 'Search LLM Wiki knowledge base',
+    description: 'Searches wiki page titles, summaries, tags, ids, and full text in ~/.kettu/knowledges/.',
+    inputSchema: object(
+      {
+        query: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 50 },
+      },
+      ['query'],
+    ),
+    annotations: { ...ON_ARTIFACTS, readOnlyHint: true },
+  },
+  {
+    name: 'kb_rebuild_index',
+    title: 'Rebuild LLM Wiki caches from frontmatter',
+    description: 'Rebuilds tags.json and manifest.json strictly from wiki markdown frontmatter.',
+    inputSchema: object({}, []),
+    annotations: { ...ON_ARTIFACTS, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'run_batch_tasks',
+    title: 'Run batch task across multiple folders',
+    description:
+      'Fans out a single prompt across multiple project folders with bounded concurrency and verifies that every expected output file exists in each folder.',
+    inputSchema: object(
+      {
+        title: { type: 'string' },
+        prompt: { type: 'string' },
+        folders: { type: 'array', items: { type: 'string' }, minItems: 1 },
+        concurrency: { type: 'integer', minimum: 1, maximum: 8 },
+        expectedFiles: { type: 'array', items: { type: 'string' } },
+      },
+      ['prompt', 'folders'],
+    ),
+    annotations: { ...ON_ARTIFACTS, destructiveHint: false, idempotentHint: false },
+  },
+  {
+    name: 'list_batch_tasks',
+    title: 'List multi-folder batch task runs',
+    description: 'Lists recent batch task runs with per-folder status and missing output verification.',
+    inputSchema: object({}, []),
+    annotations: { ...ON_ARTIFACTS, readOnlyHint: true },
+  },
 )
 
 const TOOL_NAMES = new Set(TOOLS.map((tool) => tool.name))
@@ -741,6 +888,11 @@ export const ARTIFACT_READ_TOOLS: readonly string[] = [
   'list_artifact_types',
   'read_artifact_type',
   'read_comments',
+  'list_design_templates',
+  'kb_read_page',
+  'kb_filter_by_tags',
+  'kb_search',
+  'list_batch_tasks',
 ]
 
 /** 产物可回滚编辑与评论协作工具，在 Auto 模式下自动放行（删除仍需确认）。 */
@@ -751,6 +903,11 @@ export const ARTIFACT_AUTO_MODE_TOOLS: readonly string[] = [
   'restore_artifact_version',
   'reply_comment',
   'resolve_comment',
+  'apply_design_template',
+  'kb_scan',
+  'kb_write_page',
+  'kb_rebuild_index',
+  'run_batch_tasks',
 ]
 
 export function isToolName(name: string): boolean {
@@ -1243,6 +1400,31 @@ export class ArtifactTools {
           caller,
           args(input, ['type', 'template', 'title', 'files', 'note']),
         )
+      case 'list_design_templates':
+        return this.listDesignTemplates(args(input, ['query', 'category', 'vibe']))
+      case 'apply_design_template':
+        return this.applyDesignTemplate(caller, args(input, ['slug', 'mode', 'devices', 'title']))
+      case 'kb_scan':
+        args(input, [])
+        return this.kbScan()
+      case 'kb_write_page':
+        return this.kbWritePage(
+          args(input, ['id', 'path', 'title', 'source', 'sourcePath', 'sourceHash', 'tags', 'summary', 'body']),
+        )
+      case 'kb_read_page':
+        return this.kbReadPage(args(input, ['idOrPath']))
+      case 'kb_filter_by_tags':
+        return this.kbFilterByTags(args(input, ['all', 'any', 'none']))
+      case 'kb_search':
+        return this.kbSearch(args(input, ['query', 'limit']))
+      case 'kb_rebuild_index':
+        args(input, [])
+        return this.kbRebuildIndex()
+      case 'run_batch_tasks':
+        return this.runBatchTasks(args(input, ['title', 'prompt', 'folders', 'concurrency', 'expectedFiles']))
+      case 'list_batch_tasks':
+        args(input, [])
+        return this.listBatchTasks()
       default:
         throw new Error(`Unknown tool ${name}`)
     }
@@ -2237,6 +2419,200 @@ export class ArtifactTools {
         },
       )
     })
+  }
+
+  private async listDesignTemplates(o: Args): Promise<CallToolResult> {
+    if (!this.deps.designTemplates) {
+      throw invalid('Design templates catalog is unavailable in this host.')
+    }
+    const query = typeof o.query === 'string' ? o.query.trim() : undefined
+    const category = typeof o.category === 'string' ? o.category.trim() : undefined
+    const vibe = o.vibe === 'light' || o.vibe === 'dark' ? o.vibe : undefined
+    const listed = await this.deps.designTemplates.list({ query, category, vibe })
+    const lines = listed.templates.slice(0, 65).map(
+      (t) =>
+        `- ${t.slug} (${t.name}, ${t.vibe}, ${t.category}): ${t.tagline.zh || t.tagline.en} — ${t.blurb}`,
+    )
+    return result(
+      `Found ${listed.templates.length}/${listed.total} curated MIT design templates (source: ${listed.source}, categories: ${listed.categories.join(', ')}):\n${lines.join('\n')}`,
+      {
+        source: listed.source,
+        total: listed.total,
+        categories: listed.categories,
+        templates: listed.templates,
+      },
+    )
+  }
+
+  private async applyDesignTemplate(caller: Caller, o: Args): Promise<CallToolResult> {
+    if (!this.deps.designTemplates) {
+      throw invalid('Design templates catalog is unavailable in this host.')
+    }
+    const slug = typeof o.slug === 'string' ? o.slug.trim() : ''
+    if (!slug) throw invalid('slug is required.')
+    const mode = o.mode === 'project' || o.mode === 'canvas' ? o.mode : 'read'
+    const devices = Array.isArray(o.devices)
+      ? o.devices.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+      : ['desktop', 'iphone']
+    const customTitle = typeof o.title === 'string' && o.title.trim() ? o.title.trim() : undefined
+
+    const template = await this.deps.designTemplates.get(slug)
+    if (!template) {
+      throw new ToolError('not_found', `Design template "${slug}" not found. Call list_design_templates first.`)
+    }
+    const refData = wrapDesignSpecAsReferenceData(template)
+
+    if (mode === 'project') {
+      const mat = await this.deps.designTemplates.materializeToProject(slug, caller.project)
+      return result(
+        `Applied design template "${template.name}" (${template.slug}) into ${mat.targetDir} (${mat.writtenFiles.join(', ')}).\n\n${refData}`,
+        {
+          slug: template.slug,
+          name: template.name,
+          targetDir: mat.targetDir,
+          writtenFiles: mat.writtenFiles,
+        },
+      )
+    }
+
+    if (mode === 'canvas') {
+      return this.limited(caller, async () => {
+        const built = buildCanvasFilesFromDesignTemplate(template, devices)
+        const finalTitle = customTitle ?? built.title
+        const { id, version } = await this.deps.store.create({
+          project: caller.project,
+          sessionId: caller.sessionId,
+          title: finalTitle,
+          files: built.files.map((f) => ({ path: f.path, data: Buffer.from(f.content, 'utf8') })),
+          pages: built.files.filter((f) => f.path.endsWith('.html')).length,
+          note: `Created from design template ${template.name} (${template.slug})`,
+        })
+        return result(
+          `Created multi-device Canvas artifact ${id} (version ${version}, title "${finalTitle}") from design template "${template.name}" (${template.slug}) with ${built.files.length} files.\n\n${refData}`,
+          {
+            id,
+            version,
+            title: finalTitle,
+            slug: template.slug,
+            files: built.files.map((f) => f.path),
+          },
+        )
+      })
+    }
+
+    return result(
+      `Design template "${template.name}" (${template.slug}, ${template.vibe}, ${template.category}):\n\n${refData}${template.themeCss ? `\n\n<theme-css>\n${template.themeCss}\n</theme-css>` : ''}`,
+      {
+        slug: template.slug,
+        name: template.name,
+        vibe: template.vibe,
+        category: template.category,
+        hasTheme: template.hasTheme,
+        hasDemo: template.hasDemo,
+      },
+    )
+  }
+
+  private async kbScan(): Promise<CallToolResult> {
+    if (!this.deps.knowledge) throw invalid('Knowledge base service is unavailable.')
+    const res = await this.deps.knowledge.scan()
+    return result(
+      `KB scan complete (${res.rootDir}): raws=${res.totalRaws}, pages=${res.totalPages}, tags=${res.totalTags}, added=${res.added.length}, modified=${res.modified.length}, moved=${res.moved.length}, newlyOrphaned=${res.newlyOrphaned.length}, orphansReadyToRetire=${res.orphansReadyToRetire.length}.`,
+      res as unknown as Record<string, unknown>,
+    )
+  }
+
+  private async kbWritePage(o: Args): Promise<CallToolResult> {
+    if (!this.deps.knowledge) throw invalid('Knowledge base service is unavailable.')
+    const page = await this.deps.knowledge.writePage({
+      ...(typeof o.id === 'string' && o.id.trim() ? { id: o.id.trim() } : {}),
+      path: String(o.path ?? ''),
+      title: String(o.title ?? ''),
+      source: String(o.source ?? 'default'),
+      sourcePath: String(o.sourcePath ?? ''),
+      sourceHash: String(o.sourceHash ?? ''),
+      tags: Array.isArray(o.tags) ? o.tags.filter((t): t is string => typeof t === 'string') : [],
+      summary: typeof o.summary === 'string' ? o.summary : '',
+      body: String(o.body ?? ''),
+    })
+    return result(
+      `Saved KB page ${page.frontmatter.id} at wiki/${page.path} (tags: ${page.frontmatter.tags.join(', ') || 'none'}).`,
+      { id: page.frontmatter.id, path: page.path, frontmatter: page.frontmatter },
+    )
+  }
+
+  private async kbReadPage(o: Args): Promise<CallToolResult> {
+    if (!this.deps.knowledge) throw invalid('Knowledge base service is unavailable.')
+    const page = await this.deps.knowledge.readPage(String(o.idOrPath ?? ''))
+    if (!page) throw new ToolError('not_found', `KB page "${String(o.idOrPath ?? '')}" not found.`)
+    return result(`# ${page.frontmatter.title} (${page.frontmatter.id}, wiki/${page.path})\n\n${page.body}`, {
+      path: page.path,
+      frontmatter: page.frontmatter,
+      body: page.body,
+    })
+  }
+
+  private async kbFilterByTags(o: Args): Promise<CallToolResult> {
+    if (!this.deps.knowledge) throw invalid('Knowledge base service is unavailable.')
+    const strList = (v: unknown) =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined
+    const pages = await this.deps.knowledge.filterByTags({
+      all: strList(o.all),
+      any: strList(o.any),
+      none: strList(o.none),
+    })
+    const lines = pages.map((p) => `- [${p.id}] ${p.title} (wiki/${p.path}) tags=[${p.tags.join(', ')}]`)
+    return result(`Matched ${pages.length} KB pages:\n${lines.join('\n')}`, { pages })
+  }
+
+  private async kbSearch(o: Args): Promise<CallToolResult> {
+    if (!this.deps.knowledge) throw invalid('Knowledge base service is unavailable.')
+    const query = String(o.query ?? '')
+    const limit = typeof o.limit === 'number' ? o.limit : 20
+    const hits = await this.deps.knowledge.search(query, limit)
+    const lines = hits.map((h) => `- [${h.id}] ${h.title} (wiki/${h.path}): ${h.snippet}`)
+    return result(`Found ${hits.length} KB pages for "${query}":\n${lines.join('\n')}`, { hits })
+  }
+
+  private async kbRebuildIndex(): Promise<CallToolResult> {
+    if (!this.deps.knowledge) throw invalid('Knowledge base service is unavailable.')
+    const res = await this.deps.knowledge.rebuildIndex()
+    return result(
+      `Rebuilt KB index from frontmatter: ${res.pages.length} pages, ${Object.keys(res.tags).length} tags.`,
+      { totalPages: res.pages.length, totalTags: Object.keys(res.tags).length },
+    )
+  }
+
+  private async runBatchTasks(o: Args): Promise<CallToolResult> {
+    if (!this.deps.batchTasks) throw invalid('Batch tasks manager is unavailable.')
+    const prompt = String(o.prompt ?? '').trim()
+    const folders = Array.isArray(o.folders)
+      ? o.folders.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+      : []
+    const expectedFiles = Array.isArray(o.expectedFiles)
+      ? o.expectedFiles.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+      : []
+    const { run } = this.deps.batchTasks.start({
+      ...(typeof o.title === 'string' && o.title.trim() ? { title: o.title.trim() } : {}),
+      prompt,
+      folders,
+      ...(typeof o.concurrency === 'number' ? { concurrency: o.concurrency } : {}),
+      expectedFiles,
+    })
+    return result(
+      `Started batch task ${run.id} ("${run.title}") across ${run.items.length} folders (concurrency=${run.concurrency}). Use list_batch_tasks to monitor progress.`,
+      run as unknown as Record<string, unknown>,
+    )
+  }
+
+  private async listBatchTasks(): Promise<CallToolResult> {
+    if (!this.deps.batchTasks) throw invalid('Batch tasks manager is unavailable.')
+    const runs = this.deps.batchTasks.list()
+    const lines = runs.map(
+      (r) =>
+        `- ${r.id} [${r.status}] "${r.title}": ${r.items.filter((i) => i.status === 'completed').length}/${r.items.length} done`,
+    )
+    return result(`Batch task runs (${runs.length}):\n${lines.join('\n')}`, { runs })
   }
 }
 

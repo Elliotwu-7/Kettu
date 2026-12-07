@@ -155,6 +155,13 @@ import { AgentTrees } from './agent-trees'
 import { readDocumentFile, readImport, readSheetFile, readSlidesFile } from './artifacts/import'
 import { readLegacyKettuOwners } from './artifacts/legacy-owners'
 import { PluginTemplates } from './artifacts/plugin-templates'
+import {
+  buildCanvasFilesFromDesignTemplate,
+  DesignTemplateStore,
+} from './artifacts/design-templates'
+import { cleanStorageCandidates, scanStorageCandidates } from './storage-cleanup'
+import { KnowledgeBaseService } from './knowledge/service'
+import { BatchTaskManager } from './batch-tasks/manager'
 import { ArtifactConsents } from './artifacts/runtime/consent'
 import type { DeclaredArtifact } from './artifacts/runtime/calls'
 import { ArtifactWriters } from './artifacts/writers'
@@ -744,6 +751,9 @@ export class AgentHost {
   readonly usage: UsageManager
   /** Every project's artifacts, kept in the thread database and the data folder. */
   readonly artifacts: ArtifactStore
+  readonly designTemplates: DesignTemplateStore
+  readonly knowledge: KnowledgeBaseService
+  readonly batchTasks: BatchTaskManager
   /** The `kettu` MCP server, through which the sessions' agents reach the artifacts. */
   readonly artifactService: ArtifactService
   /** Local loopback HTTP control API for trusted same-user tools on this computer. */
@@ -1974,6 +1984,33 @@ export class AgentHost {
       localLastReply: (sessionId) => this.sessions.lastReply(sessionId),
       log,
     })
+    this.designTemplates = new DesignTemplateStore({
+      cacheFile: path.join(options.userDataPath, 'cache', 'design-templates.json'),
+    })
+    this.knowledge = new KnowledgeBaseService(
+      path.join(options.homeDir ?? os.homedir(), '.kettu', 'knowledges'),
+    )
+    this.batchTasks = new BatchTaskManager({
+      defaultAgentId: () => this.settings.defaultAgent ?? 'claude-code',
+      runFolder: async ({ folderPath, prompt, title, agentId, model }) => {
+        try {
+          const summary = await this.sessions.create({
+            agentId,
+            projectPath: folderPath,
+            title,
+            prompt: [{ type: 'text', text: prompt }],
+            ...(model ? { options: { model } } : {}),
+          })
+          return { sessionId: summary.id, ok: true }
+        } catch (error) {
+          return {
+            sessionId: null,
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          }
+        }
+      },
+    })
     this.artifactService = new ArtifactService({
       workflow: {
         library: this.workflowLibrary,
@@ -1994,6 +2031,9 @@ export class AgentHost {
       writers: this.artifactWriters,
       types: this.artifactTypes,
       templates: new PluginTemplates({ resources: () => this.plugins.resources('templates'), log }),
+      designTemplates: this.designTemplates,
+      knowledge: this.knowledge,
+      batchTasks: this.batchTasks,
       sessionTitle: (sessionId) => this.sessions.title(sessionId),
       runningTurn: (sessionId) => this.sessions.runningTurn(sessionId),
       documentCreated: async (id) => {
@@ -8481,6 +8521,45 @@ export class AgentHost {
           officeFile: office.get(artifact.id) ?? null,
         }))
       },
+      'designTemplates.list': async (params) => this.designTemplates.list(params),
+      'designTemplates.get': async ({ slug }) => this.designTemplates.get(slug),
+      'designTemplates.createCanvas': async ({ slug, projectPath, deviceIds, title }) => {
+        const template = await this.designTemplates.get(slug)
+        if (!template) {
+          throw new HostError('not_found', `Design template "${slug}" not found.`)
+        }
+        const built = buildCanvasFilesFromDesignTemplate(template, deviceIds ?? ['desktop', 'iphone'])
+        const targetProject =
+          projectPath?.trim() ||
+          this.projects.list().find((p) => !p.missing)?.path ||
+          (await this.scratch.create())
+        const finalTitle = title?.trim() || built.title
+        const created = await this.artifacts.create({
+          project: targetProject,
+          sessionId: NO_SESSION,
+          title: finalTitle,
+          files: built.files.map((f) => ({ path: f.path, data: Buffer.from(f.content, 'utf8') })),
+          pages: built.files.filter((f) => f.path.endsWith('.html')).length,
+          note: `Created from design template ${template.name} (${template.slug})`,
+        })
+        return { id: created.id, version: created.version, title: finalTitle }
+      },
+      'storage.scan': async () => scanStorageCandidates({ userDataPath: this.options.userDataPath }),
+      'storage.clean': async ({ candidateIds }) =>
+        cleanStorageCandidates({ userDataPath: this.options.userDataPath, candidateIds }),
+      'knowledge.status': async () => this.knowledge.status(),
+      'knowledge.scan': async () => this.knowledge.scan(),
+      'knowledge.rebuildIndex': async () => {
+        const res = await this.knowledge.rebuildIndex()
+        return { totalPages: res.pages.length, totalTags: Object.keys(res.tags).length }
+      },
+      'knowledge.search': async ({ query, limit }) => this.knowledge.search(query, limit),
+      'knowledge.readPage': async ({ idOrPath }) => this.knowledge.readPage(idOrPath),
+      'knowledge.writePage': async (input) => this.knowledge.writePage(input),
+      'knowledge.filterByTags': async (params) => this.knowledge.filterByTags(params),
+      'batchTasks.list': () => this.batchTasks.list(),
+      'batchTasks.start': (input) => this.batchTasks.start(input).run,
+      'batchTasks.cancel': ({ id }) => ({ cancelled: this.batchTasks.cancel(id) }),
       'artifacts.hidden': () => artifacts.hiddenIds(),
       'artifacts.read': async ({ id, version }) => {
         const [read, strict] = await Promise.all([

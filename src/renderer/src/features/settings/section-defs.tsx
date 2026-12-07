@@ -43,6 +43,8 @@ import {
 } from '@renderer/lib/platform'
 import { useAppInfo } from '@renderer/lib/use-app-info'
 import { agentName, awaitsPackage, harnessStatuses, usableAgents } from '@renderer/stores/agents'
+import { StorageCleanupSection } from './storage-cleanup-section'
+import { KnowledgeBaseSection } from './knowledge-section'
 import {
   BrowserDefaultEngine,
   BrowserExternalConnectionRow,
@@ -403,6 +405,30 @@ export function useGeneralSection(): SectionDef {
         group: integrations,
         layout: 'block',
         render: (text) => <LocalApiBlock text={text} />,
+      },
+      {
+        id: 'storage-cleanup',
+        setting: 'general.local-api',
+        item: {
+          name: '存储空间清理与瘦身',
+          description: '扫描历史超大工具日志、搜索索引、轮转日志与本地缓存，一键在线安全回收磁盘空间。',
+          keywords: 'storage cleanup compact threads db cache logs',
+        },
+        group: integrations,
+        layout: 'custom',
+        render: () => <StorageCleanupSection />,
+      },
+      {
+        id: 'knowledge-base',
+        setting: 'general.local-api',
+        item: {
+          name: 'LLM Wiki 知识库',
+          description: '将任意原始资料放入 ~/.kettu/knowledges/raws/，按内容哈希增量扫描并维护结构化 Wiki 与标签索引。',
+          keywords: 'knowledge base llm wiki kb raws tags',
+        },
+        group: integrations,
+        layout: 'custom',
+        render: () => <KnowledgeBaseSection />,
       },
     ],
   }

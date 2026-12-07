@@ -85,8 +85,40 @@ export const ToolBody = memo(function ToolBody({
   const output = extracted?.output ?? null
   const content = extracted ? extracted.rest : entry.content.map((item, index) => ({ item, index }))
   const path = entry.locations[0]?.path
+  const timing = entry.timing
+  const phaseSummary =
+    timing?.phases && timing.phases.length > 0 && timing.durationMs !== undefined
+      ? timing.phases
+          .map((phase, idx, arr) => {
+            const nextAt = arr[idx + 1]?.atMs ?? timing.durationMs ?? phase.atMs
+            const deltaMs = Math.max(0, nextAt - phase.atMs)
+            const labelMs = deltaMs >= 1000 ? `${(deltaMs / 1000).toFixed(1)}s` : `${deltaMs}ms`
+            return `${phase.label} ${labelMs}`
+          })
+          .join(' · ')
+      : null
   return (
     <>
+      {timing && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2 py-1 text-[11px] text-muted-foreground border-b border-[var(--border)]">
+          <span>
+            {new Date(timing.startedAt).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+            })}
+          </span>
+          {timing.durationMs !== undefined && (
+            <span>
+              ·{' '}
+              {timing.durationMs >= 1000
+                ? `${(timing.durationMs / 1000).toFixed(2)}s`
+                : `${timing.durationMs}ms`}
+            </span>
+          )}
+          {phaseSummary && <span>· {phaseSummary}</span>}
+        </div>
+      )}
       {command && (
         <ContextMenu>
           <ContextMenuTrigger render={<div className="min-w-0" />}>

@@ -747,6 +747,7 @@ describe('tool calls', () => {
         permission: null,
         permissionResult: null,
         rawInput: 'pnpm test',
+        timing: { startedAt: 1000, durationMs: 200 },
       },
     ])
     expect(effects).toEqual([
@@ -810,6 +811,7 @@ describe('tool calls', () => {
         locations: [],
         permission: null,
         permissionResult: null,
+        timing: { startedAt: 1000, durationMs: 100 },
       },
     ])
   })

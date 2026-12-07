@@ -3011,6 +3011,22 @@ export type BotExtraFolderSafetyResult =
  * Validates that an extra Bot folder path is absolute and does not point to a filesystem root,
  * high-risk OS/system directory, user home root, secret/credential store, or Kettu data folder.
  */
+/**
+ * Kettu's managed per-host fleet clone pool (`~/.kettu/repo-pool/<repo-key>`) stores ordinary Git
+ * repositories cloned for multi-device worktree execution—not Kettu secrets or app state—so a
+ * specific repo subdirectory inside `repo-pool` is safe to authorize while `.kettu` itself and all
+ * other internal subfolders remain strictly blocked.
+ */
+function isManagedFleetRepoPoolSubpath(lowerSegments: readonly string[]): boolean {
+  const idx = lowerSegments.indexOf('.kettu')
+  return (
+    idx >= 0 &&
+    lowerSegments[idx + 1] === 'repo-pool' &&
+    lowerSegments.length > idx + 2 &&
+    !lowerSegments.slice(idx + 2).includes('.kettu')
+  )
+}
+
 export function checkBotExtraFolderSafety(
   folderPath: string,
   platform: Platform,
@@ -3064,7 +3080,7 @@ export function checkBotExtraFolderSafety(
       }
     }
     const lowerSegs = normSegments.map((s) => normalizeSegmentKey(s, platform))
-    if (lowerSegs.includes('.kettu')) {
+    if (lowerSegs.includes('.kettu') && !isManagedFleetRepoPoolSubpath(lowerSegs)) {
       return {
         ok: false,
         code: 'kettu_data_directory',
@@ -3153,8 +3169,8 @@ export function checkBotExtraFolderSafety(
 
   const lowerSegments = segments.map((s) => normalizeSegmentKey(s, platform))
 
-  // Check Kettu internal data directory first.
-  if (lowerSegments.includes('.kettu')) {
+  // Check Kettu internal data directory first (except a specific repo inside `.kettu/repo-pool/<key>`).
+  if (lowerSegments.includes('.kettu') && !isManagedFleetRepoPoolSubpath(lowerSegments)) {
     return {
       ok: false,
       code: 'kettu_data_directory',

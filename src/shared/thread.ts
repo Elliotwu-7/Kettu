@@ -2186,6 +2186,19 @@ export type ToolKind =
   | 'switch_mode'
   | 'other'
 
+export interface ToolTimingPhase {
+  label: string
+  /** Offset in ms from `startedAt`. */
+  atMs: number
+}
+
+/** Out-of-band tool execution timing metadata for UI diagnostics; never sent to LLM providers. */
+export interface ToolTiming {
+  startedAt: number
+  durationMs?: number
+  phases?: ToolTimingPhase[]
+}
+
 export interface ToolEntry {
   kind: 'tool'
   id: string
@@ -2219,6 +2232,8 @@ export interface ToolEntry {
     | 'withdrawn'
     | null
   rawInput?: string // the command or input as text, when the agent sent one
+  /** Out-of-band execution timing persisted for UI inspection (never forwarded to LLMs). */
+  timing?: ToolTiming
   description?: string // what a command does, in the agent's words (Claude Code's Bash)
   /** The agent's own name for the work this call is part of; the work line shows it. */
   label?: string

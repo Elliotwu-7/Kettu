@@ -18245,10 +18245,14 @@ export class SessionManager {
     live.used = true
     live.userTurn = false
     const now = this.now()
+    const compactPrompt =
+      live.record.origin === 'bot_main'
+        ? '/compact Before summarizing, preserve every durable user preference, active Bot/fleet request ID and branch, architectural decision, and unresolved blocker so nothing is lost across compaction.'
+        : '/compact'
     const turn = this.openTurn(
       live,
       now,
-      [{ type: 'text', text: '/compact' }],
+      [{ type: 'text', text: compactPrompt }],
       null,
       null,
       false,

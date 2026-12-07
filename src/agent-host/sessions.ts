@@ -2215,6 +2215,20 @@ export class SessionManager {
   private readonly failoverTried = new Map<string, Set<AgentId>>()
   /** Bot main sessions whose role/target config changed and need refreshed hidden wire context once. */
   private readonly dirtyBotContextSessions = new Set<string>()
+  /**
+   * Byte-identical system-prompt prefix snapshot pinned when an `acpSessionId` first attaches,
+   * reused across idle-release resumes so live memory or Bot task status changes never invalidate
+   * the provider's prompt KV cache prefix. Cleared on compaction, renew, or session removal.
+   */
+  private readonly pinnedAttachPrefixes = new Map<
+    string,
+    {
+      acpSessionId: string
+      memory?: SessionMemory
+      botContext?: string
+      systemPromptAppend?: string
+    }
+  >()
   /** Blocking GenUI cards waiting for a user submission or dismissal, indexed by entry id. */
   private readonly genuiWaits = new Map<string, (answer: GenUiAnswer) => void>()
   /** Each first use of an app that waits, by the computer use service's request id. */
@@ -8932,6 +8946,7 @@ export class SessionManager {
     sessionId: string,
     record: SessionRecord,
     runtime: AgentRuntime | null | undefined,
+    options?: { preservePrefix?: boolean },
   ): Promise<SessionOptions> {
     const project = await this.projectState(sessionId, record)
     const projectHooks = this.projectHooksGate(sessionId)
@@ -8958,23 +8973,32 @@ export class SessionManager {
       }
     }
     const skills = (await this.deps.skills?.(record, reached)) ?? {}
-    const memory = await this.memoryFor(sessionId, record, reached)
+    const pinned =
+      options?.preservePrefix && record.acpSessionId !== ''
+        ? this.pinnedAttachPrefixes.get(sessionId)
+        : undefined
+    const reusePinned = pinned !== undefined && pinned.acpSessionId === record.acpSessionId
+    const memory = reusePinned ? (pinned.memory ?? null) : await this.memoryFor(sessionId, record, reached)
     const role = record.role ? roleBlock(record.role.title, record.role.instructions) : null
     const workspace = sessionWorkspace(record, this.deps.platform)
     const workspacePrompt = this.workspacePromptFor(record, runtime, workspace)
-    const botContext = await this.botMainContextFor(sessionId, record)
+    const botContext = reusePinned
+      ? (pinned.botContext ?? null)
+      : await this.botMainContextFor(sessionId, record)
     const suggestMode = this.suggestModeFor(record, runtime)
     const planTool = this.usesPlanTool(record, runtime)
     const agySuggestRoute = this.pinnedAgySuggestRoute(record, runtime)
-    const append = runtime?.connection.systemPromptAppend
-      ? kettuAhead(
-          reached ? (this.deps.mcp?.guide(record.agentId, suggestMode, planTool) ?? null) : null,
-          memory?.text ?? null,
-          role,
-          workspacePrompt,
-          botContext,
-        )
-      : null
+    const append = reusePinned
+      ? (pinned.systemPromptAppend ?? null)
+      : runtime?.connection.systemPromptAppend
+        ? kettuAhead(
+            reached ? (this.deps.mcp?.guide(record.agentId, suggestMode, planTool) ?? null) : null,
+            memory?.text ?? null,
+            role,
+            workspacePrompt,
+            botContext,
+          )
+        : null
     return {
       mcpServers: [
         ...own,
@@ -9685,6 +9709,7 @@ export class SessionManager {
     // A compacted context lost what went ahead of a prompt, so the next prompt sends it again.
     if (!live.replaying && output.patches.some((patch) => compacted(live.thread, patch))) {
       live.compactedSinceBaseline = true
+      this.pinnedAttachPrefixes.delete(live.id)
       if (live.turn) live.turn.cacheCheck.compacted = true
       const compactedAt = output.patches.findLastIndex((patch) => compacted(live.thread, patch))
       const hasPostCompactionUsage = output.patches
@@ -12966,7 +12991,9 @@ export class SessionManager {
       live.routineScope === null &&
       typeof resumeMode === 'string' &&
       isFullAccessMode(resumeMode)
-    const attachBase = await this.attachOptions(live.id, live.record, runtime)
+    const attachBase = await this.attachOptions(live.id, live.record, runtime, {
+      preservePrefix: true,
+    })
     const afterCleanIdleRelease = this.cleanIdleReleased.delete(live.id)
     const attach: SessionOptions = {
       ...attachBase,
@@ -12993,10 +13020,12 @@ export class SessionManager {
           throw error
         }
         this.finishReplay(live, true, kept)
+        this.pinAttachPrefix(live.id, acpSessionId, attach)
         config = setup.config
         resumed = !takeover
       } else {
         const setup = await connection.resumeSession(acpSessionId, projectPath, attach)
+        this.pinAttachPrefix(live.id, acpSessionId, attach)
         config = setup.config
         resumed = !takeover
       }
@@ -14093,6 +14122,15 @@ export class SessionManager {
             ? 'memory tight'
             : 'idle in view'
           : 'out of view'
+        // Keep an agent process alive while its session has an explicitly reported warm prompt
+        // cache TTL (e.g. 1h Anthropic cache on Antigravity) unless memory is critical.
+        const explicitCache = live.thread.session.usage?.cache
+        if (!tight && explicitCache && explicitCache.ttl !== null) {
+          const explicitExpiry = explicitCache.lastRequestAt + explicitCache.ttl
+          if (explicitExpiry > now && explicitExpiry > due) {
+            due = Math.min(explicitExpiry, idleSince + Math.max(releaseShownMs, explicitCache.ttl))
+          }
+        }
         // Recycle a long-lived agy process once it has completed enough subagents and sits idle;
         // the session stays open in the UI and resumes in a clean process on the next prompt.
         if (
@@ -14562,6 +14600,9 @@ export class SessionManager {
     let version: string | undefined
     let resumed = false
     const afterCleanIdleRelease = this.cleanIdleReleased.delete(live.id)
+    if (record.worktree?.removed === 'branch') {
+      await this.cwdOf(live, { recoverGone: true })
+    }
     if (record.acpSessionId === '') {
       // An agent taking the session over that never had it.
       config = await this.renew(
@@ -14578,23 +14619,38 @@ export class SessionManager {
         void this.deps.agents.noteOptionsObserved?.(record.agentId, record.projectPath)
       }
     } else if (caps.resumeSession) {
-      let attach = await this.attachOptions(live.id, record, runtime)
+      let attach = await this.attachOptions(live.id, record, runtime, { preservePrefix: true })
       if (resumeFullAccess) attach = { ...attach, fullAccess: true }
       if (afterCleanIdleRelease) attach = { ...attach, afterCleanIdleRelease: true }
       try {
-        const setup = await connection.resumeSession(
-          record.acpSessionId,
-          await this.cwdOf(live),
-          attach,
-        )
-        config = setup.config
-        version = setup.harnessVersion
-        resumed = !takeover
+        const cwd = await this.cwdOf(live, { recoverGone: true })
+        if (record.acpSessionId === '') {
+          // Worktree branch vanished externally and was replaced with a fresh worktree; start a
+          // clean agent session rooted in the new checkout with carried conversation history.
+          this.pinnedAttachPrefixes.delete(live.id)
+          const freshAttach = await this.attachOptions(live.id, record, runtime)
+          config = await this.renew(live, connection, {
+            ...freshAttach,
+            ...(resumeFullAccess ? { fullAccess: true } : {}),
+          })
+          resumed = false
+        } else {
+          const setup = await connection.resumeSession(record.acpSessionId, cwd, attach)
+          this.pinAttachPrefix(live.id, record.acpSessionId, attach)
+          config = setup.config
+          version = setup.harnessVersion
+          resumed = !takeover
+        }
       } catch (error) {
         if (carry) {
           // The session it had is gone, so it starts over with the whole conversation.
           carry.fromTurn = 1
-          config = await this.renew(live, connection, attach)
+          this.pinnedAttachPrefixes.delete(live.id)
+          const freshAttach = await this.attachOptions(live.id, record, runtime)
+          config = await this.renew(live, connection, {
+            ...freshAttach,
+            ...(resumeFullAccess ? { fullAccess: true } : {}),
+          })
           if (takeover) {
             this.deps.options?.started(
               record.agentId,
@@ -14610,7 +14666,12 @@ export class SessionManager {
           if (checked !== error) throw checked
           const unanswered = this.neverAnswered(live, error)
           if (!unanswered && options?.recoverMissingHistory === false) throw error
-          config = await this.renew(live, connection, attach)
+          this.pinnedAttachPrefixes.delete(live.id)
+          const freshAttach = await this.attachOptions(live.id, record, runtime)
+          config = await this.renew(live, connection, {
+            ...freshAttach,
+            ...(resumeFullAccess ? { fullAccess: true } : {}),
+          })
           if (!unanswered) {
             // The agent no longer has this session's transcript in the same config folder (for
             // example, a turn hung and was stopped before Claude Code flushed its history). Renew
@@ -14628,11 +14689,12 @@ export class SessionManager {
         }
       }
     } else if (caps.loadSession) {
-      let attach = await this.attachOptions(live.id, record, runtime)
+      let attach = await this.attachOptions(live.id, record, runtime, { preservePrefix: true })
       if (resumeFullAccess) attach = { ...attach, fullAccess: true }
       if (afterCleanIdleRelease) attach = { ...attach, afterCleanIdleRelease: true }
       try {
         config = (await this.loadQuietly(live, connection, attach)).config
+        this.pinAttachPrefix(live.id, record.acpSessionId, attach)
         resumed = !takeover
       } catch (error) {
         throw this.otherConfig(live, error)
@@ -14978,8 +15040,34 @@ export class SessionManager {
     })
   }
 
+  /**
+   * Pins the initial system-prompt prefix (`memory`, `botContext`, `systemPromptAppend`) for a
+   * concrete `acpSessionId` so subsequent idle-release resumes reuse the exact same bytes and do
+   * not break the provider's prompt KV cache.
+   */
+  private pinAttachPrefix(
+    sessionId: string,
+    acpSessionId: string,
+    attach: SessionOptions,
+  ): void {
+    if (!acpSessionId) return
+    const existing = this.pinnedAttachPrefixes.get(sessionId)
+    if (existing && existing.acpSessionId === acpSessionId) return
+    if (this.pinnedAttachPrefixes.size >= 256) {
+      const oldest = this.pinnedAttachPrefixes.keys().next().value
+      if (oldest !== undefined) this.pinnedAttachPrefixes.delete(oldest)
+    }
+    this.pinnedAttachPrefixes.set(sessionId, {
+      acpSessionId,
+      ...(attach.memory ? { memory: attach.memory } : {}),
+      ...(attach.botContext ? { botContext: attach.botContext } : {}),
+      ...(attach.systemPromptAppend ? { systemPromptAppend: attach.systemPromptAppend } : {}),
+    })
+  }
+
   /** Notes that the agent's new session got Kettu's guide and memory in its system prompt. */
   private noteSystemPrompt(record: SessionRecord, attach: SessionOptions, sessionId: string): void {
+    this.pinAttachPrefix(record.id, sessionId, attach)
     if (attach.systemPromptAppend) record.systemPromptSentTo = sessionId
     if (
       harnessOf(record.agentId) === 'antigravity' &&
@@ -15313,7 +15401,7 @@ export class SessionManager {
     if (this.recordOf(sessionId).origin === 'subagent') {
       throw new HostError('restricted', t('session.subagent.noPrompt'))
     }
-    this.refuseIfCannotSend(sessionId)
+    this.refuseIfCannotSend(sessionId, { allowGoneWorktree: true })
     this.reportsSent.delete(sessionId)
     const revived = await this.revive(sessionId)
     const { live, content: hydrated } = await this.withCommand(revived, this.hydrate(content))
@@ -15553,7 +15641,7 @@ export class SessionManager {
     if (this.recordOf(sessionId).origin === 'subagent') {
       throw new HostError('restricted', t('session.subagent.noPrompt'))
     }
-    this.refuseIfCannotSend(sessionId)
+    this.refuseIfCannotSend(sessionId, { allowGoneWorktree: true })
     if (!this.deps.agents.has(agentId)) throw invalidParams(t('agent.unknown', { agent: agentId }))
     this.deps.agents.assertEnabled(agentId)
     this.reportsSent.delete(sessionId)
@@ -15611,7 +15699,7 @@ export class SessionManager {
     if (this.recordOf(sessionId).origin === 'subagent') {
       throw new HostError('restricted', t('session.subagent.noPrompt'))
     }
-    this.refuseIfCannotSend(sessionId)
+    this.refuseIfCannotSend(sessionId, { allowGoneWorktree: true })
     if (!this.deps.agents.has(agentId)) throw invalidParams(t('agent.unknown', { agent: agentId }))
     this.deps.agents.assertEnabled(agentId)
     this.reportsSent.delete(sessionId)
@@ -16315,7 +16403,7 @@ export class SessionManager {
     if (this.recordOf(sessionId).origin === 'subagent') {
       throw new HostError('restricted', t('session.subagent.noPrompt'))
     }
-    this.refuseIfCannotSend(sessionId)
+    this.refuseIfCannotSend(sessionId, { allowGoneWorktree: true })
     const kettu = options?.kettu === true ? (true as const) : undefined
     const from = options?.from
     const language = options?.language
@@ -16556,7 +16644,7 @@ export class SessionManager {
     if (this.recordOf(sessionId).origin === 'subagent') {
       throw new HostError('restricted', t('session.subagent.noPrompt'))
     }
-    this.refuseIfCannotSend(sessionId)
+    this.refuseIfCannotSend(sessionId, { allowGoneWorktree: true })
     const held = this.unqueuedUndo.get(sessionId)
     if (!held || held.item.id !== itemId) return { restored: false }
     clearTimeout(held.timer)
@@ -16787,7 +16875,7 @@ export class SessionManager {
 
   async resumeQueue(sessionId: string): Promise<void> {
     this.assertRegistered(sessionId)
-    this.refuseIfCannotSend(sessionId)
+    this.refuseIfCannotSend(sessionId, { allowGoneWorktree: true })
     const live = await this.revive(sessionId)
     this.update(live, { queuePaused: false })
     if (!this.drainInterSessionSync(live)) this.drainQueue(live)
@@ -19091,8 +19179,11 @@ export class SessionManager {
         ))
     // Re-inject refreshed Bot context (role + Bot memory index + recent compressed work digest)
     // immediately after any compaction so Bot chats never suffer post-compact amnesia.
-    if (completedCompaction && live.record.origin === 'bot_main') {
-      this.markBotContextDirty(live.id)
+    if (completedCompaction) {
+      this.pinnedAttachPrefixes.delete(live.id)
+      if (live.record.origin === 'bot_main') {
+        this.markBotContextDirty(live.id)
+      }
     }
     if (!autoCompact && stopReason === 'end_turn' && !contextFull) {
       live.contextOverflowCompactTried = false
@@ -19235,12 +19326,13 @@ export class SessionManager {
       !isCompactCommand(turn.content) &&
       effectiveUsage !== null &&
       effectiveUsage.size > 0 &&
-      effectiveUsage.used / effectiveUsage.size >= 0.65 &&
+      effectiveUsage.used >= Math.min(effectiveUsage.size * 0.65, 220_000) &&
       this.canAutoCompact(live) &&
       !this.hasRealBackgroundWork(live)
     ) {
-      // Proactively compact Bot main chat once a task finishes and context crosses 65%, then
-      // seamlessly continue queued user prompts or inter-session work reports with fresh Bot memory.
+      // Proactively compact Bot main chat once a task finishes and context crosses 65% (or 220k
+      // tokens on large 512k/1M windows), keeping idle cold-cache misses bounded and resuming
+      // queued user prompts or inter-session work reports with fresh Bot memory.
       this.startAutoCompact(live, { chosen, chosenInterSession })
     } else if (chosenInterSession) {
       if (!this.drainInterSessionSync(live)) this.drainQueue(live, chosen)
@@ -25351,13 +25443,19 @@ export class SessionManager {
   }
 
   /** A message from the user does not bring an archived session back; restoring it does. */
-  private refuseIfCannotSend(sessionId: string): void {
+  private refuseIfCannotSend(
+    sessionId: string,
+    options?: { allowGoneWorktree?: boolean },
+  ): void {
     const record = this.recordOf(sessionId)
     if (this.isArchived(record)) throw new HostError('restricted', t('session.archived'))
     if (this.isProjectArchived(record)) {
       throw new HostError('restricted', t('session.projectArchived'))
     }
-    if (record.worktree?.removed === 'branch') {
+    if (
+      record.worktree?.removed === 'branch' &&
+      (!options?.allowGoneWorktree || !this.deps.worktrees)
+    ) {
       throw new HostError('restricted', t('session.worktreeGone'))
     }
   }
@@ -25405,14 +25503,83 @@ export class SessionManager {
     return this.deps.worktrees?.settings(live.record.projectPath).waitForSetup ?? true
   }
 
+  private hasConversationHistory(live: Live): boolean {
+    const answered = (entry: ThreadEntry | undefined): boolean =>
+      entry !== undefined &&
+      (entry.kind === 'agent' ||
+        entry.kind === 'thought' ||
+        entry.kind === 'tool' ||
+        (entry.kind === 'turn_end' && entry.stopReason !== 'cancelled'))
+    return (
+      live.thread.order.some((id) => answered(live.thread.byId[id])) ||
+      (live.setAside ?? []).some(({ entry }) => answered(entry))
+    )
+  }
+
+  /**
+   * Spins up a fresh worktree cut from the original base branch (or repository default branch)
+   * when a session's previous worktree and branch were deleted, resetting the agent session id
+   * with carried history so the user can continue the conversation seamlessly.
+   */
+  private async recoverGoneWorktree(live: Live, worktree: WorktreeRecord): Promise<string> {
+    const manager = this.deps.worktrees
+    const oldKey = pathKey(worktree.path, this.deps.platform)
+    if (manager && (await isFolder(live.record.projectPath))) {
+      const repos =
+        worktree.repositories && worktree.repositories.length > 0
+          ? { repositories: worktree.repositories.map((entry) => entry.repo) }
+          : {}
+      const text = live.record.customTitle ?? live.record.title ?? ''
+      let fresh: WorktreeRecord | null
+      try {
+        fresh = await manager.create(live.record.projectPath, {
+          ...(worktree.base ? { base: worktree.base } : {}),
+          ...repos,
+          text,
+        })
+      } catch {
+        fresh = await manager
+          .createDefault(live.record.projectPath, { ...repos, text })
+          .catch(() => null)
+      }
+      if (fresh) {
+        this.missingWorktrees.delete(oldKey)
+        live.record.worktree = fresh
+        live.record.branch = fresh.branch
+        if (live.record.acpSessionId !== '') {
+          live.record.acpSessionId = ''
+          delete live.record.systemPromptSentTo
+          delete live.record.memorySentTo
+          delete live.record.memorySentAt
+          this.pinnedAttachPrefixes.delete(live.id)
+          if (this.hasConversationHistory(live) && !live.record.carry) {
+            live.record.carry = { entryId: RECOVERED_CARRY_ID, fromTurn: 1 }
+          }
+        }
+        this.save(live)
+        this.update(live, { acpSessionId: live.record.acpSessionId })
+        this.persist(live)
+        this.touch(live.id)
+        this.deps.diagnostics.log(
+          'info',
+          `Session ${live.id}: created fresh worktree ${fresh.branch} to continue after prior worktree and branch were removed`,
+        )
+        return fresh.cwd ?? fresh.path
+      }
+    }
+    throw new HostError('restricted', t('session.worktreeGone'))
+  }
+
   /**
    * The folder to start or resume the session's agent in. A worktree Kettu removed, or one whose
-   * folder went away, is made again from its branch first; one whose branch is gone is refused.
+   * folder went away, is made again from its branch first; when `recoverGone` is set and the
+   * branch is also gone, a fresh worktree is created from the latest base branch to continue.
    */
-  private async cwdOf(live: Live): Promise<string> {
+  private async cwdOf(live: Live, options?: { recoverGone?: boolean }): Promise<string> {
     const { worktree } = live.record
     if (!worktree) return live.record.projectPath
     if (worktree.removed === 'branch') {
+      if (options?.recoverGone) return this.recoverGoneWorktree(live, worktree)
       throw new HostError('restricted', t('session.worktreeGone'))
     }
     const targetCwd = worktree.cwd ?? worktree.path
@@ -25430,6 +25597,7 @@ export class SessionManager {
       await manager.recreate(live.record.projectPath, worktree)
     } catch (error) {
       if (error instanceof HostError && error.code === 'not_found') {
+        if (options?.recoverGone) return this.recoverGoneWorktree(live, worktree)
         this.markWorktree(worktree.path, (record) => {
           record.removed = 'branch'
         })
@@ -25451,15 +25619,32 @@ export class SessionManager {
   ): Promise<WorktreeRecord | null> {
     const { worktree } = source
     if (!worktree || mode === 'same') return null
-    if (worktree.removed === 'branch') throw new HostError('restricted', t('session.worktreeGone'))
     const manager = this.deps.worktrees
     if (!manager) throw new HostError('restricted', t('session.worktreeGone'))
+    const repos =
+      worktree.repositories && worktree.repositories.length > 0
+        ? { repositories: worktree.repositories.map((entry) => entry.repo) }
+        : {}
+    const text = source.customTitle ?? source.title ?? ''
+    if (worktree.removed === 'branch') {
+      try {
+        return await manager.create(source.projectPath, {
+          ...(worktree.base ? { base: worktree.base } : {}),
+          ...repos,
+          text,
+        })
+      } catch {
+        const fresh = await manager
+          .createDefault(source.projectPath, { ...repos, text })
+          .catch(() => null)
+        if (fresh) return fresh
+        throw new HostError('restricted', t('session.worktreeGone'))
+      }
+    }
     return manager.create(source.projectPath, {
       base: `refs/heads/${worktree.branch}`,
-      ...(worktree.repositories && worktree.repositories.length > 0
-        ? { repositories: worktree.repositories.map((entry) => entry.repo) }
-        : {}),
-      text: source.customTitle ?? source.title ?? '',
+      ...repos,
+      text,
     })
   }
 
@@ -26222,6 +26407,7 @@ export class SessionManager {
     this.seqs.delete(sessionId)
     this.idleReleased.delete(sessionId)
     this.cleanIdleReleased.delete(sessionId)
+    this.pinnedAttachPrefixes.delete(sessionId)
     this.configQueues.delete(sessionId)
     this.pullRequestsTold.delete(sessionId)
     this.regeneratingTitles.delete(sessionId)
@@ -27412,6 +27598,7 @@ export class SessionManager {
     this.syncRunningSnapshot({ gracefulShutdown: true })
     this.stopRunningHeartbeat()
     this.stopped = true
+    this.pinnedAttachPrefixes.clear()
     for (const live of this.live.values()) {
       this.holdFirst(live)
       this.flushPatches(live)

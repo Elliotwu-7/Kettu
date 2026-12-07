@@ -101,7 +101,7 @@ import { awaitsAnswer } from './turn-phase'
 import { useSessionView } from './use-thread'
 import { firstWaiting, pressWaitingCard } from './waiting-card'
 import { sessionFolder } from '@renderer/lib/session-folder'
-import { WorktreeGoneComposer, WorktreeState } from './worktree/worktree-state'
+import { WorktreeState } from './worktree/worktree-state'
 
 /** A session: its thread, and the composer or the subagent bar under it. */
 export function SessionView({
@@ -259,13 +259,7 @@ function SessionBody({
 
   // Where the session takes a message, its state is the composer tray's top row.
   const takesMessages =
-    !away &&
-    !isSubagent &&
-    !isBotWork &&
-    !sessionIsArchived &&
-    !archivedProject &&
-    summary.worktree?.state !== 'gone' &&
-    !!session
+    !away && !isSubagent && !isBotWork && !sessionIsArchived && !archivedProject && !!session
   // One state at a time, the one that most stands in the way first.
   const stateRow =
     session && status === 'failed' && movedTo && agentStatus?.movedAccounts?.refused ? (
@@ -321,8 +315,7 @@ function SessionBody({
       !archived &&
       !isSubagent &&
       !isBotWork &&
-      summary.worktree.state !== 'ready' &&
-      summary.worktree.state !== 'gone' ? (
+      summary.worktree.state !== 'ready' ? (
       <WorktreeState sessionId={sessionId} worktree={summary.worktree} />
     ) : actionError ? (
       <ActionErrorRow error={actionError} onDismiss={() => setActionError(null)} />
@@ -783,9 +776,6 @@ function SessionBody({
                       )
                     ) : archivedProject ? (
                       <ArchivedProjectComposer project={archivedProject} />
-                    ) : summary.worktree?.state === 'gone' ? (
-                      // Its history stays readable; nothing more can run without the branch.
-                      <WorktreeGoneComposer />
                     ) : session ? (
                       // Its menus and its tray, grown upward, open over the thread above it.
                       <div className="relative z-10 has-aria-expanded:z-20">

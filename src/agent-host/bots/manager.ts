@@ -11163,9 +11163,6 @@ export class BotManager {
           )
         })
       }
-      for (const chatSessionId of this.openChatSessions(this.bots.get(request.botId) ?? bot)) {
-        this.deps.sessions.markBotContextDirty?.(chatSessionId)
-      }
       if (
         request.targetHostId === null &&
         !request.extraFolder &&

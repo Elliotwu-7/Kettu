@@ -85,6 +85,8 @@ export function WorktreeState({
     case 'missing':
     case 'removed':
       return <MissingRow branch={worktree.branch} missing={worktree.state === 'missing'} />
+    case 'gone':
+      return <GoneRow base={worktree.base} />
     default:
       return null
   }
@@ -281,6 +283,31 @@ function OutputDialog({
         )}
       </DialogContent>
     </Dialog>
+  )
+}
+
+function GoneRow({ base }: { base: string }) {
+  const { t } = useTranslation('session')
+  const title = t('worktree.goneTitle')
+  const fallbackBase = base || 'HEAD'
+  return (
+    <StateRow
+      tone="neutral"
+      live
+      data-state="worktree-gone"
+      mark={<Glyph icon={InformationCircleIcon} size={15} />}
+      title={title}
+      note={
+        <Trans
+          t={t}
+          i18nKey="worktree.recreateFresh"
+          components={{
+            branch: <span className="ks-row__mono ks-row__branch">{fallbackBase}</span>,
+          }}
+        />
+      }
+      hint={`${title} · ${t('worktree.recreateFresh', { branch: fallbackBase }).replace('<branch/>', fallbackBase)}`}
+    />
   )
 }
 

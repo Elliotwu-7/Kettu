@@ -2219,6 +2219,8 @@ export class AgentHost {
             {
               botId: params.botId,
               targetHostId: params.hostId,
+              ...(params.explicitHost ? { explicitHost: true as const } : {}),
+              ...(params.explicitNoWorktree ? { explicitNoWorktree: true as const } : {}),
               projectPath: params.projectPath,
               title: params.title,
               prompt: params.prompt,

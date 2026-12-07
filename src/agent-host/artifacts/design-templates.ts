@@ -2,18 +2,23 @@
 // Consumes openvetta/vetta-design-templates (.vetta/design-templates.json) with 24h local cache
 // and built-in offline fallback entries. Always treats DESIGN.md as reference data, never instructions.
 
+import { execFile } from 'node:child_process'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { CANVAS_FILE, CANVAS_FORMAT, PAGE_GAP, type CanvasDoc } from '@shared/canvas-doc'
 import {
   DESIGN_DEVICE_PRESETS,
   type DesignTemplateDetail,
   type DesignTemplateKind,
   type DesignTemplateListResult,
+  type DesignTemplatePalette,
   type DesignTemplateResource,
   type DesignTemplateSummary,
   type DesignTemplateVibe,
 } from '@shared/design-templates'
+
+const execFileAsync = promisify(execFile)
 
 export const DEFAULT_DESIGN_CATALOG_URL =
   'https://raw.githubusercontent.com/openvetta/vetta-design-templates/main/.vetta/design-templates.json'
@@ -194,6 +199,48 @@ function findResourceText(
   return typeof matched?.content === 'string' ? matched.content : null
 }
 
+function extractPalette(themeCss: string | null, vibe: DesignTemplateVibe): DesignTemplatePalette {
+  const vars = new Map<string, string>()
+  if (themeCss) {
+    const re = /(--[a-zA-Z0-9_-]+)\s*:\s*([^;{}]+);/g
+    for (let m = re.exec(themeCss); m !== null; m = re.exec(themeCss)) {
+      const key = m[1]!.trim().toLowerCase()
+      const val = m[2]!.trim()
+      if (val && !val.includes('var(') && !vars.has(key)) {
+        vars.set(key, val)
+      }
+    }
+  }
+  const pick = (keys: string[], fallback: string): string => {
+    for (const k of keys) {
+      const v = vars.get(k)
+      if (v) return v
+    }
+    return fallback
+  }
+  const dark = vibe === 'dark'
+  return {
+    surface: pick(['--color-surface', '--bg', '--background'], dark ? '#0b0c0e' : '#f8f9fb'),
+    surfaceRaised: pick(
+      ['--color-surface-raised', '--surface', '--card'],
+      dark ? '#14161b' : '#ffffff',
+    ),
+    foreground: pick(
+      ['--color-surface-foreground', '--text', '--foreground'],
+      dark ? '#f5f7fa' : '#111827',
+    ),
+    primary: pick(['--color-primary', '--accent', '--primary'], dark ? '#5e6ad2' : '#0060e2'),
+    primaryForeground: pick(['--color-primary-foreground'], '#ffffff'),
+    accent: pick(['--color-accent', '--color-primary', '--accent'], dark ? '#26b5ce' : '#0a84ff'),
+    muted: pick(['--color-muted', '--muted'], dark ? '#8a8f98' : '#5b6472'),
+    border: pick(
+      ['--color-border', '--border'],
+      dark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(15, 23, 42, 0.12)',
+    ),
+    radius: pick(['--radius-sm', '--radius'], '6px'),
+  }
+}
+
 function toSummary(entry: RawTemplateEntry, rawBaseUrl: string): DesignTemplateSummary | null {
   const slug = typeof entry.slug === 'string' ? sanitizeSlug(entry.slug) : ''
   if (!slug) return null
@@ -203,6 +250,8 @@ function toSummary(entry: RawTemplateEntry, rawBaseUrl: string): DesignTemplateS
   const tags = Array.isArray(entry.tags)
     ? entry.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
     : []
+  const vibe = normalizeVibe(entry.vibe)
+  const themeCss = findResourceText(entry, 'theme', 'theme.css')
   return {
     slug,
     kind: normalizeKind(entry.kind),
@@ -210,7 +259,7 @@ function toSummary(entry: RawTemplateEntry, rawBaseUrl: string): DesignTemplateS
     version: typeof entry.version === 'string' ? entry.version : '1.0.0',
     order: typeof entry.order === 'number' && Number.isFinite(entry.order) ? entry.order : 999,
     category: typeof entry.category === 'string' && entry.category.trim() ? entry.category.trim() : 'general',
-    vibe: normalizeVibe(entry.vibe),
+    vibe,
     tags,
     blurb: typeof entry.blurb === 'string' ? entry.blurb : '',
     tagline: {
@@ -219,8 +268,9 @@ function toSummary(entry: RawTemplateEntry, rawBaseUrl: string): DesignTemplateS
     },
     license: typeof entry.license === 'string' ? entry.license : 'MIT',
     coverUrl,
+    palette: extractPalette(themeCss, vibe),
     hasDemo: findResourceText(entry, 'demo', 'demo.html') !== null,
-    hasTheme: findResourceText(entry, 'theme', 'theme.css') !== null,
+    hasTheme: themeCss !== null,
     hasSpec: findResourceText(entry, 'spec', 'DESIGN.md') !== null,
   }
 }
@@ -263,7 +313,10 @@ function buildFrameHtml(
   useDemoAsPrimary: boolean,
 ): string {
   if (useDemoAsPrimary && template.demoHtml?.trim()) {
-    return template.demoHtml
+    return template.demoHtml.replace(
+      /(href=["'])(?:\.\/)?theme\.css(["'])/gi,
+      '$1../theme.css$2',
+    )
   }
   const safeName = escapeHtml(template.name)
   const safeTagline = escapeHtml(template.tagline.zh || template.tagline.en)
@@ -274,15 +327,15 @@ function buildFrameHtml(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${safeName} · ${safePreset}</title>
-  <link rel="stylesheet" href="./theme.css" />
+  <link rel="stylesheet" href="../theme.css" />
   <style>
     * { box-sizing: border-box; }
     body {
       margin: 0;
       min-height: 100vh;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", Inter, system-ui, sans-serif;
-      background: var(--bg, var(--background, #0f1115));
-      color: var(--text, var(--foreground, #f5f7fa));
+      background: var(--color-surface, var(--bg, var(--background, ${template.palette.surface})));
+      color: var(--color-surface-foreground, var(--text, var(--foreground, ${template.palette.foreground})));
       display: flex;
       flex-direction: column;
       padding: 28px;
@@ -292,7 +345,7 @@ function buildFrameHtml(
       display: flex;
       align-items: center;
       justify-content: space-between;
-      border-bottom: 1px solid var(--border, rgba(128,128,128,0.22));
+      border-bottom: 1px solid var(--color-border, var(--border, ${template.palette.border}));
       padding-bottom: 16px;
     }
     .badge {
@@ -301,8 +354,9 @@ function buildFrameHtml(
       padding: 4px 10px;
       border-radius: 999px;
       font-size: 12px;
-      border: 1px solid var(--border, rgba(128,128,128,0.28));
-      background: var(--surface, rgba(128,128,128,0.1));
+      border: 1px solid var(--color-border, var(--border, ${template.palette.border}));
+      background: var(--color-surface-raised, var(--surface, ${template.palette.surfaceRaised}));
+      color: var(--color-muted, var(--muted, ${template.palette.muted}));
     }
     .grid {
       display: grid;
@@ -311,9 +365,9 @@ function buildFrameHtml(
       flex: 1;
     }
     .card {
-      background: var(--surface, rgba(128,128,128,0.08));
-      border: 1px solid var(--border, rgba(128,128,128,0.2));
-      border-radius: var(--radius, 12px);
+      background: var(--color-surface-raised, var(--surface, ${template.palette.surfaceRaised}));
+      border: 1px solid var(--color-border, var(--border, ${template.palette.border}));
+      border-radius: var(--radius-sm, var(--radius, ${template.palette.radius}));
       padding: 20px;
       display: flex;
       flex-direction: column;
@@ -322,10 +376,10 @@ function buildFrameHtml(
     .cta {
       align-self: flex-start;
       padding: 10px 18px;
-      border-radius: var(--radius, 10px);
+      border-radius: var(--radius-sm, var(--radius, ${template.palette.radius}));
       border: 0;
-      background: var(--accent, var(--primary, #3b82f6));
-      color: #fff;
+      background: var(--color-primary, var(--accent, ${template.palette.primary}));
+      color: var(--color-primary-foreground, ${template.palette.primaryForeground});
       font-weight: 600;
       cursor: pointer;
     }
@@ -411,6 +465,7 @@ export function buildCanvasFilesFromDesignTemplate(
 
 export interface DesignTemplateStoreOptions {
   cacheFile: string
+  bundledCatalogFile?: string | null
   catalogUrl?: string
   rawBaseUrl?: string
   fetcher?: typeof fetch
@@ -421,6 +476,7 @@ export class DesignTemplateStore {
   private readonly catalogUrl: string
   private readonly rawBaseUrl: string
   private readonly fetcher: typeof fetch
+  private readonly hasCustomFetcher: boolean
   private readonly now: () => number
   private memoryCatalog: { source: 'remote' | 'cache' | 'builtin'; catalog: RawCatalog; loadedAt: number } | null =
     null
@@ -428,8 +484,72 @@ export class DesignTemplateStore {
   constructor(private readonly options: DesignTemplateStoreOptions) {
     this.catalogUrl = options.catalogUrl ?? DEFAULT_DESIGN_CATALOG_URL
     this.rawBaseUrl = options.rawBaseUrl ?? DEFAULT_RAW_BASE_URL
+    this.hasCustomFetcher = options.fetcher !== undefined
     this.fetcher = options.fetcher ?? fetch
     this.now = options.now ?? (() => Date.now())
+  }
+
+  private bundledCandidatePaths(): string[] {
+    if (this.options.bundledCatalogFile === null) return []
+    if (typeof this.options.bundledCatalogFile === 'string') {
+      return [this.options.bundledCatalogFile]
+    }
+    const candidates: string[] = []
+    if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+      candidates.push(path.join(process.resourcesPath, 'design-templates.json'))
+    }
+    candidates.push(path.resolve(process.cwd(), 'resources/design-templates.json'))
+    return candidates
+  }
+
+  private async readBundledCatalog(): Promise<RawCatalog | null> {
+    for (const file of this.bundledCandidatePaths()) {
+      try {
+        const raw = await readFile(file, 'utf8')
+        const catalog = JSON.parse(raw) as RawCatalog
+        if (Array.isArray(catalog?.templates) && catalog.templates.length > 0) {
+          return catalog
+        }
+      } catch {
+        // Try next candidate path.
+      }
+    }
+    return null
+  }
+
+  private async fetchRemoteCatalog(): Promise<RawCatalog | null> {
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+      timer.unref?.()
+      const res = await this.fetcher(this.catalogUrl, { signal: controller.signal }).finally(() =>
+        clearTimeout(timer),
+      )
+      if (res.ok) {
+        const parsed = (await res.json()) as RawCatalog
+        if (Array.isArray(parsed?.templates) && parsed.templates.length > 0) {
+          return parsed
+        }
+      }
+    } catch {
+      // Fall back to curl when using default fetcher (handles system/env proxy cleanly).
+    }
+    if (!this.hasCustomFetcher) {
+      try {
+        const { stdout } = await execFileAsync(
+          'curl',
+          ['-fsSL', '--max-time', '10', this.catalogUrl],
+          { maxBuffer: 12 * 1024 * 1024 },
+        )
+        const parsed = JSON.parse(stdout) as RawCatalog
+        if (Array.isArray(parsed?.templates) && parsed.templates.length > 0) {
+          return parsed
+        }
+      } catch {
+        // Offline or unreachable.
+      }
+    }
+    return null
   }
 
   private async loadCatalog(forceRefresh = false): Promise<{
@@ -441,7 +561,7 @@ export class DesignTemplateStore {
       return { source: this.memoryCatalog.source, catalog: this.memoryCatalog.catalog }
     }
 
-    // Check fresh disk cache before hitting network.
+    // Check fresh disk cache first.
     if (!forceRefresh) {
       const disk = await this.readDiskCache()
       if (disk && now - disk.mtimeMs < CACHE_TTL_MS) {
@@ -450,30 +570,34 @@ export class DesignTemplateStore {
       }
     }
 
-    // Try remote catalog with bounded timeout.
-    try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
-      timer.unref?.()
-      const res = await this.fetcher(this.catalogUrl, { signal: controller.signal }).finally(() =>
-        clearTimeout(timer),
-      )
-      if (res.ok) {
-        const parsed = (await res.json()) as RawCatalog
-        if (Array.isArray(parsed?.templates) && parsed.templates.length > 0) {
-          await this.writeDiskCache(parsed).catch(() => {})
-          this.memoryCatalog = { source: 'remote', catalog: parsed, loadedAt: now }
-          return { source: 'remote', catalog: parsed }
-        }
+    // For normal non-forced opens with default fetcher, load the full bundled 61+ MIT catalog
+    // instantaneously so the gallery never blocks or hangs on slow external networks.
+    if (!forceRefresh && !this.hasCustomFetcher) {
+      const bundled = await this.readBundledCatalog()
+      if (bundled) {
+        this.memoryCatalog = { source: 'builtin', catalog: bundled, loadedAt: now }
+        return { source: 'builtin', catalog: bundled }
       }
-    } catch {
-      // Fall through to stale disk cache or built-in fallback.
+    }
+
+    // Explicit refresh (or custom injected fetcher): fetch live from remote catalog.
+    const remote = await this.fetchRemoteCatalog()
+    if (remote) {
+      await this.writeDiskCache(remote).catch(() => {})
+      this.memoryCatalog = { source: 'remote', catalog: remote, loadedAt: now }
+      return { source: 'remote', catalog: remote }
     }
 
     const stale = await this.readDiskCache()
     if (stale) {
       this.memoryCatalog = { source: 'cache', catalog: stale.catalog, loadedAt: now }
       return { source: 'cache', catalog: stale.catalog }
+    }
+
+    const bundledFallback = await this.readBundledCatalog()
+    if (bundledFallback) {
+      this.memoryCatalog = { source: 'builtin', catalog: bundledFallback, loadedAt: now }
+      return { source: 'builtin', catalog: bundledFallback }
     }
 
     const builtin: RawCatalog = {

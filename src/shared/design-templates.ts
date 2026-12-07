@@ -13,6 +13,18 @@ export interface DesignTemplateResource {
   url?: string
 }
 
+export interface DesignTemplatePalette {
+  surface: string
+  surfaceRaised: string
+  foreground: string
+  primary: string
+  primaryForeground: string
+  accent: string
+  muted: string
+  border: string
+  radius: string
+}
+
 export interface DesignTemplateSummary {
   slug: string
   kind: DesignTemplateKind
@@ -26,6 +38,7 @@ export interface DesignTemplateSummary {
   tagline: { en: string; zh: string }
   license: string
   coverUrl: string | null
+  palette: DesignTemplatePalette
   hasDemo: boolean
   hasTheme: boolean
   hasSpec: boolean

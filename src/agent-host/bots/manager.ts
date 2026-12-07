@@ -676,6 +676,10 @@ export interface BotManagerDeps {
 export interface DispatchParams {
   botId: string
   targetHostId: string | null
+  /** Caller explicitly named `host` (including "local" or this computer's name) — never auto-redirect across devices. */
+  explicitHost?: boolean
+  /** Caller explicitly set `worktree: false` to stay in-place on the local workspace — never redirect to a remote repo-pool. */
+  explicitNoWorktree?: boolean
   projectPath: string
   title: string
   prompt: string
@@ -6579,6 +6583,9 @@ export class BotManager {
         botId: params.botId,
         sessionId,
         targetHostId: params.targetHostId,
+        explicitHost: params.explicitHost,
+        explicitNoWorktree: params.explicitNoWorktree,
+        agentId: params.agentId,
         projectPath: params.projectPath,
         title: params.title,
         prompt: params.prompt,
@@ -12812,6 +12819,9 @@ export class BotManager {
     botId: string
     sessionId: string
     targetHostId: string | null
+    explicitHost?: boolean
+    explicitNoWorktree?: boolean
+    agentId?: AgentId
     projectPath: string
     title: string
     prompt: string
@@ -12828,11 +12838,18 @@ export class BotManager {
     alreadyAuthorized: boolean
     card: BotTargetAccessCardDraft
   } | null> {
+    // Enforce strict device affinity: never auto-redirect across devices when the caller
+    // explicitly pinned a host (including "local" / this computer's name), explicitly asked
+    // for in-place local execution (`worktree: false`), or targeted an isolated worktree path.
+    const normalizedPath = params.projectPath.replace(/\\/g, '/')
     if (
       params.targetHostId !== null ||
+      params.explicitHost === true ||
+      params.explicitNoWorktree === true ||
       params.parentSessionId !== undefined ||
       params.retryOf !== undefined ||
-      params.after !== undefined
+      params.after !== undefined ||
+      /(?:^|\/)(?:[^/]+-worktrees|\.kettu\/worktrees)\//i.test(normalizedPath)
     ) {
       return null
     }
@@ -12848,9 +12865,16 @@ export class BotManager {
 
     const targets = await this.discoverAllTargets()
     const local = targets.find((target) => target.self)
-    const onlineRemotes = targets.filter(
-      (target) => !target.self && target.online && (lb.hosts[target.hostId ?? '']?.enabled ?? true),
-    )
+    const onlineRemotes = targets.filter((target) => {
+      if (target.self || !target.online) return false
+      if (!(lb.hosts[target.hostId ?? '']?.enabled ?? true)) return false
+      // If the caller explicitly pinned a specific agent slot (e.g. a local multi-account
+      // profile like `antigravity~antigravity-tony`), only consider remotes that actually offer it.
+      if (params.agentId) {
+        return target.agents.some((a) => a.id === params.agentId && a.ready)
+      }
+      return true
+    })
     if (!local || onlineRemotes.length === 0) return null
 
     const localWorking = local.load?.workingSessions ?? 0

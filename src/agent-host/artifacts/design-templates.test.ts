@@ -113,5 +113,19 @@ describe('DesignTemplateStore & Canvas builder', () => {
       [390, 844],
       [205, 251],
     ])
+    const cockpitHtml = built.files.find((f) => f.path === 'pages/car-cockpit.html')?.content ?? ''
+    expect(cockpitHtml).toContain('href="../theme.css"')
+  })
+
+  it('loads all 61 bundled MIT templates instantaneously offline with extracted palettes', async () => {
+    const cacheFile = path.join(tmpDir, 'bundled-cache.json')
+    const store = new DesignTemplateStore({ cacheFile })
+    const listed = await store.list()
+    expect(listed.source).toBe('builtin')
+    expect(listed.total).toBeGreaterThanOrEqual(61)
+    const linear = listed.templates.find((t) => t.slug === 'linear')
+    expect(linear).toBeDefined()
+    expect(linear?.palette.primary).toBe('#5e6ad2')
+    expect(linear?.palette.surface).toBe('#08090a')
   })
 })

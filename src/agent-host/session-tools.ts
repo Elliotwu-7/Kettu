@@ -332,6 +332,10 @@ export interface SessionToolsDeps {
   botDispatch?(params: {
     botId: string
     hostId: string | null
+    /** True when the caller explicitly passed `host` (e.g. "local" or local host name), pinning device affinity. */
+    explicitHost?: true
+    /** True when the caller explicitly passed `worktree: false` to stay in-place on the local workspace. */
+    explicitNoWorktree?: true
     projectPath: string
     title: string
     prompt: string
@@ -2647,8 +2651,11 @@ export class SessionTools {
       this.deps.botFolderWork?.(caller.sessionId) === true
         ? this.deps.botIdOfSession(caller.sessionId)
         : null
+    const rawHost = hostArg(o)
+    const explicitHost = rawHost !== undefined
+    const explicitNoWorktree = o.worktree === false
     const remoteHost = await this.resolveRemoteHost(
-      hostArg(o),
+      rawHost,
       botMainId === null && botFolderId === null,
     )
     // Work in the Bot's own folder goes to a project through the same path as the main chat.
@@ -2663,6 +2670,8 @@ export class SessionTools {
       return this.startForBotMain(caller, botDispatchId, {
         ...(botMainId === null ? { fromFolderWork: true as const } : {}),
         remoteHost,
+        ...(explicitHost ? { explicitHost: true as const } : {}),
+        ...(explicitNoWorktree ? { explicitNoWorktree: true as const } : {}),
         projectParam,
         prompt,
         title: value,
@@ -2914,6 +2923,8 @@ export class SessionTools {
       mode?: string
       serviceTier?: string
       worktree: boolean
+      explicitHost?: true
+      explicitNoWorktree?: true
       fromFolderWork?: true
       retryOf?: string
       after?: string
@@ -2998,6 +3009,8 @@ export class SessionTools {
     const outcome = await this.deps.botDispatch!({
       botId,
       hostId: targetHost.hostId,
+      ...(params.explicitHost ? { explicitHost: true as const } : {}),
+      ...(params.explicitNoWorktree ? { explicitNoWorktree: true as const } : {}),
       projectPath,
       title: dispatchTitle,
       prompt: params.prompt,

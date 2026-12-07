@@ -2234,6 +2234,71 @@ describe('unified hop limit, cross-project listing, and Bot main dispatch', () =
     )
   })
 
+  it('propagates explicitHost and explicitNoWorktree to preserve local device affinity', async () => {
+    const botMain = { ...session('bot-main-pin', null), origin: 'bot_main' as const }
+    const botDispatch = vi.fn<NonNullable<SessionToolsDeps['botDispatch']>>(async () => ({
+      requestId: 'req-pin',
+      sessionId: 'work-pin',
+      status: 'running',
+      targetHostName: 'Elliots-Mini',
+      projectName: 'xiaomi-workspace',
+      branch: null,
+      error: null,
+    }))
+    const t = new SessionTools({
+      info: (id: string) => (id === 'bot-main-pin' ? botMain : null),
+      botIdOfSession: (id: string) => (id === 'bot-main-pin' ? 'bot-1' : null),
+      botDispatch,
+      dispatcher: {
+        listTargets: async () => [
+          {
+            hostId: null,
+            name: 'Elliots-Mini',
+            platform: 'darwin',
+            online: true,
+            self: true,
+            projects: [{ path: '/repo/xiaomi-workspace', name: 'xiaomi-workspace' }],
+            agents: [],
+            load: null,
+          },
+        ],
+        resolveHost: async () => ({
+          hostId: null,
+          name: 'Elliots-Mini',
+          platform: 'darwin',
+          online: true,
+          self: true,
+          projects: [{ path: '/repo/xiaomi-workspace', name: 'xiaomi-workspace' }],
+          agents: [],
+          load: null,
+        }),
+        resolveProject: () => ({ path: '/repo/xiaomi-workspace', name: 'xiaomi-workspace' }),
+      },
+    } as unknown as SessionToolsDeps)
+
+    await t.call({ sessionId: 'bot-main-pin', project: '/scratch' }, 'start_session', {
+      host: 'local',
+      project: 'xiaomi-workspace',
+      worktree: false,
+      prompt: 'Run local ADB check on Elliots-Mini',
+    })
+    expect(botDispatch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        hostId: null,
+        explicitHost: true,
+        explicitNoWorktree: true,
+      }),
+    )
+
+    await t.call({ sessionId: 'bot-main-pin', project: '/scratch' }, 'start_session', {
+      project: 'xiaomi-workspace',
+      prompt: 'Normal unpinned dispatch',
+    })
+    const secondCall = botDispatch.mock.calls[1]![0]
+    expect(secondCall.explicitHost).toBeUndefined()
+    expect(secondCall.explicitNoWorktree).toBeUndefined()
+  })
+
   it('rejects after and retry_of for non-Bot callers with an explicit Bot-only message (#4205)', async () => {
     const t = new SessionTools({
       info: (id: string) => (id === 'starter' ? session('starter', null) : null),

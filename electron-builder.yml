@@ -13,6 +13,9 @@ extraResources:
   # Selectable app icons, read from the file system by src/main/app-icon.ts.
   - from: resources/app-icons
     to: app-icons
+  # Bundled 61+ MIT design templates catalog (openvetta/vetta-design-templates).
+  - from: resources/design-templates.json
+    to: design-templates.json
   # The device host's helpers and the notch island's, which tools/install/device-helpers.mjs puts
   # in out/helpers.
   - from: out/helpers

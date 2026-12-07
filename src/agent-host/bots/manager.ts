@@ -249,6 +249,7 @@ import {
   type BotStoredChannelReply,
   type BotTemporarySshGrant,
 } from './storage'
+import type { BotDeliveredWorkMemoryRecord } from './project-memory-sync'
 import {
   checkWebhookSignature,
   newWebhookId,
@@ -618,6 +619,8 @@ export interface BotManagerDeps {
   onRemoteEventsNeeded?(needed: boolean): void
   memoryCount?(botId: string): Promise<number>
   memoryIndex?(botId: string): Promise<string>
+  /** Records a delivered Bot work summary into the target project's Project Memory. */
+  recordProjectWorkMemory?(record: BotDeliveredWorkMemoryRecord): Promise<void>
   /** Fetches a project's remote, so a change merged there is seen as merged here. */
   fetchProject?(projectPath: string): Promise<void>
   /** Opens a folder or reveals a file in the file manager; absent without a GUI, as in the daemon. */
@@ -8067,6 +8070,85 @@ export class BotManager {
     return request
   }
 
+  /**
+   * Re-arms a terminal or archived Bot work request when an explicit rework prompt is sent to its
+   * session via `send_message`, so the task card and main-chat dispatch card immediately show
+   * `running` instead of staying stuck on `delivered`.
+   */
+  async rearmForRework(
+    targetHostId: string | null,
+    sessionId: string,
+  ): Promise<{ rollback: () => Promise<void> } | null> {
+    await this.load()
+    const request = this.findLatestRequestForSession(targetHostId, sessionId)
+    if (!request) return null
+    if (!BOT_TERMINAL_STATUSES.has(request.status) && request.archivedAt === null) {
+      return null
+    }
+    const before = {
+      status: request.status,
+      endedAt: request.endedAt,
+      error: request.error,
+      archivedAt: request.archivedAt,
+      updatedAt: request.updatedAt,
+      delivery: request.delivery,
+    }
+    const beforeCutAt = request.cutAt
+    const beforeReconnectedAt = request.reconnectedAt
+    const hadFolderReported = this.folderReported.delete(request.id)
+
+    request.status = 'running'
+    request.endedAt = null
+    request.error = null
+    request.archivedAt = null
+    delete request.cutAt
+    delete request.reconnectedAt
+    if (request.delivery?.stoppedAt !== undefined) {
+      const delivery = { ...request.delivery }
+      delete delivery.stoppedAt
+      request.delivery = delivery
+    }
+    request.updatedAt = this.now()
+    await this.persistRequests()
+    const bot = this.bots.get(request.botId)
+    if (bot) this.syncMainDispatchCard(bot, request)
+    this.emitRequest(request)
+    if (bot) await this.emitBotChanged(this.bots.get(request.botId) ?? bot)
+    await this.reconcileHandoffsForRequest(request, { allowSettle: false })
+
+    return {
+      rollback: async () => {
+        Object.assign(request, before)
+        if (beforeCutAt !== undefined) request.cutAt = beforeCutAt
+        if (beforeReconnectedAt !== undefined) request.reconnectedAt = beforeReconnectedAt
+        if (hadFolderReported) this.folderReported.add(request.id)
+        await this.persistRequests()
+        const latestBot = this.bots.get(request.botId)
+        if (latestBot) this.syncMainDispatchCard(latestBot, request)
+        this.emitRequest(request)
+        if (latestBot) await this.emitBotChanged(latestBot)
+      },
+    }
+  }
+
+  private findLatestRequestForSession(
+    targetHostId: string | null,
+    sessionId: string,
+  ): BotRequest | null {
+    let best: BotRequest | null = null
+    for (const req of this.requests.values()) {
+      if (req.sessionId !== sessionId || req.targetHostId !== targetHostId) continue
+      if (
+        !best ||
+        req.updatedAt > best.updatedAt ||
+        (req.updatedAt === best.updatedAt && req.createdAt > best.createdAt)
+      ) {
+        best = req
+      }
+    }
+    return best
+  }
+
   /** Returns the dispatch ledger for a single Bot (used by MCP read_bot_work). */
   async workOf(botId: string): Promise<BotRequest[]> {
     await this.load()
@@ -10914,6 +10996,33 @@ export class BotManager {
       await this.setBotUnread(latestBot.id, true, { emit: false })
     }
     await this.emitBotChanged(this.bots.get(request.botId) ?? bot)
+    if (
+      request.status === 'delivered' &&
+      prevStatus !== 'delivered' &&
+      request.targetHostId === null &&
+      !request.extraFolder &&
+      request.projectPath &&
+      this.deps.recordProjectWorkMemory
+    ) {
+      void this.deps
+        .recordProjectWorkMemory({
+          projectPath: request.projectPath,
+          botId: bot.id,
+          botName: bot.name,
+          requestId: request.id,
+          sessionId: request.sessionId,
+          title: request.title,
+          summary: request.summary,
+          branch: request.branch,
+          completedAt: request.endedAt ?? this.now(),
+        })
+        .catch((error: unknown) => {
+          this.deps.log(
+            'warn',
+            `Could not sync Bot work ${request.id} to project memory: ${String(error)}`,
+          )
+        })
+    }
     void this.deliverExternalOutcome(bot, request)
     const scheduled = request.parentRequestId ? false : this.scheduleMainReport(bot, request)
     await this.reconcileHandoffsForRequest(request, { allowSettle: !scheduled })

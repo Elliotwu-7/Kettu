@@ -247,6 +247,7 @@ import { MarketCallError, MarketTools } from './marketplace/publish-tools'
 import { ROUTINE_WAIT_MS, RoutineTools } from './routines/tools'
 import { MCP_WAIT_MS, McpStaleUndo, McpTools } from './marketplace/mcp-tools'
 import { BotManager, legacyView } from './bots/manager'
+import { syncDeliveredBotWorkToProjectMemory } from './bots/project-memory-sync'
 import { WebhookConnector, webhookHostId } from './bots/webhooks'
 import { BotTools } from './bots/tools'
 import {
@@ -2152,6 +2153,8 @@ export class AgentHost {
         sendFromBot: (sessionId, text, from) => this.sessions.sendFromBot(sessionId, text, from),
         handoffFollowUp: (callerSessionId, targetSessionId, text) =>
           this.bots.handoffFollowUp(callerSessionId, targetSessionId, text),
+        rearmBotWork: (targetHostId, sessionId) =>
+          this.bots.rearmForRework(targetHostId, sessionId),
         botTargets: (botId, sessionId) => this.bots.listTargets(botId, sessionId),
         botDispatch: async (params) => {
           const started = await this.bots.dispatchAsking(
@@ -3209,6 +3212,8 @@ export class AgentHost {
         this.options.send({ type: 'host:bot-remote-events', needed }),
       memoryCount: async (botId) => (await this.memory.list({ layer: 'bot', botId })).length,
       memoryIndex: (botId) => this.memory.botIndex(botId),
+      recordProjectWorkMemory: (record) =>
+        syncDeliveredBotWorkToProjectMemory(this.memory, record, log),
       fetchProject: async (projectPath) => {
         await this.git?.fetch(projectPath)
       },

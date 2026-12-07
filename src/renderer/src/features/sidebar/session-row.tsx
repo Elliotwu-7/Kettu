@@ -279,7 +279,10 @@ export const SessionRow = memo(function SessionRow({
     },
     () => false,
   )
+  const botTag =
+    summary.origin === 'bot_work' ? summary.bot?.botName?.trim() || 'Bot' : null
   const hasEndContent =
+    Boolean(botTag) ||
     Boolean(dirTag) ||
     hasDraft ||
     Boolean(remoteHostPill) ||
@@ -392,6 +395,18 @@ export const SessionRow = memo(function SessionRow({
         />
       )}
       <RowEnd empty={!hasEndContent}>
+        {botTag && (
+          <span
+            data-session-bot-tag=""
+            title={botTag}
+            className={cn(
+              'inline-flex h-4.25 max-w-20 shrink-0 items-center truncate rounded px-1.25 text-caption leading-none text-tertiary',
+              current ? 'bg-surface' : 'bg-subtle',
+            )}
+          >
+            <span className="truncate">{botTag}</span>
+          </span>
+        )}
         {dirTag && (
           <span
             data-session-dir-tag=""
@@ -409,7 +424,7 @@ export const SessionRow = memo(function SessionRow({
           <SessionIndicator
             status={status}
             expiring={expiring}
-            collapseEmpty={Boolean(remoteHostPill) || Boolean(dirTag) || hasDraft}
+            collapseEmpty={Boolean(botTag) || Boolean(remoteHostPill) || Boolean(dirTag) || hasDraft}
           />
         )}
         {hasDraft && (

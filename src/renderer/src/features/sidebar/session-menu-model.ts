@@ -150,7 +150,10 @@ export function sessionMenuGroups(
         ? [
             ['openInEditor', 'showInFolder'],
             ['copySessionId', 'exportConversation'],
-            [...(leave ? (['leave'] as const) : []), ...(running ? (['stop'] as const) : [])],
+            [
+              ...(leave ? (['leave'] as const) : []),
+              ...(running ? (['stop'] as const) : (['archive'] as const)),
+            ],
           ]
         : [
             [
@@ -162,7 +165,7 @@ export function sessionMenuGroups(
               'showInFolder',
               'exportConversation',
             ],
-            running ? ['stop'] : [],
+            running ? ['stop'] : ['archive'],
           ]
     const missing = new Set<SessionMenuItem>(local ? [] : ['openInEditor', 'showInFolder'])
     return groups

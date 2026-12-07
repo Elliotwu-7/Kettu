@@ -117,6 +117,21 @@ export function listedOrigin(summary: Pick<SessionSummary, 'origin'>): boolean {
   )
 }
 
+/**
+ * Sessions shown under a sidebar Project: normal listed sessions plus finished Bot work sessions
+ * (`origin === 'bot_work'`), so completed Bot tasks stay visible under their corresponding project
+ * even after the Bot's task panel is cleared/archived.
+ */
+export function projectListedSession(
+  summary: Pick<SessionSummary, 'origin' | 'status' | 'lastTurn'>,
+): boolean {
+  if (listedOrigin(summary)) return true
+  return (
+    summary.origin === 'bot_work' &&
+    (summary.status === 'ready' || summary.status === 'closed' || summary.lastTurn != null)
+  )
+}
+
 function sameJsonValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true
   if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false
@@ -1132,7 +1147,7 @@ export function sessionTree(
     cached = buildTree(
       byId,
       index.byProject.get(projectPath) ?? EMPTY_SUMMARIES,
-      (s) => listedOrigin(s) && s.projectPath === projectPath,
+      (s) => projectListedSession(s) && s.projectPath === projectPath,
       (s) => !s.pinnedAt && !s.archivedAt,
     ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
     index.projectTrees.set(projectPath, cached)
@@ -1160,7 +1175,7 @@ export function projectSessionTree(
     byId,
     candidates,
     (s) =>
-      listedOrigin(s) &&
+      projectListedSession(s) &&
       !s.scratch &&
       (projectOwnsPath(project, s.projectPath) ||
         (s.projectOwner === project.path &&
@@ -1199,7 +1214,7 @@ export function groupSessionTree(
     summaries,
     path === null
       ? (s) => listedOrigin(s) && s.scratch && hostOfSession(s) === hostId
-      : (s) => listedOrigin(s) && s.projectPath === path,
+      : (s) => projectListedSession(s) && s.projectPath === path,
     (s) => !s.pinnedAt && !s.archivedAt,
   ).sort((a, b) => b.summary.updatedAt - a.summary.updatedAt)
 }

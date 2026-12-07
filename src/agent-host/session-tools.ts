@@ -310,6 +310,14 @@ export interface SessionToolsDeps {
     targetSessionId: string,
     text: string,
   ): Promise<true | null>
+  /**
+   * Re-arms a completed/archived Bot work request before sending a follow-up/rework message to its
+   * session so the task card switches from `delivered` back to `running`.
+   */
+  rearmBotWork?(
+    targetHostId: string | null,
+    sessionId: string,
+  ): Promise<{ rollback: () => Promise<void> } | null>
   /** Lists authorized computers, projects, and extra folders for a Bot main session. */
   botTargets?(botId: string, sessionId: string): Promise<BotHostTarget[]>
   /** Routes `start_session` from a Bot main conversation through Bot quotas, queue, and ledger. */
@@ -3379,6 +3387,7 @@ export class SessionTools {
         if (level !== null) bot = this.fromBot(botId, level)
       }
       let delivery: ToolDelivery
+      const rearmed = await this.deps.rearmBotWork?.(remoteHost.hostId, targetId).catch(() => null)
       try {
         delivery = await this.deps.dispatcher!.sendRemoteFromTool({
           originSessionId: caller.sessionId,
@@ -3390,6 +3399,7 @@ export class SessionTools {
           ...(bot ? { bot } : {}),
         })
       } catch (error) {
+        await rearmed?.rollback().catch(() => {})
         mapHostError(error)
       }
       const label = `session ${targetId} on "${remoteHost.name}"`
@@ -3454,9 +3464,14 @@ export class SessionTools {
           bot,
         }
         let delivery: ToolDelivery
+        const rearmed =
+          session.origin === 'bot_work'
+            ? await this.deps.rearmBotWork?.(null, session.id).catch(() => null)
+            : null
         try {
           delivery = await this.deps.sendFromBot(session.id, value, from)
         } catch (error) {
+          await rearmed?.rollback().catch(() => {})
           mapHostError(error)
         }
         return this.botSent(
@@ -3468,16 +3483,27 @@ export class SessionTools {
         )
       }
     }
-    const { delivered, reason } = await this.deps.send(
-      session.id,
-      value,
-      {
-        sessionId: caller.sessionId,
-        title: this.deps.name(caller.sessionId),
-        ...(reported ? {} : { report: false }),
-      },
-      urgent,
-    )
+    const rearmed =
+      session.origin === 'bot_work'
+        ? await this.deps.rearmBotWork?.(null, session.id).catch(() => null)
+        : null
+    let sent: ToolDelivery
+    try {
+      sent = await this.deps.send(
+        session.id,
+        value,
+        {
+          sessionId: caller.sessionId,
+          title: this.deps.name(caller.sessionId),
+          ...(reported ? {} : { report: false }),
+        },
+        urgent,
+      )
+    } catch (error) {
+      await rearmed?.rollback().catch(() => {})
+      throw error
+    }
+    const { delivered, reason } = sent
     const title = titleOf(session)
     const label = `"${title}" (id: ${session.id})`
     const message =

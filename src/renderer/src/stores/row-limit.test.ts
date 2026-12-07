@@ -4,7 +4,9 @@ import {
   byActivity,
   nodeSortTime,
   prioritizeDraftRows,
+  projectListedSession,
   sessionSortTime,
+  sessionTree,
   sidebarRows,
   visibleOrder,
   type SessionNode,
@@ -204,5 +206,42 @@ describe('sidebar completion sorting and age folding', () => {
       draftedIds,
     )
     expect(order).toEqual(['parent', 'old-drafted', 'newest', 'middle'])
+  })
+
+  it('lists finished Bot work sessions under their project while keeping fresh in-flight Bot work hidden', () => {
+    const userChat = fakeSummary({ id: 'u1', projectPath: '/repo', updatedAt: 1_000 })
+    const freshBotWork = fakeSummary({
+      id: 'bw-fresh',
+      origin: 'bot_work',
+      projectPath: '/repo',
+      status: 'running',
+      updatedAt: 3_000,
+    })
+    const finishedBotWork = fakeSummary({
+      id: 'bw-done',
+      origin: 'bot_work',
+      projectPath: '/repo',
+      status: 'ready',
+      updatedAt: 2_000,
+      lastTurn: { reason: 'end_turn', endedAt: 2_000 },
+    })
+    const reworkedBotWork = fakeSummary({
+      id: 'bw-rework',
+      origin: 'bot_work',
+      projectPath: '/repo',
+      status: 'running',
+      updatedAt: 4_000,
+      lastTurn: { reason: 'end_turn', endedAt: 2_500 },
+    })
+
+    expect(projectListedSession(freshBotWork)).toBe(false)
+    expect(projectListedSession(finishedBotWork)).toBe(true)
+    expect(projectListedSession(reworkedBotWork)).toBe(true)
+
+    const tree = sessionTree(
+      { u1: userChat, 'bw-fresh': freshBotWork, 'bw-done': finishedBotWork, 'bw-rework': reworkedBotWork },
+      '/repo',
+    )
+    expect(tree.map((node) => node.summary.id)).toEqual(['bw-rework', 'bw-done', 'u1'])
   })
 })

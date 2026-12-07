@@ -468,4 +468,121 @@ describe('BotManager archiveRequests & unarchiveRequests', () => {
       expect(createWorkSession).toHaveBeenCalled()
     })
   })
+
+  it('re-arms a delivered/archived request on rework, supports rollback, and records delivered summaries to project memory', async () => {
+    let clock = 1_764_300_000_000
+    const recorded: Array<{ requestId: string; title: string; summary: string | null }> = []
+
+    const sessions: BotSessionBridge = {
+      createMainSession: vi.fn(async () => ({ sessionId: 'main-rework' })),
+      botMainSessions: () => [],
+      createWorkSession: vi.fn(async () => ({ sessionId: 'work-rework', branch: 'feat/rework' })),
+      sendMessage: vi.fn(async () => {}),
+      readLatestReply: vi.fn(async () => 'Finished rework cleanly.'),
+      archiveSession: vi.fn(async () => {}),
+      deleteSession: vi.fn(async () => {}),
+      cancelSession: vi.fn(async () => {}),
+      deliverReport: vi.fn(async () => true),
+      countBotWorkSessions: () => 0,
+      countWorkingSessions: () => 0,
+      isSessionRunning: () => false,
+      upsertReceiptJob: vi.fn(),
+      addHandoffEntry: vi.fn(() => 'handoff-1'),
+      updateHandoffEntry: vi.fn(),
+    }
+    const manager = new BotManager({
+      userDataPath: root,
+      platform: 'darwin',
+      hostName: () => 'Studio Mac',
+      settings: () => makeSettings(),
+      projects: () => [{ path: '/tmp/app', name: 'app', missing: false, lastOpenedAt: 1 }],
+      agents: () => [fakeAgent()],
+      sessions,
+      remote: async () => ({ ok: true, data: null }),
+      emit: () => {},
+      notify: () => {},
+      recordProjectWorkMemory: async (record) => {
+        recorded.push({
+          requestId: record.requestId,
+          title: record.title,
+          summary: record.summary,
+        })
+      },
+      reportDebounceMs: 10,
+      log: () => {},
+      now: () => clock,
+    })
+    managers.push(manager)
+
+    const bot = await manager.create({ name: 'Leopard', handle: 'leopard', agentId: 'claude-code' })
+    const storage = new BotStorage(root, () => {})
+    await storage.saveRequests([
+      makeRequest(bot.id, {
+        id: 'req-rework',
+        status: 'delivered',
+        sessionId: 'work-rework',
+        branch: 'feat/rework',
+        error: null,
+        summary: 'Initial delivery',
+        archivedAt: clock - 1_000,
+      }),
+    ])
+    // Reload manager from disk so it picks up the seeded delivered+archived request.
+    const reloaded = new BotManager({
+      userDataPath: root,
+      platform: 'darwin',
+      hostName: () => 'Studio Mac',
+      settings: () => makeSettings(),
+      projects: () => [{ path: '/tmp/app', name: 'app', missing: false, lastOpenedAt: 1 }],
+      agents: () => [fakeAgent()],
+      sessions,
+      remote: async () => ({ ok: true, data: null }),
+      emit: () => {},
+      notify: () => {},
+      recordProjectWorkMemory: async (record) => {
+        recorded.push({
+          requestId: record.requestId,
+          title: record.title,
+          summary: record.summary,
+        })
+      },
+      reportDebounceMs: 10,
+      log: () => {},
+      now: () => clock,
+    })
+    managers.push(reloaded)
+
+    // 1. Re-arm + rollback restores original delivered & archived state on send failure.
+    clock += 5_000
+    const attempt1 = await reloaded.rearmForRework(null, 'work-rework')
+    expect(attempt1).not.toBeNull()
+    let current = (await reloaded.workOf(bot.id)).find((r) => r.id === 'req-rework')!
+    expect(current.status).toBe('running')
+    expect(current.endedAt).toBeNull()
+    expect(current.archivedAt).toBeNull()
+
+    await attempt1!.rollback()
+    current = (await reloaded.workOf(bot.id)).find((r) => r.id === 'req-rework')!
+    expect(current.status).toBe('delivered')
+    expect(current.archivedAt).not.toBeNull()
+
+    // 2. Successful rework flips to running, then settles back to delivered and syncs project memory.
+    clock += 5_000
+    const attempt2 = await reloaded.rearmForRework(null, 'work-rework')
+    expect(attempt2).not.toBeNull()
+    clock += 2_000
+    await reloaded.onLocalSessionUpdate({
+      sessionId: 'work-rework',
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'end_turn',
+    })
+    current = (await reloaded.workOf(bot.id)).find((r) => r.id === 'req-rework')!
+    expect(current.status).toBe('delivered')
+    expect(current.summary).toBe('Finished rework cleanly.')
+    expect(recorded).toEqual([
+      { requestId: 'req-rework', title: 'Sync downloads', summary: 'Finished rework cleanly.' },
+    ])
+  })
 })

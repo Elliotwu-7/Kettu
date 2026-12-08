@@ -6366,7 +6366,7 @@ export class BotManager {
       role ? `\n## Role instructions (ROLE.md)\n${role}` : '',
       memory ? `\n## Bot memory (layer: bot, priority: project > bot > global)\n${memory}` : '',
       recentDoneLines.length > 0
-        ? `\n## Recent completed work (compressed digest; persists across /compact & chats)\n${recentDoneLines.join('\n')}`
+        ? `\n## Recent completed work (compressed digest; persists across context compaction & chats)\n${recentDoneLines.join('\n')}`
         : '',
       'After completing a task or after context compaction, review your Bot memory and recent completed work digest above, persist durable decisions with remember(layer="bot"), and keep advancing remaining work without repeating finished tasks.',
       `\n## Computers & projects\n${targetLines.join('\n') || '(none)'}`,
@@ -6376,6 +6376,9 @@ export class BotManager {
     ]
       .filter(Boolean)
       .join('\n')
+      // Guard against Antigravity ACP's slash-command scanner extracting `/compact` from injected
+      // bot context/memory/work digests and appending `/compact` onto the end of `<USER_REQUEST>`.
+      .replace(/(^|[\s(`"'（【])\/compact(?=$|[\s)`"',.。；;！？）】])/gi, '$1compact')
   }
 
   /** Sends a user message into the Bot's main conversation (lazily creating & priming it). */

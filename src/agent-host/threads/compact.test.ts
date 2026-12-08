@@ -22,7 +22,7 @@ describe('thread storage compaction', () => {
   })
 
   it('bounds huge ordinary tool outputs while leaving plan cards untouched', () => {
-    const hugeOutput = `${'A'.repeat(40_000)}TAIL_MARKER`
+    const hugeOutput = `${'A'.repeat(MAX_STORED_TOOL_TEXT_CHARS + 10_000)}TAIL_MARKER`
     const ordinaryTool: ToolEntry = {
       kind: 'tool',
       id: 't-1',

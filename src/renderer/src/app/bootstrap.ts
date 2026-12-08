@@ -27,7 +27,8 @@ import {
 import { whenHostHas } from '@renderer/lib/host-features'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isHosted, isWeb, platform } from '@renderer/lib/platform'
-import { followPageVisibility } from '@renderer/lib/page-visibility'
+import { followPageVisibility, setWindowBlurred } from '@renderer/lib/page-visibility'
+import { setWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { initAccount, useAccountStore } from '@renderer/stores/account'
 import { loadAgentOptions, receiveAgentOptions } from '@renderer/stores/agent-options'
 import { initDevices } from '@renderer/stores/devices'
@@ -522,10 +523,10 @@ let shownBot: string | null | undefined = undefined
 let shownBotChat: string | null = null
 /** The host told last which of its Bots is shown, null being this computer. */
 let shownBotHost: string | null = null
-// macOS hid the window on close, keeping the page: it shows no session until it comes back.
+// 主窗口处于隐藏、最小化或应用隐藏态时页面仍保活，但不上报前台查看的会话，直到恢复可见。
 let windowHidden = false
 
-/** The window was hidden on close, or shows again. */
+/** 同步主窗口的隐藏/恢复可见状态，刷新当前前台会话上报。 */
 export function setWindowHidden(hidden: boolean): void {
   if (windowHidden === hidden) return
   windowHidden = hidden
@@ -719,6 +720,8 @@ export function bootstrap(): Promise<unknown> {
   })
   // What the desktop app's main does for its windows; the web client has none of it.
   if (!isWeb) {
+    window.kettu.app.onFullScreen?.(setWindowFullScreen)
+    window.kettu.app.onWindowFocus?.((focused) => setWindowBlurred(!focused))
     initDebug().catch((error: unknown) => console.error('Could not read debug mode', error))
     initHosts()
     followBotHosts((id) => otherHosts(useHostsStore.getState()).some((h) => h.id === id))

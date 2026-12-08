@@ -130,7 +130,10 @@ describe('BotStorage space', () => {
     await utimes(path.join(temp, 'middle.bin'), (now - 20_000) / 1000, (now - 20_000) / 1000)
     await utimes(path.join(temp, 'newest.bin'), (now - 10_000) / 1000, (now - 10_000) / 1000)
 
-    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', 1000)
+    const removed = await storage.sweepTemp(BOT, now, BOT_SPACE_TEMP_KEEP_MS, 'darwin', {
+      maxBytes: 1000,
+      hotProtectMs: 0,
+    })
     expect(removed).toBe(2)
     expect(await readdir(temp)).toEqual(['newest.bin'])
   })

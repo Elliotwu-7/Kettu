@@ -194,8 +194,8 @@
     },
     "autoCollapseAfterTurn": {
       "name": "回合完成后自动折叠中间步骤",
-      "description": "执行过程中仍按上方规则实时展开；本轮结束后自动将中间思考、工具调用与分组收起为一条摘要，仅保留最终回复。",
-      "keywords": "自动折叠 回合 完成 中间步骤 思考 工具 分组 摘要 收起 auto collapse turn steps"
+      "description": "执行过程中仍按上方规则实时展开；本轮结束后自动将中间思考、过程说明、工具调用与分组收起为一条摘要，仅保留最终回复。",
+      "keywords": "自动折叠 回合 完成 中间步骤 思考 过程说明 进展汇报 中间回复 工具 分组 摘要 收起 auto collapse turn steps progress narration"
     },
     "webLinkPreviews": {
       "name": "自动网页链接预览",
@@ -1147,6 +1147,7 @@
     "signOut": "退出登录",
     "needsSignIn": "{{name}} 需要你先登录。",
     "signInTitle": "登录 {{name}} 后才能使用",
+    "addProviderTitle": "为 {{name}} 配置模型厂商后才能使用",
     "signInOnComputer": "{{method}}会在 {{name}} 所在的电脑上打开浏览器，请到那台电脑上登录。",
     "launch": "启动命令",
     "copyLaunch": "复制启动命令",
@@ -1176,7 +1177,23 @@
     "groups": {
       "list": "这台电脑上的",
       "list_web": "{{host}} 上的",
-      "sessions": "会话与运行"
+      "sessions": "会话与运行",
+      "commandsAndRoles": "命令与角色"
+    },
+    "commandsAndRoles": {
+      "commandsName": "自定义命令",
+      "commandsDescription": "来自本机 Kettu 命令文件夹的 Markdown 斜杠命令。插件提供的命令展示在对应插件的市场详情页中。",
+      "rolesName": "自定义角色",
+      "rolesDescription": "来自本机 Kettu 角色文件夹的可复用会话角色。插件提供的角色展示在对应插件的市场详情页中。",
+      "keywords": "命令 角色 斜杠 提示词 markdown 文件夹 自定义 commands roles",
+      "commandsCount_one": "{{count}} 条命令",
+      "commandsCount_other": "{{count}} 条命令",
+      "rolesCount_one": "{{count}} 个角色",
+      "rolesCount_other": "{{count}} 个角色",
+      "none": "文件夹中还没有内容",
+      "show": "展开列表",
+      "hide": "收起列表",
+      "openFolder": "打开目录"
     },
     "plan": "套餐",
     "loginMethod": "登录方式",
@@ -1589,7 +1606,9 @@
       "envSet": "已设置。Kettu 保存它，只在 {{name}} 启动时交给它。"
     },
     "needsSignInLine": "需要你登录",
+    "needsProviderLine": "未配置模型厂商",
     "signInPill": "登录",
+    "addProviderPill": "配置厂商",
     "notCreatedLine": "尚未创建。",
     "createdByKettu": "由 Kettu 创建",
     "chosenInKettu": "在 Kettu 中选定",
@@ -1703,15 +1722,11 @@
     "started": {
       "group": "智能体开的会话",
       "note": "调高上限会多用你的套餐。",
-      "keywords": "智能体 开的会话 子会话 上限 同时 每天 回报 start_session",
+      "keywords": "智能体 开的会话 子会话 上限 同时 回报 start_session",
       "invalid": "填 {{min}} 到 {{max}} 之间的整数。",
       "working": {
         "name": "同时工作的个数",
         "description": "一个会话的智能体开的会话里，最多几个同时在工作。"
-      },
-      "daily": {
-        "name": "每天开的个数",
-        "description": "一个会话的智能体在一个自然日里最多开几个会话。"
       },
       "reports": {
         "name": "每条消息后的回报次数",
@@ -1752,6 +1767,9 @@
       "customModels": {
         "name": "自定义 / 中转模型管理",
         "description": "按智能体保存常用自定义模型 ID，全站模型选择器可直接点选，并可标注 Fast / Balanced / Strong 档位供 Auto 参考。",
+        "agentLabel": "智能体",
+        "modelLabel": "自定义模型 ID",
+        "tierLabel": "{{model}} 的能力档位",
         "placeholder": "输入模型 ID（如 xingchiapi/gpt-6.1-sol）",
         "add": "添加",
         "empty": "尚未保存自定义模型。",
@@ -2582,6 +2600,7 @@
       "connectTo": "连接 {{name}}",
       "available": "可连接",
       "discoveredViaOfficial": "经官方中继区域节点发现",
+      "discoveredViaOwn": "经自建中继 {{relay}} 发现",
       "computer": {
         "added": "已添加",
         "remoteOff": "未开启远程访问",
@@ -3035,6 +3054,7 @@
       "groupDescription": "设备在别的网络怎么连到这台电脑：Kettu 官方中继、自建中继，或者两个同时开启自动择优。",
       "groupDescription_web": "设备在别的网络怎么连到 {{host}}：Kettu 官方中继、自建中继，或者两个同时开启自动择优。",
       "onlyKettu": "只在开启官方 Kettu 中继时可用。",
+      "needAnyRelay": "开启官方 Kettu 中继或自建中继后，设备才能发现这台电脑。",
       "official": {
         "name": "使用官方 Kettu 中继",
         "description": "由 Kettu 运行，使用你的 Kettu 账号；与自建中继同时开启时会自动择优切换。",
@@ -3145,8 +3165,10 @@
     },
     "discoverable": {
       "name": "让账号下的设备找到这台电脑",
-      "description": "登录同一个 Kettu 账号的设备能看到这台电脑并请求连接，每一台仍要你在这里同意。",
-      "description_web": "登录同一个 Kettu 账号的设备能看到 {{host}} 并请求连接，每一台仍要在 {{host}} 上同意。",
+      "description": "登录同一个 Kettu 账号或使用同一自建中继链接的设备能看到这台电脑并请求连接，每一台仍要你在这里同意。",
+      "description_web": "登录同一个 Kettu 账号或使用同一自建中继链接的设备能看到 {{host}} 并请求连接，每一台仍要在 {{host}} 上同意。",
+      "ownDescription": "使用同一自建中继链接的设备可免账号发现这台电脑并请求连接，每一台仍要你在这里同意。",
+      "ownDescription_web": "使用同一自建中继链接的设备可免账号发现 {{host}} 并请求连接，每一台仍要在 {{host}} 上同意。",
       "keywords": "发现 找到 账号 设备 连接 配对 discover"
     },
     "preventSleep": {
@@ -3513,20 +3535,36 @@
     },
     "credentials": {
       "name": "共享 SSH 凭据库",
-      "description": "存放在系统钥匙串中的私钥与密码，与智能体完全隔离。",
-      "keywords": "ssh 密钥 私钥 密码 钥匙串 凭据",
+      "description": "管理托管私钥、密码以及 1Password 等 SSH Agent 凭据。",
+      "keywords": "ssh 密钥 私钥 密码 钥匙串 凭据 1password agent 代理",
       "title": "共享 SSH 凭据库",
-      "subtitle": "凭据通过系统钥匙串加密（无头守护进程写入 0600 权限文件），永远不会向智能体或客户端明文返回。",
+      "subtitle": "托管凭据通过系统钥匙串加密（无头守护进程写入 0600 权限文件）；1Password 等 SSH Agent 由代理自身保管私钥并按需签名。",
       "add": "新建凭据",
       "addTitle": "新建 SSH 凭据",
       "editTitle": "轮换或编辑凭据",
-      "dialogDesc": "密钥与密码仅支持写入更新，独立存放在 ~/.ssh 之外，防止智能体通过本地 Shell 绕过读取。",
+      "dialogDesc": "托管密钥与密码仅支持写入更新并存放在 ~/.ssh 之外；SSH Agent 凭据仅请求本地代理签名，不复制私钥。",
       "nameLabel": "凭据名称",
       "types": {
         "managed_key": "托管私钥",
         "managed_password": "托管密码",
-        "key_file": "本地密钥文件"
+        "key_file": "本地密钥",
+        "ssh_agent": "SSH Agent"
       },
+      "agentProviderLabel": "代理来源",
+      "agentProviders": {
+        "1password": "1Password",
+        "system": "系统 Agent",
+        "custom": "自定义路径"
+      },
+      "agentDefaultEndpoint": "1Password 默认地址",
+      "agentHint1Password": "在负责连接服务器的主机上启用 1Password 的 SSH Agent 即可，Kettu 会自动使用当前系统（macOS / Linux / Windows）的默认地址。",
+      "agentHintSystem": "使用负责连接服务器的主机环境变量 SSH_AUTH_SOCK（Windows 下使用 \\\\.\\pipe\\openssh-ssh-agent）。",
+      "agentSocketPathLabel": "SSH Agent 套接字路径",
+      "agentSocketPathPlaceholder": "~/.1password/agent.sock",
+      "agentHintCustom": "支持绝对路径、~/ 开头路径或 Windows 命名管道（可直接粘贴 ~/.ssh/config 中的 IdentityAgent 路径）。",
+      "agentPublicKeyLabel": "限定公钥或指纹（选填）",
+      "agentPublicKeyPlaceholder": "ssh-ed25519 AAAA… 或 SHA256:…",
+      "agentPublicKeyHint": "留空将按顺序尝试 Agent 提供的全部密钥。若 1Password 内密钥超过 6 把，建议粘贴对应公钥或 SHA256 指纹以避开服务器认证次数上限。",
       "pemLabel": "私钥内容（OpenSSH / PEM）",
       "importFile": "从文件读取",
       "passphraseLabel": "私钥口令（Passphrase）",
@@ -3537,10 +3575,13 @@
       "localFileWarning": "本地密钥文件仍保留在磁盘上，同用户进程可能直接读取。建议导入为托管私钥以实现完全隔离。",
       "plainTextNote": "当前主机不可用系统钥匙串加密，凭据将以 0600 权限保存在 Kettu 数据目录中。",
       "emptyTitle": "还没有共享凭据",
-      "emptyHint": "导入一次 SSH 私钥或密码，即可批量绑定到任意多台服务器，轮换一次全局生效。",
+      "emptyHint": "添加托管私钥、密码或 SSH Agent 凭据后，即可批量绑定到任意多台托管服务器。",
       "badgeKeychain": "钥匙串隔离",
       "badgeFile0600": "0600 隔离文件",
       "badgeLocalFile": "本地文件",
+      "badgeAgent1Password": "1Password",
+      "badgeAgentSystem": "系统 Agent",
+      "badgeAgentCustom": "SSH Agent",
       "usedBy_other": "已绑定 {{count}} 台服务器",
       "passwordMasked": "密码 · ••••••••",
       "rotate": "轮换",
@@ -3559,6 +3600,7 @@
       "export": "导出 JSONL",
       "exported": "已导出 SSH 审计日志。",
       "searchPlaceholder": "按服务器、命令、路径或智能体筛选…",
+      "actionFilterLabel": "操作类型",
       "loading": "正在加载审计记录…",
       "empty": "没有匹配的 SSH 审计记录。",
       "approvedBy": "批准设备：{{device}}",

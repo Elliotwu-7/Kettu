@@ -586,6 +586,8 @@ export interface SessionRecord {
   imported?: true
   /** Deduplication key for sessions imported from external tools (T3 Code, Paseo, Codex, Claude). */
   externalKey?: string
+  /** Entry ids of non-blocking decision cards still waiting for an answer while not live. */
+  waitingDecisions?: string[]
   /** True once the session has recorded at least one conversation message or dispatch card. */
   hasMessages?: true
   /** Set when an actively running turn was interrupted by a host restart, update, or crash. */
@@ -1671,6 +1673,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isString(item.externalKey) && item.externalKey !== ''
         ? { externalKey: item.externalKey }
         : {}),
+      ...waitingDecisionsOf(item.waitingDecisions),
       ...(item.hasMessages === true ? { hasMessages: true as const } : {}),
       ...interruptedOf(item.interrupted),
     })
@@ -2037,6 +2040,12 @@ function leftSubSessionsOf(value: unknown): { leftSubSessions?: string[] } {
   if (!Array.isArray(value)) return {}
   const ids = [...new Set(value.filter((id): id is string => isString(id) && id !== ''))]
   return ids.length > 0 ? { leftSubSessions: ids } : {}
+}
+
+function waitingDecisionsOf(value: unknown): { waitingDecisions?: string[] } {
+  if (!Array.isArray(value)) return {}
+  const ids = [...new Set(value.filter((id): id is string => isString(id) && id !== ''))]
+  return ids.length > 0 ? { waitingDecisions: ids } : {}
 }
 
 const INTERRUPTED_REASONS: ReadonlySet<unknown> = new Set<SessionInterruptedReason>([

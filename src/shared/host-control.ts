@@ -17,6 +17,7 @@ import type {
   SessionBrowserTab,
 } from './browser'
 import type { ComputerApp, ComputerFrame, ComputerHold } from './computer-use'
+import type { ExternalMcpStatus } from './external-mcp'
 import type { ControlOutcome } from './control'
 import type { SshAuditRecord, SshSecretsPush, SshVaultSnapshot } from './ssh-vault'
 import type { Locale } from './locale'
@@ -178,6 +179,8 @@ export type MainToHost =
   | { type: 'mcp-install-result'; callId: number; error: string | null }
   | { type: 'mcp-backup-key-result'; callId: number; error: string | null }
   | { type: 'host:busy-request'; requestId: number }
+  // Daemon CLI 查询对外开放 Kettu MCP 的实时状态，或轮换本地 HTTP 令牌。
+  | { type: 'host:external-mcp-status-request'; requestId: number; rotateToken?: boolean }
   // User sessions currently interrupted by an immediate update restart; answered by host:update-resume.
   | { type: 'host:update-resume-request'; requestId: number }
   // A problem report's bundle, answered by host:report. The parent adds its own part; the host
@@ -250,6 +253,8 @@ export type MainToHost =
   | { type: 'trash-result'; callId: number; error: string | null }
   // The answer to a host:reveal-path: whether the parent revealed or opened the path.
   | { type: 'reveal-path-result'; callId: number; ok: boolean }
+  // `host:open-browser` 的应答：主进程是否成功在宿主机系统默认浏览器中打开链接。
+  | { type: 'open-browser-result'; callId: number; ok: boolean }
   // The answer to a host:resolve-proxy: PAC proxy string from the OS/Chromium proxy stack, or null.
   | { type: 'proxy-result'; callId: number; proxy: string | null }
   // The answer to a host:settings-call.
@@ -292,6 +297,14 @@ export type MainToHost =
   // 通用跨机调度桥的远端主机与会话事件（主进程推送给 AgentHost）。
   | { type: 'host:bridge-event'; event: HostBridgeEvent }
   | { type: 'host:window-pace'; windowId: number; paceMs: number }
+  // Offscreen PNG render result for a `request_decision` HTML or artifact frame preview.
+  | {
+      type: 'decision-render-result'
+      callId: number
+      pngBase64: string | null
+      width?: number
+      height?: number
+    }
   | { type: 'host:shutdown' }
 
 /**
@@ -538,6 +551,8 @@ export type HostToMain =
   // Bot work runs on this host, which keeps the computer from idle sleep.
   | { type: 'host:bot-work-working'; working: boolean }
   | { type: 'host:busy'; requestId: number; sessions: BusySession[] }
+  // 回传对外开放 Kettu MCP 的最新实时状态给 daemon CLI。
+  | { type: 'host:external-mcp-status'; requestId: number; status: ExternalMcpStatus }
   | { type: 'host:update-resume'; requestId: number; sessions: UpdateResumeSession[] }
   | { type: 'host:report'; requestId: number; result: ReportBuildResult }
   | { type: 'host:granted'; requestId: number }
@@ -594,6 +609,8 @@ export type HostToMain =
   | { type: 'host:trash-call'; callId: number; paths: string[] }
   // Ask main to reveal or open a local path in the system file manager; answered by reveal-path-result.
   | { type: 'host:reveal-path'; callId: number; path: string; isDirectory: boolean }
+  // 请求主进程在宿主机系统默认浏览器中打开受信任的 http(s) 登录链接；由 open-browser-result 应答。
+  | { type: 'host:open-browser'; callId: number; url: string }
   // Ask main or the daemon to resolve the OS system proxy for an http(s) URL; answered by proxy-result.
   | { type: 'host:resolve-proxy'; callId: number; url: string }
   // Keeps a plugin's secret in the key store, or with a null value clears it; with a null key it
@@ -619,8 +636,8 @@ export type HostToMain =
   // An agent's settings tool reads the settings, or changes them through the same checks as the
   // Settings page, from whoever keeps the file: main or the daemon. Answered by settings-result.
   | { type: 'host:settings-call'; callId: number; call: SettingsCall }
-  // The artifacts service's port, which the browser's pages must never reach; null when it is down.
-  | { type: 'host:service-port'; port: number | null }
+  // The artifacts service's port (and optional external HTTP MCP port), which browser pages must never reach.
+  | { type: 'host:service-port'; port: number | null; externalPort?: number | null }
   // A session's card allowed an app always: main keeps it in the settings, which come back.
   | { type: 'host:computer-app-allow'; app: ComputerApp }
   // The session holding the computer took it, changed app, window or control, acted, or let go.
@@ -633,6 +650,14 @@ export type HostToMain =
   | { type: 'host:plugin-themes' }
   // Append one host-local Managed SSH audit record to ssh-audit.jsonl.
   | { type: 'host:ssh-audit'; record: SshAuditRecord }
+  // Ask main to render an HTML preview or artifact canvas frame to PNG for a decision card.
+  | {
+      type: 'host:decision-render'
+      callId: number
+      target:
+        | { kind: 'html'; html: string; width: number; height: number }
+        | { kind: 'artifact'; artifactId: string; version: number; frame: string }
+    }
   | { type: 'host:stopped' }
 
 export type MainToTerminalHost =

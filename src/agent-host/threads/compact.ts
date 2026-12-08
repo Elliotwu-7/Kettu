@@ -12,7 +12,7 @@ export const DIFF_CONTEXT_LINES = 8
 /** Per-side hard cap after hunk trimming (guards against giant single-line minified files). */
 const MAX_STORED_DIFF_SIDE_CHARS = 32_768
 /** Hard cap for ordinary tool text/markdown/output blocks persisted to SQLite. */
-export const MAX_STORED_TOOL_TEXT_CHARS = 32_768
+export const MAX_STORED_TOOL_TEXT_CHARS = 65_536
 /** Hard cap for `rawInput` / `rawOutput` strings on ordinary tool entries. */
 export const MAX_STORED_RAW_IO_CHARS = 16_384
 

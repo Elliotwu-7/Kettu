@@ -23,7 +23,6 @@ import {
   BOT_ROLE_CHARS,
   BOT_SPACE_ADD_MAX_BYTES,
   BOT_SPACE_FOLDERS,
-  BOT_SPACE_TEMP_MAX_BYTES,
   BOT_WORKSPACE_READ_MAX_BYTES,
   DEFAULT_BOT_LIMITS,
   authorizedHostsFromLegacy,
@@ -379,6 +378,19 @@ interface HandoffsEnvelope {
 /** How many ended hand-offs are kept, the newest. */
 export const MAX_HANDOFF_HISTORY = 300
 
+/** Bot 临时目录默认最大体积配额（256 MiB）。 */
+export const DEFAULT_TEMP_MAX_BYTES = 256 * 1024 * 1024
+/** Bot 临时目录默认热文件保护窗口（10 分钟），避免淘汰正在写入的临时产物。 */
+export const DEFAULT_TEMP_HOT_PROTECT_MS = 10 * 60 * 1000
+
+/** Bot 临时目录清理的可选体积配额与热保护参数。 */
+export interface SweepTempOptions {
+  /** 允许保留的最大总字节数，默认 256 MiB。 */
+  maxBytes?: number
+  /** 近期活跃文件/目录保护窗口（毫秒），默认 10 分钟。 */
+  hotProtectMs?: number
+}
+
 const MAX_STORED_REQUESTS = 500
 /** How deep the workspace size walk goes, against runaway nesting or link loops. */
 const MAX_WORKSPACE_WALK_DEPTH = 32
@@ -573,6 +585,63 @@ async function sumWorkspaceBytes(dir: string, depth = 0): Promise<number> {
     }
   }
   return total
+}
+
+/** 临时目录中单个顶层条目的扫描快照，用于配额统计与 LRU 淘汰。 */
+interface TempEntryStats {
+  name: string
+  fullPath: string
+  isSymbolicLink: boolean
+  bytes: number
+  /** 条目有效活跃时间：普通文件/软链接取自身 mtime，目录取目录及内部所有子项的最新 mtime。 */
+  effectiveMtimeMs: number
+}
+
+/** 递归统计临时子目录的真实普通文件字节数与最新活跃时间；绝不跟随任何符号链接。 */
+async function inspectTempDir(
+  dir: string,
+  dirMtimeMs: number,
+  depth = 0,
+): Promise<{ bytes: number; latestMtimeMs: number }> {
+  let bytes = 0
+  let latestMtimeMs = dirMtimeMs
+  if (depth > MAX_WORKSPACE_WALK_DEPTH) return { bytes, latestMtimeMs }
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return { bytes, latestMtimeMs }
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name)
+    const info = await lstat(full).catch(() => null)
+    if (!info) continue
+    // 绝不跟随符号链接计算外部目标大小或进入外部目录。
+    if (info.isSymbolicLink()) continue
+    if (info.mtimeMs > latestMtimeMs) latestMtimeMs = info.mtimeMs
+    if (info.isDirectory()) {
+      const sub = await inspectTempDir(full, info.mtimeMs, depth + 1)
+      bytes += sub.bytes
+      if (sub.latestMtimeMs > latestMtimeMs) latestMtimeMs = sub.latestMtimeMs
+    } else if (info.isFile()) {
+      bytes += info.size
+    }
+  }
+  return { bytes, latestMtimeMs }
+}
+
+/** 安全移除单个临时条目：软链接仅删除链接本身，并发被删或权限异常时安全降级不抛错。 */
+async function removeTempEntry(
+  fullPath: string,
+  isSymbolicLink: boolean,
+): Promise<'removed' | 'missing' | 'failed'> {
+  try {
+    await rm(fullPath, { recursive: !isSymbolicLink, force: true })
+    return 'removed'
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
+    return 'failed'
+  }
 }
 
 /** A folder's direct children, links that leave the workspace not counted. */
@@ -1197,61 +1266,96 @@ export class BotStorage {
     throw new Error('Too many files of the same name in the Bot space')
   }
 
-  /** Removes what lay in the temporary part longer than `keepMs`; returns how many went. */
+  /**
+   * 清理 Bot 临时目录（workspace/tmp）：
+   * 1. 先按 `keepMs` 移除已过期顶层条目；
+   * 2. 若剩余总字节数超过 `maxBytes`（默认 256 MiB），跳过热保护窗口内的条目并按有效 mtime 从旧到新 LRU 淘汰。
+   * 返回本次实际移除的顶层条目数量。
+   */
   async sweepTemp(
     botId: string,
     now: number,
     keepMs: number,
     platform: Platform,
-    maxBytes: number = BOT_SPACE_TEMP_MAX_BYTES,
+    options?: SweepTempOptions,
   ): Promise<number> {
     const rootReal = await realpath(await this.ensureWorkspace(botId))
     const tempPath = path.join(rootReal, BOT_SPACE_FOLDERS.temp)
     const tempInfo = await lstat(tempPath).catch(() => null)
-    // Never follow a part replaced by a link: what it points at is not the Bot's.
+    // 绝不跟随被替换为符号链接的 tmp 目录，防止越界删除外部数据。
     if (!tempInfo || tempInfo.isSymbolicLink() || !tempInfo.isDirectory()) return 0
     const tempReal = await realpath(tempPath)
     if (!withinWorkspaceRoot(tempReal, rootReal, platform)) return 0
+
+    const maxBytes =
+      options?.maxBytes === undefined || Number.isNaN(options.maxBytes)
+        ? DEFAULT_TEMP_MAX_BYTES
+        : Math.max(0, options.maxBytes)
+    const hotProtectMs =
+      options?.hotProtectMs === undefined || !Number.isFinite(options.hotProtectMs)
+        ? DEFAULT_TEMP_HOT_PROTECT_MS
+        : Math.max(0, options.hotProtectMs)
+
+    const items = await readdir(tempReal, { withFileTypes: true }).catch(() => [])
     let removed = 0
-    const kept: { full: string; mtimeMs: number; size: number; isSymlink: boolean }[] = []
-    for (const item of await readdir(tempReal, { withFileTypes: true })) {
-      const full = path.join(tempReal, item.name)
-      const info = await lstat(full).catch(() => null)
+    let totalBytes = 0
+    const remaining: TempEntryStats[] = []
+
+    // 阶段 1：保留原有按 keepMs 清理过期条目的行为，并统计剩余条目的体积与有效活跃时间。
+    for (const item of items) {
+      const fullPath = path.join(tempReal, item.name)
+      const info = await lstat(fullPath).catch(() => null)
       if (!info) continue
+      const isSymbolicLink = info.isSymbolicLink()
       if (now - info.mtimeMs >= keepMs) {
-        await rm(full, { recursive: !info.isSymbolicLink(), force: true }).catch(() => {})
-        removed++
+        const outcome = await removeTempEntry(fullPath, isSymbolicLink)
+        if (outcome === 'removed') removed++
         continue
       }
-      const size =
-        info.isDirectory() && !info.isSymbolicLink() ? await this.dirBytes(full) : info.size
-      kept.push({ full, mtimeMs: info.mtimeMs, size, isSymlink: info.isSymbolicLink() })
+
+      let bytes = 0
+      let effectiveMtimeMs = info.mtimeMs
+      if (!isSymbolicLink) {
+        if (info.isDirectory()) {
+          const stats = await inspectTempDir(fullPath, info.mtimeMs)
+          bytes = stats.bytes
+          effectiveMtimeMs = stats.latestMtimeMs
+        } else if (info.isFile()) {
+          bytes = info.size
+        }
+      }
+      totalBytes += bytes
+      remaining.push({
+        name: item.name,
+        fullPath,
+        isSymbolicLink,
+        bytes,
+        effectiveMtimeMs,
+      })
     }
-    // Enforce byte budget by evicting oldest entries first so workspace/tmp cannot grow to gigabytes.
-    let totalBytes = kept.reduce((acc, entry) => acc + entry.size, 0)
-    if (maxBytes > 0 && totalBytes > maxBytes) {
-      kept.sort((a, b) => a.mtimeMs - b.mtimeMs)
-      for (const entry of kept) {
+
+    // 阶段 2：剩余体积超配额时，仅对非热条目按有效活跃时间从旧到新执行 LRU 淘汰。
+    if (totalBytes > maxBytes) {
+      const candidates = remaining
+        .filter((entry) => now - entry.effectiveMtimeMs >= hotProtectMs)
+        .sort(
+          (a, b) =>
+            a.effectiveMtimeMs - b.effectiveMtimeMs ||
+            (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+        )
+      for (const entry of candidates) {
         if (totalBytes <= maxBytes) break
-        await rm(entry.full, { recursive: !entry.isSymlink, force: true }).catch(() => {})
-        totalBytes -= entry.size
-        removed++
+        const outcome = await removeTempEntry(entry.fullPath, entry.isSymbolicLink)
+        if (outcome === 'removed') {
+          removed++
+          totalBytes -= entry.bytes
+        } else if (outcome === 'missing') {
+          totalBytes -= entry.bytes
+        }
       }
     }
-    return removed
-  }
 
-  private async dirBytes(dirPath: string, depth = 0): Promise<number> {
-    if (depth > 8) return 0
-    let total = 0
-    const items = await readdir(dirPath, { withFileTypes: true }).catch(() => [])
-    for (const item of items) {
-      const full = path.join(dirPath, item.name)
-      const info = await lstat(full).catch(() => null)
-      if (!info || info.isSymbolicLink()) continue
-      total += info.isDirectory() ? await this.dirBytes(full, depth + 1) : info.size
-    }
-    return total
+    return removed
   }
 
   /**

@@ -106,6 +106,7 @@ import {
   validateFolderName,
 } from '@shared/folder-name'
 import { GENUI_KEY_PATTERN, GENUI_LIMITS, validateGenUiState } from '@shared/genui'
+import { DECISION_LIMITS } from '@shared/decision'
 import type { TurnUndoFileDigest } from '@shared/turn-undo'
 import {
   isMemoryScope,
@@ -2571,6 +2572,7 @@ export function createValidators(platform: Platform): Validators {
     },
     'mcp.status': none,
     'mcp.retry': none,
+    'mcp.rotateExternalToken': none,
     'market.catalog': marketRead,
     'market.search': (params) => {
       const query = fields(params).query
@@ -2627,7 +2629,19 @@ export function createValidators(platform: Platform): Validators {
     'market.addMcp': mcpChoices,
     'market.checkMcp': (params) => ({ serverId: marketServerId(fields(params)) }),
     'market.mcpChecks': none,
-    'market.connect': (params) => ({ serverId: marketServerId(fields(params)) }),
+    'market.connect': (params) => {
+      const o = fields(params)
+      const openOnHost = optionalFlag(o, 'openOnHost')
+      return {
+        serverId: marketServerId(o),
+        ...(openOnHost === undefined ? {} : { openOnHost }),
+      }
+    },
+    'market.openConnect': (params) => {
+      const loginId = string(fields(params), 'loginId', ID_CHARS)
+      if (!/^[0-9a-f-]{36}$/.test(loginId)) throw invalidParams('loginId is not a login of Connect')
+      return { loginId }
+    },
     'market.detectSignIn': (params) => {
       const o = fields(params)
       return { url: serverUrl(o), headers: probeHeaders(o.headers) }
@@ -2688,16 +2702,10 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       const id = string(o, 'id', ID_CHARS)
       const kind = o.kind
-      if (
-        kind !== undefined &&
-        kind !== 'installed' &&
-        kind !== 'builtin' &&
-        kind !== 'local'
-      ) {
+      if (kind !== undefined && kind !== 'installed' && kind !== 'builtin' && kind !== 'local') {
         throw invalidParams('kind must be installed, builtin or local')
       }
-      const path =
-        o.path !== undefined ? absolutePath(o, 'path', platform) : undefined
+      const path = o.path !== undefined ? absolutePath(o, 'path', platform) : undefined
       return {
         id,
         ...(kind !== undefined ? { kind } : {}),
@@ -2845,6 +2853,31 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ID_CHARS) }
     },
+    'decisions.answer': (params) => {
+      const o = fields(params)
+      if (o.kind !== 'pick' && o.kind !== 'revise' && o.kind !== 'none') {
+        throw invalidParams('kind must be pick, revise, or none')
+      }
+      const optionId = optionalString(o, 'optionId', DECISION_LIMITS.maxOptionIdChars)
+      const note = optionalString(o, 'note', DECISION_LIMITS.maxNoteChars)
+      if (o.kind === 'pick' && !optionId) {
+        throw invalidParams('optionId is required when kind is pick')
+      }
+      if (o.kind === 'revise' && (!note || note.trim() === '')) {
+        throw invalidParams('note is required when kind is revise')
+      }
+      return {
+        sessionId: sessionId(o),
+        entryId: string(o, 'entryId', ID_CHARS),
+        kind: o.kind,
+        ...(optionId !== undefined ? { optionId } : {}),
+        ...(note !== undefined ? { note } : {}),
+      }
+    },
+    'decisions.undo': (params) => {
+      const o = fields(params)
+      return { sessionId: sessionId(o), entryId: string(o, 'entryId', ID_CHARS) }
+    },
     'market.answerPublish': (params) => {
       const o = fields(params)
       if (o.decision !== 'confirm' && o.decision !== 'later') {
@@ -2902,12 +2935,7 @@ export function createValidators(platform: Platform): Validators {
         throw invalidParams('publisher must be a valid publisher handle')
       }
       const sort = o.sort
-      if (
-        sort !== undefined &&
-        sort !== 'popular' &&
-        sort !== 'recent' &&
-        sort !== 'official'
-      ) {
+      if (sort !== undefined && sort !== 'popular' && sort !== 'recent' && sort !== 'official') {
         throw invalidParams('sort must be popular, recent or official')
       }
       const runtimeTier = o.runtimeTier
@@ -3843,6 +3871,7 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       return { sessionId: sessionId(o), title: o.title === null ? null : string(o, 'title', 200) }
     },
+    'sessions.toolMarkRead': session,
     'sessions.toolRespondPermission': (params) => permissionResponseParams(params),
     'sessions.copyBotWork': session,
     'sessions.deleteBotWork': session,

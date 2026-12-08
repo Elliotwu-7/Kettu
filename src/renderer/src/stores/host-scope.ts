@@ -71,7 +71,12 @@ export interface ScopeApi {
   remote: KettuApi['remote']
   dialogs: Pick<
     KettuApi['dialogs'],
-    'chooseAgentFolder' | 'chooseMcpbFile' | 'chooseTokenFile' | 'chooseAgentBinary' | 'chooseShell' | 'openProject'
+    | 'chooseAgentFolder'
+    | 'chooseMcpbFile'
+    | 'chooseTokenFile'
+    | 'chooseAgentBinary'
+    | 'chooseShell'
+    | 'openProject'
   >
   /** Shows a file of the host in this computer's file manager, or copies a path it cannot show. */
   showItem(path: string): Promise<void>
@@ -449,7 +454,17 @@ function overlayMarketplace(
   let skills = patch.skills ?? shown.skills
   if (patch.mcpEdit) mcp = applyListEdit(mcp, patch.mcpEdit)
   if (patch.skillsEdit) skills = applyListEdit(skills, patch.skillsEdit)
-  return structuredClone({ mcp, skills })
+  const disabledBuiltinSkills =
+    patch.disabledBuiltinSkills !== undefined
+      ? patch.disabledBuiltinSkills.length > 0
+        ? patch.disabledBuiltinSkills
+        : undefined
+      : shown.disabledBuiltinSkills
+  return structuredClone({
+    mcp,
+    skills,
+    ...(disabledBuiltinSkills ? { disabledBuiltinSkills } : {}),
+  })
 }
 
 /** A value with a patch's keys over it, objects key by key; lists and `proxy` replaced whole. */

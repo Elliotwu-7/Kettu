@@ -183,6 +183,8 @@ function runPlain(
       return null
     case 'mentions':
       return db.mentions(request.sessionId, request.text)
+    case 'toolPath':
+      return db.toolPath(request.sessionId, request.path)
     case 'outline':
       return db.outline(request.sessionId)
     case 'usages':

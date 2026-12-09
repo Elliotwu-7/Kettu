@@ -864,6 +864,41 @@ function prepareAll(db: DatabaseSync) {
           AND instr(json_extract(part.value, '$.text'), ?) > 0
       ))
     ) ORDER BY pos DESC LIMIT 1`),
+    // Exact path match on non-delete tool entries' structured `locations[].path` or `diff.path`.
+    toolPathFast:
+      sql(`SELECT 1 FROM entries WHERE session_id = ? AND kind = 'tool'
+      AND instr(entries.json, ?) > 0
+      AND COALESCE(json_extract(entries.json, '$.toolKind'), '') != 'delete'
+      AND (
+        EXISTS (
+          SELECT 1 FROM json_each(entries.json, '$.locations') AS loc
+          WHERE json_extract(loc.value, '$.path') = ?
+        )
+        OR EXISTS (
+          SELECT 1 FROM json_each(entries.json, '$.content') AS part
+          WHERE (
+            json_extract(part.value, '$.type') = 'diff'
+            OR (json_extract(part.value, '$.type') = 'digest' AND json_extract(part.value, '$.of') = 'diff')
+          )
+            AND json_extract(part.value, '$.path') = ?
+        )
+      ) ORDER BY pos DESC LIMIT 1`),
+    toolPath: sql(`SELECT 1 FROM entries WHERE session_id = ? AND kind = 'tool'
+      AND COALESCE(json_extract(entries.json, '$.toolKind'), '') != 'delete'
+      AND (
+        EXISTS (
+          SELECT 1 FROM json_each(entries.json, '$.locations') AS loc
+          WHERE json_extract(loc.value, '$.path') = ?
+        )
+        OR EXISTS (
+          SELECT 1 FROM json_each(entries.json, '$.content') AS part
+          WHERE (
+            json_extract(part.value, '$.type') = 'diff'
+            OR (json_extract(part.value, '$.type') = 'digest' AND json_extract(part.value, '$.of') = 'diff')
+          )
+            AND json_extract(part.value, '$.path') = ?
+        )
+      ) ORDER BY pos DESC LIMIT 1`),
     artifact: sql(
       'SELECT id, project, title, head, session_id, created_at, updated_at, deleted_at, seen, owner_account_id FROM artifacts WHERE id = ?',
     ),
@@ -2149,6 +2184,21 @@ export class ThreadDb {
         (isJsonLiteralSafe(text)
           ? sql.mentionsFast.get(sessionId, text, text, text)
           : sql.mentions.get(sessionId, text, text)) !== undefined,
+      false,
+    )
+  }
+
+  /**
+   * Whether a non-delete tool call of the session explicitly touched `filePath` via its
+   * structured `locations[].path` or a `diff` content item's `path` (exact match).
+   */
+  toolPath(sessionId: string, filePath: string): boolean {
+    if (filePath === '') return false
+    return this.guard(
+      (sql) =>
+        (isJsonLiteralSafe(filePath)
+          ? sql.toolPathFast.get(sessionId, filePath, filePath, filePath)
+          : sql.toolPath.get(sessionId, filePath, filePath)) !== undefined,
       false,
     )
   }

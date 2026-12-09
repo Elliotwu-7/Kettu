@@ -300,6 +300,8 @@ import {
   type SideChatRoute,
   type SideChatSaw,
   type SideChatView,
+  diffPathOf,
+  toolContentItems,
   type ThreadEntry,
   type ThreadState,
   type TokenTotals,
@@ -2171,6 +2173,12 @@ function entryHolds(entry: ThreadEntry, text: string): boolean {
     return entry.content.some((part) => part.type === 'text' && part.text.includes(text))
   }
   return false
+}
+
+function entryNamesToolPath(entry: ThreadEntry, filePath: string): boolean {
+  if (entry.kind !== 'tool' || entry.toolKind === 'delete') return false
+  if (entry.locations.some((loc) => loc.path === filePath)) return true
+  return toolContentItems(entry).some((item) => diffPathOf(item) === filePath)
 }
 
 /** The values a session's last request outside Kettu ran with, to take on its first attach. */
@@ -18593,6 +18601,19 @@ export class SessionManager {
     const thread = this.live.get(sessionId)?.thread
     if (thread && Object.values(thread.byId).some((entry) => entryHolds(entry, text))) return true
     return (await this.deps.threads?.mentions(sessionId, text)) ?? false
+  }
+
+  /**
+   * Whether a non-delete tool call of `sessionId` explicitly touched `filePath` via its
+   * structured `locations[].path` or `diff.path` (exact match).
+   */
+  async toolPath(sessionId: string, filePath: string): Promise<boolean> {
+    if (!filePath || !this.records.has(sessionId)) return false
+    const thread = this.live.get(sessionId)?.thread
+    if (thread && Object.values(thread.byId).some((entry) => entryNamesToolPath(entry, filePath))) {
+      return true
+    }
+    return (await this.deps.threads?.toolPath?.(sessionId, filePath)) ?? false
   }
 
   /** A sent attachment's bytes: from memory until the thread store has them. */

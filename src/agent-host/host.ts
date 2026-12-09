@@ -1281,6 +1281,7 @@ export class AgentHost {
       platform,
       homeDir: options.homeDir ?? os.homedir(),
       names: (sessionId, text) => this.sessions.names(sessionId, text),
+      toolPath: (sessionId, filePath) => this.sessions.toolPath(sessionId, filePath),
       grant: (grant) => options.send({ type: 'host:media-grant', grant }),
     })
     this.htmlPreviews = new HtmlPreviews({

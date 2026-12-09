@@ -1048,6 +1048,65 @@ describe('the thread database', () => {
     db.close()
   })
 
+  it('matches exact structured tool locations and diff paths without relaxing mentions()', () => {
+    const db = open()
+    const readImg = '/Users/me/.gemini/brain/1/susp_lower.jpg'
+    const winImg = 'C:\\Users\\me\\shots\\"quote".png'
+    const diffImg = '/tmp/out/edited.png'
+    const deletedImg = '/tmp/out/deleted.png'
+    const textOnlyImg = '/tmp/out/stdout-only.png'
+    const makeTool = (
+      id: string,
+      toolKind: 'read' | 'edit' | 'delete' | 'execute',
+      locations: { path: string }[],
+      content: Extract<ThreadEntry, { kind: 'tool' }>['content'] = [],
+    ): ThreadEntry => ({
+      kind: 'tool',
+      id,
+      title: `tool ${id}`,
+      toolKind,
+      status: 'completed',
+      content,
+      locations,
+      permission: null,
+      permissionResult: null,
+    })
+    db.write('s1', {
+      head,
+      entries: [
+        {
+          pos: 0,
+          entry: makeTool('t1', 'read', [{ path: readImg }], [
+            { type: 'markdown', markdown: 'Showing binary file of type image/jpeg' },
+          ]),
+        },
+        { pos: 1, entry: makeTool('t2', 'read', [{ path: winImg }]) },
+        {
+          pos: 2,
+          entry: makeTool('t3', 'edit', [], [{ type: 'diff', path: diffImg, oldText: null, newText: '' }]),
+        },
+        { pos: 3, entry: makeTool('t4', 'delete', [{ path: deletedImg }]) },
+        {
+          pos: 4,
+          entry: makeTool('t5', 'execute', [], [{ type: 'markdown', markdown: `cat ${textOnlyImg}` }]),
+        },
+      ],
+    })
+    // Structured locations and diffs match exactly (both JSON-literal-safe and escaped paths).
+    expect(db.toolPath('s1', readImg)).toBe(true)
+    expect(db.toolPath('s1', winImg)).toBe(true)
+    expect(db.toolPath('s1', diffImg)).toBe(true)
+    // Substrings, delete tools, arbitrary tool stdout, and other sessions remain rejected.
+    expect(db.toolPath('s1', 'susp_lower.jpg')).toBe(false)
+    expect(db.toolPath('s1', deletedImg)).toBe(false)
+    expect(db.toolPath('s1', textOnlyImg)).toBe(false)
+    expect(db.toolPath('missing', readImg)).toBe(false)
+    // `mentions()` boundary stays strictly limited to agent/user text.
+    expect(db.mentions('s1', readImg)).toBe(false)
+    expect(db.mentions('s1', diffImg)).toBe(false)
+    db.close()
+  })
+
   it('removes threads with their images', () => {
     const file = tempFile()
     const db = open(file)

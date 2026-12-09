@@ -566,6 +566,11 @@ export class ThreadStore {
     return this.read({ op: 'mentions', sessionId, text }, sessionId)
   }
 
+  /** Whether a non-delete tool call of the stored thread explicitly touched `filePath`. */
+  toolPath(sessionId: string, filePath: string): Promise<boolean> {
+    return this.read({ op: 'toolPath', sessionId, path: filePath }, sessionId)
+  }
+
   /** The sessions with a message that holds every word, most recently changed first. */
   search(words: readonly string[]): Promise<SearchAnswer> {
     return this.readAll({ op: 'search', words: [...words] })

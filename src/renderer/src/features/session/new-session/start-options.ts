@@ -1,6 +1,7 @@
 import type { AgentOptions, AgentStatus, HarnessReason } from '@shared/agent-host'
 import { isStartMode } from '@shared/agents'
 import { carriedLevel, modelHasNoLevels } from '@shared/effort'
+import { resolveInheritedParentMode } from '@shared/permission-modes'
 import { isConfigValue, type AgentId, type ConfigOption, type HarnessId } from '@shared/thread'
 import { harnessReason, programHere, sharedReason } from '@renderer/features/agents/harness-problem'
 import { cliOutdated, listedInstalled, readiness } from '@renderer/features/agents/readiness'
@@ -210,6 +211,33 @@ export function startConfig(
     resolved.splice(insertAt, 0, { ...addedLevel, value: valueOf(addedLevel) })
   }
   return resolved
+}
+
+/**
+ * 已有会话待切换至另一智能体时的选项预览：
+ * 优先级与后端 `handOver()` 对齐：用户本次显式选择 > 目标智能体启动模式 > 目标智能体已记忆模式 >
+ * 原会话权限模式跨智能体映射（当目标既无启动模式也无已记忆模式时）> 目标默认配置。
+ */
+export function switchPreviewConfig(
+  entry: AgentOptions,
+  picks: OptionValues = {},
+  previous?: { agentId: AgentId; config: readonly ConfigOption[] } | null,
+): ConfigOption[] {
+  let inheritedMode: { optionId: string; value: string } | null = null
+  if (previous && previous.config.length > 0) {
+    const start = startModeOf(entry)
+    const modeOption = entry.config.find((o) => o.category === 'mode' && o.type === 'select')
+    const rememberedMode = modeOption ? heldBy(modeOption, entry.remembered[modeOption.id]) : null
+    if (!start && rememberedMode === null) {
+      inheritedMode = resolveInheritedParentMode({
+        parentAgentId: previous.agentId,
+        parentConfig: previous.config,
+        targetAgentId: entry.agentId,
+        targetConfig: entry.config,
+      })
+    }
+  }
+  return startConfig(entry, picks, { startMode: true, inheritedMode })
 }
 
 /**

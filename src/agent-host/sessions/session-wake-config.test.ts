@@ -2,7 +2,9 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ANTIGRAVITY_FULL_ACCESS } from '@shared/agents'
 import type { AgentId, ConfigOption, StopReason } from '@shared/thread'
+import { agentOptionsFile, AgentOptionsStore } from '../agent-options'
 import type { AgentManager } from '../agents'
 import { restoreConfig as restoreClaudeConfig } from '../claude/stored-config'
 import {
@@ -147,6 +149,36 @@ function codexDefaults(): ConfigOption[] {
   ]
 }
 
+function antigravityDefaults(): ConfigOption[] {
+  return [
+    {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'accept-edits', name: 'Accept edits' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'plan', name: 'Plan' },
+        { value: ANTIGRAVITY_FULL_ACCESS, name: 'Full access' },
+      ],
+    },
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gemini-4-neon',
+      choices: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+      ],
+    },
+  ]
+}
+
 interface RecordedCall {
   sessionId: string
   optionId: string
@@ -164,6 +196,7 @@ function createFakeConnection(
       target: SessionTarget | undefined,
     ) => Promise<SessionSetup | null>
     refuseOption?: (optionId: string, value: string | boolean) => boolean
+    fullAccessModeValue?: string
   } = {},
 ) {
   let seq = 0
@@ -171,20 +204,28 @@ function createFakeConnection(
   const activeConfigs = new Map<string, ConfigOption[]>()
   const setCalls: RecordedCall[] = []
   const promptConfigs: { sessionId: string; text: string; config: ConfigOption[] }[] = []
+  const newSessionCalls: { cwd: string; options: SessionOptions }[] = []
   const resumeCalls: { sessionId: string; options: SessionOptions }[] = []
   const loadCalls: { sessionId: string; options: SessionOptions }[] = []
 
   const clone = (config: readonly ConfigOption[]): ConfigOption[] =>
     config.map((option) => ({ ...option }))
 
-  const openFresh = (sessionId: string): ConfigOption[] => {
-    const config = makeDefaults()
+  const openFresh = (sessionId: string, options?: SessionOptions): ConfigOption[] => {
+    const config = makeDefaults().map((option) =>
+      options?.fullAccess === true &&
+      hooks.fullAccessModeValue !== undefined &&
+      option.category === 'mode'
+        ? { ...option, value: hooks.fullAccessModeValue }
+        : option,
+    )
     activeConfigs.set(sessionId, config)
     return clone(config)
   }
 
   const connection = {
     isClosed: false,
+    ...(hooks.fullAccessModeValue !== undefined ? { offersFullAccess: () => true } : {}),
     register(sessionId: string, target: SessionTarget) {
       targets.set(sessionId, target)
     },
@@ -193,9 +234,10 @@ function createFakeConnection(
       targets.delete(sessionId)
     },
     reopen() {},
-    async newSession() {
+    async newSession(cwd: string, options: SessionOptions = {}) {
+      newSessionCalls.push({ cwd, options })
       const sessionId = `acp-${++seq}`
-      return { sessionId, config: openFresh(sessionId) }
+      return { sessionId, config: openFresh(sessionId, options) }
     },
     async resumeSession(sessionId: string, _cwd: string, options: SessionOptions = {}) {
       resumeCalls.push({ sessionId, options })
@@ -204,7 +246,7 @@ function createFakeConnection(
         activeConfigs.set(sessionId, clone(override.config))
         return override
       }
-      return { config: openFresh(sessionId) }
+      return { config: openFresh(sessionId, options) }
     },
     async loadSession(sessionId: string, _cwd: string, options: SessionOptions = {}) {
       loadCalls.push({ sessionId, options })
@@ -291,6 +333,7 @@ function createFakeConnection(
     connection,
     setCalls,
     promptConfigs,
+    newSessionCalls,
     resumeCalls,
     loadCalls,
     activeConfigs,
@@ -413,6 +456,8 @@ function buildManager(
   extra: {
     threads?: ThreadStore | null
     outside?: OutsideReader
+    options?: AgentOptionsStore
+    startModes?: Partial<Record<AgentId, string>>
     timings?: Partial<NonNullable<ConstructorParameters<typeof SessionManager>[0]['timings']>>
   } = {},
 ) {
@@ -495,13 +540,14 @@ function buildManager(
     reportsDir: path.join(dir, 'reports'),
     settings: () =>
       ({
-        startModes: {},
+        startModes: extra.startModes ?? {},
         sessionTitles: false,
         promptSuggestions: false,
         startedSessions: { working: 5, reports: 10 },
       }) as ReturnType<ConstructorParameters<typeof SessionManager>[0]['settings']>,
     portOpen: () => true,
     threads: extra.threads ?? null,
+    ...(extra.options ? { options: extra.options } : {}),
     ...(extra.outside ? { outside: extra.outside } : {}),
     ...(extra.timings ? { timings: extra.timings } : {}),
   })
@@ -966,5 +1012,219 @@ describe('waking a closed session preserves mode, model, and effort', () => {
     expect(optionValue(claude.promptConfigs[0]!.config, 'model')).toBe('opus')
     expect(optionValue(claude.promptConfigs[0]!.config, 'effort')).toBe('xhigh')
     expect(optionValue(claude.promptConfigs[0]!.config, 'fast')).toBe(true)
+  })
+
+  it('handOverAgent 切换到已配置完全访问启动模式的 Antigravity 账号时立即展示完全访问并直接以 fullAccess 启动', async () => {
+    const sodermanId = 'antigravity~antigravity-soderman' as AgentId
+    const tonyId = 'antigravity~antigravity-tony' as AgentId
+    const soderman = createFakeConnection(antigravityDefaults, {
+      fullAccessModeValue: ANTIGRAVITY_FULL_ACCESS,
+    })
+    const tony = createFakeConnection(antigravityDefaults, {
+      fullAccessModeValue: ANTIGRAVITY_FULL_ACCESS,
+    })
+    const options = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+    })
+    // 模拟目标账号在缓存中保留了原始默认模式 default，但设置中明确配置了完全访问启动模式。
+    options.started(sodermanId, antigravityDefaults())
+    options.started(tonyId, antigravityDefaults())
+    const threads = createMemoryThreadStore()
+    const { sessions } = buildManager(
+      {
+        [sodermanId]: { connection: soderman.connection },
+        [tonyId]: { connection: tony.connection },
+      },
+      {
+        threads: threads.store,
+        options,
+        startModes: {
+          [sodermanId]: ANTIGRAVITY_FULL_ACCESS,
+          [tonyId]: ANTIGRAVITY_FULL_ACCESS,
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: sodermanId,
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'First turn on soderman' }],
+    })
+    await vi.waitFor(() => expect(soderman.promptConfigs).toHaveLength(1))
+    expect(optionValue(soderman.promptConfigs[0]!.config, 'mode')).toBe(ANTIGRAVITY_FULL_ACCESS)
+
+    // 切换账号（未立即发消息）：界面配置必须立刻呈现完全访问，而非回落为缓存中的 default。
+    await sessions.handOverAgent({
+      sessionId: created.id,
+      agentId: tonyId,
+      resume: false,
+    })
+    const afterHandover = await sessions.open(created.id)
+    expect(afterHandover.session.agentId).toBe(tonyId)
+    expect(optionValue(afterHandover.session.config, 'mode')).toBe(ANTIGRAVITY_FULL_ACCESS)
+
+    // 发送下一条消息：首次为 tony 创建会话时直接携带 fullAccess: true，无需先默认启动再重启。
+    await sessions.queue(created.id, [{ type: 'text', text: 'Continue on tony' }])
+    await vi.waitFor(() => expect(tony.promptConfigs).toHaveLength(1))
+    expect(tony.newSessionCalls).toHaveLength(1)
+    expect(tony.newSessionCalls[0]!.options.fullAccess).toBe(true)
+    expect(optionValue(tony.promptConfigs[0]!.config, 'mode')).toBe(ANTIGRAVITY_FULL_ACCESS)
+    expect(tony.setCalls.some((call) => call.optionId === 'mode')).toBe(false)
+  })
+
+  it('switchAgent 切到无启动模式且无记忆模式的智能体时沿用原会话完全访问权限且不污染目标记忆', async () => {
+    const claude = createFakeConnection(claudeDefaults)
+    const agy = createFakeConnection(antigravityDefaults, {
+      fullAccessModeValue: ANTIGRAVITY_FULL_ACCESS,
+    })
+    const options = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+    })
+    options.started('claude-code', claudeDefaults())
+    options.started('antigravity', antigravityDefaults())
+    const threads = createMemoryThreadStore()
+    const { sessions } = buildManager(
+      {
+        'claude-code': { connection: claude.connection },
+        antigravity: { connection: agy.connection },
+      },
+      { threads: threads.store, options },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: { mode: 'bypassPermissions' },
+      prompt: [{ type: 'text', text: 'Run in Claude full access' }],
+    })
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    expect(optionValue(claude.promptConfigs[0]!.config, 'mode')).toBe('bypassPermissions')
+
+    await sessions.switchAgent({
+      sessionId: created.id,
+      agentId: 'antigravity',
+      content: [{ type: 'text', text: 'Switch to Antigravity' }],
+    })
+    await vi.waitFor(() => expect(agy.promptConfigs).toHaveLength(1))
+
+    expect(agy.newSessionCalls).toHaveLength(1)
+    expect(agy.newSessionCalls[0]!.options.fullAccess).toBe(true)
+    expect(optionValue(agy.promptConfigs[0]!.config, 'mode')).toBe(ANTIGRAVITY_FULL_ACCESS)
+    // 自动沿用的模式不应覆写目标智能体的 remembered.mode。
+    expect(options.rememberedOf('antigravity').mode).toBeUndefined()
+  })
+
+  it('handOverAgent 切换到已有 remembered 完全访问模式的 Claude Code 时保留完全访问而不回退 default', async () => {
+    const tonyId = 'antigravity~antigravity-tony' as AgentId
+    const tony = createFakeConnection(antigravityDefaults, {
+      fullAccessModeValue: ANTIGRAVITY_FULL_ACCESS,
+    })
+    const claude = createFakeConnection(claudeDefaults)
+    const options = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+    })
+    options.started(tonyId, antigravityDefaults())
+    const claudeInit = claudeDefaults()
+    options.started('claude-code', claudeInit)
+    options.chose('claude-code', claudeInit[0]!, 'bypassPermissions', claudeInit)
+
+    const threads = createMemoryThreadStore()
+    const { sessions } = buildManager(
+      {
+        [tonyId]: { connection: tony.connection },
+        'claude-code': { connection: claude.connection },
+      },
+      {
+        threads: threads.store,
+        options,
+        startModes: { [tonyId]: ANTIGRAVITY_FULL_ACCESS },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: tonyId,
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Start on Antigravity' }],
+    })
+    await vi.waitFor(() => expect(tony.promptConfigs).toHaveLength(1))
+
+    await sessions.handOverAgent({
+      sessionId: created.id,
+      agentId: 'claude-code',
+      resume: false,
+    })
+    const afterHandover = await sessions.open(created.id)
+    expect(optionValue(afterHandover.session.config, 'mode')).toBe('bypassPermissions')
+
+    await sessions.queue(created.id, [{ type: 'text', text: 'Continue on Claude' }])
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    expect(optionValue(claude.promptConfigs[0]!.config, 'mode')).toBe('bypassPermissions')
+  })
+
+  it('handOverAgent 后的未发消息 Antigravity 会话手动切出再切回完全访问时走 session/new 重建而非 session/resume', async () => {
+    const sodermanId = 'antigravity~antigravity-soderman' as AgentId
+    const tonyId = 'antigravity~antigravity-tony' as AgentId
+    const soderman = createFakeConnection(antigravityDefaults, {
+      fullAccessModeValue: ANTIGRAVITY_FULL_ACCESS,
+    })
+    const tony = createFakeConnection(antigravityDefaults, {
+      fullAccessModeValue: ANTIGRAVITY_FULL_ACCESS,
+    })
+    const options = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+    })
+    options.started(sodermanId, antigravityDefaults())
+    options.started(tonyId, antigravityDefaults())
+    const threads = createMemoryThreadStore()
+    const { sessions } = buildManager(
+      {
+        [sodermanId]: { connection: soderman.connection },
+        [tonyId]: { connection: tony.connection },
+      },
+      {
+        threads: threads.store,
+        options,
+        startModes: {
+          [sodermanId]: ANTIGRAVITY_FULL_ACCESS,
+          [tonyId]: ANTIGRAVITY_FULL_ACCESS,
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: sodermanId,
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Start on soderman' }],
+    })
+    await vi.waitFor(() => expect(soderman.promptConfigs).toHaveLength(1))
+
+    await sessions.handOverAgent({
+      sessionId: created.id,
+      agentId: tonyId,
+      resume: false,
+    })
+
+    // 未发首条消息前切到 auto：按 targetMode 以非 fullAccess 打开。
+    await sessions.setConfigOption(created.id, 'mode', 'auto')
+    expect(tony.newSessionCalls).toHaveLength(1)
+    expect(tony.newSessionCalls[0]!.options.fullAccess).toBeUndefined()
+    expect(optionValue((await sessions.open(created.id)).session.config, 'mode')).toBe('auto')
+
+    // 再切回完全访问：应通过 session/new（fullAccess: true）重建，不调用 session/resume。
+    await sessions.setConfigOption(created.id, 'mode', ANTIGRAVITY_FULL_ACCESS)
+    expect(tony.newSessionCalls).toHaveLength(2)
+    expect(tony.newSessionCalls[1]!.options.fullAccess).toBe(true)
+    expect(tony.resumeCalls).toHaveLength(0)
+    expect(optionValue((await sessions.open(created.id)).session.config, 'mode')).toBe(
+      ANTIGRAVITY_FULL_ACCESS,
+    )
   })
 })

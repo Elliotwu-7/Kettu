@@ -1582,6 +1582,11 @@ interface Live {
   listedTitleTimer: ReturnType<typeof setTimeout> | null
   /** The values New session chose, set once `session/new` answers, also after a sign-in. */
   startValues: Record<string, string | boolean>
+  /**
+   * 由 `renew()` 新建且尚未发过任何 prompt 的底层 `acpSessionId`（如接管或空分叉首次创建）；
+   * 首次派发 prompt 前用于允许 Antigravity 通过 `session/new` 安全重建跨完全访问边界的模式切换。
+   */
+  renewedUnpromptedSessionId: string | null
   /** Categories explicitly configured by a Bot so external folder default changes never strip them. */
   explicitStartCategories?: Set<ConfigOption['category']>
   /** Option ids in `startValues` that came from defaults/inheritance and must not be remembered. */
@@ -11311,6 +11316,7 @@ export class SessionManager {
       titleLocalizationAttempted: false,
       listedTitleTimer: null,
       startValues: {},
+      renewedUnpromptedSessionId: null,
       unansweredCancel: null,
       background: false,
       backgroundListed: false,
@@ -15765,13 +15771,17 @@ export class SessionManager {
     } catch (error) {
       throw this.failStart(live, error, { action: useLoad ? 'load' : 'resume' })
     }
-    const resumeMode = !takeover && !hasOutside ? this.savedModeOf(live, own) : undefined
+    const resumeMode = hasOutside
+      ? undefined
+      : takeover
+        ? this.takeoverDesiredMode(live, carry!)
+        : this.savedModeOf(live, own)
     const resumeFullAccess =
-      !takeover &&
       !hasOutside &&
       !live.startedMode &&
       live.routineMode === null &&
       live.routineScope === null &&
+      this.allowsAgentFullAccess(live.record.agentId) &&
       typeof resumeMode === 'string' &&
       isFullAccessMode(resumeMode)
     const attachBase = await this.attachOptions(live.id, live.record, runtime)
@@ -17743,14 +17753,18 @@ export class SessionManager {
     // A takeover's agent opens its own session at the values chosen for it, not the session's.
     const carry = record.carry
     const takeover = isTakeoverCarry(carry)
-    // 若已关闭的会话原本或即将处于完全访问模式，恢复时直接带上启动参数，避免先普通启动再二次重启。
-    const resumeMode =
-      !takeover && targetMode !== undefined ? targetMode : this.savedModeOf(live, own)
+    // 若已关闭的会话（含智能体交接待首次附着）原本或即将处于完全访问模式，
+    // 启动/恢复时直接带上 `fullAccess: true`，避免先以默认模式打开再二次重启或污染选项缓存。
+    const resumeMode = takeover
+      ? this.takeoverDesiredMode(live, carry!, targetMode)
+      : targetMode !== undefined
+        ? targetMode
+        : this.savedModeOf(live, own)
     const resumeFullAccess =
-      !takeover &&
       !live.startedMode &&
       live.routineMode === null &&
       live.routineScope === null &&
+      this.allowsAgentFullAccess(record.agentId) &&
       typeof resumeMode === 'string' &&
       isFullAccessMode(resumeMode)
     // A released session is marked closed on the connection; what the agent sends before the
@@ -17969,23 +17983,70 @@ export class SessionManager {
   }
 
   /**
-   * The options a takeover's agent starts with, as a new session's would: its start mode, its
-   * remembered values, then what was chosen with the switch.
+   * 计算接管会话时目标智能体应采用的选项值映射：
+   * 依次叠加目标智能体的记忆值（第三方服务商会话跳过历史官方模型）、设置中的默认启动模式、
+   * 接管携带的选择以及可选的即时目标权限模式，并区分哪些键来自用户显式选择。
+   */
+  private takeoverOptionValues(
+    live: Live,
+    carry: PendingCarry,
+    options?: { config?: readonly ConfigOption[]; targetMode?: string },
+  ): { values: Record<string, string | boolean>; explicitKeys: Set<string> } {
+    const { agentId } = live.record
+    const rawRemembered = this.deps.options?.rememberedOf(agentId) ?? {}
+    const remembered = live.record.provider
+      ? this.withoutRememberedModels(agentId, rawRemembered, options?.config)
+      : rawRemembered
+    const startMode = this.startModeOf(agentId)
+    const explicit = carry.values ?? {}
+    const values: Record<string, string | boolean> = {
+      ...remembered,
+      ...startMode,
+      ...explicit,
+    }
+    const explicitKeys = new Set(
+      Object.keys(explicit).filter((id) => !live.skipRememberKeys?.has(id)),
+    )
+    if (options?.targetMode !== undefined) {
+      const modeId =
+        options.config?.find((o) => o.category === 'mode' && o.type === 'select')?.id ??
+        modeOptionId(agentId)
+      if (modeId !== null) {
+        values[modeId] = options.targetMode
+        // targetMode 由外层 setConfigOption 自行决定是否写入 remembered。
+        explicitKeys.delete(modeId)
+      }
+    }
+    return { values, explicitKeys }
+  }
+
+  /** 返回接管会话将要采用的目标权限模式值（若存在）。 */
+  private takeoverDesiredMode(
+    live: Live,
+    carry: PendingCarry,
+    targetMode?: string,
+  ): string | undefined {
+    if (targetMode !== undefined) return targetMode
+    const { values } = this.takeoverOptionValues(live, carry)
+    for (const id of this.modeOptionIdsOf(live.record.agentId)) {
+      const candidate = values[id]
+      if (typeof candidate === 'string' && candidate.length > 0) return candidate
+    }
+    return undefined
+  }
+
+  /**
+   * The options a takeover's agent starts with, as a new session's would: its remembered values,
+   * its start mode, then what was chosen with the switch (or a pending mode change).
    */
   private takeoverValues(
-    agentId: AgentId,
+    live: Live,
     config: readonly ConfigOption[],
     carry: PendingCarry,
+    targetMode?: string,
   ): ConfigOption[] {
-    const values = {
-      ...this.deps.options?.rememberedOf(agentId),
-      ...this.startModeOf(agentId),
-      ...carry.values,
-    }
-    return config.flatMap((option): ConfigOption[] => {
-      const value = values[option.id]
-      return value !== undefined && isValueOf(option, value) ? [{ ...option, value }] : [option]
-    })
+    const { values } = this.takeoverOptionValues(live, carry, { config, targetMode })
+    return chosenConfig(config, values)
   }
 
   /** Returns the session's saved permission mode from `own` config or `record.config`. */
@@ -18037,7 +18098,7 @@ export class SessionManager {
           )
         : effectiveOwn
     const baseWanted = takeover
-      ? this.takeoverValues(record.agentId, config, carry!)
+      ? this.takeoverValues(live, config, carry!, targetMode)
       : carryMode(desiredOwn, config)
     const isAgyResumed = resumed && !takeover && harnessOf(record.agentId) === 'antigravity'
     const attemptedOmitted = new Set<string>()
@@ -18106,8 +18167,19 @@ export class SessionManager {
       if (!config.some((candidate) => candidate.id === id)) delete values[id]
     }
     if (Object.keys(values).length > 0) {
+      let skipRemember: Set<string> | undefined
+      if (takeover) {
+        const { explicitKeys } = this.takeoverOptionValues(live, carry!, { config, targetMode })
+        skipRemember = new Set(Object.keys(values).filter((id) => !explicitKeys.has(id)))
+        if (record.provider) {
+          for (const modelId of this.modelOptionIdsOf(record.agentId, config)) {
+            skipRemember.add(modelId)
+          }
+        }
+      }
       config = await this.applyStartOptions(live, connection, values, {
         restore: !takeover,
+        ...(skipRemember && skipRemember.size > 0 ? { skipRemember } : {}),
         from: config,
         stop: () => gone() || connection.isClosed,
         resend: resumed ? resentOnResume(record.agentId, values) : undefined,
@@ -18263,6 +18335,7 @@ export class SessionManager {
     delete live.record.promptPrefixSnapshot
     const setup = await connection.newSession(cwd ?? (await this.cwdOf(live)), attach)
     live.record.acpSessionId = setup.sessionId
+    live.renewedUnpromptedSessionId = setup.sessionId
     this.noteSystemPrompt(live.record, attach, setup.sessionId, runtime)
     this.stampConfig(live.record)
     // Every write stores the head, so the next one takes it; the entries stay as stored.
@@ -18984,6 +19057,7 @@ export class SessionManager {
     }
     live.failure = null
     await this.handOver(live, agentId, params.options ?? {}, params.summarize === true)
+    this.applyBotChatLevelToTakeover(live)
     if (harnessOf(agentId) === 'antigravity') {
       this.failoverTried.delete(live.id)
       this.deps.antigravityFailover?.clearExhausted(agentId)
@@ -19069,6 +19143,13 @@ export class SessionManager {
     const { record } = live
     await this.ensureWhole(live)
     const from = record.agentId
+    const previousCached = this.deps.options?.get(from)?.config ?? []
+    const previousConfig =
+      live.thread.session.config.length > 0 && !isSyntheticOnlyConfig(live.thread.session.config)
+        ? live.thread.session.config
+        : record.config && previousCached.length > 0
+          ? chosenConfig(previousCached, record.config)
+          : []
     if (live.attaching) await live.attaching.catch(() => {})
     const isProviderHandoff = provider !== undefined
     await this.closeAll(this.descendants(live.id, 'subagent'), true)
@@ -19131,11 +19212,46 @@ export class SessionManager {
     }
     delete record.suggestRoute
     if (earlier.length > 0) record.earlier = earlier
+    const cached = this.deps.options?.get(agentId)?.config ?? []
+    const carryValues: Record<string, string | boolean> = { ...values }
+    const skipRemember = new Set<string>()
+    const modeIds = this.modeOptionIdsOf(agentId, cached)
+    const hasExplicitMode = [...modeIds].some((id) => typeof carryValues[id] === 'string')
+    if (!hasExplicitMode && live.routineScope === null && live.routineMode === null) {
+      const targetStartMode = this.startModeOf(agentId)
+      const hasTargetStartMode = Object.keys(targetStartMode).length > 0
+      const rawRemembered = this.deps.options?.rememberedOf(agentId) ?? {}
+      const targetModeOption = cached.find((o) => o.category === 'mode' && o.type === 'select')
+      const hasTargetRememberedMode = [...modeIds].some((id) => {
+        const candidate = rawRemembered[id]
+        if (typeof candidate !== 'string' || candidate.length === 0) return false
+        return targetModeOption ? isValueOf(targetModeOption, candidate) : true
+      })
+      // 同智能体跨服务商/协议交接优先保留本会话当前权限模式；跨智能体切换时若目标智能体既未配置
+      // 启动模式也无已记忆的权限模式，则沿用原会话当前权限等级映射到目标智能体，避免退回默认模式。
+      if (
+        (from === agentId && isProviderHandoff) ||
+        (!hasTargetStartMode && !hasTargetRememberedMode)
+      ) {
+        const carried = resolveInheritedParentMode({
+          parentAgentId: from,
+          parentConfig: previousConfig,
+          targetAgentId: agentId,
+          targetConfig: cached.length > 0 ? cached : undefined,
+          allowFullAccess: this.allowsAgentFullAccess(agentId),
+        })
+        if (carried) {
+          carryValues[carried.optionId] = carried.value
+          skipRemember.add(carried.optionId)
+        }
+      }
+    }
+    live.skipRememberKeys = skipRemember.size > 0 ? skipRemember : undefined
     record.carry = {
       entryId,
       fromTurn,
       ...(summarize ? { summarize: true } : {}),
-      ...(Object.keys(values).length > 0 ? { values } : {}),
+      ...(Object.keys(carryValues).length > 0 ? { values: carryValues } : {}),
     }
     // As a fork does: a title of its own, so one the new agent gives its session does not replace it.
     const title = record.customTitle ?? live.thread.session.title
@@ -19144,7 +19260,6 @@ export class SessionManager {
     delete record.model
     delete record.config
     const usage = live.thread.session.usage
-    const cached = this.deps.options?.get(agentId)?.config ?? []
     this.emit(live, [
       pending && live.thread.byId[entryId]?.kind === 'takeover'
         ? { op: 'entry.update', id: entryId, changes: { agentId, summarize } }
@@ -19173,7 +19288,7 @@ export class SessionManager {
       agentId,
       acpSessionId: record.acpSessionId,
       provider: record.provider ? { ...record.provider } : null,
-      config: chosenConfig(cached, values),
+      config: this.takeoverValues(live, cached, record.carry),
       commands: [],
       // The totals stay the session's; the context is the new agent's, unknown until it reports.
       usage: usage ? { used: 0, size: 0, cost: usage.cost, tokens: usage.tokens } : null,
@@ -19217,6 +19332,7 @@ export class SessionManager {
     this.clearExtensionUi(live)
     this.clearPendingConfig(live)
     live.agentTurn = false
+    live.renewedUnpromptedSessionId = null
     live.agyCompletedSubagentIds.clear()
     if (!connection) return
     connection.unregister(acpSessionId, live.target)
@@ -21924,6 +22040,7 @@ export class SessionManager {
           }
         }
         const promptWire = agyContinueWire ?? wire
+        live.renewedUnpromptedSessionId = null
         const sending = (
           turn.interSession && agy404Attempt === 0
             ? connection.prompt(live.record.acpSessionId, promptWire, sent, { interSession: true })
@@ -27209,11 +27326,12 @@ export class SessionManager {
           }
         } else {
           const previousConfig = live.thread.session.config
+          const liveOption = previousConfig.find((o) => o.id === optionId) ?? option
           let config: ConfigOption[]
           let recreated = false
-          if (this.shouldRecreateEmptyAgyMode(live, connection, option, value)) {
+          if (this.shouldRecreateEmptyAgyMode(live, connection, liveOption, value)) {
             recreated = true
-            config = await this.recreateEmptyAgyMode(live, connection, option, value)
+            config = await this.recreateEmptyAgyMode(live, connection, liveOption, value)
           } else {
             try {
               config = await connection.setConfigOption(live.record.acpSessionId, optionId, value)
@@ -27273,6 +27391,15 @@ export class SessionManager {
             this.deps.options?.chose(live.record.agentId, option, value, next)
           }
         }
+        // 交接尚未发出首条消息前用户手动修改选项时，同步更新待交接 carry.values，避免空闲释放重连后丢失。
+        if (isTakeoverCarry(live.record.carry)) {
+          live.record.carry = {
+            ...live.record.carry,
+            values: { ...live.record.carry.values, [optionId]: value },
+          }
+          live.skipRememberKeys?.delete(optionId)
+          if (live.saved) this.save(live)
+        }
         // Bot 对话由用户主动切换原生权限模式后，解除历史 routineScope/routineMode 束缚并持久化。
         if (
           !opts.fromBotLevel &&
@@ -27320,7 +27447,11 @@ export class SessionManager {
     option: ConfigOption,
     value: string | boolean,
   ): value is string {
-    const unprompted = live.thread.order.length === 0 || isForkCarry(live.record.carry)
+    const unprompted =
+      live.thread.order.length === 0 ||
+      isForkCarry(live.record.carry) ||
+      (live.record.acpSessionId !== '' &&
+        live.renewedUnpromptedSessionId === live.record.acpSessionId)
     if (
       live.record.imported ||
       live.turn !== null ||
@@ -27403,6 +27534,9 @@ export class SessionManager {
       connection.unregister(oldAcpSessionId, live.target)
     }
     live.record.acpSessionId = setup.sessionId
+    if (live.renewedUnpromptedSessionId === oldAcpSessionId) {
+      live.renewedUnpromptedSessionId = setup.sessionId
+    }
     this.noteSystemPrompt(live.record, attach, setup.sessionId, runtime)
     this.stampConfig(live.record)
     this.attach(live, activeConnection)

@@ -59,7 +59,7 @@ import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
 import { AntigravityAccountSwitcher } from '@renderer/features/agents/antigravity-account-switcher'
 import { AgentMenu } from '@renderer/features/session/new-session/agent-menu'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
-import { startConfig } from '@renderer/features/session/new-session/start-options'
+import { switchPreviewConfig } from '@renderer/features/session/new-session/start-options'
 import { runningWorkOf, workItems, type WorkItem } from '@renderer/features/sidebar/running-work'
 import { setPaneSelection, useArtifactsStore } from '@renderer/stores/artifacts'
 import { useSettingsStore } from '@renderer/stores/settings'
@@ -208,10 +208,13 @@ export function Composer({
     () =>
       pending
         ? pendingEntry
-          ? startConfig(pendingEntry, pending.values, { startMode: true })
+          ? switchPreviewConfig(pendingEntry, pending.values, {
+              agentId: session.agentId,
+              config: session.config,
+            })
           : []
         : null,
-    [pending, pendingEntry],
+    [pending, pendingEntry, session.agentId, session.config],
   )
   const [choosingAgent, setChoosingAgent] = useState(false)
   const root = useRef<HTMLDivElement>(null)

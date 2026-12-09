@@ -11,6 +11,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { StarLine } from '@renderer/features/github-star/star-prompts'
 import type { KettuRole, Project, SessionSummary, StartNotice } from '@shared/agent-host'
 import { harnessOf } from '@shared/agents'
+import { checkHarnessProviderCompatibility, supportsModelProviders } from '@shared/agent-providers'
 import {
   effectiveModeOf,
   explicitTaskPermission,
@@ -21,7 +22,7 @@ import {
   WORKFLOW_PERMISSION_MODES,
   type WorkflowPermissionMode,
 } from '@shared/permission-modes'
-import type { AgentId, SlashCommand, UserContent } from '@shared/thread'
+import type { AgentId, SessionProviderView, SlashCommand, UserContent } from '@shared/thread'
 import {
   usableWorkflow,
   type StepPick,
@@ -45,7 +46,11 @@ import { isSelect, onCycleKeys } from '@renderer/features/session/composer/optio
 import { Glyph } from '@renderer/features/shell/glyph'
 import { NO_PROJECT_ICON } from '@renderer/features/shell/no-project-icon'
 import { ProjectMark } from '@renderer/features/shell/project-icon'
-import { ModelMenu, ModelMenuLoading } from '@renderer/features/session/composer/model-menu'
+import {
+  ModelMenu,
+  ModelMenuLoading,
+  type ProviderModelSelection,
+} from '@renderer/features/session/composer/model-menu'
 import { SendButton } from '@renderer/features/session/composer/send-button'
 import { dialStops, type SelectOption } from '@renderer/features/session/composer/levels'
 import { tightestLimit } from '@shared/session-groups'
@@ -70,6 +75,7 @@ import {
   preparedFor,
   useAgentOptionsStore,
 } from '@renderer/stores/agent-options'
+import { useAgentProviderConfig } from '@renderer/stores/agent-providers'
 import {
   agentName,
   agentsOn,
@@ -130,6 +136,8 @@ import { useAddMenu } from './composer/add-menu'
 import { StartStyles, TrayStyles } from './composer/affect-styles'
 import { COMPOSER_EDITOR_SIZE } from './composer/box-height'
 import { PromptBox, type SlashNote } from './composer/prompt-box'
+import { PromptStashControls } from './composer/prompt-stash'
+import { usePromptStash } from './composer/use-prompt-stash'
 import { useBlockedEnter } from './composer/use-blocked-enter'
 import { useSlashCommands } from './composer/use-slash-commands'
 import { useBoxText, usePromptBox } from './composer/use-prompt-box'
@@ -582,6 +590,47 @@ function DraftComposer({
     [parent, agentId, parentConfig, cachedEntry?.config],
   )
   const config = useStartConfig(agentId, undefined, hostId, inheritedMode)
+  const { providers: hostProviders, config: agentProviderConfig } = useAgentProviderConfig(
+    hostId,
+    agentId,
+  )
+  // 记录用户在当前 (hostId, agentId) 下显式选中的服务商或官方登录；未选时为 undefined。
+  const providerScopeKey = `${hostId ?? ''}:${agentId ?? ''}`
+  const [draftProviderState, setDraftProviderState] = useState<{
+    key: string
+    value: SessionProviderView | null
+  } | null>(null)
+  const draftProvider =
+    draftProviderState?.key === providerScopeKey ? draftProviderState.value : undefined
+  const setDraftProvider = (value: SessionProviderView | null) =>
+    setDraftProviderState({ key: providerScopeKey, value })
+  const defaultProviderView = useMemo<SessionProviderView | null>(() => {
+    if (!agentId) return null
+    const harnessId = harnessOf(agentId)
+    if (!supportsModelProviders(harnessId)) return null
+    const def = agentProviderConfig.defaultSelection
+    if (!def || def.kind !== 'provider') return null
+    const binding = agentProviderConfig.bindings.find((b) => b.providerId === def.providerId)
+    const provider = hostProviders.find((p) => p.id === def.providerId)
+    if (!binding || !provider) return null
+    const compat = checkHarnessProviderCompatibility(harnessId, provider.endpoints)
+    if (!compat.compatible) return null
+    const chosenModel = def.model ?? binding.mainModel
+    if (!chosenModel) return null
+    return {
+      providerId: provider.id,
+      protocol: compat.protocol,
+      model: chosenModel,
+    }
+  }, [agentId, agentProviderConfig, hostProviders])
+  // 用于界面高亮展示的当前来源；提交给后端时，未手选且无默认第三方服务商须传 undefined 而非 null。
+  const displayProvider = draftProvider !== undefined ? draftProvider : defaultProviderView
+  const providerArg: SessionProviderView | null | undefined =
+    draftProvider !== undefined ? draftProvider : (defaultProviderView ?? undefined)
+  const hasBoundProviders =
+    !!agentId &&
+    supportsModelProviders(harnessOf(agentId)) &&
+    agentProviderConfig.bindings.some((b) => hostProviders.some((p) => p.id === b.providerId))
   // The role chosen for the next session, which a workflow's steps replace with their own.
   const roles = useKettuRoles(hostId)
   const roleRef = useRoleChoice((s) => s.ref)
@@ -644,10 +693,13 @@ function DraftComposer({
   const commands = task ? NO_COMMANDS : slashCommands
   const commandsNote: SlashNote | null =
     !agentId || signIn || task ? null : !ready ? 'chooseProject' : opening ? 'loading' : null
+  const stash = usePromptStash({ box, hostId, disabled: submitting })
   const add = useAddMenu({
     box,
     agentName: name ?? tc('attachments.theAgent'),
     commands,
+    onStash: stash.stashCurrent,
+    canStash: stash.canStash,
   })
 
   // The session the first message will use opens while it is written, so the menu shows what the
@@ -835,6 +887,7 @@ function DraftComposer({
         hostId,
         paneId,
         { draft: draftKey, text: baseText },
+        providerArg,
       )
     } finally {
       sending.current = false
@@ -1016,13 +1069,27 @@ function DraftComposer({
 
   const hasModelMenu =
     !!agentId &&
-    !!config?.some(
-      (o) =>
-        o.type === 'boolean' ||
-        o.category === 'model' ||
-        o.category === 'model_config' ||
-        o.category === 'thought_level',
-    )
+    (hasBoundProviders ||
+      !!config?.some(
+        (o) =>
+          o.type === 'boolean' ||
+          o.category === 'model' ||
+          o.category === 'model_config' ||
+          o.category === 'thought_level',
+      ))
+
+  const handleSelectProvider = (selection: ProviderModelSelection): void => {
+    if (selection.provider && selection.protocol) {
+      setDraftProvider({
+        providerId: selection.provider.id,
+        protocol: selection.protocol,
+        model: selection.modelId,
+      })
+      return
+    }
+    setDraftProvider(null)
+    if (model) void pick(model.id, selection.modelId)
+  }
 
   return (
     <>
@@ -1081,6 +1148,7 @@ function DraftComposer({
           addDisabled={add.disabled}
           addRequest={box.addRequest}
           {...modeControl}
+          extra={<PromptStashControls stash={stash} />}
           models={[]}
           modelSlot={
             !hasModelMenu || !agentId ? (
@@ -1092,6 +1160,9 @@ function DraftComposer({
                 harness={status?.harnessName ?? name ?? ''}
                 config={config ?? []}
                 onSelect={pick}
+                activeProvider={displayProvider}
+                hasTurns={false}
+                onSelectProvider={handleSelectProvider}
                 onOpenChange={(open) => {
                   if (!open || !status) return
                   if (status.state === 'ready' && status.capabilities.reports) {

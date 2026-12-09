@@ -11,23 +11,14 @@ import {
   ComputerTerminal01Icon,
   Edit02Icon,
   FolderOpenIcon,
-  Key01Icon,
   Link01Icon,
   RefreshIcon,
   Shield01Icon,
   SquareLock02Icon,
-  Upload01Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
-import type {
-  AgentAccount,
-  AgentStatus,
-  AgyFolderProbe,
-  AgyKeychainProbe,
-} from '@shared/agent-host'
-import type { PickedTextFile } from '@shared/ipc'
-import { parseImportedAgyTokenFile, type ParsedAgyTokenFile } from '@shared/antigravity-token-parse'
+import type { AgentAccount, AgentStatus, AgyFolderProbe } from '@shared/agent-host'
 import {
   CODEBUDDY_SITES,
   isFullAccessMode,
@@ -108,6 +99,7 @@ import {
   WithCode,
 } from './agent-parts'
 import { AgentProviders, ModelProviders, ProviderBalances } from './agent-providers'
+import { AgentModelProvidersSection } from './agent-model-providers'
 import {
   currentLimits,
   FOLLOW_AGENT,
@@ -136,11 +128,6 @@ import {
   Skel,
 } from './controls'
 import { AntigravityLoginDialog } from './antigravity-login-dialog'
-import {
-  AntigravityTokenErrorSlot,
-  AntigravityTokenPicker,
-  AntigravityTokenSingleSlot,
-} from './antigravity-token-picker'
 import { consumePendingAgyLogin, requestAgyLoginDialog } from './antigravity-login-state'
 import { AutoCompactRows } from './auto-compact-rows'
 import { AgentCapabilitiesGroup } from './agent-capabilities'
@@ -350,7 +337,6 @@ export function AgentsFooter() {
 
 type Login = 'terminal' | 'api-key'
 type AgyConfigMode = 'isolated' | 'shared'
-type AgyInitialSource = 'oauth' | 'keychain' | 'file'
 
 function agySlugPreview(rawName: string): string {
   const slug = rawName
@@ -388,22 +374,13 @@ function AddAgentDialog({
   const [picked, setPicked] = useState<string | null>(null)
   const [login, setLogin] = useState<Login>('terminal')
   const [site, setSite] = useState<CodebuddySite>('international')
-  const [key, setKey] = useState({ baseUrl: '', key: '', model: '' })
+  const [key, setKey] = useState<KeyValue>({ key: '' })
   const [agyConfigMode, setAgyConfigMode] = useState<AgyConfigMode>('isolated')
-  const [agySource, setAgySource] = useState<AgyInitialSource>('oauth')
   const [folderProbe, setFolderProbe] = useState<AgyFolderProbe | null>(null)
   const [probingFolder, setProbingFolder] = useState(false)
-  const [keychainProbe, setKeychainProbe] = useState<AgyKeychainProbe | null>(null)
-  const [probingKeychain, setProbingKeychain] = useState(false)
-  const [pickedTokenFile, setPickedTokenFile] = useState<PickedTextFile | null>(null)
-  const [parsedTokenFile, setParsedTokenFile] = useState<ParsedAgyTokenFile | null>(null)
-  const [pickedTokenFileSeq, setPickedTokenFileSeq] = useState(0)
-  const [selectedTokenIndex, setSelectedTokenIndex] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const agentsById = useAgentsStore((s) => s.byId)
   const folderProbeSeq = useRef(0)
-  const keychainProbeSeq = useRef(0)
   const chosen = harnesses.find((h) => h.harnessId === harness) ?? harnesses[0]
   const canUseDefault = chosen?.registered === false
   const multiple = !!chosen && MULTI_AGENT_HARNESSES.includes(chosen.harnessId)
@@ -415,26 +392,11 @@ function AddAgentDialog({
     isAddedAgy && selectedFolder === 'existing' && picked !== null && folderProbe?.usable === true
   const trimmed = useDefault ? (chosen?.harnessName ?? '') : name.trim()
   const tooLong = [...trimmed].length > AGENT_NAME_CHARS
-  const providers = chosen?.apiKey?.providers ?? false
   // An added agent of such a harness has no other sign-in, and picks the site its key is from.
   const keyOnly = !useDefault && !!chosen && KEY_ONLY_ADDED_HARNESSES.includes(chosen.harnessId)
   // A harness Kettu hands no key to, such as Google Antigravity, signs in on the agent's page.
   const takesKey = !!chosen?.apiKey
   const loginMode: Login = keyOnly ? 'api-key' : takesKey ? login : 'terminal'
-  const selectedTokenCandidate =
-    parsedTokenFile?.ok && selectedTokenIndex !== null
-      ? (parsedTokenFile.accounts[selectedTokenIndex] ?? null)
-      : null
-  const tokenCandidateReady =
-    selectedTokenCandidate !== null &&
-    selectedTokenCandidate.usable &&
-    selectedTokenCandidate.normalizedJson !== null
-  const agySourceValid =
-    !isAddedAgy ||
-    existingHasUsableToken ||
-    agySource === 'oauth' ||
-    (agySource === 'keychain' && keychainProbe?.available === true) ||
-    (agySource === 'file' && pickedTokenFile !== null && tokenCandidateReady)
   const valid =
     !!chosen &&
     !agyTooOld &&
@@ -442,8 +404,7 @@ function AddAgentDialog({
     !tooLong &&
     (useDefault || multiple) &&
     (selectedFolder !== 'existing' || picked !== null) &&
-    (useDefault || loginMode === 'terminal' || key.key.trim().length > 0) &&
-    agySourceValid
+    (useDefault || loginMode === 'terminal' || key.key.trim().length > 0)
 
   const runFolderProbe = (folderPath: string): void => {
     const seq = ++folderProbeSeq.current
@@ -461,24 +422,8 @@ function AddAgentDialog({
       })
   }
 
-  const runKeychainProbe = (): void => {
-    const seq = ++keychainProbeSeq.current
-    setProbingKeychain(true)
-    void request('agents.probeAgyKeychain', undefined)
-      .then((result) => {
-        if (keychainProbeSeq.current === seq) setKeychainProbe(result)
-      })
-      .catch(() => {
-        if (keychainProbeSeq.current === seq) setKeychainProbe({ available: false, email: null })
-      })
-      .finally(() => {
-        if (keychainProbeSeq.current === seq) setProbingKeychain(false)
-      })
-  }
-
   const reset = (): void => {
     folderProbeSeq.current++
-    keychainProbeSeq.current++
     setName('')
     setPickedColor('teal')
     setColorTouched(false)
@@ -486,16 +431,10 @@ function AddAgentDialog({
     setPicked(null)
     setLogin('terminal')
     setSite('international')
-    setKey({ baseUrl: '', key: '', model: '' })
+    setKey({ key: '' })
     setAgyConfigMode('isolated')
-    setAgySource('oauth')
     setFolderProbe(null)
     setProbingFolder(false)
-    setKeychainProbe(null)
-    setProbingKeychain(false)
-    setPickedTokenFile(null)
-    setParsedTokenFile(null)
-    setSelectedTokenIndex(null)
     setError(null)
     setBusy(false)
   }
@@ -510,41 +449,6 @@ function AddAgentDialog({
       }
     } catch (e) {
       setError(errorMessage(e))
-    }
-  }
-
-  const pickTokenFile = async (): Promise<void> => {
-    try {
-      const pickedFile = await api.dialogs.chooseTokenFile()
-      if (pickedFile) {
-        const parsed = parseImportedAgyTokenFile(pickedFile.content)
-        setPickedTokenFile(pickedFile)
-        setParsedTokenFile(parsed)
-        setPickedTokenFileSeq((seq) => seq + 1)
-        setSelectedTokenIndex(parsed.ok && parsed.accounts.length === 1 ? 0 : null)
-        setAgySource('file')
-        setError(null)
-      }
-    } catch (e) {
-      setError(errorMessage(e))
-    }
-  }
-
-  const toggleAltSource = (target: 'keychain' | 'file'): void => {
-    setError(null)
-    if (agySource === target) {
-      setAgySource('oauth')
-      return
-    }
-    if (target === 'keychain') {
-      setAgySource('keychain')
-      if (!keychainProbe && !probingKeychain) runKeychainProbe()
-      return
-    }
-    if (pickedTokenFile) {
-      setAgySource('file')
-    } else {
-      void pickTokenFile()
     }
   }
 
@@ -577,24 +481,10 @@ function AddAgentDialog({
         await request('agents.setApiKey', {
           agentId: id,
           key: key.key.trim(),
-          ...(providers && key.baseUrl.trim() ? { baseUrl: key.baseUrl.trim() } : {}),
-          ...(providers && key.model.trim() ? { model: key.model.trim() } : {}),
         })
       }
       if (isAddedAgy && !existingHasUsableToken) {
-        if (agySource === 'keychain') {
-          await request('agents.importAgyToken', {
-            agentId: id,
-            source: { kind: 'keychain' },
-          })
-        } else if (agySource === 'file' && selectedTokenCandidate?.normalizedJson) {
-          await request('agents.importAgyToken', {
-            agentId: id,
-            source: { kind: 'file', content: selectedTokenCandidate.normalizedJson },
-          })
-        } else if (agySource === 'oauth') {
-          requestAgyLoginDialog(id)
-        }
+        requestAgyLoginDialog(id)
       }
       clearFirstRead(hostId, id)
       onOpenChange(false)
@@ -609,11 +499,7 @@ function AddAgentDialog({
   const submitLabel = isAddedAgy
     ? existingHasUsableToken
       ? t('agents.add.submit')
-      : agySource === 'keychain'
-        ? t('agents.antigravity.submitImportKeychain')
-        : agySource === 'file'
-          ? t('agents.antigravity.submitImportFile')
-          : t('agents.antigravity.submitAndSignIn')
+      : t('agents.antigravity.submitAndSignIn')
     : t('agents.add.submit')
 
   return (
@@ -691,11 +577,7 @@ function AddAgentDialog({
                   setPicked(null)
                   setFolder('default')
                   setAgyConfigMode('isolated')
-                  setAgySource('oauth')
                   setFolderProbe(null)
-                  setPickedTokenFile(null)
-                  setParsedTokenFile(null)
-                  setSelectedTokenIndex(null)
                   setError(null)
                 }}
               />
@@ -925,149 +807,6 @@ function AddAgentDialog({
                         </div>
                       )}
                     </div>
-
-                    {!existingHasUsableToken && (
-                      <div className="kettu-sd__field">
-                        <div className="k-agy-field-head">
-                          <span className="k-agy-field-head__label">
-                            {t('agents.antigravity.altSourcesLabel')}
-                          </span>
-                          <span className="k-agy-field-head__aux">
-                            {t(
-                              agySource === 'oauth'
-                                ? 'agents.antigravity.altSourcesDefaultHint'
-                                : 'agents.antigravity.altSourcesSelectedHint',
-                            )}
-                          </span>
-                        </div>
-                        <div className="k-agy-cards-2">
-                          <button
-                            type="button"
-                            aria-pressed={agySource === 'keychain'}
-                            data-active={agySource === 'keychain' || undefined}
-                            className="k-agy-card k-agy-card--compact"
-                            onClick={() => toggleAltSource('keychain')}
-                          >
-                            <span className="k-agy-card__top">
-                              <span className="k-agy-card__title">
-                                <Icon icon={Key01Icon} size={14} />
-                                {t('agents.antigravity.sourceKeychainShort')}
-                              </span>
-                              {probingKeychain ? (
-                                <LoadingDots decorative className="size-3" />
-                              ) : keychainProbe?.available ? (
-                                <span className="k-agy-tag" data-tone="ok">
-                                  {t('agents.antigravity.sourceAvailable')}
-                                </span>
-                              ) : keychainProbe && !keychainProbe.available ? (
-                                <span className="k-agy-tag" data-tone="warn">
-                                  {t('agents.antigravity.sourceUnavailable')}
-                                </span>
-                              ) : null}
-                            </span>
-                            <span className="k-agy-card__desc">
-                              {probingKeychain
-                                ? t('agents.antigravity.sourceKeychainProbing')
-                                : keychainProbe?.available
-                                  ? t('agents.antigravity.sourceKeychainCardEmail', {
-                                      email: keychainProbe.email ?? chosen?.harnessName ?? '',
-                                    })
-                                  : keychainProbe && !keychainProbe.available
-                                    ? t('agents.antigravity.sourceKeychainMissing')
-                                    : t('agents.antigravity.sourceKeychainHint')}
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            aria-pressed={agySource === 'file'}
-                            data-active={agySource === 'file' || undefined}
-                            className="k-agy-card k-agy-card--compact"
-                            onClick={() => toggleAltSource('file')}
-                          >
-                            <span className="k-agy-card__top">
-                              <span className="k-agy-card__title">
-                                <Icon icon={Upload01Icon} size={14} />
-                                {t('agents.antigravity.sourceFileTitle')}
-                              </span>
-                              {pickedTokenFile &&
-                                agySource === 'file' &&
-                                parsedTokenFile &&
-                                (!parsedTokenFile.ok ? (
-                                  <span className="k-agy-tag" data-tone="danger">
-                                    {t('agents.antigravity.tokenPicker.invalidBadge')}
-                                  </span>
-                                ) : parsedTokenFile.accounts.length === 1 ? (
-                                  <span className="k-agy-tag" data-tone="ok">
-                                    {t('agents.antigravity.sourcePicked')}
-                                  </span>
-                                ) : tokenCandidateReady ? (
-                                  <span className="k-agy-tag" data-tone="ok">
-                                    {t('agents.antigravity.tokenPicker.selectedRatioBadge', {
-                                      selected: 1,
-                                      total: parsedTokenFile.accounts.length,
-                                    })}
-                                  </span>
-                                ) : (
-                                  <span className="k-agy-tag" data-tone="accent">
-                                    {t('agents.antigravity.tokenPicker.accountsBadge', {
-                                      count: parsedTokenFile.accounts.length,
-                                    })}
-                                  </span>
-                                ))}
-                            </span>
-                            <span
-                              className={
-                                pickedTokenFile && agySource === 'file'
-                                  ? 'k-agy-card__desc k-agy-card__desc--file'
-                                  : 'k-agy-card__desc'
-                              }
-                              title={
-                                pickedTokenFile && agySource === 'file'
-                                  ? pickedTokenFile.name
-                                  : undefined
-                              }
-                            >
-                              {pickedTokenFile && agySource === 'file'
-                                ? pickedTokenFile.name
-                                : t('agents.antigravity.sourceFileHint')}
-                            </span>
-                          </button>
-                        </div>
-                        {agySource === 'file' &&
-                          pickedTokenFile &&
-                          parsedTokenFile &&
-                          (!parsedTokenFile.ok ? (
-                            <AntigravityTokenErrorSlot
-                              parsed={parsedTokenFile}
-                              disabled={busy}
-                              onReplaceFile={() => void pickTokenFile()}
-                            />
-                          ) : parsedTokenFile.accounts.length === 1 &&
-                            parsedTokenFile.accounts[0] ? (
-                            <AntigravityTokenSingleSlot
-                              candidate={parsedTokenFile.accounts[0]}
-                              format={parsedTokenFile.format}
-                              disabled={busy}
-                              onReplaceFile={() => void pickTokenFile()}
-                            />
-                          ) : (
-                            <AntigravityTokenPicker
-                              key={pickedTokenFileSeq}
-                              filename={pickedTokenFile.name}
-                              parsed={parsedTokenFile}
-                              selectedIndex={selectedTokenIndex}
-                              agentsById={agentsById}
-                              disabled={busy}
-                              onSelect={(index) => {
-                                setSelectedTokenIndex(index)
-                                setError(null)
-                              }}
-                              onReplaceFile={() => void pickTokenFile()}
-                            />
-                          ))}
-                      </div>
-                    )}
                   </>
                 )}
               </>
@@ -1163,15 +902,13 @@ function AddAgentDialog({
                     checked={loginMode === 'api-key'}
                     title={t('agents.add.loginKey')}
                     description={t(
-                      providers
-                        ? 'agents.add.loginKeyHint'
-                        : chosen?.harnessId === 'deepseek'
-                          ? 'agents.add.loginKeyHintDeepSeek'
-                          : chosen?.harnessId === 'codebuddy'
-                            ? 'agents.add.loginKeyHintCodebuddy'
-                            : chosen?.harnessId === 'glm'
-                              ? 'agents.add.loginKeyHintGlm'
-                              : 'agents.add.loginKeyHintOpenAi',
+                      chosen?.harnessId === 'deepseek'
+                        ? 'agents.add.loginKeyHintDeepSeek'
+                        : chosen?.harnessId === 'codebuddy'
+                          ? 'agents.add.loginKeyHintCodebuddy'
+                          : chosen?.harnessId === 'glm'
+                            ? 'agents.add.loginKeyHintGlm'
+                            : 'agents.add.loginKeyHintOpenAi',
                     )}
                     extra={
                       loginMode === 'api-key' &&
@@ -1216,12 +953,10 @@ function AddAgentDialog({
 }
 
 interface KeyValue {
-  baseUrl: string
   key: string
-  model: string
 }
 
-/** The provider's address, the key and the model; Codex takes only an OpenAI key. */
+/** 仅支持厂商自有 API 密钥直接登录的智能体输入框。 */
 function ApiKeyFields({
   status,
   value,
@@ -1232,7 +967,6 @@ function ApiKeyFields({
   onChange: (value: KeyValue) => void
 }) {
   const { t } = useTranslation('settings')
-  const providers = status.apiKey?.providers ?? false
   return (
     <div className="kettu-sd__stack">
       <input
@@ -1244,41 +978,15 @@ function ApiKeyFields({
         aria-label={t('agents.key.key')}
         placeholder={t('agents.key.key')}
         className={DIALOG_MONO_FIELD}
-        onChange={(event) => onChange({ ...value, key: event.target.value })}
+        onChange={(event) => onChange({ key: event.target.value })}
       />
-      {providers && (
-        <>
-          <input
-            id="agent-base-url"
-            value={value.baseUrl}
-            autoComplete="off"
-            spellCheck={false}
-            aria-label={t('agents.key.baseUrl')}
-            placeholder={t('agents.key.baseUrlOptional')}
-            className={DIALOG_MONO_FIELD}
-            onChange={(event) => onChange({ ...value, baseUrl: event.target.value })}
-          />
-          <input
-            id="agent-model"
-            value={value.model}
-            autoComplete="off"
-            spellCheck={false}
-            aria-label={t('agents.key.model')}
-            placeholder={t('agents.key.modelOptional')}
-            className={DIALOG_MONO_FIELD}
-            onChange={(event) => onChange({ ...value, model: event.target.value })}
-          />
-        </>
-      )}
       <p className="kettu-sd__hint">
         {t(
-          providers
-            ? 'agents.key.noteClaude'
-            : status.harnessId === 'codebuddy'
-              ? 'agents.key.noteCodebuddy'
-              : status.harnessId === 'glm'
-                ? 'agents.key.noteGlm'
-                : 'agents.key.noteCodex',
+          status.harnessId === 'codebuddy'
+            ? 'agents.key.noteCodebuddy'
+            : status.harnessId === 'glm'
+              ? 'agents.key.noteGlm'
+              : 'agents.key.noteDeepSeek',
           { command: status.cli?.command ?? '' },
         )}
       </p>
@@ -1750,6 +1458,8 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
           />
         )}
 
+        <AgentModelProvidersSection status={status} />
+
         {/* Spending is a usage statistic, shown on the Usage page; what is billed by use, as an
             API key, a gateway, a provider or a DeepSeek account, has no plan limits to show here. */}
         {status.disabled ||
@@ -1959,13 +1669,12 @@ function ApiKeyDialog({
 }) {
   const { hostId, request } = useHostScope()
   const { t } = useTranslation(['settings', 'common'])
-  const [value, setValue] = useState<KeyValue>({ baseUrl: '', key: '', model: '' })
+  const [value, setValue] = useState<KeyValue>({ key: '' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const providers = status.apiKey?.providers ?? false
   const close = (): void => {
     onOpenChange(false)
-    setValue({ baseUrl: '', key: '', model: '' })
+    setValue({ key: '' })
     setError(null)
     setBusy(false)
   }
@@ -1978,8 +1687,6 @@ function ApiKeyDialog({
       await request('agents.setApiKey', {
         agentId: status.id,
         key: value.key.trim(),
-        ...(providers && value.baseUrl.trim() ? { baseUrl: value.baseUrl.trim() } : {}),
-        ...(providers && value.model.trim() ? { model: value.model.trim() } : {}),
       })
       clearFirstRead(hostId, status.id)
       void readFirstOptions(hostId, status.id, true)

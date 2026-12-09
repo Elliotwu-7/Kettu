@@ -2,6 +2,7 @@
 // 统一路由全部 BotRemoteCall 变体，透传权限范围与归属元数据，对旧版远端主机安全降级，
 // 并借助 TypeScript 穷尽检查防止桌面端与 Daemon 再次出现分支漂移。
 
+import path from 'node:path'
 import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
 import {
   botProjectBasename,
@@ -32,7 +33,6 @@ export type BotDispatchRemoteCall = Extract<BotRemoteCall, { kind: 'dispatch_ses
 export type BotCheckFolderRemoteCall = Extract<BotRemoteCall, { kind: 'check_folder' }>
 export type BotPrepareFleetRepoRemoteCall = Extract<BotRemoteCall, { kind: 'prepare_fleet_repo' }>
 export type BotSyncFleetBranchRemoteCall = Extract<BotRemoteCall, { kind: 'sync_fleet_branch' }>
-export type BotConfigSyncOfferRemoteCall = Extract<BotRemoteCall, { kind: 'config_sync_offer' }>
 
 /**
  * Builds live `BotHostTarget` snapshots for paired remote hosts. `load.workingSessions` uses
@@ -137,6 +137,16 @@ export async function dispatchRemoteBotSession(params: {
   if (call.serviceTier) options.service_tier = call.serviceTier
   const effectiveLevel = ownerTier !== null ? 'full' : grantLevelOfScope(call.scope.level)
   const useWorktree = botWorktreeForLevel(effectiveLevel, { extraFolder: call.extraFolder })
+  const targetPlatform: Platform = host?.platform ?? 'linux'
+  const resolvedRepositories =
+    useWorktree && call.repositories && call.repositories.length > 0
+      ? (() => {
+          const targetPath = targetPlatform === 'win32' ? path.win32 : path.posix
+          return call.repositories.map((repo) =>
+            targetPath.isAbsolute(repo) ? repo : targetPath.resolve(call.projectPath, repo),
+          )
+        })()
+      : undefined
 
   try {
     const created = (await callHost(call.hostId, 'sessions.create', {
@@ -151,11 +161,23 @@ export async function dispatchRemoteBotSession(params: {
       ...(useWorktree && call.context ? { botContext: call.context } : {}),
       ...(call.extraFolder ? { registerProject: false } : {}),
       ...(Object.keys(options).length > 0 ? { options } : {}),
-      ...(useWorktree ? { worktree: { base: call.worktreeBase || 'HEAD' } } : {}),
+      ...(useWorktree
+        ? {
+            worktree: {
+              base: call.worktreeBase || 'HEAD',
+              ...(resolvedRepositories ? { repositories: resolvedRepositories } : {}),
+            },
+          }
+        : {}),
     })) as SessionSummary
     return { ok: true, data: { sessionId: created.id, branch: created.branch } }
   } catch (error) {
-    if (isPortError(error) && error.code === 'invalid_params' && isRestrictedBotScope(call.scope)) {
+    if (
+      isPortError(error) &&
+      error.code === 'invalid_params' &&
+      isRestrictedBotScope(call.scope) &&
+      !/worktree|repositor|工作树|仓库/i.test(error.message)
+    ) {
       return {
         ok: false,
         code: 'failed',
@@ -542,23 +564,6 @@ export async function syncRemoteFleetBranch(params: {
   }
 }
 
-/** Delivers an encrypted, verification-code-protected config sync offer to a paired remote host. */
-export async function sendRemoteConfigSyncOffer(params: {
-  call: BotConfigSyncOfferRemoteCall
-  callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
-}): Promise<BotRemoteAnswer> {
-  const { call, callHost } = params
-  try {
-    const data = await callHost(call.hostId, 'configSync.receiveOffer', {
-      envelope: call.envelope,
-    })
-    return { ok: true, data }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    return { ok: false, code: 'failed', message }
-  }
-}
-
 /** 将 Bot 迁移包发送到目标远端主机的 `bots.moveIn`。 */
 export async function moveRemoteBot(params: {
   call: BotMoveRemoteCall
@@ -658,8 +663,6 @@ export async function handleBotRemoteCall(params: {
         return await prepareRemoteFleetRepo({ call, callHost })
       case 'sync_fleet_branch':
         return await syncRemoteFleetBranch({ call, callHost })
-      case 'config_sync_offer':
-        return await sendRemoteConfigSyncOffer({ call, callHost })
       case 'session_state':
         return await readRemoteBotSessionState({ call, callHost })
       case 'read_work_requests':

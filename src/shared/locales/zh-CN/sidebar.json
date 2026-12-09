@@ -318,8 +318,6 @@
       "room": "窗口空间不足"
     },
     "inSplitView": "在分屏中",
-    "draft": "草稿",
-    "draftTitle": "存在未发送的草稿",
     "deleteBodyWithSub_other": "对话、历史记录及其 {{count}} 个子会话将无法恢复。归档会保留它们。",
     "deleteBodyCount": "这些对话及其历史记录将无法恢复。归档会保留它们。",
     "deleteCountTitle_other": "删除 {{count}} 个会话？",
@@ -369,6 +367,14 @@
     "deleteCount": "删除 {{count}} 个…",
     "moreFor": "{{title}} 的更多操作",
     "deleteKeepsAppCopy": "{{agent}} 自己保留的那份，Kettu 删不掉。",
+    "swarmLabel": "Swarm",
+    "swarmActive": "Swarm · {{count}}",
+    "swarmUntitled": "未命名 Swarm",
+    "swarmTooltip": "{{title}} · {{active}}/{{total}} 活跃 · {{posts}} 条留言",
+    "botBadgeFallback": "Bot",
+    "botWorkTooltip": "由 {{bot}} 执行",
+    "draft": "草稿",
+    "draftTitle": "存在未发送的草稿",
     "aiGenerateTitle": "AI 生成标题",
     "aiGeneratingTitle": "正在用 AI 生成标题…"
   },
@@ -539,7 +545,6 @@
     "interrupted": "已中断",
     "running": "运行中",
     "completed": "刚完成",
-    "continueAll": "全部继续",
     "dismissAll": "全部忽略",
     "continue": "继续执行",
     "continuing": "正在继续…",
@@ -551,9 +556,11 @@
     "backgroundCount_other": "{{count}} 个后台运行",
     "completedCount_other": "{{count}} 个刚完成",
     "separator": " · ",
+    "botLabel": "Bot",
     "emptyTitle": "当前没有活跃会话",
-    "emptyBody": "运行中、已中断、等你处理或刚完成的未读会话会集中显示在这里。",
-    "backToProjects": "回到项目列表"
+    "emptyBody": "运行中、已中断、等你处理或刚完成的未读会话（含项目与 Bot）会集中显示在这里。",
+    "backToProjects": "回到项目列表",
+    "continueAll": "全部继续"
   },
   "hosts": {
     "all": "全部电脑",

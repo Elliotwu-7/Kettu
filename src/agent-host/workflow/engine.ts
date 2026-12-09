@@ -51,12 +51,14 @@ import {
   modeOptionIdFor,
   type TaskPermissionPolicy,
 } from '@shared/permission-modes'
+import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { HostError, invalidParams, notFound } from '../errors'
 import { t } from '../i18n'
+import { pathKey } from '../paths'
 import { SYNTHETIC_MODE_ID } from '../session-updates'
 import type { LogFn, WorktreeRecord } from '../storage'
-import type { TaskGit } from './git'
+import type { MergeResult, TaskGit } from './git'
 import { arrowKey, forwardReach, outcomeOf, stepOf } from './graph'
 import { mergeWorkflowOptions } from './host-agents'
 import type { ResolvedWorkflow, WorkflowLibrary } from './library'
@@ -173,7 +175,7 @@ export interface TaskSessions {
 export interface TaskWorktrees {
   create(
     projectPath: string,
-    request: { base: string; branch?: string; text: string },
+    request: { base: string; branch?: string; repositories?: string[]; text: string },
     first?: Pick<TaskStart, 'agentId' | 'options'>,
   ): Promise<WorktreeRecord>
   /** Removes a worktree that is done with, never one with changes not committed. */
@@ -435,9 +437,68 @@ interface PrecheckedReport {
     items: PrecheckedDeliverable[]
   }
   uncommitted?: {
-    folder: string
+    key: string
     left: string[]
   }
+}
+
+const MAX_UNCOMMITTED_LISTED = 50
+
+type MultiRepoWorktree = WorktreeRecord & {
+  repositories: NonNullable<WorktreeRecord['repositories']>
+}
+
+/** 判断 worktree 记录是否为包含子仓库列表的多仓库任务容器。 */
+function isMultiRepoWorktree(
+  worktree: WorktreeRecord | null | undefined,
+): worktree is MultiRepoWorktree {
+  return Boolean(worktree?.repositories && worktree.repositories.length > 0)
+}
+
+/** 返回 worktree 对应的实际工作目录，与会话层 `workDir` 保持一致。 */
+function worktreeWorkDir(worktree: WorktreeRecord): string {
+  return worktree.cwd ?? worktree.path
+}
+
+/** 生成用于锁外预检一致性核对的 worktree 键（多仓库包含所有子仓库路径）。 */
+function worktreeKey(worktree: WorktreeRecord): string {
+  if (!isMultiRepoWorktree(worktree)) return worktree.path
+  return `${worktree.path}\0${worktree.repositories.map((entry) => entry.path).join('\0')}`
+}
+
+/** 规范化源仓库路径键，兼容 Windows 盘符与 POSIX 路径比对。 */
+function repoKey(value: string): string {
+  const platform: Platform = /^[A-Za-z]:[\\/]/.test(value)
+    ? 'win32'
+    : (process.platform as Platform)
+  return pathKey(value, platform)
+}
+
+/** 计算多仓库容器内子仓库的可读前缀，便于区分未提交或冲突文件所属仓库。 */
+function repoLabel(containerPath: string, repoPath: string): string {
+  if (repoKey(containerPath) === repoKey(repoPath)) return ''
+  const rel = path.relative(containerPath, repoPath).replace(/\\/g, '/')
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel
+  return path.basename(repoPath)
+}
+
+function scopeRepoPath(containerPath: string, repoPath: string, file: string): string {
+  const prefix = repoLabel(containerPath, repoPath)
+  return prefix ? `${prefix}/${file}` : file
+}
+
+/** 列出目标 worktree 与来源 worktree 需要逐仓执行合并的子仓库工作树路径。 */
+function mergeTargetsFor(
+  into: WorktreeRecord,
+  source: WorktreeRecord,
+): { path: string; label: string }[] {
+  if (!isMultiRepoWorktree(into)) return [{ path: into.path, label: '' }]
+  const sourceRepos = isMultiRepoWorktree(source)
+    ? new Set(source.repositories.map((entry) => repoKey(entry.repo)))
+    : null
+  return into.repositories
+    .filter((entry) => sourceRepos === null || sourceRepos.has(repoKey(entry.repo)))
+    .map((entry) => ({ path: entry.path, label: repoLabel(into.path, entry.path) }))
 }
 
 interface ReportMetrics {
@@ -883,7 +944,12 @@ export class TaskEngine implements TaskSessionHooks {
         this.deps.remote?.selfHostName() ?? '',
       )
     const agents = this.deps.agents()
-    const defaultStepAgent = this.deps.defaultStepAgent?.() ?? DEFAULT_WORKFLOW_STEP_AGENT
+    const stepModel = params.stepModel ? structuredClone(params.stepModel) : null
+    const ignorePlanLimits = params.ignorePlanLimits === true
+    const defaultStepAgent: WorkflowDefaultStepAgent =
+      stepModel?.mode === 'auto'
+        ? { mode: 'auto' }
+        : (this.deps.defaultStepAgent?.() ?? DEFAULT_WORKFLOW_STEP_AGENT)
     let origin: StepPick | null = null
     if (from) {
       const sourceAgentId =
@@ -928,8 +994,12 @@ export class TaskEngine implements TaskSessionHooks {
     const firstPinned = Boolean(params.pins?.[first.id] || workflowPins[first.id])
     const firstExplicit = firstPinned || first.role !== undefined
     const firstDefault =
-      first.by === 'agent' && !firstIsRemote && !firstExplicit
-        ? this.resolveDefaultStepPickFor(defaultStepAgent, origin, Boolean(from), agents)
+      first.by === 'agent' && !firstIsRemote && !firstPinned
+        ? stepModel?.mode === 'locked'
+          ? this.resolveLockedStepPick(stepModel.pick, agents)
+          : !firstExplicit
+            ? this.resolveDefaultStepPickFor(defaultStepAgent, origin, Boolean(from), agents)
+            : null
         : null
 
     let effectiveAgentId = firstDefault ? firstDefault.by.agentId : params.agentId
@@ -943,11 +1013,13 @@ export class TaskEngine implements TaskSessionHooks {
           first,
           now,
         )?.kind === 'unusable'
-      // Auto-pick from the allowed pool when requested, or when a host default strategy falls back
-      // to Auto and the caller's agent cannot run workflow steps.
+      // Auto-pick from the allowed pool when requested, or when a host/task default strategy
+      // falls back to Auto and the caller's agent cannot run workflow steps.
       if (
         params.autoAgent ||
-        (!firstExplicit && defaultStepAgent.mode !== 'auto' && currentUnusable)
+        (!firstExplicit &&
+          (defaultStepAgent.mode !== 'auto' || stepModel?.mode === 'auto') &&
+          currentUnusable)
       ) {
         const pool = agents.filter(
           (a) =>
@@ -955,7 +1027,9 @@ export class TaskEngine implements TaskSessionHooks {
             !a.missing &&
             STEP_HARNESSES.has(a.harness) &&
             this.deps.library.autoPick(a.id, a.apiKey).allowed &&
-            blockedFor(a, { agentId: a.id, model: null, effort: null }, first, now) === null,
+            blockedFor(a, { agentId: a.id, model: null, effort: null }, first, now, {
+              ignorePlanLimits,
+            }) === null,
         )
         const preferred = pool.find((a) => !a.apiKey) ?? pool[0]
         if (preferred) effectiveAgentId = preferred.id
@@ -1047,6 +1121,8 @@ export class TaskEngine implements TaskSessionHooks {
       first: { agentId: effectiveAgentId, options: { ...startOptions } },
       origin,
       ...(permission ? { permission } : {}),
+      ...(stepModel ? { stepModel } : {}),
+      ...(ignorePlanLimits ? { ignorePlanLimits: true } : {}),
       pins: structuredClone(params.pins ?? {}),
       status: 'running',
       end: null,
@@ -1208,6 +1284,7 @@ export class TaskEngine implements TaskSessionHooks {
     )
     if (!same) return base
     const now = this.now()
+    const ignorePlanLimits = task.ignorePlanLimits === true
     const inherited = this.inheritedPick(task)
     const candidates = agents.filter(
       (agent) => !agent.disabled && !agent.missing && STEP_HARNESSES.has(agent.harness),
@@ -1223,7 +1300,7 @@ export class TaskEngine implements TaskSessionHooks {
       const collides = reviewedDone.some(
         (done) => done.agentId === pick.agentId && done.model === pick.model,
       )
-      if (!collides && blockedFor(candidate, pick, step, now) === null) {
+      if (!collides && blockedFor(candidate, pick, step, now, { ignorePlanLimits }) === null) {
         return {
           by: pick,
           pickedBy: base.pickedBy,
@@ -1238,7 +1315,7 @@ export class TaskEngine implements TaskSessionHooks {
         const collides = reviewedDone.some(
           (done) => done.agentId === pick.agentId && done.model === pick.model,
         )
-        if (!collides && blockedFor(candidate, pick, step, now) === null) {
+        if (!collides && blockedFor(candidate, pick, step, now, { ignorePlanLimits }) === null) {
           return {
             by: pick,
             pickedBy: base.pickedBy,
@@ -1254,6 +1331,39 @@ export class TaskEngine implements TaskSessionHooks {
     }
   }
 
+  /**
+   * 按任务级显式锁定策略解析步骤执行规格：
+   * - 原样保留锁定的 Agent 与模型（含自定义/中转模型 ID）；
+   * - 对已知目录模型按目标支持的思考层级做兼容映射；自定义模型或未加载目录时原样透传 effort。
+   */
+  private resolveLockedStepPick(pick: StepPick, agents: readonly WorkflowAgent[]): HeldPick {
+    const agent = agents.find((a) => a.id === pick.agentId)
+    const model = pick.model
+    const listed =
+      agent !== undefined &&
+      model !== null &&
+      agent.models !== null &&
+      agent.models.some((m) => m.value === model && !m.custom)
+    let effort = pick.effort
+    if (effort !== null && agent && (listed || model === null)) {
+      const offered = effortsOf(agent, model)
+      if (offered !== null) {
+        effort = offered.length > 0 ? carriedEffort(offered, effort) : null
+      }
+    }
+    return {
+      by: {
+        agentId: pick.agentId,
+        model,
+        effort,
+        ...(pick.host !== undefined ? { host: pick.host } : {}),
+        ...(pick.project !== undefined ? { project: pick.project } : {}),
+      },
+      pickedBy: { kind: 'default_pinned' },
+      reason: null,
+    }
+  }
+
   private resolveDefaultStepPick(
     task: TaskRecord,
     step: WorkflowStep,
@@ -1261,6 +1371,12 @@ export class TaskEngine implements TaskSessionHooks {
     agents: readonly WorkflowAgent[],
   ): HeldPick | null {
     if (step.by !== 'agent' || this.isRemoteStep(task, step)) return null
+    if (task.stepModel?.mode === 'locked') {
+      // 任务级全流程锁定优先于宿主默认策略、步骤角色与交叉审查自动换模，仅单步显式 Pin 可覆盖。
+      if (task.pins[step.id] || workflowPins[step.id]) return null
+      return this.resolveLockedStepPick(task.stepModel.pick, agents)
+    }
+    if (task.stepModel?.mode === 'auto') return null
     if (this.isExplicitStep(task, step, workflowPins)) return null
     const setting = this.deps.defaultStepAgent?.() ?? DEFAULT_WORKFLOW_STEP_AGENT
     const origin = task.origin !== undefined ? task.origin : this.inheritedPick(task)
@@ -1399,16 +1515,21 @@ export class TaskEngine implements TaskSessionHooks {
     ]
     const buildPick = (agent: WorkflowAgent): StepPick =>
       resolveStepPick({ agentId: agent.id, model: null, effort: null }, inherited, agent)
+    const ignorePlanLimits = task.ignorePlanLimits === true
     const usable = preferOrder
       .map((agent) => ({ agent, pick: buildPick(agent) }))
-      .filter(({ agent, pick }) => blockedFor(agent, pick, step, now) === null)
+      .filter(
+        ({ agent, pick }) => blockedFor(agent, pick, step, now, { ignorePlanLimits }) === null,
+      )
     const distinct = usable.find(
       ({ pick }) =>
         !reviewedDone.some((done) => done.agentId === pick.agentId && done.model === pick.model),
     )
     const chosen = distinct ?? usable[0]
     if (!chosen) {
-      const firstBlocked = blockedFor(preferOrder[0], buildPick(preferOrder[0]!), step, now)
+      const firstBlocked = blockedFor(preferOrder[0], buildPick(preferOrder[0]!), step, now, {
+        ignorePlanLimits,
+      })
       return { blocked: firstBlocked ?? { kind: 'no_agent' } }
     }
     const pickedBy: PickedBy = prev.by
@@ -1567,6 +1688,9 @@ export class TaskEngine implements TaskSessionHooks {
           explicitPick = held.by
           pickedBy = { ...held.pickedBy }
           reason = held.reason
+        } else if (task.stepModel?.mode === 'locked') {
+          explicitPick = task.stepModel.pick
+          pickedBy = { kind: 'default_pinned' }
         } else {
           const prevDone = task.rounds.findLast((r) => r.state === 'done' && r.by !== null)
           pickedBy =
@@ -1625,6 +1749,7 @@ export class TaskEngine implements TaskSessionHooks {
         who.by,
         step,
         now,
+        { ignorePlanLimits: task.ignorePlanLimits === true },
       )
       if (blocked) {
         waiting.blocked = blocked
@@ -1735,7 +1860,7 @@ export class TaskEngine implements TaskSessionHooks {
       if (!merged) return
       const lane = task.lanes.find((l) => l.id === round.lane)!
       const where = {
-        folder: lane.worktree?.path ?? task.projectPath,
+        folder: lane.worktree ? worktreeWorkDir(lane.worktree) : task.projectPath,
         branch: lane.worktree?.branch ?? null,
       }
       // Before the prompt goes, so what the agent writes counts as this round's.
@@ -1911,6 +2036,85 @@ export class TaskEngine implements TaskSessionHooks {
     })
   }
 
+  /** 分叉出并行 lane 时计算起点基线：多仓库逐仓校验 HEAD 后采用共享分支名，单仓库保留原 OID 语义。 */
+  private async laneBaseForSplit(worktree: WorktreeRecord): Promise<string | null> {
+    if (!isMultiRepoWorktree(worktree)) {
+      return this.deps.git.head(worktree.path)
+    }
+    const branch = worktree.branch.trim()
+    if (!branch) return null
+    for (const entry of worktree.repositories) {
+      const head = await this.deps.git.head(entry.path)
+      if (!head) return null
+    }
+    return branch
+  }
+
+  /** 聚合检查 worktree 下所有真实 Git 仓库的未提交改动（单仓库原样返回，多仓库带子仓前缀）。 */
+  private async worktreeUncommitted(worktree: WorktreeRecord): Promise<string[]> {
+    if (!isMultiRepoWorktree(worktree)) {
+      return this.deps.git.uncommitted(worktree.path).catch(() => [] as string[])
+    }
+    const left: string[] = []
+    for (const entry of worktree.repositories) {
+      const files = await this.deps.git.uncommitted(entry.path).catch(() => [] as string[])
+      for (const file of files) {
+        left.push(scopeRepoPath(worktree.path, entry.path, file))
+        if (left.length >= MAX_UNCOMMITTED_LISTED) return left
+      }
+    }
+    return left
+  }
+
+  /** 检查 worktree 下所有真实 Git 仓库是否处于未提交合并态，并汇总全部冲突路径。 */
+  private async worktreeMergeState(
+    worktree: WorktreeRecord,
+  ): Promise<{ merging: boolean; conflicts: string[] }> {
+    if (!isMultiRepoWorktree(worktree)) {
+      const merging = await this.deps.git.merging(worktree.path)
+      const conflicts = merging ? await this.deps.git.conflicts(worktree.path) : []
+      return { merging, conflicts }
+    }
+    let merging = false
+    const conflicts: string[] = []
+    for (const entry of worktree.repositories) {
+      if (!(await this.deps.git.merging(entry.path))) continue
+      merging = true
+      const found = await this.deps.git.conflicts(entry.path)
+      for (const file of found) {
+        conflicts.push(scopeRepoPath(worktree.path, entry.path, file))
+      }
+    }
+    return { merging, conflicts }
+  }
+
+  /** 将来源 lane 的共享分支按仓库逐一合入目标 worktree；中途遇冲突时标记是否尚余未处理子仓。 */
+  private async mergeWorktreeBranch(
+    into: WorktreeRecord,
+    source: WorktreeRecord,
+    message: string,
+  ): Promise<MergeResult & { remaining: boolean }> {
+    const targets = mergeTargetsFor(into, source)
+    const branch = source.branch
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i]!
+      if (await this.deps.git.contains(target.path, branch)) continue
+      const result = await this.deps.git.merge(target.path, branch, message)
+      if (!result.merged) {
+        const prefix = target.label
+        return {
+          merged: false,
+          conflicts: prefix
+            ? result.conflicts.map((file) => `${prefix}/${file}`)
+            : result.conflicts,
+          error: result.error !== null && prefix ? `${prefix}: ${result.error}` : result.error,
+          remaining: i < targets.length - 1,
+        }
+      }
+    }
+    return { merged: true, conflicts: [], error: null, remaining: false }
+  }
+
   /** Makes a parallel branch's worktree when its first step starts; true when it is new. */
   private async prepareLane(task: TaskRecord, round: RoundRecord): Promise<boolean> {
     if (round.hostId) return false
@@ -1920,13 +2124,32 @@ export class TaskEngine implements TaskSessionHooks {
       return !task.rounds.some((r) => r !== round && r.startedAt !== null)
     if (lane.worktree || !main.worktree || !this.deps.worktrees) return false
     const parent = task.lanes.find((l) => l.id === lane.parent) ?? main
+    const n = task.lanes.filter((l) => l.id.startsWith(`${round.stepId}~`)).length
+    const branch = `${main.worktree.branch}-${round.stepId}${n > 1 ? `-${n}` : ''}`
+    const text = `${task.title} ${round.stepId}`
+    if (isMultiRepoWorktree(parent.worktree)) {
+      // 多仓库任务容器外层本身不是 Git 仓库：逐一核验各子仓库 HEAD，并以父 lane 共享分支名及仓库列表派生并行容器。
+      for (const entry of parent.worktree.repositories) {
+        const head = await this.deps.git.head(entry.path)
+        if (!head) throw new Error(t('tasks.noCommit'))
+      }
+      const base = parent.worktree.branch.trim()
+      if (!base) throw new Error(t('tasks.noCommit'))
+      lane.worktree = await this.deps.worktrees.create(task.projectPath, {
+        base,
+        branch,
+        repositories: parent.worktree.repositories.map((entry) => entry.repo),
+        text,
+      })
+      this.save(task)
+      return true
+    }
     const base = lane.base ?? (await this.deps.git.head(parent.worktree?.path ?? task.projectPath))
     if (!base) throw new Error(t('tasks.noCommit'))
-    const n = task.lanes.filter((l) => l.id.startsWith(`${round.stepId}~`)).length
     lane.worktree = await this.deps.worktrees.create(task.projectPath, {
       base,
-      branch: `${main.worktree.branch}-${round.stepId}${n > 1 ? `-${n}` : ''}`,
-      text: `${task.title} ${round.stepId}`,
+      branch,
+      text,
     })
     this.save(task)
     return true
@@ -1936,21 +2159,21 @@ export class TaskEngine implements TaskSessionHooks {
   private async mergeArrivals(task: TaskRecord, round: RoundRecord): Promise<boolean> {
     if (!round.merge || round.merge.lanes.length === 0) return true
     const into = task.lanes.find((l) => l.id === round.lane)
-    const folder = into?.worktree?.path ?? task.projectPath
     if (!into?.worktree) {
       round.merge = null
       return true
     }
+    round.merge.conflicts = []
+    round.merge.error = null
     for (const laneId of [...round.merge.lanes]) {
       const lane = task.lanes.find((l) => l.id === laneId)
-      const branch = lane?.worktree?.branch
-      if (!lane || !branch) {
+      const source = lane?.worktree
+      const branch = source?.branch
+      if (!lane || !source || !branch) {
         round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
         continue
       }
-      const result = (await this.deps.git.contains(folder, branch))
-        ? { merged: true, conflicts: [], error: null }
-        : await this.deps.git.merge(folder, branch, `Merge ${branch}`)
+      const result = await this.mergeWorktreeBranch(into.worktree, source, `Merge ${branch}`)
       if (result.merged) {
         lane.state = 'merged'
         round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
@@ -1965,8 +2188,11 @@ export class TaskEngine implements TaskSessionHooks {
         this.pump()
         return false
       }
-      round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
-      lane.state = 'merged'
+      // 多仓库若尚余后续子仓未合入该 lane，保留 laneId 待当前冲突解决提交后继续合入剩余子仓。
+      if (!result.remaining) {
+        round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
+        lane.state = 'merged'
+      }
       break
     }
     this.save(task)
@@ -2143,7 +2369,7 @@ export class TaskEngine implements TaskSessionHooks {
       const lane = found.task.lanes.find((l) => l.id === found.round.lane)
       return {
         projectPath: found.task.projectPath,
-        baseFolder: lane?.worktree?.path ?? found.task.projectPath,
+        baseFolder: lane?.worktree ? worktreeWorkDir(lane.worktree) : found.task.projectPath,
         step,
       }
     })
@@ -3225,8 +3451,8 @@ export class TaskEngine implements TaskSessionHooks {
 
         const snapStep = stepOf(snapTask.workflow, snapRound.stepId)!
         const snapLane = snapTask.lanes.find((l) => l.id === snapRound.lane)
-        const snapFolder = snapLane?.worktree?.path ?? null
-        const snapBaseFolder = snapFolder ?? snapTask.projectPath
+        const snapWorktree = snapLane?.worktree ?? null
+        const snapBaseFolder = snapWorktree ? worktreeWorkDir(snapWorktree) : snapTask.projectPath
         const snapSince = snapRound.startedAt ?? snapRound.queuedAt
         const snapOutcome =
           input.outcome === null
@@ -3268,15 +3494,15 @@ export class TaskEngine implements TaskSessionHooks {
             prechecked.deliverables = { baseFolder: snapBaseFolder, items }
           }
 
-          if (snapFolder && !snapRound.merge && (snapRound.lane !== MAIN || snapSplits)) {
+          if (snapWorktree && !snapRound.merge && (snapRound.lane !== MAIN || snapSplits)) {
             deadline.throwIfAborted('verify_deliverables')
             const gitStart = Date.now()
             const left = await deadline.race(
-              this.deps.git.uncommitted(snapFolder).catch(() => [] as string[]),
+              this.worktreeUncommitted(snapWorktree),
               'verify_deliverables',
             )
             metrics.gitVerifyMs += Date.now() - gitStart
-            prechecked.uncommitted = { folder: snapFolder, left }
+            prechecked.uncommitted = { key: worktreeKey(snapWorktree), left }
           }
         }
 
@@ -3309,8 +3535,10 @@ export class TaskEngine implements TaskSessionHooks {
           if (!stillAskingBlocks) {
             const latestSince = round.startedAt ?? round.queuedAt
             const latestLane = task.lanes.find((l) => l.id === round.lane)
-            const latestFolder = latestLane?.worktree?.path ?? null
-            const latestBaseFolder = latestFolder ?? task.projectPath
+            const latestWorktree = latestLane?.worktree ?? null
+            const latestBaseFolder = latestWorktree
+              ? worktreeWorkDir(latestWorktree)
+              : task.projectPath
             const latestOutcome =
               input.outcome === null
                 ? step.outcomes.length === 1
@@ -3328,10 +3556,11 @@ export class TaskEngine implements TaskSessionHooks {
               fileCount > 0 &&
               (!prechecked.deliverables || prechecked.deliverables.baseFolder !== latestBaseFolder)
             const uncommittedStale =
-              latestFolder !== null &&
+              latestWorktree !== null &&
               !round.merge &&
               (round.lane !== MAIN || latestSplits) &&
-              (!prechecked.uncommitted || prechecked.uncommitted.folder !== latestFolder)
+              (!prechecked.uncommitted ||
+                prechecked.uncommitted.key !== worktreeKey(latestWorktree))
             if (docStale || filesStale || uncommittedStale) {
               metrics.commitMs += Date.now() - commitStart
               return { kind: 'reverify' }
@@ -3494,11 +3723,11 @@ export class TaskEngine implements TaskSessionHooks {
       }
     }
     const lane = task.lanes.find((l) => l.id === round.lane)
-    const folder = mode.remote ? null : (lane?.worktree?.path ?? null)
+    const worktree = mode.remote ? null : (lane?.worktree ?? null)
     const deliverables: StepDeliverable[] = []
     if (input.deliverables && input.deliverables.length > 0) {
       const missing: string[] = []
-      const baseFolder = folder ?? task.projectPath
+      const baseFolder = worktree ? worktreeWorkDir(worktree) : task.projectPath
       const preFiles = mode.prechecked?.deliverables
       if (!mode.remote && preFiles && preFiles.baseFolder === baseFolder) {
         for (const checked of preFiles.items) {
@@ -3535,16 +3764,11 @@ export class TaskEngine implements TaskSessionHooks {
         `These files you hand over are not there: ${missing.join(', ')}. Pass paths that exist, absolute or from your folder.`,
       )
     }
-    const hadMerge = Boolean(folder && round.merge)
-    if (folder && round.merge) {
-      const merging = await (deadline
-        ? deadline.race(this.deps.git.merging(folder), 'commit')
-        : this.deps.git.merging(folder))
-      const conflicts = merging
-        ? await (deadline
-            ? deadline.race(this.deps.git.conflicts(folder), 'commit')
-            : this.deps.git.conflicts(folder))
-        : []
+    const hadMerge = Boolean(worktree && round.merge)
+    if (worktree && round.merge) {
+      const { merging, conflicts } = await (deadline
+        ? deadline.race(this.worktreeMergeState(worktree), 'commit')
+        : this.worktreeMergeState(worktree))
       if (merging || conflicts.length > 0) {
         line(
           'merged',
@@ -3568,17 +3792,15 @@ export class TaskEngine implements TaskSessionHooks {
       } else line('merged', true)
     }
     const splits = (outcome?.to.length ?? 0) > 1
-    if (folder && (round.lane !== MAIN || splits)) {
+    if (worktree && (round.lane !== MAIN || splits)) {
       const preUncommitted = mode.prechecked?.uncommitted
+      const currentKey = worktreeKey(worktree)
       const left =
-        !hadMerge && preUncommitted && preUncommitted.folder === folder
+        !hadMerge && preUncommitted && preUncommitted.key === currentKey
           ? preUncommitted.left
           : await (deadline
-              ? deadline.race(
-                  this.deps.git.uncommitted(folder).catch(() => [] as string[]),
-                  'commit',
-                )
-              : this.deps.git.uncommitted(folder).catch(() => [] as string[]))
+              ? deadline.race(this.worktreeUncommitted(worktree), 'commit')
+              : this.worktreeUncommitted(worktree))
       line(
         'committed',
         left.length === 0,
@@ -3829,7 +4051,7 @@ export class TaskEngine implements TaskSessionHooks {
       next = { kind: 'start', steps: [target] }
     } else if (outcome.to.length > 1) {
       const parent = task.lanes.find((l) => l.id === round.lane)!
-      const base = parent.worktree ? await this.deps.git.head(parent.worktree.path) : null
+      const base = parent.worktree ? await this.laneBaseForSplit(parent.worktree) : null
       for (const target of outcome.to) {
         const id = `${target}~${task.lanes.length}`
         task.lanes.push({
@@ -3931,9 +4153,9 @@ export class TaskEngine implements TaskSessionHooks {
     const main = task.lanes.find((l) => l.id === MAIN)!
     const lane = task.lanes.find((l) => l.id === round.lane)
     if (end === 'done' && lane && lane.id !== MAIN && lane.worktree && main.worktree) {
-      const result = await this.deps.git.merge(
-        main.worktree.path,
-        lane.worktree.branch,
+      const result = await this.mergeWorktreeBranch(
+        main.worktree,
+        lane.worktree,
         `Merge ${lane.worktree.branch}`,
       )
       if (!result.merged) {
@@ -4453,6 +4675,63 @@ export class TaskEngine implements TaskSessionHooks {
   /** 一键逃生门：退回次数达到上限时追加 +1 轮上限并继续推进。 */
   extendSendBackLimit(taskId: string, stepId: string): Promise<TaskView> {
     return this.retry(taskId, stepId, null)
+  }
+
+  /**
+   * 为本次工作流标记跳过本地套餐限额预检，并立即解除当前所有受限额阻塞的等待步骤与限额暂停轮次，
+   * 方便账号有额外积分/余额的用户在启动等待态与步骤继续等待态直接放行执行。
+   */
+  ignorePlanLimits(
+    taskId: string,
+    stepId: string | null = null,
+    note: string | null = null,
+  ): Promise<TaskView> {
+    return this.locked(() => {
+      const task = this.task(taskId)
+      if (task.status !== 'running') throw new HostError('conflict', t('tasks.ended'))
+      if (stepId !== null && !stepOf(task.workflow, stepId)) {
+        throw notFound(t('tasks.notFound'))
+      }
+      const text = note?.trim() || null
+      task.ignorePlanLimits = true
+
+      // 唤醒当前任务中所有因套餐限额暂停的活跃轮次（附带说明仅传递给触发该操作的步骤）。
+      for (const round of task.rounds) {
+        if (!WORKING.has(round.state) || !round.limited) continue
+        const stepNote = stepId === null || round.stepId === stepId ? text : null
+        round.limited = null
+        if (stepNote) round.retryNote = stepNote
+        this.pausedByQuestion.delete(round.id)
+        this.resumedFromStuck.delete(round.id)
+        const message = [
+          stepNote,
+          round.structuredReport
+            ? structuredCarryOnPrompt()
+            : carryOnPrompt(round.state === 'picking'),
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+        if (round.sessionId) {
+          if (round.hostId) void this.sendRemoteMessage(round.hostId, round.sessionId, message)
+          else void this.message(round.sessionId, message)
+        }
+      }
+
+      // 解除当前任务中所有因本地套餐预检阻塞的等待步骤（启动等待态与后续步骤等待态）。
+      for (const waiting of task.waiting) {
+        if (waiting.blocked?.kind !== 'limit') continue
+        waiting.blocked = null
+        if (text && (stepId === null || waiting.stepId === stepId)) {
+          waiting.retryNote = text
+        }
+      }
+
+      this.advance(task)
+      this.save(task)
+      this.syncRemoteEvents()
+      this.pump()
+      return this.view(task)
+    })
   }
 
   update(

@@ -11,17 +11,25 @@ import {
 import {
   appliesCustomProxyToBrowser,
   APP_ICONS,
+  checkCustomProxyUrl,
   CODE_SIZES,
   CONVERSATION_WIDTHS,
+  DEFAULT_INBOX_MIN_FREE_BYTES,
+  DEFAULT_REMOTE_INBOX_SETTINGS,
   DEFAULT_SETTINGS,
+  hasUnsupportedSocksProxyCredentials,
+  INBOX_MIN_FREE_BYTES_MAX,
+  stepZoom,
   TOKEN_UNITS,
 } from '@shared/settings'
 import { CATALOG } from '@shared/settings-catalog'
 import { SettingsStore } from './settings'
 import {
+  changedSections,
   effectiveDirect,
   hostSettings,
   mergeSettings,
+  parseSettingsFile,
   reachesHost,
   terminalSettings,
   validateSettingsPatch,
@@ -1399,6 +1407,133 @@ describe('the pages the sidebar lists', () => {
   })
 })
 
+describe('the title bar toolbar', () => {
+  const DEFAULT_LEFT = ['pin']
+  const DEFAULT_RIGHT = [
+    'search',
+    'activity',
+    'new-session',
+    'overview',
+    'all-history',
+    'terminal',
+    'settings',
+  ]
+  const DEFAULT_HIDDEN = ['new-session', 'overview', 'all-history', 'terminal', 'settings']
+
+  it('uses the default sides and hidden items until customized', async () => {
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    expect(appearance.toolbarLeft).toEqual(DEFAULT_LEFT)
+    expect(appearance.toolbarRight).toEqual(DEFAULT_RIGHT)
+    expect(appearance.toolbarHidden).toEqual(DEFAULT_HIDDEN)
+  })
+
+  it('keeps stored sides and hidden entries including history on load', async () => {
+    const left = ['pin', 'search']
+    const right = ['activity', 'new-session', 'overview', 'all-history', 'terminal', 'settings']
+    const hidden = ['history', 'overview', 'all-history', 'terminal', 'settings']
+    await save({
+      version: 1,
+      appearance: { toolbarLeft: left, toolbarRight: right, toolbarHidden: hidden },
+    })
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    expect(appearance.toolbarLeft).toEqual(left)
+    expect(appearance.toolbarRight).toEqual(right)
+    expect(appearance.toolbarHidden).toEqual(hidden)
+  })
+
+  it('normalizes unknown, duplicate and missing catalog items on load', async () => {
+    await save({
+      version: 1,
+      appearance: {
+        toolbarLeft: ['pin', 'later-button', 'pin'],
+        toolbarRight: ['pin', 'search', 'activity', 7],
+        toolbarHidden: ['history', 'later-button', 'history'],
+      },
+    })
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    expect(appearance.toolbarLeft).toEqual(['pin'])
+    expect(appearance.toolbarRight).toEqual([
+      'search',
+      'activity',
+      'new-session',
+      'overview',
+      'all-history',
+      'terminal',
+      'settings',
+    ])
+    expect(appearance.toolbarHidden).toEqual([
+      'history',
+      'new-session',
+      'overview',
+      'all-history',
+      'terminal',
+      'settings',
+    ])
+  })
+
+  it('falls back to defaults for non-array toolbar fields on load', async () => {
+    for (const bad of ['pin', { pin: true }, null, 3]) {
+      await save({
+        version: 1,
+        appearance: { toolbarLeft: bad, toolbarRight: bad, toolbarHidden: bad },
+      })
+      const { appearance } = (await SettingsStore.load(dir)).get()
+      expect(appearance.toolbarLeft).toEqual(DEFAULT_LEFT)
+      expect(appearance.toolbarRight).toEqual(DEFAULT_RIGHT)
+      expect(appearance.toolbarHidden).toEqual(DEFAULT_HIDDEN)
+    }
+  })
+
+  it('accepts valid toolbar patches and rejects incomplete or invalid ones', () => {
+    const left = ['pin', 'search']
+    const right = ['activity', 'new-session', 'overview', 'all-history', 'terminal', 'settings']
+    expect(
+      validateSettingsPatch({
+        appearance: { toolbarLeft: left, toolbarRight: right, toolbarHidden: ['history'] },
+      }),
+    ).toEqual({
+      appearance: { toolbarLeft: left, toolbarRight: right, toolbarHidden: ['history'] },
+    })
+    expect(validateSettingsPatch({ appearance: { toolbarHidden: [] } })).toEqual({
+      appearance: { toolbarHidden: [] },
+    })
+
+    // Updating only one side, omitting items, duplicating across sides or naming unknown ids fails.
+    expect(() => validateSettingsPatch({ appearance: { toolbarLeft: left } })).toThrow()
+    expect(() => validateSettingsPatch({ appearance: { toolbarRight: right } })).toThrow()
+    expect(() =>
+      validateSettingsPatch({
+        appearance: { toolbarLeft: ['pin', 'search'], toolbarRight: ['search', 'activity'] },
+      }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({
+        appearance: { toolbarLeft: ['pin'], toolbarRight: ['search', 'activity'] },
+      }),
+    ).toThrow()
+    expect(() => validateSettingsPatch({ appearance: { toolbarHidden: ['toggle'] } })).toThrow()
+    expect(() =>
+      validateSettingsPatch({ appearance: { toolbarHidden: ['history', 'history'] } }),
+    ).toThrow()
+  })
+
+  it('exposes toolbar-pin only on macOS desktop in the settings catalog', () => {
+    const ctx = {
+      desktop: true,
+      cloud: true,
+      agents: [],
+      harnesses: [],
+      modes: {},
+      plugins: [],
+    }
+    const pinEntry = CATALOG['appearance.toolbar-pin']
+    expect(pinEntry.on?.({ ...ctx, platform: 'darwin' }, null)).toBe(true)
+    expect(pinEntry.on?.({ ...ctx, platform: 'win32' }, null)).toBe(false)
+    expect(pinEntry.on?.({ ...ctx, platform: 'linux' }, null)).toBe(false)
+    expect(pinEntry.on?.({ ...ctx, desktop: false, platform: 'darwin' }, null)).toBe(false)
+  })
+})
+
 describe('the relay a host uses', () => {
   const own = { url: 'https://relay.example.com', pin: null }
 
@@ -2265,6 +2400,12 @@ describe('host remote read-only vs writable setting split', () => {
       ownRelay: { url: 'https://relay.example.com', pin: null },
       discoverable: false,
       preventSleep: 'ac',
+      allowUserForwards: true,
+      inbox: {
+        dir: join(dir, 'drop'),
+        requireConfirm: true,
+        minFreeBytes: 1024 * 1024 * 1024,
+      },
     }
 
     const part = hostSettingsPart(file)
@@ -2284,6 +2425,12 @@ describe('host remote read-only vs writable setting split', () => {
       ownRelay: { url: 'https://relay.example.com', pin: null },
       discoverable: false,
       preventSleep: 'ac',
+      allowUserForwards: true,
+      inbox: {
+        dir: join(dir, 'drop'),
+        requireConfirm: true,
+        minFreeBytes: 1024 * 1024 * 1024,
+      },
     })
     expect('relayPreference' in part.remote).toBe(false)
     expect('autoUpdateSshDaemons' in part.remote).toBe(false)
@@ -2768,6 +2915,58 @@ describe('proxy.applyToBrowser setting (#3546)', () => {
       ).toThrow()
     }
   })
+
+  it('拦截新保存的带用户名密码 SOCKS 代理并兼容读取历史磁盘配置 (#4587)', async () => {
+    for (const badSocks of [
+      'socks5://user:pass@127.0.0.1:1080',
+      'socks://user:pass@proxy.example.com:1080',
+      'socks5://user@127.0.0.1:1080',
+      'socks5://:pass@127.0.0.1:1080',
+      'socks5h://user:pass@127.0.0.1:1080',
+      'socks4://user@127.0.0.1:1080',
+    ]) {
+      expect(checkCustomProxyUrl(badSocks)).toBe('socks-credentials')
+      expect(
+        hasUnsupportedSocksProxyCredentials({ mode: 'custom', url: badSocks, noProxy: '' }),
+      ).toBe(true)
+      expect(() =>
+        validateSettingsPatch({
+          proxy: { mode: 'custom', url: badSocks, noProxy: '' },
+        }),
+      ).toThrow(/SOCKS credentials/i)
+    }
+
+    // 无账密 SOCKS 与带账密 HTTP/HTTPS 代理仍允许保存
+    for (const okUrl of [
+      'socks5://127.0.0.1:1080',
+      'socks://127.0.0.1:1080',
+      'http://user:pass@127.0.0.1:7890',
+      'https://user:pass@proxy.example.com:8443',
+    ]) {
+      expect(checkCustomProxyUrl(okUrl)).toBeNull()
+      expect(
+        validateSettingsPatch({ proxy: { mode: 'custom', url: okUrl, noProxy: '' } }).proxy,
+      ).toEqual({ mode: 'custom', url: okUrl, noProxy: '' })
+    }
+    expect(checkCustomProxyUrl('not-a-url')).toBe('invalid')
+
+    // 历史已写入磁盘的带账密 SOCKS5 代理可安全读入供界面醒目告警，且支持切回 environment 恢复
+    await save({
+      version: 1,
+      proxy: { mode: 'custom', url: 'socks5://user:pass@127.0.0.1:1080', noProxy: '' },
+    })
+    const loaded = await SettingsStore.load(dir)
+    expect(loaded.get().proxy).toEqual({
+      mode: 'custom',
+      url: 'socks5://user:pass@127.0.0.1:1080',
+      noProxy: '',
+    })
+    expect(hasUnsupportedSocksProxyCredentials(loaded.get().proxy)).toBe(true)
+
+    loaded.update(validateSettingsPatch({ proxy: { mode: 'environment' } }))
+    await loaded.flush()
+    expect((await SettingsStore.load(dir)).get().proxy).toEqual({ mode: 'environment' })
+  })
 })
 
 describe('usage.tokenUnit setting (#3482)', () => {
@@ -3228,5 +3427,249 @@ describe('Kettu 内置 MCP 能力组与单工具裁剪配置校验与合并', ()
     expect(() => validateSettingsPatch({ startedSessions: { daily: 20 } as never })).toThrow(
       /Unknown setting "startedSessions\.daily"/,
     )
+  })
+})
+
+describe('受控回环端口转发与主机文件收件箱设置 (remote.allowUserForwards / remote.inbox)', () => {
+  it('默认关闭 allowUserForwards 并提供安全的收件箱默认值，向下兼容缺失字段的旧配置文件', async () => {
+    expect(DEFAULT_SETTINGS.remote.allowUserForwards).toBe(false)
+    expect(DEFAULT_SETTINGS.remote.inbox).toEqual({
+      dir: null,
+      requireConfirm: false,
+      minFreeBytes: 512 * 1024 * 1024,
+    })
+    expect(DEFAULT_INBOX_MIN_FREE_BYTES).toBe(512 * 1024 * 1024)
+
+    const fresh = (await SettingsStore.load(dir)).get().remote
+    expect(fresh.allowUserForwards).toBe(false)
+    expect(fresh.inbox).toEqual(DEFAULT_REMOTE_INBOX_SETTINGS)
+
+    // 模拟缺少新字段的旧版 settings.json，应无报错兼容加载并补齐默认值
+    await save({
+      version: 1,
+      remote: { enabled: true, name: 'Legacy Host' },
+    })
+    const legacy = (await SettingsStore.load(dir)).get().remote
+    expect(legacy.name).toBe('Legacy Host')
+    expect(legacy.allowUserForwards).toBe(false)
+    expect(legacy.inbox).toEqual(DEFAULT_REMOTE_INBOX_SETTINGS)
+  })
+
+  it('校验、合并与持久化合法的 allowUserForwards 与 inbox 更新，并支持局部合并', async () => {
+    const customDir = join(dir, 'custom-drop')
+    const patch = validateSettingsPatch({
+      remote: {
+        allowUserForwards: true,
+        inbox: {
+          dir: customDir,
+          requireConfirm: true,
+          minFreeBytes: 256 * 1024 * 1024,
+        },
+      },
+    })
+    const merged = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(merged.remote.allowUserForwards).toBe(true)
+    expect(merged.remote.inbox).toEqual({
+      dir: customDir,
+      requireConfirm: true,
+      minFreeBytes: 256 * 1024 * 1024,
+    })
+
+    // 仅更新单个 inbox 子字段时保留其余子字段
+    const partial = mergeSettings(
+      merged,
+      validateSettingsPatch({ remote: { inbox: { requireConfirm: false } } }),
+    )
+    expect(partial.remote.inbox).toEqual({
+      dir: customDir,
+      requireConfirm: false,
+      minFreeBytes: 256 * 1024 * 1024,
+    })
+
+    // 经 SettingsStore 持久化后再重新读取
+    const store = await SettingsStore.load(dir)
+    store.update({
+      remote: {
+        allowUserForwards: true,
+        inbox: { dir: customDir, requireConfirm: true, minFreeBytes: 1024 * 1024 },
+      },
+    })
+    store.setInboxDir(null)
+    await store.flush()
+
+    const reloaded = (await SettingsStore.load(dir)).get().remote
+    expect(reloaded.allowUserForwards).toBe(true)
+    expect(reloaded.inbox).toEqual({
+      dir: null,
+      requireConfirm: true,
+      minFreeBytes: 1024 * 1024,
+    })
+  })
+
+  it('严格拒绝非法的 allowUserForwards 与 inbox 补丁，并在磁盘损坏时回退安全默认值', async () => {
+    for (const badBool of ['true', 1, null, {}]) {
+      expect(() =>
+        validateSettingsPatch({ remote: { allowUserForwards: badBool as never } }),
+      ).toThrow()
+      expect(() =>
+        validateSettingsPatch({ remote: { inbox: { requireConfirm: badBool as never } } }),
+      ).toThrow()
+    }
+
+    for (const badInbox of [null, 'dir', 42, [], { extra: true }]) {
+      expect(() => validateSettingsPatch({ remote: { inbox: badInbox as never } })).toThrow()
+    }
+
+    const abs = join(dir, 'ok')
+    for (const badDir of [
+      '',
+      'relative/drop',
+      '../escape',
+      `${abs}/../escape`,
+      `${abs}\0evil`,
+      `${abs}\nline`,
+      123,
+    ]) {
+      expect(() => validateSettingsPatch({ remote: { inbox: { dir: badDir as never } } })).toThrow()
+      await save({ version: 1, remote: { inbox: { dir: badDir } } })
+      expect((await SettingsStore.load(dir)).get().remote.inbox.dir).toBeNull()
+    }
+
+    for (const badBytes of [
+      -1,
+      -512,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      INBOX_MIN_FREE_BYTES_MAX + 1,
+      '512',
+      null,
+    ]) {
+      expect(() =>
+        validateSettingsPatch({ remote: { inbox: { minFreeBytes: badBytes as never } } }),
+      ).toThrow()
+      await save({ version: 1, remote: { inbox: { minFreeBytes: badBytes } } })
+      expect((await SettingsStore.load(dir)).get().remote.inbox.minFreeBytes).toBe(
+        DEFAULT_INBOX_MIN_FREE_BYTES,
+      )
+    }
+
+    await save({ version: 1, remote: { allowUserForwards: 'yes' } })
+    expect((await SettingsStore.load(dir)).get().remote.allowUserForwards).toBe(false)
+  })
+
+  it('将 allowUserForwards 与 inbox 划为主机只读设置，拒绝配对设备远程修改并兼容旧主机', () => {
+    expect(readOnlyHostKeys({ remote: { allowUserForwards: true } })).toEqual([
+      'remote.allowUserForwards',
+    ])
+    expect(readOnlyHostKeys({ remote: { inbox: { requireConfirm: false } } })).toEqual([
+      'remote.inbox',
+    ])
+    expect(splitSettingsPatch({ remote: { allowUserForwards: true } }).host).toBeNull()
+    expect(splitSettingsPatch({ remote: { inbox: { dir: null } } }).host).toBeNull()
+
+    // 旧主机省略 allowUserForwards 与 inbox 时安全回落到默认值
+    const olderPart = hostSettingsPart(DEFAULT_SETTINGS)
+    delete olderPart.remote.allowUserForwards
+    delete olderPart.remote.inbox
+    const localChanged = mergeSettings(DEFAULT_SETTINGS, {
+      remote: {
+        allowUserForwards: true,
+        inbox: { dir: join(dir, 'drop'), requireConfirm: true, minFreeBytes: 1024 },
+      },
+    })
+    const applied = withHostSettings(localChanged, olderPart)
+    expect(applied.remote.allowUserForwards).toBe(false)
+    expect(applied.remote.inbox).toEqual(DEFAULT_REMOTE_INBOX_SETTINGS)
+  })
+})
+
+describe('customizable keyboard shortcuts settings (#4388)', () => {
+  it('validates, normalizes, merges and resets shortcuts.overrides', () => {
+    const valid = validateSettingsPatch({
+      shortcuts: {
+        overrides: {
+          searchSessions: 'shift+cmd+k',
+          toggleSidebar: 'Mod+B',
+          toggleTerminal: 'F12',
+        },
+      },
+    })
+    const merged = mergeSettings(DEFAULT_SETTINGS, valid)
+    // 归一化格式并自动剔除与默认值相同的 toggleSidebar (Mod+B)。
+    expect(merged.shortcuts.overrides).toEqual({
+      searchSessions: 'Mod+Shift+K',
+      toggleTerminal: 'F12',
+    })
+    expect(changedSections(DEFAULT_SETTINGS, merged).has('shortcuts')).toBe(true)
+
+    // 全局恢复默认。
+    const reset = mergeSettings(merged, validateSettingsPatch({ shortcuts: { overrides: {} } }))
+    expect(reset.shortcuts.overrides).toEqual({})
+
+    // 拒绝非法覆写：非对象、未知动作 ID、缺修饰单键、系统保留键、非法格式。
+    expect(() => validateSettingsPatch({ shortcuts: { overrides: [] as never } })).toThrow()
+    expect(() =>
+      validateSettingsPatch({ shortcuts: { overrides: { unknownKey: 'Mod+K' } as never } }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({ shortcuts: { overrides: { searchSessions: 'K' } } }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({ shortcuts: { overrides: { searchSessions: 'Mod+C' } } }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({ shortcuts: { overrides: { searchSessions: 'Mod+Q' } } }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({ shortcuts: { overrides: { searchSessions: 'Mod+Invalid' } } }),
+    ).toThrow()
+  })
+
+  it('leniently loads shortcuts.overrides from settings.json, keeping valid entries and dropping bad ones', () => {
+    const loaded = parseSettingsFile({
+      version: 1,
+      shortcuts: {
+        overrides: {
+          searchSessions: 'shift+mod+k',
+          toggleSidebar: 'Mod+B',
+          newSession: 'Mod+C',
+          openProject: 'A',
+          bogusAction: 'Mod+Shift+E',
+        },
+      },
+    })
+    expect(loaded.settings.shortcuts.overrides).toEqual({
+      searchSessions: 'Mod+Shift+K',
+    })
+    expect(loaded.problems.length).toBeGreaterThanOrEqual(3)
+
+    const badRoot = parseSettingsFile({
+      version: 1,
+      shortcuts: { overrides: 'not-an-object' },
+    })
+    expect(badRoot.settings.shortcuts.overrides).toEqual({})
+    expect(badRoot.problems).toContain('"shortcuts.overrides" must be an object')
+  })
+})
+
+describe('appearance.zoom 默认缩放与重置行为', () => {
+  it('默认界面缩放为 100%，且重置步进（step = 0）回到 100%', async () => {
+    expect(DEFAULT_SETTINGS.appearance.zoom).toBe(1)
+    expect((await SettingsStore.load(dir)).get().appearance.zoom).toBe(1)
+    expect(stepZoom(1.1, 0)).toBe(1)
+    expect(stepZoom(0.9, 0)).toBe(1)
+    expect(stepZoom(1.5, 0)).toBe(1)
+  })
+
+  it('保留已有 settings.json 中保存的 110% 缩放，缺失或非法值时回退到 100%', async () => {
+    await save({ version: 1, appearance: { zoom: 1.1 } })
+    expect((await SettingsStore.load(dir)).get().appearance.zoom).toBe(1.1)
+
+    await save({ version: 1, appearance: {} })
+    expect((await SettingsStore.load(dir)).get().appearance.zoom).toBe(1)
+
+    await save({ version: 1, appearance: { zoom: 99 } })
+    expect((await SettingsStore.load(dir)).get().appearance.zoom).toBe(1)
   })
 })

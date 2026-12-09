@@ -65,10 +65,12 @@ import {
   type ControlConnection,
   type ControlHandlers,
   type ControlServer,
+  type DaemonBusyWorkReport,
   type DaemonStatus,
   type DirectReport,
   type TerminalReport,
 } from './control'
+import { detectServiceCgroupProcesses, mergeBusyTerminals } from './cgroup-processes'
 import { isUnavailable, type HostTimings } from './forked-host'
 import { Hosts } from './hosts'
 import { takeDebugRun } from './debug'
@@ -83,6 +85,7 @@ import {
   prepareDataFolder,
 } from './key'
 import { proxiedFetch } from './proxy'
+import { createDaemonNativePlugins, type DaemonNativePlugins } from './native-plugins'
 import { keyPath } from './paths'
 import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
 import { DaemonUpdater } from './remote-updater'
@@ -127,6 +130,8 @@ export class AlreadyRunning extends Error {
 export interface RunningDaemon {
   /** Stops the hosts, then lets the control socket go; the same promise for every call. */
   stop(): Promise<void>
+  /** 无头守护进程托管的 Tier 3 原生插件运行时（自动屏蔽桌面专属插件）。 */
+  readonly nativePlugins: DaemonNativePlugins
 }
 
 /** Listens on the control socket, the lock on the data folder, unless a daemon answers on it. */
@@ -233,8 +238,43 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     })
     return { pairId }
   }
+  const collectBusyWork = async (
+    timeoutMs: number,
+    excludePids?: readonly number[],
+  ): Promise<DaemonBusyWorkReport> => {
+    const runningHosts = hosts
+    const isService = options.env[SERVICE_ENV] === '1'
+    const [sessions, terminalResult] = runningHosts
+      ? await Promise.all([
+          runningHosts.busySessions(timeoutMs),
+          runningHosts.busyTerminalsChecked(timeoutMs, excludePids),
+        ])
+      : [[], { terminals: [], covered: false }]
+    const alreadyReportedPids = new Set<number>()
+    for (const terminal of terminalResult.terminals) {
+      if (typeof terminal.pid === 'number' && terminal.pid > 0) {
+        alreadyReportedPids.add(terminal.pid)
+      }
+    }
+    const cgroup = await detectServiceCgroupProcesses({
+      platform: process.platform,
+      daemonPid: process.pid,
+      service: isService,
+      terminalHostPid: runningHosts?.status().terminal.pid ?? null,
+      terminalHostCovered: terminalResult.covered,
+      alreadyReportedPids,
+      excludePids,
+    })
+    return {
+      sessions,
+      terminals: mergeBusyTerminals(terminalResult.terminals, cgroup.processes),
+      systemdCgroupKill: cgroup.inServiceCgroup,
+    }
+  }
+
   const handlers: ControlHandlers = {
     status: async () => status(),
+    'busy.get': async (params) => collectBusyWork(2_000, params?.excludePids),
     'host.socket': async ({ host }) => {
       try {
         return { path: await starting().socket(host) }
@@ -612,6 +652,18 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     log: createLogger('ssh-vault'),
   })
   const sshAudit = new SshAuditLog(sshAuditFile(options.dataPath), createLogger('ssh-audit'))
+  const nativePlugins = createDaemonNativePlugins({
+    dataPath: options.dataPath,
+    version: options.version,
+    settings,
+    env: options.env,
+    log: createLogger('native-plugins'),
+  })
+  await nativePlugins.init().catch((error: unknown) => {
+    log.warn(
+      `Could not initialize headless native plugins: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  })
   settings.onChange((_, changed) => {
     if (changed.has('marketplace')) marketKeys.prune()
   })
@@ -659,6 +711,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       ),
     botChannelSecret: (connectionId, values) =>
       marketKeys.setBotChannelSecrets(connectionId, values).then(
+        () => null,
+        (error: unknown) => (error as Error).message,
+      ),
+    providerKey: (providerId, value) =>
+      marketKeys.setProviderKey(providerId, value).then(
         () => null,
         (error: unknown) => (error as Error).message,
       ),
@@ -762,27 +819,20 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       changed: () => running.relayChanged(),
       check: checkRelayHere,
     })
+  const updaterFetch = proxiedFetch(() => settings.get().proxy, options.env)
   const updater = new DaemonUpdater({
     version: options.version,
     bundleDir: options.bundleDir,
     service: options.env[SERVICE_ENV] === '1',
     env: options.env,
+    proxy: () => settings.get().proxy,
+    logDir: logFolder(),
     releaseOptions: () => {
       const current = settings.get()
       return { cloudEnabled: current.cloud.enabled, source: current.updates.source }
     },
-    fetch: ((input, init) =>
-      proxiedFetch(() => settings.get().proxy, options.env)(
-        String(input),
-        init ?? {},
-      )) as typeof fetch,
-    busyWork: async (timeoutMs) => {
-      const [sessions, terminals] = await Promise.all([
-        running.busySessions(timeoutMs),
-        running.busyTerminals(timeoutMs),
-      ])
-      return { sessions, terminals }
-    },
+    fetch: ((input, init) => updaterFetch(String(input), init ?? {})) as typeof fetch,
+    busyWork: (timeoutMs) => collectBusyWork(timeoutMs),
     onChanged: (next) => admin?.updatesChanged(next),
   })
   admin = await startDaemonAdmin({
@@ -796,6 +846,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     sshAudit,
     useOwnRelay: useOwn,
     updates: updater,
+    runningWork: () => collectBusyWork(2_000),
     report: async (request) =>
       bundleForDevice(
         await daemonReport(
@@ -933,6 +984,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
 
   let stopped: Promise<void> | null = null
   return {
+    nativePlugins,
     stop: () => {
       stopped ??= (async () => {
         stopping = true
@@ -941,7 +993,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         updater.stop()
         relayToken?.stop()
         account?.stop()
-        await running.stop()
+        await Promise.all([nativePlugins.dispose(), running.stop()])
         await Promise.all([settings.flush(), marketKeys.flush(), sshAudit.flush()])
         // Held until now, so a daemon that starts meanwhile cannot run hosts beside these.
         await release(server, options.controlSocket)

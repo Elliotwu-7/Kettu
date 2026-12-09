@@ -1,6 +1,5 @@
-import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import {
   app,
   BrowserWindow,
@@ -44,6 +43,8 @@ import { isRelayHostId } from '@shared/remote/relay'
 import { parseOwnRelayInput } from './own-relay'
 import type { DirectAddress } from '@shared/remote/protocol'
 import type { RemoteStatus } from '@shared/remote/status'
+import type { HostInboxStatus } from '@shared/remote/inbox'
+import type { UserForwardsStatus } from '@shared/remote/user-forwards'
 import {
   BROWSER_FIND_TEXT_MAX_CHARS,
   isBrowserDevToolsMode,
@@ -74,7 +75,7 @@ import type {
   ReportPrepareResult,
   UnsavedFile,
 } from '@shared/ipc'
-import type { ReleaseNotesRequestOptions } from '@shared/updates'
+import type { ReleaseNotesRangeRequestOptions, ReleaseNotesRequestOptions } from '@shared/updates'
 import { parseReportRequest, type PreparedReport } from '@shared/report'
 import { isHarnessId, type HarnessId } from '@shared/thread'
 import { isTraySwitch, isTraySwitchAction, isTrayTarget, isTrayWidgetList } from '@shared/tray'
@@ -106,6 +107,7 @@ import { grantedPath, type MediaGrants } from './media'
 import { copyImage, onHostText, revealMedia, saveMediaAs } from './media-actions'
 import type { IslandBridge } from './island/bridge'
 import { registerNativePluginIpc, type NativePluginIpcHost } from './native-plugins/ipc'
+import { registerConfigSyncIpc, type ConfigSyncIpcHost } from './sync/ipc'
 import { notifyTest, previewNotificationSound } from './notifications'
 import { openLocalFile } from './open-file'
 import type { QuitFlow } from './quit'
@@ -144,7 +146,13 @@ import { exportUsageFile } from './usage-export'
 import { exportBotFile } from './bot-export'
 import type { ThemeStore } from './themes'
 import type { Updater } from './updater'
-import { isComputerOverlay, isDevToolsContents, isOverlay, isPanel } from './window'
+import {
+  isComputerOverlay,
+  isDevToolsContents,
+  isOverlay,
+  isPanel,
+  syncWindowColorMode,
+} from './window'
 
 const log = createLogger('ipc')
 const actionLog = createLogger('action')
@@ -175,6 +183,18 @@ export interface IpcDeps {
   hostSessions: HostSessions
   hostMedia: HostMedia
   remoteStatus(): RemoteStatus
+  /** 查询本机受控回环端口转发活跃状态。 */
+  userForwardsStatus(): UserForwardsStatus
+  /** 断开本机全部活跃的受控回环端口转发隧道。 */
+  disconnectAllUserForwards(): UserForwardsStatus
+  /** 查询本机流式文件收件箱状态与可用磁盘空间。 */
+  inboxStatus(): Promise<HostInboxStatus>
+  /** 打开系统目录选择对话框修改本机文件收件箱目录。 */
+  chooseInboxDir(window: BrowserWindow | null): Promise<HostInboxStatus | null>
+  /** 在系统文件管理器中打开当前本机文件收件箱目录。 */
+  openInboxDir(): Promise<void>
+  /** 配置 E2EE 云同步主进程编排服务。 */
+  configSync: ConfigSyncIpcHost
   /** Settings › Hosts; it reads the computer's model the first time, then says it changed. */
   hostsStatus(): HostsStatus
   /** The computer's model, read once per run. */
@@ -185,6 +205,8 @@ export interface IpcDeps {
   island: Pick<IslandBridge, 'state' | 'retry'>
   nativePlugins: NativePluginIpcHost
   onPageVisibility?: (windowId: number, hidden: boolean) => void
+  /** 远程访问页点击重试中继时同步清除账号刷新冷却并触发中继凭证重刷。 */
+  onRetryRelay?: () => void
 }
 
 interface Caller {
@@ -304,6 +326,35 @@ function releaseNotesOptions(value: unknown): ReleaseNotesRequestOptions | undef
     throw new Error('Release notes "revalidate" must be a boolean')
   }
   return revalidate ? { revalidate: true } : undefined
+}
+
+function releaseNotesRangeOptions(value: unknown): ReleaseNotesRangeRequestOptions | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Release notes range options must be an object')
+  }
+  const record = value as { revalidate?: unknown; fromVersion?: unknown; limit?: unknown }
+  if (record.revalidate !== undefined && typeof record.revalidate !== 'boolean') {
+    throw new Error('Release notes "revalidate" must be a boolean')
+  }
+  if (
+    record.fromVersion !== undefined &&
+    record.fromVersion !== null &&
+    typeof record.fromVersion !== 'string'
+  ) {
+    throw new Error('Release notes "fromVersion" must be a string or null')
+  }
+  if (
+    record.limit !== undefined &&
+    (typeof record.limit !== 'number' || !Number.isFinite(record.limit) || record.limit <= 0)
+  ) {
+    throw new Error('Release notes "limit" must be a positive number')
+  }
+  return {
+    ...(record.revalidate ? { revalidate: true } : {}),
+    ...(record.fromVersion !== undefined ? { fromVersion: record.fromVersion } : {}),
+    ...(record.limit !== undefined ? { limit: record.limit } : {}),
+  }
 }
 
 const SESSION_ID_MAX_CHARS = 256
@@ -658,6 +709,12 @@ export function registerIpcHandlers({
   hostSessions,
   hostMedia,
   remoteStatus,
+  userForwardsStatus,
+  disconnectAllUserForwards,
+  inboxStatus,
+  chooseInboxDir,
+  openInboxDir,
+  configSync,
   hostsStatus,
   computerModel,
   updater,
@@ -666,6 +723,7 @@ export function registerIpcHandlers({
   island,
   nativePlugins,
   onPageVisibility,
+  onRetryRelay,
 }: IpcDeps): void {
   handle('app:get-info', 0, () => appInfo())
   handle('app:default-browser', 0, () => defaultBrowser(app))
@@ -794,23 +852,6 @@ export function registerIpcHandlers({
       ? await dialog.showOpenDialog(window, options)
       : await dialog.showOpenDialog(options)
     return result.canceled ? null : (result.filePaths[0] ?? null)
-  })
-
-  handle('dialog:choose-token-file', 0, async ({ window }) => {
-    const options: Electron.OpenDialogOptions = {
-      title: t('dialogs.chooseTokenFile'),
-      properties: ['openFile', 'showHiddenFiles', 'dontAddToRecent'],
-    }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    const file = result.canceled ? null : (result.filePaths[0] ?? null)
-    if (!file) return null
-    const info = await stat(file)
-    if (!info.isFile()) throw new Error('Selected path is not a file')
-    if (info.size > 1024 * 1024) throw new Error('Token file is too large (max 1 MiB)')
-    const content = await readFile(file, 'utf8')
-    return { name: basename(file), content }
   })
 
   handle('dialog:choose-shell', 0, async ({ window }) => {
@@ -964,6 +1005,9 @@ export function registerIpcHandlers({
   handle('update:dismiss', 0, () => updater.dismiss())
   handle('update:release-notes', 2, (_, version, options) =>
     updater.releaseNotes(version, releaseNotesOptions(options)),
+  )
+  handle('update:release-notes-range', 2, (_, version, options) =>
+    updater.releaseNotesRange(version, releaseNotesRangeOptions(options)),
   )
 
   handle('agent-host:restart', 0, () => {
@@ -1186,13 +1230,22 @@ export function registerIpcHandlers({
   handle('remote:activity', 1, (_, id) => remoteHost.activity(deviceIdArg(id)))
   handle('remote:reset', 0, () => remoteHost.reset())
   handle('remote:retry-direct', 0, () => remoteHost.retryDirect())
-  handle('remote:retry-relay', 0, () => remoteHost.retryRelay())
+  handle('remote:retry-relay', 0, () => {
+    onRetryRelay?.()
+    remoteHost.retryRelay()
+  })
   handle('remote:measure-relays', 0, () => remoteHost.measureRelays())
   handle('remote:use-own-relay', 1, (_, input) => {
     const parsed = parseOwnRelayInput(input)
     if (!parsed) throw new Error('"remote:use-own-relay" takes an address, a key and a pin')
     return remoteHost.useOwnRelay(parsed)
   })
+  handle('remote:user-forwards-status', 0, () => userForwardsStatus())
+  handle('remote:user-forwards-disconnect-all', 0, () => disconnectAllUserForwards())
+  handle('remote:inbox-status', 0, () => inboxStatus())
+  handle('remote:inbox-choose-dir', 0, ({ window }) => chooseInboxDir(window))
+  handle('remote:inbox-open-dir', 0, () => openInboxDir())
+  registerConfigSyncIpc(handle, configSync)
 
   handle('hosts:status', 0, () => hostsStatus())
   // Each pairing belongs to the page that pasted its link or typed the SSH address, which alone
@@ -1524,6 +1577,15 @@ export function registerIpcHandlers({
     if (typeof hidden !== 'boolean') return
     const window = BrowserWindow.fromWebContents(event.sender)
     if (window) onPageVisibility?.(window.id, hidden)
+  })
+
+  on('window:color-mode', (event, mode) => {
+    if (mode !== 'light' && mode !== 'dark') {
+      log.warn('Rejected "window:color-mode" with invalid mode')
+      return
+    }
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (window) syncWindowColorMode(window, mode)
   })
 
   on('app:close-window', (event) => BrowserWindow.fromWebContents(event.sender)?.close())

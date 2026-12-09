@@ -18,12 +18,14 @@ import {
   isConversationWidth,
   isTokenUnit,
   normalizeAppIcon,
+  normalizeToolbarSettings,
   readSidebarOrder,
   readSidebarPages,
   type SettingsFile,
   type SettingsPatch,
 } from '@shared/settings'
 import { readTrayWidgets } from '@shared/tray-widgets'
+import { sanitizeShortcutOverrides } from '@shared/shortcuts'
 import type { LinkState } from '@shared/remote/link'
 
 const KEY = 'kettu.settings'
@@ -226,6 +228,31 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     }
     ;(next as Record<string, unknown>)[section] = merged
   }
+  const rawAppearance =
+    typeof patch.appearance === 'object' && patch.appearance !== null
+      ? (patch.appearance as Record<string, unknown>)
+      : null
+  const toolbar =
+    rawAppearance &&
+    ('toolbarLeft' in rawAppearance ||
+      'toolbarRight' in rawAppearance ||
+      'toolbarHidden' in rawAppearance)
+      ? normalizeToolbarSettings(
+          'toolbarLeft' in rawAppearance
+            ? rawAppearance.toolbarLeft
+            : settings.appearance.toolbarLeft,
+          'toolbarRight' in rawAppearance
+            ? rawAppearance.toolbarRight
+            : settings.appearance.toolbarRight,
+          'toolbarHidden' in rawAppearance
+            ? rawAppearance.toolbarHidden
+            : settings.appearance.toolbarHidden,
+        )
+      : normalizeToolbarSettings(
+          next.appearance.toolbarLeft,
+          next.appearance.toolbarRight,
+          next.appearance.toolbarHidden,
+        )
   next.appearance = {
     ...next.appearance,
     appIcon: normalizeAppIcon(next.appearance.appIcon) ?? DEFAULT_SETTINGS.appearance.appIcon,
@@ -237,6 +264,7 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
       : DEFAULT_SETTINGS.appearance.conversationWidth,
     sidebarOrder: readSidebarOrder(next.appearance.sidebarOrder),
     sidebarHidden: readSidebarPages(next.appearance.sidebarHidden),
+    ...toolbar,
     trayWidgets: readTrayWidgets(next.appearance.trayWidgets),
   }
   next.usage = {
@@ -261,6 +289,15 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
         ? { ...settings.notifications.sounds, ...givenSounds }
         : settings.notifications.sounds,
     ),
+  }
+  const givenOverrides =
+    typeof patch.shortcuts?.overrides === 'object' &&
+    patch.shortcuts.overrides !== null &&
+    !Array.isArray(patch.shortcuts.overrides)
+      ? patch.shortcuts.overrides
+      : settings.shortcuts.overrides
+  next.shortcuts = {
+    overrides: sanitizeShortcutOverrides(givenOverrides),
   }
   return next
 }

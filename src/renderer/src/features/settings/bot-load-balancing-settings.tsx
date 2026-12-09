@@ -3,7 +3,7 @@
 // behavior ahead of time so Bot fleet dispatches automatically pick each device's preferred setup.
 
 import { useEffect, useState, type KeyboardEvent } from 'react'
-import { ArrowDown01Icon, ComputerIcon, Share08Icon } from '@hugeicons/core-free-icons'
+import { ArrowDown01Icon, ComputerIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
   BOT_GLOBAL_CONCURRENT_MAX,
@@ -18,8 +18,7 @@ import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useHostScope } from '@renderer/stores/host-scope'
-import { SyncConfigDialog } from './config-sync-dialog'
-import { ControlError, SetButton, SetInput, SettingSwitch } from './controls'
+import { ControlError, SetInput, SettingSwitch } from './controls'
 import { BlockLine } from './rows'
 import { useApply } from './use-apply'
 
@@ -44,7 +43,6 @@ export function BotLoadBalancingBlock({ text }: { text: React.ReactNode }) {
   const targets = useBotsStore((s) => s.targets)
   const refreshTargets = useBotsStore((s) => s.refreshTargets)
   const [apply, error] = useApply()
-  const [syncOpen, setSyncOpen] = useState(false)
 
   useEffect(() => {
     void refreshTargets(hostId)
@@ -133,21 +131,6 @@ export function BotLoadBalancingBlock({ text }: { text: React.ReactNode }) {
               })}
             </div>
           )}
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <span className="text-xs text-[var(--text-tertiary)]">
-              {t('settings:agents.bots.loadBalancing.configSyncDesc')}
-            </span>
-            <SetButton
-              size="sm"
-              variant="secondary"
-              icon={<Icon icon={Share08Icon} size={13} />}
-              onClick={() => setSyncOpen(true)}
-            >
-              {t('settings:agents.bots.loadBalancing.syncConfigButton')}
-            </SetButton>
-          </div>
-          <SyncConfigDialog open={syncOpen} onOpenChange={setSyncOpen} />
         </div>
       )}
     </div>

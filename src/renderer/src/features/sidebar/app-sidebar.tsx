@@ -111,7 +111,6 @@ import { useIdleBots } from '@renderer/features/bots/use-idle-bots'
 import { projectNameHints } from '@renderer/features/session/project-names'
 import { ActivityView } from './activity-view'
 import { AddProjectButton, CloneProjectButton, HostAddButton } from './add-project'
-import { ExternalImportButton } from './external-import-dialog'
 import { ArchiveProjectDialog } from './archive-project'
 import { EditProjectDialog } from './edit-project'
 import { BotsGroup, HostBots } from './bot-group'
@@ -473,7 +472,6 @@ function SingleHostProjects({
           !away && (
             <span className="flex items-center gap-0.5">
               <CloneProjectButton hostId={hostId} />
-              <ExternalImportButton hostId={hostId} />
               <AddProjectButton hostId={hostId} />
             </span>
           )
@@ -562,7 +560,6 @@ function HostSection({
             {!away && (
               <span className="flex items-center gap-0.5">
                 <CloneProjectButton hostId={hostId} />
-                <ExternalImportButton hostId={hostId} />
                 <HostAddButton hostId={hostId} hostName={label} />
               </span>
             )}

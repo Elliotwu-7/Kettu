@@ -1,9 +1,10 @@
 import { useMemo, type ReactNode } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { botChats, botRequestChatSession, type BotView } from '@shared/bots'
+import { botChats, botRequestChatSession, type BotRequest, type BotView } from '@shared/bots'
 import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { useNow } from '@renderer/lib/use-now'
+import { botTaskLists } from './bot-tasks'
 import { GrantAskRow, PausedCallRow, WorkflowRow } from './bot-task-rows'
 import { useChannelWaits } from './channel-view'
 import { handoffTaskRows } from './bot-handoff-tasks'
@@ -29,24 +30,15 @@ export interface BotTaskExtra {
   node: ReactNode
 }
 
-/**
- * Every row other features add to `bot`'s Tasks view. A feature with rows of its own calls its
- * hook here, once per render, and appends what it returns.
- */
-export function useBotTaskExtras(bot: BotView): BotTaskExtra[] {
-  const waits = useChannelWaits(bot)
-  const handoffs = handoffTaskRows(bot)
-  const now = useNow()
-  const chats = botChats(bot)
-  const requests = useBotsStore(useShallow((s) => requestsOfBot(s.requestsById, bot.id)))
+/** 收集由该 Bot 的对话或工作会话发起、当前仍在运行的工作流任务。 */
+function useBotRunningWorkflowTasks(bot: BotView, requests: readonly BotRequest[]) {
   const sessions = useMemo(() => {
     const ids = new Set<string>()
     for (const chat of botChats(bot)) if (chat.sessionId) ids.add(chat.sessionId)
     for (const request of requests) if (request.sessionId) ids.add(request.sessionId)
     return ids
   }, [bot, requests])
-  // A Workflow task the Bot started from one of its chats or work sessions, while it runs.
-  const tasks = useTasksStore(
+  return useTasksStore(
     useShallow((s) =>
       Object.values(s.summaries).filter(
         (task) =>
@@ -57,57 +49,108 @@ export function useBotTaskExtras(bot: BotView): BotTaskExtra[] {
       ),
     ),
   )
-  const chatOf = (sessionId: string): string | null => {
-    if (chats.some((chat) => chat.sessionId === sessionId)) return sessionId
-    const request = requests.find((item) => item.sessionId === sessionId)
-    return request ? botRequestChatSession(bot, request) : null
-  }
-  return [
-    ...handoffs,
-    ...tasks.map((task) => ({
-      key: `workflow:${task.id}`,
-      group: task.needsYou ? ('you' as const) : ('running' as const),
-      at: task.createdAt,
-      chatSessionId: task.from ? chatOf(task.from.sessionId) : null,
-      node: <WorkflowRow key={task.id} bot={bot} task={task} />,
-    })),
-    ...(bot.grantAsks ?? []).map((ask) => {
-      const request = requests.find((item) => item.sessionId === ask.sessionId)
-      return {
-        key: `grant:${ask.entryId}`,
+}
+
+/**
+ * Every row other features add to `bot`'s Tasks view. A feature with rows of its own calls its
+ * hook here, once per render, and appends what it returns.
+ */
+export function useBotTaskExtras(bot: BotView): BotTaskExtra[] {
+  const waits = useChannelWaits(bot)
+  const now = useNow()
+  const requests = useBotsStore(useShallow((s) => requestsOfBot(s.requestsById, bot.id)))
+  const tasks = useBotRunningWorkflowTasks(bot, requests)
+  return useMemo(() => {
+    const handoffs = handoffTaskRows(bot)
+    const chats = botChats(bot)
+    const chatOf = (sessionId: string): string | null => {
+      if (chats.some((chat) => chat.sessionId === sessionId)) return sessionId
+      const request = requests.find((item) => item.sessionId === sessionId)
+      return request ? botRequestChatSession(bot, request) : null
+    }
+    return [
+      ...handoffs,
+      ...tasks.map((task) => ({
+        key: `workflow:${task.id}`,
+        group: task.needsYou ? ('you' as const) : ('running' as const),
+        at: task.createdAt,
+        chatSessionId: task.from ? chatOf(task.from.sessionId) : null,
+        node: <WorkflowRow key={task.id} bot={bot} task={task} />,
+      })),
+      ...(bot.grantAsks ?? []).map((ask) => {
+        const request = requests.find((item) => item.sessionId === ask.sessionId)
+        return {
+          key: `grant:${ask.entryId}`,
+          group: 'you' as const,
+          at: ask.expiresAt,
+          chatSessionId: chatOf(ask.sessionId),
+          node: <GrantAskRow key={ask.entryId} bot={bot} ask={ask} request={request} />,
+        }
+      }),
+      ...(bot.pausedCalls ?? []).map((call) => ({
+        key: `paused:${call.id}`,
+        group: 'paused' as const,
+        at: call.at,
+        chatSessionId: null,
+        node: <PausedCallRow key={call.id} bot={bot} call={call} now={now} />,
+      })),
+      ...waits.replies.map(({ reply, channel }) => ({
+        key: `channel-reply:${reply.id}`,
         group: 'you' as const,
-        at: ask.expiresAt,
-        chatSessionId: chatOf(ask.sessionId),
-        node: <GrantAskRow key={ask.entryId} bot={bot} ask={ask} request={request} />,
-      }
-    }),
-    ...(bot.pausedCalls ?? []).map((call) => ({
-      key: `paused:${call.id}`,
-      group: 'paused' as const,
-      at: call.at,
-      chatSessionId: null,
-      node: <PausedCallRow key={call.id} bot={bot} call={call} now={now} />,
-    })),
-    ...waits.replies.map(({ reply, channel }) => ({
-      key: `channel-reply:${reply.id}`,
-      group: 'you' as const,
-      at: reply.createdAt,
-      chatSessionId: chats.find((chat) => chat.id === reply.chatId)?.sessionId ?? reply.sessionId,
-      node: <ReplyRow key={reply.id} bot={bot} reply={reply} channel={channel} />,
-    })),
-    ...waits.asking.map(({ channel, group }) => ({
-      key: `channel-ask:${channel.channelKey}:${group.chatId}`,
-      group: 'you' as const,
-      at: group.ask?.at ?? group.at,
-      chatSessionId: null,
-      node: (
-        <GroupRow
-          key={`${channel.channelKey}:${group.chatId}`}
-          bot={bot}
-          channel={channel}
-          group={group}
-        />
-      ),
-    })),
-  ]
+        at: reply.createdAt,
+        chatSessionId: chats.find((chat) => chat.id === reply.chatId)?.sessionId ?? reply.sessionId,
+        node: <ReplyRow key={reply.id} bot={bot} reply={reply} channel={channel} />,
+      })),
+      ...waits.asking.map(({ channel, group }) => ({
+        key: `channel-ask:${channel.channelKey}:${group.chatId}`,
+        group: 'you' as const,
+        at: group.ask?.at ?? group.at,
+        chatSessionId: null,
+        node: (
+          <GroupRow
+            key={`${channel.channelKey}:${group.chatId}`}
+            bot={bot}
+            channel={channel}
+            group={group}
+          />
+        ),
+      })),
+    ]
+  }, [bot, now, requests, tasks, waits])
+}
+
+export interface BotColumnCounts {
+  waitingTasks: number
+  waitingMemory: number
+  totalWaiting: number
+  working: number
+}
+
+/** Shared waiting/working counts for the Bot's column header, switcher, and collapsed top bar. */
+export function useBotColumnCounts(bot: BotView): BotColumnCounts {
+  const requests = useBotsStore(useShallow((s) => requestsOfBot(s.requestsById, bot.id)))
+  const proposals = useBotsStore((s) => s.memoryProposals[bot.id]?.length ?? 0)
+  const waits = useChannelWaits(bot)
+  const tasks = useBotRunningWorkflowTasks(bot, requests)
+  const now = useNow()
+  return useMemo(() => {
+    const lists = botTaskLists(requests, now)
+    let waitingExtraTasks =
+      (bot.grantAsks?.length ?? 0) + waits.replies.length + waits.asking.length
+    let runningExtras = (bot.handoffs ?? []).filter(
+      (handoff) => handoff.toBotId !== bot.id && handoff.status === 'running',
+    ).length
+    for (const task of tasks) {
+      if (task.needsYou) waitingExtraTasks++
+      else runningExtras++
+    }
+    const waitingTasks = lists.you.length + waitingExtraTasks
+    const working = lists.running.length + runningExtras
+    return {
+      waitingTasks,
+      waitingMemory: proposals,
+      totalWaiting: waitingTasks + proposals,
+      working,
+    }
+  }, [bot, now, proposals, requests, tasks, waits])
 }

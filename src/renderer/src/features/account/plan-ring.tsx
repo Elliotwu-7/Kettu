@@ -4,16 +4,14 @@ import { isSortable } from '@dnd-kit/react/sortable'
 import { ArrowRight01Icon, PieChartIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { ProviderBalance } from '@shared/agent-host'
-import { botChats } from '@shared/bots'
 import type { AgentId } from '@shared/thread'
 import { Icon, Popover } from '@renderer/components/affect/app-shell'
 import { LimitViewSwitch } from '@renderer/components/plan-limit-view'
 import { PlanRings } from '@renderer/components/plan-rings'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
 import { balanceLabel, planBalance, windowShort } from '@renderer/lib/format'
 import { botHost, errorMessage } from '@renderer/lib/host'
-import { hostOfPath } from '@renderer/lib/host-paths'
 import { shownPercent } from '@renderer/lib/plan-limit'
 import {
   accountAgents,
@@ -23,13 +21,20 @@ import {
   ownKey,
   type AccountAgent,
 } from '@renderer/lib/plan-readings'
+import {
+  resolveBotShownChat,
+  resolveShownAgent,
+  resolveShownSessionId,
+  type ShownAgentTarget,
+} from '@renderer/lib/plan-ring-agent'
 import { readJson, writeJson } from '@renderer/lib/storage'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { useAgentSwitchStore } from '@renderer/stores/agent-switch'
 import { agentsOn, planReadingsOf, useAgentsStore, usePlanReadings } from '@renderer/stores/agents'
-import { useBotsStore } from '@renderer/stores/bots'
+import { botEmptyStartKey, useBotsStore } from '@renderer/stores/bots'
 import { useOverlayPresence } from '@renderer/stores/overlays'
-import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
+import { useSessionsStore } from '@renderer/stores/sessions'
 import { planLimitWays, readLimitsThrough } from '@renderer/stores/usage'
 import { openUsage, useViewStore } from '@renderer/stores/view'
 import {
@@ -49,7 +54,7 @@ import {
   type PlanCard,
   type RingCardRef,
 } from './model'
-import { PlanLimitCard } from './plan-limit-card'
+import { PlanLimitCard, PlanLimitCardDetails } from './plan-limit-card'
 
 const PLAN_CARD_ORDER = 'plan-card-order'
 
@@ -138,11 +143,8 @@ function useAccountsWithLimits(): AccountAgent[] {
   }, [shown, readings, activeHost])
 }
 
-/** The agent of the focused session, Bot chat, or New session's choice, and whether the view targets one. */
-function useShownAgent(): {
-  hasAgent: boolean
-  agent: { hostId: string | null; agentId: AgentId } | null
-} {
+/** 解析当前聚焦会话、Bot 对话或新建会话对应的目标 Agent，以及当前视图是否面向某个 Agent。 */
+function useShownAgent(): ShownAgentTarget {
   const main = useViewStore((s) => s.main)
   const projectPath = useViewStore((s) => s.projectPath)
   const bot = useBotsStore((s) => (main.kind === 'bot' ? s.byId[main.botId] : undefined))
@@ -152,54 +154,34 @@ function useShownAgent(): {
   const botHome = useBotsStore((s) =>
     main.kind === 'bot' ? (s.homes?.[main.botId] ?? null) : null,
   )
-  const botSessionId = useMemo(() => {
-    if (!bot) return null
-    const openChats = botChats(bot).filter((chat) => !chat.archived)
-    const activeChat = openChats.find((item) => item.id === shownChatId) ?? openChats[0] ?? null
-    return activeChat?.sessionId ?? bot.mainSessionId ?? null
-  }, [bot, shownChatId])
-  const summary = useSessionsStore((s) => {
-    if (main.kind === 'session') return s.byId[main.sessionId]
-    if (main.kind === 'bot') {
-      return (
-        (botSessionId ? s.byId[botSessionId] : undefined) ??
-        (bot?.mainSessionId ? s.byId[bot.mainSessionId] : undefined)
-      )
-    }
-    return undefined
-  })
-  return useMemo(() => {
-    if (main.kind === 'session') {
-      return {
-        hasAgent: true,
-        agent: summary ? { hostId: hostOfSession(summary), agentId: summary.agentId } : null,
-      }
-    }
-    if (main.kind === 'bot') {
-      // Bot 界面优先跟随当前活跃对话的实时会话 Agent；首条消息前或摘要未就绪时回退到 Bot 配置。
-      if (summary) {
-        return {
-          hasAgent: true,
-          agent: { hostId: hostOfSession(summary), agentId: summary.agentId },
-        }
-      }
-      if (!bot) return { hasAgent: true, agent: null }
-      return {
-        hasAgent: true,
-        agent: { hostId: botHome ?? botHost(main.botId), agentId: bot.agentId },
-      }
-    }
-    if (main.kind === 'new') {
-      if (!main.agentId) return { hasAgent: true, agent: null }
-      const hostId = main.noProject
-        ? (main.hostId ?? null)
-        : projectPath
-          ? hostOfPath(projectPath)
-          : (main.hostId ?? null)
-      return { hasAgent: true, agent: { hostId, agentId: main.agentId } }
-    }
-    return { hasAgent: false, agent: null }
-  }, [main, projectPath, bot, botHome, summary])
+  const botChat = useMemo(() => resolveBotShownChat(bot, shownChatId), [bot, shownChatId])
+  const emptyStartKey =
+    main.kind === 'bot' && bot && botChat.emptyChatId
+      ? botEmptyStartKey(bot.id, botChat.emptyChatId)
+      : null
+  const botEmptyAgentId = useBotsStore((s) =>
+    emptyStartKey ? (s.emptyStart?.[emptyStartKey]?.agentId ?? null) : null,
+  )
+  const targetSessionId = resolveShownSessionId(main, botChat)
+  const summary = useSessionsStore((s) => (targetSessionId ? s.byId[targetSessionId] : undefined))
+  const pendingAgentId = useAgentSwitchStore((s) =>
+    targetSessionId ? (s.pending[targetSessionId]?.agentId ?? null) : null,
+  )
+  const botHostId = main.kind === 'bot' ? (botHome ?? botHost(main.botId)) : null
+  return useMemo(
+    () =>
+      resolveShownAgent({
+        main,
+        projectPath,
+        bot,
+        botHostId,
+        botChat,
+        botEmptyAgentId,
+        summary,
+        pendingAgentId,
+      }),
+    [main, projectPath, bot, botHostId, botChat, botEmptyAgentId, summary, pendingAgentId],
+  )
 }
 
 /** The card key of the shown agent's account, and whether the view targets an agent at all. */
@@ -247,6 +229,7 @@ export function PlanRing() {
   const hostName = useHostName()
   const view = useLimitView()
   const [open, setOpen] = useState(false)
+  const [hoverOpen, setHoverOpen] = useState(false)
   const [kept, setKept] = useState<RingCardRef | null>(
     () => resolvePlanRingCard(cards, shownKey, null, hasAgent).kept,
   )
@@ -280,6 +263,7 @@ export function PlanRing() {
   const balance = card && windows.length === 0 ? balanceTotal(card.balances) : null
   const shown = card !== null && (windows.length > 0 || balance !== null)
   if (!shown && open) setOpen(false)
+  if (!shown && hoverOpen) setHoverOpen(false)
   if (!shown) return null
 
   const accountLabel =
@@ -318,15 +302,22 @@ export function PlanRing() {
   }
 
   const toggle = () => {
-    if (!open) closeAccountMenu()
+    if (!open) {
+      closeAccountMenu()
+      setHoverOpen(false)
+    }
     setOpen(!open)
   }
 
   return (
     <span className="kettu-plan-ring">
-      <Tooltip>
-        <TooltipTrigger
-          delay={500}
+      <HoverCard
+        open={hoverOpen && !open}
+        onOpenChange={(next) => setHoverOpen(open ? false : next)}
+      >
+        <HoverCardTrigger
+          delay={350}
+          closeDelay={120}
           render={
             <button
               type="button"
@@ -356,9 +347,18 @@ export function PlanRing() {
               className="size-5"
             />
           )}
-        </TooltipTrigger>
-        {!open && <TooltipContent side="top">{label}</TooltipContent>}
-      </Tooltip>
+        </HoverCardTrigger>
+        <HoverCardContent
+          side="top"
+          align="center"
+          alignOffset={0}
+          sideOffset={8}
+          collisionPadding={8}
+          className="w-77 max-w-[calc(100vw-16px)] p-3"
+        >
+          <PlanLimitCardDetails card={card} />
+        </HoverCardContent>
+      </HoverCard>
       <Popover
         open={open}
         onClose={() => setOpen(false)}

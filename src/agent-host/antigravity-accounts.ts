@@ -17,7 +17,6 @@ import type { AgentId } from '@shared/agents'
 import { harnessOf } from '@shared/agents'
 import type { HostSettings } from '@shared/settings'
 import { orderAntigravityAccounts } from './antigravity-failover'
-import { readAntigravityOAuthEmail } from './antigravity-t3-login'
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const REFRESH_THRESHOLD_MINUTES = 25
@@ -346,8 +345,7 @@ export async function listAntigravityAccounts(deps: {
     if (fromT3) matchedT3Paths.add(norm)
     const live = deps.agentAccounts.get(added.id)
     const alias = fromT3?.alias ?? added.id.split('~')[1] ?? null
-    const email =
-      live?.email ?? fromT3?.email ?? (await readAntigravityOAuthEmail(added.configDir, homeDir))
+    const email = live?.email ?? fromT3?.email ?? null
     const matchedTools = matchToolsForAliasOrEmail(tools, email, alias)
     const resolvedEmail = email ?? matchedTools?.email ?? null
     if (resolvedEmail) isolatedEmails.add(resolvedEmail.toLowerCase())
@@ -408,8 +406,7 @@ export async function listAntigravityAccounts(deps: {
   let includedDefault = false
   if (defaultEnabled) {
     const live = deps.agentAccounts.get('antigravity')
-    const email =
-      live?.email ?? (await readAntigravityOAuthEmail(defaultCfg?.configDir ?? null, homeDir))
+    const email = live?.email ?? null
     const matchedTools = matchToolsForAliasOrEmail(tools, email, null)
     const resolvedEmail = email ?? matchedTools?.email ?? null
     const hasDistinctLogin =

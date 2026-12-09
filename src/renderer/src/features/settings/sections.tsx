@@ -25,6 +25,7 @@ import {
   appliesCustomProxyToBrowser,
   AUTO_EXPAND_DEPTHS,
   AUTO_EXPAND_TOOLS,
+  checkCustomProxyUrl,
   CODE_SIZES,
   COLLAPSE_OLDER_SESSIONS,
   DEFAULT_SETTINGS,
@@ -35,6 +36,7 @@ import {
   THOUGHT_EXPAND_MODES,
   ZOOM_LEVELS,
   stepZoom,
+  type CustomProxyUrlIssue,
   type EffortControl as EffortControlStyle,
   type LightModel,
   type SettingsFile,
@@ -1850,7 +1852,9 @@ export function Proxy({ label }: { label: ReactNode }) {
   const [url, setUrl] = useState(proxy.mode === 'custom' ? proxy.url : '')
   const [noProxy, setNoProxy] = useState(proxy.mode === 'custom' ? proxy.noProxy : '')
   const [applyToBrowser, setApplyToBrowser] = useState(appliesCustomProxyToBrowser(proxy))
-  const [invalid, setInvalid] = useState(false)
+  const [urlIssue, setUrlIssue] = useState<CustomProxyUrlIssue | null>(() =>
+    proxy.mode === 'custom' ? checkCustomProxyUrl(proxy.url) : null,
+  )
   // Custom shows its fields before any URL is saved; the setting changes once a valid URL is in.
   const [choosing, setChoosing] = useState(false)
   if (proxy !== prevProxy) {
@@ -1859,9 +1863,11 @@ export function Proxy({ label }: { label: ReactNode }) {
       setUrl(proxy.url)
       setNoProxy(proxy.noProxy)
       setApplyToBrowser(appliesCustomProxyToBrowser(proxy))
+      setUrlIssue(checkCustomProxyUrl(proxy.url))
     } else {
       setChoosing(false)
       setApplyToBrowser(false)
+      setUrlIssue(null)
     }
   }
   const custom = proxy.mode === 'custom' || choosing
@@ -1871,12 +1877,12 @@ export function Proxy({ label }: { label: ReactNode }) {
 
   const save = (nextApplyToBrowser = applyToBrowser): boolean => {
     const trimmed = url.trim()
-    const parsed = URL.parse(trimmed)
-    if (!/^(https?|socks[45]?):\/\/[^\s]+$/i.test(trimmed) || !parsed || !parsed.hostname) {
-      setInvalid(true)
+    const issue = checkCustomProxyUrl(trimmed)
+    if (issue) {
+      setUrlIssue(issue)
       return false
     }
-    setInvalid(false)
+    setUrlIssue(null)
     const trimmedNoProxy = noProxy.trim()
     const currentBrowser = appliesCustomProxyToBrowser(proxy)
     if (
@@ -1908,7 +1914,7 @@ export function Proxy({ label }: { label: ReactNode }) {
   const choose = (mode: 'environment' | 'custom') => {
     if (mode === 'environment') {
       setChoosing(false)
-      setInvalid(false)
+      setUrlIssue(null)
       setApplyToBrowser(false)
       if (proxy.mode !== 'environment') apply({ proxy: { mode: 'environment' } })
     } else if (url.trim()) {
@@ -1918,7 +1924,18 @@ export function Proxy({ label }: { label: ReactNode }) {
       requestAnimationFrame(() => urlInput.current?.focus())
     }
   }
-  const note = invalid ? 'advanced.proxy.invalid' : inUse ? null : 'advanced.proxy.environmentNote'
+  const liveIssue =
+    urlIssue ??
+    (custom && checkCustomProxyUrl(url) === 'socks-credentials' ? 'socks-credentials' : null)
+  const invalid = liveIssue !== null
+  const note =
+    liveIssue === 'socks-credentials'
+      ? 'advanced.proxy.socksCredentials'
+      : liveIssue === 'invalid'
+        ? 'advanced.proxy.invalid'
+        : inUse
+          ? null
+          : 'advanced.proxy.environmentNote'
   return (
     <>
       <BlockLine text={label}>
@@ -1946,7 +1963,13 @@ export function Proxy({ label }: { label: ReactNode }) {
               spellCheck={false}
               aria-invalid={invalid || undefined}
               aria-describedby={note ? noteId : undefined}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value
+                setUrl(next)
+                const nextIssue = checkCustomProxyUrl(next)
+                if (nextIssue === 'socks-credentials') setUrlIssue('socks-credentials')
+                else if (urlIssue) setUrlIssue(null)
+              }}
               onBlur={() => (url.trim() || proxy.mode === 'custom') && save()}
               onKeyDown={(e) => e.key === 'Enter' && !isComposing(e) && save()}
               className="k-input--wide"

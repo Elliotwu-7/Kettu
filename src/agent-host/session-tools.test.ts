@@ -3747,3 +3747,289 @@ describe('mark_session_read (#4309)', () => {
     expect(markRemoteSessionRead).not.toHaveBeenCalled()
   })
 })
+
+describe('get_session and send_message failure reason surfacing (#4623)', () => {
+  it('get_session 与 send_message 对 failed 及 worktreeGone 会话清晰透传具体失败原因并通过输出校验', async () => {
+    const failedSession: ToolSession = {
+      ...session('failed-wt', 'starter'),
+      status: 'failed',
+      error: "This session's worktree and its branch were removed, so it can't continue.",
+      worktreeGone: true,
+    }
+    const genericFailed: ToolSession = {
+      ...session('failed-err', 'starter'),
+      status: 'failed',
+      error: 'Process exited with code 137 (OOM killed)',
+    }
+    const all = [session('starter', null), failedSession, genericFailed]
+    const rollback = vi.fn(async () => {})
+    const rearmBotWork = vi.fn(async () => ({ rollback }))
+    const send = vi.fn(async (targetId: string) => {
+      if (targetId === 'failed-wt') {
+        throw new HostError(
+          'restricted',
+          "This session's worktree and its branch were removed, so it can't continue.",
+          { worktreeGone: true },
+        )
+      }
+      throw new HostError('busy', 'The session is failed', {
+        status: 'failed',
+        error: 'Process exited with code 137 (OOM killed)',
+      })
+    })
+    const remoteHost: HostBridgeTarget = {
+      hostId: 'remote-box',
+      name: 'Remote Box',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/srv/repo', name: 'repo' }],
+      agents: [],
+      load: { cpuPct: 10, memPct: 20, workingSessions: 0 },
+    }
+    const tools = new SessionTools({
+      info: (id: string) => all.find((s) => s.id === id) ?? null,
+      list: () => all,
+      lastReply: async () => null,
+      history: async () => ({ turns: [], total: 0, before: 0, hasMore: false }),
+      rename: () => {},
+      work: () => [],
+      archiveAfterTurn: () => {},
+      archiveNow: async () => {},
+      markRead: () => ({ cleared: false, attention: 'none', when: 'now' }),
+      start: async () => 'new',
+      send,
+      stop: async () => ({
+        title: 't',
+        status: 'ready',
+        stoppedTurn: false,
+        clearedQueue: 0,
+        stoppedSubagents: [],
+        stoppedSessions: [],
+        stoppedTasks: [],
+        alreadyIdle: true,
+      }),
+      name: () => 'Starter',
+      agents: () => [],
+      mode: async () => null,
+      choices: async () => ({ model: null, effort: null }),
+      starterRank: () => null,
+      rearmBotWork,
+      dispatcher: {
+        resolveHost: async () => remoteHost,
+        isRemoteStartedBy: () => true,
+        inspectRemoteSession: async () => ({
+          summary: {
+            id: 'remote-gone',
+            title: 'Remote work',
+            agentId: 'codex',
+            status: 'failed',
+            error: "This session's worktree and its branch were removed, so it can't continue.",
+            attention: 'error',
+            permissionCount: 0,
+            createdAt: 0,
+            updatedAt: 0,
+            parentId: null,
+            origin: 'bot_work',
+            routine: null,
+            description: null,
+            missing: false,
+            branch: 'kettu/gone',
+            pr: null,
+            cache: null,
+            model: null,
+            pinnedAt: null,
+            archivedAt: null,
+            acpSessionId: 'acp-r',
+            projectPath: '/srv/repo',
+            scratch: false,
+            worktree: {
+              path: '/srv/wt',
+              branch: 'kettu/gone',
+              base: 'main',
+              baseOid: 'abc',
+              state: 'gone',
+            },
+          },
+          lastReply: null,
+          mode: null,
+          choices: { model: null, effort: null },
+        }),
+      } as unknown as SessionDispatcher,
+    } as unknown as SessionToolsDeps)
+
+    const schemaValidator = new AjvJsonSchemaValidator()
+    const validate = (toolName: string, out: CallToolResult) => {
+      const schema = SESSION_TOOLS.find((t) => t.name === toolName)?.outputSchema
+      const check = schemaValidator.getValidator(schema as Record<string, unknown>)(
+        out.structuredContent,
+      )
+      expect(check.errorMessage, `${toolName}: ${check.errorMessage}`).toBeUndefined()
+      expect(check.valid).toBe(true)
+    }
+
+    // 1. 本地 get_session 透传 worktreeGone 与具体 error。
+    const gotWt = await tools.call(caller, 'get_session', { id: 'failed-wt' })
+    expect(gotWt.isError).toBeUndefined()
+    expect(text(gotWt)).toContain('failed')
+    expect(text(gotWt)).toContain('worktree and its branch were removed')
+    expect(gotWt.structuredContent).toMatchObject({
+      id: 'failed-wt',
+      status: 'failed',
+      error: "This session's worktree and its branch were removed, so it can't continue.",
+      worktree_gone: true,
+    })
+    validate('get_session', gotWt)
+
+    // 2. 远端 get_session 从 SessionSummary.error 与 worktree.state==='gone' 还原具体失败原因。
+    const gotRemote = await tools.call(caller, 'get_session', {
+      host: 'remote-box',
+      id: 'remote-gone',
+    })
+    expect(gotRemote.isError).toBeUndefined()
+    expect(text(gotRemote)).toContain('worktree and its branch were removed')
+    expect(gotRemote.structuredContent).toMatchObject({
+      id: 'remote-gone',
+      status: 'failed',
+      worktree_gone: true,
+    })
+    validate('get_session', gotRemote)
+
+    // 3. send_message 发送到 worktreeGone 会话返回结构化错误并带 worktree_gone 标记。
+    const sendWt = await tools.call(caller, 'send_message', { id: 'failed-wt', text: 'Retry' })
+    expect(sendWt.isError).toBe(true)
+    expect(text(sendWt)).toContain('worktree and its branch were removed')
+    expect(sendWt.structuredContent).toMatchObject({
+      code: 'not_allowed',
+      worktree_gone: true,
+    })
+    validate('send_message', sendWt)
+
+    // 4. send_message 发送到 failed 会话返回结构化 busy 错误并透传底层具体错误详情。
+    const sendErr = await tools.call(caller, 'send_message', { id: 'failed-err', text: 'Retry' })
+    expect(sendErr.isError).toBe(true)
+    expect(text(sendErr)).toContain('OOM killed')
+    expect(sendErr.structuredContent).toMatchObject({
+      code: 'busy',
+      reason: 'Process exited with code 137 (OOM killed)',
+    })
+    validate('send_message', sendErr)
+    expect(rollback).not.toHaveBeenCalled()
+  })
+
+  it('start_session 校验并透传 repositories 给 Bot 派发与普通会话，且拦截与 worktree: false 的冲突 (#4476)', async () => {
+    const botDispatchCalls: unknown[] = []
+    const localStartCalls: unknown[] = []
+    const botMain: ToolSession = {
+      ...session('bot-main', null),
+      origin: 'bot_main',
+    }
+    const plainParent = session('starter', null)
+    const createdChild = session('child-repo', 'starter')
+
+    const tools = new SessionTools({
+      info: (id: string) =>
+        id === 'bot-main'
+          ? botMain
+          : id === 'starter'
+            ? plainParent
+            : id === 'child-repo'
+              ? createdChild
+              : null,
+      agents: () => [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          state: 'ready',
+          signIn: 'signed-in',
+        } as unknown as AgentStatus,
+      ],
+      started: () => [],
+      limits: () => ({ working: 3, reports: 10 }),
+      carried: () => ({}),
+      agentOptions: () => null,
+      readOptions: async () => {},
+      mode: async () => null,
+      choices: async () => ({ model: null, effort: null }),
+      held: () => false,
+      starterRank: () => 4,
+      inheritanceScope: () => 'same-scope',
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      botIdOfSession: (id: string) => (id === 'bot-main' ? 'b1' : null),
+      botDispatch: async (params: unknown) => {
+        botDispatchCalls.push(params)
+        return {
+          status: 'running',
+          requestId: 'req-repos-1',
+          sessionId: 'work-repos-1',
+          targetHostName: 'This Mac',
+          projectName: 'Projects',
+        }
+      },
+      start: async (_ownerId: string, params: unknown) => {
+        localStartCalls.push(params)
+        return 'child-repo'
+      },
+      dispatcher: {
+        listTargets: async () => [
+          {
+            hostId: null,
+            name: 'This Mac',
+            platform: 'darwin',
+            online: true,
+            projects: [{ path: '/work/Projects', name: 'Projects' }],
+            agents: [],
+          },
+        ],
+        resolveProject: () => ({ path: '/work/Projects', name: 'Projects' }),
+        remoteStartedCandidates: () => [],
+      } as unknown as SessionDispatcher,
+    } as unknown as SessionToolsDeps)
+
+    // 1. Bot 主对话传入 repositories 时去重并透传给 botDispatch。
+    const botRes = await tools.call({ sessionId: 'bot-main', project: '/bot' }, 'start_session', {
+      prompt: 'Fix kettu bug',
+      project: '/work/Projects',
+      repositories: ['kettu', ' relay ', 'kettu'],
+    })
+    expect(botRes.isError).toBeUndefined()
+    expect(botDispatchCalls).toHaveLength(1)
+    expect(botDispatchCalls[0]).toMatchObject({
+      projectPath: '/work/Projects',
+      repositories: ['kettu', 'relay'],
+    })
+
+    // 2. 普通会话传 repositories（省略 worktree）自动启用 worktree 并透传 repositories。
+    const localRes = await tools.call(caller, 'start_session', {
+      prompt: 'Review kettu',
+      project: '/work/Projects',
+      repositories: ['kettu'],
+    })
+    expect(localRes.isError).toBeUndefined()
+    expect(localStartCalls).toHaveLength(1)
+    expect(localStartCalls[0]).toMatchObject({
+      projectPath: '/work/Projects',
+      worktree: true,
+      repositories: ['kettu'],
+    })
+
+    // 3. 非法空数组与 worktree: false 冲突均返回清晰 invalid 错误。
+    const emptyRes = await tools.call(caller, 'start_session', {
+      prompt: 'Bad',
+      repositories: [],
+    })
+    expect(emptyRes.isError).toBe(true)
+    expect(emptyRes.structuredContent).toMatchObject({ code: 'invalid' })
+
+    const conflictRes = await tools.call(caller, 'start_session', {
+      prompt: 'Bad',
+      worktree: false,
+      repositories: ['kettu'],
+    })
+    expect(conflictRes.isError).toBe(true)
+    expect(text(conflictRes)).toContain('worktree: false')
+  })
+})

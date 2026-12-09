@@ -215,4 +215,62 @@ describe('forwardedKey', () => {
     // macOS 上 Shift+Cmd+P 由系统菜单直接处理，无需通过 app:shortcut 转发。
     expect(forwardedKey(keyInput({ meta: true, shift: true }), 'darwin')).toBeNull()
   })
+
+  it('forwards Ctrl+Shift+N on Windows/Linux and leaves Cmd+Shift+N to the macOS menu', () => {
+    const winKey = keyInput({ key: 'N', code: 'KeyN', control: true, shift: true })
+    expect(forwardedKey(winKey, 'win32')).toMatchObject({
+      key: 'N',
+      code: 'KeyN',
+      ctrlKey: true,
+      shiftKey: true,
+    })
+    expect(forwardedKey(winKey, 'linux')).toMatchObject({
+      key: 'N',
+      code: 'KeyN',
+      ctrlKey: true,
+      shiftKey: true,
+    })
+    // Plain Ctrl+N still forwards for New session on Windows/Linux.
+    expect(
+      forwardedKey(keyInput({ key: 'n', code: 'KeyN', control: true, shift: false }), 'win32'),
+    ).toMatchObject({
+      key: 'n',
+      ctrlKey: true,
+      shiftKey: false,
+    })
+    // On macOS, Cmd+Shift+N is handled by the native File menu accelerator.
+    expect(
+      forwardedKey(keyInput({ key: 'N', code: 'KeyN', meta: true, shift: true }), 'darwin'),
+    ).toBeNull()
+  })
+
+  it('forwards overridden custom shortcuts dynamically across platforms', () => {
+    const overrides = {
+      newSession: 'Mod+Shift+E',
+      searchSessions: 'Alt+Shift+K',
+    }
+    // macOS 上自定义后的菜单项由渲染进程接管，Artifact 帧需转发新按键并放行旧按键。
+    expect(
+      forwardedKey(
+        keyInput({ key: 'E', code: 'KeyE', meta: true, shift: true }),
+        'darwin',
+        overrides,
+      ),
+    ).toMatchObject({ code: 'KeyE', metaKey: true, shiftKey: true })
+    expect(
+      forwardedKey(keyInput({ key: 'n', code: 'KeyN', meta: true }), 'darwin', overrides),
+    ).toBeNull()
+
+    // Windows 上自定义后的搜索快捷键同样应转发，旧的 Ctrl+N 不再被 newSession 转发。
+    expect(
+      forwardedKey(
+        keyInput({ key: 'K', code: 'KeyK', alt: true, shift: true }),
+        'win32',
+        overrides,
+      ),
+    ).toMatchObject({ code: 'KeyK', altKey: true, shiftKey: true })
+    expect(
+      forwardedKey(keyInput({ key: 'n', code: 'KeyN', control: true }), 'win32', overrides),
+    ).toBeNull()
+  })
 })

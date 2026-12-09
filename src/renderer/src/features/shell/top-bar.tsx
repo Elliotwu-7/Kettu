@@ -1,15 +1,25 @@
-import { useLayoutEffect, useRef, useState, type ReactNode, type Ref } from 'react'
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+  type Ref,
+} from 'react'
 import { PinIcon, SidebarLeftIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { ALWAYS_ON_TOP_SHORTCUT, toggleAlwaysOnTop } from '@renderer/app/always-on-top'
+import { toggleAlwaysOnTop } from '@renderer/app/always-on-top'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { BackForward } from '@renderer/features/shell/back-forward'
 import { DebugMarker } from '@renderer/features/shell/debug-mode'
 import { HistoryDialog } from '@renderer/features/shell/history-dialog'
 import { TITLE_BUTTON } from '@renderer/features/shell/title-button'
+import { ToolbarButtonShell, ToolbarItemButton } from '@renderer/features/shell/toolbar-buttons'
+import { useToolbarStore, visibleToolbarItems } from '@renderer/features/shell/toolbar-model'
 import { useNotices } from '@renderer/features/sidebar/notices'
-import { formatShortcut, hasBand, isMac, isWeb } from '@renderer/lib/platform'
+import { hasBand, isWeb } from '@renderer/lib/platform'
+import { useAriaShortcut, useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { cn } from '@renderer/lib/utils'
 import { useWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { useSettingsStore } from '@renderer/stores/settings'
@@ -68,6 +78,8 @@ export function TitleBandActions() {
 export function WindowPinButton({ className }: { className?: string }) {
   const { t } = useTranslation('shell')
   const pinned = useSettingsStore((s) => s.settings.appearance.alwaysOnTop)
+  const shortcut = useFormattedShortcut('toggleAlwaysOnTop')
+  const ariaKey = useAriaShortcut('toggleAlwaysOnTop')
   if (isWeb) return null
   const label = pinned ? t('topBar.unpinWindow') : t('topBar.pinWindow')
   return (
@@ -79,7 +91,7 @@ export function WindowPinButton({ className }: { className?: string }) {
             data-pin-window=""
             aria-label={label}
             aria-pressed={pinned}
-            aria-keyshortcuts={isMac ? 'Meta+Shift+P' : 'Control+Shift+P'}
+            aria-keyshortcuts={ariaKey}
             onClick={toggleAlwaysOnTop}
             className={cn(TITLE_BUTTON, className)}
           />
@@ -89,7 +101,7 @@ export function WindowPinButton({ className }: { className?: string }) {
       </TooltipTrigger>
       <TooltipContent side="bottom" className="px-2.25 py-1.5">
         <span>
-          {label} <span className="opacity-60">{formatShortcut(ALWAYS_ON_TOP_SHORTCUT)}</span>
+          {label} <span className="opacity-60">{shortcut}</span>
         </span>
       </TooltipContent>
     </Tooltip>
@@ -97,16 +109,27 @@ export function WindowPinButton({ className }: { className?: string }) {
 }
 
 /**
- * The sidebar toggle, Back and Forward, in the window's top left corner after the traffic lights,
- * where they stay whether the sidebar shows or not; with them the window pin toggle on macOS,
- * the history dialog, and debug mode's mark in a debug run.
+ * The sidebar toggle, Back and Forward, and the user's left-group toolbar buttons in the window's
+ * top left corner after the traffic lights, where they stay whether the sidebar shows or not; with
+ * them the history dialog and debug mode's mark in a debug run.
  */
 export function CornerControls() {
+  const toolbarLeft = useSettingsStore((s) => s.settings.appearance.toolbarLeft)
+  const toolbarRight = useSettingsStore((s) => s.settings.appearance.toolbarRight)
+  const toolbarHidden = useSettingsStore((s) => s.settings.appearance.toolbarHidden)
+  const folded = useToolbarStore((s) => s.folded)
+
+  const { left, showHistory } = visibleToolbarItems({ toolbarLeft, toolbarRight, toolbarHidden })
+  const foldedSet = new Set(folded)
+  const visibleLeft = left.filter((item) => !foldedSet.has(item))
+
   return (
     <>
       <SidebarToggle />
-      <BackForward />
-      {!hasBand && <WindowPinButton />}
+      {showHistory && <BackForward />}
+      {visibleLeft.map((item) => (
+        <ToolbarItemButton key={item} item={item} side="left" />
+      ))}
       <DebugMarker />
       <HistoryDialog />
     </>
@@ -183,9 +206,15 @@ export function DrawerDragHole() {
 
 /** Reserves the corner controls' width in a head without moving the controls into that sheet. */
 export function CornerControlsSpace({ className }: { className?: string; divided?: boolean }) {
+  const measured = useToolbarStore((s) => s.cornerControlsWidth)
   return (
     <div aria-hidden data-corner-space="" className={cn('flex shrink-0 items-center', className)}>
-      <span className="h-7 w-(--corner-controls) shrink-0" />
+      <span
+        className="h-7 w-(--corner-controls) shrink-0"
+        style={
+          measured != null ? ({ '--corner-controls': `${measured}px` } as CSSProperties) : undefined
+        }
+      />
     </div>
   )
 }
@@ -234,44 +263,45 @@ export function SidebarToggle({ className }: { className?: string }) {
   // Hidden, the sidebar's notices are out of sight, so the toggle marks and names them.
   const notices = shown ? null : summary
   const label = shown ? t('topBar.hideSidebar') : t('topBar.showSidebar')
+  const sidebarShortcut = useFormattedShortcut('toggleSidebar')
   return (
-    <Tooltip disabled={peeking}>
-      <TooltipTrigger
-        render={
-          <button
-            ref={button}
-            type="button"
-            data-sidebar-toggle=""
-            aria-label={label}
-            aria-expanded={shown}
-            aria-description={notices?.name}
-            onClick={toggleSidebar}
-            onPointerEnter={(event) => event.pointerType !== 'touch' && pointAtToggle()}
-            onPointerLeave={leaveToggle}
-            className={cn(TITLE_BUTTON, className)}
-          />
-        }
-      >
-        {/* 与同排置顶、搜索、活动及右侧边面板开关统一为 16px 视觉基准与线宽。 */}
-        <Icon icon={SidebarLeftIcon} size={16} />
-        {notices && (
-          <span
-            aria-hidden
-            className="absolute top-1.25 right-1.25 size-1.5 rounded-full bg-attention-dot shadow-[0_0_0_1.5px_var(--bg-sidebar)]"
-          />
-        )}
-      </TooltipTrigger>
-      {/* As Back's and Forward's beside it: the keys as plain text after the label. */}
-      <TooltipContent className={cn('px-2.25 py-1.5', notices && 'flex-col items-start gap-0.5')}>
-        <span>
-          {label} <span className="opacity-60">{formatShortcut('Mod+B')}</span>
-        </span>
-        {notices?.labels.map((notice) => (
-          <span key={notice} className="opacity-60">
-            {notice}
+    <ToolbarButtonShell
+      tooltipDisabled={peeking}
+      tooltipClassName={cn(notices && 'flex-col items-start gap-0.5')}
+      tooltip={
+        <>
+          <span>
+            {label} <span className="opacity-60">{sidebarShortcut}</span>
           </span>
-        ))}
-      </TooltipContent>
-    </Tooltip>
+          {notices?.labels.map((notice) => (
+            <span key={notice} className="opacity-60">
+              {notice}
+            </span>
+          ))}
+        </>
+      }
+      button={
+        <button
+          ref={button}
+          type="button"
+          data-sidebar-toggle=""
+          aria-label={label}
+          aria-expanded={shown}
+          aria-description={notices?.name}
+          onClick={toggleSidebar}
+          onPointerEnter={(event) => event.pointerType !== 'touch' && pointAtToggle()}
+          onPointerLeave={leaveToggle}
+          className={cn(TITLE_BUTTON, className)}
+        />
+      }
+    >
+      <Icon icon={SidebarLeftIcon} size={16} />
+      {notices && (
+        <span
+          aria-hidden
+          className="absolute top-1.25 right-1.25 size-1.5 rounded-full bg-attention-dot shadow-[0_0_0_1.5px_var(--bg-sidebar)]"
+        />
+      )}
+    </ToolbarButtonShell>
   )
 }

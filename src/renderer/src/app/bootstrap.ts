@@ -30,6 +30,7 @@ import { isHosted, isWeb, platform } from '@renderer/lib/platform'
 import { followPageVisibility, setWindowBlurred } from '@renderer/lib/page-visibility'
 import { setWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { initAccount, useAccountStore } from '@renderer/stores/account'
+import { initConfigSync } from '@renderer/stores/config-sync'
 import { loadAgentOptions, receiveAgentOptions } from '@renderer/stores/agent-options'
 import { initDevices } from '@renderer/stores/devices'
 import { initBrowser } from '@renderer/stores/browser'
@@ -111,11 +112,21 @@ import {
 } from '@renderer/stores/autofix'
 import { hostLoadClosed, hostLoadOpened, receiveLoad } from '@renderer/stores/host-load'
 import { useWorkflowsStore } from '@renderer/stores/workflows'
+import {
+  forgetInboxSession,
+  inboxHostOpened,
+  observeInboxSessionSummary,
+  receiveInboxSuggestion,
+} from '@renderer/features/overview/use-inbox-requests'
 import { suggestionsHostOpened, useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
 import { tasksHostClosed, tasksHostOpened, useTasksStore } from '@renderer/stores/tasks'
 import { cancelPendingSummary, enqueueSessionSummary } from '@renderer/stores/frame-batch'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { initSettings, useSettingsStore } from '@renderer/stores/settings'
+import {
+  loadHostModelProviders,
+  receiveAgentProviderHostEvent,
+} from '@renderer/stores/agent-providers'
 import { hostScopeEvent, hostScopeOpened } from '@renderer/stores/host-scope'
 import {
   fleetHostClosed,
@@ -124,7 +135,9 @@ import {
   initFleetUpdates,
 } from '@renderer/stores/fleet-updates'
 import { initHosts, loadHosts, otherHosts, useHostsStore } from '@renderer/stores/hosts'
+import { receiveProvidersChanged } from '@renderer/stores/providers'
 import { initRemote } from '@renderer/stores/remote'
+import { initRemoteDataServices } from '@renderer/stores/remote-data-services'
 import { initSharing } from '@renderer/stores/sharing'
 import { initTerminals } from '@renderer/stores/terminals'
 import {
@@ -198,6 +211,7 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
         receivePrepared(event.summary, hostId)
         return
       }
+      observeInboxSessionSummary(event.summary)
       enqueueSessionSummary(
         event.summary,
         (summary) => {
@@ -227,6 +241,7 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     }
     case 'session.removed':
       cancelPendingSummary(event.sessionId)
+      forgetInboxSession(event.sessionId)
       forgetViewers(event.sessionId)
       forgetSessionBrowserTabs(event.sessionId)
       forgetSessionMedia(event.sessionId)
@@ -330,6 +345,7 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       return
     case 'workflows.suggestion':
       useSuggestionsStore.getState().receive(event.suggestion)
+      receiveInboxSuggestion(event.suggestion)
       return
     case 'idleRelease.changed':
       useIdleReleaseStore.getState().receive(hostId, event.state)
@@ -339,6 +355,7 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       return
   }
   receiveArtifactEvent(event, hostId)
+  receiveAgentProviderHostEvent(hostId, event)
   if (event.type === 'artifacts.changed') artifactsChanged(hostId)
   if (event.type === 'artifacts.syncStopped') saveBackSyncStopped(event.path)
   if (event.type === 'memory.changed') memoryChanged(hostId)
@@ -402,6 +419,9 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     case 'ssh.leases':
       receiveSshLeases(null, event.leases)
       break
+    case 'providers.changed':
+      receiveProvidersChanged(null)
+      break
   }
 }
 
@@ -441,6 +461,7 @@ export async function loadHostState(): Promise<void> {
     loadGitHubStar(),
     loadUsageStatus(),
     loadToday(),
+    loadHostModelProviders(null),
   ])
 }
 
@@ -658,6 +679,7 @@ export function bootstrap(): Promise<unknown> {
     refreshHostPlugins(null, { loadSurfaces: true })
     marketPluginsChanged()
     suggestionsHostOpened(null)
+    inboxHostOpened(null)
     hostRestarted(null)
     rewatchAll((sessionId) => sessionHost(sessionId) === null)
     showFront(true)
@@ -736,6 +758,7 @@ export function bootstrap(): Promise<unknown> {
         botsHostOpened(hostId)
         tasksHostOpened(hostId)
         suggestionsHostOpened(hostId)
+        inboxHostOpened(hostId)
         hostScopeOpened(hostId)
         fleetHostOpened(hostId)
         hostRequestsOpened(hostId)
@@ -790,6 +813,8 @@ export function bootstrap(): Promise<unknown> {
     initBrowser()
     initDevices()
     void initAccount()
+    void initRemoteDataServices()
+    void initConfigSync()
     followWindowTitle()
   }
   if (isHosted) void initAccount()

@@ -16,6 +16,7 @@ import { readTtyModes } from './password'
 import { ProjectRegistry } from './projects'
 import { PortServer } from './server'
 import { type PtySpawn, TerminalManager } from './terminals'
+import { listUnixProcesses } from './unix-busy'
 import { listWindowsProcesses } from './windows-busy'
 import { disableWindowsConsoleListKill, killWindowsProcessTree } from './windows-kill'
 
@@ -73,6 +74,8 @@ export function startTerminalHost(
       loadPty: options.loadPty ?? (() => loadPty(message.platform)),
       windowsProcesses:
         message.platform === 'win32' ? () => listWindowsProcesses(process.env) : undefined,
+      unixProcesses:
+        message.platform !== 'win32' ? () => listUnixProcesses(message.platform) : undefined,
       killWindowsTree:
         message.platform === 'win32'
           ? (pid) => killWindowsProcessTree(pid, process.env)
@@ -104,6 +107,7 @@ export function startTerminalHost(
         'terminals.list': (_, params) => terminals.list(params.projectPath),
         'terminals.assign': (_, params) => terminals.assign(params.projectPath, params.sessionId),
         'terminals.attach': (port, params) => terminals.attach(port, params.id),
+        'terminals.detach': (port, params) => terminals.detachTerminal(port, params.id),
         'terminals.input': (_, params) => terminals.input(params.id, params.data),
         'terminals.resize': (_, params) => terminals.resize(params.id, params.cols, params.rows),
         'terminals.ack': (port, params) => terminals.ack(port, params.id, params.chars),
@@ -149,7 +153,11 @@ export function startTerminalHost(
         manager?.setAuthCommands(message.commands)
         break
       case 'terminal-host:busy-request':
-        void (manager?.busy() ?? Promise.resolve([])).then((terminals) =>
+        void (
+          manager?.busy(
+            Array.isArray(message.excludePids) ? { excludePids: message.excludePids } : undefined,
+          ) ?? Promise.resolve([])
+        ).then((terminals) =>
           send({ type: 'terminal-host:busy', requestId: message.requestId, terminals }),
         )
         break

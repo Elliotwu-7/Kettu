@@ -34,8 +34,9 @@ import {
 } from '@shared/remote/host-admin'
 import { parseDiscoveryEvent } from '@shared/remote/discovery'
 import type { TerminalEvent } from '@shared/terminal-host'
+import { compareReleaseVersions, normalizeReleaseVersion } from '@shared/updates'
 import { copyPath } from '@renderer/lib/copy-path'
-import { useWebHostStore, type WebHost } from '@renderer/stores/web-host'
+import { reduceWebHost, useWebHostStore, type WebHost } from '@renderer/stores/web-host'
 import { devicePlatform, pageAddress } from './browser-env'
 import { exportAs } from './exports'
 import { closeFrame, exportFiles, openFrame } from './frames'
@@ -166,32 +167,7 @@ export interface WebHostContext {
 
 /** The host as Settings shows it, once the link's state changed to `state` at `now`. */
 export function webHost(previous: WebHost, state: LinkState, now: number): WebHost {
-  switch (state.kind) {
-    case 'connecting':
-      return previous
-    case 'connected': {
-      const { host, device } = state.welcome
-      return {
-        ...previous,
-        name: host.name,
-        platform: host.platform,
-        version: host.version,
-        connection: previous.address
-          ? { state: 'online', address: previous.address }
-          : { state: 'online', relay: relayUrl },
-        lastOnlineAt: now,
-        device: { id: device.id, name: device.name },
-      }
-    }
-    case 'reconnecting':
-      return {
-        ...previous,
-        connection: { state: 'offline' },
-        lastOnlineAt: previous.connection.state === 'online' ? now : previous.lastOnlineAt,
-      }
-    case 'stopped':
-      return { ...previous, connection: { state: 'stopped', reason: state.reason } }
-  }
+  return reduceWebHost(previous, state, now, relayUrl)
 }
 
 function askPath(
@@ -517,8 +493,53 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       retryRelay: () => done(admin('remote.retryRelay')),
       measureRelays: () => done(admin('remote.measureRelays')),
       useOwnRelay: (input) => admin('remote.useOwnRelay', input),
+      // Web 客户端连接远端主机时，端口隧道与文件收件箱受只读安全边界保护，仅可读设置快照。
+      userForwardsStatus: () =>
+        Promise.resolve({
+          enabled: settings.current().remote.allowUserForwards,
+          activeTunnels: [],
+        }),
+      disconnectAllUserForwards: () => unsupported('manage port forwarding tunnels on the host'),
+      inboxStatus: () => {
+        const inbox = settings.current().remote.inbox
+        const resolvedDir = inbox.dir?.trim() || '~/Downloads/Kettu Drop'
+        return Promise.resolve({
+          resolvedDir,
+          defaultDir: '~/Downloads/Kettu Drop',
+          isCustomDir: inbox.dir !== null && inbox.dir.trim().length > 0,
+          freeBytes: null,
+          requireConfirm: inbox.requireConfirm,
+          minFreeBytes: inbox.minFreeBytes,
+          activeTransfers: 0,
+          recent: [],
+        })
+      },
+      chooseInboxDir: () => unsupported('change the file inbox directory on the host'),
+      openInboxDir: () => unsupported('open the file inbox directory on the host'),
       onChanged: (listener) => adminEvent('remote.changed', (event) => listener(event.status)),
+      onUserForwardsChanged: never,
+      onInboxChanged: never,
       onPairing: (listener) => adminEvent('remote.pairing', (event) => listener(event.event)),
+    },
+    // 配置 E2EE 云同步仅在桌面客户端本机管理，Web 客户端屏蔽全部变更调用。
+    configSync: {
+      getState: () => unsupported('manage E2EE config sync'),
+      enableFresh: () => unsupported('enable E2EE config sync'),
+      restoreWithRecoveryCode: () => unsupported('restore E2EE config sync recovery code'),
+      requestKeyHandoff: () => unsupported('request E2EE config sync key handoff'),
+      approveKeyHandoff: () => unsupported('approve E2EE config sync key handoff'),
+      rejectKeyHandoff: () => unsupported('reject E2EE config sync key handoff'),
+      getRecoveryCode: () => unsupported('view E2EE config sync recovery code'),
+      setEnabled: () => unsupported('toggle E2EE config sync'),
+      setDomainEnabled: () => unsupported('change E2EE config sync domains'),
+      setRelayPushEnabled: () => unsupported('toggle E2EE config sync relay push'),
+      setBackend: () => unsupported('change E2EE config sync backend'),
+      syncNow: () => unsupported('trigger E2EE config sync'),
+      resolveGateItems: () => unsupported('approve E2EE config sync gate items'),
+      resolveConflict: () => unsupported('resolve E2EE config sync conflicts'),
+      restoreSnapshot: () => unsupported('restore E2EE config sync snapshots'),
+      resetCloudVault: () => unsupported('reset E2EE config sync vault'),
+      onChange: never,
     },
     // This page reaches only the host that served it, which Settings > Hosts shows from the
     // connection itself.
@@ -594,24 +615,6 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       chooseRepository: (defaultPath = null) => askPath('project', defaultPath ?? null),
       chooseAgentFolder: () => askPath('agentFolder', null),
       chooseMcpbFile: () => Promise.resolve(null),
-      chooseTokenFile: async () => {
-        const file = await new Promise<File | null>((resolve) => {
-          const input = document.createElement('input')
-          input.type = 'file'
-          let settled = false
-          const finish = (picked: File | null): void => {
-            if (settled) return
-            settled = true
-            resolve(picked)
-          }
-          input.onchange = () => finish(input.files?.[0] ?? null)
-          input.oncancel = () => finish(null)
-          input.click()
-        })
-        if (!file) return null
-        if (file.size > 1024 * 1024) throw new Error('Token file is too large (max 1 MiB)')
-        return { name: file.name, content: await file.text() }
-      },
       chooseAgentBinary: (harnessId) =>
         askPath(
           'agentProgram',
@@ -734,8 +737,8 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       download: () => done(admin('updates.download')),
       cancel: () => done(admin('updates.cancel')),
       restart: () => done(admin('updates.restart')),
-      // The computer's own window asks about its running work; a browser cannot see it.
-      runningWork: () => Promise.resolve({ sessions: [], terminals: [] }),
+      runningWork: () =>
+        admin('updates.runningWork').catch(() => ({ sessions: [], terminals: [] })),
       restartConfirmed: () => done(admin('updates.restart')),
       restartWhenIdle: () => unsupported('restart the computer once its sessions finish'),
       cancelRestartWhenIdle: () => done(admin('updates.cancel')),
@@ -745,6 +748,43 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
           'updates.releaseNotes',
           options?.revalidate ? { version, revalidate: true } : { version },
         ),
+      releaseNotesRange: async (version, options) => {
+        const params: HostAdminParams<'updates.releaseNotesRange'> = {
+          version,
+          ...(options?.fromVersion !== undefined ? { fromVersion: options.fromVersion } : {}),
+          ...(options?.revalidate ? { revalidate: true } : {}),
+          ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        }
+        try {
+          return await admin('updates.releaseNotesRange', params)
+        } catch (error) {
+          // 兼容尚未升级的旧版宿主：若远端不支持范围方法，则优雅回退至单版本更新说明接口。
+          const code =
+            typeof error === 'object' && error !== null && 'code' in error
+              ? String((error as { code?: unknown }).code)
+              : ''
+          const msg = error instanceof Error ? error.message : String(error)
+          if (code === 'unknown_method' || /unknown method/i.test(msg)) {
+            const single = await admin(
+              'updates.releaseNotes',
+              options?.revalidate ? { version, revalidate: true } : { version },
+            )
+            const toVersion = normalizeReleaseVersion(version) ?? single.version
+            const rawFrom = options?.fromVersion
+              ? normalizeReleaseVersion(options.fromVersion)
+              : null
+            const fromVersion =
+              rawFrom && compareReleaseVersions(rawFrom, toVersion) < 0 ? rawFrom : null
+            return {
+              fromVersion,
+              toVersion,
+              releases: [single],
+              ...(fromVersion ? { partial: true } : {}),
+            }
+          }
+          throw error
+        }
+      },
       onChanged: (listener) => adminEvent('updates.changed', (event) => listener(event.status)),
     },
     // Computer use drives the apps of the host; paired devices can only read its status.
@@ -879,6 +919,93 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         link.wake()
         await admin('host.restart', { process: 'agent' })
       },
+    },
+    providers: {
+      list: () =>
+        link.request('providers.list', undefined) as ReturnType<KettuApi['providers']['list']>,
+      get: (providerId) =>
+        link.request('providers.get', { providerId }) as ReturnType<KettuApi['providers']['get']>,
+      presets: (options) =>
+        link.request('providers.presets', options) as ReturnType<KettuApi['providers']['presets']>,
+      create: (input) =>
+        link.request('providers.create', input) as ReturnType<KettuApi['providers']['create']>,
+      update: (providerId, patch) =>
+        link.request('providers.update', { providerId, patch }) as ReturnType<
+          KettuApi['providers']['update']
+        >,
+      setKey: (providerId, apiKey) =>
+        link.request('providers.setKey', { providerId, apiKey }) as ReturnType<
+          KettuApi['providers']['setKey']
+        >,
+      clearKey: (providerId) =>
+        link.request('providers.clearKey', { providerId }) as ReturnType<
+          KettuApi['providers']['clearKey']
+        >,
+      remove: (providerId) =>
+        link.request('providers.remove', { providerId }) as ReturnType<
+          KettuApi['providers']['remove']
+        >,
+      test: (input) =>
+        link.request('providers.test', input) as ReturnType<KettuApi['providers']['test']>,
+      refreshBalance: (providerId) =>
+        link.request('providers.refreshBalance', { providerId }) as ReturnType<
+          KettuApi['providers']['refreshBalance']
+        >,
+      syncModels: (providerId) =>
+        link.request('providers.syncModels', { providerId }) as ReturnType<
+          KettuApi['providers']['syncModels']
+        >,
+      applyModelSync: (input) =>
+        link.request('providers.applyModelSync', input) as ReturnType<
+          KettuApi['providers']['applyModelSync']
+        >,
+      discover: (input) =>
+        link.request('providers.discover', input) as ReturnType<KettuApi['providers']['discover']>,
+      import: (input) =>
+        link.request('providers.import', input) as ReturnType<KettuApi['providers']['import']>,
+      onChanged: (listener) =>
+        link.onHostEvent((event) => {
+          if ((event as HostEvent).type === 'providers.changed') listener()
+        }),
+    },
+    agentProviders: {
+      listAll: () =>
+        link.request('agentProviders.listAll', undefined) as ReturnType<
+          KettuApi['agentProviders']['listAll']
+        >,
+      get: (agentId) =>
+        link.request('agentProviders.get', { agentId }) as ReturnType<
+          KettuApi['agentProviders']['get']
+        >,
+      setSelected: (agentId, selections) =>
+        link.request('agentProviders.setSelected', { agentId, selections }) as ReturnType<
+          KettuApi['agentProviders']['setSelected']
+        >,
+      updateBinding: (agentId, binding) =>
+        link.request('agentProviders.updateBinding', { agentId, binding }) as ReturnType<
+          KettuApi['agentProviders']['updateBinding']
+        >,
+      disconnect: (agentId, providerId) =>
+        link.request('agentProviders.disconnect', { agentId, providerId }) as ReturnType<
+          KettuApi['agentProviders']['disconnect']
+        >,
+      setDefault: (agentId, choice) =>
+        link.request('agentProviders.setDefault', { agentId, choice }) as ReturnType<
+          KettuApi['agentProviders']['setDefault']
+        >,
+      discover: (agentId) =>
+        link.request('agentProviders.discover', { agentId }) as ReturnType<
+          KettuApi['agentProviders']['discover']
+        >,
+      importDiscovered: (input) =>
+        link.request('agentProviders.import', input) as ReturnType<
+          KettuApi['agentProviders']['importDiscovered']
+        >,
+      onChanged: (listener) =>
+        link.onHostEvent((event) => {
+          const e = event as HostEvent
+          if (e.type === 'agentProviders.changed') listener(e.agentId)
+        }),
     },
     terminals: {
       request: ((method: string, params: unknown) =>

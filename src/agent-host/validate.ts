@@ -1,16 +1,10 @@
 import type { McpImportChoice } from '@shared/mcp-discovery'
-import { EXTERNAL_IMPORT_SOURCES, type ExternalImportSource } from '@shared/external-import'
 import type { AntigravityProxyMode, AntigravityProxySaveInput } from '@shared/antigravity-proxy'
 import { isLocalApiMaxMode, type LocalApiSaveInput } from '@shared/local-api'
 // Hand-written guards for every request on the agent host port. A validator returns a fresh
 // params object with only the known fields, or throws `invalid_params` before anything runs.
 
 import { START_MODE_CHARS } from '@shared/agents'
-import {
-  isConfigSyncScope,
-  type ConfigSyncEnvelope,
-  type ConfigSyncScope,
-} from '@shared/config-sync'
 import {
   isPinnedSessionSortMode,
   isSessionSortMode,
@@ -175,6 +169,7 @@ import {
   isPace,
   isStepPick,
   type StepPick,
+  type TaskStepModelPolicy,
 } from '@shared/workflow'
 import type { ClockRequest, ClockZone } from '@shared/usage'
 import {
@@ -187,6 +182,8 @@ import {
   ROUTINE_NAME_CHARS,
   ROUTINE_OPTION_CHARS,
   ROUTINE_OPTION_LIMIT,
+  ROUTINE_PATH_CHARS,
+  ROUTINE_READ_ROOTS_LIMIT,
   PROMPT_CHARS,
   type RoutineChanges,
   type RoutineDraft,
@@ -243,6 +240,12 @@ import {
   ViewDataError,
 } from './plugin-runtime/view-data'
 import { validateProjectIcon, type ProjectIcon } from '@shared/project-icon'
+import {
+  PROJECT_SCRIPT_ID_MAX,
+  PROJECT_SCRIPT_ID_RE,
+  validateProjectScripts,
+  type ProjectScript,
+} from '@shared/project-scripts'
 import { MAX_IGNORED_REPOSITORIES, normalizeRepositoryPath } from './project-repositories'
 import { MAX_PROJECT_FOLDERS, PROJECT_NAME_MAX } from './projects'
 import { TITLE_CHARS } from './session-tools'
@@ -250,6 +253,24 @@ import { MAX_WORKTREE_COPY_PATHS, MAX_WORKTREE_REPOSITORIES } from './storage'
 import { checkIncludeEntry } from './worktrees/copy'
 import { branchFromTemplate, checkWorktreeBranch } from './worktrees/names'
 import { SHEET_LIMITS, type SheetResults } from '@shared/artifact-sheet'
+import {
+  validateApiKeyValue,
+  validateProviderCreate,
+  validateProviderId,
+  validateProviderSyncApply,
+  validateProviderTest,
+  validateProviderUpdate,
+} from './providers/validate'
+import {
+  validateAgentProviderAgentParam,
+  validateAgentProviderDisconnect,
+  validateAgentProviderImport,
+  validateAgentProviderSetDefault,
+  validateAgentProvidersSetSelected,
+  validateAgentProviderUpdateBinding,
+  validateOptionalSessionProvider,
+  validateProvidersDiscover,
+} from './providers/agent-validate'
 
 const ID_CHARS = 256
 const ACP_ID_CHARS = 1_024
@@ -856,6 +877,29 @@ function optionalWorkflowPermissionMode(o: Fields): WorkflowPermissionMode | 'in
   throw invalidParams('permissionMode must be inherit, ask, accept-edits, auto or full-access')
 }
 
+function optionalTaskStepModelPolicy(o: Fields): TaskStepModelPolicy | undefined {
+  const value = o.stepModel
+  if (value === undefined) return undefined
+  const policy = fields(value)
+  if (policy.mode === 'auto') return { mode: 'auto' }
+  if (policy.mode === 'locked') {
+    const pick = stepPickOf(policy.pick)
+    if (!pick) throw invalidParams('stepModel.pick must name an agent, model and effort')
+    if (pick.model !== null && pick.model.trim() === '') {
+      throw invalidParams('stepModel.pick.model must not be empty')
+    }
+    return {
+      mode: 'locked',
+      pick: {
+        ...pick,
+        model: pick.model !== null ? pick.model.trim() : null,
+        effort: pick.effort !== null ? pick.effort.trim() || null : null,
+      },
+    }
+  }
+  throw invalidParams('stepModel must be { mode: "auto" } or { mode: "locked", pick }')
+}
+
 function taskStart(value: unknown, platform: Platform): HostParams<'tasks.start'> {
   const o = fields(value)
   const pace = o.pace === undefined ? 'balanced' : o.pace
@@ -864,8 +908,10 @@ function taskStart(value: unknown, platform: Platform): HostParams<'tasks.start'
   const paceReason = optionalNote(o, 'paceReason', PICK_REASON_CHARS)
   const from = o.from === undefined ? undefined : { sessionId: sessionId(fields(o.from)) }
   const permissionMode = optionalWorkflowPermissionMode(o)
+  const stepModel = optionalTaskStepModelPolicy(o)
   const language = optionalLanguageTag(o)
   const autoAgent = optionalFlag(o, 'autoAgent')
+  const ignorePlanLimits = optionalFlag(o, 'ignorePlanLimits')
   return {
     projectPath: absolutePath(o, 'projectPath', platform),
     workflowId: workflowId(o),
@@ -877,6 +923,8 @@ function taskStart(value: unknown, platform: Platform): HostParams<'tasks.start'
     ...(autoAgent === undefined ? {} : { autoAgent }),
     options: configValues(o.options ?? {}),
     ...(permissionMode === undefined ? {} : { permissionMode }),
+    ...(stepModel === undefined ? {} : { stepModel }),
+    ...(ignorePlanLimits === undefined ? {} : { ignorePlanLimits }),
     ...(o.pins === undefined ? {} : { pins: stepPicks(o.pins) }),
     ...(o.worktree === undefined ? {} : { worktree: worktreeRequest(o.worktree, platform) }),
     ...(from ? { from } : {}),
@@ -906,6 +954,7 @@ function answerSuggestion(value: unknown): HostParams<'workflows.answerSuggestio
     throw invalidParams('answer must be start, decline, another, reconsider, save or not_save')
   }
   const permissionMode = optionalWorkflowPermissionMode(o)
+  const stepModel = optionalTaskStepModelPolicy(o)
   const language = optionalLanguageTag(o)
   return {
     id: suggestionId(o),
@@ -913,6 +962,7 @@ function answerSuggestion(value: unknown): HostParams<'workflows.answerSuggestio
     ...(o.agentId === undefined ? {} : { agentId: agentId(o) }),
     ...(o.options === undefined ? {} : { options: configValues(o.options) }),
     ...(permissionMode === undefined ? {} : { permissionMode }),
+    ...(stepModel === undefined ? {} : { stepModel }),
     ...(language === undefined ? {} : { language }),
   }
 }
@@ -1196,6 +1246,24 @@ function routineProjectPath(o: Fields, platform: Platform): string | null {
   return o.projectPath === null ? null : absolutePath(o, 'projectPath', platform)
 }
 
+/** 校验定时任务的额外可读文件夹列表（必须为合法的本机绝对路径数组，且不超过上限）。 */
+function routineReadRoots(value: unknown, platform: Platform): string[] {
+  if (!Array.isArray(value)) throw invalidParams('readRoots must be a list of folder paths')
+  if (value.length > ROUTINE_READ_ROOTS_LIMIT) {
+    throw invalidParams(`readRoots may have at most ${ROUTINE_READ_ROOTS_LIMIT} folders`)
+  }
+  return value.map((item, index) => {
+    if (typeof item !== 'string' || item.length === 0 || item.length > ROUTINE_PATH_CHARS) {
+      throw invalidParams(`readRoots[${index}] must be a non-empty folder path`)
+    }
+    if (item.includes('\0')) throw invalidParams(`readRoots[${index}] contains a NUL character`)
+    if (!isAbsolutePath(item, platform)) {
+      throw invalidParams(`readRoots[${index}] must be an absolute path`)
+    }
+    return item
+  })
+}
+
 function routineDraft(value: unknown, platform: Platform): RoutineDraft {
   const o = fields(value)
   const name = o.name === undefined ? '' : o.name
@@ -1216,11 +1284,13 @@ function routineDraft(value: unknown, platform: Platform): RoutineDraft {
     }
   }
   const allowSubsessions = optionalFlag(o, 'allowSubsessions')
+  const readRoots = o.readRoots === undefined ? undefined : routineReadRoots(o.readRoots, platform)
   return {
     name,
     prompt: o.prompt,
     agentId: agentId(o),
     projectPath: routineProjectPath(o, platform),
+    ...(readRoots === undefined ? {} : { readRoots }),
     ...(o.botId === undefined
       ? {}
       : {
@@ -1248,6 +1318,7 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
     'prompt',
     'agentId',
     'projectPath',
+    'readRoots',
     'botId',
     'options',
     'trigger',
@@ -1276,6 +1347,7 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
   }
   if (o.agentId !== undefined) changes.agentId = agentId(o)
   if (o.projectPath !== undefined) changes.projectPath = routineProjectPath(o, platform)
+  if (o.readRoots !== undefined) changes.readRoots = routineReadRoots(o.readRoots, platform)
   if (o.botId !== undefined) {
     changes.botId = o.botId === null || o.botId === '' ? null : string(o, 'botId', ID_CHARS)
   }
@@ -1490,6 +1562,7 @@ function botChanges(value: unknown): BotChanges {
     'limits',
     'paused',
     'roleMarkdown',
+    'expectedRoleHash',
     'chatLevel',
     'notify',
     'collab',
@@ -1576,6 +1649,13 @@ function botChanges(value: unknown): BotChanges {
   if (o.paused !== undefined) changes.paused = flag(o, 'paused')
   if (o.roleMarkdown !== undefined) {
     changes.roleMarkdown = boundedText(o, 'roleMarkdown', BOT_ROLE_CHARS)
+  }
+  if (o.expectedRoleHash !== undefined) {
+    const hash = string(o, 'expectedRoleHash', 128)
+    if (!/^[a-f0-9]{64}$/i.test(hash)) {
+      throw invalidParams('expectedRoleHash must be a 64-character hex SHA-256 hash')
+    }
+    changes.expectedRoleHash = hash.toLowerCase()
   }
   if (o.notify !== undefined) {
     const notify = fields(o.notify)
@@ -2374,22 +2454,6 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       return { folder: absolutePath(o, 'folder', platform) }
     },
-    'agents.probeAgyKeychain': none,
-    'agents.importAgyToken': (params) => {
-      const o = fields(params)
-      const src = fields(o.source)
-      if (src.kind === 'keychain') {
-        return { agentId: agentId(o), source: { kind: 'keychain' as const } }
-      }
-      if (src.kind === 'file') {
-        const content = string(src, 'content', 1024 * 1024)
-        if (!content.trim() || content.includes('\0')) {
-          throw invalidParams('token file content is invalid')
-        }
-        return { agentId: agentId(o), source: { kind: 'file' as const, content } }
-      }
-      throw invalidParams('source.kind must be keychain or file')
-    },
     'agents.logout': agent,
     'agents.providerAction': (params) => {
       const o = fields(params)
@@ -3150,12 +3214,19 @@ export function createValidators(platform: Platform): Validators {
           return normalized
         })
       }
+      let scripts: ProjectScript[] | undefined
+      if (o.scripts !== undefined) {
+        const checked = validateProjectScripts(o.scripts)
+        if (!checked.ok) throw invalidParams(checked.reason)
+        scripts = checked.scripts
+      }
       return {
         path,
         ...(name !== undefined ? { name } : {}),
         ...(folders !== undefined ? { folders } : {}),
         ...(icon !== undefined ? { icon } : {}),
         ...(ignoreRepositories !== undefined ? { ignoreRepositories } : {}),
+        ...(scripts !== undefined ? { scripts } : {}),
       }
     },
     'projects.rescan': folder,
@@ -3328,6 +3399,7 @@ export function createValidators(platform: Platform): Validators {
       const title = optionalString(o, 'title', 160)
       const language = optionalLanguageTag(o)
       const options = o.options === undefined ? undefined : configValues(o.options)
+      const provider = validateOptionalSessionProvider(o.provider)
       let scope: import('@shared/routines').PermissionScope | undefined
       if (o.scope !== undefined) {
         if (!isPermissionScope(o.scope)) throw invalidParams('scope is invalid')
@@ -3389,6 +3461,7 @@ export function createValidators(platform: Platform): Validators {
         projectPath: o.projectPath === null ? null : absolutePath(o, 'projectPath', platform),
         ...(parentId !== undefined ? { parentId } : {}),
         ...(options !== undefined ? { options } : {}),
+        ...(provider !== undefined ? { provider } : {}),
         ...(o.prompt !== undefined ? { prompt: promptContent(o.prompt) } : {}),
         ...(preparedId !== undefined ? { preparedId } : {}),
         ...(role !== undefined ? { role } : {}),
@@ -3408,6 +3481,7 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       const parentId = optionalString(o, 'parentId', ID_CHARS)
       const options = o.options === undefined ? undefined : configValues(o.options)
+      const provider = validateOptionalSessionProvider(o.provider)
       if (o.replace !== undefined && typeof o.replace !== 'boolean') {
         throw invalidParams('replace must be a boolean')
       }
@@ -3416,6 +3490,7 @@ export function createValidators(platform: Platform): Validators {
         projectPath: o.projectPath === null ? null : absolutePath(o, 'projectPath', platform),
         ...(parentId !== undefined ? { parentId } : {}),
         ...(options !== undefined ? { options } : {}),
+        ...(provider !== undefined ? { provider } : {}),
         ...(o.replace === true ? { replace: true } : {}),
       }
     },
@@ -3715,12 +3790,14 @@ export function createValidators(platform: Platform): Validators {
         throw invalidParams('summarize must be a boolean')
       }
       const options = o.options === undefined ? undefined : configValues(o.options)
+      const provider = validateOptionalSessionProvider(o.provider)
       const language = optionalLanguageTag(o)
       return {
         sessionId: sessionId(o),
         agentId: agentId(o),
         content: promptContent(o.content),
         ...(options !== undefined ? { options } : {}),
+        ...(provider !== undefined ? { provider } : {}),
         ...(o.summarize === true ? { summarize: true } : {}),
         ...(language !== undefined ? { language } : {}),
       }
@@ -3960,6 +4037,14 @@ export function createValidators(platform: Platform): Validators {
       const problem = replyCommandProblem(command)
       if (problem) throw invalidParams(`command cannot run: ${problem}`)
       return { sessionId: sessionId(o), command, notify: flag(o, 'notify') }
+    },
+    'sessions.runProjectScript': (params) => {
+      const o = fields(params)
+      const scriptId = string(o, 'scriptId', PROJECT_SCRIPT_ID_MAX)
+      if (!PROJECT_SCRIPT_ID_RE.test(scriptId)) {
+        throw invalidParams('scriptId must be a valid project script identifier')
+      }
+      return { sessionId: sessionId(o), scriptId }
     },
     'sessions.unqueue': (params) => {
       const o = fields(params)
@@ -4255,80 +4340,6 @@ export function createValidators(platform: Platform): Validators {
         ...(remoteBranch !== undefined ? { remoteBranch } : {}),
         ...(commitMessage !== undefined ? { commitMessage } : {}),
       }
-    },
-    'configSync.pushToHosts': (params) => {
-      const o = fields(params)
-      if (!Array.isArray(o.hostIds) || o.hostIds.length === 0 || o.hostIds.length > 50) {
-        throw invalidParams('hostIds must be a non-empty array of target host IDs')
-      }
-      const hostIds: string[] = []
-      for (const item of o.hostIds) {
-        if (typeof item !== 'string' || !item.trim() || item.length > ID_CHARS) {
-          throw invalidParams('Each hostId must be a non-empty string')
-        }
-        hostIds.push(item.trim())
-      }
-      if (!Array.isArray(o.scopes) || o.scopes.length === 0 || o.scopes.length > 10) {
-        throw invalidParams('scopes must be a non-empty array of config sync scopes')
-      }
-      const scopes: ConfigSyncScope[] = []
-      for (const item of o.scopes) {
-        if (!isConfigSyncScope(item)) {
-          throw invalidParams(`Unsupported config sync scope: ${String(item)}`)
-        }
-        if (!scopes.includes(item)) scopes.push(item)
-      }
-      return { hostIds, scopes }
-    },
-    'configSync.receiveOffer': (params) => {
-      const o = fields(params)
-      const env = fields(o.envelope)
-      const syncId = string(env, 'syncId', ID_CHARS)
-      const senderName = string(env, 'senderName', 120)
-      const salt = string(env, 'salt', 256)
-      const iv = string(env, 'iv', 256)
-      const authTag = string(env, 'authTag', 256)
-      const ciphertext = string(env, 'ciphertext', 2 * 1024 * 1024)
-      if (!Array.isArray(env.scopes) || env.scopes.length === 0) {
-        throw invalidParams('envelope.scopes must be a non-empty array')
-      }
-      const scopes = env.scopes.filter((s): s is ConfigSyncScope => isConfigSyncScope(s))
-      if (scopes.length === 0) throw invalidParams('envelope.scopes contains no valid scopes')
-      const createdAt = typeof env.createdAt === 'number' ? env.createdAt : Date.now()
-      const expiresAt = typeof env.expiresAt === 'number' ? env.expiresAt : createdAt + 300_000
-      const sum = fields(env.summary)
-      const strList = (v: unknown) =>
-        Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, 100) : []
-      const envelope: ConfigSyncEnvelope = {
-        syncId,
-        senderName,
-        scopes,
-        summary: {
-          gitCredentialHosts: strList(sum.gitCredentialHosts),
-          sshFiles: strList(sum.sshFiles),
-          agentFiles: strList(sum.agentFiles),
-          hasAgentSettings: sum.hasAgentSettings === true,
-        },
-        createdAt,
-        expiresAt,
-        salt,
-        iv,
-        authTag,
-        ciphertext,
-      }
-      return { envelope }
-    },
-    'configSync.listPending': () => undefined,
-    'configSync.applyPending': (params) => {
-      const o = fields(params)
-      return {
-        syncId: string(o, 'syncId', ID_CHARS),
-        code: string(o, 'code', 32),
-      }
-    },
-    'configSync.rejectPending': (params) => {
-      const o = fields(params)
-      return { syncId: string(o, 'syncId', ID_CHARS) }
     },
     'bots.archiveDone': (params) => ({ botId: string(fields(params), 'botId', ID_CHARS) }),
     'bots.archiveRequests': (params) => {
@@ -4825,6 +4836,16 @@ export function createValidators(platform: Platform): Validators {
     'tasks.extendSendBackLimit': (params) => {
       const o = fields(params)
       return { taskId: taskId(o), stepId: stepId(o) }
+    },
+    'tasks.ignorePlanLimits': (params) => {
+      const o = fields(params)
+      const step = o.stepId === undefined ? undefined : stepId(o)
+      const note = optionalNote(o, 'note', TASK_NOTE_CHARS)
+      return {
+        taskId: taskId(o),
+        ...(step === undefined ? {} : { stepId: step }),
+        ...(note === undefined ? {} : { note }),
+      }
     },
     'tasks.cancel': (params) => ({ taskId: taskId(fields(params)) }),
     'tasks.delete': (params) => ({ taskId: taskId(fields(params)) }),
@@ -6107,13 +6128,6 @@ export function createValidators(platform: Platform): Validators {
       }
       return { enabled: o.enabled, order }
     },
-    'antigravity.login.start': (params) => ({ agentId: agentId(fields(params)) }),
-    'antigravity.login.cancel': (params) => ({ agentId: agentId(fields(params)) }),
-    'antigravity.login.status': (params) => ({ agentId: agentId(fields(params)) }),
-    'antigravity.login.submit': (params) => {
-      const o = fields(params)
-      return { agentId: agentId(o), codeOrUrl: string(o, 'codeOrUrl', 4096) }
-    },
     'antigravity.proxy.status': () => ({}),
     'antigravity.proxy.probe': () => ({}),
     'antigravity.proxy.installCore': () => ({}),
@@ -6259,58 +6273,6 @@ export function createValidators(platform: Platform): Validators {
       }
       return out
     },
-    'externalImport.scan': (params) => {
-      if (params === undefined || params === null) return {}
-      const o = fields(params)
-      if (o.sources === undefined) return {}
-      if (!Array.isArray(o.sources) || o.sources.length > EXTERNAL_IMPORT_SOURCES.length) {
-        throw invalidParams('sources must be a list of known external sources')
-      }
-      const allowed = new Set<string>(EXTERNAL_IMPORT_SOURCES)
-      const sources: ExternalImportSource[] = []
-      for (const item of o.sources) {
-        if (typeof item !== 'string' || !allowed.has(item)) {
-          throw invalidParams(`Unknown external import source "${String(item)}"`)
-        }
-        sources.push(item as ExternalImportSource)
-      }
-      return { sources }
-    },
-    'externalImport.run': (params) => {
-      const o = fields(params)
-      if (!Array.isArray(o.projectPaths) || o.projectPaths.length > 500) {
-        throw invalidParams('projectPaths must be an array of at most 500 paths')
-      }
-      if (!Array.isArray(o.sessionIds) || o.sessionIds.length > 2_000) {
-        throw invalidParams('sessionIds must be an array of at most 2000 session ids')
-      }
-      const projectPaths = o.projectPaths.map((item, idx) =>
-        absolutePath({ [`projectPaths[${idx}]`]: item }, `projectPaths[${idx}]`, platform),
-      )
-      const sessionIds = o.sessionIds.map((item, idx) =>
-        string({ [`sessionIds[${idx}]`]: item }, `sessionIds[${idx}]`, ACP_ID_CHARS),
-      )
-      let agentOverrides: Record<string, AgentId> | undefined
-      if (o.agentOverrides !== undefined) {
-        const raw = fields(o.agentOverrides)
-        const entries = Object.entries(raw)
-        if (entries.length > 2_000) {
-          throw invalidParams('agentOverrides holds too many entries')
-        }
-        agentOverrides = {}
-        for (const [key, value] of entries) {
-          if (key.length === 0 || key.length > ACP_ID_CHARS) {
-            throw invalidParams('An agentOverrides session key is invalid')
-          }
-          agentOverrides[key] = agentId({ value }, 'value')
-        }
-      }
-      return {
-        projectPaths,
-        sessionIds,
-        ...(agentOverrides ? { agentOverrides } : {}),
-      }
-    },
     'designTemplates.list': (params) => {
       const o = params === undefined || params === null ? {} : fields(params)
       return {
@@ -6434,6 +6396,58 @@ export function createValidators(platform: Platform): Validators {
     'batchTasks.cancel': (params) => {
       const o = fields(params)
       return { id: string(o, 'id', 80) }
+    },
+    'providers.list': none,
+    'providers.get': (params) => ({ providerId: validateProviderId(fields(params).providerId) }),
+    'providers.presets': (params) => {
+      if (params === undefined || params === null) return undefined
+      const o = fields(params)
+      const refresh = optionalFlag(o, 'refresh')
+      return refresh === undefined ? {} : { refresh }
+    },
+    'providers.create': validateProviderCreate,
+    'providers.update': validateProviderUpdate,
+    'providers.setKey': (params) => {
+      const o = fields(params)
+      return {
+        providerId: validateProviderId(o.providerId),
+        apiKey: validateApiKeyValue(o.apiKey),
+      }
+    },
+    'providers.clearKey': (params) => ({
+      providerId: validateProviderId(fields(params).providerId),
+    }),
+    'providers.remove': (params) => ({
+      providerId: validateProviderId(fields(params).providerId),
+    }),
+    'providers.test': validateProviderTest,
+    'providers.refreshBalance': (params) => ({
+      providerId: validateProviderId(fields(params).providerId),
+    }),
+    'providers.syncModels': (params) => ({
+      providerId: validateProviderId(fields(params).providerId),
+    }),
+    'providers.applyModelSync': validateProviderSyncApply,
+    'providers.discover': validateProvidersDiscover,
+    'providers.import': validateAgentProviderImport,
+    'agentProviders.listAll': none,
+    'agentProviders.get': validateAgentProviderAgentParam,
+    'agentProviders.setSelected': validateAgentProvidersSetSelected,
+    'agentProviders.updateBinding': validateAgentProviderUpdateBinding,
+    'agentProviders.disconnect': validateAgentProviderDisconnect,
+    'agentProviders.setDefault': validateAgentProviderSetDefault,
+    'agentProviders.discover': validateAgentProviderAgentParam,
+    'agentProviders.import': validateAgentProviderImport,
+    'sessions.setProvider': (params) => {
+      const o = fields(params)
+      const provider = validateOptionalSessionProvider(o.provider)
+      if (provider === undefined) throw invalidParams('provider must be an object or null')
+      const sameProtocol = optionalFlag(o, 'sameProtocol')
+      return {
+        sessionId: sessionId(o),
+        provider,
+        ...(sameProtocol !== undefined ? { sameProtocol } : {}),
+      }
     },
   }
 }

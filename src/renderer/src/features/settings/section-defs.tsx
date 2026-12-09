@@ -25,7 +25,7 @@ import { originLabel } from '@shared/browser'
 import { hostDisplayName } from '@shared/remote/hosts'
 import { USER_FONT_ROLES } from '@shared/settings'
 import type { AgentId, HarnessId } from '@shared/thread'
-import { ALWAYS_ON_TOP_SHORTCUT } from '@renderer/app/always-on-top'
+import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { programHere } from '@renderer/features/agents/harness-problem'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { basename, mediumAgo } from '@renderer/lib/format'
@@ -69,6 +69,7 @@ import {
   CheckAllUpdatesButton,
   FleetUpdateCard,
 } from '@renderer/features/updates/fleet-update-card'
+import { canCustomizeToolbarPin, toolbarRow } from '@renderer/features/shell/toolbar-model'
 import { pageRow } from '@renderer/features/sidebar/sidebar-pages'
 import {
   AboutHero,
@@ -135,7 +136,6 @@ import {
   OtherAccountHosts,
   SelfRow,
 } from './hosts-section'
-import { SyncConfigButton } from './config-sync-dialog'
 import { ClientRelayNodesSummary } from './client-relay-nodes'
 import {
   AutoPublishSwitch,
@@ -214,6 +214,7 @@ import {
 } from './sections'
 import { useAllowedSites } from './allowed-sites'
 import { SidebarCard } from './sidebar-pages'
+import { ToolbarCard } from './toolbar-settings'
 import { ThemeTiles } from './theme-section'
 import {
   ClearRecord,
@@ -474,10 +475,18 @@ export function useAppearanceSection(): SectionDef {
   })
   const conversation = group('conversation', t('appearance.groups.conversation'))
   const windowGroup = group('window', t('appearance.groups.window'))
+  const toolbar = group('toolbar', t('appearance.groups.toolbar'), {
+    description: t(
+      isMac && !isWeb ? 'appearance.toolbar.description' : 'appearance.toolbar.descriptionBand',
+    ),
+    card: (rows) => <ToolbarCard rows={rows} />,
+  })
   const sidebar = group('sidebar', t('appearance.groups.sidebar'), {
     card: (rows) => <SidebarCard rows={rows} />,
   })
   const sidebarOrder = useHostScope().useSettingsStore((s) => s.settings.appearance.sidebarOrder)
+  const toolbarLeft = useHostScope().useSettingsStore((s) => s.settings.appearance.toolbarLeft)
+  const toolbarRight = useHostScope().useSettingsStore((s) => s.settings.appearance.toolbarRight)
   const appIconDescription = t(
     isMac
       ? 'appearance.appIcon.description'
@@ -490,8 +499,9 @@ export function useAppearanceSection(): SectionDef {
     zoomIn: zoomKeys[0],
     zoomOut: zoomKeys[1],
   })
+  const alwaysOnTopShortcut = useFormattedShortcut('toggleAlwaysOnTop')
   const alwaysOnTopDescription = t('appearance.alwaysOnTop.description', {
-    shortcut: formatShortcut(ALWAYS_ON_TOP_SHORTCUT),
+    shortcut: alwaysOnTopShortcut,
   })
   return {
     id: 'appearance',
@@ -585,6 +595,27 @@ export function useAppearanceSection(): SectionDef {
         group: windowGroup,
         render: () => <AlwaysOnTop label={t('appearance.alwaysOnTop.name')} />,
       },
+      // Drawn by the Toolbar card, which splits them into Left and Right sections.
+      {
+        id: toolbarRow('toggle'),
+        setting: 'appearance.toolbar-toggle',
+        group: toolbar,
+        render: () => null,
+      },
+      {
+        id: toolbarRow('history'),
+        setting: 'appearance.toolbar-history',
+        group: toolbar,
+        render: () => null,
+      },
+      ...[...toolbarLeft, ...toolbarRight]
+        .filter((item) => canCustomizeToolbarPin || item !== 'pin')
+        .map((item) => ({
+          id: toolbarRow(item),
+          setting: `appearance.toolbar-${item}` as const,
+          group: toolbar,
+          render: () => null,
+        })),
       {
         id: 'sidebar-hover',
         setting: 'appearance.sidebar-hover',
@@ -1567,7 +1598,6 @@ function useDesktopHostsSection(): SectionDef {
     actions: (
       <>
         {hasRemoteHosts && <CheckAllUpdatesButton />}
-        <SyncConfigButton />
         <ConnectPhoneButton />
         <AddHostButton />
       </>

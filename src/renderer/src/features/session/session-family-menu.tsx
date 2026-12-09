@@ -1,6 +1,5 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import {
-  AiChat02Icon,
   Alert02Icon,
   ArrowDown01Icon,
   ArrowRight01Icon,
@@ -20,6 +19,7 @@ import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Button } from '@renderer/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { Spinner } from '@renderer/components/ui/spinner'
+import { Glyph } from '@renderer/features/shell/glyph'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import { exactCount, money, shortAgo, tokens } from '@renderer/lib/format'
 import { cn } from '@renderer/lib/utils'
@@ -27,6 +27,7 @@ import { agentName } from '@renderer/stores/agents'
 import { hostOfSession, sessionTitle } from '@renderer/stores/sessions'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { openSession } from '@renderer/stores/view'
+import { SUBAGENT_ICON } from './subagent/icon'
 import { BackgroundDots, TurnDots } from './turn-dots'
 import {
   FINISHED_FILTER_THRESHOLD,
@@ -182,22 +183,27 @@ export function SessionFamilyMenu({
         aria-label={triggerLabel}
         title={triggerLabel}
         data-testid="session-family-trigger"
-        className="ks-crumb ks-family-trigger h-6.5 min-w-16 shrink-1000 gap-1.5 pr-1.5 pl-1.5 font-normal"
+        className="ks-crumb ks-family-trigger h-6.5 min-w-24 shrink-1000 justify-start gap-1.5 pr-1.5 pl-1.5 font-normal"
       >
         {parent.origin === 'subagent' ? (
-          <Icon icon={AiChat02Icon} size={14} />
+          <Glyph icon={SUBAGENT_ICON} size={14} className="shrink-0" />
         ) : (
-          <AgentMark agent={parent.agentId} size={14} hostId={hostOfSession(parent)} />
+          <AgentMark
+            agent={parent.agentId}
+            size={14}
+            hostId={hostOfSession(parent)}
+            className="shrink-0"
+          />
         )}
-        <span className="ks-crumb__label max-w-28 truncate">{parentTitle}</span>
-        <span className="ks-crumb__label inline-flex items-center gap-1.5">
+        <span className="ks-crumb__label min-w-0 max-w-28 truncate">{parentTitle}</span>
+        <span className="ks-crumb__label inline-flex shrink-0 items-center gap-1.5">
           <TriggerActivityDot activity={family.activity} />
           <span aria-hidden className="ks-family-trigger__count tabular">
             {family.members.length}
           </span>
         </span>
-        <span aria-hidden className="ks-crumb__label inline-flex items-center">
-          <Icon icon={ArrowDown01Icon} size={12} />
+        <span aria-hidden className="ks-crumb__label inline-flex shrink-0 items-center">
+          <Glyph icon={ArrowDown01Icon} size={12} className="shrink-0" />
         </span>
       </Button>
     ) : (
@@ -217,7 +223,7 @@ export function SessionFamilyMenu({
           <TriggerActivityDot activity={triggerSummary.childActivity} />
         ) : (
           <span aria-hidden className="ks-chip__compact-icon">
-            <Icon icon={AiChat02Icon} size={13} />
+            <Icon icon={SUBAGENT_ICON} size={13} />
           </span>
         )}
         <span className="ks-chip__text ks-chip__full">{chipText}</span>
@@ -738,7 +744,7 @@ function FamilyMemberRow({
       >
         <span className="ks-family__icon">
           {isSubagent ? (
-            <Icon icon={AiChat02Icon} size={14} />
+            <Icon icon={SUBAGENT_ICON} size={14} />
           ) : (
             <AgentMark agent={summary.agentId} size={14} hostId={hostOfSession(summary)} />
           )}

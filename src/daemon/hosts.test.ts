@@ -247,13 +247,6 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
             result: { ok: true, branch: 'kettu/fleet/test' },
           })
           return
-        case 'configSync.receiveOffer':
-          remote.send({
-            type: 'response',
-            id: msg.id,
-            result: { received: true },
-          })
-          return
         default:
           remote.send({
             type: 'error',
@@ -376,31 +369,10 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
         sessionId: 'work-remote-1',
         mode: 'push',
       },
-      config_sync_offer: {
-        kind: 'config_sync_offer',
-        hostId: HOST_ONLINE,
-        envelope: {
-          syncId: 'sync-1',
-          senderName: 'Mini',
-          scopes: ['git_credentials'],
-          summary: {
-            gitCredentialHosts: ['github.com'],
-            sshFiles: [],
-            agentFiles: [],
-            hasAgentSettings: false,
-          },
-          createdAt: 1,
-          expiresAt: 2,
-          salt: 'salt',
-          iv: 'iv',
-          authTag: 'tag',
-          ciphertext: 'cipher',
-        },
-      },
     }
 
     const kinds = Object.keys(allCalls) as BotRemoteCall['kind'][]
-    expect(kinds).toHaveLength(19)
+    expect(kinds).toHaveLength(18)
 
     for (const kind of kinds) {
       const answer = await hosts.runBotRemoteCall(allCalls[kind])

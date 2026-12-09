@@ -358,6 +358,35 @@
   "history": {
     "label": "History"
   },
+  "stash": {
+    "title": "Stashed prompts",
+    "stashAction": "Stash prompt",
+    "stashCurrent": "Stash current",
+    "stashTooltip": "Stash prompt <shortcut>{{shortcut}}</shortcut>",
+    "openTooltip_one": "Stashed prompts ({{count}})",
+    "openTooltip_other": "Stashed prompts ({{count}})",
+    "badgeLabel_one": "{{count}} stashed prompt",
+    "badgeLabel_other": "{{count}} stashed prompts",
+    "emptyToStash": "Nothing to stash",
+    "stashed": "Prompt stashed",
+    "stashedMemoryOnly": "Prompt stashed for this session; local storage is full",
+    "restore": "Restore",
+    "restoreHint": "Restore to composer",
+    "restored": "Restored to composer",
+    "restoredSwapped": "Restored to composer · previous draft stashed",
+    "skippedOtherHost_one": "{{count}} attachment from another computer wasn’t restored",
+    "skippedOtherHost_other": "{{count}} attachments from another computer weren’t restored",
+    "delete": "Delete",
+    "clearAll": "Clear all",
+    "confirmClearAll": "Confirm clear",
+    "footer": "Click to restore without sending · {{shortcut}} to stash",
+    "attachmentsOnly_one": "{{count}} attachment",
+    "attachmentsOnly_other": "{{count}} attachments",
+    "artifactsOnly_one": "{{count}} artifact",
+    "artifactsOnly_other": "{{count}} artifacts",
+    "elementsOnly_one": "{{count}} page element",
+    "elementsOnly_other": "{{count}} page elements"
+  },
   "rewound": {
     "turns_one": "Rewound {{count}} turn",
     "turns_other": "Rewound {{count}} turns",
@@ -366,6 +395,12 @@
   },
   "slash": {
     "heading": "Commands",
+    "multiAgentGroup": "Multi-agent collaboration",
+    "swarmPreviewBadge": "Preview · High multi-agent usage",
+    "swarmBoardDesc": "Open this session’s Swarm panel on the right",
+    "swarmBoardBadge": "Local · {{shortcut}}",
+    "swarmBoardOpened": "Opened Swarm panel",
+    "swarmBoardEmpty": "No Swarm is active in this session yet",
     "loading": "Listing commands…",
     "chooseProject": "Choose a project to list its commands",
     "yours": "Yours",
@@ -554,5 +589,29 @@
     "cancel": "Cancel",
     "confirm": "Confirm and delegate",
     "confirmOnHost": "Delegate to {{host}}"
+  },
+  "providers": {
+    "officialGroup": "Official login",
+    "officialGroupWithPlan": "Official · {{plan}}",
+    "localGroupName": "{{name}} · Local proxy",
+    "notRunning": "Not running",
+    "reasoningTag": "Reasoning",
+    "routerModelDesc": "Router group · picked by {{name}}",
+    "routerModelCaption": "{{name}} · {{model}} · picks the model each turn",
+    "handoffInlineNote": "Hands off like switching agents: keeps conversation, rebuilds prompt cache",
+    "handoffCaption": "Hands off like switching agents",
+    "menuAction": "Manage model providers…",
+    "switchNotice": {
+      "title": "Next turn switches to {{target}}",
+      "sameProtocol": "Same-protocol switch takes effect on the next turn; prompt cache rebuilds from scratch.",
+      "thinkingFormat": "{{target}} cannot read reasoning blocks left by {{current}}. The next turn hands off like switching agents: the conversation stays, and prompt cache rebuilds from scratch.",
+      "protocol": "Different wire protocol. The next turn hands off like switching agents: the conversation stays, and prompt cache rebuilds from scratch.",
+      "officialBoundary": "Crossing between official login and a model provider hands off like switching agents: the conversation stays, and prompt cache rebuilds from scratch."
+    },
+    "downNotice": {
+      "localTitle": "{{provider}} isn’t running",
+      "localBody": "This session uses {{target}}, so messages can’t be sent right now. Start {{provider}} and try again, or switch to another model.",
+      "switchModel": "Switch model"
+    }
   }
 }

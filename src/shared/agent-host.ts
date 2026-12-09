@@ -34,7 +34,6 @@ import type { CodebuddyShellOverride, CodebuddySite, PromptCacheTtl } from './ag
 import type {
   AntigravityAccountsSnapshot,
   AntigravityFailoverSettings,
-  AntigravityLoginState,
 } from './antigravity-accounts'
 export type {
   AntigravityAccountInfo,
@@ -42,7 +41,6 @@ export type {
   AntigravityFailoverSettings,
   AntigravityFamilyQuota,
   AntigravityLoginPhase,
-  AntigravityLoginState,
   AntigravityModelFamily,
   AntigravityModelQuota,
   AntigravitySyncResult,
@@ -64,22 +62,6 @@ export type {
   LocalApiSaveInput,
   LocalApiStatus,
 } from './local-api'
-import type {
-  ExternalImportRunInput,
-  ExternalImportRunResult,
-  ExternalImportScan,
-  ExternalImportSource,
-} from './external-import'
-export type {
-  ExternalImportFailure,
-  ExternalImportProject,
-  ExternalImportRunInput,
-  ExternalImportRunResult,
-  ExternalImportScan,
-  ExternalImportSession,
-  ExternalImportSource,
-  ExternalImportSourceSummary,
-} from './external-import'
 import type { CompactUnit } from './auto-compact'
 import type {
   AutoFixRetryParams,
@@ -90,6 +72,29 @@ import type {
 import type { DeviceAccessDecision } from './device-agent'
 import type { ExternalMcpStatus } from './external-mcp'
 import type { SshAccessLease, SshLeaseDurationMinutes, SshTestResult } from './ssh-vault'
+import type {
+  AgentDefaultProviderChoice,
+  AgentProviderBindingUpdateInput,
+  AgentProviderImportResult,
+  AgentProviderSelectionInput,
+  AgentProvidersConfig,
+  DiscoveredConfigProvider,
+  SessionProviderSwitchResult,
+} from './agent-providers'
+import type {
+  ModelProvider as ProviderEntry,
+  ProviderBalance as ProviderBalanceReading,
+  ProviderCreateInput,
+  ProviderDiscoverInput,
+  ProviderImportInput,
+  ProviderImportResult,
+  ProviderPresetsState,
+  ProviderSyncApplyInput,
+  ProviderSyncModelsResult,
+  ProviderTestInput,
+  ProviderTestResult,
+  ProviderUpdatePatch,
+} from './providers'
 import type { GenUiState } from './genui'
 import type { DecisionAnswerKind } from './decision'
 import type { ArtifactChanges } from './artifact-changes'
@@ -151,13 +156,6 @@ import type {
 } from './browser'
 export type { SessionBrowserTab } from './browser'
 import type { ComputerAppDecision } from './computer-use'
-import type {
-  ConfigSyncApplyResult,
-  ConfigSyncEnvelope,
-  ConfigSyncPendingView,
-  ConfigSyncPushResult,
-  ConfigSyncScope,
-} from './config-sync'
 import type { ControlOutcome, SurfaceAccessDecision } from './control'
 import type { ContextBreakdown, ContextEstimates } from './context'
 import type {
@@ -185,6 +183,8 @@ import type { IdleReleaseState } from './idle-release'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { ProjectIcon } from './project-icon'
 export type { ProjectIcon, ProjectIconColor, ProjectIconName } from './project-icon'
+import type { ProjectScript } from './project-scripts'
+export type { ProjectScript, ProjectScriptIcon } from './project-scripts'
 export type { SessionInterrupted, SessionInterruptedReason } from './thread'
 import type {
   AgentOwnPlugins,
@@ -310,6 +310,8 @@ import type {
 } from './routines'
 import type { AgentColor } from './settings'
 import type { CatalogSection } from './settings-catalog'
+import type { SwarmBadgeSummary } from './swarm'
+export type { SwarmBadgeSummary } from './swarm'
 import type { TurnPhase } from './turn-phase'
 import type { TurnUndoFileDigest, TurnUndoPreview, TurnUndoResult } from './turn-undo'
 import type {
@@ -324,6 +326,7 @@ import type {
   WorkflowSuggestion,
   StepPick,
   TaskStart,
+  TaskStepModelPolicy,
   TaskSummary,
   TaskView,
 } from './workflow'
@@ -351,6 +354,7 @@ import type {
   FromSession,
   MarketPublishAsk,
   SessionInterrupted,
+  SessionProviderView,
   SessionSnapshot,
   SessionStatus,
   SessionUsage,
@@ -733,15 +737,6 @@ export interface AgyFolderProbe {
   hasSessions: boolean
 }
 
-/** Read-only probe of this computer's system keyring for a snapshotable Antigravity sign-in. */
-export interface AgyKeychainProbe {
-  available: boolean
-  email: string | null
-}
-
-/** Source used to import OAuth credentials into an isolated Antigravity agent folder. */
-export type AgyTokenImportSource = { kind: 'keychain' } | { kind: 'file'; content: string }
-
 /** Isolation status and fallback terminal commands for a Google Antigravity agent. */
 export interface AgyIsolationInfo {
   mode: 'file' | 'keychain'
@@ -904,6 +899,8 @@ export interface AgentStatus {
     deleteSession: boolean
     forkSession: boolean
     forkAtMessage: boolean // `session/fork` up to a message, through the adapters' fork point
+    /** 上游仅原生支持末尾分叉时，历史消息点分叉自动降级为携带截断上下文的新会话。 */
+    forkAtMessageFallback?: boolean
     steering: boolean // `_session/steering` into a running turn
     rewind?: boolean // cuts a session's conversation before a turn, for an edit from a message
     rewindFiles?: boolean // that cut also takes back the files the agent changed since
@@ -1191,6 +1188,8 @@ export interface Project {
    * and are not yet added to the project. Suggested only; never auto-authorized.
    */
   suggestedFolders?: SuggestedFolder[]
+  /** 项目级自定义一键脚本列表，按用户配置的顺序展示（未配置时省略）。 */
+  scripts?: ProjectScript[]
 }
 
 /** One external folder suggested by a `.code-workspace` file in the project folder. */
@@ -1304,6 +1303,8 @@ export interface SessionSummary {
   scratch: boolean // started with No project: projectPath is its own scratch folder
   title: string | null
   status: SessionStatus
+  /** 会话当前或最近一次失败的具体错误信息（仅存在错误时提供，旧版本宿主可能省略）。 */
+  error?: string | null
   attention: SessionAttention
   // What waits for the user in this session alone: its requests, and on newer hosts its workflow
   // suggestions that wait for an answer, until answered or the session's next turn starts
@@ -1323,6 +1324,8 @@ export interface SessionSummary {
   dismissedReferences?: string[] // GitHub PR/issue/stack URLs manually detached from this session
   cache: PromptCache | null // the main thread's prompt cache as its last turn or request left it
   model: string | null // the model option then, for an estimate of the cache's lifetime
+  /** 会话选用的第三方模型服务商；为 null 或缺省表示走默认透传或官方登录。 */
+  provider?: SessionProviderView | null
   pinnedAt: number | null // when the user pinned it; a top-level session only
   archivedAt: number | null // when the user archived it; off the sidebar while set
   acpSessionId: string | null // the harness's own id for it, which its CLI resumes; null until known
@@ -1354,6 +1357,8 @@ export interface SessionSummary {
   // Set when an actively running turn was interrupted by a restart, update, or crash; absent when
   // cleared or on older hosts
   interrupted?: SessionInterrupted | null
+  /** 活跃或历史 Swarm 协同的轻量徽标摘要；非 Swarm 会话缺省或为 null。 */
+  swarm?: SwarmBadgeSummary | null
 }
 
 /**
@@ -1664,7 +1669,12 @@ export interface DiagnosticsBundle {
   environmentInfo: EnvironmentInfo
   agents: AgentDiagnostics[]
   sessions: SessionSummary[]
-  log: { at: number; level: 'info' | 'warn' | 'error'; message: string }[]
+  log: {
+    at: number
+    level: 'info' | 'warn' | 'error'
+    message: string
+    data?: Record<string, unknown>
+  }[]
   /** The last stderr of each MCP server instance, keys masked; absent from older hosts. */
   mcpLogs?: (McpServerLog & { server: string })[]
 }
@@ -1693,13 +1703,6 @@ export interface HostContract {
   'agents.cancelAgyLogin': { params: { agentId: AgentId }; result: void }
   // Probes an existing folder for Antigravity tokens, config and sessions before adding it.
   'agents.probeAgyFolder': { params: { folder: string }; result: AgyFolderProbe }
-  // Read-only probe of this computer's system keyring for a snapshotable Antigravity sign-in.
-  'agents.probeAgyKeychain': { params: void; result: AgyKeychainProbe }
-  // Imports an OAuth token snapshot (from system keyring or token file) into an isolated agent.
-  'agents.importAgyToken': {
-    params: { agentId: AgentId; source: AgyTokenImportSource }
-    result: { email: string | null }
-  }
   'agents.logout': { params: { agentId: AgentId }; result: void }
   'agents.providerAction': { params: AgentProviderAction; result: void }
   'agents.retry': { params: { agentId: AgentId }; result: void }
@@ -2020,6 +2023,8 @@ export interface HostContract {
       icon?: ProjectIcon | null
       // Paths relative to the project folder of found repositories to leave out.
       ignoreRepositories?: string[]
+      // 项目级自定义一键脚本列表；传空数组表示清空全部自定义脚本。
+      scripts?: ProjectScript[]
     }
     result: Project
   }
@@ -2092,6 +2097,8 @@ export interface HostContract {
       projectPath: string | null
       parentId?: string
       options?: Record<string, string | boolean>
+      /** 显式指定本次会话使用的模型服务商；传 null 表示显式切回官方账号；省略时沿用默认配置且不强制隔离。 */
+      provider?: SessionProviderView | null
       prompt?: UserContent[]
       preparedId?: string
       // A new worktree, cut from `base`, to work in; `branch` is the user's name for its branch,
@@ -2241,31 +2248,6 @@ export interface HostContract {
       commitMessage?: string
     }
     result: BotSyncFleetBranchResult
-  }
-  /** Encrypts selected credentials/agent configs with a one-time verification code and sends to paired hosts. */
-  'configSync.pushToHosts': {
-    params: { hostIds: string[]; scopes: ConfigSyncScope[] }
-    result: ConfigSyncPushResult
-  }
-  /** Receives an encrypted config sync envelope from another paired host (awaits user verification code). */
-  'configSync.receiveOffer': {
-    params: { envelope: ConfigSyncEnvelope }
-    result: ConfigSyncPendingView
-  }
-  /** Lists pending inbound encrypted config sync offers on this host. */
-  'configSync.listPending': {
-    params: undefined
-    result: ConfigSyncPendingView[]
-  }
-  /** Verifies the 8-character code, decrypts, and merges the pending config sync bundle on this host. */
-  'configSync.applyPending': {
-    params: { syncId: string; code: string }
-    result: ConfigSyncApplyResult
-  }
-  /** Rejects and discards a pending inbound config sync offer. */
-  'configSync.rejectPending': {
-    params: { syncId: string }
-    result: void
   }
   'bots.archiveDone': { params: { botId: string }; result: { archived: number } }
   /** Dismisses finished or approval-timed-out requests from the Tasks panel without deleting history. */
@@ -2588,6 +2570,8 @@ export interface HostContract {
       options?: Record<string, string | boolean>
       // Explicit task-level permission override for `start`, or `'inherit'` for the source session.
       permissionMode?: WorkflowPermissionMode | 'inherit'
+      // Optional per-task step model policy for `start`: Auto or locked Agent/model/effort.
+      stepModel?: TaskStepModelPolicy
       // Optional BCP 47 UI language tag of the client starting the task, for auto-generated titles.
       language?: string
     }
@@ -2623,6 +2607,11 @@ export interface HostContract {
   'tasks.runLocal': { params: { taskId: string; stepId: string }; result: TaskView }
   // 退回达到上限后单次追加 +1 轮上限并继续推进。
   'tasks.extendSendBackLimit': { params: { taskId: string; stepId: string }; result: TaskView }
+  // 为本次工作流标记跳过本地套餐限额预检并立即恢复当前受限步骤。
+  'tasks.ignorePlanLimits': {
+    params: { taskId: string; stepId?: string; note?: string }
+    result: TaskView
+  }
   'tasks.cancel': { params: { taskId: string }; result: TaskView }
   // A task that is not running, with its steps' sessions.
   'tasks.delete': { params: { taskId: string }; result: void }
@@ -2655,6 +2644,8 @@ export interface HostContract {
       projectPath: string | null
       parentId?: string
       options?: Record<string, string | boolean>
+      /** 显式指定预建会话使用的模型服务商；传 null 表示显式切回官方账号；省略时沿用默认配置。 */
+      provider?: SessionProviderView | null
       replace?: boolean
     }
     result: SessionSummary
@@ -2665,14 +2656,6 @@ export interface HostContract {
     params: { agentId: AgentId; projectPath: string; acpSessionId: string; fork?: boolean }
     result: SessionSummary
   }
-  'externalImport.scan': {
-    params: { sources?: ExternalImportSource[] }
-    result: ExternalImportScan
-  }
-  'externalImport.run': {
-    params: ExternalImportRunInput
-    result: ExternalImportRunResult
-  }
   'antigravity.accounts': {
     params: { refresh?: boolean }
     result: AntigravityAccountsSnapshot
@@ -2680,22 +2663,6 @@ export interface HostContract {
   'antigravity.failover.save': {
     params: AntigravityFailoverSettings
     result: AntigravityAccountsSnapshot
-  }
-  'antigravity.login.start': {
-    params: { agentId: AgentId }
-    result: AntigravityLoginState
-  }
-  'antigravity.login.submit': {
-    params: { agentId: AgentId; codeOrUrl: string }
-    result: AntigravityLoginState
-  }
-  'antigravity.login.cancel': {
-    params: { agentId: AgentId }
-    result: AntigravityLoginState
-  }
-  'antigravity.login.status': {
-    params: { agentId: AgentId }
-    result: AntigravityLoginState
   }
   'antigravity.proxy.status': {
     params: Record<string, never>
@@ -2938,6 +2905,8 @@ export interface HostContract {
       agentId: AgentId
       content: UserContent[]
       options?: Record<string, string | boolean>
+      /** 交接目标使用的模型服务商；传 null 表示显式切回官方账号。 */
+      provider?: SessionProviderView | null
       summarize?: boolean
       language?: string
     }
@@ -3087,6 +3056,13 @@ export interface HostContract {
   'sessions.runCommand': {
     params: { sessionId: string; command: string; notify: boolean }
     result: { terminalId: string; notified: boolean }
+  }
+  /**
+   * 在当前会话的工作目录（含 worktree）对应的内置终端中一键运行已持久化的项目脚本。
+   */
+  'sessions.runProjectScript': {
+    params: { sessionId: string; scriptId: string }
+    result: { terminalId: string }
   }
   'sessions.unqueue': {
     params: { sessionId: string; itemId: string; holdForUndo?: boolean }
@@ -3880,6 +3856,72 @@ export interface HostContract {
     params: { serverIds: string[] }
     result: SshTestResult[]
   }
+  // 本机静态模型服务商库（不含自建运行时网关）。
+  'providers.list': { params: void; result: ProviderEntry[] }
+  'providers.get': { params: { providerId: string }; result: ProviderEntry | null }
+  'providers.presets': { params: { refresh?: boolean } | void; result: ProviderPresetsState }
+  'providers.create': { params: ProviderCreateInput; result: ProviderEntry }
+  'providers.update': {
+    params: { providerId: string; patch: ProviderUpdatePatch }
+    result: ProviderEntry
+  }
+  'providers.setKey': {
+    params: { providerId: string; apiKey: string }
+    result: ProviderEntry
+  }
+  'providers.clearKey': { params: { providerId: string }; result: ProviderEntry }
+  'providers.remove': { params: { providerId: string }; result: void }
+  'providers.test': { params: ProviderTestInput; result: ProviderTestResult }
+  'providers.refreshBalance': {
+    params: { providerId: string }
+    result: ProviderBalanceReading | null
+  }
+  'providers.syncModels': { params: { providerId: string }; result: ProviderSyncModelsResult }
+  'providers.applyModelSync': { params: ProviderSyncApplyInput; result: ProviderEntry }
+  'providers.discover': {
+    params: ProviderDiscoverInput | undefined
+    result: DiscoveredConfigProvider[]
+  }
+  'providers.import': { params: ProviderImportInput; result: ProviderImportResult }
+  'agentProviders.listAll': { params: void; result: Partial<Record<AgentId, AgentProvidersConfig>> }
+  'agentProviders.get': { params: { agentId: AgentId }; result: AgentProvidersConfig }
+  'agentProviders.setSelected': {
+    params: { agentId: AgentId; selections: AgentProviderSelectionInput[] }
+    result: AgentProvidersConfig
+  }
+  'agentProviders.updateBinding': {
+    params: { agentId: AgentId; binding: AgentProviderBindingUpdateInput }
+    result: AgentProvidersConfig
+  }
+  'agentProviders.disconnect': {
+    params: { agentId: AgentId; providerId: string }
+    result: AgentProvidersConfig
+  }
+  'agentProviders.setDefault': {
+    params: { agentId: AgentId; choice: AgentDefaultProviderChoice | null }
+    result: AgentProvidersConfig
+  }
+  'agentProviders.discover': {
+    params: { agentId: AgentId }
+    result: DiscoveredConfigProvider[]
+  }
+  'agentProviders.import': {
+    params: {
+      agentId: AgentId
+      discoveredId: string
+      name: string
+      bindAgent?: boolean
+    }
+    result: AgentProviderImportResult
+  }
+  'sessions.setProvider': {
+    params: {
+      sessionId: string
+      provider: SessionProviderView | null
+      sameProtocol?: boolean
+    }
+    result: SessionProviderSwitchResult
+  }
 }
 
 export type HostMethod = keyof HostContract
@@ -3918,8 +3960,6 @@ export const HOST_METHODS = [
   'agents.finishAgyLogin',
   'agents.cancelAgyLogin',
   'agents.probeAgyFolder',
-  'agents.probeAgyKeychain',
-  'agents.importAgyToken',
   'agents.logout',
   'agents.providerAction',
   'agents.retry',
@@ -4056,14 +4096,8 @@ export const HOST_METHODS = [
   'sessions.prepare',
   'sessions.discard',
   'sessions.import',
-  'externalImport.scan',
-  'externalImport.run',
   'antigravity.accounts',
   'antigravity.failover.save',
-  'antigravity.login.start',
-  'antigravity.login.submit',
-  'antigravity.login.cancel',
-  'antigravity.login.status',
   'antigravity.proxy.status',
   'antigravity.proxy.save',
   'antigravity.proxy.refreshSubscription',
@@ -4146,6 +4180,7 @@ export const HOST_METHODS = [
   'sessions.contextEstimates',
   'sessions.queue',
   'sessions.runCommand',
+  'sessions.runProjectScript',
   'sessions.unqueue',
   'sessions.restoreUnqueued',
   'sessions.discardUnqueued',
@@ -4207,11 +4242,6 @@ export const HOST_METHODS = [
   'bots.moveIn',
   'bots.prepareFleetRepo',
   'bots.syncFleetBranch',
-  'configSync.pushToHosts',
-  'configSync.receiveOffer',
-  'configSync.listPending',
-  'configSync.applyPending',
-  'configSync.rejectPending',
   'bots.archiveDone',
   'bots.archiveRequests',
   'bots.cleanupRequests',
@@ -4298,6 +4328,7 @@ export const HOST_METHODS = [
   'tasks.reopenRound',
   'tasks.runLocal',
   'tasks.extendSendBackLimit',
+  'tasks.ignorePlanLimits',
   'tasks.cancel',
   'tasks.delete',
   'tasks.note',
@@ -4484,6 +4515,29 @@ export const HOST_METHODS = [
   'ssh.listLeases',
   'ssh.revokeLease',
   'ssh.probeServers',
+  'providers.list',
+  'providers.get',
+  'providers.presets',
+  'providers.create',
+  'providers.update',
+  'providers.setKey',
+  'providers.clearKey',
+  'providers.remove',
+  'providers.test',
+  'providers.refreshBalance',
+  'providers.syncModels',
+  'providers.applyModelSync',
+  'providers.discover',
+  'providers.import',
+  'agentProviders.listAll',
+  'agentProviders.get',
+  'agentProviders.setSelected',
+  'agentProviders.updateBinding',
+  'agentProviders.disconnect',
+  'agentProviders.setDefault',
+  'agentProviders.discover',
+  'agentProviders.import',
+  'sessions.setProvider',
 ] as const satisfies readonly HostMethod[]
 
 /** `sessions.list({ since })` 返回的修订号增量同步结果。 */
@@ -4610,6 +4664,8 @@ export type HostEvent =
   | { type: 'browser.askAnswered'; sessionId: string; outcome: ControlOutcome }
   // To ports watching or showing a session: the session's reported browser tabs changed.
   | { type: 'browser.tabs'; sessionId: string; tabs: SessionBrowserTab[] }
+  | { type: 'providers.changed' }
+  | { type: 'agentProviders.changed'; agentId: AgentId }
 
 /** 后台任务完整运行日志的分段读取结果（供居中日志弹窗按需向前分页加载与实时跟随）。 */
 export interface TaskLogResult {

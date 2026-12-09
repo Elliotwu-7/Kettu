@@ -9,10 +9,8 @@ import {
   Folder01Icon,
   GitBranchIcon,
   GitForkIcon,
-  Idea01Icon,
   ShapesIcon,
   StackStarIcon,
-  Task01Icon,
 } from '@hugeicons/core-free-icons'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -24,10 +22,13 @@ import { artifactKind } from '@renderer/features/artifacts/model'
 import { threadArtifacts, type BoardArtifact } from '@renderer/features/board/board-model'
 import { REQUESTS_ICON } from '@renderer/features/requests/icon'
 import { readsModelRequests } from '@renderer/features/requests/support'
+import { SWARM_ICON } from '@renderer/features/swarm/swarm-icon'
+import { useSwarmContext } from '@renderer/features/swarm/use-swarm'
 import { useSessionView } from '@renderer/features/session/use-thread'
 import { hintArtifactHost, sessionHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
-import { formatShortcut, isWeb } from '@renderer/lib/platform'
+import { isWeb } from '@renderer/lib/platform'
+import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { artifactStanding, useArtifactsStore } from '@renderer/stores/artifacts'
 import { useDevicesStore } from '@renderer/stores/devices'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
@@ -58,13 +59,11 @@ export type SurfaceRowId =
   | 'files'
   | 'git'
   | 'board'
+  | 'swarm'
   | 'artifacts'
   | 'sideChat'
   | 'requests'
   | 'computer'
-  | 'botTasks'
-  | 'botMemory'
-  | 'botWorkspace'
 
 /** The icon of each kind, on its tab, in the list and on the bar. */
 export const SURFACE_ICON: Record<SurfaceRowId | SingleTab, IconSvgElement> = {
@@ -75,13 +74,11 @@ export const SURFACE_ICON: Record<SurfaceRowId | SingleTab, IconSvgElement> = {
   git: GitBranchIcon,
   gitGraph: GitForkIcon,
   board: DashboardSquare02Icon,
+  swarm: SWARM_ICON,
   artifacts: StackStarIcon,
   sideChat: BubbleChatQuestionIcon,
   requests: REQUESTS_ICON,
   computer: ComputerIcon,
-  botTasks: Task01Icon,
-  botMemory: Idea01Icon,
-  botWorkspace: Folder01Icon,
 }
 
 /**
@@ -92,12 +89,10 @@ const ROWS: { id: SurfaceRowId; key: string | null; group: 0 | 1 }[] = [
   { id: 'terminal', key: 'T', group: 0 },
   { id: 'browser', key: 'P', group: 0 },
   { id: 'devices', key: 'D', group: 0 },
-  { id: 'botTasks', key: 'K', group: 1 },
-  { id: 'botMemory', key: 'M', group: 1 },
-  { id: 'botWorkspace', key: 'F', group: 1 },
   { id: 'files', key: 'F', group: 1 },
   { id: 'git', key: 'G', group: 1 },
   { id: 'board', key: 'B', group: 1 },
+  { id: 'swarm', key: null, group: 1 },
   { id: 'artifacts', key: 'A', group: 1 },
   { id: 'sideChat', key: null, group: 1 },
   { id: 'requests', key: 'R', group: 1 },
@@ -153,6 +148,10 @@ export function useSurfaceRows(panel: string, projectPath: string): SurfaceRow[]
     s.environment ? !s.environment.ios && !s.environment.android && !s.environment.harmony : false,
   )
   const computer = !isWeb && !!session?.computer && !!summary && hostOfSession(summary) === null
+  const swarm = useSwarmContext(sessionId)
+  const swarmActive = swarm.snapshot
+    ? swarm.snapshot.members.some((member) => member.state === 'working')
+    : (swarm.badge?.activeCount ?? 0) > 0
   const tabs = useViewStore((s) => s.sideTabs[panel])
   const phone = usePhoneWindow()
   // A sub-agent's page shows its parent's work: it has no board and no side chat of its own.
@@ -176,6 +175,7 @@ export function useSurfaceRows(panel: string, projectPath: string): SurfaceRow[]
     files: null,
     git: null,
     board: sessionId ? null : 'firstMessage',
+    swarm: null,
     artifacts: null,
     sideChat: sessionId ? null : 'firstMessage',
     requests: !sessionId
@@ -184,16 +184,12 @@ export function useSurfaceRows(panel: string, projectPath: string): SurfaceRow[]
         ? null
         : 'noRequests',
     computer: computer ? null : isWeb ? 'webComputer' : 'computer',
-    botTasks: null,
-    botMemory: null,
-    botWorkspace: null,
   }
-  const isBotTab = (id: SurfaceRowId) =>
-    id === 'botTasks' || id === 'botMemory' || id === 'botWorkspace'
+  const sideChatShortcut = useFormattedShortcut('sideChat')
+  const swarmShortcut = useFormattedShortcut('toggleSwarm')
   return ROWS.filter(
     (row) =>
-      // Bot 专属三标签仅在 Bot 主对话面板显示；且在 Bot 面板下用工作区替代重复的 files 行。
-      (bot ? row.id !== 'files' : !isBotTab(row.id)) &&
+      (row.id !== 'swarm' || swarm.hasSwarm) &&
       (!subagent || (row.id !== 'board' && row.id !== 'sideChat')) &&
       (!botWork ||
         (row.id !== 'terminal' &&
@@ -205,9 +201,9 @@ export function useSurfaceRows(panel: string, projectPath: string): SurfaceRow[]
     ...row,
     icon: SURFACE_ICON[row.id],
     label: t(`surfaces.list.${row.id}`),
-    shortcut: row.id === 'sideChat' ? formatShortcut('Mod+J') : null,
+    shortcut: row.id === 'sideChat' ? sideChatShortcut : row.id === 'swarm' ? swarmShortcut : null,
     off: reasons[row.id] ? t(OFF_TEXT[reasons[row.id]!]) : null,
-    live: row.id === 'computer' && computer,
+    live: (row.id === 'computer' && computer) || (row.id === 'swarm' && swarmActive),
     open: !!tabs?.some((tab) => tab === row.id),
   }))
 }

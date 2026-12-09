@@ -1,43 +1,18 @@
-// Read-only token inspection, folder probing, environment sanitization, and safe
-// credential import for Google Antigravity (`agy`).
+// Google Antigravity (`agy`) 隔离配置目录的只读登录态检查、目录探测、环境变量净化与日志身份解析。
 //
-// `agy` 1.5.16+ stores its OAuth grant in `<gemini-dir>/antigravity-cli/antigravity-oauth-token`
-// when `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` is set instead of the single system keyring slot
-// (service "gemini", account "antigravity"). Kettu never writes to the system keyring and never
-// makes outbound HTTP requests with these tokens; account identity is read strictly from local
-// token fields, offline JWT decode, or `agy`'s own local log files.
+// `agy` 1.5.16+ 在设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 时将 OAuth 凭据写入隔离目录内的
+// `<gemini-dir>/antigravity-cli/antigravity-oauth-token`，由官方 `agy` CLI 自行完成 OAuth 登录与刷新。
+// Kettu 绝不读取或修改系统钥匙串、绝不导入第三方令牌，也绝不使用令牌发起外部 HTTP 请求；
+// 仅对本地隔离目录内的官方文件与日志做只读元数据检查（存在性、有效期、账号邮箱）。
 
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
-import type { AgyFolderProbe, AgyKeychainProbe } from '@shared/agent-host'
-import {
-  decodeAgyStoredToken,
-  normalizeImportedAgyToken,
-  parseImportedAgyTokenFile,
-  unwrapKeyringEncoding,
-  type AgyTokenFileFormat,
-  type DecodedAgyToken,
-  type ParsedAgyTokenCandidate,
-  type ParsedAgyTokenFile,
-} from '@shared/antigravity-token-parse'
+import type { AgyFolderProbe } from '@shared/agent-host'
 import type { Platform } from '@shared/platform'
 import type { Env } from './find-command'
 import { versionAtLeast } from './versions'
-
-export {
-  decodeAgyStoredToken,
-  normalizeImportedAgyToken,
-  parseImportedAgyTokenFile,
-  unwrapKeyringEncoding,
-  type AgyTokenFileFormat,
-  type DecodedAgyToken,
-  type ParsedAgyTokenCandidate,
-  type ParsedAgyTokenFile,
-}
 
 /** Environment variable that forces `agy` (>= 1.5.16) to store OAuth tokens in a local file. */
 export const AGY_FILE_TOKEN_ENV = 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'
@@ -51,12 +26,9 @@ export const AGY_TOKEN_FILENAME = 'antigravity-oauth-token'
 /** Legacy standalone token filename written by interactive `agy` in some versions. */
 export const AGY_LEGACY_TOKEN_FILENAME = 'jetski-standalone-oauth-token'
 
-const AGY_KEYRING_SERVICE = 'gemini'
-const AGY_KEYRING_ACCOUNT = 'antigravity'
 const MAX_TOKEN_FILE_BYTES = 1024 * 1024
 const MAX_LOG_READ_BYTES = 64 * 1024
 const MAX_LOG_CANDIDATES_PER_KIND = 6
-const KEYCHAIN_READ_TIMEOUT_MS = 10_000
 const LOG_FILENAME_TS_RE = /(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})/
 const GLOG_LINE_TS_RE = /^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\s/
 
@@ -125,7 +97,7 @@ export function supportsAgyIsolation(version: string | null): boolean {
 /**
  * Resolves the `.gemini` root and CLI app-data subdirectory inside an Antigravity home folder.
  * Supports both Kettu-created `<home>/.gemini/antigravity-cli` and T3 flat `<home>/antigravity-cli`
- * (or `<home>/antigravity-acp`) layouts.
+ * (or `<home>/antigravity-acp`) layouts even when an empty stray `.gemini` folder exists.
  */
 export function resolveAgyTokenLayout(
   home: string,
@@ -211,16 +183,42 @@ export function stripAgyFileTokenEnv(env: Env, platform: Platform): Env {
   return out
 }
 
-/**
- * Pattern matching Google OAuth token-refresh rejections emitted by `agy` (for example when an
- * imported third-party `refresh_token` was issued by a different OAuth Client ID or revoked).
- */
-const AGY_TOKEN_REFRESH_FAILURE_RE =
-  /\b(?:unauthorized_client|invalid_client|deleted_client|invalid_grant)\b|oauth2:\s*(?:cannot fetch token|token expired and refresh token is not set|failed to refresh)/i
+/** 瞬态网络/传输/上游 5xx 故障特征（超时、TLS/socket 重置、EOF、DNS、代理瞬断及 agy 跳过认证告警）。 */
+const AGY_TRANSIENT_NETWORK_ERROR_RE =
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EPIPE|ERR_SOCKET_CLOSED|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET)\b|\b(?:unexpected\s+eof|eof)\b|tls\s+handshake\s+timeout|i\/o\s+timeout|timed\s+out|context\s+deadline\s+exceeded|client\.timeout|request\s+timeout|gateway\s+timeout|connection\s+(?:reset|refused|closed|aborted|timed\s*out)|broken\s+pipe|socket\s+(?:hang\s+up|closed|reset)|no\s+such\s+host|temporary\s+failure\s+in\s+name\s+resolution|getaddrinfo|network\s+(?:is\s+unreachable|unreachable|error)|host\s+is\s+unreachable|no\s+route\s+to\s+host|dial\s+tcp|proxyconnect|proxy\s+(?:error|connection|timeout)|tunneling\s+socket\s+could\s+not\s+be\s+established|error\s+connecting\s+to|token\s+(?:refresh|validation)\s+failed\s+due\s+to\s+network\s+error|skipping\s+keyring\s+auth|\bHTTP(?:\/[\d.]+)?\s+5\d\d\b|\bstatus(?:\s+code)?[:=\s]+5\d\d\b|oauth2:\s*cannot\s+fetch\s+token:\s*5\d\d\b|\b50[0234]\s+(?:Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout)\b|Internal\s+Server\s+Error|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Timeout/i
 
-/** Whether a CLI or ACP error string indicates Google rejected refreshing the stored OAuth token. */
+/** 明确的 Google OAuth 凭据撤销/客户端不匹配/缺少刷新令牌错误。 */
+const AGY_EXPLICIT_OAUTH_REJECTION_RE =
+  /\b(?:unauthorized_client|invalid_client|deleted_client|invalid_grant)\b|oauth2:\s*token expired and refresh token is not set/i
+
+/** 通用 `oauth2: cannot fetch token` / `failed to refresh` 提示（需排除瞬态网络/5xx 后才算凭据失效）。 */
+const AGY_GENERIC_OAUTH_FETCH_RE = /oauth2:\s*(?:cannot fetch token|failed to refresh)/i
+
+/** 明确的 HTTP 401/403 或明确鉴权拒绝信号（需排除瞬态网络/5xx 故障）。 */
+const AGY_EXPLICIT_AUTH_HTTP_RE =
+  /\bHTTP(?:\/[\d.]+)?\s+40[13]\b|\bstatus(?:\s+code)?[:=\s]+40[13]\b|\b401\s+Unauthorized\b|\b403\s+Forbidden\b|\bUNAUTHENTICATED\b|\binvalid_token\b|token\s+has\s+been\s+expired\s+or\s+revoked/i
+
+/** 判断 Antigravity CLI/ACP 错误文本是否属于瞬态网络、TLS/socket、EOF、DNS、代理或上游 5xx 故障。 */
+export function isAgyTransientNetworkError(text: string): boolean {
+  return AGY_TRANSIENT_NETWORK_ERROR_RE.test(text)
+}
+
+/**
+ * 判断 CLI 或 ACP 错误文本是否明确表示 Google OAuth 拒绝刷新当前存储的凭据。
+ * 遇超时、EOF、5xx 或连接重置等瞬态网络故障时返回 `false`，避免把网络抖动误判为凭据失效。
+ */
 export function isAgyTokenRefreshFailure(text: string): boolean {
-  return AGY_TOKEN_REFRESH_FAILURE_RE.test(text)
+  if (AGY_EXPLICIT_OAUTH_REJECTION_RE.test(text)) return true
+  if (AGY_GENERIC_OAUTH_FETCH_RE.test(text)) {
+    return !isAgyTransientNetworkError(text)
+  }
+  return false
+}
+
+/** 判断错误文本是否属于明确确认的凭据失效或 401/403 鉴权拒绝（排除瞬态网络/5xx 故障）。 */
+export function isAgyExplicitAuthRejection(text: string): boolean {
+  if (isAgyTokenRefreshFailure(text)) return true
+  return AGY_EXPLICIT_AUTH_HTTP_RE.test(text) && !isAgyTransientNetworkError(text)
 }
 
 async function readSmallText(
@@ -236,6 +234,64 @@ async function readSmallText(
   }
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function cleanString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function emailFromJwt(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const parts = raw.split('.')
+  if (parts.length !== 3 || !parts[1]) return null
+  try {
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8')
+    const payload = asRecord(JSON.parse(json))
+    return payload ? cleanEmail(payload.email) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 只读解析官方 `agy` 写入本地隔离目录的 `antigravity-oauth-token` 元数据。
+ * 仅提取是否存在有效令牌、是否过期、邮箱及认证方式，绝不向外暴露令牌明文。
+ */
+function inspectNativeAgyToken(raw: string, now: number): Omit<AgyTokenSummary, 'exists'> | null {
+  const text = raw.trim()
+  if (!text) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const obj = asRecord(parsed)
+  if (!obj) return null
+  const token = asRecord(obj.token)
+  if (!token) return null
+  const hasRefreshToken = cleanString(token.refresh_token) !== ''
+  const hasAccessToken = cleanString(token.access_token) !== ''
+  if (!hasRefreshToken && !hasAccessToken) return null
+  const rawExpiry = typeof token.expiry === 'string' ? Date.parse(token.expiry) : Number.NaN
+  // Go 零值时间（"0001-01-01T00:00:00Z"）对应的 Unix 毫秒数为负，视为未设置过期时间。
+  const expiryMs = Number.isFinite(rawExpiry) && rawExpiry > 0 ? rawExpiry : null
+  const expired = expiryMs !== null && now >= expiryMs
+  const email =
+    cleanEmail(obj.id_token_email) ?? emailFromJwt(obj.id_token) ?? emailFromJwt(token.id_token)
+  const authMethod = cleanString(obj.auth_method) || null
+  return {
+    usable: hasRefreshToken || (hasAccessToken && !expired),
+    email,
+    authMethod,
+    expired,
+  }
+}
+
 /** Reads a non-sensitive summary of the file token at `file`. Never returns secret token strings. */
 export async function readAgyTokenSummary(
   file: string,
@@ -245,16 +301,13 @@ export async function readAgyTokenSummary(
   if (raw === null) {
     return { exists: false, usable: false, email: null, authMethod: null, expired: false }
   }
-  const decoded = decodeAgyStoredToken(raw, now)
-  if (!decoded) {
+  const inspected = inspectNativeAgyToken(raw, now)
+  if (!inspected) {
     return { exists: true, usable: false, email: null, authMethod: null, expired: false }
   }
   return {
     exists: true,
-    usable: decoded.usable,
-    email: decoded.email,
-    authMethod: decoded.authMethod,
-    expired: decoded.expired,
+    ...inspected,
   }
 }
 
@@ -275,51 +328,6 @@ export async function writeAgyTokenFile(
     throw error
   }
   return file
-}
-
-/** Imports a token text into an isolated Antigravity folder and returns its email if present. */
-export async function importAgyTokenText(
-  targetHome: string,
-  rawText: string,
-  options: { platform?: Platform; now?: number; accountIndex?: number } = {},
-): Promise<{ email: string | null }> {
-  const now = options.now ?? Date.now()
-  const parsed = parseImportedAgyTokenFile(rawText, now)
-  if (!parsed.ok) {
-    throw new Error(
-      'Invalid Antigravity token file. Provide an antigravity-oauth-token, legacy OAuth, or Antigravity Tools export JSON containing a valid refresh or access token.',
-    )
-  }
-  if (options.accountIndex === undefined && parsed.accounts.length > 1) {
-    const emails = parsed.accounts
-      .filter((entry) => entry.usable && entry.email)
-      .map((entry) => entry.email!)
-      .slice(0, 3)
-    const preview =
-      emails.length > 0
-        ? ` (${emails.join(', ')}${parsed.usableCount > emails.length ? ', …' : ''})`
-        : ''
-    throw new Error(
-      `Multiple Antigravity accounts found (${parsed.accounts.length}${preview}). Select a single account to import.`,
-    )
-  }
-  const normalized = normalizeImportedAgyToken(rawText, {
-    now,
-    ...(options.accountIndex !== undefined ? { accountIndex: options.accountIndex } : {}),
-  })
-  if (!normalized) {
-    throw new Error(
-      'Selected Antigravity account does not contain a valid refresh or access token.',
-    )
-  }
-  await writeAgyTokenFile(targetHome, normalized.json, options.platform)
-  // Clear any stale ACP auth-state override so `agy acp` picks up the imported Google sign-in.
-  const plat = options.platform ?? (process.platform as Platform)
-  const { geminiRoot, appDataDir } = resolveAgyTokenLayout(targetHome, plat)
-  await rm(pathMod(plat).join(geminiRoot, appDataDir, 'cache', 'acp-auth-state.json'), {
-    force: true,
-  }).catch(() => {})
-  return { email: normalized.email }
 }
 
 /** Removes file-backed sign-in files from an isolated Antigravity folder without touching the system keyring. */
@@ -725,156 +733,4 @@ export async function readDefaultAgyObservedIdentity(
     usesFileStorage: log.usesFileStorage,
     sourceKey: log.sourceKey,
   }
-}
-
-// Read-only system keyring lookup (explicitly triggered only when the user opts to snapshot their
-// machine sign-in into an isolated Antigravity folder).
-
-const WINDOWS_CRED_READ_SCRIPT = `
-$ErrorActionPreference = 'Stop'
-Add-Type -Namespace KettuAgy -Name Cred -MemberDefinition @'
-[DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
-public static extern bool CredRead(string target, int type, int flags, out IntPtr cred);
-[DllImport("advapi32.dll", EntryPoint = "CredFree")]
-public static extern void CredFree(IntPtr cred);
-'@
-$p = [IntPtr]::Zero
-if (-not [KettuAgy.Cred]::CredRead('${AGY_KEYRING_SERVICE}:${AGY_KEYRING_ACCOUNT}', 1, 0, [ref]$p)) {
-  $e = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  if ($e -eq 1168) { 'MISSING' } else { "ERROR $e" }
-  exit 0
-}
-try {
-  $ptr = [IntPtr]::Size
-  $sizeAt = 8 + 2 * $ptr + 8
-  $blobAt = $sizeAt + 4
-  if ($blobAt % $ptr) { $blobAt += $ptr - ($blobAt % $ptr) }
-  $size = [Runtime.InteropServices.Marshal]::ReadInt32($p, $sizeAt)
-  $blob = [Runtime.InteropServices.Marshal]::ReadIntPtr($p, $blobAt)
-  $bytes = New-Object byte[] $size
-  if ($size -gt 0) { [Runtime.InteropServices.Marshal]::Copy($blob, $bytes, 0, $size) }
-  'OK ' + [Convert]::ToBase64String($bytes)
-} finally { [KettuAgy.Cred]::CredFree($p) }
-`
-
-function execCapture(
-  file: string,
-  args: string[],
-  timeoutMs = KEYCHAIN_READ_TIMEOUT_MS,
-): Promise<{ code: number; stdout: string }> {
-  return new Promise((resolve) => {
-    try {
-      execFile(
-        file,
-        args,
-        {
-          timeout: timeoutMs,
-          windowsHide: true,
-          maxBuffer: MAX_TOKEN_FILE_BYTES,
-          encoding: 'utf8',
-        },
-        (error, stdout) => {
-          const code = error
-            ? typeof (error as { code?: unknown }).code === 'number'
-              ? (error as { code: number }).code
-              : -1
-            : 0
-          resolve({ code, stdout: String(stdout ?? '') })
-        },
-      )
-    } catch {
-      resolve({ code: -1, stdout: '' })
-    }
-  })
-}
-
-export interface KeychainReadOptions {
-  platform?: Platform
-  home?: string
-  env?: Env
-  exec?: (file: string, args: string[]) => Promise<{ code: number; stdout: string }>
-}
-
-/** Reads the raw `agy` OAuth JSON from the OS keyring (read-only), or null when unavailable. */
-export async function readSystemKeychainAgyToken(
-  options: KeychainReadOptions = {},
-): Promise<string | null> {
-  const platform = options.platform ?? (process.platform as Platform)
-  const home = options.home ?? os.homedir()
-  const run = options.exec ?? execCapture
-
-  if (platform === 'darwin') {
-    const res = await run('/usr/bin/security', [
-      'find-generic-password',
-      '-s',
-      AGY_KEYRING_SERVICE,
-      '-a',
-      AGY_KEYRING_ACCOUNT,
-      '-w',
-    ])
-    return res.code === 0 && res.stdout.trim() !== '' ? res.stdout : null
-  }
-
-  if (platform === 'win32') {
-    const res = await run('powershell.exe', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      WINDOWS_CRED_READ_SCRIPT,
-    ])
-    if (res.code !== 0) return null
-    const last = res.stdout.trim().split(/\r?\n/).at(-1)?.trim() ?? ''
-    if (!last.startsWith('OK ')) return null
-    return Buffer.from(last.slice(3), 'base64').toString('utf8')
-  }
-
-  // Linux: check file fallback first on headless/WSL setups, then secret-tool.
-  const fileFallback = await readSmallText(antigravityTokenFile(home, platform))
-  if (fileFallback) return fileFallback
-  const res = await run('secret-tool', [
-    'lookup',
-    'service',
-    AGY_KEYRING_SERVICE,
-    'username',
-    AGY_KEYRING_ACCOUNT,
-  ])
-  return res.code === 0 && res.stdout.trim() !== '' ? res.stdout : null
-}
-
-/** Probes whether the machine's system keyring currently holds a snapshotable Antigravity sign-in. */
-export async function probeSystemKeychainAgyAccount(
-  options: KeychainReadOptions = {},
-): Promise<AgyKeychainProbe> {
-  const raw = await readSystemKeychainAgyToken(options)
-  if (!raw) return { available: false, email: null }
-  const decoded = decodeAgyStoredToken(raw)
-  if (!decoded || !decoded.usable) return { available: false, email: null }
-  return { available: true, email: decoded.email }
-}
-
-/**
- * Copies the current machine keyring sign-in into `targetHome` as a standalone `0600` file token.
- * The system keyring is never modified.
- */
-export async function snapshotKeychainToFolder(
-  targetHome: string,
-  options: KeychainReadOptions = {},
-): Promise<{ email: string | null }> {
-  const raw = await readSystemKeychainAgyToken(options)
-  if (!raw) {
-    throw new Error("No Antigravity sign-in was found in this computer's system keyring.")
-  }
-  const decoded = decodeAgyStoredToken(raw)
-  if (!decoded || !decoded.usable) {
-    throw new Error('The Antigravity sign-in in the system keyring is expired or unreadable.')
-  }
-  await writeAgyTokenFile(targetHome, JSON.stringify(decoded.rawObject), options.platform)
-  const plat = options.platform ?? (process.platform as Platform)
-  const { geminiRoot, appDataDir } = resolveAgyTokenLayout(targetHome, plat)
-  await rm(pathMod(plat).join(geminiRoot, appDataDir, 'cache', 'acp-auth-state.json'), {
-    force: true,
-  }).catch(() => {})
-  return { email: decoded.email }
 }

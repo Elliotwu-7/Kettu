@@ -27,6 +27,12 @@ export type TerminalCall =
       command: string
       /** The tab's name, else the command names it. */
       name?: string
+      /** 指定要复用的已有终端 ID；省略时自动优先复用同目录空闲 Agent 终端或按限额新建。 */
+      terminalId?: string
+      /** 规划模式下禁止向用户自行打开的终端写入命令。 */
+      readOnly?: boolean
+      /** 允许 Agent 在等待密码的终端中输入（由用户配置决定）。 */
+      passwords?: boolean
     }
   /**
    * The user's Run on a shell code block of the session's agent's reply: a new terminal of the
@@ -39,6 +45,18 @@ export type TerminalCall =
       folder: string
       command: string
       /** A paired device asked, which the terminal host allows only as the owner set it to. */
+      fromDevice: boolean
+    }
+  /**
+   * 用户点击工作区弹框中的项目级自定义脚本：在当前会话目录（含 worktree）打开用户终端并自动运行。
+   * 命令源头为已持久化在项目记录中的受校验脚本，经由主进程控制通道下发，绝不放开渲染进程端口任意自运行。
+   */
+  | {
+      kind: 'script'
+      sessionId: string
+      folder: string
+      command: string
+      name: string
       fromDevice: boolean
     }
   /** The session's terminals, the user's included, each with whether its agent may use it. */
@@ -106,7 +124,11 @@ export interface AgentTerminal {
 export type TerminalWaitReason = 'ended' | 'exited' | 'password' | 'quiet' | 'idle' | 'timeout'
 
 export type TerminalCallResult =
-  | { kind: 'terminal'; terminal: AgentTerminal }
+  | {
+      kind: 'terminal'
+      terminal: AgentTerminal
+      /** 是否复用了已有终端而非新建标签页。 */ reused?: true
+    }
   | { kind: 'output'; terminal: AgentTerminal; output: string; reason?: TerminalWaitReason }
   | { kind: 'list'; terminals: AgentTerminal[] }
   | { kind: 'closed' }
@@ -134,6 +156,10 @@ export const TERMINAL_QUIET_MS = 3_000
 export const MAX_TERMINAL_COMMAND = 16 * 1024
 export const MAX_TERMINAL_READ_LINES = 2000
 export const DEFAULT_TERMINAL_READ_LINES = 200
+/** 单会话允许 Agent 打开的终端上限，超出时优先回收空闲 Agent 终端，全忙时拒绝新建。 */
+export const MAX_SESSION_AGENT_TERMINALS = 6
+/** 全局所有会话合计允许 Agent 打开的终端上限，防止长期运行耗尽系统 PTY 与内存。 */
+export const MAX_TOTAL_AGENT_TERMINALS = 16
 
 /** Why a reply's code block may not run: empty, too long, or holding characters one cannot see. */
 export type ReplyCommandProblem = 'empty' | 'too_long' | 'control' | 'invisible'

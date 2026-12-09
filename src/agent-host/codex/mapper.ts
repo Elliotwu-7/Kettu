@@ -3,6 +3,7 @@
 
 import path from 'node:path'
 import { CARRIED_MEDIA_BYTES, type MediaImageType } from '@shared/media'
+import { kettuGatewayCallOf } from '@shared/mcp-call'
 import { resetTimeText } from '@shared/plan-limits'
 import {
   cutToolOutput,
@@ -52,6 +53,7 @@ import {
   buildCodexConfigWarningNotice,
   configWarningDedupeKey,
   isCodexConfigWarningMessage,
+  isOmittedServiceTierWarningMessage,
   parseConfigWarningNotification,
   type CodexConfigWarningContext,
 } from './config-warning'
@@ -502,6 +504,7 @@ export class ThreadMapper {
       }
       case 'warning': {
         const message = String(p.message ?? '')
+        if (isOmittedServiceTierWarningMessage(message)) break
         if (isCodexConfigWarningMessage(message)) {
           this.addConfigWarning(ctx, out, { summary: message })
         } else {
@@ -581,7 +584,11 @@ export class ThreadMapper {
         const raw = rawInputText(item.arguments)
         const own =
           done && item.server === SERVICE_NAME
-            ? workflowToolStructured(item.tool, item.result?.structuredContent)
+            ? workflowToolStructured(
+                kettuGatewayCallOf(`mcp__${SERVICE_NAME}__${item.tool}`, item.arguments)?.tool ??
+                  item.tool,
+                item.result?.structuredContent,
+              )
             : undefined
         this.tool(ctx, out, item.id, {
           title: t('codex.tool.mcp', { server: item.server, tool: item.tool }),

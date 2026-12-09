@@ -247,6 +247,59 @@ describe('dispatchRemoteBotSession', () => {
     const normalPayload = callHost.mock.calls[0]?.[2] as Record<string, unknown> | undefined
     expect(normalPayload?.registerProject).toBeUndefined()
   })
+
+  it('透传并按远端平台解析 repositories，且不把 worktree/repositories 报错误包成升级提示 (#4476)', async () => {
+    const callHost = vi.fn<
+      (
+        hostId: string,
+        method: string,
+        payload: unknown,
+      ) => Promise<{ id: string; branch: string | null }>
+    >(async () => ({ id: 'remote-multi-1', branch: 'kettu/fix' }))
+
+    const okRes = await dispatchRemoteBotSession({
+      call: makeCall({
+        projectPath: '/srv/Projects',
+        scope: { level: 'edit', web: true },
+        worktree: true,
+        repositories: ['kettu', '/srv/Projects/relay'],
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost,
+    })
+    expect(okRes.ok).toBe(true)
+    expect(callHost).toHaveBeenCalledWith(
+      expect.any(String),
+      'sessions.create',
+      expect.objectContaining({
+        worktree: {
+          base: 'HEAD',
+          repositories: ['/srv/Projects/kettu', '/srv/Projects/relay'],
+        },
+      }),
+    )
+
+    // 远端抛出 tooManyRepos 时，应保留原始可选仓库报错，不能被误包成 "Upgrade Kettu" 提示。
+    const tooManyMsg =
+      'Select which repositories to include in this worktree (12 Git repositories found). Pass `repositories` to `start_session`.'
+    const failHost = vi.fn(async () => {
+      throw { code: 'invalid_params', message: tooManyMsg }
+    })
+    const errRes = await dispatchRemoteBotSession({
+      call: makeCall({
+        projectPath: '/srv/Projects',
+        scope: { level: 'edit', web: true },
+        worktree: true,
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost: failHost,
+    })
+    expect(errRes.ok).toBe(false)
+    if (!errRes.ok) {
+      expect(errRes.message).toContain('repositories')
+      expect(errRes.message).not.toContain('Upgrade Kettu')
+    }
+  })
 })
 
 describe('checkRemoteBotFolder (#3472)', () => {
@@ -722,8 +775,6 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
           return { repoPath: '/tmp/repo-pool/app', cloned: false, baseSha: 'abc123' }
         case 'bots.syncFleetBranch':
           return { ok: true, branch: 'kettu/fleet/test' }
-        case 'configSync.receiveOffer':
-          return { received: true }
         default:
           throw new Error(`Unexpected RPC method: ${method}`)
       }
@@ -780,31 +831,10 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
         sessionId: 'work-1',
         mode: 'push',
       },
-      config_sync_offer: {
-        kind: 'config_sync_offer',
-        hostId: HOST_ID,
-        envelope: {
-          syncId: 'sync-1',
-          senderName: 'Mini',
-          scopes: ['git_credentials'],
-          summary: {
-            gitCredentialHosts: ['github.com'],
-            sshFiles: [],
-            agentFiles: [],
-            hasAgentSettings: false,
-          },
-          createdAt: 1,
-          expiresAt: 2,
-          salt: 'salt',
-          iv: 'iv',
-          authTag: 'tag',
-          ciphertext: 'cipher',
-        },
-      },
     }
 
     const kinds = Object.keys(allCalls) as BotRemoteCall['kind'][]
-    expect(kinds).toHaveLength(19)
+    expect(kinds).toHaveLength(18)
 
     const results = {} as Record<BotRemoteCall['kind'], Awaited<ReturnType<typeof run>>>
     for (const kind of kinds) {

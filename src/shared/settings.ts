@@ -14,9 +14,17 @@ import {
   type NotificationSoundTiming,
 } from './notification-sounds'
 import type { DirectAddress } from './remote/protocol'
+import type { CustomShortcutOverrides } from './shortcuts'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
 import { BUILTIN_THEME_ID } from './themes'
 import type { AgentId, HarnessId } from './thread'
+import {
+  DEFAULT_TOOLBAR_HIDDEN,
+  DEFAULT_TOOLBAR_LEFT,
+  DEFAULT_TOOLBAR_RIGHT,
+  type ToolbarHideableItem,
+  type ToolbarItem,
+} from './toolbar'
 import { cloneTrayWidgets, DEFAULT_TRAY_WIDGETS, type TrayWidgetItem } from './tray-widgets'
 import type { UserFonts } from './user-fonts'
 import {
@@ -27,6 +35,24 @@ import {
   type WorkflowDefaultStepAgent,
 } from './workflow'
 
+export {
+  DEFAULT_TOOLBAR_HIDDEN,
+  DEFAULT_TOOLBAR_LEFT,
+  DEFAULT_TOOLBAR_RIGHT,
+  isDefaultToolbar,
+  isToolbarHideableItem,
+  isToolbarHiddenList,
+  isToolbarItem,
+  isToolbarItemList,
+  isToolbarPartition,
+  normalizeToolbarSettings,
+  TOOLBAR_HIDEABLE_ITEMS,
+  TOOLBAR_ITEMS,
+  type ToolbarHideableItem,
+  type ToolbarItem,
+  type ToolbarLayout,
+  type ToolbarSide,
+} from './toolbar'
 export { DEFAULT_WORKFLOW_STEP_AGENT, type WorkflowDefaultStepAgent }
 export {
   cjkFontKey,
@@ -211,6 +237,9 @@ export interface SettingsFile {
     closeSidePanelWithLastTab: boolean // closing the last tab in the side panel collapses it instead of showing the panel list
     sidebarOrder: SidebarPage[] // every page once, as the sidebar lists them; replaced whole
     sidebarHidden: SidebarPage[] // pages the sidebar leaves out; replaced whole
+    toolbarLeft: ToolbarItem[] // optional title bar buttons in the left group, in order; replaced whole
+    toolbarRight: ToolbarItem[] // optional title bar buttons in the right group, in order; replaced whole
+    toolbarHidden: ToolbarHideableItem[] // toolbar entries the user turned off (history allowed); replaced whole
     trayWidgets: TrayWidgetItem[] // menu bar panel widgets in order with sizes; replaced whole
     fonts: UserFonts // replaced whole; a role left out keeps the theme's face
     effortControl: EffortControl // how the model and agent menus show the effort levels
@@ -328,9 +357,15 @@ export interface SettingsFile {
     discoverable: boolean
     // Whether this desktop computer blocks idle system sleep while remote access is on.
     preventSleep: RemotePreventSleep
+    // 默认关闭：开启后允许已配对设备经独立数据面转发本机回环端口与探测回环监听端口。
+    allowUserForwards: boolean
+    // 主机内置流式文件收件箱设置（独立于聊天附件上传大小限制）。
+    inbox: RemoteInboxSettings
   }
   // 本机桌面应用控制设置；本机窗口与已配对主人设备均可读写（系统级权限授权仍在本机完成）
   computerUse: ComputerUseSettings
+  // 本机/客户端可自定义快捷键覆写表，仅保存偏离默认值的绑定（整体替换）。
+  shortcuts: { overrides: CustomShortcutOverrides }
   // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
   // the self-hosted mode, in which no process of this computer reaches them.
   cloud: { enabled: boolean }
@@ -348,6 +383,42 @@ export type RemotePreventSleep = (typeof REMOTE_PREVENT_SLEEP_MODES)[number]
 
 export function isRemotePreventSleep(value: unknown): value is RemotePreventSleep {
   return (REMOTE_PREVENT_SLEEP_MODES as readonly unknown[]).includes(value)
+}
+
+/** 主机收件箱默认子目录名（位于用户 Downloads 目录下）。 */
+export const DEFAULT_INBOX_DIR_NAME = 'Kettu Drop'
+
+/** 主机收件箱默认磁盘最小可用空间预留（512 MiB）。 */
+export const DEFAULT_INBOX_MIN_FREE_BYTES = 512 * 1024 * 1024
+
+/** 收件箱磁盘最小预留空间的合法区间（0 字节至 1 TiB）。 */
+export const INBOX_MIN_FREE_BYTES_MIN = 0
+export const INBOX_MIN_FREE_BYTES_MAX = 1024 * 1024 * 1024 * 1024
+
+/** 主机内置流式文件收件箱配置。 */
+export interface RemoteInboxSettings {
+  /** 自定义收件箱绝对路径；null 表示默认 `~/Downloads/Kettu Drop`。 */
+  dir: string | null
+  /** 接收远端投递前是否需要本机显式确认；默认关闭。 */
+  requireConfirm: boolean
+  /** 写入前要求目标磁盘至少保留的可用空间（字节）；默认 512 MiB。 */
+  minFreeBytes: number
+}
+
+export const DEFAULT_REMOTE_INBOX_SETTINGS: RemoteInboxSettings = {
+  dir: null,
+  requireConfirm: false,
+  minFreeBytes: DEFAULT_INBOX_MIN_FREE_BYTES,
+}
+
+/** 校验收件箱磁盘最小预留空间字节数是否在合法整数范围内。 */
+export function isValidInboxMinFreeBytes(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= INBOX_MIN_FREE_BYTES_MIN &&
+    value <= INBOX_MIN_FREE_BYTES_MAX
+  )
 }
 
 /** A relay the owner runs: its origin, and the pin of its certificate when it is at an address. */
@@ -530,6 +601,48 @@ export type ProxySettings =
       applyToBrowser?: boolean
     }
 
+/** 支持的自定义代理 URL 协议列表（Electron/Chromium 会话可解析的协议）。 */
+export const CUSTOM_PROXY_PROTOCOLS = ['http:', 'https:', 'socks:', 'socks4:', 'socks5:'] as const
+
+/** 包含 SOCKS 语义的代理协议（均不支持在 Chromium/Electron 中使用内联账密认证）。 */
+export const SOCKS_PROXY_PROTOCOLS = [
+  'socks:',
+  'socks4:',
+  'socks4a:',
+  'socks5:',
+  'socks5h:',
+] as const
+
+/** 自定义代理地址校验失败原因：`invalid` 表示 URL 格式无效，`socks-credentials` 表示 SOCKS 地址携带了不受支持的用户名或密码。 */
+export type CustomProxyUrlIssue = 'invalid' | 'socks-credentials'
+
+/**
+ * 校验自定义代理 URL：
+ * - 拦截带用户名或密码的 `socks://` / `socks4://` / `socks4a://` / `socks5://` / `socks5h://` 地址（Electron/Chromium 不支持 SOCKS 账密认证）；
+ * - 其余地址须满足合法的 HTTP/HTTPS/SOCKS URL 格式。
+ */
+export function checkCustomProxyUrl(raw: string): CustomProxyUrlIssue | null {
+  const trimmed = raw.trim()
+  if (!trimmed || /\s/.test(trimmed)) return 'invalid'
+  const parsed = URL.parse(trimmed)
+  if (!parsed || !parsed.hostname) return 'invalid'
+  if (
+    (SOCKS_PROXY_PROTOCOLS as readonly string[]).includes(parsed.protocol) &&
+    (parsed.username !== '' || parsed.password !== '')
+  ) {
+    return 'socks-credentials'
+  }
+  if (!(CUSTOM_PROXY_PROTOCOLS as readonly string[]).includes(parsed.protocol)) {
+    return 'invalid'
+  }
+  return null
+}
+
+/** 判断代理配置是否为带用户名或密码的自定义 SOCKS 代理。 */
+export function hasUnsupportedSocksProxyCredentials(proxy: ProxySettings): boolean {
+  return proxy.mode === 'custom' && checkCustomProxyUrl(proxy.url) === 'socks-credentials'
+}
+
 /** Whether a proxy setting routes Kettu's built-in browser through the custom proxy. */
 export function appliesCustomProxyToBrowser(
   proxy: ProxySettings,
@@ -594,12 +707,16 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     codeBlockWrap: false,
     codeBlockExpand: false,
     reduceMotion: 'system',
-    zoom: 1.1,
+    // 默认 100% 原始缩放，重置（Cmd+0 / 设置页重置）也回到 100%；已保存的自定义缩放（含旧版 110%）保持不变。
+    zoom: 1,
     alwaysOnTop: false,
     sidebarHover: true,
     closeSidePanelWithLastTab: false,
     sidebarOrder: [...SIDEBAR_PAGES],
     sidebarHidden: [],
+    toolbarLeft: [...DEFAULT_TOOLBAR_LEFT],
+    toolbarRight: [...DEFAULT_TOOLBAR_RIGHT],
+    toolbarHidden: [...DEFAULT_TOOLBAR_HIDDEN],
     trayWidgets: cloneTrayWidgets(DEFAULT_TRAY_WIDGETS),
     fonts: {},
     effortControl: 'segments',
@@ -653,8 +770,11 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     ownRelay: null,
     discoverable: true,
     preventSleep: 'off',
+    allowUserForwards: false,
+    inbox: { ...DEFAULT_REMOTE_INBOX_SETTINGS },
   },
   computerUse: { enabled: false, allowedApps: [], pauseOnUse: true, stopShortcut: '' },
+  shortcuts: { overrides: {} },
   cloud: { enabled: true },
   onboarding: { done: false, step: 'welcome' },
 }
@@ -751,6 +871,7 @@ export interface SettingsPatch {
   privacy?: Partial<SettingsFile['privacy']>
   diagnostics?: Partial<SettingsFile['diagnostics']>
   computerUse?: Partial<SettingsFile['computerUse']> // allowedApps is replaced whole
+  shortcuts?: Partial<SettingsFile['shortcuts']> // overrides is replaced whole
   cloud?: Partial<SettingsFile['cloud']>
   onboarding?: Partial<OnboardingState>
   usage?: Partial<SettingsFile['usage']>
@@ -772,6 +893,8 @@ export interface SettingsPatch {
     ownRelayEnabled?: boolean
     discoverable?: boolean
     preventSleep?: RemotePreventSleep
+    allowUserForwards?: boolean
+    inbox?: Partial<RemoteInboxSettings>
   }
 }
 

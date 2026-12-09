@@ -42,6 +42,8 @@
     "cannotLoad": "{{agent}} can neither load nor resume sessions",
     "cannotSteer": "{{agent}} cannot take messages during a turn",
     "cannotFork": "{{agent}} cannot fork sessions",
+    "cannotForkAgyVersion": "{{agent}} {{version}} does not support native session forking. Update Antigravity CLI to {{minVersion}} or later.",
+    "cannotForkAgyUpgrade": "{{agent}} does not support native session forking. Update Antigravity CLI to {{minVersion}} or later.",
     "cannotForkAt": "{{agent}} can fork only from its latest reply",
     "noForkPoint": "This reply cannot be forked from",
     "forkTitle": "{{title}} (fork)",
@@ -82,6 +84,7 @@
     },
     "botWork": {
       "readOnly": "This work session belongs to a Bot and is read-only. Tell the Bot or copy it as your own session to take over.",
+      "archiveRunning": "Stop this Bot work session before archiving it.",
       "permissionInBot": "Respond to this request in the Bot's chat.",
       "notBotWork": "This is not a Bot work session",
       "autoEscalated": "This work session needs your decision before it can continue.",
@@ -265,6 +268,10 @@
     "botReportStalled": {
       "title": "{{agent}} did not respond to the work report",
       "description": "No output or tool activity arrived after waking the Bot and retrying once. Click Retry or send a message to continue."
+    },
+    "forkCarried": {
+      "title": "Forked from an earlier reply (carried context)",
+      "description": "This Antigravity CLI version natively forks only from the end of a session. This branch keeps the thread up to here and carries that conversation into a new session on your next message."
     },
     "lostValues": {
       "fork": {
@@ -453,7 +460,6 @@
     "noLogout": "{{agent}} does not support signing out",
     "agyIsolationTooOld": "Google Antigravity {{version}} is too old for isolated multi-account sign-in (requires agy {{minVersion}} or newer). Update agy to prevent cross-account token sharing.",
     "agyOnly": "{{agent}} is not a Google Antigravity agent",
-    "agyIsolatedOnly": "Token import is only available for added isolated Google Antigravity accounts ({{agent}} uses the system keyring)",
     "keyInSettings": "{{method}} is set on {{agent}}'s page in Settings › Agents",
     "signInOnComputer": "{{agent}} signs in through a browser on the computer it runs on, so sign in there.",
     "signInCancelled": "The sign-in to {{agent}} was cancelled.",
@@ -547,6 +553,7 @@
       "desktopApp": "{{file}} is a desktop app, not a command-line program."
     },
     "unknownUsageReply": "The vendor returned an unknown usage reply",
+    "limitsMethodUnsupported": "This version of {{agent}} does not report plan limits",
     "grokUsageUnavailable": "This version of Grok does not report plan usage",
     "grokTeamManagedUsage": "Usage limits are managed by your team",
     "unknownAccountReply": "{{agent}} returned an unknown account reply",
@@ -625,7 +632,6 @@
     "cliUnsupported": "{{agent}} found {{path}}, which cannot be run without a shell.",
     "cliFailed": "{{agent}} could not read the version of its program: {{reason}}",
     "cliOutdated": "{{agent}} needs {{command}} {{required}} or later; {{installed}} is installed. Update it in Settings › Harnesses.",
-    "uninstalled": "{{agent}} was uninstalled. Install it to use it again.",
     "notInstalledByKettu": "{{agent}} is not installed by Kettu.",
     "why": {
       "chosenUnusable": "{{path}} is missing or not executable",
@@ -1711,6 +1717,7 @@
     "actionsNeedScript": "its action {{action}} has no script to run it, so the package needs one.",
     "linkHost": "its link pattern {{pattern}} is on {{host}}, which the plugin has no network permission for.",
     "channelsNeedScript": "its channel {{channel}} has no script to tell its notices to, so the package needs one.",
+    "syncBackendNeedsScript": "its sync backend {{id}} has no script to store encrypted items, so the package needs one.",
     "unsafePath": "it names a path outside the package, {{path}}.",
     "link": "{{path}} is a link, and a plugin may hold none.",
     "tooLarge": "it holds more than {{files}} files or {{mb}} MB.",
@@ -1755,6 +1762,7 @@
       "refField": "{{id}} has a field this Kettu doesn’t know, {{field}}. It’s ignored.",
       "refIcon": "{{id}} names an icon this Kettu doesn’t have. It’s left out.",
       "channelField": "The channel {{channel}} has a field this Kettu doesn’t know, {{field}}. It’s ignored.",
+      "syncBackendField": "The sync backend {{id}} has a field this Kettu doesn’t know, {{field}}. It’s ignored.",
       "item": "{{path}} was left out: {{reason}}",
       "server": "The MCP server {{name}} was left out: {{reason}}",
       "cwd": "The MCP server {{name}} asks to start in {{cwd}}. Agents start it in the session’s folder instead.",
@@ -2064,7 +2072,8 @@
     "starting": "Wait until the session has started",
     "noPoint": "The agent's history no longer has this message",
     "nothing": "There is nothing to put back",
-    "failed": "Could not go back to the edited message: {{reason}}"
+    "failed": "Could not go back to the edited message: {{reason}}",
+    "failedMissing": "Could not go back to the edited message: {{reason}}. Restored the earlier turns so you can keep sending here, or start a new session."
   },
   "branch": {
     "unsupported": "{{agent}} does not support switching branches inside a session",

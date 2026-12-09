@@ -4,7 +4,6 @@
 
 import { isAgentId, type AgentId } from './agents'
 import type { BotDelivery } from './bot-delivery'
-import type { ConfigSyncEnvelope } from './config-sync'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { Platform } from './platform'
 import {
@@ -897,6 +896,8 @@ export interface BotChat {
   sessionId: string | null
   /** Set from the first message; empty until then. */
   title: string
+  /** 是否由用户手动重命名过；为 true 时派发或返工任务不再自动覆盖对话名称。 */
+  titleManuallySet?: true
   archived: boolean
   createdAt: number
   updatedAt: number
@@ -1160,6 +1161,7 @@ export function parseBotChat(raw: unknown): BotChat | null {
     kind: o.kind,
     sessionId: typeof o.sessionId === 'string' && o.sessionId.length > 0 ? o.sessionId : null,
     title: cleanChatText(o.title, BOT_CHAT_TITLE_CHARS),
+    ...(o.titleManuallySet === true ? { titleManuallySet: true as const } : {}),
     archived: o.archived === true,
     createdAt,
     updatedAt: Math.max(createdAt, time(o.updatedAt)),
@@ -1281,6 +1283,8 @@ export interface Bot {
 /** Full Bot view sent to clients, combining bot.json, ROLE.md and live aggregate counts. */
 export interface BotView extends Bot {
   roleMarkdown: string
+  /** ROLE.md 磁盘内容的 SHA-256 十六进制哈希，供客户端与工具写回时进行冲突保护。 */
+  roleHash?: string
   /** Computers and projects derived from `grants` for clients that still read the host list. */
   authorizedHosts: BotAuthorizedHost[]
   /** Always 'ask': a missing grant shows a card. */
@@ -1421,6 +1425,8 @@ export interface BotChanges {
   limits?: Partial<BotLimits>
   channels?: BotChannelsConfig
   roleMarkdown?: string
+  /** 写入 ROLE.md 时的预期基准内容 SHA-256 哈希；与磁盘现状不一致时拒绝覆盖。 */
+  expectedRoleHash?: string
   paused?: boolean
   /** The level new chats start at; chats already open keep theirs. */
   chatLevel?: BotGrantLevel
@@ -1657,6 +1663,8 @@ export interface BotRequest {
   /** Optional speed tier forwarded from `start_session(service_tier: ...)`. */
   serviceTier?: string | null
   worktree: boolean
+  /** Optional explicit sub-repository paths or names selected for a multi-repo worktree. */
+  repositories?: string[]
   branch: string | null
   /** 多机负载均衡工作树并行批次与同功能同步元数据。 */
   fleet?: BotFleetRequestMeta
@@ -1726,6 +1734,96 @@ export function isBotWorkSession(
   session: { origin?: string; bot?: { role?: string } | null } | null | undefined,
 ): boolean {
   return Boolean(session && (session.origin === 'bot_work' || session.bot?.role === 'work'))
+}
+
+/** 判断一条 Bot 工作请求是否正处于等待用户审批状态（含审批超时释放槽位但卡片仍开启的情形）。 */
+export function isBotRequestAwaitingApproval(
+  request: Pick<BotRequest, 'status' | 'archivedAt' | 'escalatedEntryId'>,
+): boolean {
+  if (request.archivedAt !== null) return false
+  if (request.status === 'waiting_user') return true
+  return request.status === 'approval_timeout' && Boolean(request.escalatedEntryId)
+}
+
+/**
+ * 按工作会话 ID 查找最新的关联 `BotRequest`：
+ * 优先匹配未归档、未被取代（`!supersededBy`）且处于待审批/活跃状态的记录，
+ * 避免同一工作会话返工或重跑后误命中历史终态记录。
+ */
+export function findBotWorkRequest(
+  requests: Iterable<BotRequest> | Record<string, BotRequest>,
+  workSessionId: string,
+): BotRequest | undefined {
+  const list =
+    Symbol.iterator in requests
+      ? (requests as Iterable<BotRequest>)
+      : Object.values(requests as Record<string, BotRequest>)
+  let best: BotRequest | undefined
+  let bestRank = -1
+  for (const req of list) {
+    if (req.sessionId !== workSessionId) continue
+    const rank =
+      req.archivedAt === null && !req.supersededBy && isBotRequestAwaitingApproval(req)
+        ? 4
+        : req.archivedAt === null && !req.supersededBy && !BOT_TERMINAL_STATUSES.has(req.status)
+          ? 3
+          : req.archivedAt === null && !req.supersededBy
+            ? 2
+            : req.archivedAt === null
+              ? 1
+              : 0
+    if (rank > bestRank || (rank === bestRank && best && req.updatedAt >= best.updatedAt)) {
+      best = req
+      bestRank = rank
+    }
+  }
+  return best
+}
+
+/** Bot 工作会话内待审批工具条目的前端渲染与响应路由决策。 */
+export type BotWorkPermissionDisplay =
+  | {
+      /** 在工作会话内就地渲染原生权限审批卡（与普通会话/Bot 主对话一致）。 */
+      mode: 'inline'
+      /**
+       * 提交审批响应的目标会话 ID：
+       * - 同主机时发往 `workSessionId`（后端按 `(workSessionId, requestId)` 精确命中 BotManager，
+       *   兼顾多并发权限请求与幂等保护）；
+       * - 跨主机且已知 `escalatedSessionId` 时发往 `escalatedSessionId`（直接路由至 Bot 所在主机，
+       *   统一结算两端并维护并发槽位与 `heldAnswers`）。
+       */
+      respondSessionId: string
+    }
+  | {
+      /** 正由 Bot 自主处理中，或用户已审批但因槽位占满排队等待续跑，暂展示只读处理中提示条。 */
+      mode: 'bot_handling'
+    }
+
+/** 决定桌面端/Web 端在 `bot_work` 会话内如何展示待处理权限请求并路由审批操作。 */
+export function resolveBotWorkPermissionDisplay(params: {
+  workSessionId: string
+  workRequest: BotRequest | undefined
+  botsLoaded: boolean
+  workHostId: string | null
+  escalatedHostId?: string | null
+}): BotWorkPermissionDisplay {
+  const { workSessionId, workRequest, botsLoaded, workHostId, escalatedHostId } = params
+  if (!workRequest) {
+    // Bot 列表加载完毕但仍无匹配任务记录（如跨机未连接 Bot 主机或孤儿工作会话），允许就地审批避免卡死。
+    return botsLoaded
+      ? { mode: 'inline', respondSessionId: workSessionId }
+      : { mode: 'bot_handling' }
+  }
+  if (isBotRequestAwaitingApproval(workRequest)) {
+    const escalatedSessionId = workRequest.escalatedSessionId ?? null
+    const crossHostEscalation =
+      escalatedSessionId !== null && escalatedHostId !== undefined && escalatedHostId !== workHostId
+    return {
+      mode: 'inline',
+      respondSessionId: crossHostEscalation ? escalatedSessionId : workSessionId,
+    }
+  }
+  return { mode: 'bot_handling' }
 }
 
 /** A queued request's place in line: the lower goes first. */
@@ -1884,6 +1982,7 @@ export type BotChangeFailReason =
   | 'agent_unusable'
   | 'unsafe_folder'
   | 'not_found'
+  | 'role_conflict'
 
 export const BOT_CHANGE_FAIL_REASONS: readonly BotChangeFailReason[] = [
   'handle_taken',
@@ -1892,6 +1991,7 @@ export const BOT_CHANGE_FAIL_REASONS: readonly BotChangeFailReason[] = [
   'agent_unusable',
   'unsafe_folder',
   'not_found',
+  'role_conflict',
 ]
 
 export function isBotChangeFailReason(value: unknown): value is BotChangeFailReason {
@@ -2013,6 +2113,8 @@ export type BotRemoteCall =
       worktree?: boolean
       /** Optional Git ref/SHA to cut the worktree from (used by fleet batches with explicit baseRef). */
       worktreeBase?: string
+      /** Optional explicit sub-repository paths or names selected for a multi-repo worktree. */
+      repositories?: string[]
       /** True when dispatching to a Bot-only extra folder (must not be added to sidebar projects). */
       extraFolder?: boolean
       bot: BotSessionRef
@@ -2058,11 +2160,6 @@ export type BotRemoteCall =
       mode: 'push' | 'fetch'
       remoteBranch?: string
       commitMessage?: string
-    }
-  | {
-      kind: 'config_sync_offer'
-      hostId: string
-      envelope: ConfigSyncEnvelope
     }
   | ({ kind: 'work_delivery'; hostId: string; sessionId: string } & BotWorkDeliveryOp)
 

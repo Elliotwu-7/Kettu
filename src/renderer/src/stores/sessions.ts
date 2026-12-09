@@ -107,7 +107,7 @@ function listed(summary: SessionSummary): SessionSummary {
   return shown.parentId === null ? shown : { ...shown, parentId: null }
 }
 
-/** Sessions listed under Projects: routines, workflow steps, and active Bot sessions live in their own areas. */
+/** 项目侧边栏默认收录的普通会话来源：定时任务、工作流步骤与 Bot 会话各自拥有独立视图。 */
 export function listedOrigin(summary: Pick<SessionSummary, 'origin'>): boolean {
   return (
     summary.origin !== 'routine' &&
@@ -118,9 +118,9 @@ export function listedOrigin(summary: Pick<SessionSummary, 'origin'>): boolean {
 }
 
 /**
- * Sessions shown under a sidebar Project: normal listed sessions plus finished Bot work sessions
- * (`origin === 'bot_work'`), so completed Bot tasks stay visible under their corresponding project
- * even after the Bot's task panel is cleared/archived.
+ * 判断会话是否应在项目侧边栏中展示：
+ * 包含常规项目会话，以及已完成或至少完成过一轮的 Bot 工作会话（`origin === 'bot_work'`），
+ * 使 Bot 面板归档任务后仍可在对应项目侧边栏回看完整历史并独立归档。
  */
 export function projectListedSession(
   summary: Pick<SessionSummary, 'origin' | 'status' | 'lastTurn'>,
@@ -232,15 +232,16 @@ function formatRunningByHostKey(counts: ReadonlyMap<string | null, number>): str
 }
 
 function isRemotePersistedSummary(summary: SessionSummary, hostId: string | null): boolean {
-  return hostId !== null && listedOrigin(summary) && !summary.prepared
+  return (
+    hostId !== null &&
+    (summary.scratch ? listedOrigin(summary) : projectListedSession(summary)) &&
+    !summary.prepared
+  )
 }
 
-function isActivityOrigin(summary: SessionSummary): boolean {
-  return (
-    listedOrigin(summary) ||
-    ((summary.origin === 'bot_main' || summary.origin === 'bot_work') &&
-      summary.interrupted != null)
-  )
+/** 活动视图纳入的会话来源：普通用户/子代理会话、Bot 对话（bot_main）以及由 Bot 启动的工作会话（bot_work）。 */
+function isActivityOrigin(summary: Pick<SessionSummary, 'origin'>): boolean {
+  return listedOrigin(summary) || summary.origin === 'bot_main' || summary.origin === 'bot_work'
 }
 
 function isActivityActiveNode(summary: SessionSummary): boolean {
@@ -625,6 +626,7 @@ function updateIndexForUpsert(
     prev.scratch !== next.scratch ||
     prev.parentId !== next.parentId ||
     prev.origin !== next.origin ||
+    projectListedSession(prev) !== projectListedSession(next) ||
     Boolean(prev.archivedAt) !== Boolean(next.archivedAt) ||
     Boolean(prev.pinnedAt) !== Boolean(next.pinnedAt) ||
     Boolean(prev.prepared) !== Boolean(next.prepared) ||
@@ -1277,7 +1279,7 @@ export function liveTree(byId: Record<string, SessionSummary>): readonly Session
   return tree
 }
 
-/** 仅针对当前处于活跃/待办/未读状态的非归档会话子树建树，避免每次更新全表扫描。 */
+/** 仅针对当前处于活跃/待办/未读状态的非归档会话子树（含 Bot 对话与 Bot 工作会话）建树，避免每次更新全表扫描。 */
 export function activeActivityTree(byId: Record<string, SessionSummary>): readonly SessionNode[] {
   const index = indexOf(byId)
   if (!index.activityTree) {
@@ -1875,7 +1877,15 @@ function isFastVisibleSession(
   sessionId: string,
 ): boolean {
   const s = byId[sessionId]
-  if (!s || s.archivedAt || !listedOrigin(s) || s.origin === 'subagent' || s.parentId) return false
+  if (
+    !s ||
+    s.archivedAt ||
+    !(s.scratch ? listedOrigin(s) : projectListedSession(s)) ||
+    s.origin === 'subagent' ||
+    s.parentId
+  ) {
+    return false
+  }
   const hosts = view.hosts ?? [null]
   const hostId = hostOfSession(s)
   if (!hosts.includes(hostId)) return false

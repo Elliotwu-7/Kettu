@@ -109,6 +109,10 @@ export interface ToolSession {
   title: string | null
   agentId: AgentId
   status: SessionStatus
+  /** 会话失败或工作树被删除时的具体错误原因。 */
+  error?: string | null
+  /** 会话关联的工作树及分支已被删除，无法继续在原工作树执行。 */
+  worktreeGone?: boolean
   updatedAt: number
   createdAt: number
   parentId: string | null
@@ -178,6 +182,8 @@ export interface SessionToolsDeps {
       projectPath?: string | null
       /** Start in a worktree of its own. */
       worktree?: boolean
+      /** Optional Git repositories to include when creating a multi-repo worktree. */
+      repositories?: string[]
       /** 外部 MCP 发起时的来源展示名。 */
       externalTitle?: string
     },
@@ -352,6 +358,7 @@ export interface SessionToolsDeps {
     mode?: string
     serviceTier?: string
     worktree?: boolean
+    repositories?: string[]
     sourceSessionId: string
     /** The caller is a Bot work session in the Bot's own folder, not the main chat. */
     fromFolderWork?: true
@@ -605,7 +612,13 @@ const PROJECT_TARGET: Schema = {
 const WORKTREE: Schema = {
   type: 'boolean',
   default: false,
-  description: 'Create new git worktree.',
+  description: 'Create new git worktree (write-capable Bot work always isolates in a worktree).',
+}
+const REPOSITORIES: Schema = {
+  type: 'array',
+  items: { type: 'string', minLength: 1, maxLength: PROJECT_CHARS },
+  maxItems: 64,
+  description: 'Git repos to include in a multi-repo worktree (relative or full paths).',
 }
 const TITLE: Schema = {
   type: 'string',
@@ -717,10 +730,15 @@ function object(properties: Record<string, Schema>, required: string[] = []): Ob
 const ERROR_CODES: SessionToolErrorCode[] = ['not_found', 'not_allowed', 'busy', 'limit', 'invalid']
 
 // The message too, since the agents give the model the structured value rather than the text.
-const ERROR = object({ code: { type: 'string', enum: ERROR_CODES }, message: { type: 'string' } }, [
-  'code',
-  'message',
-])
+const ERROR = object(
+  {
+    code: { type: 'string', enum: ERROR_CODES },
+    message: { type: 'string' },
+    reason: { type: 'string' },
+    worktree_gone: { type: 'boolean' },
+  },
+  ['code', 'message'],
+)
 
 const CONTEXT_USAGE: Schema = {
   type: ['object', 'null'],
@@ -768,6 +786,8 @@ const INFO: Record<string, Schema> = {
   title: { type: 'string' },
   agent: { type: 'string' },
   status: { type: 'string', enum: [...TOOL_STATUSES] },
+  error: { type: 'string' },
+  worktree_gone: { type: 'boolean' },
   updated_at: TIME,
   parent_id: { type: ['string', 'null'] },
   started_by_you: { type: 'boolean' },
@@ -1039,6 +1059,7 @@ export const SESSION_TOOLS: Tool[] = [
         host: HOST,
         project: PROJECT_TARGET,
         worktree: WORKTREE,
+        repositories: REPOSITORIES,
         title: TITLE,
         agent: AGENT,
         model: MODEL,
@@ -1383,6 +1404,35 @@ function worktreeArg(o: Args): boolean {
   return value
 }
 
+const MAX_START_REPOSITORIES = 64
+
+function repositoriesArg(o: Args): string[] | undefined {
+  const value = o.repositories
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_START_REPOSITORIES) {
+    throw invalid(
+      `repositories must be a non-empty list of 1 to ${MAX_START_REPOSITORIES} repository paths or names.`,
+    )
+  }
+  const seen = new Set<string>()
+  const list: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      throw invalid('Each entry in repositories must be a non-empty string.')
+    }
+    const trimmed = item.trim()
+    if (trimmed === '' || longer(trimmed, PROJECT_CHARS) || trimmed.includes('\0')) {
+      throw invalid(
+        `Each entry in repositories must be 1 to ${PROJECT_CHARS} characters without null bytes.`,
+      )
+    }
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    list.push(trimmed)
+  }
+  return list
+}
+
 function title(o: Args): string {
   const value = o.title
   if (typeof value !== 'string' || value.length === 0 || longer(value, TITLE_CHARS)) {
@@ -1519,13 +1569,39 @@ function basenameOf(filePath: string): string {
   return sep >= 0 ? trimmed.slice(sep + 1) : trimmed
 }
 
-function mapHostError(error: unknown): never {
+function mapHostError(
+  error: unknown,
+  context?: { worktreeGone?: boolean; sessionError?: string | null },
+): never {
   if (error instanceof SessionToolError) throw error
   if (error instanceof HostError) {
-    if (error.code === 'not_found') throw new SessionToolError('not_found', error.message)
-    if (error.code === 'invalid_params') throw new SessionToolError('invalid', error.message)
-    if (error.code === 'conflict') throw new SessionToolError('busy', error.message)
-    throw new SessionToolError('not_allowed', error.message)
+    const data =
+      error.data !== null && typeof error.data === 'object'
+        ? (error.data as Record<string, unknown>)
+        : null
+    const worktreeGone = data?.worktreeGone === true || context?.worktreeGone === true
+    const dataError =
+      typeof data?.error === 'string' && data.error.trim() !== '' ? data.error : null
+    const fallbackError =
+      context?.sessionError && context.sessionError.trim() !== ''
+        ? context.sessionError.trim()
+        : null
+    const extraError = dataError ?? fallbackError
+    const message =
+      extraError && !error.message.includes(extraError)
+        ? `${error.message}: ${extraError}`
+        : error.message
+    const details: Record<string, unknown> = {
+      ...(extraError ? { reason: extraError } : {}),
+      ...(worktreeGone ? { worktree_gone: true } : {}),
+    }
+    const extra = Object.keys(details).length > 0 ? details : undefined
+    if (error.code === 'not_found') throw new SessionToolError('not_found', message, extra)
+    if (error.code === 'invalid_params') throw new SessionToolError('invalid', message, extra)
+    if (error.code === 'conflict' || error.code === 'busy') {
+      throw new SessionToolError('busy', message, extra)
+    }
+    throw new SessionToolError('not_allowed', message, extra)
   }
   throw error
 }
@@ -1598,6 +1674,8 @@ function infoOf(
     title: titleOf(session),
     agent: session.agentId,
     status: toolStatus(session.status),
+    ...(session.error ? { error: session.error } : {}),
+    ...(session.worktreeGone ? { worktree_gone: true } : {}),
     updated_at: iso(session.updatedAt),
     parent_id: session.parentId,
     started_by_you: session.startedBy === callerId,
@@ -1617,11 +1695,24 @@ function summaryToToolSession(
   startedByCaller: boolean,
   callerId: string,
 ): ToolSession {
+  const worktreeGone = summary.worktree?.state === 'gone'
+  const turnError =
+    summary.lastTurn?.reason === 'failed' || summary.lastTurn?.reason === 'limit'
+      ? (summary.lastTurn.error ?? null)
+      : null
+  const error =
+    summary.error ??
+    turnError ??
+    (worktreeGone
+      ? "This session's worktree and its branch were removed, so it can't continue."
+      : null)
   return {
     id: summary.id,
     title: summary.title,
     agentId: summary.agentId,
     status: summary.status,
+    ...(error ? { error } : {}),
+    ...(worktreeGone ? { worktreeGone: true } : {}),
     updatedAt: summary.updatedAt,
     createdAt: summary.createdAt,
     parentId: summary.parentId,
@@ -1680,6 +1771,7 @@ export class SessionTools {
             'host',
             'project',
             'worktree',
+            'repositories',
             'title',
             'agent',
             'model',
@@ -2537,10 +2629,16 @@ export class SessionTools {
     const slice = whole === null ? null : sliceReply(whole, replyOffset, replyLimit)
     const cut = slice !== null && slice.nextOffset !== null
     const hostSuffix = remoteMeta ? `, host: ${remoteMeta.hostName}` : ''
+    const errorSuffix = session.error ? ` Failure reason: ${session.error}` : ''
+    const worktreeSuffix =
+      session.worktreeGone && !session.error?.toLowerCase().includes('worktree')
+        ? ' Worktree and branch were removed.'
+        : ''
     const header =
       `${titleOf(session)} (id: ${session.id}, agent: ${session.agentId}${hostSuffix}), ` +
       `${toolStatus(session.status)}${session.archived ? ', archived' : ''}` +
-      `${modeText(current)}${choicesText(choices)}, updated ${iso(session.updatedAt)}.`
+      `${modeText(current)}${choicesText(choices)}, updated ${iso(session.updatedAt)}.` +
+      `${errorSuffix}${worktreeSuffix}`
     let text = header
     if (slice !== null) {
       if (slice.text === '') {
@@ -2773,6 +2871,8 @@ export class SessionTools {
     const reported = external ? false : report(o)
     const named = roleRef(o)
     const projectParam = projectTargetArg(o)
+    const explicitWorktreeFalse = o.worktree === false
+    const repositories = repositoriesArg(o)
     const useWorktree = worktreeArg(o)
     const retryOf = retryOfArg(o)
     const after = afterArg(o)
@@ -2829,6 +2929,7 @@ export class SessionTools {
         mode: rawWantedMode,
         serviceTier: pick.serviceTier,
         worktree: useWorktree,
+        ...(repositories ? { repositories } : {}),
         ...(retryOf ? { retryOf } : {}),
         ...(after ? { after } : {}),
       })
@@ -2839,6 +2940,10 @@ export class SessionTools {
     if (after) {
       throw new SessionToolError('invalid', 'after applies only to work a Bot starts.')
     }
+    if (repositories && explicitWorktreeFalse) {
+      throw new SessionToolError('invalid', 'repositories cannot be combined with worktree: false.')
+    }
+    const effectiveWorktree = useWorktree || repositories !== undefined
 
     // A started session may not start another, which rules out loops across hosts; a Bot work
     // session may start only a local sub-session in its own project.
@@ -2884,7 +2989,8 @@ export class SessionTools {
         pick,
         rawWantedMode,
         roleRef: named,
-        worktree: useWorktree,
+        worktree: effectiveWorktree,
+        ...(repositories ? { repositories } : {}),
         report: reported,
       })
     }
@@ -2993,7 +3099,8 @@ export class SessionTools {
         ...(wanted === undefined ? {} : { mode: wanted }),
         ...(role ? { role: role.ref } : {}),
         ...(targetProjectPath === undefined ? {} : { projectPath: targetProjectPath }),
-        ...(useWorktree ? { worktree: true } : {}),
+        ...(effectiveWorktree ? { worktree: true } : {}),
+        ...(repositories ? { repositories } : {}),
         ...(caller.external ? { externalTitle: caller.external.label } : {}),
         options,
         report: reported,
@@ -3105,6 +3212,7 @@ export class SessionTools {
       worktree: boolean
       explicitHost?: true
       explicitNoWorktree?: true
+      repositories?: string[]
       fromFolderWork?: true
       retryOf?: string
       after?: string
@@ -3200,6 +3308,7 @@ export class SessionTools {
       ...(params.mode ? { mode: params.mode } : {}),
       ...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
       worktree: params.worktree,
+      ...(params.repositories ? { repositories: params.repositories } : {}),
       sourceSessionId: caller.sessionId,
       ...(params.fromFolderWork ? { fromFolderWork: true as const } : {}),
       ...(params.retryOf ? { retryOf: params.retryOf } : {}),
@@ -3250,6 +3359,7 @@ export class SessionTools {
       rawWantedMode?: string
       roleRef?: string
       worktree: boolean
+      repositories?: string[]
       report: boolean
     },
   ): Promise<CallToolResult> {
@@ -3403,6 +3513,7 @@ export class SessionTools {
         ...(Object.keys(options).length > 0 ? { options } : {}),
         ...(params.roleRef ? { role: params.roleRef } : {}),
         worktree: params.worktree,
+        ...(params.repositories ? { repositories: params.repositories } : {}),
         report: params.report,
       })
       created = started.summary
@@ -3605,9 +3716,13 @@ export class SessionTools {
       this.ensureExternalRemoteOwnership(caller, remoteHost.hostId, targetId, 'send messages to')
       let bot: FromBot | undefined
       let remoteOrigin: ToolSessionOrigin | undefined
+      let remoteSessionError: string | null = null
+      let remoteWorktreeGone = false
       if (botId) {
         const { session, mode } = await this.inspectForBot(remoteHost, targetId, caller)
         remoteOrigin = session.origin
+        remoteSessionError = session.error ?? null
+        remoteWorktreeGone = session.worktreeGone === true
         const harness = harnessOf(session.agentId)
         const rank = mode && isRanked(harness) ? modeRank(harness, mode.id) : null
         const level = await this.guardBot(
@@ -3639,7 +3754,10 @@ export class SessionTools {
         })
       } catch (error) {
         await rearmed?.rollback().catch(() => {})
-        mapHostError(error)
+        mapHostError(error, {
+          worktreeGone: remoteWorktreeGone,
+          sessionError: remoteSessionError,
+        })
       }
       const label = `session ${targetId} on "${remoteHost.name}"`
       if (bot) return this.botSent(label, targetId, bot, delivery, urgent)
@@ -3712,7 +3830,10 @@ export class SessionTools {
           delivery = await this.deps.sendFromBot(session.id, value, from)
         } catch (error) {
           await rearmed?.rollback().catch(() => {})
-          mapHostError(error)
+          mapHostError(error, {
+            worktreeGone: session.worktreeGone === true,
+            sessionError: session.error ?? null,
+          })
         }
         return this.botSent(
           `"${titleOf(session)}" (id: ${session.id})`,
@@ -3740,7 +3861,10 @@ export class SessionTools {
       )
     } catch (error) {
       await rearmed?.rollback().catch(() => {})
-      throw error
+      mapHostError(error, {
+        worktreeGone: session.worktreeGone === true,
+        sessionError: session.error ?? null,
+      })
     }
     const { delivered, reason } = delivery
     const title = titleOf(session)

@@ -6,14 +6,17 @@ import type { ThumbnailPage, ThumbnailPart } from '../artifacts'
 import { isComputerApp, isStopShortcut, type ComputerUseStatus } from '../computer-use'
 import type { DebugStatus } from '../debug'
 import type { HostToMain } from '../host-control'
-import type { AppInfo, RemotePairingEvent, ReportRecording } from '../ipc'
+import type { AppInfo, RemotePairingEvent, ReportRecording, RunningWork } from '../ipc'
 import type { MarketKeysPatch, MarketKeyState } from '../marketplace'
 import {
+  DEFAULT_REMOTE_INBOX_SETTINGS,
   DEFAULT_SETTINGS,
   isEffortControl,
   isRemotePreventSleep,
+  isValidInboxMinFreeBytes,
   type AgentColor,
   type RelayChoice,
+  type RemoteInboxSettings,
   type SettingsFile,
   type SettingsPatch,
 } from '../settings'
@@ -46,7 +49,12 @@ import type {
   ThemeInstallResult,
   ThemeLoadFailure,
 } from '../themes'
-import type { ReleaseNotes, UpdateConfirmationAction, UpdateStatus } from '../updates'
+import type {
+  ReleaseNotes,
+  ReleaseNotesRange,
+  UpdateConfirmationAction,
+  UpdateStatus,
+} from '../updates'
 import type { DeviceActivity } from './activity'
 import type { DiscoveryRequestEvent, ReverseGrant, ReverseHost } from './discovery'
 import type { OwnRelayCheck, OwnRelayInput } from './own-relay'
@@ -107,6 +115,8 @@ export const READ_ONLY_HOST_SETTING_KEYS = {
     'ownRelay',
     'discoverable',
     'preventSleep',
+    'allowUserForwards',
+    'inbox',
   ],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
 
@@ -170,6 +180,8 @@ export interface HostSettingsPart {
     | 'ownRelay'
     | 'ownRelayEnabled'
     | 'preventSleep'
+    | 'allowUserForwards'
+    | 'inbox'
   > & {
     relay: boolean
     relayRegions?: SettingsFile['remote']['relayRegions']
@@ -178,6 +190,10 @@ export interface HostSettingsPart {
     ownRelay?: SettingsFile['remote']['ownRelay']
     /** Idle sleep policy on the host; absent from older hosts, which default to off. */
     preventSleep?: SettingsFile['remote']['preventSleep']
+    /** 是否开启受控回环端口转发；旧版主机缺省时按默认关闭处理。 */
+    allowUserForwards?: SettingsFile['remote']['allowUserForwards']
+    /** 主机流式文件收件箱配置；旧版主机缺省时使用默认配置。 */
+    inbox?: SettingsFile['remote']['inbox']
   }
   /**
    * Whether Kettu's cloud services are on for the host; absent from older hosts, which are treated
@@ -244,8 +260,17 @@ function remoteOf(
       autoUpdateSshDaemons: localAutoUpdateSshDaemons,
     }
   }
-  const { relayChoice, relay, relayRegions, ownRelay, ownRelayEnabled, preventSleep, ...rest } =
-    part
+  const {
+    relayChoice,
+    relay,
+    relayRegions,
+    ownRelay,
+    ownRelayEnabled,
+    preventSleep,
+    allowUserForwards,
+    inbox,
+    ...rest
+  } = part
   const hasDual = ownRelayEnabled !== undefined
   const official = hasDual
     ? Boolean(relay)
@@ -265,6 +290,22 @@ function remoteOf(
   const direct = rest.direct
     ? { ...structuredClone(rest.direct), web: rest.direct.web === true }
     : structuredClone(DEFAULT_SETTINGS.remote.direct)
+  const resolvedInbox: RemoteInboxSettings =
+    inbox && typeof inbox === 'object' && !Array.isArray(inbox)
+      ? {
+          dir:
+            typeof inbox.dir === 'string' && inbox.dir.length > 0 && !inbox.dir.includes('\0')
+              ? inbox.dir
+              : null,
+          requireConfirm:
+            typeof inbox.requireConfirm === 'boolean'
+              ? inbox.requireConfirm
+              : DEFAULT_REMOTE_INBOX_SETTINGS.requireConfirm,
+          minFreeBytes: isValidInboxMinFreeBytes(inbox.minFreeBytes)
+            ? inbox.minFreeBytes
+            : DEFAULT_REMOTE_INBOX_SETTINGS.minFreeBytes,
+        }
+      : { ...DEFAULT_REMOTE_INBOX_SETTINGS }
   return {
     ...structuredClone(rest),
     direct,
@@ -277,6 +318,8 @@ function remoteOf(
     preventSleep: isRemotePreventSleep(preventSleep)
       ? preventSleep
       : DEFAULT_SETTINGS.remote.preventSleep,
+    allowUserForwards: allowUserForwards === true,
+    inbox: resolvedInbox,
   }
 }
 
@@ -729,6 +772,8 @@ export interface HostAdminContract {
   'sharing.unpublish': { params: { id: string }; result: SharingResult }
   'sharing.setAuto': { params: { enabled: boolean }; result: SharingResult }
   'updates.status': { params: undefined; result: UpdateStatus }
+  /** 查询当前宿主上受重启/更新影响的活跃会话、活跃内置终端与后台进程摘要。 */
+  'updates.runningWork': { params: undefined; result: RunningWork }
   'updates.check': { params: undefined; result: UpdateStatus }
   'updates.download': { params: undefined; result: UpdateStatus }
   'updates.cancel': { params: undefined; result: UpdateStatus }
@@ -741,6 +786,10 @@ export interface HostAdminContract {
   'updates.releaseNotes': {
     params: { version: string; revalidate?: boolean }
     result: ReleaseNotes
+  }
+  'updates.releaseNotesRange': {
+    params: { version: string; fromVersion?: string | null; revalidate?: boolean; limit?: number }
+    result: ReleaseNotesRange
   }
   /** Read-only computer use status of the host (driver and system permissions). */
   'computer.status': { params: undefined; result: ComputerUseStatus }
@@ -876,6 +925,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'sharing.openLink': true,
   'sharing.visitors': true,
   'updates.status': true,
+  'updates.runningWork': true,
   'updates.check': true,
   'updates.download': true,
   'updates.cancel': true,
@@ -883,6 +933,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'updates.confirm': true,
   'updates.dismiss': true,
   'updates.releaseNotes': true,
+  'updates.releaseNotesRange': true,
   'computer.status': true,
   'diagnostics.status': true,
   'diagnostics.startRecording': true,

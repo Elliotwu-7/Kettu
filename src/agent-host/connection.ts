@@ -26,6 +26,7 @@ import type {
 import type { Shell } from './command-safety'
 import type { AgySuggestMode } from './next-message'
 import type { MarkerSuggestStatus } from './next-message-marker'
+import type { SessionProviderLaunchSpec } from './providers/adapters'
 import type { MapperContext, MapperOutput } from './session-updates'
 
 export interface PermissionRequest {
@@ -140,7 +141,7 @@ export interface ConnectionHooks {
    * probes (e.g. `agy -p /skills`) unsafe.
    */
   isBusy?(): boolean
-  log(level: 'info' | 'warn' | 'error', message: string): void
+  log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
 }
 
 export interface AuthMethodInfo {
@@ -525,6 +526,13 @@ export interface SessionOptions {
    * subagents running) so adapters can distinguish an expected idle recycle from a crash.
    */
   afterCleanIdleRelease?: boolean
+  /** 单会话静态模型服务商直连启动参数（仅在会话显式选用服务商时设置）。 */
+  providerLaunch?: SessionProviderLaunchSpec
+  /**
+   * 仅当用户显式切回官方订阅且需屏蔽终端配置文件中的第三方 `ANTHROPIC_*` 覆盖时为 true；
+   * 默认透传会话严禁设置此项。
+   */
+  officialProviderIsolation?: boolean
   /** Aborts starting or forking a session before it finishes opening, such as a hidden fork. */
   signal?: AbortSignal
 }
@@ -599,6 +607,11 @@ export interface AgentConnection {
     cwd: string,
     options?: SessionOptions,
   ): Promise<SessionSetup>
+  /**
+   * 在父会话的同一底层进程内按需加载指定子代理（供未移除的 Swarm Worker 直连私信复用父进程）。
+   * 若该子代理已在父进程就绪则直接幂等返回。
+   */
+  ensureSubagentLoaded?(childId: string, parentId: string, quiet?: boolean): Promise<void>
   /** Opens a session again without replaying its history. */
   resumeSession(sessionId: string, cwd: string, options?: SessionOptions): Promise<SessionSetup>
   /** A new session that starts from this one, up to `point` for an agent with `forkAtMessage`. */

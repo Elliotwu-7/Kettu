@@ -3,8 +3,6 @@ import {
   Add01Icon,
   ArrowDown01Icon,
   ArrowUp01Icon,
-  Copy01Icon,
-  LinkSquare02Icon,
   RefreshIcon,
   Tick02Icon,
   UserSwitchIcon,
@@ -13,7 +11,6 @@ import { useTranslation } from 'react-i18next'
 import type {
   AntigravityAccountInfo,
   AntigravityAccountsSnapshot,
-  AntigravityLoginState,
 } from '@shared/agent-host'
 import { harnessOf, type AgentId } from '@shared/agents'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
@@ -406,10 +403,6 @@ export function AntigravityAccountsCard({
   const [addingAccount, setAddingAccount] = useState(false)
   const [newAccountName, setNewAccountName] = useState('')
   const [creatingAccount, setCreatingAccount] = useState(false)
-  const [loginTarget, setLoginTarget] = useState<{ agentId: AgentId; name: string } | null>(null)
-  const [loginState, setLoginState] = useState<AntigravityLoginState | null>(null)
-  const [loginCode, setLoginCode] = useState('')
-  const [loginBusy, setLoginBusy] = useState(false)
   const [savingFailover, setSavingFailover] = useState(false)
 
   const fetchAccounts = useCallback(async () => {
@@ -460,81 +453,6 @@ export function AntigravityAccountsCard({
     }
   }
 
-  const startGoogleLogin = async (agentId: AgentId, name: string) => {
-    setLoginTarget({ agentId, name })
-    setLoginCode('')
-    setLoginBusy(true)
-    setLoginState({
-      agentId,
-      phase: 'starting',
-      authUrl: null,
-      error: null,
-      email: null,
-      startedAt: Date.now(),
-    })
-    try {
-      const state = await hostAt(hostId, 'antigravity.login.start', { agentId })
-      setLoginState(state)
-      if (state.authUrl) {
-        window.open(state.authUrl, '_blank', 'noopener,noreferrer')
-      } else if (state.error) {
-        toast(state.error)
-      }
-    } catch (err) {
-      const msg = errorMessage(err)
-      setLoginState({
-        agentId,
-        phase: 'failed',
-        authUrl: null,
-        error: msg,
-        email: null,
-        startedAt: Date.now(),
-      })
-      toast(msg)
-    } finally {
-      setLoginBusy(false)
-    }
-  }
-
-  const submitGoogleLogin = async () => {
-    if (!loginTarget || !loginCode.trim()) return
-    setLoginBusy(true)
-    try {
-      const state = await hostAt(hostId, 'antigravity.login.submit', {
-        agentId: loginTarget.agentId,
-        codeOrUrl: loginCode.trim(),
-      })
-      setLoginState(state)
-      if (state.phase === 'succeeded') {
-        toast(
-          state.email
-            ? t('antigravityAccounts.loginSuccessWithEmail', { email: state.email })
-            : t('antigravityAccounts.loginSuccess'),
-        )
-        setLoginTarget(null)
-        setLoginState(null)
-        setLoginCode('')
-        await fetchAccounts()
-      } else if (state.error) {
-        toast(state.error)
-      }
-    } catch (err) {
-      toast(errorMessage(err))
-    } finally {
-      setLoginBusy(false)
-    }
-  }
-
-  const cancelGoogleLogin = async () => {
-    const target = loginTarget
-    setLoginTarget(null)
-    setLoginState(null)
-    setLoginCode('')
-    if (target) {
-      await hostAt(hostId, 'antigravity.login.cancel', { agentId: target.agentId }).catch(() => {})
-    }
-  }
-
   const createAndLoginAccount = async () => {
     if (isWeb || hostId !== null) return
     const trimmed = newAccountName.trim()
@@ -547,7 +465,7 @@ export function AntigravityAccountsCard({
       setNewAccountName('')
       setAddingAccount(false)
       await fetchAccounts()
-      await startGoogleLogin(id, displayName)
+      openAgentSettings(id)
     } catch (err) {
       toast(errorMessage(err))
     } finally {
@@ -674,96 +592,6 @@ export function AntigravityAccountsCard({
           </div>
         )}
 
-        {/* T3-style Google OAuth login panel */}
-        {loginTarget && loginState && (
-          <div className="flex flex-col gap-2.5 border-b border-border bg-muted/25 px-4 py-3 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-foreground">
-                {t('antigravityAccounts.loginTitle', { name: loginTarget.name })}
-              </span>
-              <Button
-                variant="ghost"
-                size="xs"
-                disabled={loginBusy}
-                onClick={() => void cancelGoogleLogin()}
-              >
-                {t('antigravityAccounts.loginCancel')}
-              </Button>
-            </div>
-
-            {loginState.phase === 'starting' ? (
-              <div className="flex items-center gap-2 py-2 text-secondary">
-                <Spinner />
-                <span>{t('antigravityAccounts.loginStarting')}</span>
-              </div>
-            ) : (
-              <>
-                {loginState.authUrl && (
-                  <div className="flex flex-col gap-1.5">
-                    <p className="text-secondary">{t('antigravityAccounts.loginStep1')}</p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        onClick={() =>
-                          window.open(loginState.authUrl!, '_blank', 'noopener,noreferrer')
-                        }
-                      >
-                        <Glyph icon={LinkSquare02Icon} size={13} />
-                        <span>{t('antigravityAccounts.loginOpenBrowser')}</span>
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(loginState.authUrl!).then(() => {
-                            toast(t('antigravityAccounts.loginLinkCopied'))
-                          })
-                        }}
-                      >
-                        <Glyph icon={Copy01Icon} size={13} />
-                        <span>{t('antigravityAccounts.loginCopyLink')}</span>
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {loginState.phase === 'awaiting_code' && (
-                  <div className="flex flex-col gap-1.5">
-                    <p className="text-secondary">{t('antigravityAccounts.loginStep2')}</p>
-                    <div className="flex items-center gap-2">
-                      <Input
-                        value={loginCode}
-                        onChange={(e) => setLoginCode(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') void submitGoogleLogin()
-                        }}
-                        placeholder={t('antigravityAccounts.loginCodePlaceholder')}
-                        className="flex-1 font-mono text-xs"
-                        disabled={loginBusy}
-                      />
-                      <Button
-                        size="sm"
-                        disabled={!loginCode.trim() || loginBusy}
-                        onClick={() => void submitGoogleLogin()}
-                      >
-                        {loginBusy && <Spinner />}
-                        <span>
-                          {loginBusy
-                            ? t('antigravityAccounts.loginSubmitting')
-                            : t('antigravityAccounts.loginSubmit')}
-                        </span>
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {loginState.error && <p className="break-all text-danger">{loginState.error}</p>}
-              </>
-            )}
-          </div>
-        )}
-
         {accounts.length === 0 ? (
           <RowFrame text={<RowText name={t('antigravityAccounts.noAccounts')} />} />
         ) : (
@@ -811,15 +639,6 @@ export function AntigravityAccountsCard({
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
-                    {account.agentId && (
-                      <SetButton
-                        variant="ghost"
-                        loading={loginBusy && loginTarget?.agentId === account.agentId}
-                        onClick={() => void startGoogleLogin(account.agentId!, account.name)}
-                      >
-                        {t('antigravityAccounts.signInGoogle')}
-                      </SetButton>
-                    )}
                     {account.agentId && onSetDefault && !isDefault && (
                       <SetButton variant="ghost" onClick={() => onSetDefault(account.agentId!)}>
                         {t('antigravityAccounts.setDefault')}

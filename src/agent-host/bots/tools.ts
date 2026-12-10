@@ -5,7 +5,7 @@
 //    bot_change confirmation card in every permission mode (including Full access), at most 1 at a time.
 
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
-import type { AgentStatus } from '@shared/agent-host'
+import type { AgentStatus, Project } from '@shared/agent-host'
 import { isAgentId, type AgentId } from '@shared/agents'
 import {
   BOT_AVATAR_PALETTES,
@@ -28,6 +28,7 @@ import {
   isBotGrant,
   isBotGrantLevel,
   isBotHandle,
+  isBotPlaceGrant,
   normalizeBotLimits,
   normalizeBotProjectPath,
   slugifyBotHandle,
@@ -72,6 +73,7 @@ export const LIST_BOTS = 'list_bots'
 export const REQUEST_BOT_TARGET_ACCESS = 'request_bot_target_access'
 export const DISPATCH_FLEET = 'dispatch_fleet'
 export const SYNC_FLEET_PROGRESS = 'sync_fleet_progress'
+export const REGISTER_PROJECT = 'register_project'
 export const READ_BOT_WORK = 'read_bot_work'
 export const ANSWER_WORK_REQUEST = 'answer_work_request'
 export const ESCALATE_WORK_REQUEST = 'escalate_work_request'
@@ -85,6 +87,7 @@ export const BOT_TOOL_NAMES = [
   REQUEST_BOT_TARGET_ACCESS,
   DISPATCH_FLEET,
   SYNC_FLEET_PROGRESS,
+  REGISTER_PROJECT,
   READ_BOT_WORK,
   ANSWER_WORK_REQUEST,
   ESCALATE_WORK_REQUEST,
@@ -99,6 +102,7 @@ export const BOT_TOOL_NAMES = [
 export const BOT_ASKING_TOOLS = [
   REQUEST_BOT_TARGET_ACCESS,
   DISPATCH_FLEET,
+  REGISTER_PROJECT,
   CREATE_BOT,
   UPDATE_BOT,
   DELETE_BOT,
@@ -127,6 +131,7 @@ const BOT_MAIN_BOT_TOOLS: ReadonlySet<string> = new Set([
   ESCALATE_WORK_REQUEST,
   REQUEST_BOT_TARGET_ACCESS,
   DISPATCH_FLEET,
+  REGISTER_PROJECT,
   CREATE_BOT,
   UPDATE_BOT,
   DELETE_BOT,
@@ -139,6 +144,7 @@ const BOT_WORK_BOT_TOOLS: ReadonlySet<string> = new Set([
   HANDOFF_TO_BOT,
   REQUEST_BOT_TARGET_ACCESS,
   SYNC_FLEET_PROGRESS,
+  REGISTER_PROJECT,
   REPORT_DELIVERY,
 ])
 
@@ -359,6 +365,47 @@ export const BOT_TOOLS: Tool[] = [
         },
       },
       required: ['hostId', 'reason'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: REGISTER_PROJECT,
+    title: 'Register a local folder as a project',
+    description:
+      'Proposes adding an existing unregistered local folder (such as a newly cloned or created ' +
+      'repository) to Kettu sidebar projects and granting this Bot project-level access (or ' +
+      'inheriting its existing computer-level grant). ALWAYS waits for an explicit interactive ' +
+      'confirmation card from the user even in Full access mode — never auto-registers. Rejects ' +
+      'system roots, home/secret directories, Kettu internal directories, and path traversal.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        botId: {
+          type: 'string',
+          description: 'Bot id (optional when called from a Bot session).',
+        },
+        path: {
+          type: 'string',
+          minLength: 1,
+          description: 'Absolute local directory path (or ~/... path) to register as a project.',
+        },
+        level: {
+          type: 'string',
+          enum: [...BOT_GRANT_LEVELS],
+          description:
+            'Optional Bot grant level to request if this Bot does not already hold a covering ' +
+            'computer-level grant (read, write, commands, or full).',
+        },
+        reason: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 500,
+          description:
+            'Concise explanation shown to the user for why this folder should be added as a project.',
+        },
+      },
+      required: ['path', 'reason'],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -762,6 +809,7 @@ export type BotTargetAccessAsk = Pick<
   | 'requestedProjectPath'
   | 'requestedProjectName'
   | 'requestedFolder'
+  | 'registerProjectOnly'
   | 'availableProjects'
   | 'existingProjects'
   | 'reason'
@@ -776,6 +824,7 @@ export type BotTargetAccessAnswer =
       projectPaths: string[]
       level?: BotGrantLevel
       selectedHostIds?: string[]
+      promotedProject?: true
     }
   | { decision: 'decline' | 'expired' | 'ended' }
 
@@ -809,6 +858,16 @@ export interface BotToolsDeps {
       }
     | { kind: 'ask'; card: BotTargetAccessAsk }
   >
+  inspectRegisterProject?(params: {
+    botId: string
+    path: string
+    reason: string
+    level?: BotGrantLevel
+  }): Promise<
+    | { kind: 'denied'; reason: string }
+    | { kind: 'already_registered'; project: Project }
+    | { kind: 'ask'; card: BotTargetAccessAsk }
+  >
   applyTargetAccessGrant?(params: {
     botId: string
     sessionId: string
@@ -819,11 +878,13 @@ export interface BotToolsDeps {
     level?: BotGrantLevel
     oneDispatch?: boolean
     folder?: { path: string; name: string }
+    registerProject?: boolean
   }): Promise<{
     host: BotHostTarget
     projectMode: BotHostProjectMode
     unlockedProjects: { path: string; name: string }[]
     level: BotGrantLevel
+    promotedProject?: boolean
   }>
   inspectFleetDispatch?(params: {
     botId: string
@@ -1178,7 +1239,7 @@ function parseGrantsArg(value: unknown): BotGrant[] {
     throw new Refusal(`grants must be an array of at most ${BOT_MAX_GRANTS} grant objects.`)
   }
   for (const item of value) {
-    if (!isBotGrant(item)) {
+    if (!isBotGrant(item) || item.kind === 'mcp_tool') {
       throw new Refusal(
         'Each grant must be { kind: "project" | "folder", hostId, path, level }, ' +
           '{ kind: "computer", hostId, level } with level read, write, commands or full, or ' +
@@ -1279,6 +1340,8 @@ export class BotTools {
           return await this.dispatchFleet(caller, o)
         case SYNC_FLEET_PROGRESS:
           return await this.syncFleetProgress(caller, o)
+        case REGISTER_PROJECT:
+          return await this.registerProject(caller, o)
         case READ_BOT_WORK:
           return await this.readWork(caller, o)
         case ANSWER_WORK_REQUEST:
@@ -1591,7 +1654,7 @@ export class BotTools {
     }
     let highest: BotGrantLevel | null = null
     for (const grant of grants) {
-      if (grant.kind === 'ssh' || grant.hostId !== host.hostId) continue
+      if (!isBotPlaceGrant(grant) || grant.hostId !== host.hostId) continue
       if (grant.kind !== 'computer' && grant.kind !== 'project') continue
       if (highest === null || grantLevelRank(grant.level) > grantLevelRank(highest)) {
         highest = grant.level
@@ -1770,6 +1833,7 @@ export class BotTools {
         const allowed =
           grant.level && grantLevelRank(grant.level) < grantLevelRank(level) ? grant.level : level
         const oneDispatch = forDispatch && !late
+        const registerProject = grant.promotedProject === true
         const applied = await this.deps.applyTargetAccessGrant!({
           botId,
           sessionId: caller.sessionId,
@@ -1780,14 +1844,18 @@ export class BotTools {
           level: allowed,
           ...(oneDispatch ? { oneDispatch: true } : {}),
           ...(cardFolder ? { folder: cardFolder } : {}),
+          ...(registerProject ? { registerProject: true } : {}),
         })
-        const scopeDesc = cardFolder
-          ? `folder ${cardFolder.path}`
-          : applied.projectMode === 'all_projects'
-            ? 'entire computer (all registered projects)'
-            : `${applied.unlockedProjects.length} selected project(s)`
-        const durationDesc =
-          grant.decision === 'allow_permanent'
+        const scopeDesc = applied.promotedProject
+          ? `registered project ${applied.unlockedProjects[0]?.path ?? cardFolder?.path ?? ''}`
+          : cardFolder
+            ? `folder ${cardFolder.path}`
+            : applied.projectMode === 'all_projects'
+              ? 'entire computer (all registered projects)'
+              : `${applied.unlockedProjects.length} selected project(s)`
+        const durationDesc = applied.promotedProject
+          ? 'added as a sidebar project and authorized on'
+          : grant.decision === 'allow_permanent'
             ? 'added to the grants of'
             : oneDispatch
               ? 'allowed just this once for this work'
@@ -1803,6 +1871,7 @@ export class BotTools {
             projectMode: applied.projectMode,
             unlockedProjects: applied.unlockedProjects,
             level: applied.level,
+            ...(applied.promotedProject ? { promotedProject: true } : {}),
           },
         )
       },
@@ -1814,6 +1883,102 @@ export class BotTools {
               ? `No answer arrived in time for "${card.hostName}"; access was not granted.`
               : `The session ended before the user answered for "${card.hostName}"; access was not granted.`
         return okResult(msg, { outcome: decision, authorized: false })
+      },
+    })
+  }
+
+  /**
+   * Proposes registering an existing local folder as a sidebar project via a mandatory user
+   * confirmation card. Never auto-approves or silently registers projects even in Full access mode.
+   */
+  private async registerProject(
+    caller: Caller,
+    o: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const botId = this.resolveCallerBotId(caller, o.botId)
+    if (typeof o.path !== 'string' || !o.path.trim()) {
+      throw new Refusal('path must be a non-empty local directory path.')
+    }
+    const targetPath = o.path.trim()
+    if (typeof o.reason !== 'string' || !o.reason.trim()) {
+      throw new Refusal('reason is required when requesting to register a project.')
+    }
+    const reason = o.reason.trim().slice(0, 500)
+    const level = o.level === undefined ? undefined : parseLevelArg(o.level)
+    if (
+      !this.deps.inspectRegisterProject ||
+      !this.deps.applyTargetAccessGrant ||
+      !this.deps.askTargetAccess
+    ) {
+      throw new Refusal('Interactive project registration is unavailable in this session.')
+    }
+
+    const inspected = await this.deps.inspectRegisterProject({
+      botId,
+      path: targetPath,
+      reason,
+      ...(level ? { level } : {}),
+    })
+    if (inspected.kind === 'denied') {
+      throw new Refusal(inspected.reason)
+    }
+    if (inspected.kind === 'already_registered') {
+      return okResult(
+        `Folder "${inspected.project.name}" (${inspected.project.path}) is already registered as a sidebar project.`,
+        {
+          outcome: 'already_registered',
+          project: inspected.project,
+        },
+      )
+    }
+
+    const { card } = inspected
+    const cardFolder = {
+      path: card.requestedProjectPath ?? targetPath,
+      name: card.requestedProjectName ?? targetPath,
+    }
+    const askedLevel = card.level ?? level ?? 'read'
+    const key = `register_project:${botId}:${cardFolder.path}:${askedLevel}`
+    const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
+    return this.runTargetAccessCard(caller, key, card, waitMs, {
+      onApproved: async (grant) => {
+        const allowed =
+          grant.level && grantLevelRank(grant.level) < grantLevelRank(askedLevel)
+            ? grant.level
+            : askedLevel
+        const applied = await this.deps.applyTargetAccessGrant!({
+          botId,
+          sessionId: caller.sessionId,
+          hostId: null,
+          decision: 'allow_permanent',
+          projectMode: 'selected_projects',
+          projectPaths: [cardFolder.path],
+          level: allowed,
+          folder: cardFolder,
+          registerProject: true,
+        })
+        const registered = applied.unlockedProjects[0] ?? cardFolder
+        return okResult(
+          `User confirmed adding "${registered.name}" (${registered.path}) as a sidebar project and authorized this Bot at level ${applied.level}.`,
+          {
+            outcome: 'allow_permanent',
+            promotedProject: true,
+            hostId: null,
+            hostName: applied.host.name,
+            projectMode: applied.projectMode,
+            unlockedProjects: applied.unlockedProjects,
+            level: applied.level,
+          },
+        )
+      },
+      onRejected: (decision) => {
+        const msg =
+          decision === 'decline'
+            ? `The user declined adding "${cardFolder.path}" as a project. Do not register or access this folder.`
+            : decision === 'expired'
+              ? `No answer arrived in time for adding "${cardFolder.path}" as a project; nothing was registered.`
+              : `The session ended before the user answered for "${cardFolder.path}"; nothing was registered.`
+        return okResult(msg, { outcome: decision, authorized: false, promotedProject: false })
       },
     })
   }
@@ -2193,7 +2358,10 @@ export class BotTools {
       if (stableJson(avatar) !== stableJson(existing.avatar)) changes.avatar = avatar
     }
     if (o.grants !== undefined) {
-      const grants = parseGrantsArg(o.grants)
+      const parsed = parseGrantsArg(o.grants)
+      // Preserve user-approved MCP tool grants when the Bot proposes place/SSH grant changes.
+      const existingMcp = existing.grants.filter((g) => g.kind === 'mcp_tool')
+      const grants = normalizeBotGrants([...parsed, ...existingMcp])
       if (stableJson(grants) !== stableJson(normalizeBotGrants(existing.grants))) {
         changes.grants = grants
       }
@@ -2394,6 +2562,7 @@ export class BotTools {
           projectPaths: string[]
           level?: BotGrantLevel
           selectedHostIds?: string[]
+          promotedProject?: true
         },
         context: { late: boolean },
       ): Promise<CallToolResult>

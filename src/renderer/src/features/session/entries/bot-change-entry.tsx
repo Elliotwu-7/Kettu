@@ -214,7 +214,7 @@ function BotChangeCard({
         diff(
           agentLabel(before),
           <>
-            <AgentMark agent={after.agentId} size={14} dot={null} hostId={hostId} />
+            <AgentMark agent={after.agentId} size={14} hostId={hostId} />
             {agentLabel(after)}
           </>,
         ),
@@ -363,7 +363,7 @@ function BotChangeCard({
               <dl className="kbh-facts">
                 <dt>{t('bots:changeCard.fieldAgentShort')}</dt>
                 <dd>
-                  <AgentMark agent={entry.bot.agentId} size={14} dot={null} hostId={hostId} />
+                  <AgentMark agent={entry.bot.agentId} size={14} hostId={hostId} />
                   {agentLabel(entry.bot)}
                 </dd>
                 <dt>{t('bots:changeCard.fieldResources')}</dt>
@@ -407,18 +407,21 @@ function BotChangeCard({
 type T = TFunction<['bots', 'session']>
 
 function grantName(grant: BotGrant, homeHost: string): string {
+  if (grant.kind === 'mcp_tool') return `${grant.server} · ${grant.tool}`
   if (grant.kind === 'ssh') return grant.name ?? grant.serverId
   if (grant.kind === 'computer') return grant.hostName ?? homeHost
   return grant.name ?? botProjectBasename(grant.path, grant.path.includes('\\') ? 'win32' : 'linux')
 }
 
 function levelName(grant: BotGrant, t: T): string {
+  if (grant.kind === 'mcp_tool') return t('bots:grants.mcpToolAlways')
   return grant.kind === 'ssh'
     ? t(`bots:grants.sshLevels.${grant.level}`)
     : t(`bots:grants.levels.${grant.level}`)
 }
 
 function grantKey(grant: BotGrant): string {
+  if (grant.kind === 'mcp_tool') return `mcp_tool:${grant.server}:${grant.tool}`
   if (grant.kind === 'ssh') return `ssh:${grant.serverId}`
   if (grant.kind === 'computer') return `computer:${grant.hostId ?? ''}`
   return `${grant.kind}:${grant.hostId ?? ''}:${grant.path}`
@@ -438,7 +441,9 @@ function grantChanges(before: readonly BotGrant[], after: readonly BotGrant[]): 
     const was = old.get(key)
     old.delete(key)
     if (!was) out.push({ key, kind: 'added', grant })
-    else if (was.level !== grant.level) out.push({ key, kind: 'level', grant, from: was })
+    else if (grant.kind !== 'mcp_tool' && was.kind !== 'mcp_tool' && was.level !== grant.level) {
+      out.push({ key, kind: 'level', grant, from: was })
+    }
   }
   for (const [key, grant] of old) out.push({ key, kind: 'removed', grant })
   return out

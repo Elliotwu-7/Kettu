@@ -43,7 +43,6 @@ import {
 } from '@renderer/lib/platform'
 import { useAppInfo } from '@renderer/lib/use-app-info'
 import { agentName, awaitsPackage, harnessStatuses, usableAgents } from '@renderer/stores/agents'
-import { StorageCleanupSection } from './storage-cleanup-section'
 import { KnowledgeBaseSection } from './knowledge-section'
 import {
   BrowserDefaultEngine,
@@ -51,6 +50,7 @@ import {
   BrowserIdleDetach,
   BrowserIsolateTabs,
 } from './browser-engine-rows'
+import { BrowserProxyRow } from './browser-proxy-row'
 import { useAccountStore } from '@renderer/stores/account'
 import { artifactListShown, useArtifactsStore } from '@renderer/stores/artifacts'
 import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
@@ -85,6 +85,7 @@ import {
   UpdateRow,
 } from './about-section'
 import { AppIconTiles } from './app-icon-section'
+import { TrayIconSection } from './tray-icon-section'
 import { useIdleSessionRows } from './idle-sessions'
 import { IslandManageRow } from './island-row'
 import { NotificationSoundRow } from './notification-sound-row'
@@ -246,6 +247,23 @@ export function useGeneralSection(): SectionDef {
   const thread = group('thread', t('general.groups.thread'))
   const autoExpandTools = useSettingsStore((s) => s.settings.thread.autoExpandTools)
   const startup = group('startup', t('general.groups.startup'))
+  const tray = group(
+    'tray',
+    t(
+      isMac
+        ? 'general.groups.menuBar'
+        : isWindows
+          ? 'general.groups.notificationArea'
+          : 'general.groups.systemTray',
+    ),
+  )
+  const trayIconLabel = t(
+    isMac
+      ? 'general.trayIcon.nameMac'
+      : isWindows
+        ? 'general.trayIcon.nameWindows'
+        : 'general.trayIcon.nameLinux',
+  )
   const cloud = group('cloud', t('general.groups.cloud'), {
     note: <GroupNote>{t('general.cloud.note')}</GroupNote>,
   })
@@ -388,6 +406,12 @@ export function useGeneralSection(): SectionDef {
         ),
       },
       {
+        id: 'tray-icon',
+        setting: 'general.tray-icon',
+        group: tray,
+        render: () => <GeneralSwitch field="trayIcon" label={trayIconLabel} />,
+      },
+      {
         id: 'cloud',
         setting: 'general.cloud',
         group: cloud,
@@ -407,18 +431,6 @@ export function useGeneralSection(): SectionDef {
         group: integrations,
         layout: 'block',
         render: (text) => <LocalApiBlock text={text} />,
-      },
-      {
-        id: 'storage-cleanup',
-        setting: 'general.local-api',
-        item: {
-          name: '存储空间清理与瘦身',
-          description: '扫描历史超大工具日志、搜索索引、轮转日志与本地缓存，一键在线安全回收磁盘空间。',
-          keywords: 'storage cleanup compact threads db cache logs',
-        },
-        group: integrations,
-        layout: 'custom',
-        render: () => <StorageCleanupSection />,
       },
       {
         id: 'knowledge-base',
@@ -463,6 +475,17 @@ export function useConversationSection(): SectionDef {
         group: group('question', t('conversation.groups.question')),
         render: () => <GuidedQuestions label={t('conversation.guidedQuestions.name')} />,
       },
+      {
+        id: 'auto-switch-account-on-limit',
+        setting: 'conversation.auto-switch-account-on-limit',
+        group: group('limits', t('conversation.groups.limits')),
+        render: () => (
+          <GeneralSwitch
+            field="autoSwitchAccountOnLimit"
+            label={t('conversation.autoSwitchAccountOnLimit.name')}
+          />
+        ),
+      },
     ],
   }
 }
@@ -493,6 +516,20 @@ export function useAppearanceSection(): SectionDef {
       : isWindows
         ? 'appearance.appIcon.descriptionWindows'
         : 'appearance.appIcon.descriptionLinux',
+  )
+  const trayIconGroupLabel = t(
+    isMac
+      ? 'appearance.groups.trayIconMac'
+      : isWindows
+        ? 'appearance.groups.trayIconWindows'
+        : 'appearance.groups.trayIconLinux',
+  )
+  const trayIconDescription = t(
+    isMac
+      ? 'appearance.trayIcon.descriptionMac'
+      : isWindows
+        ? 'appearance.trayIcon.descriptionWindows'
+        : 'appearance.trayIcon.descriptionLinux',
   )
   const zoomKeys = [formatShortcut('Mod+='), formatShortcut('Mod+-')] as const
   const zoomDescription = t('appearance.zoom.description', {
@@ -534,6 +571,22 @@ export function useAppearanceSection(): SectionDef {
         }),
         layout: 'custom',
         render: () => <AppIconTiles />,
+      },
+      {
+        id: 'tray-icon-style',
+        setting: 'appearance.tray-icon-style',
+        group: group('tray-icon', trayIconGroupLabel, {
+          description: trayIconDescription,
+          plain: true,
+        }),
+        layout: 'custom',
+        render: () => <TrayIconSection />,
+      },
+      {
+        id: 'tray-icon-color',
+        setting: 'appearance.tray-icon-color',
+        searchOnly: true,
+        render: () => null,
       },
       {
         id: 'zoom',
@@ -1238,6 +1291,7 @@ export function useBrowserSection(): SectionDef {
   const links = group('links-from-agents', t('browser.groups.links'))
   const engineGroup = group('engine', t('browser.groups.engine'))
   const externalSafetyGroup = group('external-safety', t('browser.groups.externalSafety'))
+  const networkGroup = group('network', t('browser.groups.network'))
   const engineRows: RowDef[] = isWeb
     ? []
     : [
@@ -1265,6 +1319,14 @@ export function useBrowserSection(): SectionDef {
           setting: 'browser.idle-detach',
           group: externalSafetyGroup,
           render: () => <BrowserIdleDetach label={t('browser.externalSafety.idleDetach.name')} />,
+        },
+        {
+          id: 'proxy',
+          setting: 'browser.proxy',
+          description: t('browser.proxy.description'),
+          group: networkGroup,
+          layout: 'block',
+          render: (text) => <BrowserProxyRow label={text} />,
         },
       ]
   const brought = useBroughtSites()

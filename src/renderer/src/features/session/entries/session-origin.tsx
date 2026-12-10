@@ -156,23 +156,30 @@ export function KettuResumeDivider({
     .join('\n\n')
     .trim()
   const expandable = promptText.length > 0
-  const prefix =
-    event.kind === 'retried'
-      ? t('kettuEvent.resumeDivider.prefix.retry')
-      : event.reason === 'update'
-        ? event.version
-          ? t('kettuEvent.resumeDivider.prefix.update', { version: event.version })
-          : t('kettuEvent.resumeDivider.prefix.updateBare')
-        : event.reason === 'crash'
-          ? t('kettuEvent.resumeDivider.prefix.crash')
-          : t('kettuEvent.resumeDivider.prefix.restart')
-  const suffix =
-    event.kind === 'retried' || event.waiting === undefined
-      ? t('kettuEvent.resumeDivider.suffix.default')
-      : event.waiting === 'background'
-        ? t('kettuEvent.resumeDivider.suffix.background')
-        : t('kettuEvent.resumeDivider.suffix.user')
-  const label = t('kettuEvent.resumeDivider.label', { prefix, suffix })
+  const label =
+    event.kind === 'file_access_reopened'
+      ? t('kettuEvent.fileAccessReopened')
+      : event.kind === 'file_access_allowed'
+        ? t('kettuEvent.fileAccessAllowed', { label: event.label })
+        : (() => {
+            const prefix =
+              event.kind === 'retried'
+                ? t('kettuEvent.resumeDivider.prefix.retry')
+                : event.reason === 'update'
+                  ? event.version
+                    ? t('kettuEvent.resumeDivider.prefix.update', { version: event.version })
+                    : t('kettuEvent.resumeDivider.prefix.updateBare')
+                  : event.reason === 'crash'
+                    ? t('kettuEvent.resumeDivider.prefix.crash')
+                    : t('kettuEvent.resumeDivider.prefix.restart')
+            const suffix =
+              event.kind === 'retried' || event.waiting === undefined
+                ? t('kettuEvent.resumeDivider.suffix.default')
+                : event.waiting === 'background'
+                  ? t('kettuEvent.resumeDivider.suffix.background')
+                  : t('kettuEvent.resumeDivider.suffix.user')
+            return t('kettuEvent.resumeDivider.label', { prefix, suffix })
+          })()
 
   return (
     <Collapsible open={expandable && open} onOpenChange={setOpen} className={className}>
@@ -299,11 +306,12 @@ export function KettuEventLine({
       {sender ? (
         <button
           type="button"
-          className="max-w-[60%] shrink-0 truncate rounded-sm font-medium text-secondary outline-none hover:underline focus-visible:underline"
+          className="inline-flex max-w-[60%] shrink-0 items-center gap-1.5 rounded-sm font-medium text-secondary outline-none hover:underline focus-visible:underline"
           title={t('kettuEvent.workAsks.open', { title: displayTitle })}
           onClick={() => openSession(sender.id, sender.projectPath)}
         >
-          {displayTitle}
+          <AgentMark agent={sender.agentId} size={13} hostId={hostOfSession(sender)} />
+          <span className="min-w-0 truncate">{displayTitle}</span>
         </button>
       ) : (
         <b className="max-w-[60%] shrink-0 truncate">{displayTitle}</b>
@@ -357,11 +365,12 @@ export function ReportLine({
         {sender ? (
           <button
             type="button"
-            className="flex min-w-0 items-center gap-1 rounded-sm font-medium text-foreground outline-none hover:underline focus-visible:underline"
+            className="flex min-w-0 items-center gap-1.5 rounded-sm font-medium text-foreground outline-none hover:underline focus-visible:underline"
             aria-label={display.openLabel}
             title={display.openLabel}
             onClick={() => openSessionReport(sender, ended)}
           >
+            <AgentMark agent={sender.agentId} size={13} hostId={hostOfSession(sender)} />
             <span className="truncate">{displayTitle}</span>
             {display.roundLabel && (
               <span className="shrink-0 font-normal text-muted-foreground tabular-nums">

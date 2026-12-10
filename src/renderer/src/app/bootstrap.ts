@@ -86,6 +86,7 @@ import {
   syncReferences,
 } from '@renderer/stores/git'
 import { needsRepositorySummaries } from '@renderer/stores/project-repos'
+import { notifyProjectConfigConsentsChanged } from '@renderer/stores/project-config-events'
 import { loadGitHubStar, receiveGitHubStar } from '@renderer/stores/github-star'
 import {
   marketConnectionChanged,
@@ -96,7 +97,12 @@ import {
 import { marketPublishedChanged } from '@renderer/stores/market-published'
 import { loadKettuCommands } from '@renderer/stores/kettu-commands'
 import { loadPluginSurfaces, pluginSurfacesChanged } from '@renderer/stores/plugin-surfaces'
-import { receiveSshLeases, receiveSshVault } from '@renderer/stores/ssh-vault'
+import {
+  loadHostSshForwards,
+  receiveSshForwards,
+  receiveSshLeases,
+  receiveSshVault,
+} from '@renderer/stores/ssh-vault'
 import { loadKettuRoles } from '@renderer/stores/kettu-roles'
 import { loadPluginRefs } from '@renderer/stores/plugin-refs'
 import { memoryChanged } from '@renderer/stores/memory'
@@ -353,6 +359,12 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     case 'host.load':
       receiveLoad(hostId, event.load)
       return
+    case 'ssh.leases':
+      receiveSshLeases(hostId, event.leases)
+      return
+    case 'ssh.forwards':
+      receiveSshForwards(hostId, event.forwards)
+      return
   }
   receiveArtifactEvent(event, hostId)
   receiveAgentProviderHostEvent(hostId, event)
@@ -416,11 +428,11 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     case 'market.publishedChanged':
       marketPublishedChanged(null)
       break
-    case 'ssh.leases':
-      receiveSshLeases(null, event.leases)
-      break
     case 'providers.changed':
       receiveProvidersChanged(null)
+      break
+    case 'projectConfig.consentsChanged':
+      notifyProjectConfigConsentsChanged(null, event)
       break
   }
 }
@@ -462,6 +474,7 @@ export async function loadHostState(): Promise<void> {
     loadUsageStatus(),
     loadToday(),
     loadHostModelProviders(null),
+    loadHostSshForwards(null),
   ])
 }
 
@@ -770,6 +783,7 @@ export function bootstrap(): Promise<unknown> {
         rewatchGit(hostId)
         void loadGitTools(hostId)
         void loadAutoFixSnapshot(hostId)
+        void loadHostSshForwards(hostId)
         rewatchFiles(hostId)
         if (waitingSessions.size > 0) closeUnlistedPanes(waitingSessions)
       },
@@ -783,9 +797,13 @@ export function bootstrap(): Promise<unknown> {
         hostLoadClosed(hostId)
         fleetHostClosed(hostId)
         gitHostClosed(hostId)
+        receiveSshForwards(hostId, [])
         autoFixHostClosed(hostId)
       },
-      resync: (hostId) => rewatchAll((sessionId) => sessionHost(sessionId) === hostId),
+      resync: (hostId) => {
+        rewatchAll((sessionId) => sessionHost(sessionId) === hostId)
+        rewatchGit(hostId)
+      },
     })
     useHostsStore.subscribe((state, previous) => {
       if (waitingSessions.size > 0 && state.status !== previous.status) {

@@ -46,6 +46,7 @@ const {
   browserFindText,
   browserTabId,
   isTrusted,
+  isValidBrowserSessionId,
   mayUse,
   notificationSoundPresetArg,
   registerTrayIpc,
@@ -392,21 +393,25 @@ describe('browser find and DevTools IPC validation', () => {
     expect(mayUse(eventFrom(contents), 'settings:get')).toBe(false)
     expect(mayUse(eventFrom(contents), 'browser:set-devtools')).toBe(false)
     expect(mayUse(eventFrom(contents), 'window:color-mode')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'app:quit-shortcut')).toBe(false)
   })
 
-  it('window:color-mode 仅允许主窗口发送，拒绝托盘面板与覆盖层页面', () => {
+  it('window:color-mode 与 app:quit-shortcut 仅允许主窗口发送，拒绝托盘面板与覆盖层页面', () => {
     const mainContents = new FakeContents()
     expect(mayUse(eventFrom(mainContents), 'window:color-mode')).toBe(true)
+    expect(mayUse(eventFrom(mainContents), 'app:quit-shortcut')).toBe(true)
 
     const panelContents = new FakeContents()
     const panelWindow = {}
     windows.set(panelContents, panelWindow)
     markPanel(panelWindow as unknown as Electron.BrowserWindow)
     expect(mayUse(eventFrom(panelContents), 'window:color-mode')).toBe(false)
+    expect(mayUse(eventFrom(panelContents), 'app:quit-shortcut')).toBe(false)
 
     const overlayContents = new FakeContents()
     markOverlay(overlayContents as unknown as WebContents)
     expect(mayUse(eventFrom(overlayContents), 'window:color-mode')).toBe(false)
+    expect(mayUse(eventFrom(overlayContents), 'app:quit-shortcut')).toBe(false)
   })
 })
 
@@ -417,6 +422,24 @@ describe('notificationSoundPresetArg', () => {
     }
     for (const bad of [undefined, null, '', 'Glass', '../glass.wav', 'beep', 42, {}]) {
       expect(() => notificationSoundPresetArg(bad)).toThrow()
+    }
+  })
+})
+
+describe('isValidBrowserSessionId', () => {
+  it('accepts persisted session ids up to 256 chars and draft keys up to 4096 chars (#4907)', () => {
+    expect(isValidBrowserSessionId('s_01abc')).toBe(true)
+    expect(isValidBrowserSessionId('a'.repeat(256))).toBe(true)
+    expect(isValidBrowserSessionId('a'.repeat(257))).toBe(false)
+
+    const longDraft = `new-session:/${'segment/'.repeat(50)}repo`
+    expect(longDraft.length).toBeGreaterThan(256)
+    expect(isValidBrowserSessionId(longDraft)).toBe(true)
+    expect(isValidBrowserSessionId(`new-session:${'x'.repeat(4_084)}`)).toBe(true)
+    expect(isValidBrowserSessionId(`new-session:${'x'.repeat(4_085)}`)).toBe(false)
+
+    for (const bad of ['', null, undefined, 123, 'new-session:/bad\0path', 's\0id']) {
+      expect(isValidBrowserSessionId(bad)).toBe(false)
     }
   })
 })

@@ -36,10 +36,8 @@ const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567'
 export interface MediaServiceDeps {
   platform: Platform
   homeDir: string
-  /** Whether an agent or user entry of the session's thread holds this text. */
+  /** Whether an agent or user entry, or a tool location/diff, of the session's thread authorizes this text. */
   names(sessionId: string, text: string): Promise<boolean>
-  /** Whether a non-delete tool call of the session explicitly touched `filePath` via `locations` or `diff`. */
-  toolPath?(sessionId: string, filePath: string): Promise<boolean>
   /** Hands main a grant to serve. */
   grant(record: MediaGrantRecord): void
   /** For tests. */
@@ -474,33 +472,6 @@ export class MediaService {
     return pending
   }
 
-  /** 带会话正缓存与并发单飞去重的工具结构化路径精确匹配查询（仅 `locations` / `diff`）。 */
-  private checkToolPath(sessionId: string, filePath: string): Promise<boolean> {
-    if (!this.deps.toolPath) return Promise.resolve(false)
-    const cached = this.namedCache.get(sessionId)
-    if (cached?.has(filePath)) {
-      this.namedCache.delete(sessionId)
-      this.namedCache.set(sessionId, cached)
-      return Promise.resolve(true)
-    }
-    const flightKey = `${sessionId}\0tool\0${filePath}`
-    const existing = this.inFlightNamed.get(flightKey)
-    if (existing) return existing
-    const pending = this.deps.toolPath(sessionId, filePath).then(
-      (hit) => {
-        this.inFlightNamed.delete(flightKey)
-        if (hit) this.rememberNamed(sessionId, filePath)
-        return hit
-      },
-      (error) => {
-        this.inFlightNamed.delete(flightKey)
-        throw error
-      },
-    )
-    this.inFlightNamed.set(flightKey, pending)
-    return pending
-  }
-
   private rememberNamed(sessionId: string, text: string): void {
     let set = this.namedCache.get(sessionId)
     if (set) {
@@ -526,7 +497,6 @@ export class MediaService {
    */
   private async named(sessionId: string, written: string): Promise<boolean> {
     if (await this.checkNames(sessionId, written)) return true
-    if (await this.checkToolPath(sessionId, written)) return true
     if (/^file:/i.test(written)) return false
     const windows = this.deps.platform === 'win32'
     const cut = Math.max(written.lastIndexOf('/'), windows ? written.lastIndexOf('\\') : -1) + 1

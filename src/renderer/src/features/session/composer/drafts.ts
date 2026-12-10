@@ -1,5 +1,10 @@
 import { useSyncExternalStore } from 'react'
 import {
+  isSessionMentionRef,
+  SESSION_MENTION_LIMIT,
+  type SessionMentionRef,
+} from '@shared/bot-session-mentions'
+import {
   browserAnnotationKey,
   isBrowserElementAnnotation,
   MAX_BROWSER_ANNOTATIONS,
@@ -134,6 +139,7 @@ interface Draft {
   comments: DraftComment[]
   mentions: PluginMentionRef[]
   quotes: DraftQuote[]
+  sessionMentions: SessionMentionRef[]
   artifacts: AttachedArtifact[]
   browserAnnotations: BrowserElementAnnotation[]
   delegateTarget: DelegateTarget | null
@@ -153,6 +159,7 @@ const EMPTY: Draft = {
   comments: [],
   mentions: [],
   quotes: [],
+  sessionMentions: [],
   artifacts: [],
   browserAnnotations: [],
   delegateTarget: null,
@@ -276,6 +283,16 @@ export function parseDraft(raw: string): Draft {
               return true
             })
           : []
+        const seenSessions = new Set<string>()
+        const sessionMentions = Array.isArray(value.sessionMentions)
+          ? value.sessionMentions
+              .filter((item): item is SessionMentionRef => {
+                if (!isSessionMentionRef(item) || seenSessions.has(item.id)) return false
+                seenSessions.add(item.id)
+                return true
+              })
+              .slice(0, SESSION_MENTION_LIMIT * 2)
+          : []
         const seenArtifacts = new Set<string>()
         const artifacts = Array.isArray(value.artifacts)
           ? value.artifacts.filter((item): item is AttachedArtifact => {
@@ -303,6 +320,7 @@ export function parseDraft(raw: string): Draft {
           comments,
           mentions,
           quotes,
+          sessionMentions,
           artifacts,
           browserAnnotations,
           delegateTarget,
@@ -318,6 +336,7 @@ export function parseDraft(raw: string): Draft {
     comments: [],
     mentions: [],
     quotes: [],
+    sessionMentions: [],
     artifacts: [],
     browserAnnotations: [],
     delegateTarget: null,
@@ -353,6 +372,10 @@ export function readDraftMentions(sessionId: string): PluginMentionRef[] {
 
 export function readDraftQuotes(sessionId: string): DraftQuote[] {
   return read(sessionId).quotes
+}
+
+export function readDraftSessionMentions(sessionId: string): SessionMentionRef[] {
+  return read(sessionId).sessionMentions
 }
 
 export function readDraftArtifacts(sessionId: string): AttachedArtifact[] {
@@ -456,6 +479,13 @@ export function writeDraftQuotes(sessionId: string, quotes: DraftQuote[]): void 
   write(sessionId, { ...read(sessionId), quotes })
 }
 
+export function writeDraftSessionMentions(
+  sessionId: string,
+  sessionMentions: SessionMentionRef[],
+): void {
+  write(sessionId, { ...read(sessionId), sessionMentions })
+}
+
 export function writeDraftArtifacts(sessionId: string, artifacts: AttachedArtifact[]): void {
   write(sessionId, { ...read(sessionId), artifacts })
 }
@@ -493,13 +523,21 @@ export function flushDraft(sessionId: string): void {
     memory.delete(sessionId)
     return
   }
-  const persisted: Draft =
-    draft.quotes.length > 0
-      ? {
-          ...draft,
-          quotes: draft.quotes.filter((quote) => draft.text.includes(`[[quote:${quote.id}]]`)),
-        }
-      : draft
+  let persisted: Draft = draft
+  if (persisted.quotes.length > 0) {
+    persisted = {
+      ...persisted,
+      quotes: persisted.quotes.filter((quote) => persisted.text.includes(`[[quote:${quote.id}]]`)),
+    }
+  }
+  if (persisted.sessionMentions.length > 0) {
+    persisted = {
+      ...persisted,
+      sessionMentions: persisted.sessionMentions.filter((item) =>
+        persisted.text.includes(`[[session:${item.id}]]`),
+      ),
+    }
+  }
   const value = JSON.stringify(persisted)
   if (value.length * 2 > MAX_DRAFT_BYTES) {
     console.warn(`Draft for ${sessionId} is over 1 MB; keeping it in memory only`)

@@ -71,6 +71,7 @@ import type { MarketServer } from '@shared/marketplace'
 import {
   isMarketToolName,
   MARKET_AUTO_ALLOW,
+  MARKET_DELETE,
   MARKET_PUBLISH,
   MARKET_TOOLS,
   MARKET_UNLIST,
@@ -131,9 +132,19 @@ import {
   type DecisionTools,
 } from '../decision/tools'
 import {
+  FILE_ACCESS_TOOL,
+  FILE_ACCESS_TOOL_NAMES,
+  FILE_ACCESS_TOOLS,
+  type FileAccessTools,
+} from '../file-access/service'
+import { isFileAccessToolName } from '@shared/file-access'
+import {
   isSshToolName,
   SSH_EXEC,
+  SSH_FORWARD_PORT,
+  SSH_LIST_PORTS,
   SSH_REQUEST_ACCESS,
+  SSH_STOP_FORWARD,
   SSH_TOOL_NAMES,
   SSH_TOOLS,
   type SshTools,
@@ -149,6 +160,7 @@ import {
 } from '../session-tools'
 import {
   BrowserTools,
+  BROWSER_ASKING_TOOLS,
   BROWSER_AUTO_MODE_TOOLS,
   BROWSER_READ_TOOLS,
   BROWSER_TOOLS,
@@ -176,6 +188,7 @@ import { DEFAULT_REPORT_TIMEOUT_MS } from '../workflow/engine'
 import {
   isWorkflowToolName,
   REPORT_TOOL as WORKFLOW_REPORT_TOOL,
+  REVOKE_WORKFLOW_SUGGESTION_TOOL,
   STEP_TOOL_NAMES,
   WORKFLOW_TOOL_NAMES,
   WORKFLOW_TOOLS,
@@ -247,7 +260,12 @@ const SERVICE_TOOLS: Tool[] = [
 ]
 
 /** 协议基础设施工具：随上层功能开关或剩余主题自动显隐，不接受用户手动禁用以免破坏基础能力。 */
-const INFRA_TOOLS: ReadonlySet<string> = new Set([GUIDE_TOOL, ...SKILL_TOOL_NAMES, SUGGEST_TOOL])
+const INFRA_TOOLS: ReadonlySet<string> = new Set([
+  GUIDE_TOOL,
+  ...SKILL_TOOL_NAMES,
+  SUGGEST_TOOL,
+  FILE_ACCESS_TOOL,
+])
 
 /** The group each of Kettu's tools is listed in on its server's page in the Marketplace. */
 const TOOL_GROUPS: ReadonlyMap<string, McpToolGroup> = new Map(
@@ -261,6 +279,7 @@ const TOOL_GROUPS: ReadonlyMap<string, McpToolGroup> = new Map(
       [DATA_TOOLS, 'artifacts'],
       [GENUI_TOOLS, 'genui'],
       [DECISION_TOOLS, 'sessions'],
+      [FILE_ACCESS_TOOLS, 'sessions'],
       [BROWSER_TOOLS, 'browser'],
       [COMPUTER_TOOLS, 'computer'],
       [DEVICE_TOOLS, 'devices'],
@@ -311,12 +330,15 @@ const TOPIC_GROUPS: Partial<Record<GuideTopic, McpToolGroup>> = {
 const ASKING_TOOLS: ReadonlySet<string> = new Set([
   MARKET_PUBLISH,
   MARKET_UNLIST,
+  MARKET_DELETE,
   CHANGE_SETTINGS,
   ...ROUTINE_ASKING_TOOLS,
   ...MCP_ASKING_TOOLS,
   ...BOT_ASKING_TOOLS,
+  ...BROWSER_ASKING_TOOLS,
   SSH_REQUEST_ACCESS,
   SSH_EXEC,
+  FILE_ACCESS_TOOL,
 ])
 
 /**
@@ -334,6 +356,7 @@ const EXTERNAL_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   'open_settings',
   'browser_ask_user',
   'suggest_workflow',
+  REVOKE_WORKFLOW_SUGGESTION_TOOL,
   'create_workflow',
   ...STEP_TOOL_NAMES,
   'answer_work_request',
@@ -341,6 +364,9 @@ const EXTERNAL_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   'report_delivery',
   'handoff_to_bot',
   'ssh_read_file',
+  SSH_LIST_PORTS,
+  SSH_FORWARD_PORT,
+  SSH_STOP_FORWARD,
   ...COMPUTER_TOOLS.map((tool) => tool.name),
 ])
 
@@ -351,8 +377,8 @@ const EXTERNAL_HTTP_SESSIONS_LIMIT = 32
 function externalInstructions(flags: GuideFlags): string {
   const notes = [
     'You are connected to Kettu over its local external MCP server.',
-    'You can orchestrate coding agents on this computer and paired hosts (list_targets, list_agents, start_session, send_message, get_session, read_session_history, list_sessions, stop_session, rename_session, archive_session), read/write artifacts and project memory, and drive Kettu browser/devices/terminals when available.',
-    'Ownership boundary: send_message, stop_session, rename_session, and archive_session apply only to sessions started through external MCP — never to existing user sessions.',
+    'You can orchestrate coding agents on this computer and paired hosts (list_targets, list_agents, start_session, send_message, get_session, read_session_history, list_sessions, stop_session, rename_session, archive_session, unarchive_session), read/write artifacts and project memory, and drive Kettu browser/devices/terminals when available.',
+    'Ownership boundary: send_message, stop_session, rename_session, archive_session, and unarchive_session apply only to sessions started through external MCP — never to existing user sessions.',
     'External MCP callers do not receive push completion callbacks; poll progress with get_session or read_session_history.',
     'Call read_kettu_guide with a topic name before using specialized tools.',
   ]
@@ -452,6 +478,8 @@ export interface ArtifactServiceDeps extends ArtifactToolsDeps {
   genui?: GenUiTools
   /** Visual decision (`request_decision`) tool group. */
   decision?: DecisionTools
+  /** macOS file access permission request (`request_file_access`) tool. */
+  fileAccess?: FileAccessTools
   /** Managed SSH Servers tool group; exposed only while enabled with at least one server. */
   ssh?: SshTools
   /** The tools the plugins that are on give agents; without it the service lists none. */
@@ -627,6 +655,7 @@ function entry(
         ...DATA_READ_TOOLS,
         ...TERMINAL_READ_TOOLS,
         ...BROWSER_READ_TOOLS,
+        ...BROWSER_ASKING_TOOLS,
         ...DEVICE_READ_TOOLS,
         ...COMPUTER_READ_TOOLS,
         REPORT_TOOL,
@@ -643,6 +672,7 @@ function entry(
         ...BOT_TOOL_NAMES,
         ...GENUI_TOOL_NAMES,
         ...DECISION_TOOL_NAMES,
+        ...FILE_ACCESS_TOOL_NAMES,
         ...SSH_TOOL_NAMES,
         // A tiered list's gateway runs only TIERED_TOOLS, every one of which is listed above.
         ...(tiered ? [GATEWAY_TOOL] : []),
@@ -754,6 +784,13 @@ export class ArtifactService {
       pageOf: (sessionId) => deps.browserSession?.(sessionId) ?? sessionId,
       projectOf: (sessionId) =>
         this.externalContexts.get(sessionId)?.project ?? deps.sessionProject?.(sessionId) ?? '',
+      folderOf: (sessionId) =>
+        this.externalContexts.get(sessionId)?.folder ||
+        this.externalContexts.get(sessionId)?.project ||
+        deps.sessionFolder?.(sessionId) ||
+        deps.sessionProject?.(sessionId) ||
+        null,
+      isolated: (sessionId) => this.sessionRoleOf(sessionId).origin === 'bot_work',
       ...(deps.browserAccess ? { access: deps.browserAccess } : {}),
     })
     const devices = deps.devices
@@ -1333,6 +1370,7 @@ export class ArtifactService {
       ...botTools,
       ...(this.deps.genui ? GENUI_TOOLS : []),
       ...(this.deps.decision ? DECISION_TOOLS : []),
+      ...(this.deps.fileAccess ? FILE_ACCESS_TOOLS : []),
       ...(this.deps.ssh?.listed() ?? []),
       ...(this.deps.plugins?.listed(sessionId) ?? []),
     ]
@@ -2706,7 +2744,7 @@ export class ArtifactService {
               text:
                 `Tool "${name}" is not available in this session. Use the unified session tools ` +
                 '(list_targets, start_session, send_message, get_session, read_session_history, ' +
-                'stop_session, archive_session) or handoff_to_bot instead.',
+                'stop_session, archive_session, unarchive_session) or handoff_to_bot instead.',
             },
           ],
           structuredContent: {
@@ -2736,6 +2774,15 @@ export class ArtifactService {
     if (decision && isDecisionToolName(name)) {
       try {
         return await decision.call(caller, name, input)
+      } catch (error) {
+        this.deps.log('error', `${name} failed: ${(error as Error).message}`)
+        throw new McpError(ErrorCode.InternalError, `${name} failed: ${(error as Error).message}`)
+      }
+    }
+    const fileAccess = this.deps.fileAccess
+    if (fileAccess && isFileAccessToolName(name)) {
+      try {
+        return await fileAccess.call(caller, name, input, signal)
       } catch (error) {
         this.deps.log('error', `${name} failed: ${(error as Error).message}`)
         throw new McpError(ErrorCode.InternalError, `${name} failed: ${(error as Error).message}`)

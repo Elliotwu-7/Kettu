@@ -2,9 +2,16 @@
 // avatars, cross-computer targets, plugin-provided external channels, Routines,
 // 6-step dispatch ledger, confirmation cards and starter templates.
 
-import { isAgentId, type AgentId } from './agents'
+import { harnessOf, isAgentId, isFullAccessMode, type AgentId } from './agents'
 import type { BotDelivery } from './bot-delivery'
-import type { WorkflowPermissionMode } from './permission-modes'
+import {
+  botModeAllowedByCeiling,
+  isRankedHarness,
+  modeOptionIdFor,
+  normalizeModeAlias,
+  resolveWorkflowStepPermission,
+  type WorkflowPermissionMode,
+} from './permission-modes'
 import type { Platform } from './platform'
 import {
   isBotChannelReplyLength,
@@ -18,12 +25,14 @@ import {
 } from './plugin-bot-channels'
 import type { PluginSetting, PluginTexts } from './plugins'
 import {
+  askingModeForScope,
   isPermissionScope,
   isTimeLimit,
   type PermissionScope,
   type TimeLimitMinutes,
 } from './routines'
 import type {
+  ConfigOption,
   FormValues,
   FromSession,
   QuestionAnswer,
@@ -358,6 +367,8 @@ export type BotTargetAccessOutcome =
       projectMode: BotHostProjectMode
       projectPaths: string[]
       level?: BotGrantLevel
+      /** True when the user explicitly promoted an unregistered local folder to a sidebar project. */
+      promotedProject?: true
     }
   | { decision: 'decline' | 'expired' | 'ended' }
 
@@ -373,7 +384,8 @@ export const BOT_MAX_GRANTS = 200
 
 /**
  * One resource a Bot may touch. A computer grant covers every project on it, including ones
- * added later; hostId null is the Bot's home computer.
+ * added later; hostId null is the Bot's home computer. An `mcp_tool` grant persistently allows
+ * one concrete MCP tool (`server` + exact `tool` name, never a blanket router wildcard).
  */
 export type BotGrant =
   | {
@@ -386,11 +398,44 @@ export type BotGrant =
     }
   | { kind: 'computer'; hostId: string | null; hostName?: string; level: BotGrantLevel }
   | { kind: 'ssh'; serverId: string; name?: string; level: BotSshGrantLevel }
+  | { kind: 'mcp_tool'; server: string; tool: string; grantedAt?: number }
+
+/** A Bot grant referencing a computer, registered project, or extra folder. */
+export type BotPlaceGrant = Extract<BotGrant, { kind: 'project' | 'folder' | 'computer' }>
+
+/** A Bot grant persistently allowing one concrete MCP tool (`server` + exact `tool`). */
+export type BotMcpToolGrant = Extract<BotGrant, { kind: 'mcp_tool' }>
+
+/** Whether `grant` targets a computer, registered project, or folder (as opposed to SSH or MCP tool). */
+export function isBotPlaceGrant(grant: BotGrant): grant is BotPlaceGrant {
+  return grant.kind === 'project' || grant.kind === 'folder' || grant.kind === 'computer'
+}
+
+/** How a webhook entry verifies incoming calls. */
+export const BOT_WEBHOOK_AUTH_MODES = ['signature', 'token', 'none'] as const
+export type BotWebhookAuthMode = (typeof BOT_WEBHOOK_AUTH_MODES)[number]
+
+/** Valid HTTP header name for a custom static-token header (RFC 9110 token subset). */
+export const BOT_WEBHOOK_AUTH_HEADER_RE = /^[A-Za-z0-9-]+$/
+export const BOT_WEBHOOK_AUTH_HEADER_CHARS = 64
+
+export function isBotWebhookAuthMode(value: unknown): value is BotWebhookAuthMode {
+  return typeof value === 'string' && (BOT_WEBHOOK_AUTH_MODES as readonly string[]).includes(value)
+}
+
+/** Lower-cased valid custom auth header name, or null when empty or invalid. */
+export function cleanBotWebhookAuthHeader(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const text = value.trim().toLowerCase()
+  if (!text || text.length > BOT_WEBHOOK_AUTH_HEADER_CHARS) return null
+  if (!BOT_WEBHOOK_AUTH_HEADER_RE.test(text)) return null
+  return text
+}
 
 /**
  * A webhook entry: an address whose every call opens a work session in the Bot's own folder, the
- * instruction as its prompt and the request's body as data. The secret that signs calls stays in
- * the home computer's key store, never here.
+ * instruction as its prompt and the request's parameters/body as data. The secret stays in the
+ * home computer's key store, never here.
  */
 export interface BotWebhook {
   /** The entry id in the address, made at random by the home computer. */
@@ -404,6 +449,10 @@ export interface BotWebhook {
   callbackUrl: string | null
   /** Off: every call is turned down until it is on again. */
   enabled: boolean
+  /** How incoming calls are authenticated; absent stored entries default to `signature`. */
+  authMode: BotWebhookAuthMode
+  /** Optional custom HTTP header name checked in `token` mode (lower-cased). */
+  authHeader?: string
   /** The granted project a call's work runs in; absent: the Bot's own folder. */
   project?: BotChannelProject
   createdAt: number
@@ -418,6 +467,9 @@ export interface BotWebhookInput {
   maxLevel?: BotWebhook['maxLevel']
   callbackUrl?: string | null
   enabled?: boolean
+  authMode?: BotWebhookAuthMode
+  /** Custom HTTP header name for `token` mode; null clears it. */
+  authHeader?: string | null
   /** null clears it, so calls work in the Bot's own folder. */
   project?: BotChannelProject | null
 }
@@ -563,6 +615,7 @@ export function normalizeBotWebhooks(raw: unknown): BotWebhook[] {
     const createdAt =
       typeof o.createdAt === 'number' && Number.isFinite(o.createdAt) ? o.createdAt : 0
     const project = parseBotChannelProject(o.project)
+    const authHeader = cleanBotWebhookAuthHeader(o.authHeader)
     seen.add(o.id)
     out.push({
       id: o.id,
@@ -572,6 +625,9 @@ export function normalizeBotWebhooks(raw: unknown): BotWebhook[] {
       callbackUrl: cleanBotWebhookUrl(o.callbackUrl),
       // Entries saved before the switch were always on.
       enabled: o.enabled !== false,
+      // Entries saved before authMode always enforced HMAC signatures.
+      authMode: isBotWebhookAuthMode(o.authMode) ? o.authMode : 'signature',
+      ...(authHeader ? { authHeader } : {}),
       ...(project ? { project } : {}),
       createdAt,
       secretAt:
@@ -1103,6 +1159,156 @@ export function botChatLevel(
   return LEVEL_RANK[level] <= LEVEL_RANK[ceiling] ? level : ceiling
 }
 
+/** Harnesses whose every tool call Kettu answers inside a Bot's level; others ask the user. */
+export const BOT_GATED_HARNESSES: ReadonlySet<string> = new Set(['claude-code', 'codex', 'pi'])
+
+/**
+ * 判断该 Bot 对话是否默认继承目标智能体的全局默认权限模式（`settings.startModes[agentId]`）：
+ * 仅当为个人对话（非外部渠道、非外部群聊），且对话自身与 Bot 均未显式固定权限级别时才继承。
+ */
+export function shouldBotChatInheritAgentStartMode(
+  bot: Pick<Bot, 'chatLevel'>,
+  chat: Pick<BotChat, 'kind' | 'level' | 'channel'> | null | undefined,
+): boolean {
+  if (chat?.kind === 'channel' || isBotOutsideChat(chat)) return false
+  return chat?.level === undefined && bot.chatLevel === undefined
+}
+
+function botWorkflowPermissionOfLevel(level: BotGrantLevel): WorkflowPermissionMode {
+  if (level === 'full') return 'full-access'
+  if (level === 'commands') return 'auto'
+  if (level === 'write') return 'accept-edits'
+  return 'ask'
+}
+
+function botScopeLevelOfGrant(level: BotGrantLevel): PermissionScope['level'] {
+  if (level === 'read') return 'read'
+  if (level === 'write') return 'edit'
+  return 'commands'
+}
+
+/**
+ * 解析未启动 Bot 对话输入框中应展示的原生权限模式值，使其与后端 `createBotMainSession` 的实际启动模式完全一致，
+ * 避免首条消息发出后权限胶囊发生跳变：
+ * 1. 用户在空输入框手动选择的 `explicitMode`（受外部群聊上限约束）优先级最高；
+ * 2. 个人对话且未显式固定 `chat.level` / `bot.chatLevel` 时，继承「设置 › 智能体」中的 `agentStartMode`
+ *    （若为分级 Harness 的满权限模式但当前宿主禁用了完全访问选项，则与后端一致安全收口为最高非满权限模式）；
+ * 3. 其余场景按 `botChatLevel(bot, chat)` 与后端 `configureBotLevel` / `botChatLevelPlan` 对齐映射；
+ * 4. 均未命中时回退至 `fallbackValue`。
+ */
+export function resolveBotEmptyPermissionMode(params: {
+  agentId: AgentId
+  bot: Pick<Bot, 'chatLevel' | 'channels'>
+  chat: Pick<BotChat, 'kind' | 'level' | 'channel'> | null | undefined
+  choices: readonly { value: string }[]
+  explicitMode?: string | null
+  agentStartMode?: string | null
+  fallbackValue: string
+}): string {
+  const { agentId, bot, chat, choices, explicitMode, agentStartMode, fallbackValue } = params
+  const harness = harnessOf(agentId)
+  const ranked = isRankedHarness(harness)
+  const outside = isBotOutsideChat(chat)
+  const ceiling = botChatCeiling(bot, chat)
+  const hasChoice = (value: string): boolean => choices.some((choice) => choice.value === value)
+  const findChoice = (pred: (value: string) => boolean): string | null =>
+    choices.find((choice) => pred(choice.value))?.value ?? null
+
+  const syntheticModeConfig: ConfigOption[] = [
+    {
+      id: modeOptionIdFor(agentId) ?? 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: fallbackValue,
+      choices: choices.map((choice) => ({ value: choice.value, name: choice.value })),
+    },
+  ]
+  const offersFullAccess = choices.some((choice) => isFullAccessMode(choice.value))
+
+  // 1. 用户在空输入框手动选择的原生权限模式（外部群聊仍受入口上限约束）。
+  const trimmedExplicit = typeof explicitMode === 'string' ? explicitMode.trim() : ''
+  if (trimmedExplicit.length > 0) {
+    const normalizedExplicit = ranked
+      ? normalizeModeAlias(harness, trimmedExplicit)
+      : trimmedExplicit
+    if (
+      hasChoice(normalizedExplicit) &&
+      (!outside || botModeAllowedByCeiling(agentId, normalizedExplicit, ceiling))
+    ) {
+      return normalizedExplicit
+    }
+  }
+
+  // 2. 个人对话未固定 Bot/对话级别时，继承目标智能体的全局默认权限模式。
+  if (shouldBotChatInheritAgentStartMode(bot, chat)) {
+    const trimmedStart = typeof agentStartMode === 'string' ? agentStartMode.trim() : ''
+    if (trimmedStart.length > 0) {
+      const normalizedStart = ranked ? normalizeModeAlias(harness, trimmedStart) : trimmedStart
+      if (hasChoice(normalizedStart)) {
+        return normalizedStart
+      }
+      if (ranked && isFullAccessMode(normalizedStart) && !offersFullAccess) {
+        const clamped = resolveWorkflowStepPermission({
+          policy: { source: 'explicit', level: 'full-access' },
+          targetAgentId: agentId,
+          targetConfig: syntheticModeConfig,
+          allowFullAccess: false,
+        }).mode?.value
+        if (clamped && hasChoice(clamped)) return clamped
+      }
+    }
+  }
+
+  // 3. 回退到 Bot 对话级别，与后端 configureBotLevel / botChatLevelPlan 完全对齐。
+  const level = botChatLevel(bot, chat)
+  if (level === 'full') {
+    const full = findChoice((value) => isFullAccessMode(value))
+    if (full) return full
+    if (ranked) {
+      const clamped = resolveWorkflowStepPermission({
+        policy: { source: 'explicit', level: 'full-access' },
+        targetAgentId: agentId,
+        targetConfig: syntheticModeConfig,
+        allowFullAccess: false,
+      }).mode?.value
+      if (clamped && hasChoice(clamped)) return clamped
+    }
+  } else if (BOT_GATED_HARNESSES.has(harness)) {
+    const asking = askingModeForScope(agentId, botScopeLevelOfGrant(level))
+    if (asking && hasChoice(asking)) return asking
+  } else if (ranked) {
+    const mapped = resolveWorkflowStepPermission({
+      policy: { source: 'explicit', level: botWorkflowPermissionOfLevel(level) },
+      targetAgentId: agentId,
+      targetConfig: syntheticModeConfig,
+      allowFullAccess: offersFullAccess,
+    }).mode?.value
+    if (mapped && hasChoice(mapped)) return mapped
+  } else {
+    const asking = askingModeForScope(agentId, botScopeLevelOfGrant(level))
+    if (asking && hasChoice(asking)) return asking
+    const fallbackMapped =
+      level === 'commands'
+        ? findChoice(
+            (v) => v === 'auto' || v === 'agent' || v === 'workspace-write' || v === 'build',
+          )
+        : level === 'write'
+          ? findChoice(
+              (v) =>
+                v === 'accept-edits' ||
+                v === 'acceptEdits' ||
+                v === 'workspace-write' ||
+                v === 'edit' ||
+                v === 'build',
+            )
+          : findChoice((v) => v === 'default' || v === 'read-only' || v === 'ask' || v === 'plan')
+    if (fallbackMapped) return fallbackMapped
+  }
+
+  return fallbackValue
+}
+
 /**
  * The open chat a channel conversation holds. A Bot has one connection per channel, so the channel
  * and the platform's chat id name it, across a bot reconnected under a new connection.
@@ -1257,7 +1463,7 @@ export interface Bot {
    * Bot 的全部对话列表，当前默认对话排在首位。
    */
   chats?: BotChat[]
-  /** The level new chats start at; absent means `DEFAULT_BOT_CHAT_LEVEL`. */
+  /** The level new chats start at; absent lets personal chats follow each agent's global default permission mode (or `DEFAULT_BOT_CHAT_LEVEL` when unset). */
   chatLevel?: BotGrantLevel
   /** Which notifications it shows; absent means all of them. */
   notify?: BotNotify
@@ -1310,10 +1516,14 @@ export interface BotView extends Bot {
   memoryCount: number
   lastActivityAt: number | null
   /**
-   * What a webhook entry's address starts with, its id following; null while the home computer
-   * is not signed in to a Kettu account, which webhook entries need.
+   * What a webhook entry's address starts with, its id following; null when neither an account
+   * (official connectors) nor a webhook-capable self-hosted relay is active.
    */
   webhookBaseUrl?: string | null
+  /** Which relay carries this Bot's webhooks (`official` or `own-relay`); absent from older hosts. */
+  webhookSource?: 'official' | 'own-relay' | null
+  /** Set when a self-hosted relay is active without official cloud but does not advertise `webhooks`. */
+  webhookUnavailable?: 'own_relay_upgrade_required' | null
   /** The latest calls of its webhook entries, the newest first; absent from older hosts. */
   webhookDeliveries?: BotWebhookDelivery[]
   /** Group replies kept for the owner to send; absent from hosts that predate them. */
@@ -1360,6 +1570,8 @@ export interface BotGrantAsk {
   level: BotGrantLevel
   /** When the card stops waiting. */
   expiresAt: number
+  /** True when this card asks to register an unregistered local folder as a sidebar project. */
+  registerProjectOnly?: true
   /** An ask for an SSH server instead, `hostName` being its endpoint. */
   ssh?: { alias: string; level: BotSshGrantLevel }
 }
@@ -1428,8 +1640,8 @@ export interface BotChanges {
   /** 写入 ROLE.md 时的预期基准内容 SHA-256 哈希；与磁盘现状不一致时拒绝覆盖。 */
   expectedRoleHash?: string
   paused?: boolean
-  /** The level new chats start at; chats already open keep theirs. */
-  chatLevel?: BotGrantLevel
+  /** The level new chats start at; chats already open keep theirs. Null clears any Bot-specific pin so personal chats follow each agent's global default permission mode. */
+  chatLevel?: BotGrantLevel | null
   /** The switches given replace the kept ones. */
   notify?: Partial<BotNotify>
   /** The collaboration switches given replace the kept ones. */
@@ -2176,10 +2388,25 @@ export type BotWorkDeliveryOp =
 export type BotWorkDeliveryAnswer =
   { delivery: BotDelivery | null } | { result: 'removed' | 'kept' | 'gone' } | Record<string, never>
 
-/** 桌面主进程 / daemon 经 `account_context` 返回的账号上下文载荷。 */
+/** Resolved Bot webhook ingress route (official connectors or self-hosted relay). */
+export interface BotWebhookRoute {
+  kind: 'official' | 'own-relay'
+  /** Base HTTP/HTTPS origin without trailing slash. */
+  url: string
+  /** Bearer credential for this exact target only (Kettu OAuth token for official; own-relay key for own-relay). */
+  token: string | null
+  /** Optional SPKI SHA-256 TLS pin for IP-based self-hosted relays. */
+  pin?: string | null
+}
+
+/** 桌面主进程 / daemon 经 `account_context` 返回的账号与 Webhook 路由上下文载荷。 */
 export interface BotAccountContextData {
   hostId: string
   accessToken: string | null
+  /** Resolved webhook ingress route when available; absent from older hosts/mocks. */
+  webhookRoute?: BotWebhookRoute | null
+  /** Reason webhooks cannot connect when own-relay is active without official cloud. */
+  webhookUnavailable?: 'own_relay_upgrade_required' | null
 }
 
 /** Result returned by the main/remote-host bridge. */
@@ -2188,7 +2415,7 @@ export type BotRemoteAnswer =
   | { ok: false; code: 'offline' | 'not_found' | 'failed'; message: string }
 
 /**
- * 从 `account_context` 桥接结果中提取主机标识与访问令牌。
+ * 从 `account_context` 桥接结果中提取主机标识、访问令牌与可选的 Webhook 路由目标。
  * 除标准字符串外，也向下兼容误传 `{ token: string }` 对象形态的历史主进程响应。
  */
 export function parseBotAccountContext(
@@ -2198,7 +2425,12 @@ export function parseBotAccountContext(
   if (!answer.ok || !answer.data || typeof answer.data !== 'object') {
     return { hostId: fallbackHostId, accessToken: null }
   }
-  const record = answer.data as { hostId?: unknown; accessToken?: unknown }
+  const record = answer.data as {
+    hostId?: unknown
+    accessToken?: unknown
+    webhookRoute?: unknown
+    webhookUnavailable?: unknown
+  }
   const rawHostId = typeof record.hostId === 'string' ? record.hostId.trim() : ''
   const rawToken = record.accessToken
   let extractedToken: string | null = null
@@ -2210,9 +2442,35 @@ export function parseBotAccountContext(
       extractedToken = nested.trim() || null
     }
   }
+  let webhookRoute: BotWebhookRoute | null | undefined
+  if (record.webhookRoute === null) {
+    webhookRoute = null
+  } else if (record.webhookRoute && typeof record.webhookRoute === 'object') {
+    const r = record.webhookRoute as Record<string, unknown>
+    if (
+      (r.kind === 'official' || r.kind === 'own-relay') &&
+      typeof r.url === 'string' &&
+      r.url.trim().length > 0
+    ) {
+      webhookRoute = {
+        kind: r.kind,
+        url: r.url.trim().replace(/\/+$/, ''),
+        token: typeof r.token === 'string' && r.token.trim().length > 0 ? r.token.trim() : null,
+        pin: typeof r.pin === 'string' && r.pin.trim().length > 0 ? r.pin.trim() : null,
+      }
+    }
+  }
+  const webhookUnavailable =
+    record.webhookUnavailable === 'own_relay_upgrade_required'
+      ? 'own_relay_upgrade_required'
+      : record.webhookUnavailable === null
+        ? null
+        : undefined
   return {
     hostId: rawHostId || fallbackHostId,
     accessToken: extractedToken,
+    ...(webhookRoute !== undefined ? { webhookRoute } : {}),
+    ...(webhookUnavailable !== undefined ? { webhookUnavailable } : {}),
   }
 }
 
@@ -2462,7 +2720,8 @@ export function isBotTargetAccessOutcome(value: unknown): value is BotTargetAcce
       Array.isArray(o.projectPaths) &&
       o.projectPaths.length <= BOT_MAX_TARGETS &&
       o.projectPaths.every((p) => typeof p === 'string' && p.trim().length > 0) &&
-      (o.level === undefined || isBotGrantLevel(o.level))
+      (o.level === undefined || isBotGrantLevel(o.level)) &&
+      (o.promotedProject === undefined || o.promotedProject === true)
     )
   }
   return false
@@ -2481,17 +2740,51 @@ const GRANT_KEYS: Record<BotGrant['kind'], ReadonlySet<string>> = {
   folder: new Set(['kind', 'hostId', 'hostName', 'path', 'name', 'level']),
   computer: new Set(['kind', 'hostId', 'hostName', 'level']),
   ssh: new Set(['kind', 'serverId', 'name', 'level']),
+  mcp_tool: new Set(['kind', 'server', 'tool', 'grantedAt']),
+}
+
+/** Valid concrete MCP server or tool identifier: non-empty, no whitespace, wildcards, or control characters. */
+const BOT_MCP_IDENTIFIER_RE = /^[^\s*?,;]+$/
+
+function isValidBotMcpIdentifier(value: string): boolean {
+  if (!BOT_MCP_IDENTIFIER_RE.test(value)) return false
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return false
+  }
+  return true
 }
 
 /** Whether a value is a well-formed grant with no unknown keys. */
 export function isBotGrant(value: unknown): value is BotGrant {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const o = value as Record<string, unknown>
-  if (o.kind !== 'project' && o.kind !== 'folder' && o.kind !== 'computer' && o.kind !== 'ssh') {
+  if (
+    o.kind !== 'project' &&
+    o.kind !== 'folder' &&
+    o.kind !== 'computer' &&
+    o.kind !== 'ssh' &&
+    o.kind !== 'mcp_tool'
+  ) {
     return false
   }
   if (!Object.keys(o).every((key) => GRANT_KEYS[o.kind as BotGrant['kind']].has(key))) return false
   const optionalText = (v: unknown) => v === undefined || (typeof v === 'string' && v.length <= 200)
+  if (o.kind === 'mcp_tool') {
+    if (typeof o.server !== 'string' || typeof o.tool !== 'string') return false
+    const server = o.server.trim()
+    const tool = o.tool.trim()
+    return (
+      server.length > 0 &&
+      server.length <= 128 &&
+      isValidBotMcpIdentifier(server) &&
+      tool.length > 0 &&
+      tool.length <= 256 &&
+      isValidBotMcpIdentifier(tool) &&
+      (o.grantedAt === undefined ||
+        (typeof o.grantedAt === 'number' && Number.isFinite(o.grantedAt) && o.grantedAt >= 0))
+    )
+  }
   if (o.kind === 'ssh') {
     return (
       typeof o.serverId === 'string' &&
@@ -2913,6 +3206,20 @@ export function normalizeBotProjectPath(projectPath: string, platform: Platform)
   const isAbsolute = trimmed.startsWith('/')
   const segments = normalizeSegments(trimmed.split('/'), !isAbsolute)
   return isAbsolute ? `/${segments.join('/')}` : segments.join('/')
+}
+
+/** Whether `targetPath` is equal to `rootPath` or a descendant path inside it on `platform`. */
+export function isBotPathEqualOrInside(
+  targetPath: string,
+  rootPath: string,
+  platform: Platform,
+): boolean {
+  const target = normalizeBotProjectPath(targetPath, platform)
+  const root = normalizeBotProjectPath(rootPath, platform)
+  if (!target || !root) return false
+  if (target === root) return true
+  const sep = platform === 'win32' ? '\\' : '/'
+  return target.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)
 }
 
 /** Extracts the folder basename of a project path using the target host's platform separators. */
@@ -3664,16 +3971,43 @@ export function resolveAuthorizedTarget(
   }
 
   const matchExtraFolder = (): AuthorizedBotTargetResult | null => {
-    const folder = rule.extraFolders.find(
+    const exact = rule.extraFolders.find(
       (item) => normalizeBotProjectPath(item.path, hostInfo.platform) === wantKey,
     )
+    let folder = exact
+    if (!folder) {
+      let bestLen = -1
+      for (const item of rule.extraFolders) {
+        if (!isBotPathEqualOrInside(cleanPath, item.path, hostInfo.platform)) continue
+        const itemKey = normalizeBotProjectPath(item.path, hostInfo.platform)
+        if (
+          itemKey.length > bestLen ||
+          (itemKey.length === bestLen && item.access === 'write' && folder?.access !== 'write')
+        ) {
+          folder = item
+          bestLen = itemKey.length
+        }
+      }
+    }
     if (!folder) return null
-    const safety = checkBotExtraFolderSafety(folder.path, hostInfo.platform)
-    if (!safety.ok) {
+    const targetPath = exact ? folder.path : cleanPath
+    const rootSafety = checkBotExtraFolderSafety(folder.path, hostInfo.platform)
+    if (!rootSafety.ok) {
       return {
         ok: false,
         code: 'dangerous_path',
-        reason: safety.reason,
+        reason: rootSafety.reason,
+        host: hostInfo,
+      }
+    }
+    const targetSafety = exact
+      ? rootSafety
+      : checkBotExtraFolderSafety(targetPath, hostInfo.platform)
+    if (!targetSafety.ok) {
+      return {
+        ok: false,
+        code: 'dangerous_path',
+        reason: targetSafety.reason,
         host: hostInfo,
       }
     }
@@ -3681,8 +4015,10 @@ export function resolveAuthorizedTarget(
       ok: true,
       host: hostInfo,
       project: {
-        path: folder.path,
-        name: folder.name || botProjectBasename(folder.path, hostInfo.platform),
+        path: targetPath,
+        name: exact
+          ? folder.name || botProjectBasename(folder.path, hostInfo.platform)
+          : botProjectBasename(targetPath, hostInfo.platform),
       },
       source: 'extra_folder',
       folderAccess: folder.access,

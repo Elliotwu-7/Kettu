@@ -27,6 +27,7 @@
       "subagent": "子智能体没有侧聊",
       "archived": "先恢复这个会话，才能在旁边问",
       "busy": "上一个侧聊问题还没答完",
+      "queueFull": "侧聊最多同时排队 {{max}} 条问题",
       "pickAgent": "{{agent}} 不能侧聊，请选一个智能体来答",
       "cannotAnswer": "{{agent}} 不能替别的会话回答侧聊",
       "noAnswer": "{{agent}} 没有答上这个问题"
@@ -53,6 +54,7 @@
     "cannotList": "{{agent}} 无法列出它的会话",
     "notInAgent": "{{agent}} 在这个文件夹里没有这个会话，它可能已被删除。",
     "configBetweenTurns": "{{option}} 只能在两轮对话之间更改",
+    "providerHandoffWhileRunning": "跨协议或跨官方服务商切换需要交接新建原生会话，请等待当前回合结束或新建会话后再切换。",
     "ultracodeDescription": "大型任务的工作流",
     "fastDescription": "输出更快，用量更多",
     "promptTooLarge": "这条消息连同附件超过 20 MB，请移除一些再发送。",
@@ -61,7 +63,8 @@
     "attachmentUnreadable": "Kettu 无法读取 {{name}}。",
     "attachmentDenied": "Kettu 没有读取 {{name}} 的权限。",
     "otherConfigFolder": "这个会话是在配置目录 {{path}} 下开始的，它的智能体已不再使用这个目录，所以无法在这里继续。",
-    "topLevelOnly": "只有顶层会话可以置顶或归档",
+    "topLevelOnly": "只有顶层会话可以置顶",
+    "cannotArchive": "这个会话不能单独归档",
     "archived": "这个会话已归档",
     "projectArchived": "这个会话所属的项目已归档",
     "worktreeGone": "这个会话的工作树和分支都已删除，不能再继续对话。",
@@ -79,6 +82,7 @@
       "noCancel": "该智能体不允许取消这个子智能体",
       "noConfig": "子智能体会话不能单独配置",
       "closesWithParent": "子智能体会话随父会话一起关闭",
+      "archivedWithParent": "子智能体会话随父会话一起归档",
       "deletedWithParent": "子智能体会话随父会话一起删除",
       "failed": "子智能体运行失败"
     },
@@ -187,6 +191,9 @@
       "setup": {
         "gone": "这张设置引导卡片已不再等待回答"
       },
+      "fileAccess": {
+        "gone": "这个文件访问权限请求已不再等待回答"
+      },
       "mcp": {
         "gone": "这些 MCP 服务器的请求已不再等待回答",
         "answered": "这些 MCP 服务器的请求已经回答过了"
@@ -229,6 +236,15 @@
       "compacting": "上下文窗口已达到上限，正在压缩上下文后继续…"
     },
     "turnFailed": "本轮对话失败",
+    "limitAutoSwitched": {
+      "title": "已自动切换至 {{to}} 继续",
+      "description": "{{from}} 触发{{limit}}限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。",
+      "descriptionNoLimit": "{{from}} 触发套餐限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。"
+    },
+    "pendingModelSwitchFailed": {
+      "title": "未能切换到预约的模型",
+      "description": "{{detail}}。为避免按旧模型继续发送，排队消息已暂停。"
+    },
     "archivedByAgent": "{{agent}} 已归档此会话",
     "notArchivedByAgent": {
       "title": "{{agent}} 没有归档此会话",
@@ -333,9 +349,13 @@
     "deviceAccess": "想使用 {{device}}",
     "terminalAccess": "想使用你的终端「{{terminal}}」",
     "tabAccess": "想使用你的标签页「{{tab}}」",
+    "browserTargetAccess": "想切换到浏览器「{{target}}」",
+    "browserUploadAccess_other": "想向 {{site}} 上传 {{count}} 个本地文件",
     "terminalRename": "想把你的终端「{{terminal}}」改名为「{{name}}」",
     "computerApp": "想使用 {{app}}",
     "computerSetup": "想使用你的电脑",
+    "fileAccess": "需要 macOS 文件访问权限",
+    "fileAccessFile": "需要 macOS 权限以访问 {{file}}",
     "controlAsk": {
       "sign_in": "请你登录 {{target}}",
       "code": "请你输入 {{target}} 的验证码",
@@ -427,6 +447,7 @@
     "tool_calls": "工具调用",
     "tokens": "Token 用量",
     "usage": "用量",
+    "unlimited": "无限制",
     "scoped": "{{window}} · {{scope}}"
   },
   "planWindowInText": {
@@ -438,6 +459,9 @@
     "minutes": "{{count}} 分钟",
     "hours": "{{count}} 小时",
     "days": "{{count}} 天",
+    "budget": "每月预算",
+    "usage": "用量",
+    "unlimited": "无限制",
     "scoped": "{{scope}} {{window}}"
   },
   "agent": {
@@ -452,6 +476,8 @@
     "closeSessionsFirst": "请先关闭使用 {{agent}} 的会话",
     "stillRunning": "{{agent}} 未能停止，仍在运行，请等它退出后再试",
     "noLogout": "{{agent}} 不支持退出登录",
+    "noClearCredentials": "{{agent}} 不支持通过 Kettu 清除本地凭据",
+    "credentialsNotExpired": "{{agent}} 当前未处于凭据失效状态，无法执行清理",
     "agyIsolationTooOld": "当前 Google Antigravity 版本（{{version}}）不支持多账号隔离登录（需要 agy {{minVersion}} 或更高版本）。请先升级 agy，避免串号写入系统钥匙串。",
     "agyOnly": "{{agent}} 不是 Google Antigravity 智能体",
     "keyInSettings": "{{method}} 要在设置 › 智能体里 {{agent}} 的页面上填写",
@@ -801,7 +827,9 @@
     "acceptEdits": "允许本会话中的所有修改",
     "allowSession": "本会话始终允许",
     "allowSessionMode": "将本会话切换为{{mode}}模式",
-    "allowSessionDescription": "本会话中后续工具请求不再询问"
+    "allowSessionDescription": "本会话中后续工具请求不再询问",
+    "allowBotMcp": "对此 Bot 始终允许",
+    "allowBotMcpDescription": "在本 Bot 的所有会话中始终允许使用 MCP 工具 {{server}} · {{tool}}"
   },
   "content": {
     "audioTooLarge": "音频，{{size}}，太大，无法显示",
@@ -1344,7 +1372,62 @@
     "answered": "OpenCode 返回了 {{status}}",
     "usageFailed": "读不了用量。"
   },
+  "omp": {
+    "mode": {
+      "name": "权限模式",
+      "description": "控制 OMP 在执行命令或删除/移动文件前何时询问授权",
+      "default": {
+        "name": "默认",
+        "description": "运行命令及删除、移动文件前先询问"
+      },
+      "auto": {
+        "name": "自动",
+        "description": "安全命令自动放行，风险命令与删除、移动操作先询问"
+      },
+      "plan": {
+        "name": "计划",
+        "description": "只读调研并拟定方案，经你批准后再动手修改"
+      },
+      "fullAccess": {
+        "name": "完全访问",
+        "description": "本会话内 Kettu 不再拦截工具授权"
+      }
+    },
+    "plan": {
+      "title": "计划"
+    }
+  },
   "pi": {
+    "mode": {
+      "name": "权限模式",
+      "description": "控制 Pi 在修改文件或执行命令前何时询问授权",
+      "default": {
+        "name": "默认",
+        "description": "改动文件和运行命令前先询问"
+      },
+      "acceptEdits": {
+        "name": "接受编辑",
+        "description": "工作区内的文件改动自动放行，运行命令前先询问"
+      },
+      "auto": {
+        "name": "自动",
+        "description": "常规改动与安全命令自动放行，删除或敏感操作先询问"
+      },
+      "plan": {
+        "name": "计划",
+        "description": "只读调研并拟定方案，经你批准后再动手修改"
+      },
+      "fullAccess": {
+        "name": "完全访问",
+        "description": "Kettu 不再拦截工具调用（你自装的 Pi 扩展仍正常运行）"
+      }
+    },
+    "plan": {
+      "title": "计划"
+    },
+    "extension": {
+      "dialogReason": "来自 Pi 扩展的交互请求"
+    },
     "tool": {
       "toolSearch": "搜索工具 '{{query}}'",
       "toolSearchAll": "搜索工具",
@@ -1557,6 +1640,7 @@
     "listingProblem": "这个工作流有问题，所以什么都没装：{{problem}}",
     "cardNotFound": "这张卡片已经不在了",
     "cardAnswered": "这张卡片已经回答过了",
+    "cardInvalidated": "这张工作流建议卡片已作废，无法再启动",
     "cardBusy": "已经在开始了",
     "connectFirst": "先连接 {{name}}",
     "listingChanged": "市场里的这一版和卡片上画的不一样。请让智能体重新给出卡片。",
@@ -1572,6 +1656,8 @@
     "notPerson": "这一步没有在等你回答",
     "noOutcome": "{{step}} 没有“{{outcome}}”这个结果",
     "ended": "这个需求已经结束了",
+    "pausedByBreaker": "该任务已触发全局熔断暂停，请先加时/加轮继续或终止任务",
+    "notPausedByBreaker": "该任务当前未处于全局熔断暂停状态",
     "nothingToRetry": "这一步没有可以重试的",
     "stillRunning": "先取消这个需求，再删除",
     "noteEmpty": "备注不能为空",
@@ -1583,6 +1669,16 @@
     "dropped": "{{title}} 结束了，没有做",
     "cancelled": "{{title}} 已取消",
     "endedBody": "{{workflow}} · {{steps}} 步",
+    "liveReviewing": "等待审阅",
+    "livePerson": "等待你的回答",
+    "liveAwaitingUser": "等待你的回复",
+    "liveAsking": "等待确认",
+    "liveBlocked": "等待处理",
+    "liveCircuitBreaker": "已触发全局熔断保护",
+    "liveLimit": "等待额度重置",
+    "liveRemote": "正在 {{host}} 上运行",
+    "liveStuck": "{{step}} 执行失败",
+    "liveMergeFailed": "分支合并冲突",
     "notWritten": "只有用智能体为它现写的工作流、并且已经做完的需求，才能存下或发布这个工作流",
     "noOrigin": "这条需求开始的那段对话已经不在了",
     "noCommit": "用作起点的分支还没有任何提交"
@@ -1912,6 +2008,7 @@
     "noFolder": "这个会话没有可以运行命令的文件夹",
     "noArtifactFile": "产物的这个版本里没有文件 {{path}}",
     "showHere": "“显示应用”只能在这台电脑上使用。",
+    "fileAccessHere": "macOS 文件访问权限只能在那台 Mac 上授予。",
     "tooManyRequests": "这台设备等待处理的请求太多了",
     "agentStopping": "智能体正在停止"
   },
@@ -1921,7 +2018,9 @@
   },
   "attachment": {
     "notText": "{{name}} 不是 UTF-8 文本",
-    "grantExpired": "Kettu 已经不能读取这个文件了，请重新添加。"
+    "grantExpired": "Kettu 已经不能读取这个文件了，请重新添加。",
+    "folderMissing": "找不到文件夹 {{name}}。",
+    "notFolder": "{{name}} 不是文件夹。"
   },
   "light": {
     "noModel": "它已不再提供模型 {{model}}",
@@ -1976,6 +2075,7 @@
     "outcomeTwice": "已有另一个结果叫“{{name}}”",
     "personHandsOutcome": "由人完成的步骤要交出结果（outcome）",
     "personNotReviewed": "由人完成的步骤不用审核",
+    "personNotInteractive": "由人完成的步骤不支持多轮对话模式",
     "personNoAgent": "由人完成的步骤不用选智能体",
     "personNoReview": "由人完成的步骤不审核别的步骤",
     "personNoTools": "由人完成的步骤没有会话可以交付工具",

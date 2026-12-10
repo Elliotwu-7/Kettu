@@ -64,7 +64,9 @@ import {
   readCodexResets,
   spendCodexReset,
   type CodexPlace,
+  type CodexWhamUsage,
 } from './vendor-usage/codex'
+import { chatGptPlanLabel, mergeCodexWhamSupplement, planName } from './codex/account'
 import type { VendorUsage } from './vendor-usage/common'
 import type { ToolListing } from './tool-gateway'
 import {
@@ -200,6 +202,7 @@ import {
   type ListedModel,
 } from './claude/user-settings'
 import { defaultMode as harnessDefaultMode, isRanked } from './started-mode'
+import { clearCodebuddyLocalCredentials } from './codebuddy/credentials'
 import {
   parseCodebuddyUserInfo,
   readCodebuddySite,
@@ -353,7 +356,7 @@ import type {
   RememberedInit,
 } from './storage'
 import { readUvxVersion, uvxFetchArgs, writeUvxVersion } from './uvx-install'
-import { compareVersions, versionAtLeast } from './versions'
+import { compareVersions, normalizeVersion, versionAtLeast } from './versions'
 
 /** The process a process driver speaks over. */
 export interface LaunchedAgent extends AgentRun {
@@ -691,6 +694,11 @@ class Slot {
   intentionalStop = false
   failures: number[] = []
   signIn: AgentStatus['signIn'] = 'unknown'
+  /**
+   * True after a live request (such as `session/prompt`) failed with 401/`auth_required`,
+   * preventing local-only probes from falsely flipping `signIn` back to `'signed-in'`.
+   */
+  credentialExpired = false
   account: AgentAccount | null = null
   providers: AgentProvider[] = []
   providersError: string | null = null
@@ -1102,19 +1110,40 @@ function runningVersion(slot: Slot): string | null {
   )
 }
 
+/** 判断两个版本号文本是否指向同一版本（兼容前导 v/V 前缀与普通文本版本）。 */
+function isSameVersionText(a: string, b: string): boolean {
+  if (a === b) return true
+  const na = normalizeVersion(a)
+  const nb = normalizeVersion(b)
+  return na !== null && nb !== null && na === nb
+}
+
 /**
- * An earlier run's capabilities, until the agent initializes again, while the adapter a start
- * would run is the version that reported them.
+ * 返回上一轮运行缓存的能力，供 Agent 尚未重新初始化时沿用：
+ * - Agent 已禁用、已卸载或明确探测为不可用/未安装时，使旧缓存失效；
+ * - 检测尚未完成、版本探测未完成/超时或暂时未知时，回退沿用历史 `initRecord` 能力缓存，避免导入列表闪烁；
+ * - 仅当明确探测到与历史缓存不同的新版本号时，使旧缓存失效。
  */
-function rememberedCapabilities(slot: Slot): RememberedInit['capabilities'] | undefined {
+function rememberedCapabilities(
+  slot: Slot,
+  options: { disabled: boolean; uninstalled: boolean },
+): RememberedInit['capabilities'] | undefined {
+  if (!slot.initRecord || options.disabled || options.uninstalled) return undefined
   const detection = slot.h.detection
+  if (detection !== null && detection.state !== 'available') return undefined
+  if (detection === null && unavailable(slot.state)) return undefined
   const available = detection?.state === 'available' ? detection : null
   const adapter = available?.adapter ?? null
-  // A harness that runs the user's CLI itself reports that CLI's version.
+  // 托管 npm adapter 尚未安装且无可用启动 spec 或用户 CLI 时，视为未安装，旧缓存失效。
+  if (adapter && !adapter.current && !adapter.fallback && !available?.spec && !available?.cli) {
+    return undefined
+  }
+  // 有托管 adapter 时以 adapter 版本为准；否则依次回退至已探测 CLI 版本、后台 binary `--version` 或发布版本。
   const version = adapter
-    ? (adapter.current ?? adapter.fallback)?.version
-    : (available?.cli?.version ?? undefined)
-  return version !== undefined && slot.initRecord?.version === version
+    ? ((adapter.current ?? adapter.fallback)?.version ?? null)
+    : (available?.cli?.version ?? slot.h.binaryVersion ?? available?.release?.version ?? null)
+  if (!version) return slot.initRecord.capabilities
+  return isSameVersionText(slot.initRecord.version, version)
     ? slot.initRecord.capabilities
     : undefined
 }
@@ -1445,7 +1474,7 @@ export class AgentManager {
               isExecutable,
             })
           : [],
-        this.cliMethod(h, detection),
+        this.cliMethod(h, detection, env),
       ])
       effective = detection
     }
@@ -1514,6 +1543,7 @@ export class AgentManager {
   private async cliMethod(
     h: Harness,
     detection: Detection,
+    env: Env,
   ): Promise<{ method: ProgramMethod | null; global: GlobalInstall | null }> {
     const none = { method: null, global: null }
     const { platform } = this.deps
@@ -1525,20 +1555,26 @@ export class AgentManager {
         ? (binaryProgramOf(h.def, detection) ?? undefined)
         : undefined)
     if (!found) return none
+    const xdgDataHome = getEnv(env, 'XDG_DATA_HOME', platform)?.trim() || undefined
     const routeOf = (file: string) => {
-      const method = installMethodOf(installs, file, { platform, home: os.homedir() })
+      const method = installMethodOf(installs, file, {
+        platform,
+        home: os.homedir(),
+        ...(xdgDataHome ? { xdgDataHome } : {}),
+      })
       if (!method) return null
       const global = installs.npm ? globalInstallOf(file, installs.npm, platform) : null
       return { method, global: global?.manager === method ? global : null }
     }
-    const real = await realpath(found).catch(() => found)
-    const direct = routeOf(real)
-    if (direct) return direct
-    // pnpm's global commands are shell scripts, and every package manager's are `.cmd` files on
-    // Windows, which start the package's file.
+    // Check package-manager shims first so a pnpm/Windows shim living under ~/.local/bin keeps its
+    // package-manager method instead of falling into a script fallback folder.
     const target = await shimTarget(found, platform)
-    if (!target) return none
-    return routeOf(target) ?? routeOf(await realpath(target).catch(() => target)) ?? none
+    if (target) {
+      const fromShim = routeOf(target) ?? routeOf(await realpath(target).catch(() => target))
+      if (fromShim) return fromShim
+    }
+    const real = await realpath(found).catch(() => found)
+    return routeOf(real) ?? none
   }
 
   /**
@@ -1759,6 +1795,32 @@ export class AgentManager {
     return slot && this.has(agentId) && !this.isDisabled(agentId) && !slot.stopping
       ? slot.runtime
       : null
+  }
+
+  /**
+   * 标记指定 Agent 当前运行实例及历史能力缓存不支持省略 `cwd` 的跨目录会话列表，
+   * 并广播最新状态与持久化缓存，避免导入弹窗反复触发上游参数错误。
+   */
+  markListAllSessionsUnsupported(agentId: AgentId): void {
+    const slot = this.slots.get(agentId)
+    if (!slot) return
+    let changed = false
+    if (slot.runtime && slot.runtime.init.capabilities.listAllSessions !== false) {
+      slot.runtime.init.capabilities.listAllSessions = false
+      changed = true
+    }
+    if (slot.init && slot.init.capabilities.listAllSessions !== false) {
+      slot.init.capabilities.listAllSessions = false
+      changed = true
+    }
+    if (slot.initRecord && slot.initRecord.capabilities.listAllSessions !== false) {
+      slot.initRecord = {
+        ...slot.initRecord,
+        capabilities: { ...slot.initRecord.capabilities, listAllSessions: false },
+      }
+      changed = true
+    }
+    if (changed) this.emit(slot)
   }
 
   /** Starts the agent if needed; rejects with `agent_unavailable` when it cannot run. */
@@ -2112,7 +2174,11 @@ export class AgentManager {
       // The state file keeps booleans; how an agent titles its sessions comes with `initialize`.
       const remembered: Partial<AgentInit['capabilities']> = { ...init.capabilities }
       delete remembered.ownTitles
-      slot.initRecord = init.version ? { version: init.version, capabilities: remembered } : null
+      // 握手本身不返回 version 时回退到已探测到的运行版本，避免重启后丢失能力缓存。
+      const rememberedVersion = init.version ?? runningVersion(slot)
+      slot.initRecord = rememberedVersion
+        ? { version: rememberedVersion, capabilities: remembered }
+        : null
       slot.runtime = runtime
       if (openCodeStartSnapshot) {
         slot.openCodeRuntimeFingerprint = openCodeStartSnapshot.fingerprint
@@ -2624,7 +2690,10 @@ export class AgentManager {
     for (const slot of this.agentsOf(h)) await this.stopProcess(slot)
     await rm(path.join(this.deps.adaptersDir, h.def.id), { recursive: true, force: true })
     // What the stopped processes reported belongs to the install that is gone.
-    for (const slot of this.agentsOf(h)) slot.init = null
+    for (const slot of this.agentsOf(h)) {
+      slot.init = null
+      slot.initRecord = null
+    }
     this.deps.diagnostics.event(h.def.id, 'uninstall', 'removed what Kettu installed')
     h.latest = null
     h.skipped = null
@@ -4907,6 +4976,12 @@ export class AgentManager {
         }
       },
       account: (account) => this.setAccount(slot, account),
+      balances: (balances) => {
+        if (throughGateway(slot) || codexWithoutChatGptAuth(slot)) return
+        if (JSON.stringify(slot.balances) === JSON.stringify(balances)) return
+        slot.balances = balances
+        this.emit(slot)
+      },
       signInEnds: (at) => {
         // A process that has not yet noticed a new sign-in still reports the old one's end.
         const known = slot.account?.signInEnds
@@ -4936,9 +5011,13 @@ export class AgentManager {
       },
       authState: (state) => {
         const before = accountSnapshot(slot)
-        if (state === 'authenticated') slot.signIn = 'signed-in'
-        else if (state === 'not_required') slot.signIn = 'signed-in'
-        else if (state === 'unauthenticated') {
+        if (state === 'authenticated') {
+          slot.signIn = 'signed-in'
+          slot.credentialExpired = false
+        } else if (state === 'not_required') {
+          slot.signIn = 'signed-in'
+          slot.credentialExpired = false
+        } else if (state === 'unauthenticated') {
           slot.signIn = 'required'
           slot.account = null
         }
@@ -5003,19 +5082,33 @@ export class AgentManager {
       slot.account = { ...slot.account, signInEnds: ends }
     }
     // A gateway has no plan: windows kept from a sign-in before it would show as its limits.
-    if (throughGateway(slot) || claudeWithoutSubscription(slot)) {
+    if (throughGateway(slot) || claudeWithoutSubscription(slot) || codexWithoutChatGptAuth(slot)) {
       slot.limits.clear()
+      slot.balances = []
       slot.limitsError = null
+      if (slot.def.id === 'codex') {
+        slot.resets = null
+        slot.resetsError = null
+      }
     }
-    slot.signIn = named.kind === 'none' ? 'required' : 'signed-in'
-    if (
-      before?.kind !== slot.account?.kind ||
-      accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))
-    ) {
+    if (named.kind === 'none') {
+      slot.balances = []
+      slot.signIn = 'required'
+    } else if (!slot.credentialExpired) {
+      slot.signIn = 'signed-in'
+    }
+    const identityChanged = accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))
+    if (before?.kind !== slot.account?.kind || identityChanged) {
       this.resetLimitsBackoff(slot)
+      if (slot.def.id === 'codex' && before !== null && identityChanged) {
+        slot.balances = []
+        slot.resets = null
+        slot.resetsError = null
+        slot.resetsReadAt = 0
+      }
     }
     this.emit(slot)
-    if (accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))) {
+    if (identityChanged) {
       void this.hooks.accountChanged(slot.id)
     }
     if (wasRequired && slot.signIn === 'signed-in') this.hooks.signedIn(slot.id)
@@ -5734,6 +5827,7 @@ export class AgentManager {
       slot.limitsReadAt = now
       slot.limitsError = null
       slot.limits.clear()
+      slot.balances = []
       this.emit(slot)
       return
     }
@@ -5750,8 +5844,10 @@ export class AgentManager {
     }
     if (slot.def.id === 'codex' && slot.signIn === 'required') {
       // 已明确未登录时直接收敛限额状态，避免强行调 account/rateLimits/read 产生多余报错。
-      const hadLimits = slot.limits.size > 0 || slot.limitsError !== null
+      const hadLimits =
+        slot.limits.size > 0 || slot.balances.length > 0 || slot.limitsError !== null
       slot.limits.clear()
+      slot.balances = []
       slot.limitsError = null
       if (hadLimits) this.emit(slot)
       return
@@ -5763,6 +5859,7 @@ export class AgentManager {
       slot.limitsUnsupported = true
       slot.limitsError = null
       slot.limits.clear()
+      slot.balances = []
       this.emit(slot)
       return
     }
@@ -5782,7 +5879,14 @@ export class AgentManager {
     for (const limit of merged) slot.limits.set(limit.window, limit)
     this.emit(slot)
     // The windows do not wait for the reset credits, which arrive in a status of their own.
-    if (slot.def.id === 'codex') void this.readResets(slot)
+    // 当 app-server 未返回任何窗口与余额（例如旧版 Codex CLI 企业版账号）时，等待一次 wham/usage 兜底。
+    if (slot.def.id === 'codex') {
+      if (slot.limits.size === 0 && slot.balances.length === 0) {
+        await this.readResets(slot)
+      } else {
+        void this.readResets(slot)
+      }
+    }
   }
 
   /** Where Codex keeps its ChatGPT sign-in; null for another agent or an unchecked version. */
@@ -5821,11 +5925,13 @@ export class AgentManager {
     const place = this.codexPlace(slot)
     let resets = place ? slot.resets : null
     let error: ResetsError | null = null
+    let whamUsage: CodexWhamUsage | null = null
     if (place) {
       slot.resetsReadAt = place.now
       try {
         const read = await readCodexResets(place)
-        resets = read && read.resets.count > 0 ? read.resets : null
+        resets = read?.resets && read.resets.count > 0 ? read.resets : null
+        whamUsage = read?.usage ?? null
         if (read && read.details !== 'read') {
           error = read.details === 'failed' ? 'details' : read.details
         }
@@ -5845,7 +5951,37 @@ export class AgentManager {
       }, RESETS_RETRY_MS)
       slot.resetsRetry.unref?.()
     }
-    if (JSON.stringify(slot.resets) === JSON.stringify(resets) && slot.resetsError === error) {
+    let usageChanged = false
+    if (
+      whamUsage &&
+      !throughGateway(slot) &&
+      !codexWithoutChatGptAuth(slot) &&
+      slot.account?.kind === 'account'
+    ) {
+      const beforeLimits = [...slot.limits.values()]
+      const beforeBalances = slot.balances
+      const merged = mergeCodexWhamSupplement(beforeLimits, beforeBalances, whamUsage)
+      if (JSON.stringify(beforeLimits) !== JSON.stringify(merged.limits)) {
+        slot.limits.clear()
+        for (const limit of merged.limits) slot.limits.set(limit.window, limit)
+        usageChanged = true
+      }
+      if (JSON.stringify(beforeBalances) !== JSON.stringify(merged.balances)) {
+        slot.balances = merged.balances
+        usageChanged = true
+      }
+      if (
+        whamUsage.planType &&
+        planName(whamUsage.planType) !== null &&
+        slot.account.label === 'ChatGPT'
+      ) {
+        slot.account = { ...slot.account, label: chatGptPlanLabel(whamUsage.planType) }
+        usageChanged = true
+      }
+    }
+    const resetsChanged =
+      JSON.stringify(slot.resets) !== JSON.stringify(resets) || slot.resetsError !== error
+    if (!resetsChanged && !usageChanged) {
       return
     }
     slot.resets = resets
@@ -6620,10 +6756,18 @@ export class AgentManager {
     }
     const account = parseCodebuddyUserInfo(reply)
     if (account) {
+      // `_codebuddy.ai/getUserInfo` reads cached local session metadata without validating the
+      // cloud token; while 401 credential expiry is active, never flip back to `'signed-in'`.
+      if (slot.credentialExpired) return
       this.setAccount(slot, account)
       if (slot.signIn !== 'signed-in') this.signedIn(slot.id)
     } else if (!slot.apiKey && slot.account?.kind === 'account') {
-      // 此前为订阅登录态且未配置 API Key，现 `_codebuddy.ai/getUserInfo` 无用户信息，说明已在外部登出。
+      if (slot.credentialExpired) {
+        slot.account = null
+        this.emit(slot)
+        return
+      }
+      // Previously signed in via subscription with no API key, and getUserInfo is now empty.
       this.signedOut(slot)
     }
   }
@@ -6941,6 +7085,7 @@ export class AgentManager {
   private signedOut(slot: Slot): void {
     const before = accountSnapshot(slot)
     slot.signIn = 'required'
+    slot.credentialExpired = false
     slot.account = null
     slot.grokIdentityCache = null
     slot.limits.clear()
@@ -6976,6 +7121,7 @@ export class AgentManager {
     }
     // 成功读到厂商配额即证明当前凭据有效，需同步翻转登录态避免卡在「需要登录」。
     slot.signIn = 'signed-in'
+    slot.credentialExpired = false
     slot.accountRefused = false
     slot.limitsReadAt = now
     slot.limitsError = null
@@ -8660,17 +8806,23 @@ export class AgentManager {
     return slot.providerActionRun
   }
 
-  authRequired(agentId: AgentId): void {
+  authRequired(agentId: AgentId, options?: { credentialExpired?: boolean }): void {
     const slot = this.slots.get(agentId)
     if (!slot || slot.signInCheck) return
+    const expired =
+      options?.credentialExpired === true ||
+      slot.signIn === 'signed-in' ||
+      (slot.account !== null && slot.account.kind !== 'none')
     if (this.checksSavedSignIn(slot)) {
-      slot.signInCheck = this.checkSavedSignIn(slot).finally(() => {
+      slot.signInCheck = this.checkSavedSignIn(slot, expired).finally(() => {
         slot.signInCheck = null
       })
       return
     }
-    if (slot.signIn === 'required') return
+    const nextExpired = slot.credentialExpired || expired
+    if (slot.signIn === 'required' && slot.credentialExpired === nextExpired) return
     slot.signIn = 'required'
+    slot.credentialExpired = nextExpired
     slot.limitsDeferred = false
     this.emit(slot)
   }
@@ -8696,7 +8848,7 @@ export class AgentManager {
    * shows that sign-in, the running one is signed in with it, which opens no browser; otherwise
    * the agent must sign in.
    */
-  private async checkSavedSignIn(slot: Slot): Promise<void> {
+  private async checkSavedSignIn(slot: Slot, expired = false): Promise<void> {
     const { runtime, launched } = slot
     slot.signInChecked = launched
     const log = (level: 'info' | 'warn', message: string): void =>
@@ -8722,6 +8874,7 @@ export class AgentManager {
         }
         log('info', `signed in again with the Google sign-in agy holds (${method})`)
         slot.signIn = 'signed-in'
+        slot.credentialExpired = false
         slot.accountRefused = false
         await this.syncAntigravityIdentity(slot)
         this.emit(slot)
@@ -8738,8 +8891,10 @@ export class AgentManager {
     } catch (error) {
       log('warn', `could not sign in again with its Google sign-in: ${agentError(error).message}`)
     }
-    if (slot.signIn === 'required') return
+    const nextExpired = slot.credentialExpired || expired
+    if (slot.signIn === 'required' && slot.credentialExpired === nextExpired) return
     slot.signIn = 'required'
+    slot.credentialExpired = nextExpired
     slot.limitsDeferred = false
     this.emit(slot)
   }
@@ -8763,16 +8918,32 @@ export class AgentManager {
     return this.deps.launcher.launch(slot.def, spec, env, { stderr: () => {}, event: () => {} })
   }
 
-  /** A session request succeeded, so the agent is signed in. */
-  signedIn(agentId: AgentId): void {
+  /**
+   * Marks the agent as signed in after a session request succeeded.
+   * When `slot.credentialExpired` is set (after a 401/`auth_required`), unverified local setup
+   * calls such as `session/new` or prepared sessions are ignored so they cannot falsely restore
+   * `'signed-in'`; only real authentication or a verified prompt completion clears expiry.
+   */
+  signedIn(agentId: AgentId, options?: { verified?: boolean }): void {
     const slot = this.slots.get(agentId)
     if (!slot) return
+    if (slot.credentialExpired && options?.verified !== true) return
     const staleNone = slot.account?.kind === 'none'
-    if (slot.signIn === 'signed-in' && !slot.accountRefused && !staleNone) return
+    if (
+      slot.signIn === 'signed-in' &&
+      !slot.accountRefused &&
+      !staleNone &&
+      !slot.credentialExpired
+    ) {
+      return
+    }
+    const wasRequired = slot.signIn === 'required'
     slot.signIn = 'signed-in'
+    slot.credentialExpired = false
     slot.accountRefused = false
     if (staleNone) slot.account = null
     this.emit(slot)
+    if (wasRequired && options?.verified === true) this.hooks.signedIn(slot.id)
     if (slot.def.id === 'claude-code' && slot.account === null) {
       void this.syncClaudeConfiguredAccount(slot)
     }
@@ -8851,6 +9022,7 @@ export class AgentManager {
     }
     if (slot.account?.kind === 'none') slot.account = null
     slot.signIn = 'signed-in'
+    slot.credentialExpired = false
     slot.accountRefused = false
     await this.syncAntigravityIdentity(slot)
     if (runtime.init.capabilities.authStatus && runtime.connection.readAuthStatus) {
@@ -8919,6 +9091,7 @@ export class AgentManager {
         await this.stopProcess(slot)
       }
       slot.signIn = 'required'
+      slot.credentialExpired = false
       slot.account = null
       slot.agyStateEpoch++
       slot.agyTokenPresent = false
@@ -8943,6 +9116,7 @@ export class AgentManager {
       throw agentError(error)
     }
     slot.signIn = 'required'
+    slot.credentialExpired = false
     slot.account = null
     slot.grokIdentityCache = null
     slot.limits.clear()
@@ -8957,6 +9131,52 @@ export class AgentManager {
     }
     this.emit(slot)
     await this.hooks.accountChanged(agentId)
+  }
+
+  /** Whether Kettu supports explicit local credential cleanup for this slot right now. */
+  private canClearCredentials(slot: Slot): boolean {
+    return slot.credentialExpired && slot.def.id === 'codebuddy' && !signsInWithKeyOnly(slot.id)
+  }
+
+  /**
+   * Explicitly removes expired local credential files for an agent (currently default Codebuddy
+   * Code) after a 401 failure so the user can sign in cleanly without stale cached credentials.
+   */
+  async clearCredentials(agentId: AgentId): Promise<void> {
+    const slot = this.registeredSlot(agentId)
+    if (slot.def.id !== 'codebuddy' || signsInWithKeyOnly(agentId)) {
+      throw invalidParams(t('agent.noClearCredentials', { agent: slot.name }))
+    }
+    if (!slot.credentialExpired) {
+      throw invalidParams(t('agent.credentialsNotExpired', { agent: slot.name }))
+    }
+    slot.signInAbort?.abort()
+    await this.hooks.accountChanged(agentId)
+    if (slot.runtime && this.hooks.liveSessions(agentId) === 0) {
+      await this.stopProcess(slot)
+    }
+    const env = this.deps.env.agentEnv(agentId)
+    const home = this.openCodeHome(env)
+    const { removed } = await clearCodebuddyLocalCredentials({
+      env,
+      home,
+      platform: this.deps.platform,
+    })
+    this.deps.diagnostics.event(
+      agentId,
+      'credentials cleared',
+      removed.length > 0 ? `${removed.length} file(s)` : 'already absent',
+    )
+    slot.signIn = 'required'
+    slot.credentialExpired = false
+    slot.account = null
+    slot.accountRefused = false
+    slot.limits.clear()
+    slot.limitsReadAt = 0
+    slot.limitsDeferred = false
+    slot.answeredSignIn = null
+    slot.signInAnswered = false
+    this.emit(slot)
   }
 
   /** Starts an in-app `agy acp --login` flow for an Antigravity agent and returns its Google OAuth URL. */
@@ -9047,6 +9267,7 @@ export class AgentManager {
   /** Clears cached Antigravity account/plan/limits fields before re-reading fresh sign-in state. */
   private resetAntigravityAccountCache(slot: Slot, signIn?: AgentStatus['signIn']): void {
     slot.accountRefused = false
+    slot.credentialExpired = false
     if (signIn !== undefined) slot.signIn = signIn
     slot.agyStateEpoch++
     slot.account = null
@@ -9365,6 +9586,7 @@ export class AgentManager {
         signal: AbortSignal.timeout(this.timings.initializeMs),
       })
       slot.signIn = 'signed-in'
+      slot.credentialExpired = false
     } catch (error) {
       this.deps.diagnostics.log(
         'warn',
@@ -9578,6 +9800,7 @@ export class AgentManager {
     slot.resetsError = null
     slot.resetsReadAt = 0
     slot.signIn = 'unknown'
+    slot.credentialExpired = false
     await this.hooks.accountChanged(slot.id)
     if (slot.runtime && this.hooks.liveSessions(slot.id) === 0) await this.stopProcess(slot)
     this.emit(slot)
@@ -9870,13 +10093,16 @@ export class AgentManager {
         })
       }
     }
-    const capabilities = init?.capabilities ?? rememberedCapabilities(slot)
+    const harnessSettings = this.deps.settings().agents[slot.def.id]
+    const disabled = this.isDisabled(agentId)
+    const uninstalled = harnessSettings?.uninstalled === true
+    const capabilities =
+      init?.capabilities ?? rememberedCapabilities(slot, { disabled, uninstalled })
     const { launch } = slot.def
     const detection = h.detection
     const adapter = detection?.state === 'available' ? detection.adapter : null
     const update = this.updateOf(h)
     const installed = detection?.state === 'available' ? detection.release : undefined
-    const harnessSettings = this.deps.settings().agents[slot.def.id]
     const color = slot.added ? agentColor(this.deps.settings().addedAgents, slot.id) : null
     const cliVersion = this.cliUpdateVersion(h)
     const cliCommand = cliVersion ? (this.cliCommands.get(h) ?? null) : null
@@ -9951,10 +10177,10 @@ export class AgentManager {
       harnessName: slot.def.name,
       isDefault: !slot.added,
       registered: this.has(agentId),
-      uninstalled: harnessSettings?.uninstalled === true,
+      uninstalled,
       uninstallCommand: slot.added ? null : (this.programUninstall(h)?.command ?? null),
       hidden: !slot.added && harnessSettings?.hidden === true,
-      disabled: this.isDisabled(agentId),
+      disabled,
       ...(color ? { color } : {}),
       apiKey:
         slot.def.id === 'deepseek' || slot.def.id === 'codebuddy' || slot.def.id === 'glm'
@@ -9983,6 +10209,8 @@ export class AgentManager {
         ? { version: installed.version, registry: this.release(h) !== null }
         : null,
       signIn: slot.signIn,
+      ...(slot.credentialExpired ? { credentialExpired: true } : {}),
+      ...(this.canClearCredentials(slot) ? { canClearCredentials: true } : {}),
       authMethods,
       canLogout:
         (capabilities?.logout ?? false) ||
@@ -10084,10 +10312,23 @@ export class AgentManager {
       capabilities: {
         loadSession: capabilities?.loadSession ?? false,
         listSessions: capabilities?.listSessions ?? false,
-        ...(capabilities?.listAllSessions ||
-        (capabilities?.listSessions && slot.def.protocol === 'codex-app-server')
-          ? { listAllSessions: true }
-          : {}),
+        ...(() => {
+          if (capabilities?.listAllSessions === true) return { listAllSessions: true }
+          if (capabilities?.listAllSessions === false || !capabilities?.listSessions) return {}
+          // 兼容升级前尚未写入 `listAllSessions` 的历史缓存：仅对 Codex 与 ACP 协议推导开启，
+          // 显式降级为 `false` 或非 ACP 优选协议（如 opencode-server）时不推导。
+          const activeProtocol = protocolFor(
+            slot.def,
+            this.deps,
+            slot.protocol ??
+              preferredProtocol(slot.def, resolvedVersion, this.rule(h), slot.preferredFailed),
+          )
+          return activeProtocol === 'codex-app-server' ||
+            activeProtocol === 'acp' ||
+            activeProtocol === 'acp-folders'
+            ? { listAllSessions: true }
+            : {}
+        })(),
         resumeSession: capabilities?.resumeSession ?? false,
         closeSession: capabilities?.closeSession ?? false,
         deleteSession: capabilities?.deleteSession ?? false,

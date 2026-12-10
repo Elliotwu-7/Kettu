@@ -16,6 +16,7 @@ import type {
   SessionSortMode,
 } from '@shared/agent-host'
 import { COLLAPSE_OLDER_SESSION_DAYS, DEFAULT_SETTINGS } from '@shared/settings'
+import { isProjectPinned, reorderSectionRowIds } from '@shared/session-pin'
 import { newSession } from '@renderer/app/actions'
 import { retryHostState } from '@renderer/app/bootstrap'
 import {
@@ -48,7 +49,13 @@ import { useSameList } from '@renderer/lib/use-same-list'
 import { useFleetSidebarSummary } from '@renderer/stores/fleet-updates'
 import { loadProjectRepositories } from '@renderer/stores/git'
 import { isMultiRepoProject, isProjectRepository } from '@renderer/stores/project-repos'
-import { isAway, shownHosts, useOtherHost, useOtherHosts } from '@renderer/stores/hosts'
+import {
+  isAway,
+  reorderHostOrder,
+  shownHosts,
+  useOtherHost,
+  useOtherHosts,
+} from '@renderer/stores/hosts'
 import { useInsecureState } from '@renderer/stores/insecure-notice'
 import {
   activeProjects,
@@ -353,9 +360,7 @@ function useHasNoProjectSessions(hostId: string | null): boolean {
 
 /** `hosts` with the one at `from` moved to `to`, kept as this window's order. */
 function moveHost(hosts: readonly (string | null)[], from: number, to: number): void {
-  const order = hosts.map((hostId) => hostId ?? THIS_COMPUTER)
-  const [moved] = order.splice(from, 1)
-  order.splice(to, 0, moved!)
+  const order = reorderHostOrder(useViewStore.getState().hostOrder, hosts, from, to)
   useViewStore.setState({ hostOrder: order })
 }
 
@@ -729,8 +734,15 @@ function ProjectGroup({
 
   const handleReorder = useCallback(
     (rowId: string, targetId: string, position: 'before' | 'after') => {
-      const currentIds = rows.map((r) => r.id)
-      const nextOrder = reorderRowIds(currentIds, rowId, targetId, position)
+      const nextOrder = reorderSectionRowIds(
+        rows.map((r) => ({
+          id: r.id,
+          projectPinned: r.kind === 'session' && isProjectPinned(r.node.summary),
+        })),
+        rowId,
+        targetId,
+        position,
+      )
       if (!nextOrder) return
       const prevSort = sortMode
       const prevOrder = customOrder
@@ -761,10 +773,10 @@ function ProjectGroup({
   )
   const folderLabel = folderSummary ? folderStatusText(t, folderSummary.counts) : undefined
   if (!project && tree.length === 0) return null
-  const { recent, older } = partitionRowsByAge(rows, collapseDays, now, (row) =>
-    rowInSight(row, shownId, draftedIds),
-  )
-  const limited = limitRows(recent, allShown, (row) => rowInSight(row, shownId, draftedIds))
+  const keepRow = (row: SidebarRow) => rowInSight(row, shownId, draftedIds)
+  const { recent, older } = partitionRowsByAge(rows, collapseDays, now, keepRow)
+  const limited = limitRows(recent, allShown, keepRow)
+  const collapsible = allShown ? limitRows(recent, false, keepRow).hidden > 0 : limited.hidden > 0
   const toggle = () => toggleGroup(key)
   const groupStop = stop?.kind === 'group' && stop.key === key
   const tabStopId = stop?.kind === 'session' ? stop.id : null
@@ -1038,7 +1050,7 @@ function ProjectGroup({
               ))}
             </AnimatePresence>
           </RenameScope>
-          {(limited.hidden > 0 || allShown) && recent.length > ROWS_SHOWN && (
+          {collapsible && recent.length > ROWS_SHOWN && (
             <li className="flex">
               <button
                 type="button"
@@ -1477,7 +1489,7 @@ export function SidebarNotices() {
       {offer && <RemoteOfferCard offer={offer} />}
       {idleBots.length > 0 && <IdleBotsCard bots={idleBots} />}
       {fleet ? (
-        <FleetSidebarCard summary={fleet} items={items} batch={batch} />
+        <FleetSidebarCard fleet={fleet} />
       ) : (
         card && <UpdateCardView card={card} items={items} batch={batch} />
       )}

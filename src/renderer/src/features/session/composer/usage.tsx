@@ -49,7 +49,8 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@renderer/components/ui/collapsible'
-import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { AgentColorDot, AgentMark } from '@renderer/components/agents/agent-mark'
+import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -94,7 +95,12 @@ import { cn } from '@renderer/lib/utils'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { loadContext, refreshLimits, useUsageStore } from '@renderer/stores/usage'
-import { openMarketplace, toggleSidePane } from '@renderer/stores/view'
+import {
+  isBotBoardPanel,
+  openMarketplace,
+  toggleSidePane,
+  useViewStore,
+} from '@renderer/stores/view'
 import { itemKey } from '@renderer/features/marketplace/model'
 import { ItemTile } from '@renderer/features/marketplace/tiles'
 import { REQUESTS_ICON } from '@renderer/features/requests/icon'
@@ -593,6 +599,9 @@ export function ContextButton({
   // An account of another kind has no plan; an unknown one shows the limits the agent reports.
   const subscribed = account ? account.kind === 'account' : limits.length > 0
   const cached = useUsageStore((s) => s.context[sessionId])
+  const sidePanelAvailable = useViewStore(
+    (s) => s.main.kind !== 'bot' && !isBotBoardPanel(s, sessionId),
+  )
   // A closed session's own report is the one stored with it: only the host pushes newer ones.
   const pushed = closed ? undefined : context
   const read = pushed ?? (closed ? closedReport(context, cached) : cached)
@@ -707,7 +716,7 @@ export function ContextButton({
                 setReviewing(server)
               }}
             />
-            {readsModelRequests(agentId) && (
+            {readsModelRequests(agentId) && sidePanelAvailable && (
               <button
                 type="button"
                 className="kettu-ctx__link"
@@ -724,7 +733,12 @@ export function ContextButton({
               </button>
             )}
             {subscribed && limits.length > 0 && (
-              <PlanLimits limits={limits} holding={holding} account={account} />
+              <PlanLimits
+                agentId={limitAgentId === undefined ? agentId : limitAgentId}
+                limits={limits}
+                holding={holding}
+                account={account}
+              />
             )}
           </div>
         </PopoverContent>
@@ -2150,22 +2164,26 @@ function PlanViewToggle() {
 
 /** Plan limits section at the bottom of the context popover: title, Left/Used toggle, tier chip, and wave cards. */
 function PlanLimits({
+  agentId,
   limits,
   holding,
   account,
 }: {
+  agentId?: AgentId | null
   limits: PlanLimit[]
   holding: PlanLimit[]
   account: AgentAccount | null
 }) {
   const { t } = useTranslation('composer')
+  const agentDot = useAgentDot(agentId ?? null, undefined)
   if (limits.length === 0) return null
   const plan = account?.label ? joinPlanTier(account.label, account.tier) : null
   return (
     <div className="kettu-ctx__plan">
       <div className="kettu-ctx__plan-head">
         <span className="kettu-ctx__plan-title">
-          <span>{t('usage.limits.title')}</span>
+          {agentDot && <AgentColorDot color={agentDot} size={6} />}
+          <span className="whitespace-nowrap">{t('usage.limits.title')}</span>
           <PlanViewToggle />
         </span>
         {plan && <span className="kettu-ctx__tier">{plan}</span>}

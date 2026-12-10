@@ -8,7 +8,10 @@
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
+  CONFIG_SYNC_COLLECTION_DOMAINS,
   CONFIG_SYNC_DOMAINS,
+  decodeSyncItemId,
+  SYNC_HASHED_ITEM_ID_PREFIX,
   type ConfigSyncDomain,
   type SyncOptionalDomains,
 } from '@shared/config-sync'
@@ -18,8 +21,10 @@ import {
   type HostSyncApplyRequest,
   type HostSyncBotPersonaItem,
   type HostSyncCustomSkillItem,
+  type HostSyncMemoryEntry,
   type HostSyncModelProviderItem,
   type HostSyncPluginItem,
+  type HostSyncProjectMetaItem,
   type HostSyncRoutineItem,
   type SyncUnavailableScope,
 } from '@shared/config-sync-bridge'
@@ -27,7 +32,9 @@ import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import type { SettingsPatch } from '@shared/settings'
 import { THEME_ID } from '@shared/themes'
 import { writeFileAtomic } from '../json-file'
+import type { MarketKeys } from '../market-keys'
 import type { SettingsStore } from '../settings'
+import type { SshSecretsStore } from '../ssh-secrets'
 import type { SshVault } from '../ssh-vault'
 import type { ThemeStore } from '../themes'
 import type { LocalSyncAdapter, SyncApplyBatch, SyncRestoreContext } from './manager'
@@ -37,14 +44,21 @@ import {
   PORTABLE_SETTINGS_KEYS,
   type ExportedSyncItems,
   type LocalCommandRoleInput,
+  type LocalHostsNetworkInput,
+  type LocalSecretsVaultInput,
   type LocalSyncInput,
   type LocalThemeInput,
   type LocalWorkflowInput,
+  type PortableClientPrefsItem,
   type PortableCommandRoleItem,
+  type PortableHostsNetworkItem,
   type PortableMcpItem,
+  type PortableMemoryItem,
   type PortableOptionalItem,
   type PortablePluginItem,
+  type PortableSecretItem,
   type PortableSkillItem,
+  type PortableTasksBoardItem,
   type PortableThemeItem,
   type PortableWorkflowItem,
 } from './provider'
@@ -52,13 +66,15 @@ import {
 const FILE_MODE = 0o600
 const SAFE_NAME_RE = /^[a-zA-Z0-9._-]+$/
 
-/** 由 agent-host 托管的全部 5 个同步子域，未就绪时统一标记为暂不可用。 */
+/** 由 agent-host 托管的全部同步子域，未就绪时统一标记为暂不可用。 */
 const ALL_HOST_SYNC_SCOPES: readonly SyncUnavailableScope[] = [
   'plugins',
   'skills.custom',
   'optional.botPersonas',
   'optional.routines',
   'optional.modelProviders',
+  'memory',
+  'tasksBoard',
 ]
 
 export interface DesktopLocalSyncLogger {
@@ -72,7 +88,21 @@ export interface DesktopLocalSyncAdapterDeps {
   settings: SettingsStore
   themes?: ThemeStore
   sshVault?: SshVault
-  /** 可选：通往 agent-host 的 5 域同步读写桥接；未注入或未就绪时优雅降级。 */
+  /** 可选：本机市场/模型服务商/MCP/Bot/插件凭据存储（用于 `secrets` E2EE 凭据库域）。 */
+  marketKeys?: Pick<MarketKeys, 'contentsForHost' | 'isReadOnly' | 'applySyncSecrets'>
+  /** 可选：本机 SSH 凭据密钥库（用于 `secrets` E2EE 凭据库域）。 */
+  sshSecrets?: Pick<SshSecretsStore, 'pushPayload' | 'set' | 'delete'>
+  /** 可选：读写自建 Relay 访问密钥（用于 `secrets` 域）。 */
+  ownRelayKey?: {
+    read(): Promise<string | null>
+    write(key: string | null): Promise<void>
+  }
+  /** 可选：读写 Cloudflare 分享 API Token（用于 `secrets` 域）。 */
+  cloudflareToken?: {
+    read(): Promise<string | null>
+    write(token: string | null): Promise<void>
+  }
+  /** 可选：通往 agent-host 的同步读写桥接；未注入或未就绪时优雅降级。 */
   agentHost?: HostConfigSyncBridge
   log?: DesktopLocalSyncLogger
 }
@@ -90,7 +120,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** 识别 `optional` 域条目的子开关类型，用于精准回滚与删除过滤。 */
+/** 识别 `optional` 域条目的子开关类型，用于精准回滚与删除过滤（兼容逻辑键、`_e1_` 编码键与 `_h1_` 哈希前缀）。 */
 function optionalDomainKeyOf(itemId: string, value?: unknown): keyof SyncOptionalDomains | null {
   if (isRecord(value) && typeof value.kind === 'string') {
     if (value.kind === 'bot_persona') return 'botPersonas'
@@ -98,10 +128,20 @@ function optionalDomainKeyOf(itemId: string, value?: unknown): keyof SyncOptiona
     if (value.kind === 'ssh_bookmark') return 'sshBookmarks'
     if (value.kind === 'model_provider') return 'modelProviders'
   }
-  if (itemId.startsWith('bot-persona:')) return 'botPersonas'
-  if (itemId.startsWith('routine:')) return 'routines'
-  if (itemId.startsWith('ssh-bookmark:')) return 'sshBookmarks'
-  if (itemId.startsWith('model-provider:')) return 'modelProviders'
+  const logical = decodeSyncItemId(itemId) ?? itemId
+  if (logical.startsWith('bot-persona:')) return 'botPersonas'
+  if (logical.startsWith('routine:')) return 'routines'
+  if (logical.startsWith('ssh-bookmark:')) return 'sshBookmarks'
+  if (logical.startsWith('model-provider:')) return 'modelProviders'
+  if (itemId.startsWith(SYNC_HASHED_ITEM_ID_PREFIX)) {
+    const rest = itemId.slice(SYNC_HASHED_ITEM_ID_PREFIX.length)
+    if (rest.startsWith('bot-persona-') || rest.startsWith('bot-persona_')) return 'botPersonas'
+    if (rest.startsWith('routine-') || rest.startsWith('routine_')) return 'routines'
+    if (rest.startsWith('ssh-bookmark-') || rest.startsWith('ssh-bookmark_')) return 'sshBookmarks'
+    if (rest.startsWith('model-provider-') || rest.startsWith('model-provider_')) {
+      return 'modelProviders'
+    }
+  }
   return null
 }
 
@@ -280,18 +320,72 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       (skill) => skill.source !== 'local' && skill.source !== 'plugin',
     )
 
-    const unavailableScopes: readonly SyncUnavailableScope[] =
-      hostSnapshot === null ? ALL_HOST_SYNC_SCOPES : hostSnapshot.unavailableScopes
+    const unavailableScopes: SyncUnavailableScope[] =
+      hostSnapshot === null ? [...ALL_HOST_SYNC_SCOPES] : [...hostSnapshot.unavailableScopes]
     if (hostSnapshot === null) {
       if (this.deps.agentHost) {
         this.deps.log?.warn(
-          'agent-host sync snapshot unavailable; skipping plugins, custom skills, Bots, Routines and model providers in this cycle',
+          'agent-host sync snapshot unavailable; skipping plugins, custom skills, Bots, Routines, model providers, memory and project metadata in this cycle',
         )
       }
     } else {
       for (const warning of hostSnapshot.warnings) {
         this.deps.log?.warn(warning)
       }
+    }
+
+    // 读取 E2EE 凭据库输入（严格故障隔离：钥匙串不可读时标记 unavailableScopes 绝不发删除墓碑）
+    let secretsVault: LocalSecretsVaultInput | undefined
+    if (
+      this.deps.marketKeys ||
+      this.deps.sshSecrets ||
+      this.deps.ownRelayKey ||
+      this.deps.cloudflareToken
+    ) {
+      const vault: LocalSecretsVaultInput = {}
+      if (this.deps.marketKeys) {
+        if (this.deps.marketKeys.isReadOnly()) {
+          unavailableScopes.push('secrets.marketKeys')
+        } else {
+          const push = this.deps.marketKeys.contentsForHost()
+          if (push.providerKeys) vault.providerKeys = push.providerKeys
+          vault.mcpValues = push.values
+          vault.mcpOauth = push.oauth
+          vault.agentEnv = push.agentEnv
+          vault.pluginSecrets = push.pluginSecrets
+          if (push.botWebhookSecrets) vault.botWebhookSecrets = push.botWebhookSecrets
+          if (push.botChannelSecrets) vault.botChannelSecrets = push.botChannelSecrets
+        }
+      }
+      if (this.deps.sshSecrets) {
+        try {
+          vault.sshSecrets = this.deps.sshSecrets.pushPayload().byId
+        } catch {
+          unavailableScopes.push('secrets.ssh')
+        }
+      }
+      if (this.deps.ownRelayKey) {
+        vault.ownRelayKey = await this.deps.ownRelayKey.read().catch(() => null)
+      }
+      if (this.deps.cloudflareToken) {
+        vault.cloudflareToken = await this.deps.cloudflareToken.read().catch(() => null)
+      }
+      secretsVault = vault
+    }
+
+    // 主机/网络/中继偏好输入（无私钥元数据）
+    const hostsNetwork: LocalHostsNetworkInput = {
+      sshBookmarks,
+      relayPrefs: {
+        relayRegions: file.remote.relayRegions ? [...file.remote.relayRegions] : null,
+        ownRelayEnabled: file.remote.ownRelayEnabled,
+        ownRelayUrl: file.remote.ownRelay?.url ?? null,
+        ownRelayPin: file.remote.ownRelay?.pin ?? null,
+        allowUserForwards: file.remote.allowUserForwards,
+        allowLanForwards: file.remote.allowLanForwards,
+        inboxRequireConfirm: file.remote.inbox.requireConfirm,
+        inboxMinFreeBytes: file.remote.inbox.minFreeBytes,
+      },
     }
 
     return {
@@ -323,6 +417,10 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
             }
           : {}),
       },
+      ...(hostSnapshot?.memories ? { memories: hostSnapshot.memories } : {}),
+      ...(secretsVault ? { secretsVault } : {}),
+      hostsNetwork,
+      ...(hostSnapshot?.projectMetas ? { tasksBoard: hostSnapshot.projectMetas } : {}),
       ...(unavailableScopes.length > 0 ? { unavailableScopes } : {}),
     }
   }
@@ -350,7 +448,42 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     const routineDeletes: string[] = []
     const modelProviderUpserts: HostSyncModelProviderItem[] = []
     const modelProviderDeletes: string[] = []
+    const memoryUpserts: HostSyncMemoryEntry[] = []
+    const memoryDeletes: Array<{
+      layer: 'global' | 'project' | 'bot'
+      id: string
+      projectKey?: string | null
+      botId?: string | null
+    }> = []
+    const projectMetaUpserts: HostSyncProjectMetaItem[] = []
     const sshBookmarkDeletes: string[] = []
+    const marketSecretsPatch: {
+      providerKeys: Record<string, string | null>
+      mcpValues: Record<string, Record<string, string> | null>
+      mcpOauth: Record<string, string | null>
+      agentEnv: Record<string, Record<string, string> | null>
+      pluginSecrets: Record<string, Record<string, string> | null>
+      botWebhookSecrets: Record<string, string | null>
+      botChannelSecrets: Record<string, Record<string, string> | null>
+    } = {
+      providerKeys: {},
+      mcpValues: {},
+      mcpOauth: {},
+      agentEnv: {},
+      pluginSecrets: {},
+      botWebhookSecrets: {},
+      botChannelSecrets: {},
+    }
+    let hasMarketSecretsChange = false
+    const sshSecretsUpserts: Array<{
+      id: string
+      secret: import('@shared/ssh-vault').SshCredentialSecret
+    }> = []
+    const sshSecretsDeletes: string[] = []
+    let nextOwnRelay: { url: string; pin: string | null } | undefined = undefined
+    let desiredOwnRelayEnabled: boolean | undefined = undefined
+    let nextOwnRelayKey: string | null | undefined = undefined
+    let nextCloudflareToken: string | null | undefined = undefined
 
     const ensureMcpServers = (): MarketServer[] => {
       if (!nextMcpServers) nextMcpServers = structuredClone(current.marketplace.mcp)
@@ -498,37 +631,161 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         } else if (opt.kind === 'model_provider') {
           modelProviderUpserts.push(structuredClone(opt))
         }
+        continue
+      }
+
+      if (upsert.domain === 'memory') {
+        const mem = upsert.value as PortableMemoryItem
+        if (mem && mem.kind === 'memory') {
+          memoryUpserts.push(structuredClone(mem))
+        }
+        continue
+      }
+
+      if (upsert.domain === 'secrets') {
+        const sec = upsert.value as PortableSecretItem
+        if (!sec || typeof sec !== 'object') continue
+        if (sec.kind === 'provider_key') {
+          marketSecretsPatch.providerKeys[sec.providerId] = sec.apiKey
+          hasMarketSecretsChange = true
+        } else if (sec.kind === 'mcp_values') {
+          marketSecretsPatch.mcpValues[sec.serverId] = { ...sec.values }
+          hasMarketSecretsChange = true
+        } else if (sec.kind === 'mcp_oauth') {
+          marketSecretsPatch.mcpOauth[sec.serverId] = sec.state
+          hasMarketSecretsChange = true
+        } else if (sec.kind === 'agent_env') {
+          marketSecretsPatch.agentEnv[sec.agentId] = { ...sec.env }
+          hasMarketSecretsChange = true
+        } else if (sec.kind === 'plugin_secret') {
+          marketSecretsPatch.pluginSecrets[sec.pluginId] = { ...sec.values }
+          hasMarketSecretsChange = true
+        } else if (sec.kind === 'bot_webhook_secret') {
+          marketSecretsPatch.botWebhookSecrets[sec.entryId] = sec.secret
+          hasMarketSecretsChange = true
+        } else if (sec.kind === 'bot_channel_secret') {
+          marketSecretsPatch.botChannelSecrets[sec.connectionId] = { ...sec.values }
+          hasMarketSecretsChange = true
+        } else if (sec.kind === 'ssh_secret') {
+          sshSecretsUpserts.push({ id: sec.credentialId, secret: { ...sec.secret } })
+        } else if (sec.kind === 'own_relay_key') {
+          nextOwnRelayKey = sec.accessKey
+        } else if (sec.kind === 'cloudflare_token') {
+          nextCloudflareToken = sec.apiToken
+        }
+        continue
+      }
+
+      if (upsert.domain === 'hosts-network') {
+        const item = upsert.value as PortableHostsNetworkItem
+        if (item.kind === 'ssh_bookmark') {
+          if (this.deps.sshVault) {
+            await this.deps.sshVault.upsertServer(
+              {
+                id: item.id,
+                alias: item.alias,
+                host: item.host,
+                port: item.port,
+                username: item.username,
+                groups: item.groups,
+                tier: item.tier,
+                note: item.note,
+                ...(item.jumpServerId ? { jumpServerId: item.jumpServerId } : {}),
+              },
+              { preserveId: true, ...(item.hostKey ? { hostKey: item.hostKey } : {}) },
+            )
+          }
+        } else if (item.kind === 'relay_prefs') {
+          const remotePatch: Record<string, unknown> = isRecord(settingsPatch.remote)
+            ? { ...settingsPatch.remote }
+            : {}
+          if (Array.isArray(item.relayRegions) || item.relayRegions === null) {
+            remotePatch.relayRegions = item.relayRegions ? [...item.relayRegions] : null
+          }
+          if (typeof item.ownRelayEnabled === 'boolean') {
+            desiredOwnRelayEnabled = item.ownRelayEnabled
+          }
+          if (typeof item.ownRelayUrl === 'string' && item.ownRelayUrl.trim().length > 0) {
+            nextOwnRelay = {
+              url: item.ownRelayUrl.trim(),
+              pin: typeof item.ownRelayPin === 'string' ? item.ownRelayPin : null,
+            }
+          }
+          if (typeof item.allowUserForwards === 'boolean') {
+            remotePatch.allowUserForwards = item.allowUserForwards
+          }
+          if (typeof item.allowLanForwards === 'boolean') {
+            remotePatch.allowLanForwards = item.allowLanForwards
+          }
+          if (
+            typeof item.inboxRequireConfirm === 'boolean' ||
+            typeof item.inboxMinFreeBytes === 'number'
+          ) {
+            remotePatch.inbox = {
+              ...(typeof item.inboxRequireConfirm === 'boolean'
+                ? { requireConfirm: item.inboxRequireConfirm }
+                : {}),
+              ...(typeof item.inboxMinFreeBytes === 'number'
+                ? { minFreeBytes: item.inboxMinFreeBytes }
+                : {}),
+            }
+          }
+          if (Object.keys(remotePatch).length > 0) settingsPatch.remote = remotePatch
+        }
+        continue
+      }
+
+      if (upsert.domain === 'tasks-board') {
+        const meta = upsert.value as PortableTasksBoardItem
+        if (meta && meta.kind === 'project_meta') {
+          projectMetaUpserts.push(structuredClone(meta))
+        }
+        continue
+      }
+
+      if (upsert.domain === 'client-prefs') {
+        const prefs = upsert.value as PortableClientPrefsItem
+        if (prefs && prefs.kind === 'client_prefs' && isRecord(prefs.fields)) {
+          const merged = buildPortableSettingsPatch(
+            current as unknown as Record<string, unknown>,
+            prefs.fields,
+          ) as Record<string, unknown>
+          for (const [k, v] of Object.entries(merged)) {
+            if (!Object.hasOwn(settingsPatch, k)) {
+              settingsPatch[k] = v
+            }
+          }
+        }
       }
     }
 
     for (const del of batch.deletes) {
-      if (del.domain === 'themes' && THEME_ID.test(del.itemId)) {
-        await rm(join(this.themesDir, `${del.itemId}.json`), { force: true }).catch(() => {})
+      const itemId = decodeSyncItemId(del.itemId) ?? del.itemId
+      if (del.domain === 'themes' && THEME_ID.test(itemId)) {
+        await rm(join(this.themesDir, `${itemId}.json`), { force: true }).catch(() => {})
         themesTouched = true
       } else if (del.domain === 'commands-roles') {
-        const [kind, ...rest] = del.itemId.split(':')
-        const stem = sanitizeFileStem(rest.join(':') || del.itemId)
+        const [kind, ...rest] = itemId.split(':')
+        const stem = sanitizeFileStem(rest.join(':') || itemId)
         const dir = kind === 'role' ? this.rolesDir : this.commandsDir
         await rm(join(dir, `${stem}.md`), { force: true }).catch(() => {})
       } else if (del.domain === 'workflows') {
-        const stem = sanitizeFileStem(del.itemId)
+        const stem = sanitizeFileStem(itemId)
         await Promise.all([
           rm(join(this.workflowsDir, `${stem}.yaml`), { force: true }).catch(() => {}),
           rm(join(this.workflowsDir, `${stem}.yml`), { force: true }).catch(() => {}),
           rm(join(this.workflowsDir, `${stem}.md`), { force: true }).catch(() => {}),
         ])
       } else if (del.domain === 'mcp') {
-        if (del.itemId === '_kettu-builtin' || del.itemId === 'kettu-builtin') continue
-        const serverId = del.itemId.startsWith('server:')
-          ? del.itemId.slice('server:'.length)
-          : del.itemId
+        if (itemId === '_kettu-builtin' || itemId === 'kettu-builtin') continue
+        const serverId = itemId.startsWith('server:') ? itemId.slice('server:'.length) : itemId
         const list = ensureMcpServers()
         // 绝不误删随插件自动注册的 MCP 服务器
         nextMcpServers = list.filter((s) => !(s.id === serverId && s.source !== 'plugin'))
       } else if (del.domain === 'skills') {
-        if (del.itemId === '_builtin-disabled' || del.itemId === 'builtin-disabled') continue
-        if (del.itemId.startsWith('custom:')) {
-          const rawId = del.itemId.slice('custom:'.length)
+        if (itemId === '_builtin-disabled' || itemId === 'builtin-disabled') continue
+        if (itemId.startsWith('custom:')) {
+          const rawId = itemId.slice('custom:'.length)
           const normalizedId = normalizeLocalCustomSkillId(rawId)
           customSkillDeletes.push(normalizedId)
           const list = ensureSkillRefs()
@@ -536,7 +793,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
             (s) => !(s.source === 'local' && (s.id === rawId || s.id === normalizedId)),
           )
         } else {
-          const refId = del.itemId.startsWith('ref:') ? del.itemId.slice('ref:'.length) : del.itemId
+          const refId = itemId.startsWith('ref:') ? itemId.slice('ref:'.length) : itemId
           const list = ensureSkillRefs()
           // 绝不误删插件自带或本地托管自建 Skill
           nextSkillRefs = list.filter(
@@ -544,16 +801,73 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           )
         }
       } else if (del.domain === 'plugins') {
-        pluginDeletes.push(del.itemId)
+        pluginDeletes.push(itemId)
       } else if (del.domain === 'optional') {
-        if (del.itemId.startsWith('bot-persona:')) {
-          botPersonaDeletes.push(del.itemId.slice('bot-persona:'.length))
-        } else if (del.itemId.startsWith('routine:')) {
-          routineDeletes.push(del.itemId.slice('routine:'.length))
-        } else if (del.itemId.startsWith('model-provider:')) {
-          modelProviderDeletes.push(del.itemId.slice('model-provider:'.length))
-        } else if (del.itemId.startsWith('ssh-bookmark:')) {
-          sshBookmarkDeletes.push(del.itemId.slice('ssh-bookmark:'.length))
+        if (itemId.startsWith('bot-persona:')) {
+          botPersonaDeletes.push(itemId.slice('bot-persona:'.length))
+        } else if (itemId.startsWith('routine:')) {
+          routineDeletes.push(itemId.slice('routine:'.length))
+        } else if (itemId.startsWith('model-provider:')) {
+          modelProviderDeletes.push(itemId.slice('model-provider:'.length))
+        } else if (itemId.startsWith('ssh-bookmark:')) {
+          sshBookmarkDeletes.push(itemId.slice('ssh-bookmark:'.length))
+        }
+      } else if (del.domain === 'memory') {
+        if (itemId.startsWith('global:')) {
+          memoryDeletes.push({ layer: 'global', id: itemId.slice('global:'.length) })
+        } else if (itemId.startsWith('project:')) {
+          const rest = itemId.slice('project:'.length)
+          const colon = rest.indexOf(':')
+          if (colon > 0) {
+            memoryDeletes.push({
+              layer: 'project',
+              projectKey: rest.slice(0, colon),
+              id: rest.slice(colon + 1),
+            })
+          }
+        } else if (itemId.startsWith('bot:')) {
+          const rest = itemId.slice('bot:'.length)
+          const colon = rest.indexOf(':')
+          if (colon > 0) {
+            memoryDeletes.push({
+              layer: 'bot',
+              botId: rest.slice(0, colon),
+              id: rest.slice(colon + 1),
+            })
+          }
+        }
+      } else if (del.domain === 'secrets') {
+        if (itemId.startsWith('provider-key:')) {
+          marketSecretsPatch.providerKeys[itemId.slice('provider-key:'.length)] = null
+          hasMarketSecretsChange = true
+        } else if (itemId.startsWith('mcp-values:')) {
+          marketSecretsPatch.mcpValues[itemId.slice('mcp-values:'.length)] = null
+          hasMarketSecretsChange = true
+        } else if (itemId.startsWith('mcp-oauth:')) {
+          marketSecretsPatch.mcpOauth[itemId.slice('mcp-oauth:'.length)] = null
+          hasMarketSecretsChange = true
+        } else if (itemId.startsWith('agent-env:')) {
+          marketSecretsPatch.agentEnv[itemId.slice('agent-env:'.length)] = null
+          hasMarketSecretsChange = true
+        } else if (itemId.startsWith('plugin-secret:')) {
+          marketSecretsPatch.pluginSecrets[itemId.slice('plugin-secret:'.length)] = null
+          hasMarketSecretsChange = true
+        } else if (itemId.startsWith('bot-webhook-secret:')) {
+          marketSecretsPatch.botWebhookSecrets[itemId.slice('bot-webhook-secret:'.length)] = null
+          hasMarketSecretsChange = true
+        } else if (itemId.startsWith('bot-channel-secret:')) {
+          marketSecretsPatch.botChannelSecrets[itemId.slice('bot-channel-secret:'.length)] = null
+          hasMarketSecretsChange = true
+        } else if (itemId.startsWith('ssh-secret:')) {
+          sshSecretsDeletes.push(itemId.slice('ssh-secret:'.length))
+        } else if (itemId === 'service:own-relay-key') {
+          nextOwnRelayKey = null
+        } else if (itemId === 'service:cloudflare-token') {
+          nextCloudflareToken = null
+        }
+      } else if (del.domain === 'hosts-network') {
+        if (itemId.startsWith('ssh-bookmark:')) {
+          sshBookmarkDeletes.push(itemId.slice('ssh-bookmark:'.length))
         }
       }
     }
@@ -611,6 +925,24 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       }
     }
 
+    if (nextOwnRelay) {
+      try {
+        this.deps.settings.useOwnRelay(nextOwnRelay)
+      } catch (error: unknown) {
+        this.deps.log?.warn(`Failed to apply synced own-relay address: ${errorMessage(error)}`)
+      }
+    }
+    if (desiredOwnRelayEnabled !== undefined) {
+      const hasOwnRelay = this.deps.settings.get().remote.ownRelay !== null
+      if (!desiredOwnRelayEnabled || hasOwnRelay) {
+        const remotePatch: Record<string, unknown> = isRecord(settingsPatch.remote)
+          ? { ...settingsPatch.remote }
+          : {}
+        remotePatch.ownRelayEnabled = desiredOwnRelayEnabled
+        settingsPatch.remote = remotePatch
+      }
+    }
+
     if (Object.keys(settingsPatch).length > 0) {
       this.deps.settings.update(settingsPatch)
     }
@@ -622,8 +954,37 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         this.deps.log?.warn(`Failed to delete synced SSH bookmarks: ${errorMessage(error)}`)
       })
     }
+    if (hasMarketSecretsChange && this.deps.marketKeys) {
+      await this.deps.marketKeys.applySyncSecrets(marketSecretsPatch).catch((error: unknown) => {
+        this.deps.log?.warn(`Failed to apply synced market secrets: ${errorMessage(error)}`)
+      })
+    }
+    if (this.deps.sshSecrets) {
+      for (const item of sshSecretsUpserts) {
+        await this.deps.sshSecrets.set(item.id, item.secret).catch((error: unknown) => {
+          this.deps.log?.warn(
+            `Failed to apply synced SSH secret "${item.id}": ${errorMessage(error)}`,
+          )
+        })
+      }
+      for (const id of sshSecretsDeletes) {
+        await this.deps.sshSecrets.delete(id).catch((error: unknown) => {
+          this.deps.log?.warn(`Failed to delete synced SSH secret "${id}": ${errorMessage(error)}`)
+        })
+      }
+    }
+    if (nextOwnRelayKey !== undefined && this.deps.ownRelayKey) {
+      await this.deps.ownRelayKey.write(nextOwnRelayKey).catch((error: unknown) => {
+        this.deps.log?.warn(`Failed to apply synced own-relay key: ${errorMessage(error)}`)
+      })
+    }
+    if (nextCloudflareToken !== undefined && this.deps.cloudflareToken) {
+      await this.deps.cloudflareToken.write(nextCloudflareToken).catch((error: unknown) => {
+        this.deps.log?.warn(`Failed to apply synced Cloudflare token: ${errorMessage(error)}`)
+      })
+    }
 
-    // 阶段 3：将 plugins、bots、routines、modelProviders、customSkillDeletes 下发给 agent-host 落盘并广播刷新。
+    // 阶段 3：将 plugins、bots、routines、modelProviders、memory、tasksBoard、customSkillDeletes 下发给 agent-host 落盘并广播刷新。
     const shouldSyncSkills =
       customSkillsTouched ||
       customSkillDeletes.length > 0 ||
@@ -640,6 +1001,9 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       ...(routineDeletes.length > 0 ? { routineDeletes } : {}),
       ...(modelProviderUpserts.length > 0 ? { providerUpserts: modelProviderUpserts } : {}),
       ...(modelProviderDeletes.length > 0 ? { providerDeletes: modelProviderDeletes } : {}),
+      ...(memoryUpserts.length > 0 ? { memoryUpserts } : {}),
+      ...(memoryDeletes.length > 0 ? { memoryDeletes } : {}),
+      ...(projectMetaUpserts.length > 0 ? { projectMetaUpserts } : {}),
       ...(shouldSyncSkills ? { syncSkills: true } : {}),
     }
 
@@ -705,17 +1069,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       deletes: [],
     }
 
-    const collectionDomains = [
-      'themes',
-      'skills',
-      'mcp',
-      'workflows',
-      'commands-roles',
-      'plugins',
-      'optional',
-    ] as const
-
-    for (const domain of collectionDomains) {
+    for (const domain of CONFIG_SYNC_COLLECTION_DOMAINS) {
       if (!restoreDomains.has(domain)) continue
       const targetMap = (snapshotState[domain] ?? {}) as Record<string, unknown>
       const currentMap = (currentExported[domain] ?? {}) as Record<string, unknown>
@@ -725,6 +1079,23 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         if (domain === 'mcp' && itemId === '_kettu-builtin') continue
         if (domain === 'skills' && itemId === '_builtin-disabled') continue
         if (domain === 'plugins' && unavailableScopes.has('plugins')) continue
+        if (domain === 'memory' && unavailableScopes.has('memory')) continue
+        if (domain === 'tasks-board' && unavailableScopes.has('tasksBoard')) continue
+        if (domain === 'secrets') {
+          if (itemId.startsWith('ssh-secret:') && unavailableScopes.has('secrets.ssh')) continue
+          if (
+            (itemId.startsWith('provider-key:') ||
+              itemId.startsWith('mcp-values:') ||
+              itemId.startsWith('mcp-oauth:') ||
+              itemId.startsWith('agent-env:') ||
+              itemId.startsWith('plugin-secret:') ||
+              itemId.startsWith('bot-webhook-secret:') ||
+              itemId.startsWith('bot-channel-secret:')) &&
+            unavailableScopes.has('secrets.marketKeys')
+          ) {
+            continue
+          }
+        }
         if (
           domain === 'skills' &&
           itemId.startsWith('custom:') &&
@@ -769,12 +1140,13 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     remoteValue: unknown
     remoteDeviceLabel: string
   }): Promise<void> {
+    const logicalItemId = decodeSyncItemId(params.itemId) ?? params.itemId
     const suffix = sanitizeFileStem(`conflict-${params.remoteDeviceLabel || 'remote'}`).slice(0, 32)
     if (params.domain === 'commands-roles') {
       const item = params.remoteValue as Partial<PortableCommandRoleItem> | null
       if (!item || typeof item.content !== 'string') return
       const dir = item.kind === 'role' ? this.rolesDir : this.commandsDir
-      const base = sanitizeFileStem(item.name || params.itemId.replace(/^(?:command|role):/, ''))
+      const base = sanitizeFileStem(item.name || logicalItemId.replace(/^(?:command|role):/, ''))
       await mkdir(dir, { recursive: true })
       await writeFileAtomic(join(dir, `${base}-${suffix}.md`), item.content, FILE_MODE)
       return
@@ -782,7 +1154,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     if (params.domain === 'workflows') {
       const wf = params.remoteValue as Partial<PortableWorkflowItem> | null
       if (!wf || typeof wf.content !== 'string') return
-      const base = sanitizeFileStem(wf.id || wf.name || params.itemId)
+      const base = sanitizeFileStem(wf.id || wf.name || logicalItemId)
       await mkdir(this.workflowsDir, { recursive: true })
       await writeFileAtomic(
         join(this.workflowsDir, `${base}-${suffix}.yaml`),

@@ -561,14 +561,9 @@ export class ThreadStore {
     return this.read({ op: 'blob', sessionId, hash }, sessionId)
   }
 
-  /** Whether an agent or user entry of the stored thread holds `text`. */
+  /** Whether an agent or user entry, or a tool location/diff, of the stored thread authorizes `text`. */
   mentions(sessionId: string, text: string): Promise<boolean> {
     return this.read({ op: 'mentions', sessionId, text }, sessionId)
-  }
-
-  /** Whether a non-delete tool call of the stored thread explicitly touched `filePath`. */
-  toolPath(sessionId: string, filePath: string): Promise<boolean> {
-    return this.read({ op: 'toolPath', sessionId, path: filePath }, sessionId)
   }
 
   /** The sessions with a message that holds every word, most recently changed first. */
@@ -686,6 +681,17 @@ export class ThreadStore {
   /** Settles once every request made so far is answered, whatever the answer. */
   async flush(): Promise<void> {
     await Promise.allSettled([...this.inflight])
+  }
+
+  /**
+   * Rebuilds and compacts the derived search index online without modifying threads.db.
+   * Closes the reader worker's read-only search handle first so Windows can unlink the old file.
+   */
+  async rebuildSearchIndex(): Promise<void> {
+    if (this.reader) {
+      await this.send<null>(this.reader, { op: 'closeSearchReader' }).catch(() => undefined)
+    }
+    await this.request<null>({ op: 'rebuildSearchIndex' })
   }
 
   /** Waits for the requests in flight, folds the WAL into the file and stops the workers. */

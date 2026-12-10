@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
 import { botSessionTitle } from '@shared/bots'
 import { subagentRunning } from '@shared/session-groups'
+import { sessionPinScope, supportsProjectPin } from '@shared/session-pin'
 import { pinSession } from '@renderer/app/actions'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
@@ -88,6 +89,8 @@ import { useRenaming } from './use-renaming'
 export const ROW_PAD = 6
 export const INDENT_PAD = 30
 export const NESTED_STEP = 22
+// Where TreeLine's tick ends past the row's base padding: it sits at base + 7 and is 9px wide.
+const TREE_TICK_END = 16
 
 // Window to swallow the synthesized click WebKit/mobile browsers emit after touch long-press opens
 // the row context menu.
@@ -313,10 +316,16 @@ export const SessionRow = memo(function SessionRow({
     (hasPrBadge ? BADGE_PR : 0) |
     (hasSubagentBadge ? BADGE_SUBAGENT : 0)
   const badgeOpen = (badgeMask & activeBadgeBits) !== 0
+  const pinScope = sessionPinScope(summary)
+  const pinned = pinScope !== null
+  const projectPinned = pinScope === 'project'
+  const projectPinnable = supportsProjectPin(summary)
+  const showProjectPinMark = Boolean(indent) && !context && !branch && projectPinned
   const hasEndContent =
     Boolean(botBadgeLabel) ||
     Boolean(dirTag) ||
     Boolean(remoteHostPill) ||
+    showProjectPinMark ||
     (!away && hasSessionIndicator(status, expiring))
 
   // Mod-click and Shift-click pick rows for a menu that acts on all of them; a plain click opens
@@ -496,11 +505,27 @@ export const SessionRow = memo(function SessionRow({
           </span>
         )}
         {remoteHostPill && <RemoteHostPill host={remoteHostPill} />}
+        {showProjectPinMark && (
+          <span
+            data-project-pin-mark=""
+            role="img"
+            aria-label={t('row.pinnedInProject')}
+            title={t('row.pinnedInProject')}
+            className="kettu-project-pin-mark grid size-3.5 shrink-0 place-items-center"
+          >
+            <Glyph icon={PinIcon} size={11.5} />
+          </span>
+        )}
         {!away && (
           <SessionIndicator
             status={status}
             expiring={expiring}
-            collapseEmpty={Boolean(botBadgeLabel) || Boolean(remoteHostPill) || Boolean(dirTag)}
+            collapseEmpty={
+              Boolean(botBadgeLabel) ||
+              Boolean(remoteHostPill) ||
+              Boolean(dirTag) ||
+              showProjectPinMark
+            }
           />
         )}
       </RowEnd>
@@ -643,16 +668,22 @@ export const SessionRow = memo(function SessionRow({
       )
     ) : null
 
-  const pinned = !!summary.pinnedAt
   const canPin =
     summary.parentId === null &&
     summary.origin !== 'subagent' &&
     summary.origin !== 'bot_work' &&
-    summary.origin !== 'bot_main'
+    summary.origin !== 'bot_main' &&
+    summary.origin !== 'task'
+  const quickPinLabel = pinned
+    ? t('row.unpin')
+    : projectPinnable
+      ? t('row.pinGlobal')
+      : t('row.pin')
   return (
     <motion.li
       className={cn('flex flex-col', reorderGroup && 'kettu-sort-row')}
       data-sort-row-id={reorderGroup ? summary.id : undefined}
+      data-sort-section={reorderGroup && projectPinned ? 'project-pinned' : undefined}
       data-indent={reorderGroup && indent ? '' : undefined}
       data-dragging={sortState.dragging ? '' : undefined}
       data-drop={sortState.drop ?? undefined}
@@ -676,7 +707,17 @@ export const SessionRow = memo(function SessionRow({
             {/* A field cannot sit inside the row's button, so the row is a plain box while renaming. */}
             <div
               className="ui-as-chat-row__rename flex items-center gap-2"
-              style={{ paddingLeft: pad - 1 }}
+              style={
+                branch
+                  ? {
+                      // A sub-session's field starts where its tree line's tick ends, so the
+                      // line and the parent's indent stay uncovered; the title does not move.
+                      marginLeft: base + TREE_TICK_END,
+                      width: `calc(100% - ${base + TREE_TICK_END}px)`,
+                      paddingLeft: NESTED_STEP - TREE_TICK_END - 1,
+                    }
+                  : { paddingLeft: pad - 1 }
+              }
             >
               {caret}
               {mark}
@@ -784,10 +825,16 @@ export const SessionRow = memo(function SessionRow({
                   type="button"
                   // One stop per row for the keyboard: pinning is also in the More menu.
                   tabIndex={-1}
-                  aria-label={pinned ? t('row.unpin') : t('row.pin')}
+                  aria-label={quickPinLabel}
                   aria-pressed={pinned}
-                  title={pinned ? t('row.unpin') : t('row.pin')}
-                  onClick={() => void pinSession(summary.id, !pinned)}
+                  title={quickPinLabel}
+                  onClick={() =>
+                    void pinSession(
+                      summary.id,
+                      !pinned,
+                      !pinned && projectPinnable ? 'global' : undefined,
+                    ).catch(() => {})
+                  }
                   className="ui-as-chat-row__tool ui-as-chat-row__pin"
                 >
                   <Glyph icon={pinned ? PinOffIcon : PinIcon} size={14} />

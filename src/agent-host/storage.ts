@@ -12,6 +12,7 @@ import {
   type LastTurn,
   type PinnedSessionSortMode,
   type PlanLimit,
+  type SessionPinScope,
   type SessionSortMode,
   type VersionMoveReason,
 } from '@shared/agent-host'
@@ -482,6 +483,8 @@ export interface SessionRecord {
   agentId: AgentId
   acpSessionId: string
   projectPath: string
+  /** 标记该会话属于无项目（Scratch）会话，便于自定义根目录变更或重启后持续兼容识别。 */
+  scratch?: true
   /** Primary path of the owning project when `projectPath` is an additional source folder. */
   projectOwner?: string
   /** Authorized directory snapshot captured when the session was created (omitted for single-folder sessions). */
@@ -528,7 +531,8 @@ export interface SessionRecord {
   explicitOfficial?: true
   /** Last known config option values (mode, model, effort, etc.), kept across wakes without a stored thread. */
   config?: Record<string, string | boolean>
-  pinnedAt?: number // when the user pinned it, which orders the Pinned group
+  pinnedAt?: number // when the user pinned it, which orders pinned sessions
+  pinScope?: SessionPinScope // 'project' keeps it at top of its project; omitted means global Pinned group
   archivedAt?: number // when the user archived it; off the sidebar while set
   /** Archived alone: the sub-sessions it left in the list, which restoring it puts back under it. */
   leftSubSessions?: string[]
@@ -584,6 +588,8 @@ export interface SessionRecord {
   instructionsAhead?: true
   /** How its last turn ended; cleared when a turn starts. */
   lastTurn?: LastTurn
+  /** 用户主动点击「不自动继续」取消自动续跑的限额窗口签名；仅在用户主动发起新回合/重试或限额窗口变更时清除。 */
+  cancelledLimit?: CancelledLimitWindow
   /** An edit from a message set the turns from it aside; its agent's session is cut at the next send. */
   rewound?: RewoundRecord
   /** The latest takeover's carry and the prompt it went with, for an edit from that prompt. */
@@ -614,6 +620,12 @@ export interface SessionRecord {
   hasMessages?: true
   /** Set when an actively running turn was interrupted by a host restart, update, or crash. */
   interrupted?: SessionInterrupted
+}
+
+/** 用户主动取消自动继续时对应的限额窗口签名（窗口标识 + 重置时间）。 */
+export interface CancelledLimitWindow {
+  window: PlanLimit['window']
+  resetsAt: number
 }
 
 /** An edit from a message, until the next send cuts the agent's own session or Put back undoes it. */
@@ -1291,6 +1303,18 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
   }
 }
 
+function cancelledLimitOf(value: unknown): { cancelledLimit?: CancelledLimitWindow } {
+  if (
+    !isRecord(value) ||
+    !isString(value.window) ||
+    value.window === '' ||
+    !isTime(value.resetsAt)
+  ) {
+    return {}
+  }
+  return { cancelledLimit: { window: value.window, resetsAt: value.resetsAt } }
+}
+
 function taskRefOf(value: unknown): { task?: SessionTaskRef } {
   if (
     !isRecord(value) ||
@@ -1669,6 +1693,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       agentId: item.agentId as AgentId,
       acpSessionId: item.acpSessionId,
       projectPath: item.projectPath,
+      ...(item.scratch === true ? { scratch: true as const } : {}),
       ...(isString(item.projectOwner) && item.projectOwner !== ''
         ? { projectOwner: item.projectOwner }
         : {}),
@@ -1712,6 +1737,12 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(item.explicitOfficial === true ? { explicitOfficial: true as const } : {}),
       ...configValuesOf(item.config),
       ...(isTime(item.pinnedAt) ? { pinnedAt: item.pinnedAt } : {}),
+      ...(isTime(item.pinnedAt) &&
+      item.pinScope === 'project' &&
+      item.scratch !== true &&
+      item.origin === 'user'
+        ? { pinScope: 'project' as const }
+        : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
       ...leftSubSessionsOf(item.leftSubSessions),
       ...(isString(item.startedBy) ? { startedBy: item.startedBy } : {}),
@@ -1743,6 +1774,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         : {}),
       ...(item.instructionsAhead === true ? { instructionsAhead: true as const } : {}),
       ...lastTurnOf(item.lastTurn),
+      ...cancelledLimitOf(item.cancelledLimit),
       ...rewoundOf(item.rewound),
       ...carriedOf(item.carried),
       ...commandToolsOf(item.commandTools),

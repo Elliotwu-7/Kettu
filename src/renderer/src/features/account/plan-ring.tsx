@@ -6,11 +6,18 @@ import { useTranslation } from 'react-i18next'
 import type { ProviderBalance } from '@shared/agent-host'
 import type { AgentId } from '@shared/thread'
 import { Icon, Popover } from '@renderer/components/affect/app-shell'
+import { AgentColorDot, AgentDotWrap } from '@renderer/components/agents/agent-mark'
+import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
 import { LimitViewSwitch } from '@renderer/components/plan-limit-view'
 import { PlanRings } from '@renderer/components/plan-rings'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
-import { balanceLabel, planBalance, windowShort } from '@renderer/lib/format'
+import {
+  balanceLabel,
+  exhaustedSecondaryText,
+  planBalance,
+  windowShort,
+} from '@renderer/lib/format'
 import { botHost, errorMessage } from '@renderer/lib/host'
 import { shownPercent } from '@renderer/lib/plan-limit'
 import {
@@ -36,7 +43,7 @@ import { botEmptyStartKey, useBotsStore } from '@renderer/stores/bots'
 import { useOverlayPresence } from '@renderer/stores/overlays'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { planLimitWays, readLimitsThrough } from '@renderer/stores/usage'
-import { openUsage, useViewStore } from '@renderer/stores/view'
+import { ONLINE_HOSTS, openUsage, useViewStore } from '@renderer/stores/view'
 import {
   activeHostId,
   shownHostAgents,
@@ -44,6 +51,7 @@ import {
   useHostName,
   useShownHostAgents,
   useWindowHost,
+  useWindowHosts,
 } from '@renderer/stores/window-host'
 import { closeAccountMenu } from './menu-close'
 import {
@@ -259,7 +267,10 @@ export function PlanRing() {
     }
   }, [expiredKey, keptKey, cardRefreshable])
 
-  const windows = card?.windows ?? []
+  const cardDot = useAgentDot(card?.agentId ?? null, card?.hostId ?? null)
+  const windows = card?.ringWindows ?? []
+  const exhaustedSecondary = card?.exhaustedSecondary ?? []
+  const secondaryNote = exhaustedSecondaryText(exhaustedSecondary)
   const balance = card && windows.length === 0 ? balanceTotal(card.balances) : null
   const shown = card !== null && (windows.length > 0 || balance !== null)
   if (!shown && open) setOpen(false)
@@ -288,7 +299,7 @@ export function PlanRing() {
           })
         : t('sidebar:account.ringBalance', { account: accountLabel, amount })
   } else {
-    label = t('sidebar:account.ring', {
+    const base = t('sidebar:account.ring', {
       account: accountLabel,
       windows: windows
         .map((w) =>
@@ -299,6 +310,7 @@ export function PlanRing() {
         )
         .join(' · '),
     })
+    label = secondaryNote ? `${base} · ${secondaryNote}` : base
   }
 
   const toggle = () => {
@@ -333,19 +345,27 @@ export function PlanRing() {
           }
         >
           {balance ? (
-            <span className="tabular text-small text-secondary">{balanceText(balance, units)}</span>
+            <span className="inline-flex items-center gap-1 tabular text-small text-secondary">
+              {cardDot && <AgentColorDot color={cardDot} size={5} />}
+              <span>{balanceText(balance, units)}</span>
+            </span>
           ) : (
-            <PlanRings
-              rings={[...windows].reverse().map((w) => ({
-                id: w.id,
-                percent: shownPercent(w.percent, view),
-                level: w.level,
-              }))}
-              size={20}
-              {...ringSizes(windows.length)}
-              track="neutral"
-              className="size-5"
-            />
+            <span className="kettu-plan-ring__wrap">
+              <AgentDotWrap color={cardDot} size={20}>
+                <PlanRings
+                  rings={[...windows].reverse().map((w) => ({
+                    id: w.id,
+                    percent: shownPercent(w.percent, view),
+                    level: w.level,
+                  }))}
+                  size={20}
+                  {...ringSizes(windows.length)}
+                  track="neutral"
+                  className="size-5"
+                />
+              </AgentDotWrap>
+              {secondaryNote && <span aria-hidden className="kettu-plan-ring__pool-dot" />}
+            </span>
           )}
         </HoverCardTrigger>
         <HoverCardContent
@@ -387,8 +407,10 @@ function PlanPopover({ currentKey, close }: { currentKey: string | null; close: 
   const sortHint = useId()
   const [announcement, setAnnouncement] = useState('')
   const windowHost = useWindowHost()
+  const windowHostList = useWindowHosts()
+  const hostFilter = useViewStore((s) => s.hostFilter)
   const hostName = useHostName()
-  const shownKey = windowHost.kind === 'all' ? '*' : (windowHost.hostId ?? '')
+  const shownKey = windowHostList.map((id) => id ?? '').join('\n')
   useEffect(() => readLimits(), [shownKey])
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -453,7 +475,9 @@ function PlanPopover({ currentKey, close }: { currentKey: string | null; close: 
       <div className="kettu-plan-pop__head">
         <span>{t('account.limits')}</span>
         <span className="kettu-plan-pop__host">
-          {windowHost.kind === 'all' ? t('hosts.all') : hostName(windowHost.hostId)}
+          {windowHost.kind === 'all'
+            ? t(hostFilter === ONLINE_HOSTS ? 'hosts.online' : 'hosts.all')
+            : hostName(windowHost.hostId)}
         </span>
         <LimitViewSwitch />
       </div>

@@ -93,38 +93,6 @@ describe('MediaService.open', () => {
     expect(calls).toBeGreaterThan(afterFirst)
   })
 
-  it('grants an outside-project image touched by a tool location even when agent text omits the path', async () => {
-    const fileA = path.join(outside, 'before.png')
-    const toolPaths = new Set([fileA])
-    let toolCalls = 0
-    const svc = new MediaService({
-      platform: process.platform === 'win32' ? 'win32' : 'darwin',
-      homeDir: base,
-      names: async () => false,
-      toolPath: async (_sessionId, filePath) => {
-        toolCalls++
-        await Promise.resolve()
-        return toolPaths.has(filePath)
-      },
-      grant: () => {},
-    })
-
-    // Concurrent opens of the same outside-project tool image deduplicate and grant.
-    const [r1, r2] = await Promise.all([svc.open(root, fileA, 's-tool'), svc.open(root, fileA, 's-tool')])
-    expect(r1.kind).toBe('granted')
-    expect(r2.kind).toBe('granted')
-    expect(toolCalls).toBe(1)
-
-    // Subsequent open hits cache without re-querying toolPath.
-    expect((await svc.open(root, fileA, 's-tool')).kind).toBe('granted')
-    expect(toolCalls).toBe(1)
-
-    // Untouched outside-project file stays forbidden.
-    const other = path.join(outside, 'untouched.png')
-    await writeFile(other, PNG)
-    expect((await svc.open(root, other, 's-tool')).kind).toBe('forbidden')
-  })
-
   it('refuses a file whose folder the thread names without its name', async () => {
     const folder = outside + path.sep
     thread = `Saved in \`${folder}\`.`

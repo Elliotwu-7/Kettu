@@ -12,6 +12,7 @@ import {
   isPace,
   isPickedBy,
   isStepPick,
+  isTaskCircuitBreaker,
   isTaskStepModelPolicy,
   type BlockedReason,
   type Pace,
@@ -23,6 +24,7 @@ import {
   type WorkflowSource,
   type StepPick,
   type StuckReason,
+  type TaskCircuitBreaker,
   type TaskEnd,
   type TaskNote,
   type TaskStatus,
@@ -81,6 +83,10 @@ export interface RoundRecord {
   retryNote: string | null
   stuck: { reason: StuckReason; detail: string | null } | null
   asking: boolean
+  /** 仅 interactive 步骤：Agent 已正常结束本轮回复，正在等待用户在会话内继续多轮对话。 */
+  awaitingUser?: boolean
+  /** True while this round is gracefully paused because the task's global circuit breaker tripped. */
+  pausedByCircuitBreaker?: boolean
   /** Lanes still to merge into its folder at a join, the files in conflict, or why it failed. */
   merge: { lanes: string[]; conflicts: string[]; error: string | null } | null
   /** It was reminded once to report or pick after a turn ended without it. */
@@ -140,6 +146,8 @@ export interface TaskRecord {
   stepModel?: TaskStepModelPolicy | null
   /** 本次工作流级跳过本地套餐限额预检标记；缺省表示保留默认限额保护等待。 */
   ignorePlanLimits?: boolean
+  /** Optional global circuit breaker config and pause state; absent on older records. */
+  circuitBreaker?: TaskCircuitBreaker | null
   pins: Record<string, StepPick>
   status: TaskStatus
   end: TaskEnd | null
@@ -330,6 +338,9 @@ function isRound(value: unknown): value is RoundRecord {
     (stuck === null ||
       (isRecord(stuck) && isString(stuck.reason) && isNullableString(stuck.detail))) &&
     typeof value.asking === 'boolean' &&
+    (value.awaitingUser === undefined || typeof value.awaitingUser === 'boolean') &&
+    (value.pausedByCircuitBreaker === undefined ||
+      typeof value.pausedByCircuitBreaker === 'boolean') &&
     (merge === null ||
       (isRecord(merge) &&
         isStringList(merge.lanes) &&
@@ -379,6 +390,14 @@ function isLockedWorkflow(value: unknown): value is Workflow {
     isRecord(value) &&
     isString(value.name) &&
     Number.isSafeInteger(value.sendBackLimit) &&
+    (value.maxRounds === undefined ||
+      (typeof value.maxRounds === 'number' &&
+        Number.isSafeInteger(value.maxRounds) &&
+        value.maxRounds >= 1)) &&
+    (value.maxDurationMinutes === undefined ||
+      (typeof value.maxDurationMinutes === 'number' &&
+        Number.isSafeInteger(value.maxDurationMinutes) &&
+        value.maxDurationMinutes >= 1)) &&
     Array.isArray(value.steps) &&
     value.steps.length > 0 &&
     value.steps.every(
@@ -390,6 +409,7 @@ function isLockedWorkflow(value: unknown): value is Workflow {
         (step.by === 'agent' || step.by === 'you') &&
         isString(step.handIn) &&
         typeof step.youReview === 'boolean' &&
+        (step.interactive === undefined || typeof step.interactive === 'boolean') &&
         isStringList(step.reviewOf) &&
         isRecord(step.tools) &&
         isStringList(step.tools.mcp) &&
@@ -438,6 +458,9 @@ export function taskRecordOf(value: unknown): TaskRecord | null {
       value.stepModel === null ||
       isTaskStepModelPolicy(value.stepModel)) &&
     (value.ignorePlanLimits === undefined || typeof value.ignorePlanLimits === 'boolean') &&
+    (value.circuitBreaker === undefined ||
+      value.circuitBreaker === null ||
+      isTaskCircuitBreaker(value.circuitBreaker)) &&
     isRecord(value.pins) &&
     Object.values(value.pins).every(isStepPick) &&
     STATUSES.has(value.status) &&

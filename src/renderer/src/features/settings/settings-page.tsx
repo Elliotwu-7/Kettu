@@ -36,6 +36,7 @@ import {
   type HostScope,
 } from '@renderer/stores/host-scope'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
+import { useWebHostStore } from '@renderer/stores/web-host'
 import {
   closeSettings,
   openSettings,
@@ -79,6 +80,8 @@ import {
 } from './section-defs'
 import { useAdvancedSection } from './advanced-section'
 import { useComputerUseSection } from './computer-section'
+import { useSystemPermissionsSection } from './system-permissions-section'
+import { useProjectConfigSection } from './project-config-section'
 import { useMemorySection } from './memory-section'
 import { useProvidersSection } from './providers/providers-section'
 import { useShortcutsSection } from './shortcuts-section'
@@ -123,8 +126,10 @@ function SettingsStyles() {
  */
 export function SettingsContent({ titleId }: { titleId?: string }) {
   const cloudOff = useCloudOff()
+  const webHasConfigSync = useWebHostStore((s) => s.info?.configSync !== false)
   const account = useAccountSection()
   const sync = useSyncSection()
+  const showSync = !isWeb || webHasConfigSync
   const client = [
     useGeneralSection(),
     useConversationSection(),
@@ -132,7 +137,7 @@ export function SettingsContent({ titleId }: { titleId?: string }) {
     useShortcutsSection(),
     useNotificationsSection(),
     ...(cloudOff ? [] : [account]),
-    sync,
+    ...(showSync ? [sync] : []),
     useHostsSection(),
     useBrowserSection(),
     useDevicesSection(),
@@ -176,6 +181,8 @@ function SettingsLayout({
   titleId?: string
 }) {
   const { t } = useTranslation('settings')
+  const systemPermissions = useSystemPermissionsSection()
+  const projectConfig = useProjectConfigSection()
   // The list in clusters: what belongs to this client first, then the host's, then About.
   const all: SectionDef[][] = [
     client,
@@ -194,6 +201,8 @@ function SettingsLayout({
       useTerminalSection(),
       useSshServersSection(),
       useComputerUseSection(),
+      ...(systemPermissions ? [systemPermissions] : []),
+      projectConfig,
     ],
     [useRemoteSection(), useAdvancedSection()],
     [about],

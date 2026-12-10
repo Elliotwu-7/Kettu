@@ -176,6 +176,8 @@
     "limitsOff": "{{name}} 已关闭套餐限额读取。",
     "notYet": "还没有报告套餐用量。",
     "accounts_other": "{{count}} 个账号",
+    "profiles_other": "{{count}} 个配置 · {{names}}",
+    "profileOnHost": "{{name}}（{{host}}）",
     "perHost": "按电脑分别读取",
     "reading": "正在读取套餐用量",
     "failed": "读取失败",
@@ -183,7 +185,7 @@
     "lastRead": "上次读取：{{ago}}",
     "nextReset": "下次重置：{{window}}，{{time}}",
     "notStarted": "还没开始",
-    "backIn": "{{time}}后恢复",
+    "reached": "已用完",
     "windowUsed": "{{window}}：已用 {{percent}}%。",
     "windowLeft": "{{window}}：剩余 {{percent}}%。",
     "prepaidBalance": "预付余额",
@@ -202,11 +204,11 @@
     "passedKey": "较深的轨道：已过去的时间",
     "percentUsed": "已用 {{percent}}%",
     "percentLeft": "剩余 {{percent}}%",
-    "outIn": "{{time}}后用完 · {{day}}恢复",
+    "outIn": "预计 {{time}}后用完",
     "pace": {
       "passed": "这个窗口已过去 {{share}}",
-      "out": "{{time}}后用完，{{back}}恢复",
-      "heads": "照这样到重置时会用到 {{percent}}%"
+      "out": "预计 {{time}}后用完",
+      "heads": "预计重置时用到 {{percent}}%"
     },
     "resets": {
       "title": "即将重置",

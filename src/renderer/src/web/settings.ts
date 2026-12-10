@@ -18,6 +18,8 @@ import {
   isConversationWidth,
   isTokenUnit,
   normalizeAppIcon,
+  normalizeTrayIconColor,
+  normalizeTrayIconStyle,
   normalizeToolbarSettings,
   readSidebarOrder,
   readSidebarPages,
@@ -128,11 +130,12 @@ export class WebSettings {
    * browser's part, so a refused change leaves nothing half done.
    */
   async update(patch: SettingsPatch): Promise<SettingsFile> {
-    const readOnly = readOnlyHostKeys(patch as Record<string, unknown>)
+    const webRemoteAdmin = this.host?.remote?.webRemoteAdmin === true
+    const readOnly = readOnlyHostKeys(patch as Record<string, unknown>, { webRemoteAdmin })
     if (readOnly.length > 0) {
       throw new Error(`Only the host itself can change these settings: ${readOnly.join(', ')}`)
     }
-    const { host, client } = splitSettingsPatch(patch)
+    const { host, client } = splitSettingsPatch(patch, { webRemoteAdmin })
     if (host) {
       if (!this.link) throw new Error('This page is not connected to the host')
       this.host = (await this.link.request('settings.update', { patch: host })) as HostSettingsPart
@@ -256,6 +259,13 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
   next.appearance = {
     ...next.appearance,
     appIcon: normalizeAppIcon(next.appearance.appIcon) ?? DEFAULT_SETTINGS.appearance.appIcon,
+    trayIconStyle:
+      next.appearance.trayIconStyle === null
+        ? null
+        : (normalizeTrayIconStyle(next.appearance.trayIconStyle) ?? null),
+    trayIconColor:
+      normalizeTrayIconColor(next.appearance.trayIconColor) ??
+      DEFAULT_SETTINGS.appearance.trayIconColor,
     codeSize: isCodeSize(next.appearance.codeSize)
       ? next.appearance.codeSize
       : DEFAULT_SETTINGS.appearance.codeSize,

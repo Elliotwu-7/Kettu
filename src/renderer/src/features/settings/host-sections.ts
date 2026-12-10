@@ -22,6 +22,8 @@ export const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'terminal',
   'ssh-servers',
   'computer-use',
+  'system-permissions',
+  'project-config',
   'remote',
   'advanced',
 ])

@@ -27,6 +27,7 @@
       "subagent": "Subagents have no side chat",
       "archived": "Restore the session to ask beside it",
       "busy": "The last side question is still being answered",
+      "queueFull": "At most {{max}} side questions can be queued at once",
       "pickAgent": "{{agent}} cannot answer side questions; pick an agent to answer them",
       "cannotAnswer": "{{agent}} cannot answer side questions for another session",
       "noAnswer": "{{agent}} gave no answer to this question"
@@ -53,6 +54,7 @@
     "cannotList": "{{agent}} cannot list its sessions",
     "notInAgent": "{{agent}} has no such session for this folder. It may have been deleted.",
     "configBetweenTurns": "{{option}} changes between turns",
+    "providerHandoffWhileRunning": "Switching across protocols or between official login and a model provider requires handing off to a new native session. Wait for the current turn to finish or start a new session.",
     "ultracodeDescription": "Workflows for big tasks",
     "fastDescription": "Faster output, uses more",
     "promptTooLarge": "The message is over 20 MB with its attachments. Remove some to send.",
@@ -61,7 +63,8 @@
     "attachmentUnreadable": "Kettu can't read {{name}}.",
     "attachmentDenied": "Kettu isn't allowed to read {{name}}.",
     "otherConfigFolder": "This session was started with the configuration folder {{path}}, which its agent no longer uses, so it cannot continue here.",
-    "topLevelOnly": "Only a top-level session can be pinned or archived",
+    "topLevelOnly": "Only a top-level session can be pinned",
+    "cannotArchive": "This session cannot be archived on its own",
     "archived": "This session is archived",
     "projectArchived": "This session's project is archived",
     "worktreeGone": "This session's worktree and its branch were removed, so it can't continue.",
@@ -79,6 +82,7 @@
       "noCancel": "The agent does not allow cancelling this subagent",
       "noConfig": "A subagent session cannot be configured",
       "closesWithParent": "A subagent session closes with its parent",
+      "archivedWithParent": "A subagent session is archived with its parent",
       "deletedWithParent": "A subagent session is deleted with its parent",
       "failed": "The subagent failed"
     },
@@ -187,6 +191,9 @@
       "setup": {
         "gone": "This setup card is no longer waiting for an answer"
       },
+      "fileAccess": {
+        "gone": "This file access request is no longer waiting for an answer"
+      },
       "mcp": {
         "gone": "These MCP servers are no longer waiting for an answer",
         "answered": "These MCP servers were already answered"
@@ -229,6 +236,15 @@
       "compacting": "Context window reached its limit. Compacting context before continuing…"
     },
     "turnFailed": "The turn failed",
+    "limitAutoSwitched": {
+      "title": "Switched to {{to}} automatically",
+      "description": "{{from}} reached its {{limit}} limit; automatically handed off to {{to}} on the same model ({{model}}).",
+      "descriptionNoLimit": "{{from}} reached a plan limit; automatically handed off to {{to}} on the same model ({{model}})."
+    },
+    "pendingModelSwitchFailed": {
+      "title": "Could not switch to the queued model",
+      "description": "{{detail}}. Queued messages have been paused so they do not run on the previous model."
+    },
     "archivedByAgent": "{{agent}} archived this session",
     "notArchivedByAgent": {
       "title": "{{agent}} did not archive this session",
@@ -334,9 +350,14 @@
     "deviceAccess": "Wants to use {{device}}",
     "terminalAccess": "Wants to use your terminal {{terminal}}",
     "tabAccess": "Wants to use your tab {{tab}}",
+    "browserTargetAccess": "Wants to switch to {{target}}",
+    "browserUploadAccess_one": "Wants to upload {{count}} file to {{site}}",
+    "browserUploadAccess_other": "Wants to upload {{count}} files to {{site}}",
     "terminalRename": "Wants to rename your terminal {{terminal}} to {{name}}",
     "computerApp": "Wants to use {{app}}",
     "computerSetup": "Wants to use your computer",
+    "fileAccess": "Needs macOS file access",
+    "fileAccessFile": "Needs macOS file access for {{file}}",
     "controlAsk": {
       "sign_in": "Needs you to sign in to {{target}}",
       "code": "Needs you to enter the code for {{target}}",
@@ -433,6 +454,7 @@
     "tool_calls": "Tool calls",
     "tokens": "Tokens",
     "usage": "Usage",
+    "unlimited": "Unlimited",
     "scoped": "{{window}} · {{scope}}"
   },
   "planWindowInText": {
@@ -444,6 +466,9 @@
     "minutes": "{{count}}-minute",
     "hours": "{{count}}-hour",
     "days": "{{count}}-day",
+    "budget": "monthly budget",
+    "usage": "usage",
+    "unlimited": "unlimited",
     "scoped": "{{scope}} {{window}}"
   },
   "agent": {
@@ -458,6 +483,8 @@
     "closeSessionsFirst": "Close the sessions that use {{agent}} first",
     "stillRunning": "{{agent}} did not stop and is still running; try again once it has exited",
     "noLogout": "{{agent}} does not support signing out",
+    "noClearCredentials": "{{agent}} does not support clearing local credentials from Kettu",
+    "credentialsNotExpired": "{{agent}}'s credentials are not marked as expired",
     "agyIsolationTooOld": "Google Antigravity {{version}} is too old for isolated multi-account sign-in (requires agy {{minVersion}} or newer). Update agy to prevent cross-account token sharing.",
     "agyOnly": "{{agent}} is not a Google Antigravity agent",
     "keyInSettings": "{{method}} is set on {{agent}}'s page in Settings › Agents",
@@ -809,7 +836,9 @@
     "acceptEdits": "Allow all edits in this session",
     "allowSession": "Always allow in this session",
     "allowSessionMode": "Switch this session to {{mode}}",
-    "allowSessionDescription": "Allow tool requests for the rest of this session"
+    "allowSessionDescription": "Allow tool requests for the rest of this session",
+    "allowBotMcp": "Always allow for this Bot",
+    "allowBotMcpDescription": "Always allow MCP tool {{server}} · {{tool}} for this Bot across sessions"
   },
   "content": {
     "audioTooLarge": "Audio, {{size}}, too large to show",
@@ -1353,7 +1382,62 @@
     "answered": "OpenCode answered {{status}}",
     "usageFailed": "Usage could not be read."
   },
+  "omp": {
+    "mode": {
+      "name": "Permission mode",
+      "description": "Control when OMP asks before running commands or destructive actions",
+      "default": {
+        "name": "Default",
+        "description": "Ask before shell commands and destructive file actions"
+      },
+      "auto": {
+        "name": "Auto",
+        "description": "Allow safe commands; ask before risky or destructive actions"
+      },
+      "plan": {
+        "name": "Plan",
+        "description": "Read-only research and planning; review and approve the plan before making changes"
+      },
+      "fullAccess": {
+        "name": "Full access",
+        "description": "Never ask for Kettu tool approvals in this session"
+      }
+    },
+    "plan": {
+      "title": "Plan"
+    }
+  },
   "pi": {
+    "mode": {
+      "name": "Permission mode",
+      "description": "Control when Pi asks before editing files or running commands",
+      "default": {
+        "name": "Default",
+        "description": "Ask before edits and commands"
+      },
+      "acceptEdits": {
+        "name": "Accept edits",
+        "description": "Allow edits inside the workspace; ask before commands"
+      },
+      "auto": {
+        "name": "Auto",
+        "description": "Allow routine edits and safe commands; ask before risky or destructive actions"
+      },
+      "plan": {
+        "name": "Plan",
+        "description": "Read-only research and planning; review and approve the plan before making changes"
+      },
+      "fullAccess": {
+        "name": "Full access",
+        "description": "Never ask for Kettu tool approvals (custom Pi extensions still run)"
+      }
+    },
+    "plan": {
+      "title": "Plan"
+    },
+    "extension": {
+      "dialogReason": "Requested by a Pi extension"
+    },
     "tool": {
       "toolSearch": "Search tools for '{{query}}'",
       "toolSearchAll": "Search tools",
@@ -1569,6 +1653,7 @@
     "listingProblem": "The workflow has a problem, so nothing was installed: {{problem}}",
     "cardNotFound": "This card is no longer there",
     "cardAnswered": "This card was already answered",
+    "cardInvalidated": "This workflow suggestion has been invalidated and can no longer be started",
     "cardBusy": "Start is already under way",
     "connectFirst": "Connect {{name}} first",
     "listingChanged": "The Marketplace's version is not the one the card showed. Ask the agent for the card again.",
@@ -1584,6 +1669,8 @@
     "notPerson": "This step waits for no answer",
     "noOutcome": "{{step}} has no outcome “{{outcome}}”",
     "ended": "The task has ended",
+    "pausedByBreaker": "This task is paused by its global circuit breaker. Extend its limit or cancel it first.",
+    "notPausedByBreaker": "This task is not paused by a circuit breaker",
     "nothingToRetry": "This step waits for nothing to retry",
     "stillRunning": "Cancel the task before deleting it",
     "noteEmpty": "A note needs text",
@@ -1595,6 +1682,16 @@
     "dropped": "{{title}} ended without being done",
     "cancelled": "{{title}} was cancelled",
     "endedBody": "{{workflow}} · {{steps}} steps",
+    "liveReviewing": "Waiting for review",
+    "livePerson": "Waiting for your answer",
+    "liveAwaitingUser": "Waiting for your reply",
+    "liveAsking": "Waiting for approval",
+    "liveBlocked": "Needs attention",
+    "liveCircuitBreaker": "Paused by circuit breaker",
+    "liveLimit": "Waiting on plan limit",
+    "liveRemote": "Running on {{host}}",
+    "liveStuck": "{{step}} failed",
+    "liveMergeFailed": "Branch merge conflict",
     "notWritten": "Only a task that ended done on a workflow its agent wrote for it can keep or publish that workflow",
     "noOrigin": "The conversation this task started from is gone",
     "noCommit": "The branch to work from has no commit"
@@ -1924,6 +2021,7 @@
     "noFolder": "This session has no folder to run in",
     "noArtifactFile": "This version of the artifact has no file {{path}}",
     "showHere": "Show app works only on this computer.",
+    "fileAccessHere": "macOS file access can only be granted on this Mac.",
     "tooManyRequests": "This device has too many requests waiting",
     "agentStopping": "The agent is stopping"
   },
@@ -1933,7 +2031,9 @@
   },
   "attachment": {
     "notText": "{{name}} is not UTF-8 text",
-    "grantExpired": "Kettu can no longer read this file. Add it again."
+    "grantExpired": "Kettu can no longer read this file. Add it again.",
+    "folderMissing": "Folder {{name}} does not exist.",
+    "notFolder": "{{name}} is not a folder."
   },
   "light": {
     "noModel": "it no longer offers the model {{model}}",
@@ -1988,6 +2088,7 @@
     "outcomeTwice": "another outcome is named \"{{name}}\"",
     "personHandsOutcome": "a person's step hands in an outcome",
     "personNotReviewed": "a person's step is not reviewed",
+    "personNotInteractive": "a person's step cannot be interactive",
     "personNoAgent": "a person's step has no agent to pick",
     "personNoReview": "a person's step reviews nothing",
     "personNoTools": "a person's step has no session to hand tools to",

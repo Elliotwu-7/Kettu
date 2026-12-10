@@ -458,6 +458,30 @@ describe('the host files', () => {
     })
   })
 
+  it('保留合法的已取消限额窗口签名，并兼容缺省或畸形数据', () => {
+    const cancelledLimit = { window: 'five_hour', resetsAt: 1_800_000_000_000 }
+    const withCancelled = { ...session, cancelledLimit }
+    expect(parseSessionsFile({ sessions: [withCancelled] })).toEqual({
+      version: 1,
+      sessions: [withCancelled],
+    })
+    // 缺少 window、空 window、非数字或负数 resetsAt 等畸形字段均被安全丢弃，不影响整体加载。
+    for (const invalid of [
+      null,
+      'five_hour',
+      { window: '', resetsAt: 1_800_000_000_000 },
+      { window: 'five_hour', resetsAt: null },
+      { window: 'five_hour', resetsAt: -1 },
+      { window: 'five_hour', resetsAt: 'soon' },
+      { resetsAt: 1_800_000_000_000 },
+    ]) {
+      expect(parseSessionsFile({ sessions: [{ ...session, cancelledLimit: invalid }] })).toEqual({
+        version: 1,
+        sessions: [session],
+      })
+    }
+  })
+
   it("keeps a session's opened pull requests and drops addresses that are not one", () => {
     const pullRequests = [
       'https://github.com/KettuAI/Kettu/pull/1',
@@ -536,6 +560,53 @@ describe('the host files', () => {
     expect(parseSessionsFile({ sessions: [{ ...archived, leftSubSessions: 'c1' }] })).toEqual({
       version: 1,
       sessions: [{ ...session, archivedAt: 3 }],
+    })
+  })
+
+  it('keeps project pinScope only on pinned project user sessions and sanitizes legacy/invalid values', () => {
+    const projectPinned: SessionRecord = { ...session, pinnedAt: 10, pinScope: 'project' }
+    expect(parseSessionsFile({ sessions: [projectPinned] })).toEqual({
+      version: 1,
+      sessions: [projectPinned],
+    })
+    // Global pin omits pinScope on disk, keeping legacy and new records identical.
+    expect(
+      parseSessionsFile({ sessions: [{ ...session, pinnedAt: 10, pinScope: 'global' }] }),
+    ).toEqual({
+      version: 1,
+      sessions: [{ ...session, pinnedAt: 10 }],
+    })
+    // Legacy pinned records without pinScope stay valid.
+    expect(parseSessionsFile({ sessions: [{ ...session, pinnedAt: 10 }] })).toEqual({
+      version: 1,
+      sessions: [{ ...session, pinnedAt: 10 }],
+    })
+    // Drops orphan pinScope without pinnedAt, unknown values, scratch sessions, and non-user origins.
+    expect(parseSessionsFile({ sessions: [{ ...session, pinScope: 'project' }] })).toEqual({
+      version: 1,
+      sessions: [session],
+    })
+    expect(
+      parseSessionsFile({ sessions: [{ ...session, pinnedAt: 10, pinScope: 'bogus' }] }),
+    ).toEqual({
+      version: 1,
+      sessions: [{ ...session, pinnedAt: 10 }],
+    })
+    expect(
+      parseSessionsFile({
+        sessions: [{ ...session, scratch: true, pinnedAt: 10, pinScope: 'project' }],
+      }),
+    ).toEqual({
+      version: 1,
+      sessions: [{ ...session, scratch: true, pinnedAt: 10 }],
+    })
+    expect(
+      parseSessionsFile({
+        sessions: [{ ...session, origin: 'routine', pinnedAt: 10, pinScope: 'project' }],
+      }),
+    ).toEqual({
+      version: 1,
+      sessions: [{ ...session, origin: 'routine', pinnedAt: 10 }],
     })
   })
 

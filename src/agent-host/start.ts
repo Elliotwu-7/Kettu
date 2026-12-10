@@ -77,6 +77,7 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       accountId: message.accountId ?? null,
       canResolveSystemProxy: message.canResolveSystemProxy === true,
       hasMainBrowser: message.hasMainBrowser === true,
+      isDesktopApp: message.isDesktopApp === true,
       send,
       onCreated: (created) => {
         createdHost = created
@@ -269,6 +270,36 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           )
         }
         break
+      case 'file-access-probe-result':
+        if (Number.isSafeInteger(message.callId)) {
+          withCreatedHost((h) => h.fileAccessProbeResult(message.callId, message.status))
+        }
+        break
+      case 'file-access-pick-copy-result':
+        if (Number.isSafeInteger(message.callId)) {
+          withCreatedHost((h) =>
+            h.fileAccessPickCopyResult(message.callId, {
+              ...(message.copied ? { copied: message.copied } : {}),
+              ...(message.cancelled ? { cancelled: message.cancelled } : {}),
+              ...(message.error ? { error: message.error } : {}),
+            }),
+          )
+        }
+        break
+      case 'file-access-copy-protected-result':
+        if (Number.isSafeInteger(message.callId)) {
+          withCreatedHost((h) =>
+            h.fileAccessCopyProtectedResult(message.callId, message.copiedPath, message.error),
+          )
+        }
+        break
+      case 'file-access-reopen-result':
+        if (Number.isSafeInteger(message.callId)) {
+          withCreatedHost((h) =>
+            h.fileAccessReopenResult(message.callId, message.ok, message.error),
+          )
+        }
+        break
       case 'proxy-result':
         if (
           Number.isSafeInteger(message.callId) &&
@@ -291,6 +322,19 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       case 'host:sync-snapshot-request':
         if (Number.isSafeInteger(message.requestId)) {
           withHost((h) => void h.readConfigSyncSnapshot(message.requestId))
+        }
+        break
+      case 'host:storage-rebuild-search-request':
+        if (Number.isSafeInteger(message.requestId)) {
+          const dispatched = withHost((h) => void h.rebuildSearchIndex(message.requestId))
+          if (!dispatched) {
+            send({
+              type: 'host:storage-rebuild-search',
+              requestId: message.requestId,
+              ok: false,
+              error: 'Agent host is not ready',
+            })
+          }
         }
         break
       case 'host:sync-apply-request':

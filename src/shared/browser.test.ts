@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import enBrowser from './locales/en/browser.json'
 import zhBrowser from './locales/zh-CN/browser.json'
+import enSettings from './locales/en/settings.json'
+import zhSettings from './locales/zh-CN/settings.json'
 import {
   BROWSER_EXTENSION_DOCS_URL,
   BROWSER_EXTENSION_DOCS_URL_ZH,
@@ -11,12 +13,14 @@ import {
   canonicalBrowserUrl,
   canonicalExternalBrowserName,
   desktopViewportFor,
+  DRAFT_BROWSER_PREFIX,
   extensionInstanceMatchesBrowser,
   filterRemainingInstalledBrowsers,
   fitPageViewport,
   fitViewport,
   inferExternalBrowserIdFromName,
   isAgentOwnedBrowserTab,
+  isDraftBrowserSession,
   isFixedFrameViewport,
   isGenericChromeBrowserName,
   isUsableBrowserFrame,
@@ -26,6 +30,7 @@ import {
   PAGE_SIZES,
   pageSizeOf,
   parseSessionBrowserTabs,
+  reconcileDraftBrowserSessions,
   resolveExtensionBrowserIdentity,
   sameBrowserUrl,
   samePageSize,
@@ -655,5 +660,62 @@ describe('isAgentOwnedBrowserTab 与页面尺寸禁用态文案 (#4708)', () => 
     expect(placeholdersOf(enBrowser.viewport.disabledAgent)).toEqual(['agent'])
     expect(placeholdersOf(zhBrowser.viewport.disabledAgent)).toEqual(['agent'])
     expect(Object.keys(zhBrowser.viewport).sort()).toEqual(Object.keys(enBrowser.viewport).sort())
+  })
+
+  it('settings.json 的浏览器独立代理与高级代理联动文案在 en 与 zh-CN 中完整对齐 (#4579)', () => {
+    expect(Object.keys(zhSettings.browser.proxy).sort()).toEqual(
+      Object.keys(enSettings.browser.proxy).sort(),
+    )
+    expect(Object.keys(zhSettings.advanced.proxy).sort()).toEqual(
+      Object.keys(enSettings.advanced.proxy).sort(),
+    )
+    expect(Object.keys(zhSettings.advanced.proxy.applyToBrowser).sort()).toEqual(
+      Object.keys(enSettings.advanced.proxy.applyToBrowser).sort(),
+    )
+    for (const locale of [enSettings, zhSettings]) {
+      expect(locale.browser.groups.network.trim().length).toBeGreaterThan(0)
+      expect(locale.browser.proxy.catalogDescription).toContain('follow')
+      expect(locale.browser.proxy.catalogDescription).toContain('direct')
+      expect(locale.browser.proxy.followGlobalCustomNote).toContain('{{url}}')
+      expect(locale.browser.proxy.followGlobalCustomNote).toContain('<link>')
+      expect(locale.browser.proxy.followSystemNote).toContain('<link>')
+      expect(locale.advanced.proxy.applyToBrowser.description).toContain('<link>')
+      expect(locale.advanced.proxy.applyToBrowser.overriddenDirect).toContain('<link>')
+      expect(locale.advanced.proxy.applyToBrowser.overriddenCustom).toContain('{{url}}')
+      expect(locale.advanced.proxy.applyToBrowser.overriddenCustom).toContain('<link>')
+      expect(locale.advanced.proxy.browserFollowNote).toContain('<link>')
+      expect(locale.advanced.proxy.browserOverriddenDirectNote).toContain('<link>')
+      expect(locale.advanced.proxy.browserOverriddenCustomNote).toContain('{{url}}')
+      expect(locale.advanced.proxy.browserOverriddenCustomNote).toContain('<link>')
+      expect(locale.agentSettings.warning.browserProxy.trim().length).toBeGreaterThan(0)
+    }
+  })
+
+  it('identifies draft browser context keys and reconciles active vs stale drafts (#4907)', () => {
+    const draftA = `${DRAFT_BROWSER_PREFIX}/Users/dev/project-a`
+    const draftB = `${DRAFT_BROWSER_PREFIX}/Users/dev/project-b`
+    const remoteDraft = `${DRAFT_BROWSER_PREFIX}kettu-host:0123456789abcdef0123456789abcdef:/srv/app`
+
+    expect(isDraftBrowserSession(draftA)).toBe(true)
+    expect(isDraftBrowserSession(remoteDraft)).toBe(true)
+    expect(isDraftBrowserSession(DRAFT_BROWSER_PREFIX)).toBe(false)
+    expect(isDraftBrowserSession('')).toBe(false)
+    expect(isDraftBrowserSession('s_01abc')).toBe(false)
+    expect(isDraftBrowserSession('task:t1')).toBe(false)
+    expect(isDraftBrowserSession('bot:b1')).toBe(false)
+
+    // Leaving project-a while project-b remains active marks only project-a as stale.
+    expect(
+      reconcileDraftBrowserSessions([draftA, draftB, 's_persisted'], [draftB, draftB, 'ignored']),
+    ).toEqual({
+      active: [draftB],
+      stale: [draftA],
+    })
+
+    // Leaving all draft screens marks every tracked draft as stale so resources are reclaimed.
+    expect(reconcileDraftBrowserSessions([draftB, draftA], [])).toEqual({
+      active: [],
+      stale: [draftA, draftB],
+    })
   })
 })

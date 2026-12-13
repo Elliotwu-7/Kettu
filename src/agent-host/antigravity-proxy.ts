@@ -522,6 +522,43 @@ export function parseSubscriptionContent(raw: string): ParsedSubscription {
   return { nodes, rawYamlProxies }
 }
 
+/**
+ * Detects the active physical egress interface on macOS (e.g. `en0`) so the dedicated
+ * Antigravity Mihomo sidecar bypasses system-wide TUN proxies (such as Clash Verge TUN)
+ * and avoids proxy-in-proxy loops / TLS EOF drops.
+ */
+export async function detectMacPhysicalEgressInterface(
+  platform: Platform,
+): Promise<string | undefined> {
+  if (platform !== 'darwin') return undefined
+  const isPhysicalEn = (iface: string) => /^en\d+$/.test(iface)
+  try {
+    const { stdout } = await execFileAsync('/sbin/route', ['-n', 'get', 'default'], {
+      timeout: 2_000,
+    })
+    const m = /^\s*interface:\s*(\S+)/m.exec(stdout)
+    if (m?.[1] && isPhysicalEn(m[1])) return m[1]
+  } catch {
+    // Fall back to active non-link-local IPv4 en* interface scan below
+  }
+
+  const ifaces = os.networkInterfaces()
+  const candidates = Object.entries(ifaces)
+    .filter(([name, addrs]) => {
+      if (!isPhysicalEn(name) || !addrs) return false
+      return addrs.some(
+        (a) =>
+          (a.family === 'IPv4' || String(a.family) === '4') &&
+          !a.internal &&
+          !a.address.startsWith('169.254.'),
+      )
+    })
+    .map(([name]) => name)
+    .sort((a, b) => Number(a.slice(2)) - Number(b.slice(2)))
+
+  return candidates[0]
+}
+
 /** Generates a minimal, non-TUN, loopback-only Mihomo YAML config exclusively for Antigravity. */
 export function buildMihomoRuntimeYaml(params: {
   mixedPort: number
@@ -529,6 +566,7 @@ export function buildMihomoRuntimeYaml(params: {
   nodes: readonly AntigravityProxyNode[]
   rawYamlProxies: readonly string[]
   selectedNode: string | null
+  interfaceName?: string | null
 }): string {
   const orderedNames = params.nodes.map((n) => n.name)
   const preferred =
@@ -536,6 +574,7 @@ export function buildMihomoRuntimeYaml(params: {
       ? [params.selectedNode, ...orderedNames.filter((n) => n !== params.selectedNode)]
       : orderedNames
 
+  const iface = params.interfaceName?.trim()
   return [
     `mixed-port: ${params.mixedPort}`,
     'bind-address: 127.0.0.1',
@@ -543,6 +582,7 @@ export function buildMihomoRuntimeYaml(params: {
     'mode: global',
     'log-level: warning',
     'ipv6: false',
+    ...(iface ? [`interface-name: ${yamlScalar(iface)}`] : []),
     `external-controller: 127.0.0.1:${params.controllerPort}`,
     'proxies:',
     ...params.rawYamlProxies,
@@ -1092,12 +1132,14 @@ export class AntigravityProxyService {
 
     const mixedPort = await pickFreePort(this.state.config.localPort)
     const ctlPort = await pickFreePort(mixedPort + 100)
+    const interfaceName = await detectMacPhysicalEgressInterface(this.deps.platform)
     const yaml = buildMihomoRuntimeYaml({
       mixedPort,
       controllerPort: ctlPort,
       nodes: this.state.nodes,
       rawYamlProxies: this.state.rawYamlProxies,
       selectedNode: this.state.config.selectedNode,
+      interfaceName,
     })
 
     await mkdir(this.dir, { recursive: true })

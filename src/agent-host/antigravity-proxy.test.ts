@@ -57,10 +57,12 @@ proxy-groups:
       nodes: parsed.nodes,
       rawYamlProxies: parsed.rawYamlProxies,
       selectedNode: 'SG-02',
+      interfaceName: 'en0',
     })
     expect(runtime).toContain('mixed-port: 17891')
     expect(runtime).toContain('bind-address: 127.0.0.1')
     expect(runtime).toContain('mode: global')
+    expect(runtime).toContain('interface-name: "en0"')
     expect(runtime).not.toContain('tun:')
     const globalIdx = runtime.indexOf('name: GLOBAL')
     const sgIdx = runtime.indexOf('"SG-02"', globalIdx)

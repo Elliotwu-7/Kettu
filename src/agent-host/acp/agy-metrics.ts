@@ -23,13 +23,7 @@ import {
   type AgyProtoGenMetadata,
 } from './agy-proto'
 import { sqliteWalStatSignature, statSqliteWithWal, withAgySqliteReadOnly } from './agy-sqlite'
-import {
-  AGY_APP_DATA_DIRS,
-  agyConversationDbFile,
-  agyGeminiDir,
-  defaultAgyAppDataDir,
-  isSafeAgyAppDataDir,
-} from './agy-store'
+import { agyConversationDbFile, DEFAULT_AGY_APP_DATA_DIR, isSafeAgyAppDataDir } from './agy-store'
 import { fromAgy } from './agy-tools'
 
 /** 仅允许合法的会话 ID 字符，避免构造 transcript 路径时发生路径穿越。 */
@@ -39,8 +33,8 @@ const PLANNER_NEEDLE = '"PLANNER_RESPONSE"'
 const CHECKPOINT_NEEDLE = '"CHECKPOINT"'
 /** 倒序扫描 transcript.jsonl 尾部的最大字节数（1 MiB，足以覆盖单步大工具输出后的响应）。 */
 const TAIL_BYTES = 1 << 20
-/** agy 写盘与发 ACP usage_update 可能存在极短异步差，按此间隔最多重试读取三次。 */
-const DEFAULT_RETRIES_MS = [80, 160, 320] as const
+/** agy 写盘与发 ACP usage_update 可能存在极短异步差，按此间隔最多重试读取两次。 */
+const DEFAULT_RETRIES_MS = [80, 160] as const
 
 /** transcript.jsonl 与本地轨迹库单步解析出的用量及耗时数据。 */
 export interface AgyStepUsage {
@@ -110,12 +104,13 @@ interface SessionState {
 export function agyTranscriptFile(
   sessionId: string,
   home = os.homedir(),
-  appDataDir?: string,
+  appDataDir = DEFAULT_AGY_APP_DATA_DIR,
 ): string | null {
   if (!SESSION_ID.test(sessionId)) return null
-  const dir = isSafeAgyAppDataDir(appDataDir) ? appDataDir : defaultAgyAppDataDir(home)
+  const dir = isSafeAgyAppDataDir(appDataDir) ? appDataDir : DEFAULT_AGY_APP_DATA_DIR
   return path.join(
-    agyGeminiDir(home),
+    home,
+    '.gemini',
     dir,
     'brain',
     sessionId,
@@ -129,12 +124,13 @@ export function agyTranscriptFile(
 export function agyFullTranscriptFile(
   sessionId: string,
   home = os.homedir(),
-  appDataDir?: string,
+  appDataDir = DEFAULT_AGY_APP_DATA_DIR,
 ): string | null {
   if (!SESSION_ID.test(sessionId)) return null
-  const dir = isSafeAgyAppDataDir(appDataDir) ? appDataDir : defaultAgyAppDataDir(home)
+  const dir = isSafeAgyAppDataDir(appDataDir) ? appDataDir : DEFAULT_AGY_APP_DATA_DIR
   return path.join(
-    agyGeminiDir(home),
+    home,
+    '.gemini',
     dir,
     'brain',
     sessionId,
@@ -388,7 +384,7 @@ export async function readAgyDbStepSupplement(
   sessionId: string,
   stepIndex: number,
   home = os.homedir(),
-  appDataDir?: string,
+  appDataDir = DEFAULT_AGY_APP_DATA_DIR,
 ): Promise<AgyDbStepSupplement | null> {
   const dbFile = agyConversationDbFile(sessionId, home, appDataDir)
   if (!dbFile) return null
@@ -447,28 +443,18 @@ export async function readAgyDbStepSupplement(
   }
 }
 
-/** Default agy step reader pointing at `<geminiDir>/<appDataDir>/brain/<sessionId>/...`. */
+/** Default agy step reader pointing at `<home>/.gemini/<appDataDir>/brain/<sessionId>/...`. */
 export function agyStepReader(
   home = os.homedir(),
   appDataDirOf?: (sessionId: string) => string | undefined,
 ): AgyStepReader {
   return async (sessionId) => {
-    const primary = appDataDirOf?.(sessionId) ?? defaultAgyAppDataDir(home)
-    const candidates = [primary, ...AGY_APP_DATA_DIRS.filter((d) => d !== primary)]
-    let step: AgyStepUsage | null = null
-    let matchedDir = primary
-    for (const dir of candidates) {
-      const file = agyTranscriptFile(sessionId, home, dir)
-      if (!file) continue
-      const found = await readLatestAgyStep(file).catch(() => null)
-      if (found) {
-        step = found
-        matchedDir = dir
-        break
-      }
-    }
+    const appDataDir = appDataDirOf?.(sessionId) ?? DEFAULT_AGY_APP_DATA_DIR
+    const file = agyTranscriptFile(sessionId, home, appDataDir)
+    if (!file) return null
+    const step = await readLatestAgyStep(file).catch(() => null)
     if (!step) return null
-    const sup = await readAgyDbStepSupplement(sessionId, step.stepIndex, home, matchedDir).catch(
+    const sup = await readAgyDbStepSupplement(sessionId, step.stepIndex, home, appDataDir).catch(
       () => null,
     )
     if (!sup) return step

@@ -26,7 +26,6 @@ import {
 } from '../../acp/agy-sqlite'
 import {
   AGY_APP_DATA_DIRS,
-  agyGeminiDir,
   DEFAULT_AGY_APP_DATA_DIR,
   IDE_AGY_APP_DATA_DIR,
   isSafeAgyAppDataDir,
@@ -94,7 +93,7 @@ function pathModule(platform: Platform): path.PlatformPath {
 function geminiBaseDir(env: ScanContext['env'], home: string, platform: Platform): string {
   const custom = env.ANTIGRAVITY_GEMINI_DIR?.trim()
   if (custom) return custom
-  return agyGeminiDir(home, platform)
+  return pathModule(platform).join(home, '.gemini')
 }
 
 function extraGeminiBaseDirs(env: ScanContext['env'], platform: Platform): GeminiBaseEntry[] {

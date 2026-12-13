@@ -2,7 +2,7 @@
 // sign-in state and the AgentStatus every port sees. A harness's detection, installs and updates
 // are shared by its agents: its default agent and those added with folders of their own.
 
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type {
@@ -100,7 +100,7 @@ import {
   readAntigravityUsage,
 } from './antigravity-usage'
 import { savedGoogleSignIn } from './antigravity-sign-in'
-import { ensureFreshAntigravityToken, resolveAntigravityLaunchLayout } from './antigravity-accounts'
+import { ensureFreshAntigravityToken } from './antigravity-accounts'
 import { AntigravityLoginManager } from './antigravity-login'
 import {
   AGY_FILE_TOKEN_ENV,
@@ -2209,13 +2209,7 @@ export class AgentManager {
         if (keyVar && this.deps.envKeyIsSet?.(slot.id, keyVar) === true) {
           keep.add(keyVar)
         }
-        const sanitized = sanitizeAgyIsolatedEnv(withAdded, this.deps.platform, keep)
-        const home = this.ownHome(slot)
-        if (home) {
-          const layout = resolveAntigravityLaunchLayout(home, this.deps.platform)
-          return { ...sanitized, GEMINI_HOME: layout.geminiDir }
-        }
-        return sanitized
+        return sanitizeAgyIsolatedEnv(withAdded, this.deps.platform, keep)
       }
       return stripAgyFileTokenEnv(launchEnv, this.deps.platform)
     }
@@ -2255,8 +2249,7 @@ export class AgentManager {
         )
       }
       const p = this.deps.platform === 'win32' ? path.win32 : path.posix
-      const layout = resolveAntigravityLaunchLayout(slot.added.configDir, this.deps.platform)
-      await mkdir(p.join(layout.geminiDir, layout.appDataDir ?? 'antigravity-cli'), {
+      await mkdir(p.join(slot.added.configDir, '.gemini', 'antigravity-cli'), {
         recursive: true,
         mode: 0o700,
       })
@@ -6688,24 +6681,7 @@ export class AgentManager {
       args.push(arg)
     }
     const baseEnv = { ...this.startEnv(slot), ...command.env }
-    let shimHome: string | null = null
-    let effectiveHome = ownHome
-    if (ownHome) {
-      const layout = resolveAntigravityLaunchLayout(ownHome, this.deps.platform)
-      // `agy -p "/usage"` reads `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and does
-      // not accept `--gemini-dir`; for T3 flat folders (`layout.geminiDir === ownHome`), point a
-      // disposable `$HOME/.gemini` symlink at `ownHome` so `/usage` reads the isolated token.
-      if (layout.geminiDir === ownHome) {
-        shimHome = await mkdtemp(path.join(os.tmpdir(), 'kettu-agy-usage-'))
-        await symlink(
-          ownHome,
-          path.join(shimHome, '.gemini'),
-          this.deps.platform === 'win32' ? 'junction' : 'dir',
-        )
-        effectiveHome = shimHome
-      }
-    }
-    const env = effectiveHome ? withHome(baseEnv, effectiveHome, this.deps.platform) : baseEnv
+    const env = ownHome ? withHome(baseEnv, ownHome, this.deps.platform) : baseEnv
     await mkdir(this.deps.reportsDir, { recursive: true })
     // 在拉起 `agy usage --json` 前再次复核默认账号是否刚进入忙碌状态，防止等待预检期间发生并发冲突。
     if (!force && this.antigravityUsageBusy(slot)) {
@@ -6732,10 +6708,6 @@ export class AgentManager {
       )
     } catch (error) {
       throw await this.antigravityLimitsError(slot, error, { force, ownHome })
-    } finally {
-      if (shimHome) {
-        await rm(shimHome, { recursive: true, force: true }).catch(() => {})
-      }
     }
     // `agy -p "/usage"` authenticates with the active keyring/file token and writes the observed
     // email into a fresh CLI log; sync identity before merging limits so an external account switch
@@ -7083,19 +7055,7 @@ export class AgentManager {
     if (slot.def.id !== 'antigravity') return { method: null, accountSwitched: false }
     const epoch = slot.agyStateEpoch
     const { ownHome, home } = this.antigravityHome(slot)
-    const authStatePath = ownHome
-      ? (() => {
-          const p = this.deps.platform === 'win32' ? path.win32 : path.posix
-          const layout = resolveAntigravityLaunchLayout(ownHome, this.deps.platform)
-          return p.join(
-            layout.geminiDir,
-            layout.appDataDir ?? 'antigravity-cli',
-            'cache',
-            'acp-auth-state.json',
-          )
-        })()
-      : antigravityAuthStateFile(home)
-    const text = await readFile(authStatePath, 'utf8').catch(() => '')
+    const text = await readFile(antigravityAuthStateFile(home), 'utf8').catch(() => '')
     if (slot.agyStateEpoch !== epoch) return { method: slot.signInMethod, accountSwitched: false }
     slot.signInFile = antigravitySignInMethod(text)
     let method = this.decideSignIn(slot)
@@ -9884,10 +9844,9 @@ export class AgentManager {
     if (ownHome && slot.added?.sharedConfig) {
       await ensureSharedAgyConfig(ownHome, { platform: this.deps.platform })
     }
+    const p = this.deps.platform === 'win32' ? path.win32 : path.posix
     const program = this.binaryProgram(slot)
-    const geminiDir = ownHome
-      ? resolveAntigravityLaunchLayout(ownHome, this.deps.platform).geminiDir
-      : null
+    const geminiDir = ownHome ? p.join(ownHome, '.gemini') : null
     return await this.agyLogin.start({
       agentId,
       program,
@@ -9916,8 +9875,7 @@ export class AgentManager {
     }
     if (ownHome) {
       const p = this.deps.platform === 'win32' ? path.win32 : path.posix
-      const layout = resolveAntigravityLaunchLayout(ownHome, this.deps.platform)
-      await rm(p.join(layout.geminiDir, layout.appDataDir ?? 'antigravity-cli', 'cache', 'acp-auth-state.json'), {
+      await rm(p.join(ownHome, '.gemini', 'antigravity-cli', 'cache', 'acp-auth-state.json'), {
         force: true,
       }).catch(() => {})
     }
@@ -10028,12 +9986,6 @@ export class AgentManager {
     const home = this.ownHome(slot)
     const flag = slot.def.configFlag
     if (!home || !flag) return []
-    if (slot.def.id === 'antigravity') {
-      const layout = resolveAntigravityLaunchLayout(home, this.deps.platform)
-      return layout.appDataDir
-        ? [flag.flag, layout.geminiDir, '--app-data-dir', layout.appDataDir]
-        : [flag.flag, layout.geminiDir]
-    }
     const paths = this.deps.platform === 'win32' ? path.win32 : path.posix
     return [flag.flag, paths.join(home, flag.under)]
   }
@@ -10845,14 +10797,13 @@ export class AgentManager {
     const isolation: AgyIsolationInfo | undefined =
       slot.def.id === 'antigravity'
         ? (() => {
+            const p = platform === 'win32' ? path.win32 : path.posix
             const loginLine: CommandLine = {
               command: display.command,
               args: [
                 'acp',
                 '--login',
-                ...(agyOwnHome
-                  ? ['--gemini-dir', resolveAntigravityLaunchLayout(agyOwnHome, platform).geminiDir]
-                  : []),
+                ...(agyOwnHome ? ['--gemini-dir', p.join(agyOwnHome, '.gemini')] : []),
               ],
               ...(agyOwnHome ? { env: { [AGY_FILE_TOKEN_ENV]: '1' } } : {}),
             }

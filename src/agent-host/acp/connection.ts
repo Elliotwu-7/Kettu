@@ -252,7 +252,7 @@ import {
 } from './agy-subagents'
 import {
   AGY_APP_DATA_DIR_FLAG,
-  defaultAgyAppDataDir,
+  DEFAULT_AGY_APP_DATA_DIR,
   isSafeAgyAppDataDir,
   listAgySessionsAcrossStores,
   offersSessionArg,
@@ -1459,7 +1459,7 @@ export class AcpConnection implements AgentConnection {
           (this.hooks.agyAppDataDir
             ? await this.hooks.agyAppDataDir(sessionId)
             : await resolveAgyAppDataDir(sessionId, hooks.home)) ??
-          defaultAgyAppDataDir(hooks.home)
+          DEFAULT_AGY_APP_DATA_DIR
         const snapshot = await readAgyContextSnapshot(
           sessionId,
           hooks.home,
@@ -1536,7 +1536,7 @@ export class AcpConnection implements AgentConnection {
               (this.hooks.agyAppDataDir
                 ? await this.hooks.agyAppDataDir(sessionId)
                 : await resolveAgyAppDataDir(sessionId, hooks.home)) ??
-              defaultAgyAppDataDir(hooks.home)
+              DEFAULT_AGY_APP_DATA_DIR
             const completed = await findAgyTaskCompletionFromTranscript(
               sessionId,
               task.taskId,
@@ -1603,7 +1603,7 @@ export class AcpConnection implements AgentConnection {
           (this.hooks.agyAppDataDir
             ? await this.hooks.agyAppDataDir(sessionId)
             : await resolveAgyAppDataDir(sessionId, hooks.home)) ??
-          defaultAgyAppDataDir(hooks.home)
+          DEFAULT_AGY_APP_DATA_DIR
         let logFile =
           resolveSafeAgyTaskLogFile(task.logPath, sessionId, hooks.home, appDataDir) ??
           agyTaskLogFileFromTaskId(task.taskId, sessionId, hooks.home, appDataDir)
@@ -2848,7 +2848,7 @@ export class AcpConnection implements AgentConnection {
     if (
       !this.agyAppDataDirRouting ||
       !dir ||
-      dir === defaultAgyAppDataDir(this.hooks.home) ||
+      dir === DEFAULT_AGY_APP_DATA_DIR ||
       !isSafeAgyAppDataDir(dir)
     ) {
       return undefined
@@ -3219,7 +3219,7 @@ export class AcpConnection implements AgentConnection {
       if (!this.hiddenSessions) {
         throw new SideQuestionUnsupported('Antigravity hidden sessions require agy 1.5.19 or later')
       }
-      if (agyStoreDir !== null && agyStoreDir !== defaultAgyAppDataDir(this.hooks.home)) {
+      if (agyStoreDir !== null && agyStoreDir !== DEFAULT_AGY_APP_DATA_DIR) {
         // 非默认 app_data_dir（如 IDE 导入会话）不在 `agy conversations clean` 清理范围内，
         // 交由上层退回默认目录的隐藏会话摘要副本，避免在 IDE 历史中留下痕迹。
         throw new SideQuestionUnsupported(
@@ -3405,9 +3405,8 @@ export class AcpConnection implements AgentConnection {
 
   private rememberAgyListedAppDataDirs(appDataDirs: ReadonlyMap<string, string>): void {
     const LIMIT = 1024
-    const defaultDir = defaultAgyAppDataDir(this.hooks.home)
     for (const [sessionId, dir] of appDataDirs) {
-      if (dir === defaultDir || !isSafeAgyAppDataDir(dir)) continue
+      if (dir === DEFAULT_AGY_APP_DATA_DIR || !isSafeAgyAppDataDir(dir)) continue
       this.agyListedAppDataDirs.delete(sessionId)
       this.agyListedAppDataDirs.set(sessionId, dir)
       while (this.agyListedAppDataDirs.size > LIMIT) {
@@ -3424,7 +3423,7 @@ export class AcpConnection implements AgentConnection {
     cursor: string | null,
   ): Promise<{ sessions: ListedSession[]; nextCursor: string | null }> {
     const meta =
-      appDataDir !== defaultAgyAppDataDir(this.hooks.home)
+      appDataDir !== DEFAULT_AGY_APP_DATA_DIR
         ? { [SESSION_ARGS_META]: { [AGY_APP_DATA_DIR_FLAG]: appDataDir } }
         : undefined
     // Omit `params.cwd` when `cwd === null` to request sessions across all folders.
@@ -3452,7 +3451,7 @@ export class AcpConnection implements AgentConnection {
     cursor: string | null,
   ): Promise<{ sessions: ListedSession[]; nextCursor: string | null }> {
     if (!this.agy || !this.agyAppDataDirRouting) {
-      return this.listSessionsFromStore(defaultAgyAppDataDir(this.hooks.home), cwd, cursor)
+      return this.listSessionsFromStore(DEFAULT_AGY_APP_DATA_DIR, cwd, cursor)
     }
     const merged = await listAgySessionsAcrossStores({
       cursor,
@@ -5140,7 +5139,7 @@ export class AcpConnection implements AgentConnection {
           (this.hooks.agyAppDataDir
             ? await this.hooks.agyAppDataDir(sessionId)
             : await resolveAgyAppDataDir(sessionId, this.hooks.home)) ??
-          defaultAgyAppDataDir(this.hooks.home)
+          DEFAULT_AGY_APP_DATA_DIR
         const maxIdx = await readAgyMaxGenIdx(sessionId, this.hooks.home, appDataDir)
         if (win.modelSwitchSeq !== switchToken) return
         const latestKnown =

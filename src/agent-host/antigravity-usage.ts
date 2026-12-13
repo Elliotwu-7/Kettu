@@ -15,7 +15,6 @@ import {
   isAgyExplicitAuthRejection,
   isAgyTokenRefreshFailure,
   isAgyTransientNetworkError,
-  resolveAgyTokenLayout,
   writeAgyTokenFile,
 } from './antigravity-token'
 import { AgentRequestError } from './connection'
@@ -284,8 +283,7 @@ async function readRecentAgyCliLogs(
 ): Promise<string[]> {
   if (!home) return []
   const p = platform === 'win32' ? path.win32 : path.posix
-  const { geminiRoot, appDataDir } = resolveAgyTokenLayout(home, platform)
-  const logDir = p.join(geminiRoot, appDataDir, 'log')
+  const logDir = p.join(home, '.gemini', 'antigravity-cli', 'log')
   let entries: string[]
   try {
     entries = await readdir(logDir)

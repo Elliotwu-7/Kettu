@@ -243,40 +243,6 @@ describe('antigravity probe, log parsing, auth error classification and local si
     })
   })
 
-  it('supports T3 flat isolated Antigravity folders without a .gemini subdirectory', async () => {
-    const dir = await tempFolder('kettu-agy-t3-flat-')
-    const cliDir = path.join(dir, 'antigravity-cli')
-    await mkdir(path.join(cliDir, 'log'), { recursive: true })
-    await mkdir(path.join(cliDir, 'conversations'), { recursive: true })
-    await mkdir(path.join(dir, 'config'), { recursive: true })
-    await writeFile(path.join(dir, 'config', 'settings.json'), '{}')
-    await writeFile(path.join(cliDir, 'conversations', 'c1.pb'), 'data')
-    await writeFile(
-      path.join(cliDir, 'log', 'acp-20261201-120000.log'),
-      'I1201 server_oauth.go:100 applyAuthResult: email=t3-user@example.com\n',
-    )
-    const tokenPayload = JSON.stringify({
-      token: { refresh_token: '1//flat-refresh', access_token: 'ya29.flat' },
-      id_token_email: 't3-user@example.com',
-    })
-    await writeFile(path.join(cliDir, 'antigravity-oauth-token'), tokenPayload)
-
-    // Even if an empty stray `.gemini/antigravity-cli` directory exists, still resolve the flat layout.
-    await mkdir(path.join(dir, '.gemini', 'antigravity-cli'), { recursive: true })
-    expect(antigravityTokenFile(dir)).toBe(path.join(cliDir, 'antigravity-oauth-token'))
-    expect(await probeAntigravityFolder(dir)).toEqual({
-      hasToken: true,
-      usable: true,
-      email: 't3-user@example.com',
-      hasConfig: true,
-      hasSessions: true,
-    })
-    expect(await readAgyLogIdentity(dir)).toEqual({
-      email: 't3-user@example.com',
-      usesFileStorage: null,
-    })
-  })
-
   it('picks the newest auth identity across acp and cli logs, including large logs and storage-only tails', async () => {
     const dir = await tempFolder('kettu-agy-log-order-')
     const logDir = path.join(dir, '.gemini', 'antigravity-cli', 'log')
@@ -383,38 +349,5 @@ describe('antigravity probe, log parsing, auth error classification and local si
     expect(linuxObs.email).toBe('account-b@example.com')
     expect(linuxObs.usesFileStorage).toBe(true)
     expect(linuxObs.sourceKey).toMatch(/^token:/)
-  })
-
-  it('supports T3 flat isolated Antigravity folders even when an empty .gemini dir exists', async () => {
-    const dir = await tempFolder('kettu-agy-t3-flat-')
-    const cliDir = path.join(dir, 'antigravity-cli')
-    await mkdir(path.join(cliDir, 'log'), { recursive: true })
-    await mkdir(path.join(cliDir, 'conversations'), { recursive: true })
-    await mkdir(path.join(dir, 'config'), { recursive: true })
-    await writeFile(path.join(dir, 'config', 'settings.json'), '{}')
-    await writeFile(path.join(cliDir, 'conversations', 'c1.pb'), 'data')
-    await writeFile(
-      path.join(cliDir, 'log', 'acp-20261201-120000.log'),
-      'I1201 server_oauth.go:100 applyAuthResult: email=t3-user@example.com\n',
-    )
-    await writeFile(
-      path.join(cliDir, 'antigravity-oauth-token'),
-      makeStoredTokenJson({ id_token_email: 't3-user@example.com' }),
-    )
-    // Even if an empty stray `.gemini/antigravity-cli` directory exists, still resolve the flat layout.
-    await mkdir(path.join(dir, '.gemini', 'antigravity-cli'), { recursive: true })
-
-    expect(antigravityTokenFile(dir)).toBe(path.join(cliDir, 'antigravity-oauth-token'))
-    expect(await probeAntigravityFolder(dir)).toEqual({
-      hasToken: true,
-      usable: true,
-      email: 't3-user@example.com',
-      hasConfig: true,
-      hasSessions: true,
-    })
-    expect(await readAgyLogIdentity(dir)).toEqual({
-      email: 't3-user@example.com',
-      usesFileStorage: null,
-    })
   })
 })

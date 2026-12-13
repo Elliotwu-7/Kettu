@@ -21,7 +21,7 @@ import type { SessionTarget } from '../connection'
 import { addEntry, toLf, type MapperOutput, type SubagentState } from '../session-updates'
 import { compareVersions } from '../versions'
 import { sqliteWalStatSignature, statSqliteWithWal, withAgySqliteReadOnly } from './agy-sqlite'
-import { agyGeminiDir, defaultAgyAppDataDir, isSafeAgyAppDataDir } from './agy-store'
+import { DEFAULT_AGY_APP_DATA_DIR, isSafeAgyAppDataDir } from './agy-store'
 import { expandSwarmAddNames } from './agy-swarm'
 
 export const AGY_SUBAGENTS_VERSION = '1.5.15'
@@ -111,9 +111,9 @@ function cloneChildren(rows: readonly AgyChild[]): AgyChild[] {
 }
 
 /** agy's conversation store, under the home folder (1.5.15). */
-export function agyStoreFile(home = os.homedir(), appDataDir?: string): string {
-  const dir = isSafeAgyAppDataDir(appDataDir) ? appDataDir : defaultAgyAppDataDir(home)
-  return path.join(agyGeminiDir(home), dir, 'conversation_summaries.db')
+export function agyStoreFile(home = os.homedir(), appDataDir = DEFAULT_AGY_APP_DATA_DIR): string {
+  const dir = isSafeAgyAppDataDir(appDataDir) ? appDataDir : DEFAULT_AGY_APP_DATA_DIR
+  return path.join(home, '.gemini', dir, 'conversation_summaries.db')
 }
 
 async function readChildrenFromFile(

@@ -9,7 +9,6 @@ import {
   ensureFreshAntigravityToken,
   listAntigravityAccounts,
   loadToolsAccountQuotas,
-  resolveAntigravityLaunchLayout,
   summarizeAntigravityFamilyQuota,
 } from './antigravity-accounts'
 
@@ -42,25 +41,6 @@ describe('antigravity-accounts', () => {
       geminiFlash: null,
       claude: 45,
       gpt: null,
-    })
-  })
-
-  it('resolves T3 direct antigravity-acp vs Kettu .gemini launch layouts', async () => {
-    const root = await makeTempDir()
-    const t3Home = path.join(root, 'tony')
-    await mkdir(path.join(t3Home, 'antigravity-acp'), { recursive: true })
-    expect(resolveAntigravityLaunchLayout(t3Home, 'darwin')).toEqual({
-      geminiDir: t3Home,
-      appDataDir: 'antigravity-acp',
-      isDirectAcp: true,
-    })
-
-    const kettuHome = path.join(root, 'kettu-own')
-    await mkdir(kettuHome, { recursive: true })
-    expect(resolveAntigravityLaunchLayout(kettuHome, 'darwin')).toEqual({
-      geminiDir: path.join(kettuHome, '.gemini'),
-      appDataDir: null,
-      isDirectAcp: false,
     })
   })
 
@@ -274,11 +254,5 @@ describe('antigravity-accounts', () => {
     const discovered = await discoverT3IsolatedAntigravityAccounts(home, quotas, env)
     expect(discovered).toHaveLength(1)
     expect(discovered[0]?.email).toBe('tonywin@example.com')
-
-    expect(resolveAntigravityLaunchLayout('C:\\Users\\Elliot\\kettu-agy', 'win32')).toEqual({
-      geminiDir: 'C:\\Users\\Elliot\\kettu-agy\\.gemini',
-      appDataDir: null,
-      isDirectAcp: false,
-    })
   })
 })

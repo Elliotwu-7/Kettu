@@ -1,7 +1,6 @@
 // Discovers Google Antigravity accounts across Kettu's registered agents, T3 Code's isolated
 // `~/.gemini-agy-t3/*` homes, and local per-model quota snapshots (`~/.antigravity_tools/accounts`).
 
-import { existsSync } from 'node:fs'
 import { chmod, copyFile, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -65,27 +64,6 @@ export function summarizeAntigravityFamilyQuota(
 
 export function emptyAntigravityFamilyQuota(): AntigravityFamilyQuota {
   return { gemini4: null, geminiFlash: null, claude: null, gpt: null }
-}
-
-/**
- * Resolves the `--gemini-dir` (and optional `--app-data-dir`) args for an isolated Antigravity
- * folder. T3-style folders keep `antigravity-acp` directly at `<home>/antigravity-acp`, while
- * Kettu-created folders keep data under `<home>/.gemini`.
- */
-export function resolveAntigravityLaunchLayout(
-  home: string,
-  platform: NodeJS.Platform = process.platform,
-): { geminiDir: string; appDataDir: string | null; isDirectAcp: boolean } {
-  const paths = platform === 'win32' ? path.win32 : path.posix
-  const directAcp = paths.join(home, 'antigravity-acp')
-  const directCli = paths.join(home, 'antigravity-cli')
-  if (existsSync(directAcp)) {
-    return { geminiDir: home, appDataDir: 'antigravity-acp', isDirectAcp: true }
-  }
-  if (existsSync(directCli)) {
-    return { geminiDir: home, appDataDir: null, isDirectAcp: false }
-  }
-  return { geminiDir: paths.join(home, '.gemini'), appDataDir: null, isDirectAcp: false }
 }
 
 /** Reads per-model quota snapshots from Antigravity Tools accounts JSON (macOS, Linux & Windows). */

@@ -605,7 +605,7 @@
       "keywords": "side panel sidebar close collapse last tab tabs surfaces pane"
     },
     "sidebarPages": {
-      "overview": "Home",
+      "overview": "Overview",
       "artifacts": "Artifacts",
       "routines": "Routines",
       "marketplace": "Marketplace",
@@ -637,7 +637,7 @@
         "search": "Search",
         "activity": "Activity",
         "new-session": "New session",
-        "overview": "Home",
+        "overview": "Overview",
         "all-history": "History",
         "terminal": "Terminal",
         "settings": "Settings"
@@ -5151,7 +5151,7 @@
         "description": "These {{count}} item(s) run external commands, native binaries or automated workflows on this computer. Kettu never activates them automatically—check the ones you trust.",
         "empty": "No executable configs are waiting for local approval.",
         "kindMcp": "Local MCP command",
-        "kindPlugin": "Tier 3 native plugin",
+        "kindPlugin": "Plugin",
         "kindWorkflow": "New / updated workflow",
         "source": "From {{device}}",
         "sourceWithAge": "From {{device}} · {{age}}",

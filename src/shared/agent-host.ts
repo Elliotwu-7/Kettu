@@ -133,6 +133,7 @@ import type {
   BotMoveBundle,
   BotPairingCode,
   BotPrepareFleetRepoResult,
+  BotWorkVisibility,
   BotRequest,
   BotSessionRef,
   BotSshGrantLevel,
@@ -3289,7 +3290,7 @@ export interface HostContract {
   }
   // A Bot's message into one of the user's sessions, as a turn of its own at most at the Bot's level.
   'sessions.botSend': {
-    params: { sessionId: string; text: string; from: FromSession }
+    params: { sessionId: string; text: string; from: FromSession; now?: boolean }
     result: RemoteToolDelivery
   }
   // 统一跨机调度 RPC：停止目标会话及其可选级联子代理与后台任务。
@@ -3410,6 +3411,11 @@ export interface HostContract {
   }
   // title null: back to the agent's title.
   'sessions.rename': { params: { sessionId: string; title: string | null }; result: void }
+  // Toggles a Bot work session between Bot-private and Project-visible collaborative state in place.
+  'sessions.setBotWorkVisibility': {
+    params: { sessionId: string; visibility: BotWorkVisibility }
+    result: void
+  }
   // Regenerates the session's title with the configured lightweight model from its conversation
   // context in `language` (or the host's UI language when omitted), overriding any previous title.
   'sessions.regenerateTitle': {
@@ -4638,6 +4644,7 @@ export const HOST_METHODS = [
   'sessions.mcpServers',
   'sessions.mcpServer',
   'sessions.rename',
+  'sessions.setBotWorkVisibility',
   'sessions.regenerateTitle',
   'sessions.close',
   'sessions.pin',

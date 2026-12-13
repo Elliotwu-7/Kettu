@@ -12,6 +12,7 @@ import {
   isKettuDividerEvent,
   isLatestLimitContinueNotice,
   isThreadEntry,
+  isToolAutoReview,
   isToolContent,
   lastVisibleEntry,
   latestErrorNotice,
@@ -20,9 +21,13 @@ import {
   parseFromKettuEvent,
   parseFromSession,
   parseLegacyBotWorkReport,
+  PENDING_INTER_SESSION_SUMMARY_CHARS,
   prependEntries,
   retryableTurn,
+  samePendingInterSessionTasks,
   sessionReportFrom,
+  summarizePendingInterSessionContent,
+  toPendingInterSessionTasks,
   trailingRetryableNotice,
   trailingSameErrorNotice,
   stripLegacyBotContext,
@@ -1427,7 +1432,10 @@ describe('entryMessageId', () => {
   it("gives the agent's message id of a message entry", () => {
     expect(entryMessageId('m:msg_1')).toBe('msg_1')
     expect(entryMessageId('m:msg_1#agent')).toBe('msg_1')
+    expect(entryMessageId('m:msg_1#agent#2')).toBe('msg_1')
     expect(entryMessageId('m:item-3#thought')).toBe('item-3')
+    expect(entryMessageId('m:item-3#thought#3')).toBe('item-3')
+    expect(entryMessageId('m:step-1#user#2')).toBe('step-1')
   })
 
   it('gives null for an entry without one', () => {
@@ -2216,5 +2224,178 @@ describe('会话估算费用兜底与同组费用聚合（turn-usage）', () => 
       missingCount: 2,
       partial: false,
     })
+  })
+})
+
+describe('isToolAutoReview & tool entry validation', () => {
+  const baseTool: ToolEntry = {
+    kind: 'tool',
+    id: 't:review',
+    title: 'Edit file',
+    toolKind: 'edit',
+    status: 'pending',
+    content: [],
+    locations: [],
+    permission: null,
+    permissionResult: null,
+  }
+
+  it('validates autoReview metadata on ToolEntry and PendingPermission', () => {
+    expect(
+      isToolAutoReview({
+        decision: 'escalated',
+        mode: 'auto',
+        trigger: { type: 'force_ask_hook', detail: 'deploy guard' },
+      }),
+    ).toBe(true)
+    expect(isToolAutoReview({ decision: 'approved' })).toBe(true)
+    expect(isToolAutoReview({ decision: 'denied' })).toBe(false)
+    expect(isToolAutoReview({ decision: 'escalated', trigger: { type: 123 } })).toBe(false)
+    expect(
+      isToolAutoReview({ decision: 'escalated', trigger: { type: 'secure_mode', detail: 42 } }),
+    ).toBe(false)
+
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        autoReview: {
+          decision: 'escalated',
+          mode: 'auto',
+          trigger: { type: 'secure_mode' },
+        },
+        permission: {
+          requestId: 'req-1',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          autoReview: {
+            decision: 'escalated',
+            mode: 'auto',
+            trigger: { type: 'force_ask_hook', detail: 'pre-tool hook' },
+          },
+        },
+      }),
+    ).toBe(true)
+
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        autoReview: { decision: 'bogus' },
+      }),
+    ).toBe(false)
+
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        permission: {
+          requestId: 'req-2',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          autoReview: { decision: 'escalated', trigger: {} },
+        },
+      }),
+    ).toBe(false)
+  })
+})
+
+describe('pendingInterSession read-only task projection (#5015)', () => {
+  it('projects incoming inter-session tasks in FIFO order and filters out reports and events', () => {
+    const longText = `${'a'.repeat(PENDING_INTER_SESSION_SUMMARY_CHARS + 20)}`
+    const tasks = toPendingInterSessionTasks(
+      [
+        {
+          id: 'r-ended',
+          content: [{ type: 'text', text: 'Child finished report' }],
+          at: 100,
+          from: {
+            sessionId: 'child-1',
+            title: 'Child 1',
+            ended: { agent: 'Codex', stopReason: 'end_turn' },
+          },
+        },
+        {
+          id: 't-1',
+          content: [
+            {
+              type: 'text',
+              text: '<kettu-bot-context>secret</kettu-bot-context>\n  Run   auth   tests \n now ',
+            },
+          ],
+          at: 200,
+          from: { sessionId: 'main-1', title: 'Main Session', hostName: 'Mac Studio' },
+        },
+        {
+          id: 'r-event',
+          content: [{ type: 'text', text: 'Internal resume marker' }],
+          at: 250,
+          from: { sessionId: '', title: '', event: { kind: 'retried' } },
+        },
+        {
+          id: 't-2',
+          content: [{ type: 'text', text: longText }],
+          at: 300,
+          from: { sessionId: 'main-2', title: '' },
+        },
+        {
+          id: 't-3',
+          content: [
+            { type: 'ref', ref: { kind: 'link', uri: 'https://example.com/spec', name: 'Spec' } },
+          ],
+          at: 400,
+          from: {
+            sessionId: 'bot-main',
+            title: 'Bot Main',
+            bot: { id: 'b1', name: 'OpsBot', level: 'write' },
+          },
+        },
+      ],
+      (id) => (id === 'main-2' ? 'Resolved Parent Title' : null),
+    )
+
+    expect(tasks).toHaveLength(3)
+    expect(tasks[0]).toEqual({
+      id: 't-1',
+      order: 1,
+      summary: 'Run auth tests now',
+      enqueuedAt: 200,
+      sourceLabel: 'Main Session',
+      sourceSessionId: 'main-1',
+      sourceHostName: 'Mac Studio',
+    })
+    expect(tasks[1]!.id).toBe('t-2')
+    expect(tasks[1]!.order).toBe(2)
+    expect(tasks[1]!.sourceLabel).toBe('Resolved Parent Title')
+    expect(tasks[1]!.sourceSessionId).toBe('main-2')
+    expect(Array.from(tasks[1]!.summary)).toHaveLength(PENDING_INTER_SESSION_SUMMARY_CHARS)
+    expect(tasks[1]!.summary.endsWith('\u2026')).toBe(true)
+    expect(tasks[2]).toEqual({
+      id: 't-3',
+      order: 3,
+      summary: 'Spec',
+      enqueuedAt: 400,
+      sourceLabel: 'OpsBot',
+      sourceSessionId: 'bot-main',
+    })
+  })
+
+  it('truncates multi-byte emoji without splitting surrogate pairs and compares lists accurately', () => {
+    const emojis = '\u{1F98A}'.repeat(PENDING_INTER_SESSION_SUMMARY_CHARS + 5)
+    const summary = summarizePendingInterSessionContent([{ type: 'text', text: emojis }])
+    expect(Array.from(summary)).toHaveLength(PENDING_INTER_SESSION_SUMMARY_CHARS)
+    expect(summary.endsWith('\u2026')).toBe(true)
+
+    expect(samePendingInterSessionTasks(undefined, [])).toBe(true)
+    const a = [{ id: '1', order: 1, summary: 'Task A', enqueuedAt: 10, sourceLabel: 'Main' }]
+    const b = [{ id: '1', order: 1, summary: 'Task A', enqueuedAt: 10, sourceLabel: 'Main' }]
+    const c = [{ id: '1', order: 2, summary: 'Task A', enqueuedAt: 10, sourceLabel: 'Main' }]
+    expect(samePendingInterSessionTasks(a, b)).toBe(true)
+    expect(samePendingInterSessionTasks(a, c)).toBe(false)
+
+    const initial = threadFromSnapshot({ session, entries: [], seq: 0 })
+    const withTasks = applyPatches(initial, [
+      { op: 'session.update', changes: { pendingInterSession: a } },
+    ])
+    expect(withTasks.session.pendingInterSession).toEqual(a)
+    const cleared = applyPatches(withTasks, [
+      { op: 'session.update', changes: { pendingInterSession: [] } },
+    ])
+    expect(cleared.session.pendingInterSession).toEqual([])
   })
 })

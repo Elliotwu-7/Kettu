@@ -3,16 +3,26 @@
 
 import type { AgentId, HarnessId } from './agents'
 
-export type ProviderProtocol = 'anthropic' | 'chat' | 'responses'
+export type ProviderProtocol = 'anthropic' | 'chat' | 'responses' | 'gemini'
 
-export const PROVIDER_PROTOCOLS: readonly ProviderProtocol[] = ['anthropic', 'chat', 'responses']
+export const PROVIDER_PROTOCOLS: readonly ProviderProtocol[] = [
+  'anthropic',
+  'chat',
+  'responses',
+  'gemini',
+]
 
-/** Base URL per protocol (up to the API version segment, e.g. `/v1` or `/anthropic`). */
+/**
+ * Base URL per protocol (up to the API version segment, e.g. `/v1`, `/anthropic` or `/v1beta`).
+ * Gemini endpoints always take the key in `x-goog-api-key`; `authKind` applies to the others.
+ */
 export type ProviderEndpoints = Partial<Record<ProviderProtocol, string>>
 
 export type ProviderAuthKind = 'bearer' | 'x-api-key' | 'none'
 
-export type ProviderPresetCategory = 'official' | 'coding_plan' | 'aggregator'
+export type ProviderPresetCategory = 'partner' | 'official' | 'coding_plan' | 'aggregator' | 'local'
+
+export type ProviderCatalogGroup = 'partner' | 'common' | 'coding_plan' | 'more' | 'local'
 
 export type ProviderKind = 'preset' | 'custom' | 'local' | 'plugin'
 
@@ -65,6 +75,8 @@ export interface ProviderModel {
   /** Highlighted during preset setup. */
   recommended?: boolean
   source: ProviderModelSource
+  /** Flagged when a `/v1/models` sync newly discovered this model. */
+  isNew?: boolean
   /** Flagged when a `/v1/models` sync no longer sees this model upstream. */
   missingUpstream?: boolean
   /** Preserves user edits when following preset manifest updates. */
@@ -105,11 +117,37 @@ export interface ProviderBalanceSpec {
 export type ProviderConnectionState =
   'unknown' | 'connected' | 'unreachable' | 'auth_error' | 'error'
 
+export type ProviderErrorKind =
+  | 'auth_invalid'
+  | 'auth_forbidden'
+  | 'insufficient_balance'
+  | 'rate_limited'
+  | 'invalid_address'
+  | 'timeout'
+  | 'not_running'
+  | 'error'
+
+export type ProviderProtocolProbeStatus = 'ok' | 'error' | 'skipped' | 'unsupported'
+
+export interface ProviderProtocolTestResult {
+  protocol: ProviderProtocol
+  status: ProviderProtocolProbeStatus
+  /** Resolved endpoint URL for this protocol, or null when unsupported. */
+  url: string | null
+  latencyMs: number | null
+  httpStatus?: number | null
+  error?: string | null
+  errorKind?: ProviderErrorKind | null
+}
+
 export interface ProviderStatus {
   state: ProviderConnectionState
   checkedAt: number | null
   latencyMs: number | null
   error: string | null
+  errorKind?: ProviderErrorKind | null
+  httpStatus?: number | null
+  protocols?: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>>
 }
 
 export interface ProviderBudget {
@@ -132,12 +170,30 @@ export interface ProviderPresetModel {
 export interface ProviderPreset {
   id: string
   name: string
+  /** Optional localized display name (for example Simplified Chinese). */
+  zhName?: string
   icon: string
   category: ProviderPresetCategory
+  /** Display section in the add-provider catalog. */
+  catalogGroup?: ProviderCatalogGroup
+  /** Short one-line description (shown on partner cards or catalog hints). */
+  description?: string
+  zhDescription?: string
   currency?: string
   /** Console or API key creation page hint for onboarding. */
   keyUrl?: string
+  /** Friendly console name for "Create at <consoleName>" links. */
+  consoleName?: string
+  zhConsoleName?: string
+  /** Billing or balance dashboard URL when the provider has no balance API. */
+  dashboardUrl?: string
+  /** True when the provider does not offer a programmatic balance endpoint. */
+  noBalanceApi?: boolean
   isCodingPlan?: boolean
+  /** Searchable model families / keywords served by this provider. */
+  modelKeywords?: readonly string[]
+  /** Approximate counts by model keyword (for catalog model-search results). */
+  servedModelCounts?: Record<string, number>
   endpoints: ProviderEndpoints
   authKind: ProviderAuthKind
   headers?: Record<string, string>
@@ -220,10 +276,15 @@ export type ProviderProbeMode = 'models' | 'minimal_request'
 export interface ProviderTestInput {
   /** Test an already configured provider (using its stored key unless `apiKey` overrides it). */
   providerId?: string
+  /** Optional preset id so balance lookup works before saving. */
+  presetId?: string | null
+  /** Single base address for automatic 3-protocol detection (custom providers). */
+  baseUrl?: string
   endpoints?: ProviderEndpoints
   authKind?: ProviderAuthKind
   headers?: Record<string, string>
   apiKey?: string | null
+  balanceSpec?: ProviderBalanceSpec | null
   /** Optional model id for `minimal_request` probes. */
   modelId?: string
   probeMode?: ProviderProbeMode
@@ -249,6 +310,10 @@ export interface ProviderTestResult {
   models: readonly ProviderDiscoveredModel[]
   message: string | null
   httpStatus?: number | null
+  errorKind?: ProviderErrorKind | null
+  protocols?: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>>
+  detectedEndpoints?: ProviderEndpoints
+  balance?: ProviderBalance | null
 }
 
 export interface ProviderSyncModelsResult {
@@ -356,7 +421,7 @@ export const PROVIDER_MAX_HEADER_VALUE_CHARS = 4096
 export const PROVIDER_MIN_MASKED_KEY_LEN = 8
 
 export function isProviderProtocol(value: unknown): value is ProviderProtocol {
-  return value === 'anthropic' || value === 'chat' || value === 'responses'
+  return value === 'anthropic' || value === 'chat' || value === 'responses' || value === 'gemini'
 }
 
 export function isProviderAuthKind(value: unknown): value is ProviderAuthKind {
@@ -406,6 +471,16 @@ export function isLocalEndpoints(endpoints: ProviderEndpoints): boolean {
   return urls.length > 0 && urls.every(isLoopbackUrl)
 }
 
+/**
+ * Splits a Gemini endpoint into its base and API version segment (`v1beta`, `v1`, ...). Google's
+ * SDKs add `v1beta` to a base without one, so that is the version assumed then.
+ */
+export function splitGeminiEndpoint(url: string): { base: string; version: string } {
+  const trimmed = url.trim().replace(/\/+$/, '')
+  const match = /^(.*)\/(v\d+(?:alpha|beta)?\d*)$/i.exec(trimmed)
+  return match ? { base: match[1]!, version: match[2]! } : { base: trimmed, version: 'v1beta' }
+}
+
 /** Protocols that a provider has a non-empty endpoint for. */
 export function providerProtocols(provider: Pick<ModelProvider, 'endpoints'>): ProviderProtocol[] {
   return PROVIDER_PROTOCOLS.filter((protocol) => {
@@ -429,4 +504,125 @@ export function modelProtocols(
 export function maskKeyLast4(secret: string | null | undefined): string | null {
   if (!secret || secret.length < PROVIDER_MIN_MASKED_KEY_LEN) return null
   return secret.slice(-4)
+}
+
+function endpointPathSegments(pathname: string): string[] {
+  return pathname
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .filter(Boolean)
+}
+
+/**
+ * Returns the shared base address (origin + common path prefix) when all configured endpoints
+ * live on the same HTTP(S) host, or null if endpoints are empty, malformed, or span multiple hosts.
+ */
+export function sharedEndpointsBaseAddress(endpoints: ProviderEndpoints): string | null {
+  const entries: { proto: ProviderProtocol; url: URL; segments: string[] }[] = []
+  for (const proto of PROVIDER_PROTOCOLS) {
+    const raw = endpoints[proto]?.trim()
+    if (!raw) continue
+    try {
+      const parsed = new URL(raw)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+      entries.push({ proto, url: parsed, segments: endpointPathSegments(parsed.pathname) })
+    } catch {
+      return null
+    }
+  }
+  if (entries.length === 0) return null
+
+  const origin = entries[0].url.origin
+  if (entries.some((entry) => entry.url.origin !== origin)) return null
+
+  const common = [...entries[0].segments]
+  for (let i = 1; i < entries.length; i++) {
+    const segs = entries[i].segments
+    let len = 0
+    while (len < common.length && len < segs.length && common[len] === segs[len]) len++
+    common.length = len
+  }
+
+  if (
+    common.length > 0 &&
+    /^v\d+(?:beta\d*)?$/i.test(common[common.length - 1]) &&
+    entries.every((entry) => entry.proto === 'chat' || entry.proto === 'responses')
+  ) {
+    common.pop()
+  }
+
+  return common.length > 0 ? `${origin}/${common.join('/')}` : origin
+}
+
+/** Extracts the editable base address for a local preset (e.g. `http://127.0.0.1:11434`). */
+export function presetBaseAddress(endpoints: ProviderEndpoints): string {
+  const shared = sharedEndpointsBaseAddress(endpoints)
+  if (shared) return shared
+  for (const proto of PROVIDER_PROTOCOLS) {
+    const value = endpoints[proto]?.trim()
+    if (!value) continue
+    const clean = value.replace(/\/+$/, '')
+    if (proto === 'chat' || proto === 'responses') {
+      return clean.replace(/\/v\d+(?:beta\d*)?$/i, '')
+    }
+    return clean
+  }
+  return ''
+}
+
+/**
+ * Rewrites per-protocol endpoints when the user edits their shared base address (host/port),
+ * preserving each protocol's relative suffix (e.g. `/v1` on chat/responses, `/anthropic` or empty
+ * on anthropic). Returns empty strings for configured protocols when `rawBaseUrl` is cleared so
+ * callers don't silently fall back to preset defaults.
+ */
+export function rewritePresetEndpointsBaseUrl(
+  presetEndpoints: ProviderEndpoints,
+  rawBaseUrl: string,
+): ProviderEndpoints {
+  const trimmed = rawBaseUrl.trim()
+  if (!trimmed) {
+    const cleared: ProviderEndpoints = {}
+    for (const proto of PROVIDER_PROTOCOLS) {
+      if (presetEndpoints[proto]) cleared[proto] = ''
+    }
+    return cleared
+  }
+
+  const clean = trimmed
+    .replace(/\/+$/, '')
+    .replace(/\/v1\/(?:messages|chat\/completions|responses|models)$/i, '/v1')
+    .replace(/\/(?:messages|chat\/completions|responses|models)$/i, '')
+    .replace(/\/+$/, '')
+
+  const origBase = presetBaseAddress(presetEndpoints)
+  const origEndsWithV1 = /\/v1$/i.test(origBase)
+  const out: ProviderEndpoints = {}
+  for (const proto of PROVIDER_PROTOCOLS) {
+    const orig = presetEndpoints[proto]?.trim()
+    if (!orig) continue
+    let suffix = ''
+    if (origBase && orig.startsWith(origBase)) {
+      suffix = orig.slice(origBase.length).replace(/\/+$/, '')
+    } else {
+      try {
+        suffix = new URL(orig).pathname.replace(/\/+$/, '')
+      } catch {
+        // Keep empty suffix for malformed URLs.
+      }
+    }
+    if (!suffix) {
+      out[proto] =
+        !origEndsWithV1 && /\/v1$/i.test(clean) && clean.length > 3
+          ? clean.replace(/\/v1$/i, '')
+          : clean
+    } else if (clean.toLowerCase().endsWith(suffix.toLowerCase())) {
+      out[proto] = clean
+    } else if (!origEndsWithV1 && !/^\/v\d+/i.test(suffix) && /\/v1$/i.test(clean)) {
+      out[proto] = `${clean.replace(/\/v1$/i, '')}${suffix}`
+    } else {
+      out[proto] = `${clean}${suffix}`
+    }
+  }
+  return out
 }

@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -10,6 +12,7 @@ import {
 } from 'react'
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
+import { useShallow } from 'zustand/react/shallow'
 import { isActivelyRunning, type SessionSummary } from '@shared/agent-host'
 import { isBotWorkSession } from '@shared/bots'
 import { isWorktreeUnreadable } from '@shared/git'
@@ -18,10 +21,10 @@ import { retrySession } from '@renderer/app/actions'
 import { onAppEvent } from '@renderer/app/events'
 import { SurfaceLight } from '@renderer/components/control/surface-light'
 import { useToastFloor } from '@renderer/components/ui/toast'
-import { ProjectPathContext } from '@renderer/features/files/file-refs'
+import { ProjectPathContext, WorkspaceFoldersContext } from '@renderer/features/files/file-refs'
+import { resolveWorkspaceRoots } from '@renderer/features/files/multi-root'
 import { harnessAtFault } from '@renderer/features/agents/problem-fix'
 import { openHostSettings } from '@renderer/features/settings/host-sections'
-import { FloatingBoardRail } from '@renderer/features/board/board-pane'
 import {
   clearFloatingBoardGlideDom,
   finishFloatingBoardGlideState,
@@ -44,18 +47,21 @@ import { usePane } from '@renderer/features/split/pane-context'
 import { StepSentBack } from '@renderer/features/tasks/step-crumb'
 import { ProjectConfigSkippedBanner } from './project-config-banner'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
-import { errorMessage, host } from '@renderer/lib/host'
+import { errorMessage } from '@renderer/lib/host'
+import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMac, isWeb } from '@renderer/lib/platform'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
 import { useMissingCopy } from '@renderer/features/settings/harness-install'
 import { agentName, agentsOn, isAgentRemoved, useAgentsStore } from '@renderer/stores/agents'
-import { ensureFiles, ensureFreshFiles } from '@renderer/stores/files'
+import { openBotSwarm } from '@renderer/stores/bot-panel'
+import { ensureFiles, ensureFreshFiles, keepFilesFresh, refreshFiles } from '@renderer/stores/files'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import {
   findProjectForSession,
   isProjectArchived,
   useProjectsStore,
 } from '@renderer/stores/projects'
+import { hydrateSessionSummary } from '@renderer/stores/archived-sessions'
 import { hostOfSession, sessionArchived, useSessionsStore } from '@renderer/stores/sessions'
 import { useHostSshState } from '@renderer/stores/ssh-vault'
 import { prefersReducedMotion } from '@renderer/stores/settings'
@@ -77,6 +83,7 @@ import { markSwarmAutoRevealed, useSwarmUiStore } from '@renderer/features/swarm
 import { SwarmWorkerBar } from '@renderer/features/swarm/swarm-worker-bar'
 import { DropOverlay } from './attachments/drop-overlay'
 import { useFileDrop } from './attachments/use-file-drop'
+import { cancelTurnWithRestore } from './composer/cancel-restore'
 import { Composer } from './composer/composer'
 import { readDraft } from './composer/drafts'
 import { ExtensionStatusBar, ExtensionWidgets } from './extension-ui'
@@ -114,6 +121,10 @@ import { firstWaiting, pressWaitingCard } from './waiting-card'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import { WorktreeGoneComposer, WorktreeState } from './worktree/worktree-state'
 
+const FloatingBoardRail = lazy(() =>
+  import('@renderer/features/board/board-pane').then((m) => ({ default: m.FloatingBoardRail })),
+)
+
 /** A session: its thread, and the composer or the subagent bar under it. */
 export function SessionView({
   sessionId,
@@ -132,8 +143,27 @@ export function SessionView({
   /** The composer's place while the page holding the session takes no messages, such as a paused Bot's. */
   lockedBar?: ReactNode
 }) {
+  const pane = usePane()
   const summary = useSessionsStore((s) => s.byId[sessionId])
-  if (!summary) return null
+  const paneHostId =
+    pane?.view.kind === 'session' && pane.view.sessionId === sessionId
+      ? hostOfPath(pane.view.projectPath)
+      : undefined
+  const [hydratedKey, setHydratedKey] = useState<string | null>(null)
+  const hydrationKey = `${paneHostId ?? ''}\0${sessionId}`
+  useEffect(() => {
+    if (summary) return
+    let active = true
+    void hydrateSessionSummary(sessionId, paneHostId, { includeFamily: true }).finally(() => {
+      if (active) setHydratedKey(hydrationKey)
+    })
+    return () => {
+      active = false
+    }
+  }, [summary, sessionId, paneHostId, hydrationKey])
+  if (!summary) {
+    return hydratedKey === hydrationKey ? null : <ThreadSkeleton />
+  }
   return (
     <SessionBody
       summary={summary}
@@ -207,6 +237,13 @@ function SessionBody({
   }, [sessionId])
 
   const folder = sessionFolder(summary)
+  const workspaceFolders = useProjectsStore(
+    useShallow((s) => {
+      const roots = resolveWorkspaceRoots(folder, s.projects).map((root) => root.path)
+      return roots[0] === folder ? roots : [folder, ...roots.filter((root) => root !== folder)]
+    }),
+  )
+  const workspaceRootsKey = workspaceFolders.join('\0')
 
   const [actionError, setActionError] = useState<string | null>(null)
   const gutter = useScrollbarGutter()
@@ -217,12 +254,27 @@ function SessionBody({
     status === 'running' &&
     (session ? session.waitingBackground === true : summary.phase === 'waiting_background')
   const running = (status === 'running' && !waitingBackground) || status === 'awaiting_permission'
-  // File references in replies link to the project's files once their list is known: read when
-  // the session shows, and again after a turn that changed the files.
+  // Keep every active workspace root's file index fresh while this session is shown, even when
+  // the Files pane is closed, so newly generated reply file links resolve and expose context menus.
   useEffect(() => {
-    if (running) ensureFiles(folder)
-    else ensureFreshFiles(folder)
-  }, [folder, running])
+    const roots = workspaceRootsKey.split('\0').filter(Boolean)
+    const stops = roots.map((root) => keepFilesFresh(root))
+    return () => {
+      for (const stop of stops) stop()
+    }
+  }, [workspaceRootsKey])
+
+  const wasRunningRef = useRef(false)
+  useEffect(() => {
+    const roots = workspaceRootsKey.split('\0').filter(Boolean)
+    const turnEnded = wasRunningRef.current && !running
+    wasRunningRef.current = running
+    for (const root of roots) {
+      if (running) ensureFiles(root)
+      else if (turnEnded) refreshFiles(root)
+      else ensureFreshFiles(root)
+    }
+  }, [workspaceRootsKey, running])
   const fail = useCallback((e: unknown) => setActionError(errorMessage(e)), [])
   // Settings › Agents of the host the agent is on.
   const openAgents = (agentId: AgentId | null) => {
@@ -232,19 +284,26 @@ function SessionBody({
   const isSubagent = summary.origin === 'subagent'
   const isBotWork = isBotWorkSession(summary)
   const swarmMember = session?.subagent?.swarmMember ?? null
-  const hasOwnSwarm = !isSubagent && !isBotMain && Boolean(session?.swarm || summary.swarm)
+  const hasOwnSwarm = !isSubagent && Boolean(session?.swarm || summary.swarm)
+  const swarmActive = session?.swarm
+    ? session.swarm.status === 'active'
+    : (summary.swarm?.activeCount ?? 0) > 0
+  const botId = summary.bot?.botId ?? null
   const phone = usePhoneWindow()
-  // 主会话首次激活 Swarm 时自动将 Swarm 标签加入侧栏；若用户未手动关闭且侧栏空闲则顺畅展开。
+  // Reveal Swarm on first activation. For Bot chats, only auto-open while Swarm is active so
+  // historical completed Swarms do not cover the Bot profile column on visit.
   useEffect(() => {
     if (!hasOwnSwarm) return
+    if (isBotMain && !swarmActive) return
     const ui = useSwarmUiStore.getState()
     if (ui.autoRevealed[sessionId] || ui.dismissedAutoOpen[sessionId]) return
     markSwarmAutoRevealed(sessionId)
     addSideTab(sessionId, 'swarm')
     if (!phone && !useViewStore.getState().sidePane[sessionId]) {
-      toggleSidePane(sessionId, 'swarm', true)
+      if (isBotMain) openBotSwarm(sessionId, botId)
+      else toggleSidePane(sessionId, 'swarm', true)
     }
-  }, [hasOwnSwarm, sessionId, phone])
+  }, [hasOwnSwarm, isBotMain, swarmActive, botId, sessionId, phone])
   const interrupted = summary.interrupted ?? null
   const retry = () => {
     setActionError(null)
@@ -257,7 +316,6 @@ function SessionBody({
   const composerGutterRef = useRef<HTMLDivElement>(null)
   useToastFloor('composer', composerGutterRef, focused)
   usePermissionKeys(sessionId, focused, sessionRootRef)
-  useEscapeToCancel(sessionId, !!session && running, focused, fail, sessionRootRef)
   useEffect(
     () =>
       onAppEvent((event) => {
@@ -268,10 +326,10 @@ function SessionBody({
         const scroll = () => {
           const el = root.querySelector<HTMLElement>(selector)
           if (!el) return false
-          const reduced =
-            typeof window.matchMedia === 'function' &&
-            window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
+          el.scrollIntoView({
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+            block: 'center',
+          })
           return true
         }
         if (!scroll()) requestAnimationFrame(() => void scroll())
@@ -289,6 +347,8 @@ function SessionBody({
 
   const { forwards: hostSshForwards } = useHostSshState(hostId)
   const hasSessionSshForwards = hostSshForwards.some((item) => item.sessionId === sessionId)
+  const hasPendingInterSession =
+    !archived && !away && (session?.pendingInterSession?.length ?? 0) > 0
 
   // Where the session takes a message, its state is the composer tray's top row.
   const takesMessages =
@@ -299,6 +359,17 @@ function SessionBody({
     !archivedProject &&
     !unreadableWorktree &&
     !!session
+
+  useEscapeToCancel({
+    sessionId,
+    running: !!session && running,
+    focused,
+    hostId,
+    projectPath: folder,
+    allowRestore: takesMessages && !lockedBar,
+    onError: fail,
+    containerRef: sessionRootRef,
+  })
   // One state at a time, the one that most stands in the way first.
   const stateRow =
     session && status === 'failed' && movedTo && agentStatus?.movedAccounts?.refused ? (
@@ -882,45 +953,53 @@ function SessionBody({
         >
           <div className="ks-session-stage__main flex min-h-0 min-w-0 flex-1 flex-col">
             <ProjectPathContext value={folder}>
-              {/* The drop zone covers the thread and leaves the composer in view. */}
-              <div
-                className="ks-session-stage__body relative flex min-h-0 flex-1 flex-col"
-                data-thread-body={sessionId}
-              >
-                {summary.task && <StepSentBack summary={summary} />}
-                {!archived && !away && !sessionIsArchived && !archivedProject && (
-                  <ProjectConfigSkippedBanner
-                    sessionId={sessionId}
-                    skipped={session?.projectConfigSkipped}
+              <WorkspaceFoldersContext value={workspaceFolders}>
+                {/* The drop zone covers the thread and leaves the composer in view. */}
+                <div
+                  className="ks-session-stage__body relative flex min-h-0 flex-1 flex-col"
+                  data-thread-body={sessionId}
+                >
+                  {summary.task && <StepSentBack summary={summary} />}
+                  {!archived && !away && !sessionIsArchived && !archivedProject && (
+                    <ProjectConfigSkippedBanner
+                      sessionId={sessionId}
+                      skipped={session?.projectConfigSkipped}
+                    />
+                  )}
+                  {body}
+                  <DropOverlay
+                    shown={drop.over}
+                    starting={status === 'starting'}
+                    agentName={name}
                   />
-                )}
-                {body}
-                <DropOverlay shown={drop.over} starting={status === 'starting'} agentName={name} />
-              </div>
+                </div>
+              </WorkspaceFoldersContext>
             </ProjectPathContext>
             {/* Leaves the width the column's scrollbar and floating rail take, so the composer centres on the thread. */}
             <div
               ref={composerGutterRef}
-              className="ks-composer-gutter"
+              className="ks-composer-gutter flex max-h-full min-h-0 shrink flex-col"
               style={{ '--kb-gutter': `${gutter}px` } as CSSProperties}
             >
-              <div className="ks-composer-gutter__inner px-8 pb-6">
-                <div className="ks-composer-column mx-auto flex w-full max-w-(--thread-column) flex-col gap-2">
-                  {!takesMessages && (stateRow || hasSessionSshForwards) && (
-                    <ComposerTray
-                      key={sessionId}
-                      alone
-                      state={stateRow}
-                      sessionId={sessionId}
-                      hostId={hostId}
-                    />
-                  )}
+              <div className="ks-composer-gutter__inner flex min-h-0 flex-col px-8 pb-6">
+                <div className="ks-composer-column mx-auto flex min-h-0 w-full max-w-(--thread-column) flex-col gap-2">
+                  {!takesMessages &&
+                    (stateRow || hasSessionSshForwards || hasPendingInterSession) && (
+                      <ComposerTray
+                        key={sessionId}
+                        alone
+                        state={stateRow}
+                        session={hasPendingInterSession ? session : undefined}
+                        sessionId={sessionId}
+                        hostId={hostId}
+                      />
+                    )}
                   <ExtensionWidgets
                     sessionId={sessionId}
                     placement="aboveEditor"
                     enabled={!!session && !archived && !away}
                   />
-                  <div className="flex flex-col">
+                  <div className="flex min-h-0 flex-col">
                     {away ? (
                       (awayBar ?? (session && <HostAway host={away} inline />))
                     ) : lockedBar ? (
@@ -952,7 +1031,7 @@ function SessionBody({
                       <WorktreeGoneComposer />
                     ) : session ? (
                       // Its menus and its tray, grown upward, open over the thread above it.
-                      <div className="relative z-10 has-aria-expanded:z-20">
+                      <div className="relative z-10 flex min-h-0 flex-col has-aria-expanded:z-20">
                         {/* An agent removed or turned off: the session goes on with another one. */}
                         <Composer
                           key={sessionId}
@@ -990,7 +1069,9 @@ function SessionBody({
             </div>
           </div>
           {mountFloatingBoard && (
-            <FloatingBoardRail sessionId={sessionId} overlay={overlayFloatingBoard} />
+            <Suspense fallback={null}>
+              <FloatingBoardRail sessionId={sessionId} overlay={overlayFloatingBoard} />
+            </Suspense>
           )}
         </div>
         <AnimatePresence>
@@ -1174,13 +1255,25 @@ function usePermissionKeys(
  * Esc cancels the running turn from anywhere in the session, unless something else takes it; while
  * a card waits for the user it takes Esc as its Deny, as its button shows, and the turn goes on.
  */
-function useEscapeToCancel(
-  sessionId: string,
-  running: boolean,
-  focused: boolean,
-  onError: (error: unknown) => void,
-  containerRef: RefObject<HTMLElement | null>,
-): void {
+function useEscapeToCancel({
+  sessionId,
+  running,
+  focused,
+  hostId,
+  projectPath,
+  allowRestore,
+  onError,
+  containerRef,
+}: {
+  sessionId: string
+  running: boolean
+  focused: boolean
+  hostId: string | null
+  projectPath: string | null
+  allowRestore: boolean
+  onError: (error: unknown) => void
+  containerRef: RefObject<HTMLElement | null>
+}): void {
   useEffect(() => {
     if (!running || !focused) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1196,9 +1289,16 @@ function useEscapeToCancel(
         pressWaitingCard(sessionId, 'escape')
         return
       }
-      host('sessions.cancel', { sessionId }).catch(onError)
+      cancelTurnWithRestore({
+        sessionId,
+        hostId,
+        projectPath,
+        sessionActive: running,
+        allowRestore,
+        onError,
+      })
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [sessionId, running, focused, onError, containerRef])
+  }, [sessionId, running, focused, hostId, projectPath, allowRestore, onError, containerRef])
 }

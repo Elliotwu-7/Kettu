@@ -11,9 +11,9 @@ import type { MarketKeysPatch, MarketKeyState } from '../marketplace'
 import {
   DEFAULT_REMOTE_INBOX_SETTINGS,
   DEFAULT_SETTINGS,
-  isEffortControl,
   isRemotePreventSleep,
   isValidInboxMinFreeBytes,
+  normalizeNewSessionWorkspace,
   type AgentColor,
   type RelayChoice,
   type RemoteInboxSettings,
@@ -43,13 +43,23 @@ import type {
 } from '../ssh-vault'
 import type { AgentId, HarnessId } from '../thread'
 import type {
-  CatalogInstallResult,
-  CatalogState,
+  ThemePackageExportMetadata,
+  ThemeTweak,
+  ThemeTweakAssetCategory,
+  ThemeTweakRecord,
+} from '../theme-tweaks'
+import type {
+  FailedPluginTheme,
   InstalledTheme,
+  ThemeFileError,
   ThemeInstallResult,
   ThemeLoadFailure,
+  ThemeMarketplaceInstallResult,
+  ThemeMarketplaceSource,
 } from '../themes'
 import type {
+  ReleaseHighlightLang,
+  ReleaseHighlightTheme,
   ReleaseNotes,
   ReleaseNotesRange,
   UpdateConfirmationAction,
@@ -82,6 +92,8 @@ export const HOST_SETTING_KEYS = {
     'continueAfterLimit',
     'autoResumeInterrupted',
     'autoSwitchAccountOnLimit',
+    'autoArchiveFinishedSessions',
+    'autoArchiveFinishedBotWork',
     'agentPasswords',
     'documentProjectFiles',
     'lightModel',
@@ -90,11 +102,11 @@ export const HOST_SETTING_KEYS = {
     'thinkingTranslationModel',
     'scratchRoot',
   ],
-  appearance: ['effortControl'],
   agents: 'all',
   addedAgents: 'all',
   disabledAgents: 'all',
   proxy: 'all',
+  agentProxies: 'all',
   terminal: ['shellPath'],
   git: 'all',
   mcp: 'all',
@@ -164,13 +176,17 @@ export interface HostSettingsPart {
     scratchRoot?: SettingsFile['general']['scratchRoot']
     /** 遇限额时自动切换至同 Harness 同模型就绪备用账号；旧版主机缺省时关闭。 */
     autoSwitchAccountOnLimit?: SettingsFile['general']['autoSwitchAccountOnLimit']
+    /** 允许智能体在完成后自动归档普通顶层会话；旧版主机缺省时开启。 */
+    autoArchiveFinishedSessions?: SettingsFile['general']['autoArchiveFinishedSessions']
+    /** 允许自动归档已完成的 Bot 工作会话；旧版主机缺省时关闭。 */
+    autoArchiveFinishedBotWork?: SettingsFile['general']['autoArchiveFinishedBotWork']
   }
-  /** 模型与智能体菜单中的思考强度控件样式；旧版主机缺省时回退为分段选择器。 */
-  appearance?: Pick<SettingsFile['appearance'], 'effortControl'>
   agents: SettingsFile['agents']
   addedAgents: SettingsFile['addedAgents']
   disabledAgents: SettingsFile['disabledAgents']
   proxy: SettingsFile['proxy']
+  /** Per-agent proxy overrides; absent from older hosts, which follow global. */
+  agentProxies?: SettingsFile['agentProxies']
   terminal: Pick<SettingsFile['terminal'], 'shellPath'>
   git: SettingsFile['git']
   mcp: SettingsFile['mcp']
@@ -187,7 +203,10 @@ export interface HostSettingsPart {
     /** 自定义模型能力档位映射；旧版宿主缺省时为空对象。 */
     customModelTiers?: SettingsFile['workflow']['customModelTiers']
   }
-  startedSessions: SettingsFile['startedSessions']
+  startedSessions: Pick<SettingsFile['startedSessions'], 'working' | 'reports'> & {
+    /** Optional unarchived child limit; absent from older hosts, which fall back to default (null). */
+    unarchived?: SettingsFile['startedSessions']['unarchived']
+  }
   updates: SettingsFile['updates']
   /** Detailed records window of the host; absent from older hosts, which default to off. */
   diagnostics?: SettingsFile['diagnostics']
@@ -438,15 +457,19 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       // A host older than a section or newer field works with defaults for missing keys.
       const fallback = DEFAULT_SETTINGS[section as keyof SettingsFile]
       if (
-        (section === 'git' || section === 'workflow') &&
+        (section === 'git' || section === 'workflow' || section === 'startedSessions') &&
         typeof value === 'object' &&
         value !== null &&
         !Array.isArray(value)
       ) {
-        next[section] = {
+        const merged = {
           ...(structuredClone(fallback) as unknown as Record<string, unknown>),
           ...structuredClone(value as Record<string, unknown>),
         }
+        if (section === 'git') {
+          merged.newSessionWorkspace = normalizeNewSessionWorkspace(merged.newSessionWorkspace)
+        }
+        next[section] = merged
       } else {
         next[section] = structuredClone(value === undefined ? fallback : value)
       }
@@ -466,6 +489,9 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
         lightModel: hostGeneral.lightModel
           ? structuredClone(hostGeneral.lightModel)
           : structuredClone(DEFAULT_SETTINGS.general.lightModel),
+        autoArchiveFinishedSessions:
+          hostGeneral.autoArchiveFinishedSessions ??
+          DEFAULT_SETTINGS.general.autoArchiveFinishedSessions,
         localizeUpstreamTitles:
           hostGeneral.localizeUpstreamTitles ?? DEFAULT_SETTINGS.general.localizeUpstreamTitles,
         sessionTitleConstraints:
@@ -477,16 +503,6 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
           hostGeneral.scratchRoot !== undefined
             ? hostGeneral.scratchRoot
             : DEFAULT_SETTINGS.general.scratchRoot,
-      }
-      continue
-    }
-    if (section === 'appearance') {
-      const hostAppearance = value as Partial<HostSettingsPart['appearance']> | undefined
-      next.appearance = {
-        ...own,
-        effortControl: isEffortControl(hostAppearance?.effortControl)
-          ? hostAppearance.effortControl
-          : DEFAULT_SETTINGS.appearance.effortControl,
       }
       continue
     }
@@ -666,6 +682,11 @@ export interface HostInfo extends AppInfo {
    */
   folderAttachments?: boolean
   /**
+   * Attaching an existing file on the host to a session prompt via `attachments.add` with
+   * `{ filePath }`; absent from hosts before it.
+   */
+  fileAttachments?: boolean
+  /**
    * Reading the host's computer use state (`computer.status` and read-only `computerUse` in
    * `settings.get`), which the desktop app has and the daemon does not; absent from hosts before
    * it.
@@ -721,11 +742,26 @@ export const ARTIFACT_RECORDS = [
 ] as const
 export type ArtifactRecord = (typeof ARTIFACT_RECORDS)[number]
 
-/** The host's themes folder: the themes it holds, and why the others fail. */
+/** The host's themes folder: the themes it holds, why others fail, and per-theme tweaks. */
 export interface HostThemes {
   installed: InstalledTheme[]
-  failed: { id: string; failure: ThemeLoadFailure }[]
+  failed: { id: string; failure: ThemeLoadFailure; marketplace?: ThemeMarketplaceSource }[]
+  /** Plugin themes that failed validation, shown to the user rather than silently dropped. */
+  failedPlugins?: FailedPluginTheme[]
+  /** Per-theme user tweaks keyed by theme id (including `kettu` for the built-in theme). */
+  tweaks?: Record<string, ThemeTweakRecord>
 }
+
+export type HostThemeTweakSaveResult =
+  { ok: true; themes: HostThemes } | { ok: false; error: ThemeFileError }
+
+export type HostThemeTweakAssetResult =
+  | { status: 'added'; asset: string; themes: HostThemes }
+  | { status: 'failed'; file: string; error: ThemeFileError | { code: 'unreadable' } }
+
+export type HostThemePackageExportResult =
+  | { status: 'exported'; fileName: string; zipBase64: string; fileCount: number }
+  | { status: 'failed'; error: ThemeFileError }
 
 /**
  * An install's answer to a device: whether the device now shows the theme, as a window does after
@@ -872,6 +908,15 @@ export interface HostAdminContract {
     params: { version: string; fromVersion?: string | null; revalidate?: boolean; limit?: number }
     result: ReleaseNotesRange
   }
+  'updates.releaseNotesHighlight': {
+    params: {
+      version: string
+      lang: ReleaseHighlightLang
+      theme: ReleaseHighlightTheme
+      revalidate?: boolean
+    }
+    result: string | null
+  }
   /** Read-only computer use status of the host (driver and system permissions). */
   'computer.status': { params: undefined; result: ComputerUseStatus }
   /** Current diagnostics state (recording, debug mode status and supported diagnostics actions). */
@@ -888,19 +933,51 @@ export interface HostAdminContract {
    */
   'diagnostics.restartNormally': { params: undefined; result: null }
   'themes.get': { params: undefined; result: HostThemes }
-  /** Installs a theme file the device read, named `file`, or names the theme it would replace. */
+  /** Installs a theme file or zip package the device read, named `file`, or names what it replaces. */
   'themes.add': {
-    params: { file: string; text: string }
+    params: { file: string; text?: string; zipBase64?: string }
     result: DeviceThemeInstall<ThemeInstallResult>
   }
   'themes.replace': { params: { token: string }; result: DeviceThemeInstall<ThemeInstallResult> }
   'themes.remove': { params: { id: string }; result: null }
   /** Where an installed theme's file is on the host. */
   'themes.path': { params: { id: string }; result: string }
-  'themes.catalog': { params: { refresh: boolean }; result: CatalogState }
-  'themes.installCatalog': {
-    params: { id: string }
-    result: DeviceThemeInstall<CatalogInstallResult>
+  'themes.installMarketplace': {
+    params: { listingId: string; update?: boolean; use?: boolean }
+    result: DeviceThemeInstall<ThemeMarketplaceInstallResult>
+  }
+  /** Validated `theme.css` text (base + tweak) for an installed or tweaked theme on the host. */
+  'themes.css': { params: { id: string }; result: string | null }
+  /** User's tweak `theme.css` text for `id` on the host, or empty string when absent. */
+  'themes.readTweakCss': { params: { id: string }; result: string }
+  /** Validated package or tweak asset bytes (base64) and MIME type for a theme on the host. */
+  'themes.asset': {
+    params: { id: string; asset: string }
+    result: { mimeType: string; dataBase64: string } | null
+  }
+  /** Validates and persists per-theme tweaks on the host without mutating base theme files. */
+  'themes.setTweak': {
+    params: { id: string; tweak: ThemeTweak; cssText?: string | null }
+    result: HostThemeTweakSaveResult
+  }
+  /** Clears all per-theme tweaks, CSS, and tweak assets for `id` on the host. */
+  'themes.clearTweak': { params: { id: string }; result: HostThemes }
+  /** Validates and stores a user-picked tweak asset uploaded from a client. */
+  'themes.addTweakAsset': {
+    params: {
+      id: string
+      category: ThemeTweakAssetCategory
+      fileName: string
+      dataBase64: string
+    }
+    result: HostThemeTweakAssetResult
+  }
+  /** Removes a stored tweak asset under `assets/tweaks/` on the host. */
+  'themes.removeTweakAsset': { params: { id: string; asset: string }; result: HostThemes }
+  /** Exports a theme merged with its active tweaks as a validated format 2 `.zip` package. */
+  'themes.exportPackage': {
+    params: { id: string; metadata: ThemePackageExportMetadata }
+    result: HostThemePackageExportResult
   }
   /** An artifact version's preview as a data URL; null when it cannot be captured. */
   'artifacts.thumbnail': {
@@ -1040,6 +1117,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'updates.dismiss': true,
   'updates.releaseNotes': true,
   'updates.releaseNotesRange': true,
+  'updates.releaseNotesHighlight': true,
   'computer.status': true,
   'diagnostics.status': true,
   'diagnostics.startRecording': true,
@@ -1051,8 +1129,15 @@ const METHODS: Record<HostAdminMethod, true> = {
   'themes.replace': true,
   'themes.remove': true,
   'themes.path': true,
-  'themes.catalog': true,
-  'themes.installCatalog': true,
+  'themes.installMarketplace': true,
+  'themes.css': true,
+  'themes.readTweakCss': true,
+  'themes.asset': true,
+  'themes.setTweak': true,
+  'themes.clearTweak': true,
+  'themes.addTweakAsset': true,
+  'themes.removeTweakAsset': true,
+  'themes.exportPackage': true,
   'artifacts.thumbnail': true,
   'artifacts.partThumbnail': true,
   'artifacts.png': true,

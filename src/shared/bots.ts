@@ -4,6 +4,7 @@
 
 import { harnessOf, isAgentId, isFullAccessMode, type AgentId } from './agents'
 import type { BotDelivery } from './bot-delivery'
+import type { MediaFile, MediaGrant } from './media'
 import {
   botModeAllowedByCeiling,
   isRankedHarness,
@@ -819,6 +820,13 @@ export function isBotPrivate(bot: { collab?: Partial<BotCollab> | null }): boole
   return bot.collab?.private === true
 }
 
+/** Whether a Bot's project work sessions appear under their projects; defaults to true when absent. */
+export function botShowsWorkInProjects(
+  bot: Pick<Bot, 'showWorkInProjects'> | null | undefined,
+): boolean {
+  return bot?.showWorkInProjects !== false
+}
+
 /** Where the work a Bot holds began: the user in person, the user's own Routine, or outside. */
 export type BotWorkOrigin = 'owner' | 'routine' | 'outside'
 
@@ -1469,6 +1477,8 @@ export interface Bot {
   notify?: BotNotify
   /** Hand-offs from other Bots and privacy; absent means the defaults. */
   collab?: BotCollab
+  /** Whether project work sessions appear under their projects in the sidebar; defaults to true when absent. */
+  showWorkInProjects?: boolean
   /** When ROLE.md was last changed; absent on a Bot saved before it was recorded. */
   roleChangedAt?: number
   /** Persisted unread flag set when background work completes while this Bot is not viewed. */
@@ -1566,6 +1576,8 @@ export interface BotGrantAsk {
   entryId: string
   /** The project asked for; null for a whole computer. */
   projectName: string | null
+  /** The computer asked for (null for the Bot's home host); absent for SSH asks or older hosts. */
+  hostId?: string | null
   hostName: string
   level: BotGrantLevel
   /** When the card stops waiting. */
@@ -1615,6 +1627,8 @@ export interface BotDraft {
   createdBy?: BotCreatedBy
   /** The level new chats start at. */
   chatLevel?: BotGrantLevel
+  /** Whether project work sessions appear under their projects in the sidebar; defaults to true. */
+  showWorkInProjects?: boolean
 }
 
 /** Partial update payload for an existing Bot. */
@@ -1646,6 +1660,8 @@ export interface BotChanges {
   notify?: Partial<BotNotify>
   /** The collaboration switches given replace the kept ones. */
   collab?: Partial<BotCollab>
+  /** Whether project work sessions appear under their projects in the sidebar; true restores the default. */
+  showWorkInProjects?: boolean
 }
 
 /** Lifecycle status of a single Bot dispatch / offline pending request. */
@@ -1941,11 +1957,67 @@ export interface BotRequest {
   delivery?: BotDelivery
 }
 
+/**
+ * Whether a Bot work request has ended and may be permanently deleted along with its work
+ * session(s). Queued, running, waiting, approval-pending, or actively delivering requests stay
+ * protected.
+ */
+export function canDeleteBotRequest(request: Pick<BotRequest, 'status' | 'delivery'>): boolean {
+  if (!BOT_TERMINAL_STATUSES.has(request.status)) return false
+  if (request.delivery?.steps?.some((step) => step.state === 'running')) return false
+  return true
+}
+
+/**
+ * Whether a user may manually delete an archived session from Settings > Archived sessions.
+ * Non-Bot-work sessions follow regular deletion rules; Bot work sessions require both archived
+ * state and finished execution (no active turn, pending sub-work, pending permissions, or active
+ * Bot request).
+ */
+export function canUserDeleteBotWorkSession(
+  session: {
+    origin?: string
+    bot?: { role?: string } | null
+    status?: string
+    archivedAt?: number | null
+    workPending?: boolean
+    permissionCount?: number
+  },
+  linkedRequest?: Pick<BotRequest, 'status' | 'delivery'> | null,
+): boolean {
+  if (!isBotWorkSession(session)) return true
+  if (!session.archivedAt) return false
+  if (
+    isWorkingSessionStatus(session.status) ||
+    session.workPending === true ||
+    (session.permissionCount ?? 0) > 0
+  ) {
+    return false
+  }
+  if (linkedRequest && !canDeleteBotRequest(linkedRequest)) return false
+  return true
+}
+
 /** Whether a session is a Bot-owned work session (read-only to the user). */
 export function isBotWorkSession(
   session: { origin?: string; bot?: { role?: string } | null } | null | undefined,
 ): boolean {
   return Boolean(session && (session.origin === 'bot_work' || session.bot?.role === 'work'))
+}
+
+/**
+ * Whether a linked Bot work request is still actively executing or awaiting approval, so its
+ * work session must stay protected from user-initiated archiving.
+ */
+export function isActiveBotRequest(
+  request: Pick<BotRequest, 'status' | 'archivedAt'> | null | undefined,
+): boolean {
+  if (!request || request.archivedAt !== null) return false
+  return (
+    request.status === 'received' ||
+    request.status === 'running' ||
+    request.status === 'waiting_user'
+  )
 }
 
 /** 判断一条 Bot 工作请求是否正处于等待用户审批状态（含审批超时释放槽位但卡片仍开启的情形）。 */
@@ -2286,13 +2358,76 @@ export interface BotMemoryProposal {
   createdAt: number
 }
 
-/** `bots.workspaceRead`: a text file's preview. */
+/** One segment in a Bot space subfolder breadcrumb trail. */
+export interface BotSpaceBreadcrumb {
+  segment: string
+  /** Workspace-relative POSIX path up to and including this segment. */
+  path: string
+  /** Matches the top-level space section when this is the first segment, or null. */
+  part: BotSpacePart | null
+}
+
+const SPACE_PART_BY_FOLDER: Readonly<Record<string, BotSpacePart>> = {
+  [BOT_SPACE_FOLDERS.notes]: 'notes',
+  [BOT_SPACE_FOLDERS.inbox]: 'inbox',
+  [BOT_SPACE_FOLDERS.temp]: 'temp',
+}
+
+/** Splits a workspace-relative folder path into clean POSIX segments. */
+export function normalizeBotSpaceFolderPath(folderPath: string | null | undefined): string | null {
+  if (!folderPath) return null
+  const segments = folderPath
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((segment) => segment !== '' && segment !== '.' && segment !== '..')
+  return segments.length > 0 ? segments.join('/') : null
+}
+
+/**
+ * Parent folder when stepping back from a Bot space subfolder; null returns to the grouped root.
+ * Stepping back from a direct child of notes/inbox/tmp returns to the grouped root where it sits.
+ */
+export function botSpaceFolderParent(folderPath: string | null | undefined): string | null {
+  const normalized = normalizeBotSpaceFolderPath(folderPath)
+  if (!normalized) return null
+  const segments = normalized.split('/')
+  if (segments.length <= 1) return null
+  if (segments.length === 2 && SPACE_PART_BY_FOLDER[segments[0]!] !== undefined) return null
+  return segments.slice(0, -1).join('/')
+}
+
+/** Breadcrumb segments for a Bot space subfolder path. */
+export function botSpaceBreadcrumbs(folderPath: string | null | undefined): BotSpaceBreadcrumb[] {
+  const normalized = normalizeBotSpaceFolderPath(folderPath)
+  if (!normalized) return []
+  const segments = normalized.split('/')
+  return segments.map((segment, index) => ({
+    segment,
+    path: segments.slice(0, index + 1).join('/'),
+    part: index === 0 ? (SPACE_PART_BY_FOLDER[segment] ?? null) : null,
+  }))
+}
+
+/** `bots.workspaceRead`: a file's preview, text or media grant. */
 export interface BotWorkspaceFileContent {
   path: string
   content: string
   truncated: boolean
   size: number
   binary: boolean
+  /** The workspace's real absolute path on the Bot's home computer. */
+  workspacePath?: string
+  /** Media or document preview grant when the file is an image, audio, video, or document. */
+  media?: MediaGrant
+}
+
+/**
+ * `bots.workspaceRead` as a paired device receives it from `agent-host`: media is described rather
+ * than granted on main's media scheme; main (`HostSessions`) or the web client upgrades `mediaFile`
+ * into a `media` grant streamed through `media.read`.
+ */
+export interface DeviceBotWorkspaceFileContent extends Omit<BotWorkspaceFileContent, 'media'> {
+  mediaFile?: Omit<MediaFile, 'path'>
 }
 
 /** The most a workspace text preview reads (512 KB). */
@@ -2478,6 +2613,7 @@ export function parseBotAccountContext(
 export type BotRemoteEvent =
   | { kind: 'host_online'; hostId: string; hostName: string }
   | { kind: 'host_offline'; hostId: string }
+  | { kind: 'host_renamed'; hostId: string; hostName: string }
   | {
       kind: 'session_update'
       hostId: string
@@ -2499,6 +2635,7 @@ export type BotRemoteEvent =
       /** When the work session last reported its change ready to deliver. */
       deliveryAt?: number | null
     }
+  | { kind: 'session_removed'; hostId: string; sessionId: string }
 
 /** What a session looks like to the Bot that started it, read again after its computer came back. */
 export interface BotWorkSessionState {

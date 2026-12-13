@@ -14,6 +14,11 @@ export interface FileList {
   ignored?: string[]
   /** Folders git ignores as a whole, whose insides are read with `files.listFolder` when opened. */
   ignoredFolders?: string[]
+  /**
+   * Symlinked folders pointing outside the project root, omitted when empty. Not expanded into to
+   * preserve workspace boundaries.
+   */
+  externalSymlinks?: string[]
   /** The project holds more files than FILE_LIST_LIMIT; the list stops there. */
   truncated: boolean
 }
@@ -22,6 +27,11 @@ export interface FileList {
 export interface FolderList {
   files: string[]
   folders: string[]
+  /**
+   * Direct symlinked folders pointing outside the project root, omitted when empty. Not expanded
+   * into to preserve workspace boundaries.
+   */
+  externalSymlinks?: string[]
   /** The folder holds more than FILE_LIST_LIMIT entries; the list stops there. */
   truncated: boolean
 }
@@ -73,10 +83,51 @@ export const FILE_SEARCH_LIMIT = 500
 export const FILE_MATCH_CHARS = 300
 
 const HTML_EXTENSION = /\.html?$/i
+const MARKDOWN_EXTENSION = /\.(md|markdown|mdx)$/i
 
 /** Whether `path` names an HTML file by extension (`.html` or `.htm`). */
 export function isHtmlPath(path: string): boolean {
   return HTML_EXTENSION.test(path)
+}
+
+/** Whether `path` names a Markdown file by extension (`.md`, `.markdown`, or `.mdx`). */
+export function isMarkdownPath(path: string): boolean {
+  return MARKDOWN_EXTENSION.test(path)
+}
+
+/** Whether a file opens in rendered Markdown preview rather than the code/source editor. */
+export function isMarkdownRendered(
+  path: string,
+  markdownSource: boolean,
+  line: number | null,
+): boolean {
+  return isMarkdownPath(path) && !markdownSource && line === null
+}
+
+export type FilePreviewSelection = readonly [number, number] | 'text' | null
+
+export interface FilePreviewHeaderNoteState {
+  mounted: boolean
+  unavailable: boolean
+}
+
+/**
+ * Mount and availability state for the file preview header's "Add note" button.
+ * Omitted in rendered Markdown preview (where the selection popover handles notes) and for agent
+ * or non-text files; stays stably mounted in code/source mode and becomes unavailable while no
+ * line selection is active so header controls never shift when selection changes.
+ */
+export function filePreviewHeaderNoteState(options: {
+  rendered: boolean
+  isAgentFile: boolean
+  contentKind: FileContent['kind'] | null | undefined
+  selected: FilePreviewSelection
+}): FilePreviewHeaderNoteState {
+  const mounted = !options.rendered && !options.isAgentFile && options.contentKind === 'text'
+  return {
+    mounted,
+    unavailable: !mounted || options.selected === null || options.selected === 'text',
+  }
 }
 
 /** Read and write byte limit for `path`: 10 MB for HTML files, 1 MB for other text files. */
@@ -97,6 +148,72 @@ export function isLargeHtmlPreview(path: string, content: FileContent | null): b
     content.size > HTML_PREVIEW_WARN_BYTES &&
     content.size <= HTML_PREVIEW_LIMIT
   )
+}
+
+/** Number of direct entries in a FolderList, including non-expanded external symlink folders. */
+export function folderEntryCount(
+  list: Pick<FolderList, 'files' | 'folders' | 'externalSymlinks'>,
+): number {
+  return list.files.length + list.folders.length + (list.externalSymlinks?.length ?? 0)
+}
+
+function compareCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function isWithinAnyFolder(entryPath: string, roots: ReadonlySet<string>): boolean {
+  if (roots.has(entryPath)) return true
+  for (
+    let slash = entryPath.lastIndexOf('/');
+    slash > 0;
+    slash = entryPath.lastIndexOf('/', slash - 1)
+  ) {
+    if (roots.has(entryPath.slice(0, slash))) return true
+  }
+  return false
+}
+
+/**
+ * Collects external symlink folder paths currently visible in a project's file tree, respecting
+ * `hideIgnored` so links inside hidden ignored folders do not leak into the notice.
+ */
+export function collectVisibleExternalSymlinks(options: {
+  externalSymlinks?: readonly string[]
+  ignoredFolders?: readonly string[]
+  hideIgnored: boolean
+  folderReads?: Readonly<
+    Record<string, { status?: string; externalSymlinks?: readonly string[] } | undefined>
+  >
+}): string[] {
+  const { externalSymlinks, ignoredFolders, hideIgnored, folderReads } = options
+  const ignoredRoots = new Set(ignoredFolders ?? [])
+  const visible = new Set<string>()
+  for (const link of externalSymlinks ?? []) {
+    if (!link) continue
+    if (hideIgnored && ignoredRoots.size > 0 && isWithinAnyFolder(link, ignoredRoots)) continue
+    visible.add(link)
+  }
+  if (!hideIgnored && folderReads && ignoredRoots.size > 0) {
+    for (const [folder, read] of Object.entries(folderReads)) {
+      if (!read || (read.status !== undefined && read.status !== 'read')) continue
+      if (!read.externalSymlinks?.length) continue
+      if (!isWithinAnyFolder(folder, ignoredRoots)) continue
+      for (const link of read.externalSymlinks) {
+        if (link) visible.add(link)
+      }
+    }
+  }
+  return [...visible].sort(compareCodeUnit)
+}
+
+/** Splits external symlink paths into a bounded preview slice and remaining overflow count. */
+export function formatExternalSymlinkPreview(
+  paths: readonly string[],
+  maxItems = 5,
+): { visible: string[]; overflow: number } {
+  if (maxItems <= 0) return { visible: [], overflow: paths.length }
+  const visible = paths.slice(0, maxItems)
+  return { visible, overflow: Math.max(0, paths.length - visible.length) }
 }
 
 /** 判断文件读取错误是否因为目标路径实际为文件夹。 */

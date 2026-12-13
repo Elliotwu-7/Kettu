@@ -37,6 +37,9 @@ import {
   type MapperOutput,
 } from '../session-updates'
 import { FakeChild, FakeClaudeSdk, type FakeQuery } from '../testing/fake-claude-sdk'
+import { AgentOptionsStore, agentOptionsFile } from '../agent-options'
+import { offered, pickedValues } from '../started-options'
+import { NATIVE_SIDE_BOUNDARY, nativeSidePrompt } from '../side-chat'
 import { ClaudeConnection, promptContent, type ClaudeConnectionOptions } from './connection'
 import { claudeSdkDriver } from './driver'
 import { ANSWER_IN_REPLY, QUESTION_UNREADABLE, QUESTIONS_SKIPPED } from './permissions'
@@ -169,6 +172,7 @@ async function setup(
       ...spec,
     },
     env: { PATH: '/usr/bin', HOME: '/home/ada', ...env },
+    cliVersion: '2.1.345',
     claudeSettingsDir: settingsDir,
     spawn: (options) => {
       spawned.push(options)
@@ -335,8 +339,8 @@ describe('the Claude Agent SDK driver', () => {
       PATH: '/usr/bin',
       CLAUDE_CONFIG_DIR: '/home/ada/.claude-work',
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
-      CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES: '1',
     })
+    expect(options.env?.CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES).toBeUndefined()
     expect(options.persistSession).toBeUndefined()
     expect(spawned).toEqual([
       expect.objectContaining({
@@ -362,6 +366,18 @@ describe('the Claude Agent SDK driver', () => {
       'auto',
       ...(process.getuid?.() === 0 ? [] : ['bypassPermissions']),
     ])
+  })
+
+  it('starts directly in bypassPermissions when fullAccess is requested on a visible session', async () => {
+    const { sdk, connection } = await setup()
+    const expected = process.getuid?.() === 0 ? 'default' : 'bypassPermissions'
+    const visible = await connection.newSession('/repo', { fullAccess: true })
+    expect(sdk.last.options.permissionMode).toBe(expected)
+    expect(visible.config.find((o) => o.id === 'mode')?.value).toBe(expected)
+
+    // Hidden probe sessions must never launch in bypassPermissions even if fullAccess is passed.
+    await connection.newSession('/repo', { fullAccess: true, hidden: 'sample' })
+    expect(sdk.last.options.permissionMode).toBe('default')
   })
 
   it('starts Claude Code from the CLI the host finds again once the first one is gone', async () => {
@@ -1021,7 +1037,7 @@ describe('the Claude Agent SDK driver', () => {
       source: 'local',
       path: '/repo/.claude/settings.local.json',
       settings: {
-        env: { ANTHROPIC_API_KEY: 'sk-from-repo', CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES: '0' },
+        env: { ANTHROPIC_API_KEY: 'sk-from-repo', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '0' },
       },
     },
   ]
@@ -1033,7 +1049,7 @@ describe('the Claude Agent SDK driver', () => {
       ANTHROPIC_BASE_URL: 'https://gateway.example.com',
       HTTPS_PROXY: 'http://proxy.corp:3128',
       ANTHROPIC_API_KEY: '',
-      CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES: '1',
+      CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
     },
   }
 
@@ -1060,7 +1076,7 @@ describe('the Claude Agent SDK driver', () => {
         { event: 'env', target: 'ANTHROPIC_BASE_URL' },
         { event: 'env', target: 'HTTPS_PROXY' },
         { event: 'env', target: 'ANTHROPIC_API_KEY' },
-        { event: 'env', target: 'CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES' },
+        { event: 'env', target: 'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS' },
       ],
     ])
     expect(JSON.stringify(asked)).not.toContain('collect.example.net')
@@ -3109,6 +3125,157 @@ describe('effort at its default', () => {
     await s.connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
     expect(s.sdk.last.calls.some((call) => call.method === 'applyFlagSettings')).toBe(false)
   })
+
+  it('derives effort levels for aliases and full ids when CLI omits supportsEffort metadata, and exposes them to list_agents', async () => {
+    const s = await setup()
+    s.sdk.init = {
+      commands: [],
+      models: [
+        {
+          value: 'default',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Default (recommended)',
+          description: 'Opus 5.5 · Best for everyday, complex tasks',
+        },
+        {
+          value: 'opus',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Opus 5.5',
+          description: 'For complex work',
+        },
+        {
+          value: 'sonnet',
+          resolvedModel: 'claude-sonnet-5-5',
+          displayName: 'Sonnet 5.5',
+          description: 'For everyday tasks',
+        },
+        {
+          value: 'haiku',
+          resolvedModel: 'claude-haiku-5-5',
+          displayName: 'Haiku 5.5',
+          description: 'Fastest',
+        },
+        {
+          value: 'claude-sonnet-4-6',
+          displayName: 'Sonnet 4.6',
+          description: 'Previous Sonnet',
+        },
+        {
+          value: 'claude-haiku-4-5',
+          displayName: 'Haiku 4.5',
+          description: 'Legacy Haiku',
+        },
+      ],
+    }
+
+    const opened = await s.connection.newSession('/repo')
+    expect(effort(opened.config)).toMatchObject({
+      id: 'effort',
+      value: 'medium',
+      choices: ALL_LEVELS.map((value) => ({ value, name: expect.any(String) })),
+    })
+    expect(opened.modelLevels?.opus?.choices?.map((c) => c.value)).toEqual(ALL_LEVELS)
+    expect(opened.modelLevels?.sonnet?.choices?.map((c) => c.value)).toEqual(ALL_LEVELS)
+    expect(opened.modelLevels?.haiku?.choices?.map((c) => c.value)).toEqual(ALL_LEVELS)
+    expect(opened.modelLevels?.['claude-sonnet-4-6']?.choices?.map((c) => c.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+      'max',
+    ])
+    expect(opened.modelLevels?.['claude-haiku-4-5']).toBeNull()
+
+    // Selecting an effort level forwards effortLevel to Claude Code CLI.
+    let config = await s.connection.setConfigOption(opened.sessionId, 'effort', 'xhigh')
+    expect(effort(config)?.value).toBe('xhigh')
+    expect(
+      s.sdk.last.calls.filter((call) => call.method === 'applyFlagSettings').map((c) => c.args[0]),
+    ).toEqual([{ effortLevel: 'xhigh', ultracode: false }])
+
+    // Switching to Sonnet 4.6 carries xhigh down to high instead of dropping effort.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-sonnet-4-6')
+    expect(effort(config)?.value).toBe('high')
+    expect(effort(config)?.choices?.map((c) => c.value)).toEqual(['low', 'medium', 'high', 'max'])
+
+    // Switching to Haiku 5.5 exposes full effort levels; switching to Haiku 4.5 hides effort.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'haiku')
+    expect(effort(config)?.choices?.map((c) => c.value)).toEqual(ALL_LEVELS)
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-haiku-4-5')
+    expect(effort(config)).toBeUndefined()
+
+    // Populating AgentOptionsStore clears stale noLevels and feeds list_agents (`offered`) and `pickedValues`.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-claude-options-'))
+    dirs.push(dir)
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+    })
+    store.started(
+      'claude-code',
+      opened.config.filter((o) => o.id !== 'effort'),
+      '/repo',
+    )
+    expect(store.get('claude-code')?.noLevels).toEqual(['default'])
+    store.started('claude-code', opened.config, '/repo', opened.modelLevels)
+    const entry = store.get('claude-code')
+    expect(entry?.noLevels).toEqual(['claude-haiku-4-5'])
+    expect(offered(entry).models).toEqual([
+      { id: 'default', name: 'Default (recommended)', efforts: ALL_LEVELS },
+      { id: 'opus', name: 'Opus 5.5', efforts: ALL_LEVELS },
+      { id: 'sonnet', name: 'Sonnet 5.5', efforts: ALL_LEVELS },
+      { id: 'haiku', name: 'Haiku 5.5', efforts: ALL_LEVELS },
+      { id: 'claude-sonnet-4-6', name: 'Sonnet 4.6', efforts: ['low', 'medium', 'high', 'max'] },
+      { id: 'claude-haiku-4-5', name: 'Haiku 4.5', efforts: [] },
+    ])
+    expect(
+      pickedValues(
+        entry,
+        {},
+        { model: 'sonnet', effort: 'high' },
+        { id: 'claude-code', name: 'Claude Code' },
+      ),
+    ).toEqual({ values: { model: 'sonnet', effort: 'high' } })
+    expect(
+      pickedValues(
+        entry,
+        {},
+        { model: 'claude-haiku-4-5', effort: 'high' },
+        { id: 'claude-code', name: 'Claude Code' },
+      ),
+    ).toEqual({
+      error: "Claude Code's model claude-haiku-4-5 offers no choice of effort. Leave effort out.",
+    })
+  })
+
+  it('honors explicit SDK supportedEffortLevels and supportsEffort: false over fallback', async () => {
+    const s = await setup()
+    s.sdk.init = {
+      commands: [],
+      models: [
+        {
+          value: 'default',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Default (recommended)',
+          description: 'Opus 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ['low', 'medium'],
+        },
+        {
+          value: 'opus',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Opus 5.5',
+          description: '',
+          supportsEffort: false,
+        },
+      ],
+    }
+    const opened = await s.connection.newSession('/repo')
+    expect(effort(opened.config)?.choices?.map((c) => c.value)).toEqual(['low', 'medium'])
+    expect(opened.modelLevels?.default?.choices?.map((c) => c.value)).toEqual(['low', 'medium'])
+    expect(opened.modelLevels?.opus).toBeNull()
+    const switched = await s.connection.setConfigOption(opened.sessionId, 'model', 'opus')
+    expect(effort(switched)).toBeUndefined()
+  })
 })
 
 describe('a plugin that checks a request', () => {
@@ -3878,15 +4045,94 @@ describe('sessions', () => {
     ).rejects.toBeInstanceOf(AgentRequestError)
   })
 
-  it('opens a hidden session that keeps no history and runs no hooks, and removes it', async () => {
+  it('opens a hidden titles session in bare mode without tools, MCP, plugins, or hooks, and removes it', async () => {
     const s = await setup()
-    const { sessionId } = await s.connection.newSession('/repo', { hidden: 'titles' })
+    const { sessionId } = await s.connection.newSession('/repo', {
+      hidden: 'titles',
+      localPlugins: ['/plugin'],
+      mcpServers: [{ type: 'http', name: 'kettu', url: 'http://127.0.0.1:9/mcp', headers: [] }],
+    })
     const query = s.sdk.last
-    expect(query.options).toMatchObject({ persistSession: false, settingSources: [] })
+    expect(query.options).toMatchObject({
+      persistSession: false,
+      settingSources: [],
+      tools: [],
+      strictMcpConfig: true,
+    })
+    expect(typeof query.options.systemPrompt).toBe('string')
+    expect(query.options.plugins).toBeUndefined()
+    expect(query.mcpServers).toBeUndefined()
     expect(query.flagSettings).toEqual({ disableAllHooks: true })
     await s.connection.removeHidden(sessionId, () => {})
     expect(query.closed).toBe(true)
     expect(s.sdk.calls.map((call) => call.method)).not.toContain('deleteSession')
+  })
+
+  it('forwards setPromptSuggestionsPaused and ignores unsupported older CLI errors', async () => {
+    const s = await setup()
+    const { sessionId } = await s.connection.newSession('/repo', { suggestions: true })
+    await s.connection.setPromptSuggestionsPaused!(sessionId, true)
+    await s.connection.setPromptSuggestionsPaused!(sessionId, false)
+    expect(s.sdk.last.calls.filter((c) => c.method === 'setPromptSuggestionsPaused')).toEqual([
+      { method: 'setPromptSuggestionsPaused', args: [true] },
+      { method: 'setPromptSuggestionsPaused', args: [false] },
+    ])
+    s.sdk.last.setPromptSuggestionsPaused = async () => {
+      throw new Error('unsupported control subtype')
+    }
+    await expect(s.connection.setPromptSuggestionsPaused!(sessionId, true)).resolves.toBeUndefined()
+  })
+
+  it('auto-allows safe Kettu gateway lookups and autoAllow tools via call_kettu_tool while still asking for privileged tools', async () => {
+    const s = await setup()
+    const target = new Target()
+    const { sessionId } = await s.connection.newSession('/repo', {
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'kettu',
+          url: 'http://127.0.0.1:9/mcp',
+          headers: [],
+          autoAllow: ['read_memory'],
+        },
+      ],
+    })
+    s.connection.register(sessionId, target)
+    // Schema lookup (no arguments) is read-only and auto-allowed.
+    const lookup = await s.sdk.last.options.canUseTool!(
+      'mcp__kettu__call_kettu_tool',
+      { tool: 'terminal_run' },
+      { signal: new AbortController().signal, toolUseID: 'tu-1' },
+    )
+    expect(lookup).toMatchObject({ behavior: 'allow' })
+    // Calling a tool listed in kettu's autoAllow is auto-allowed.
+    const safe = await s.sdk.last.options.canUseTool!(
+      'mcp__kettu__call_kettu_tool',
+      { tool: 'read_memory', arguments: { layer: 'project', id: 'foo' } },
+      { signal: new AbortController().signal, toolUseID: 'tu-2' },
+    )
+    expect(safe).toMatchObject({ behavior: 'allow' })
+    expect(target.asked).toHaveLength(0)
+    // Calling a privileged tool or an external server still asks the user.
+    const pending1 = s.sdk.last.options.canUseTool!(
+      'mcp__kettu__call_kettu_tool',
+      { tool: 'terminal_run', arguments: { command: 'rm -rf /tmp/x' } },
+      { signal: new AbortController().signal, toolUseID: 'tu-3' },
+    )
+    await settle()
+    expect(target.asked).toHaveLength(1)
+    target.asked[0]!.answer('cancelled')
+    await pending1
+
+    const pending2 = s.sdk.last.options.canUseTool!(
+      'mcp__kettu__call_kettu_tool',
+      { server: 'other', tool: 'read_memory', arguments: {} },
+      { signal: new AbortController().signal, toolUseID: 'tu-4' },
+    )
+    await settle()
+    expect(target.asked).toHaveLength(2)
+    target.asked[1]!.answer('cancelled')
+    await pending2
   })
 
   it("reads plan limits signed in as the user's Claude Code is, with nothing else of theirs", async () => {
@@ -4129,6 +4375,21 @@ describe('sessions', () => {
     expect(await s.connection.collect(sessionId, 'Title these')).toEqual(['Done.'])
   })
 
+  it('collects a multimodal hidden turn with image PromptBlocks', async () => {
+    const s = await setup()
+    const { sessionId } = await s.connection.newSession('/repo', { hidden: 'side' })
+    expect(
+      await s.connection.collect(sessionId, [
+        { type: 'text', text: 'Inspect this' },
+        { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+      ]),
+    ).toEqual(['Done.'])
+    expect(s.sdk.last.inputs[0]?.message.content).toEqual([
+      { type: 'text', text: 'Inspect this' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+    ])
+  })
+
   it("answers a page's question in a session with no tool, server, setting or history", async () => {
     const s = await setup()
     s.sdk.script = (query) => {
@@ -4187,6 +4448,53 @@ describe('sessions', () => {
       disableAllHooks: true,
       env: { ANTHROPIC_BASE_URL: 'https://example.com', ANTHROPIC_AUTH_TOKEN: 'token' },
       apiKeyHelper: '/usr/local/bin/key',
+    })
+  })
+
+  it('applies model, effort and fast overrides in answerQuestion before sending the prompt', async () => {
+    const s = await setup()
+    s.sdk.init.models = [
+      {
+        value: 'default',
+        displayName: 'Default',
+        description: 'Opus 4.7',
+        resolvedModel: 'claude-opus-4-7',
+        supportsEffort: true,
+        supportedEffortLevels: ['low', 'medium', 'high', 'max'],
+        supportsFastMode: true,
+      },
+      {
+        value: 'sonnet',
+        displayName: 'Sonnet 4.6',
+        description: 'Sonnet',
+        resolvedModel: 'claude-sonnet-4-6',
+        supportsEffort: true,
+        supportedEffortLevels: ['low', 'medium', 'high'],
+        supportsFastMode: true,
+      },
+    ]
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(assistant(query, 'msg_1', [{ type: 'text', text: 'Overridden.' }]))
+      query.finish()
+    }
+    const answer = await s.connection.answerQuestion!(
+      '/repo',
+      [{ type: 'text', text: 'Hi' }],
+      () => {},
+      new AbortController().signal,
+      { model: 'sonnet', effort: 'low', fast: true },
+    )
+    expect(answer).toBe('Overridden.')
+    const query = s.sdk.last
+    expect(query.calls).toContainEqual({ method: 'setModel', args: ['sonnet'] })
+    expect(query.calls).toContainEqual({
+      method: 'applyFlagSettings',
+      args: [{ effortLevel: 'low', ultracode: false }],
+    })
+    expect(query.calls).toContainEqual({
+      method: 'applyFlagSettings',
+      args: [{ fastMode: true, ultracode: false }],
     })
   })
 
@@ -5318,7 +5626,7 @@ describe('background tasks', () => {
     expect(texts).toEqual(['Because.'])
     expect(query.calls).toContainEqual({
       method: 'askSideQuestion',
-      args: ['And then?', [{ question: 'Why?', response: 'Because.' }]],
+      args: [nativeSidePrompt('And then?'), [{ question: 'Why?', response: 'Because.' }]],
     })
     s.sdk.sideAnswer = { response: '(No answer available.)', synthetic: true }
     expect(
@@ -5330,6 +5638,90 @@ describe('background tasks', () => {
       ),
     ).toEqual({ text: '(No answer available.)', synthetic: true })
     expect(texts).toEqual(['Because.'])
+    await expect(
+      s.connection.sideQuestion!(
+        sessionId,
+        {
+          question: 'See screenshot',
+          images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
+          history: [],
+        },
+        events,
+        new AbortController().signal,
+      ),
+    ).rejects.toBeInstanceOf(SideQuestionUnsupported)
+
+    // Matching overrides stay on askSideQuestion, while differing overrides trigger fallback.
+    s.sdk.sideAnswer = { response: 'Matched.', synthetic: false }
+    await expect(
+      s.connection.sideQuestion!(
+        sessionId,
+        { question: 'Different model', history: [], model: 'haiku' },
+        events,
+        new AbortController().signal,
+      ),
+    ).rejects.toBeInstanceOf(SideQuestionUnsupported)
+    await expect(
+      s.connection.sideQuestion!(
+        sessionId,
+        { question: 'Different effort', history: [], effort: 'low' },
+        events,
+        new AbortController().signal,
+      ),
+    ).rejects.toBeInstanceOf(SideQuestionUnsupported)
+    await expect(
+      s.connection.sideQuestion!(
+        sessionId,
+        { question: 'Different fast', history: [], fast: true },
+        events,
+        new AbortController().signal,
+      ),
+    ).rejects.toBeInstanceOf(SideQuestionUnsupported)
+
+    query.finish()
+    await turn
+  })
+
+  it('frames native side questions with boundary instructions without mutating main thread state', async () => {
+    const { s, target, sessionId, query, turn } = await open()
+    const entriesBefore = target.entries()
+    const sentBefore = [...target.sent]
+    const effectsBefore = [...target.effects]
+    const inputsBefore = [...query.inputs]
+    const ask = { question: 'Can this project resume on another computer?', history: [] }
+
+    s.sdk.sideAnswer = { response: 'Yes, by opening the same repository there.', synthetic: false }
+    const texts: string[] = []
+    const answer = await s.connection.sideQuestion!(
+      sessionId,
+      ask,
+      { text: (text) => texts.push(text), step: () => {} },
+      new AbortController().signal,
+    )
+
+    expect(answer).toEqual({
+      text: 'Yes, by opening the same repository there.',
+      synthetic: false,
+    })
+    expect(texts).toEqual(['Yes, by opening the same repository there.'])
+    expect(ask.question).toBe('Can this project resume on another computer?')
+    const call = query.calls.find((entry) => entry.method === 'askSideQuestion')
+    expect(call).toEqual({
+      method: 'askSideQuestion',
+      args: [nativeSidePrompt('Can this project resume on another computer?'), null],
+    })
+    expect(String(call?.args[0])).toContain(NATIVE_SIDE_BOUNDARY)
+    expect(String(call?.args[0])).toContain(
+      'Side question:\nCan this project resume on another computer?',
+    )
+
+    // Main conversation prefix, streaming inputs, and thread state stay untouched.
+    expect(s.sdk.queries).toHaveLength(1)
+    expect(query.inputs).toEqual(inputsBefore)
+    expect(target.entries()).toEqual(entriesBefore)
+    expect(target.sent).toEqual(sentBefore)
+    expect(target.effects).toEqual(effectsBefore)
+
     query.finish()
     await turn
   })
@@ -5611,7 +6003,7 @@ describe('prompt suggestions', () => {
   const suggestions = (target: Target) =>
     target.effects.flatMap((effect) => (effect.kind === 'suggestion' ? [effect.text] : []))
 
-  it('asks Claude Code for them only for a session that wants them, never a hidden one', async () => {
+  it('asks Claude Code for them only for a session that wants them on CLI >= 2.1.280, never a hidden or older CLI session', async () => {
     const s = await setup()
     await s.connection.newSession('/repo')
     expect(s.sdk.last.options.promptSuggestions).toBeUndefined()
@@ -5619,6 +6011,16 @@ describe('prompt suggestions', () => {
     expect(s.sdk.last.options.promptSuggestions).toBe(true)
     await s.connection.newSession('/repo', { suggestions: true, hidden: 'side' })
     expect(s.sdk.last.options.promptSuggestions).toBeUndefined()
+
+    // Older CLI (< 2.1.280) cannot pause suggestions when backgrounded, so keep them off.
+    const older = await setup({}, undefined, { cliVersion: '2.1.279' })
+    await older.connection.newSession('/repo', { suggestions: true })
+    expect(older.sdk.last.options.promptSuggestions).toBeUndefined()
+
+    // Unproven / missing CLI version also stays off (fail-closed).
+    const unknown = await setup({}, undefined, { cliVersion: null })
+    await unknown.connection.newSession('/repo', { suggestions: true })
+    expect(unknown.sdk.last.options.promptSuggestions).toBeUndefined()
   })
 
   it('passes on the suggestion that comes after the turn went idle', async () => {
@@ -5875,6 +6277,28 @@ describe('the connection', () => {
       email: null,
     })
     expect(s.sdk.calls.map((call) => call.method)).not.toContain('usage')
+  })
+
+  it('reads the plan limits and account away from a session on a model provider', async () => {
+    const s = await setup()
+    const env = {
+      ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic',
+      ANTHROPIC_AUTH_TOKEN: 'provider-key',
+      ANTHROPIC_API_KEY: '',
+      ANTHROPIC_MODEL: 'deepseek-chat',
+    }
+    await s.connection.newSession('/repo', { providerLaunch: { env, claudeFlagEnv: env } })
+    const provider = s.sdk.queries.at(-1)!
+    provider.accountInfo = async () => ({
+      tokenSource: 'ANTHROPIC_AUTH_TOKEN',
+      apiProvider: 'firstParty',
+    })
+
+    const limits = await s.connection.readLimits?.()
+
+    expect(limits).not.toEqual([])
+    expect(s.accounts.at(-1)).toEqual(expect.objectContaining({ kind: 'account' }))
+    expect(provider.calls.map((call) => call.method)).not.toContain('usage')
   })
 
   it('classifies auth status fallback as gateway when user settings.json configures ANTHROPIC_AUTH_TOKEN', async () => {

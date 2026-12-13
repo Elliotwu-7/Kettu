@@ -120,6 +120,7 @@
     "send_message": "发送消息",
     "stop_session": "停止会话",
     "request_decision": "请你选方案",
+    "post_inbox": "发送收件箱消息",
     "request_file_access": "请求文件访问权限",
     "set_plan": "更新计划",
     "report_problem": "起草问题报告",
@@ -251,6 +252,26 @@
   },
   "permission": {
     "outsideScope": "超出此定时任务的权限：{{level}}。",
+    "autoReview": {
+      "escalated": "自动审查 · 已升级确认",
+      "approved": "自动审查 · 已自动放行",
+      "approvedNote": "自动审查已放行",
+      "mode": {
+        "default": "默认模式",
+        "acceptEdits": "接受编辑",
+        "auto": "自动模式",
+        "plan": "计划模式"
+      },
+      "trigger": {
+        "effective_grant": "命中权限询问规则",
+        "default_grant": "默认权限策略要求确认",
+        "cross_project_isolation": "触发跨项目隔离边界",
+        "secure_mode": "安全模式要求人工确认",
+        "default_fallback": "未命中自动放行规则，回退到人工确认",
+        "force_ask_hook": "前置工具钩子强制要求确认",
+        "unknown": "策略触发：{{type}}"
+      }
+    },
     "answer": {
       "allowOnce": "已允许一次",
       "allowAlways": "已始终允许",
@@ -334,7 +355,7 @@
       "timeout": "没有及时回答",
       "revoked": "本次会话已允许，后来撤回"
     },
-    "where": "点按、输入和截图，截图会交给这个智能体的模型服务商"
+    "where": "点按、输入和截图，截图会交给这个智能体的模型 API"
   },
   "terminalAccess": {
     "decision": {
@@ -835,6 +856,12 @@
       "noneWithNote": "都没选：{{note}}"
     },
     "decisionUndo": "撤回了上一次选择",
+    "inboxAnswer": {
+      "withLabel": "来自收件箱的回复：{{label}}",
+      "withLabelAndNote": "来自收件箱的回复：{{label}} — {{note}}",
+      "withNote": "来自收件箱的回复：{{note}}",
+      "bare": "来自收件箱的回复"
+    },
     "fileAccessReopened": "Kettu 已获得完全磁盘访问权限并重新打开 · 接着刚才的任务",
     "fileAccessAllowed": "已允许读取 {{label}}，接着刚才的任务"
   },
@@ -989,11 +1016,12 @@
     "commitRepo": "提交 {{repo}} 的改动",
     "more_other": "再显示 {{count}} 个文件",
     "fewer": "收起",
-    "openInFiles": "在文件面板中打开"
+    "openInFiles": "在文件面板中打开",
+    "openInFilesShort": "打开文件",
+    "openGroupInFiles": "在文件面板中打开 {{name}} 中的文件"
   },
   "workspace": {
     "title": "工作区",
-    "chipShort": "工作区",
     "chip_other": "{{name}} + {{count}} 个目录",
     "foldersTitle": "授权目录",
     "writable": "可写",
@@ -1014,6 +1042,7 @@
     },
     "scripts": {
       "title": "项目脚本",
+      "manage": "管理脚本…",
       "addShort": "添加",
       "addButton": "添加项目脚本",
       "addTitle": "添加项目脚本",
@@ -1120,6 +1149,23 @@
     "below_other": "下面还有 {{count}} 条",
     "commentsTag_other": "{{count}} 条评论"
   },
+  "interSessionQueue": {
+    "label": "等待执行的任务：{{count}} 项",
+    "header": "等待执行 ({{count}})",
+    "headerRunningNote": "当前任务完成后按顺序自动执行",
+    "headerIdleNote": "来自其他会话的按顺序排队任务",
+    "runningNow": "正在执行",
+    "runningFallback": "当前任务执行中",
+    "next": "下一项",
+    "queued": "排队中",
+    "fromSource": "来自 {{source}}",
+    "emptySummary": "未命名任务",
+    "details": "查看",
+    "showAll": "查看全部",
+    "hide": "收起",
+    "above_other": "上面还有 {{count}} 项",
+    "below_other": "下面还有 {{count}} 项"
+  },
   "agentStart": {
     "installing": "正在安装 {{agent}}…",
     "installingSdk": "正在安装 Claude Agent SDK…",
@@ -1161,7 +1207,7 @@
     "openProject": "打开项目…",
     "agent": "智能体",
     "chooseAgentShort": "选择智能体",
-    "noProject": "不属于项目",
+    "noProject": "无项目",
     "searchProjects": "搜索项目…",
     "searchProjectsLabel": "搜索项目",
     "recent": "最近",
@@ -1416,7 +1462,7 @@
       "about": {
         "claude-code": "Anthropic 出品，用 Claude 订阅或 API key 登录。",
         "codex": "OpenAI 出品，用 ChatGPT 或 API key 登录。",
-        "opencode": "开源，可以接任意模型服务商。",
+        "opencode": "开源，可以接任意模型 API。",
         "pi": "小巧、可扩展的终端智能体。"
       },
       "found": "已在这台电脑上找到",
@@ -1484,6 +1530,8 @@
       "stepPinOption": "单独指定",
       "stepFollowCurrentLabel": "当前跟随任务所选模型：",
       "runOnHostLabel": "执行电脑：",
+      "stepPermissionLabel": "权限模式：",
+      "stepPermissionFollow": "跟随工作流",
       "stepHintHeading": "步骤说明",
       "zoomIn": "放大",
       "zoomOut": "缩小",
@@ -1624,10 +1672,14 @@
     "unsupported": "这台电脑还不能在会话中查找"
   },
   "continueLimit": {
-    "planned": "{{time}} 自动继续 · {{limit}}限额",
+    "planned": "将在 {{time}} 限额重置后自动继续",
+    "plannedWithLimit": "将在 {{time}} 限额重置后自动继续 · {{limit}}限额",
     "off": "不会自动继续",
-    "cancel": "不继续",
+    "cancel": "取消自动继续",
     "cancelFailed": "没能取消自动继续"
+  },
+  "protocolConversion": {
+    "useAnotherProvider": "换一个 API"
   },
   "limitReached": {
     "title": "{{limit}}限额已用完",
@@ -1987,6 +2039,7 @@
     },
     "copy": "复制{{what}}",
     "copied": "已复制",
+    "collapse": "收起",
     "section": {
       "command": "命令",
       "output": "输出",
@@ -2108,7 +2161,7 @@
       "modes": {
         "ask": {
           "name": "每次询问",
-          "description": "工作区之外的改动和命令需要确认"
+          "description": "文件修改和命令执行前均需确认"
         },
         "accept-edits": {
           "name": "自动接受编辑",
@@ -2125,6 +2178,41 @@
       }
     },
     "hint": "“{{hint}}”",
+    "autoPool": {
+      "popoverTitle": "Auto 候选模型池",
+      "taskStrategyLabel": "本次任务步骤选模策略",
+      "strategyDefault": "沿用默认策略",
+      "strategyAuto": "本次启用 Auto",
+      "defaultModeHint": "当前步骤沿用默认工作流设置。切到“本次启用 Auto”可为本次任务动态选模或覆写候选池。",
+      "triggerDefault": "Auto 候选池",
+      "triggerAll": "Auto · 全部模型",
+      "triggerSettingsCount": "Auto · 沿用设置（{{count}}）",
+      "triggerOverrideAll": "Auto · 全部（本次覆盖）",
+      "triggerOverrideCount": "Auto · 本次覆盖（{{count}}）",
+      "inheritBadge": "沿用设置中的默认候选集合",
+      "overrideBadge": "仅覆盖本次任务（不改写默认设置）",
+      "resetToSettings": "恢复沿用设置",
+      "modeLabel": "Auto 候选范围",
+      "modeAll": "全部已允许模型",
+      "modePool": "限定候选模型",
+      "modePoolCount": "已限定（{{count}}）",
+      "allHint": "Auto 可从「设置 › 智能体」中已允许的智能体及其任意模型中自动选择。",
+      "removeCandidate": "移除 {{agent}} · {{model}}",
+      "emptyWarning": "尚未选择任何候选模型。Auto 步骤将暂停并提示调整，不会静默回退到不限范围。",
+      "noneUsableWarning": "当前候选池中没有可用模型。请在设置中启用智能体 / 打开 Auto 许可，或调整本次候选池。",
+      "pinConflictWarning": "以下固定步骤的模型不在候选池内：{{steps}}。执行前将暂停等待调整，不会绕过候选池。",
+      "reviewConflictWarning": "该工作流包含交叉审查步骤，至少需要 2 个不同候选模型。当前可用模型不足 2 个，审查步骤将暂停等待确认。",
+      "noAgents": "当前主机没有已启用且可执行工作流步骤的智能体。",
+      "readingModels": "正在加载模型列表…",
+      "noModelsForAgent": "暂未读取到模型列表。",
+      "customBadge": "自定义",
+      "issue": {
+        "disabled": "智能体已停用",
+        "removed": "智能体已移除",
+        "notAllowed": "未开启 Auto",
+        "modelMissing": "模型不可用"
+      }
+    },
     "pinEveryTask": "为每个需求固定步骤",
     "suggest": {
       "steps_other": "{{count}} 步"
@@ -2339,7 +2427,8 @@
       "plugin": "插件",
       "mcp-server": "MCP 服务器",
       "agent-plugin": "插件",
-      "workflow": "工作流"
+      "workflow": "工作流",
+      "theme": "主题"
     },
     "visibility": {
       "public": "所有人",
@@ -2571,8 +2660,46 @@
     "send": "问",
     "quoted": "引用的段落",
     "removeQuote": "去掉引用",
+    "images": {
+      "add": "添加图片",
+      "list": "已添加的图片",
+      "remove": "移除 {{name}}",
+      "dropTitle": "松开以添加图片",
+      "dropHint": "单次最多 {{count}} 张图片",
+      "limit": "单条侧聊问题最多附带 {{max}} 张图片",
+      "onlyImages": "侧聊仅支持添加图片附件",
+      "unsupported": "{{agent}} 暂不支持在侧聊中接收图片",
+      "unsupportedHint": "{{agent}} 不支持图片输入，请移除图片后再发送。",
+      "count_other": "{{count}} 张图片"
+    },
     "seconds": "{{n}} 秒",
-    "by": "由 {{agent}} 回答"
+    "by": "由 {{agent}} 回答",
+    "controls": {
+      "followSession": "跟随当前会话",
+      "followSessionShort": "跟随会话",
+      "followSessionValue": "跟随会话（{{value}}）",
+      "agentDefault": "智能体默认",
+      "model": "模型",
+      "modelAria": "侧聊模型：{{value}}",
+      "modelFollowTip": "模型：{{model}}（跟随当前会话）",
+      "modelOverrideTip": "模型：{{agent}} · {{model}}",
+      "modelCrossAgentTip": "{{agent}} · {{model}}（临时会话）",
+      "moreModels": "更多模型",
+      "otherAgents": "其他智能体",
+      "otherAgentsNote": "临时会话",
+      "effort": "思考深度",
+      "effortAria": "思考深度：{{value}}",
+      "effortAuto": "默认",
+      "effortFollowTip": "思考深度：{{value}}（跟随当前会话）",
+      "effortOverrideTip": "思考深度：{{value}}",
+      "fast": "快速",
+      "fastOffBadge": "标准",
+      "fastAria": "快速模式",
+      "fastOnTip": "快速模式：已开启",
+      "fastOffTip": "快速模式：已关闭",
+      "fastFollowOnTip": "快速模式：已开启（跟随当前会话）",
+      "fastFollowOffTip": "快速模式：已关闭（跟随当前会话）"
+    }
   },
   "genui": {
     "waiting": "等待确认",
@@ -2791,6 +2918,7 @@
     "translation": "译文",
     "translated": "译文",
     "translatedBy": "由 {{agent}} 翻译",
+    "translatedByFallback": "由 {{agent}} 翻译（已从 {{from}} 自动回退）",
     "switchLabel": "思考摘要原文与译文切换",
     "failed": "翻译失败",
     "empty": "没有返回译文。"

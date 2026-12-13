@@ -22,6 +22,7 @@ import type {
   SideChatStep,
   StopReason,
   TokenTotals,
+  ToolAutoReview,
   UserContent,
 } from '@shared/thread'
 import type { Shell } from './command-safety'
@@ -48,6 +49,8 @@ export interface PermissionRequest {
   risk?: 'safe' | 'risky' | 'destructive'
   /** 面向用户的拦截原因说明（例如 Auto 模式下解释为何需要审批）。 */
   reason?: string
+  /** Upstream auto-review approval metadata (e.g. Antigravity CLI 1.5.25+ `autoReview`). */
+  autoReview?: ToolAutoReview
   /**
    * Authoritative MCP origin when this permission request is for a concrete MCP tool call
    * (used for Bot-level persistent MCP tool authorization across harnesses).
@@ -226,6 +229,16 @@ export interface SessionSetup {
   config: ConfigOption[]
   /** The version of the harness's program that runs the session, when the agent says. */
   harnessVersion?: string
+  /**
+   * Per-model `thought_level` options reported up front for every listed model (e.g. Claude
+   * Code's `init.models`); `null` marks a model known to offer no effort levels.
+   */
+  modelLevels?: Record<string, ConfigOption | null>
+  /**
+   * Per-model speed tier options (`fast-mode` / `service-tier`) reported up front for every
+   * listed model (e.g. Codex's `model/list`); `null` marks a model known to offer no speed tiers.
+   */
+  modelSpeeds?: Record<string, ConfigOption | null>
 }
 
 /** A session the agent opened, with its own id for it. */
@@ -271,10 +284,22 @@ export class RewindPointMissingError extends AgentRequestError {
   }
 }
 
+/** Optional per-question model, reasoning effort, and fast-mode overrides for side chat. */
+export interface SideQuestionOverrides {
+  /** Optional model override (unset follows the session's model or target agent default). */
+  model?: string | null
+  /** Optional reasoning effort override (unset follows the session's effort or target default). */
+  effort?: string | null
+  /** Optional fast-mode override (unset follows the session's fast mode or target default). */
+  fast?: boolean | null
+}
+
 /** A side question as a connection answers it. */
-export interface SideQuestion {
+export interface SideQuestion extends SideQuestionOverrides {
   /** The question, with the passage it is about quoted before it. */
   question: string
+  /** Optional image blocks attached to the side question. */
+  images?: readonly PromptImageBlock[]
   /** The earlier questions and answers of the same side chat, oldest first. */
   history: readonly { question: string; answer: string }[]
   /**
@@ -282,6 +307,12 @@ export interface SideQuestion {
    * stays the session's and reads its cache.
    */
   options?: SessionOptions
+  /**
+   * Lightweight mode for ephemeral background forks (such as next-message suggestions): lowers
+   * reasoning effort to the lowest supported tier and forces the standard service tier on the fork
+   * without mutating parent session settings.
+   */
+  lightweight?: boolean
 }
 
 /** Live steering handle for an actively running side-chat turn (e.g., Codex fork thread). */
@@ -290,7 +321,7 @@ export interface SideTurnSteerHandle {
    * Steers supplemental guidance directly into the running side-chat turn.
    * Returns `'promptRequired'` when no active turn can receive steering.
    */
-  steer(text: string): Promise<'injected' | 'promptRequired'>
+  steer(text: string, images?: readonly PromptImageBlock[]): Promise<'injected' | 'promptRequired'>
 }
 
 export interface SideAnswerEvents {
@@ -308,6 +339,16 @@ export interface SideAnswer {
   /** What answering it took, where the agent reports it. */
   tokens?: TokenTotals | null
   model?: string | null
+  /** Per-model token breakdown when multiple models participated in the turn. */
+  models?: ModelTokens[]
+  /** End-to-end wall-clock duration of the request in milliseconds. */
+  durationMs?: number | null
+  /** Subprocess cold-start / handshake duration in milliseconds, when applicable. */
+  coldStartMs?: number | null
+  /** Wall-clock duration spent opening the fork session in milliseconds. */
+  forkOpenMs?: number | null
+  /** Wall-clock duration spent collecting the turn response in milliseconds. */
+  collectDurationMs?: number | null
 }
 
 /** The agent's version has no side question of its own, so another way must answer. */
@@ -378,8 +419,17 @@ export type McpServer =
 export type PromptBlock =
   | { type: 'text'; text: string }
   | { type: 'image'; mimeType: string; data: string; uri?: string }
+  | { type: 'audio'; mimeType: string; data: string; uri?: string }
   | { type: 'resource_link'; uri: string; name: string; mimeType?: string; size?: number }
-  | { type: 'resource'; resource: { uri: string; mimeType: string; text: string } }
+  | {
+      type: 'resource'
+      resource:
+        | { uri: string; mimeType: string; text: string }
+        | { uri: string; mimeType: string; blob: string }
+    }
+
+/** An image content block carried in a prompt or side-chat turn. */
+export type PromptImageBlock = Extract<PromptBlock, { type: 'image' }>
 
 export function promptBlocks(content: readonly UserContent[]): PromptBlock[] {
   // What a mentioned item adds is read as the message is sent, and goes as blocks of its own.
@@ -458,8 +508,31 @@ export interface PromptResult {
   stopReason: StopReason
   tokens: TokenTotals | null
   models: ModelTokens[]
+  /** Provider turn identifier for the completed turn, when reported (e.g. Codex turn id). */
+  turnId?: string
   /** Next-message suggestion extracted from a hidden reply-tail marker (`<!--kettu-next: ...-->`). */
   markerSuggestion?: { text: string | null; status: MarkerSuggestStatus }
+}
+
+/** One-shot next-message sample returned natively by an agent (e.g. Codex `thread/sample`). */
+export interface SampleNextMessageResult {
+  text: string | null
+  sourceTurnId?: string
+  tokens?: TokenTotals | null
+  model?: string | null
+}
+
+/** Text, token usage, model, and timing collected from a single hidden turn. */
+export interface CollectedTurn {
+  texts: string[]
+  tokens: TokenTotals | null
+  model: string | null
+  /** Per-model token breakdown when the adapter reports per-model totals. */
+  models?: ModelTokens[]
+  /** Total wall-clock duration of the collect turn in milliseconds. */
+  durationMs: number
+  /** Subprocess cold-start / handshake duration in milliseconds, when a fresh process started. */
+  coldStartMs?: number | null
 }
 
 /** Per-send options for `prompt` and `steer`. */
@@ -472,7 +545,8 @@ export interface PromptOptions {
 }
 
 /** What Kettu opens a session no thread shows for. */
-export type HiddenPurpose = 'options' | 'limits' | 'context' | 'titles' | 'sample' | 'side'
+export type HiddenPurpose =
+  'options' | 'limits' | 'context' | 'titles' | 'sample' | 'side' | 'suggest'
 
 /** How a session is opened, loaded, resumed or forked. */
 export interface SessionOptions {
@@ -711,10 +785,19 @@ export interface AgentConnection {
     options?: PromptOptions,
   ): Promise<PromptResult>
   /**
-   * Prompts a session no thread shows, such as one made for a report, with `text`, and returns
-   * the text of each agent message of the turn, in order. Its other updates are dropped.
+   * Prompts a session no thread shows, such as one made for a report or side question, with text
+   * or prompt blocks, and returns the text of each agent message of the turn, in order. Its other
+   * updates are dropped.
    */
-  collect(sessionId: string, text: string): Promise<string[]>
+  collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]>
+  /**
+   * Like `collect`, while also returning token usage, model, and timing metrics when the adapter
+   * observes them during the turn.
+   */
+  collectWithUsage?(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+  ): Promise<CollectedTurn>
   /**
    * Sends a message into the running turn. An agent with no turn running answers
    * `promptRequired` instead of starting one, and the message stays Kettu's.
@@ -759,6 +842,24 @@ export interface AgentConnection {
     optionId: string,
     value: string | boolean,
   ): Promise<ConfigOption[]>
+  /**
+   * Returns true when an Antigravity (`agy acp`) session subprocess has been observed with an
+   * empty model table or model lookup failure and should be evicted before the next retry.
+   */
+  isAgySessionPoisoned?(sessionId: string): boolean
+  /** Pauses or resumes agent-side post-turn prompt suggestions when the session is out of view. */
+  setPromptSuggestionsPaused?(sessionId: string, paused: boolean): Promise<void>
+  /**
+   * Samples a one-shot next-message suggestion on `sessionId` (such as Codex `thread/sample`)
+   * without forking the thread or mutating its prompt prefix. Returns `null` when unsupported,
+   * aborted, or when the thread has no matching completed turn.
+   */
+  sampleNextMessage?(
+    sessionId: string,
+    prompt: string,
+    signal: AbortSignal,
+    expectedTurnId?: string | null,
+  ): Promise<SampleNextMessageResult | null>
 
   /**
    * Whether it can open sessions for Kettu's own use and remove them without a trace in the
@@ -789,6 +890,7 @@ export interface AgentConnection {
     prompt: readonly PromptBlock[],
     onText: (text: string) => void,
     signal: AbortSignal,
+    options?: SideQuestionOverrides,
   ): Promise<string>
 
   /**

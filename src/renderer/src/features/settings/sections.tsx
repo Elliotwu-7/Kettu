@@ -32,13 +32,14 @@ import {
   DEFAULT_SETTINGS,
   MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
   NEW_SESSION_LISTS,
+  NEW_SESSION_WORKSPACES,
+  normalizeNewSessionWorkspace,
   normalizeSessionTitleConstraints,
   RUNNING_SENDS,
   THOUGHT_EXPAND_MODES,
   ZOOM_LEVELS,
   stepZoom,
   type CustomProxyUrlIssue,
-  type EffortControl as EffortControlStyle,
   type LightModel,
   type SettingsFile,
   type ThinkingTranslationModel,
@@ -93,7 +94,6 @@ import { agentName, isInstalled, menuAgents, usableAgents } from '@renderer/stor
 import { useHostScope } from '@renderer/stores/host-scope'
 import { openSettingsRow } from '@renderer/stores/view'
 import { advancedProxyBrowserLinkage } from '@renderer/stores/browser-proxy-state'
-import { useSettingsStore } from '@renderer/stores/settings'
 import { useOtherHost } from '@renderer/stores/hosts'
 import { moveBoardPlacement } from '@renderer/features/shell/open-surfaces'
 import { setNewSessionBoardMode, useViewStore } from '@renderer/stores/view'
@@ -101,7 +101,13 @@ import { homeStart } from '@renderer/web/host-path'
 import { askHostPath } from '@renderer/web/host-path-request'
 import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
 import { openReport } from '@renderer/stores/report'
-import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
+import {
+  archivedHostKey,
+  refreshArchivedStats,
+  refreshHostSessions,
+  useArchivedStatsStore,
+} from '@renderer/stores/archived-sessions'
+import { hostOfSession, sessionArchived, useSessionsStore } from '@renderer/stores/sessions'
 import { loadSiteIcons, useDefaultBrowser } from '@renderer/stores/site-icons'
 import { loadBrought } from '@renderer/stores/sign-ins'
 import { browserDevice } from '@renderer/web/device-name'
@@ -127,16 +133,7 @@ import {
 import type { AllowedSite } from './allowed-sites'
 import { LanguageFlag } from './language-flag'
 import { modelGroups, modelName, pinnedValue } from './model-picker-options'
-import {
-  BlockLine,
-  FlashMark,
-  GroupNote,
-  ItemLine,
-  Notice,
-  PendingItemRow,
-  RowLine,
-  Thing,
-} from './rows'
+import { BlockLine, GroupNote, ItemLine, Notice, PendingItemRow, RowLine, Thing } from './rows'
 import { useApply } from './use-apply'
 
 /** The settings of the host the section shows, this computer's own keys among them. */
@@ -264,6 +261,8 @@ export function GeneralSwitch({
     | 'continueAfterLimit'
     | 'autoResumeInterrupted'
     | 'autoSwitchAccountOnLimit'
+    | 'autoArchiveFinishedSessions'
+    | 'autoArchiveFinishedBotWork'
     | 'promptSuggestions'
     | 'agentPasswords'
     | 'documentProjectFiles'
@@ -740,6 +739,22 @@ export function OutlineSummaries({ label }: { label: string }) {
   )
 }
 
+export function PromptCacheExpiryNotice({ label }: { label: string }) {
+  const checked =
+    useSettings().thread.promptCacheExpiryNotice ?? DEFAULT_SETTINGS.thread.promptCacheExpiryNotice
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        onChange={(v) => apply({ thread: { promptCacheExpiryNotice: v } })}
+      />
+    </>
+  )
+}
+
 export function PromptCacheDropNotice({ label }: { label: string }) {
   const checked =
     useSettings().thread.promptCacheDropNotice ?? DEFAULT_SETTINGS.thread.promptCacheDropNotice
@@ -913,14 +928,13 @@ type ColorMode = SettingsFile['appearance']['theme']
 
 const COLOR_MODES: readonly ColorMode[] = ['system', 'light', 'dark']
 
-/** The color mode, at the end of the Theme group's label, where search finds it as its own row. */
+/** The color mode selector in Settings > Appearance. */
 export function ColorMode() {
   const { t } = useTranslation('settings')
   const value = useSettings().appearance.theme
   const [apply, error] = useApply()
   return (
-    <span data-setting-row="color-mode" className="k-row k-end">
-      <FlashMark id="color-mode" />
+    <span className="k-end">
       <ControlError error={error} />
       <Segmented
         label={t('appearance.colorMode.name')}
@@ -1133,6 +1147,23 @@ export function BoardPlacement() {
   )
 }
 
+export function AutoHideFloatingBoard({ label, disabled }: { label: string; disabled?: boolean }) {
+  const checked =
+    useSettings().thread.autoHideFloatingBoard ?? DEFAULT_SETTINGS.thread.autoHideFloatingBoard
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        disabled={disabled}
+        onChange={(v) => apply({ thread: { autoHideFloatingBoard: v } })}
+      />
+    </>
+  )
+}
+
 export function NewSessionBoard() {
   const { t } = useTranslation('settings')
   const value = useViewStore((s) => s.newSessionBoardMode)
@@ -1165,6 +1196,46 @@ export function GuidedQuestions({ label }: { label: string }) {
   )
 }
 
+export function RestorePromptOnCancel({ label }: { label: string }) {
+  const checked =
+    useSettings().thread.restorePromptOnCancel ?? DEFAULT_SETTINGS.thread.restorePromptOnCancel
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        onChange={(v) => apply({ thread: { restorePromptOnCancel: v } })}
+      />
+    </>
+  )
+}
+
+export function RestoreAttachmentsOnCancel({
+  label,
+  disabled,
+}: {
+  label: string
+  disabled?: boolean
+}) {
+  const checked =
+    useSettings().thread.restoreAttachmentsOnCancel ??
+    DEFAULT_SETTINGS.thread.restoreAttachmentsOnCancel
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        disabled={disabled}
+        onChange={(v) => apply({ thread: { restoreAttachmentsOnCancel: v } })}
+      />
+    </>
+  )
+}
+
 export function ReduceMotion() {
   const { t } = useTranslation('settings')
   const value = useSettings().appearance.reduceMotion
@@ -1180,34 +1251,6 @@ export function ReduceMotion() {
           { value: 'always', label: t('appearance.reduceMotion.always') },
         ]}
         onChange={(v) => apply({ appearance: { reduceMotion: v } })}
-      />
-    </>
-  )
-}
-
-export function EffortControl() {
-  const { t } = useTranslation('settings')
-  // 外观页归属本端窗口（桌面端改本机并广播给 Web 端，Web 端经 WebSettings 与主机双向同步），避免受 HostPicker 影响
-  const value = useSettingsStore((s) => s.settings.appearance.effortControl)
-  const [error, setError] = useState<string | null>(null)
-  const apply = (effortControl: EffortControlStyle) => {
-    setError(null)
-    useSettingsStore
-      .getState()
-      .update({ appearance: { effortControl } })
-      .catch((e: unknown) => setError(errorMessage(e)))
-  }
-  return (
-    <>
-      <ControlError error={error} />
-      <Segmented
-        label={t('appearance.effortControl.name')}
-        value={value}
-        options={[
-          { value: 'dial', label: t('appearance.effortControl.dial') },
-          { value: 'segments', label: t('appearance.effortControl.segments') },
-        ]}
-        onChange={apply}
       />
     </>
   )
@@ -1238,6 +1281,21 @@ export function SidebarHover({ label }: { label: string }) {
         label={label}
         checked={checked}
         onChange={(v) => apply({ appearance: { sidebarHover: v } })}
+      />
+    </>
+  )
+}
+
+export function SidebarAutoFollow({ label }: { label: string }) {
+  const checked = useSettings().appearance.sidebarAutoFollow
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        onChange={(v) => apply({ appearance: { sidebarAutoFollow: v } })}
       />
     </>
   )
@@ -1603,6 +1661,28 @@ export function BackgroundFetch() {
         label={t('git.fetch.name')}
         checked={checked}
         onChange={(v) => apply({ git: { backgroundFetch: v } })}
+      />
+    </>
+  )
+}
+
+/** Default workspace policy for new project sessions on this host. */
+export function NewSessionWorkspaceChoice() {
+  const { t } = useTranslation('settings')
+  const value = normalizeNewSessionWorkspace(useSettings().git.newSessionWorkspace)
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSelect
+        label={t('git.newSessionWorkspace.name')}
+        value={value}
+        options={NEW_SESSION_WORKSPACES.map((mode) => ({
+          value: mode,
+          label: t(`git.newSessionWorkspace.${mode}`),
+          hint: t(`git.newSessionWorkspace.${mode}Hint`),
+        }))}
+        onChange={(v) => apply({ git: { newSessionWorkspace: v } })}
       />
     </>
   )
@@ -2510,18 +2590,28 @@ export function RememberedSitesList({ label }: { label: ReactNode }) {
 export function RemoveAll() {
   const { t } = useTranslation(['settings', 'common'])
   const { hostId, request } = useHostScope()
-  const count = useSessionsStore(
-    (s) => Object.values(s.byId).filter((summary) => hostOfSession(summary) === hostId).length,
-  )
+  const archivedStats = useArchivedStatsStore((s) => s.byHost[archivedHostKey(hostId)] ?? null)
+  const count = useSessionsStore((s) => {
+    let total = 0
+    for (const summary of Object.values(s.byId)) {
+      if (hostOfSession(summary) !== hostId) continue
+      if (archivedStats !== null && sessionArchived(s.byId, summary.id)) continue
+      total += 1
+    }
+    return total + (archivedStats?.total ?? 0)
+  })
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    void refreshArchivedStats(hostId)
+  }, [hostId, open])
   const remove = async () => {
     setBusy(true)
     setError(null)
     try {
       await request('sessions.removeAll', undefined)
-      useSessionsStore.getState().setAll(await request('sessions.list', {}), hostId)
+      await refreshHostSessions(hostId, { clearHydrated: true })
       toast(t('advanced.removeSessions.removed'))
     } catch (e) {
       setError(errorMessage(e))

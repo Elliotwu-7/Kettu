@@ -54,8 +54,13 @@ import {
 import { useSessionDragSource } from '@renderer/features/split/session-drag-model'
 import { useSidebarRowSortState } from '@renderer/features/split/sidebar-reorder'
 import { allPanes, paneWithSession } from '@renderer/features/split/layout'
-import { useBotsStore } from '@renderer/stores/bots'
+import {
+  hiddenProjectBotIdsKey,
+  parseHiddenProjectBotIds,
+  useBotsStore,
+} from '@renderer/stores/bots'
 import { openSession, useViewStore } from '@renderer/stores/view'
+import { useDraftedSelector } from '@renderer/features/session/composer/drafts'
 import { firstWaiting } from '@renderer/features/session/waiting-card'
 import { shownBotChatSessionId } from './activity-sessions'
 import { RemoteHostPill } from './host-pill'
@@ -263,13 +268,14 @@ export const SessionRow = memo(function SessionRow({
   const computedStatus = rowStatus(node, hasChildren && !expanded)
   const childWaiting =
     hasChildren && !expanded ? Math.max(0, node.permissionCount - node.own.permissionCount) : 0
-  // 项目侧边栏中的 bot_work 对用户只读，其自身权限由 Bot 处理或上报至主对话，行尾不展示需用户直接审批的黄点。
+  // Bot work sessions are read-only in the project sidebar; Bot-handled permissions show as running instead of a yellow user-approval dot.
   const baseStatus =
-    summary.origin === 'bot_work' && node.own.permissionCount > 0
+    summary.origin === 'bot_work' &&
+    (node.own.permissionCount > 0 || summary.status === 'awaiting_permission')
       ? {
           ...computedStatus,
           waiting: childWaiting,
-          running: computedStatus.running || node.own.permissionCount > 0,
+          running: true,
         }
       : computedStatus
   const status =
@@ -321,7 +327,17 @@ export const SessionRow = memo(function SessionRow({
   const projectPinned = pinScope === 'project'
   const projectPinnable = supportsProjectPin(summary)
   const showProjectPinMark = Boolean(indent) && !context && !branch && projectPinned
+  const hasDraft = useDraftedSelector(
+    (ids) =>
+      summary.archivedAt == null &&
+      (ids.has(summary.id) ||
+        (hasChildren &&
+          !expanded &&
+          children.some((child) => child.summary.archivedAt == null && ids.has(child.summary.id)))),
+    false,
+  )
   const hasEndContent =
+    hasDraft ||
     Boolean(botBadgeLabel) ||
     Boolean(dirTag) ||
     Boolean(remoteHostPill) ||
@@ -339,12 +355,21 @@ export const SessionRow = memo(function SessionRow({
     }
     if (event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const view = useViewStore.getState()
+      const projectsState = useProjectsStore.getState()
       const order = visibleOrder(
-        { ...view, hosts: sidebarHosts(), away: awayHosts() },
+        {
+          ...view,
+          hosts: sidebarHosts(),
+          away: awayHosts(),
+          hiddenBotIds: parseHiddenProjectBotIds(
+            hiddenProjectBotIdsKey(useBotsStore.getState().byId),
+          ),
+        },
         useSessionsStore.getState().byId,
-        useProjectsStore.getState().projects,
+        projectsState.projects,
         {},
-        useProjectsStore.getState().noProjects,
+        projectsState.noProjects,
+        projectsState.projectGroups,
       )
       selectRange(summary.id, current, order)
       return true
@@ -504,6 +529,18 @@ export const SessionRow = memo(function SessionRow({
             <span className="truncate">{dirTag.label}</span>
           </span>
         )}
+        {hasDraft && (
+          <span
+            data-session-draft-tag=""
+            title={t('row.draftTooltip')}
+            className={cn(
+              'kettu-draft-tag inline-flex h-4.25 shrink-0 items-center rounded px-1.25 text-caption leading-none text-tertiary',
+              current ? 'bg-surface' : 'bg-subtle',
+            )}
+          >
+            {t('row.draft')}
+          </span>
+        )}
         {remoteHostPill && <RemoteHostPill host={remoteHostPill} />}
         {showProjectPinMark && (
           <span
@@ -521,6 +558,7 @@ export const SessionRow = memo(function SessionRow({
             status={status}
             expiring={expiring}
             collapseEmpty={
+              hasDraft ||
               Boolean(botBadgeLabel) ||
               Boolean(remoteHostPill) ||
               Boolean(dirTag) ||
@@ -544,6 +582,7 @@ export const SessionRow = memo(function SessionRow({
         inSplit && 'kettu-row-in-view',
         away && 'text-(--faint)!',
       )}
+      data-kettu-slot="sidebar-item"
       data-sidebar-row=""
       data-session-id={summary.id}
       tabIndex={tabStop ? 0 : -1}
@@ -697,7 +736,7 @@ export const SessionRow = memo(function SessionRow({
         className="ui-as-chat-row"
         data-indent={indent || undefined}
         data-menu={menuOpen || moreOpen || undefined}
-        data-has-tools={!rename.renaming ? '' : undefined}
+        data-has-tools={!rename.renaming ? (canPin ? '2' : '1') : undefined}
         data-has-badges={hasBadges || inlineChildToggle ? '' : undefined}
         data-badge-open={badgeOpen ? '' : undefined}
       >
@@ -880,12 +919,13 @@ export function TreeLine({ last, left }: { last: boolean; left: number }) {
   return (
     <span
       aria-hidden
+      data-last={last ? '' : undefined}
       style={{ left }}
       className={cn(
-        'pointer-events-none absolute w-[9px] border-l border-(--line-strong)',
+        'kettu-tree-line pointer-events-none absolute w-[9px] border-l border-(--line-strong)',
         last
-          ? 'top-0 h-[15px] rounded-bl-[4px] border-b'
-          : 'inset-y-0 before:absolute before:top-[15px] before:-left-px before:w-[9px] before:border-t before:border-(--line-strong)',
+          ? 'rounded-bl-[4px] border-b'
+          : 'before:absolute before:-left-px before:w-[9px] before:border-t before:border-(--line-strong)',
       )}
     />
   )

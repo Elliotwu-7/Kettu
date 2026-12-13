@@ -30,6 +30,7 @@ import { Trans, useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import { isBotWorkSession } from '@shared/bots'
 import type { SurfaceControl } from '@shared/control'
+import { terminalTabTooltip } from '@shared/terminal-tab-tooltip'
 import type { AgentId } from '@shared/thread'
 import { emitAppEvent, onAppEvent } from '@renderer/app/events'
 import { tabSensors } from '@renderer/components/tab-sensors'
@@ -233,6 +234,7 @@ export function TerminalBottomDock({
       </div>
       <div
         ref={dockRef}
+        data-kettu-region="bottom-dock"
         data-bottom-terminal={panel}
         className={cn('kp-pane kp-bottom-dock', SHEET)}
         style={{ height }}
@@ -292,13 +294,14 @@ function useTerminalTabItems(panel: string, projectPath: string): TerminalTabIte
       return {
         id: terminal.id,
         name,
-        title: [
-          terminal.name ? automatic : name,
-          control ? note(control, owner ?? agent(sessionAgent)) : (owner ?? shared),
-          dot?.label,
-        ]
-          .filter(Boolean)
-          .join(' · '),
+        title: terminalTabTooltip({
+          name: terminal.name,
+          automatic,
+          controlNote: control ? note(control, owner ?? agent(sessionAgent)) : null,
+          owner,
+          shared,
+          dotLabel: dot?.label,
+        }),
         selected,
         control,
         dot,
@@ -437,6 +440,7 @@ function TerminalBottomHeader({
           <div
             ref={stripRef}
             role="tablist"
+            data-kettu-slot="tabs"
             aria-label={t('terminal:panel.tabs')}
             className="kp-stabs"
             data-tight={tight || undefined}
@@ -608,6 +612,7 @@ function BottomTerminalTab({
     >
       <ContextMenuTrigger
         ref={ref}
+        data-kettu-slot="tab"
         className="kp-stab"
         data-kind="terminal"
         data-selected={item.selected || undefined}
@@ -644,6 +649,8 @@ function BottomTerminalTab({
             <span
               role="img"
               aria-label={item.dot.label}
+              data-kettu-slot="status-dot"
+              data-status={item.dot.tone === 'live' ? 'live' : 'active'}
               className="kp-stab__dot"
               data-tone={item.dot.tone}
             />

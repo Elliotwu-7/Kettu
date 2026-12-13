@@ -1,10 +1,18 @@
 // What the branch popover leads with: how far the branch is on its way to a merge, and the one
 // step to take next. Pure, so the order of the steps is tested on its own.
 
-import { forgeCompareUrl, forgeOf, type GitStatus, type GitTools, type PullRequest } from '@shared/git'
+import {
+  forgeCompareUrl,
+  forgeOf,
+  isMergeRequest,
+  type GitStatus,
+  type GitTools,
+  type PullRequest,
+} from '@shared/git'
 import { planSync, pullRequestHead, pushTargetOf, type SyncReason } from './sync'
 
 type Gh = GitTools['gh']['state'] | null
+type Glab = GitTools['gh']['state'] | null
 
 export type JourneyId = 'uncommitted' | 'local' | 'pushed' | 'pr' | 'merge'
 
@@ -20,6 +28,8 @@ export type JourneyLabel =
   | 'remote'
   | 'pr'
   | 'prNumber'
+  | 'mr'
+  | 'mrNumber'
   | 'merge'
   | 'merged'
 
@@ -30,6 +40,7 @@ export type JourneyNote =
   | 'notPublished'
   | 'signIn'
   | 'installGh'
+  | 'installGlab'
   | 'checkFailed'
   | 'checksPassed'
   | 'passed'
@@ -189,7 +200,12 @@ function step(
 }
 
 /** The five steps from uncommitted work to a merge, each with what it holds. */
-export function journeyOf(status: GitStatus, pr: PullRequest | null, gh: Gh): JourneyStep[] {
+export function journeyOf(
+  status: GitStatus,
+  pr: PullRequest | null,
+  gh: Gh,
+  glab: Glab = null,
+): JourneyStep[] {
   const { changes, upstream } = status
   const dirty = changeCount(status)
   const local = unpushedCount(status)
@@ -223,12 +239,21 @@ export function journeyOf(status: GitStatus, pr: PullRequest | null, gh: Gh): Jo
 
   let fourth: JourneyStep
   let fifth: JourneyStep
+  const isGitLab = !forgeOf(status.remote) && !!status.remote?.gitlab
   if (!pr) {
-    const note = gh === 'signed-out' ? 'signIn' : gh === 'not-installed' ? 'installGh' : null
-    fourth = step('pr', 'todo', 'pr', note)
+    const cli = isGitLab ? glab : gh
+    const note =
+      cli === 'signed-out'
+        ? 'signIn'
+        : cli === 'not-installed'
+          ? isGitLab
+            ? 'installGlab'
+            : 'installGh'
+          : null
+    fourth = step('pr', 'todo', isGitLab ? 'mr' : 'pr', note)
     fifth = step('merge', 'todo', 'merge', null)
   } else {
-    const label = 'prNumber' as const
+    const label = isMergeRequest(pr) ? ('mrNumber' as const) : ('prNumber' as const)
     const values = { number: pr.number }
     const { checks } = pr
     const total = checks.passed + checks.failed + checks.pending
@@ -292,16 +317,27 @@ function next(
   }
 }
 
-export type WaitingVariant = 'draft' | 'conflicts' | 'checks' | 'review' | 'changes' | 'blocked'
+export type WaitingVariant =
+  | 'draft'
+  | 'draftMr'
+  | 'conflicts'
+  | 'checks'
+  | 'review'
+  | 'changes'
+  | 'blocked'
+  | 'blockedMr'
+  | 'openMr'
 
-/** Why an open pull request cannot merge yet, in the fewest words. */
+/** Why an open pull/merge request cannot merge yet, in the fewest words. */
 export function waitingVariant(pr: PullRequest): WaitingVariant {
-  if (pr.state === 'draft') return 'draft'
+  const mr = isMergeRequest(pr)
+  if (pr.state === 'draft') return mr ? 'draftMr' : 'draft'
   if (pr.mergeable === 'conflicting') return 'conflicts'
   if (pr.checks.state === 'pending') return 'checks'
   if (pr.review === 'review_required') return 'review'
   if (pr.review === 'changes_requested') return 'changes'
-  return 'blocked'
+  if (mr && pr.mergeable === 'unknown') return 'openMr'
+  return mr ? 'blockedMr' : 'blocked'
 }
 
 /** What the pull request, or the lack of one, asks next, once the branch itself is in sync. */
@@ -477,7 +513,9 @@ export function nextStepOf(status: GitStatus, pr: PullRequest | null, gh: Gh): N
         variant: offerPr
           ? 'pr'
           : pr && (pr.state === 'open' || pr.state === 'draft')
-            ? 'updatesPr'
+            ? isMergeRequest(pr)
+              ? 'updatesMr'
+              : 'updatesPr'
             : null,
         values: {
           count: upstream.ahead,

@@ -4,6 +4,7 @@
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import type {
+  AgentProtocol,
   HarnessReason,
   InstalledCli,
   LimitsReason,
@@ -82,6 +83,7 @@ import {
   type FoundCli,
 } from './installed-cli'
 import { orderInstalls, type VersionChoice } from './harness-versions'
+import { formatCommand, quotePowerShell } from './quote'
 import { satisfiesNode, type ConfigFolder, type NodeProbe } from './shell-env'
 import { readUvxVersion } from './uvx-install'
 import { compareVersions } from './versions'
@@ -142,16 +144,7 @@ export type LaunchKind =
   | { kind: 'node-script'; script: string }
 
 /** How Kettu talks to an agent; each protocol has its driver in `drivers.ts`. */
-export type AgentProtocol =
-  | 'acp'
-  | 'acp-folders'
-  | 'claude-sdk'
-  | 'cline-sdk'
-  | 'codex-app-server'
-  | 'dsh-sdk'
-  | 'opencode-server'
-  | 'pi-rpc'
-  | 'zcode-cli'
+export type { AgentProtocol }
 
 /**
  * An interface of the harness's own that an agent runs on in place of the definition's protocol
@@ -222,8 +215,8 @@ export interface AgentDefinition {
   toolGateway?: boolean
   /**
    * Declares MCP tools to its model only as it needs them, so Kettu's server lists it all of its
-   * tools. Any other agent without `toolGateway` declares every tool it is given, and gets all but
-   * those that act only when the user asks, with a gateway to those.
+   * tools. Any other agent declares every tool it is given, so Kettu's server lists only its core
+   * tools with `call_kettu_tool` for on-demand access to the rest.
    */
   defersMcpTools?: boolean
   /** How Kettu can install the harness's program for the user, by its vendor's routes. */
@@ -839,6 +832,27 @@ function cliProblem(
   const { path: file, version } = installed
   switch (problem.kind) {
     case 'unsupported':
+      if (problem.reason === 'windows-shim') {
+        const exe = `${cli.command}.exe`
+        const winget = def.installs?.winget
+          ? formatCommand({ command: 'winget', args: ['install', def.installs.winget] }, 'win32')
+          : null
+        const script = def.installs?.scriptWin
+          ? `irm ${quotePowerShell(def.installs.scriptWin)} | iex`
+          : null
+        const detail =
+          winget && script
+            ? t('detect.cliWindowsShimBoth', { agent, path: file, exe, winget, script })
+            : winget
+              ? t('detect.cliWindowsShimWinget', { agent, path: file, exe, winget })
+              : script
+                ? t('detect.cliWindowsShimScript', { agent, path: file, exe, script })
+                : t('detect.cliWindowsShim', { agent, path: file, exe })
+        return {
+          detail,
+          reason: { kind: 'cannot-run', why: t('detect.why.windowsShim', { path: file, exe }) },
+        }
+      }
       return {
         detail: t('detect.cliUnsupported', { agent, path: file }),
         reason: { kind: 'cannot-run', why: t('detect.why.needsShell', { path: file }) },

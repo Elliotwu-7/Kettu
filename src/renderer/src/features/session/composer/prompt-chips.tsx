@@ -37,7 +37,6 @@ import {
 import { revealSurface } from '@renderer/features/shell/open-surfaces'
 import {
   hasSessionSidePanel,
-  newSessionPanel,
   openBot,
   openSession,
   panelBrowserSession,
@@ -72,7 +71,7 @@ const PASTED_FOR = 6000
 const NO_KEYS: ReadonlySet<string> = new Set()
 
 const POPUP =
-  'origin-(--transform-origin) rounded-xl bg-popover text-popover-foreground shadow-menu outline-none animation-duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 motion-reduce:animate-none'
+  'origin-(--transform-origin) rounded-xl bg-popover text-popover-foreground shadow-menu outline-none [animation-duration:calc(100ms*var(--motion-scale))] data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 motion-reduce:animate-none'
 
 interface ProjectMentionSets {
   files: ReadonlySet<string>
@@ -111,6 +110,7 @@ export function projectOf(
 export function usePromptChips({
   draft,
   sessionId,
+  sidePanel,
   hostId,
   source,
   attachments,
@@ -124,6 +124,7 @@ export function usePromptChips({
 }: {
   draft: string
   sessionId: string | null
+  sidePanel?: string | null
   hostId: string | null
   source: BoxText
   attachments: readonly DraftAttachment[]
@@ -180,7 +181,7 @@ export function usePromptChips({
     if (projectPath && mentions) ensureFiles(projectPath)
   }, [projectPath, mentions])
   const project = files ? projectOf(files.paths, files.known, files.folders) : null
-  const panel = sessionId ?? (projectPath ? newSessionPanel(projectPath) : null)
+  const panel = sidePanel !== undefined ? sidePanel : sessionId
   const surfaces = useMentionSurfaces(panel)
   const plugins = useDraftMentions(draft)
   const quotes = useDraftQuotes(draft)

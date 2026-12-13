@@ -242,7 +242,7 @@ const NON_LIMIT_NETWORK_ERROR_RE =
 
 /** 明确的模型/执行器参数缺失、鉴权或上下文超限等非限额报错特征。 */
 const NON_LIMIT_CONFIG_OR_AUTH_ERROR_RE =
-  /plan\s+model\s+not\s+specified|you\s+must\s+specify\s+a\s+valid\s+model|failed\s+to\s+construct\s+executor|(?:plan\s+)?model\s+not\s+specified|no\s+model\s+specified|missing\s+model|invalid\s+model|unknown\s+model|authentication\s+required|\b(?:invalid_grant|unauthorized_client|invalid_client|deleted_client)\b|(?:please\s+)?sign\s+in\s+(?:again|first|with\s+your\s+account|to\s+(?:continue|use|view))|not\s+authenticated|not\s+logged\s+in|context_length_exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|已登出|需要重新登录/i
+  /plan\s+model\s+not\s+specified|you\s+must\s+specify\s+a\s+valid\s+model|failed\s+to\s+construct\s+executor|(?:plan\s+)?model\s+not\s+specified|no\s+model\s+specified|missing\s+model|invalid\s+model|unknown\s+model|authentication\s+required|\b(?:invalid_grant|unauthorized_client|invalid_client|deleted_client)\b|(?:please\s+)?sign\s+in\s+(?:again|first|with\s+your\s+account|to\s+(?:continue|use|view))|not\s+authenticated|not\s+logged\s+in|context_length_exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|尚未指定有效模型|未指定有效模型|缺少有效模型|模型参数无效|已登出|需要重新登录/i
 
 /**
  * 判断回合失败报错是否属于明确的断网/网络传输、模型参数缺失、鉴权或上下文溢出等非限额故障。
@@ -422,7 +422,9 @@ export function holdingLimit(
   return near ? { limit: near, reached: false } : null
 }
 
-const DAY = 24 * 60 * 60_000
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+const DAY = 24 * HOUR
 
 /** When a window resets: the clock time today, with the weekday within six days, else the date. */
 export function resetTimeText(at: number, now: number, locale: string): string {
@@ -439,11 +441,72 @@ export function resetTimeText(at: number, now: number, locale: string): string {
   return new Intl.DateTimeFormat(locale, options).format(at)
 }
 
+/** Localized templates for two-largest-unit relative plan-limit reset countdowns. */
+export interface CountdownTextCatalog {
+  minutes: (count: number) => string
+  hours: (count: number) => string
+  hoursMinutes: (hours: number, minutes: number) => string
+  days: (count: number) => string
+  daysHours: (days: number, hours: number) => string
+}
+
+/**
+ * Formats a positive duration in its two largest units ("42m", "4h 46m", "5d 19h"), clamping
+ * sub-minute positive durations to 1 minute; returns null when non-positive or non-finite.
+ */
+export function formatCountdown(ms: number, catalog: CountdownTextCatalog): string | null {
+  if (!Number.isFinite(ms) || ms <= 0) return null
+  if (ms < HOUR) {
+    return catalog.minutes(Math.max(1, Math.floor(ms / MINUTE)))
+  }
+  if (ms < DAY) {
+    const hours = Math.floor(ms / HOUR)
+    const minutes = Math.floor((ms % HOUR) / MINUTE)
+    return minutes ? catalog.hoursMinutes(hours, minutes) : catalog.hours(hours)
+  }
+  const days = Math.floor(ms / DAY)
+  const hours = Math.floor((ms % DAY) / HOUR)
+  return hours ? catalog.daysHours(days, hours) : catalog.days(days)
+}
+
+/**
+ * Formats a plan-limit reset timestamp as a compact two-largest-unit relative countdown
+ * ("5d 19h", "4h 46m", "42m"); returns null once the reset has passed.
+ */
+export function formatPlanResetShort(
+  at: number,
+  now: number,
+  catalog: CountdownTextCatalog,
+): string | null {
+  return formatCountdown(at - now, catalog)
+}
+
+/**
+ * Formats a plan-limit reset timestamp with a localized prefix/suffix ("Resets in 5d 19h");
+ * returns null once the reset has passed.
+ */
+export function formatPlanReset(
+  at: number,
+  now: number,
+  catalog: CountdownTextCatalog & { resetsIn: (time: string) => string },
+): string | null {
+  const time = formatPlanResetShort(at, now, catalog)
+  return time === null ? null : catalog.resetsIn(time)
+}
+
 /** A plan limit notice: a window at 90%, used up, or reset after it was used up. */
 export type PlanLimitNoticeLevel = 'near' | 'reached' | 'reset'
 
 /** How full a plan limit is: under 70% used, 70 to 89%, or 90% and over. */
 export type LimitLevel = 'ok' | 'warn' | 'bad'
+
+/** Whether plan limits show the share used or the share left. */
+export type LimitView = 'used' | 'left'
+
+/** The percentage a window shows, from its whole percentage used; used and left add up to 100. */
+export function shownPercent(used: number, view: LimitView): number {
+  return view === 'left' ? Math.max(0, 100 - used) : used
+}
 
 /**
  * A plan limit's level, which colors its bar wherever one is shown. It goes by the whole
@@ -463,6 +526,44 @@ export function shortLimitScope(limit: Pick<PlanLimit, 'window' | 'label'>): str
   if (!scope) return null
   const stripped = scope.replace(/\s+models?$/i, '').trim()
   return stripped || scope.trim() || null
+}
+
+/** Ultra-compact scope name for narrow cards: strips trailing "Models" and shortens " and " to "/". */
+export function compactLimitScope(limit: Pick<PlanLimit, 'window' | 'label'>): string | null {
+  const short = shortLimitScope(limit)
+  if (!short) return null
+  return short.replace(/\s+and\s+/gi, '/')
+}
+
+/** Localized window naming callbacks for compact plan-limit surfaces. */
+export interface CompactWindowTextCatalog {
+  /** Full localized window name for unscoped limits without a provider prefix. */
+  windowName: (kind: WindowKind, count: number | null) => string
+  /** Compact period prefix used when paired with a model scope or provider. */
+  compactWindowName: (kind: WindowKind, count: number | null) => string
+  /** Joins a compact prefix and model scope with a tight separator. */
+  compactScoped: (window: string, scope: string) => string
+}
+
+/**
+ * Formats a plan limit window for narrow 2-column cards:
+ * - Unscoped limits without a provider keep the full localized window name.
+ * - Scoped limits pair a compact period prefix with a compacted model group name so the model
+ *   group stays readable instead of truncating after the period prefix.
+ * - Provider-prefixed limits use compact period names as well.
+ * - Unknown window kinds fall back to the agent's own label.
+ */
+export function formatCompactWindowLabel(
+  limit: Pick<PlanLimit, 'window' | 'label'>,
+  catalog: CompactWindowTextCatalog,
+): string {
+  const parts = windowParts(limit)
+  if (!parts.kind) return limit.label
+  const scope = compactLimitScope(limit)
+  if (!scope && !parts.provider) return catalog.windowName(parts.kind, parts.count)
+  const compact = catalog.compactWindowName(parts.kind, parts.count)
+  const base = scope ? catalog.compactScoped(compact, scope) : compact
+  return parts.provider ? catalog.compactScoped(parts.provider, base) : base
 }
 
 /**
@@ -490,6 +591,11 @@ export interface PlanLimitSummaryOptions {
    * surfaces such as the sidebar ring that stay visible while awaiting a fresh read.
    */
   keepExpired?: boolean
+  /**
+   * Active session model option. When supplied, focuses multi-pool summaries and filters
+   * per-model slices to the quota pool matching this model, aligning with the composer tray.
+   */
+  model?: ConfigOption
 }
 
 /** One secondary (non-primary) model pool whose quota is currently exhausted. */
@@ -506,16 +612,27 @@ export interface SecondaryPoolExhaustion {
 export interface AgentPlanLimitSummary {
   /**
    * The headline window representing this agent:
-   * - For Antigravity: anchored to the Gemini primary pool, preferring its 5-hour window over
-   *   its weekly window (then any other window in that pool).
+   * - For multi-pool harnesses (e.g. Antigravity): anchored to the selected pool (matching
+   *   `model` when provided, else the Gemini primary pool). Uses the tightest active window in
+   *   that pool when `model` is set, or prefers the 5-hour window over weekly otherwise.
    * - For all other harnesses: the tightest active window (exhausted first, then highest used%).
    */
   primary: PlanLimit | null
-  /** True when `primary` is active (not expired) and exhausted. */
+  /**
+   * Summary windows for the selected pool ordered longest-first (e.g. `[seven_day, five_hour]`)
+   * so compact rings preserve dual-window concentric display without mixing unrelated pools.
+   */
+  poolWindows: PlanLimit[]
+  /**
+   * Concise short label for the selected pool (e.g. `"Gemini"`, `"Claude/GPT"`) when the agent
+   * exposes multiple model quota pools; null for single-pool or plan-wide accounts.
+   */
+  poolLabel: string | null
+  /** True when `primary` or any active window in `poolWindows` is exhausted. */
   primaryReached: boolean
   /**
-   * Exhausted non-primary model pools (such as Claude / GPT on Antigravity), deduplicated to one
-   * entry per pool in upstream order. Always empty for non-Antigravity harnesses.
+   * Exhausted non-selected model pools (such as Claude / GPT on Antigravity when viewing Gemini),
+   * deduplicated to one entry per pool in upstream order.
    */
   exhaustedSecondary: SecondaryPoolExhaustion[]
 }
@@ -554,12 +671,77 @@ function pickTightestLimit(limits: readonly PlanLimit[], now: number): PlanLimit
   return fullest ?? limits[0] ?? null
 }
 
+function windowDurationRank(limit: Pick<PlanLimit, 'window' | 'label'>): number {
+  const parts = windowParts(limit)
+  switch (parts.kind) {
+    case 'minutes':
+      return (parts.count ?? 1) * MINUTE
+    case 'five_hour':
+      return 5 * HOUR
+    case 'hours':
+      return (parts.count ?? 1) * HOUR
+    case 'daily':
+      return DAY
+    case 'days':
+      return (parts.count ?? 1) * DAY
+    case 'seven_day':
+      return 7 * DAY
+    case 'monthly':
+      return 30 * DAY
+    case 'annual':
+      return 365 * DAY
+    default:
+      return -1
+  }
+}
+
+function sortSummaryWindows(limits: readonly PlanLimit[]): PlanLimit[] {
+  return limits
+    .map((limit, index) => ({
+      limit,
+      duration: windowDurationRank(limit),
+      scoped: windowParts(limit).scope !== null,
+      index,
+    }))
+    .sort(
+      (a, b) => b.duration - a.duration || Number(a.scoped) - Number(b.scoped) || a.index - b.index,
+    )
+    .map((entry) => entry.limit)
+}
+
 interface LimitPoolBucket {
   key: string
   scope: string | null
   shortName: string
+  compactName: string
   limits: PlanLimit[]
   families: Set<ModelFamily>
+}
+
+function groupLimitPools(limits: readonly PlanLimit[]): LimitPoolBucket[] {
+  const pools: LimitPoolBucket[] = []
+  const byKey = new Map<string, LimitPoolBucket>()
+  for (const limit of limits) {
+    const scope = windowParts(limit).scope?.trim() || null
+    const key = scope ? scope.toLowerCase() : '__plan__'
+    let bucket = byKey.get(key)
+    if (!bucket) {
+      const shortName = shortLimitScope(limit) ?? scope ?? limit.label
+      bucket = {
+        key,
+        scope,
+        shortName,
+        compactName: compactLimitScope(limit) ?? shortName,
+        limits: [],
+        families: new Set(),
+      }
+      byKey.set(key, bucket)
+      pools.push(bucket)
+    }
+    bucket.limits.push(limit)
+    for (const family of limitFamilies(limit)) bucket.families.add(family)
+  }
+  return pools
 }
 
 function pickPoolSummaryLimit(limits: readonly PlanLimit[], now: number): PlanLimit | null {
@@ -569,6 +751,20 @@ function pickPoolSummaryLimit(limits: readonly PlanLimit[], now: number): PlanLi
     return matches.find((limit) => limit.usedPercent !== null) ?? matches[0]!
   }
   return findKind('five_hour') ?? findKind('seven_day') ?? pickTightestLimit(limits, now)
+}
+
+function pickPoolSummaryWindows(limits: readonly PlanLimit[], now: number): PlanLimit[] {
+  const findKind = (target: WindowKind): PlanLimit | null => {
+    const matches = limits.filter((limit) => windowParts(limit).kind === target)
+    if (matches.length === 0) return null
+    return matches.find((limit) => limit.usedPercent !== null) ?? matches[0]!
+  }
+  const sevenDay = findKind('seven_day')
+  const fiveHour = findKind('five_hour')
+  const timed = [sevenDay, fiveHour].filter((limit): limit is PlanLimit => limit !== null)
+  if (timed.length > 0) return timed
+  const fallback = pickTightestLimit(limits, now)
+  return fallback ? [fallback] : []
 }
 
 function pickPrimaryAntigravityPool(pools: readonly LimitPoolBucket[]): LimitPoolBucket {
@@ -590,6 +786,55 @@ function pickPrimaryAntigravityPool(pools: readonly LimitPoolBucket[]): LimitPoo
   return unscoped ?? pools[0]!
 }
 
+function hasModelSelection(model: ConfigOption | undefined): boolean {
+  return typeof model?.value === 'string' && model.value.trim() !== ''
+}
+
+function limitTightnessRank(limit: PlanLimit | null, now: number): number {
+  if (!limit) return -1
+  if (isLimitExhausted(limit, now)) return 1000
+  return limit.usedPercent ?? -1
+}
+
+function pickSelectedPool(
+  pools: readonly LimitPoolBucket[],
+  eligible: readonly PlanLimit[],
+  harnessId: string | null,
+  now: number,
+  model: ConfigOption | undefined,
+): { pool: LimitPoolBucket; matchedByModel: boolean } {
+  if (hasModelSelection(model)) {
+    const matched = limitsForModel(eligible, model)
+    if (matched.length > 0) {
+      const matchedWindows = new Set(matched.map((limit) => limit.window))
+      const matchedPools = pools.filter((pool) =>
+        pool.limits.some((limit) => matchedWindows.has(limit.window)),
+      )
+      const scopedMatched = matchedPools.filter((pool) => pool.scope !== null)
+      const candidates = scopedMatched.length > 0 ? scopedMatched : matchedPools
+      if (candidates.length === 1) return { pool: candidates[0]!, matchedByModel: true }
+      if (candidates.length > 1) {
+        let best = candidates[0]!
+        let bestRank = limitTightnessRank(pickTightestLimit(best.limits, now), now)
+        for (let i = 1; i < candidates.length; i += 1) {
+          const next = candidates[i]!
+          const nextRank = limitTightnessRank(pickTightestLimit(next.limits, now), now)
+          if (nextRank > bestRank) {
+            best = next
+            bestRank = nextRank
+          }
+        }
+        return { pool: best, matchedByModel: true }
+      }
+    }
+  }
+  const fallback =
+    harnessId === 'antigravity'
+      ? pickPrimaryAntigravityPool(pools)
+      : (pools.find((pool) => pool.scope === null) ?? pools[0]!)
+  return { pool: fallback, matchedByModel: false }
+}
+
 function pickSecondaryExhaustedLimit(exhausted: readonly PlanLimit[]): PlanLimit {
   const weekly = exhausted.filter((limit) => windowParts(limit).kind === 'seven_day')
   const candidates = weekly.length > 0 ? weekly : exhausted
@@ -601,21 +846,44 @@ function pickSecondaryExhaustedLimit(exhausted: readonly PlanLimit[]): PlanLimit
   return chosen
 }
 
+function collectExhaustedSecondary(
+  pools: readonly LimitPoolBucket[],
+  excludedKey: string | null,
+  now: number,
+  scopedOnly = false,
+): SecondaryPoolExhaustion[] {
+  const exhaustedSecondary: SecondaryPoolExhaustion[] = []
+  for (const pool of pools) {
+    if (excludedKey !== null && pool.key === excludedKey) continue
+    if (scopedOnly && pool.scope === null) continue
+    const exhausted = pool.limits.filter((limit) => isLimitExhausted(limit, now))
+    if (exhausted.length === 0) continue
+    const chosen = pickSecondaryExhaustedLimit(exhausted)
+    exhaustedSecondary.push({
+      limit: chosen,
+      pool: pool.shortName,
+      kind: windowParts(chosen).kind,
+    })
+  }
+  return exhaustedSecondary
+}
+
 /**
  * Selects the unified overall quota summary for an agent.
  *
- * Antigravity exposes independent model pools (Gemini primary vs. Claude / GPT secondary). Its
- * overall summary always anchors to the Gemini primary pool, preferring the 5-hour window over
- * the weekly window within that pool, and reports exhausted secondary pools separately so an
- * exhausted secondary pool never overwrites the overall summary with 0% / "Used up".
+ * Multi-pool harnesses (such as Antigravity with independent Gemini and Claude/GPT pools) anchor
+ * to the active model's pool when `model` is provided, or to the Gemini primary pool otherwise,
+ * preserving both timed windows (`seven_day` and `five_hour`) in `poolWindows` while keeping
+ * exhausted non-selected pools isolated in `exhaustedSecondary`.
  *
- * Session-level checks continue to use `limitsForModel` / `holdingLimit` per active model.
+ * Plan-wide harnesses keep all eligible windows by default, or filter to `limitsForModel` when
+ * `model` is provided so unrelated exhausted per-model slices stay isolated.
  */
 export function summarizeAgentPlanLimits(
   limits: readonly PlanLimit[],
   options: PlanLimitSummaryOptions,
 ): AgentPlanLimitSummary {
-  const { harnessId = null, now, keepExpired = false } = options
+  const { harnessId = null, now, keepExpired = false, model } = options
   const eligible: PlanLimit[] = []
   for (const limit of limits) {
     const expired = limit.resetsAt !== null && limit.resetsAt <= now
@@ -632,57 +900,68 @@ export function summarizeAgentPlanLimits(
   }
 
   if (eligible.length === 0) {
-    return { primary: null, primaryReached: false, exhaustedSecondary: [] }
+    return {
+      primary: null,
+      poolWindows: [],
+      poolLabel: null,
+      primaryReached: false,
+      exhaustedSecondary: [],
+    }
   }
 
-  if (harnessId !== 'antigravity') {
+  const pools = groupLimitPools(eligible)
+  const scopedPools = pools.filter((pool) => pool.scope !== null)
+  const hasTimedBasePool = pools.some(
+    (pool) => pool.scope === null && pool.limits.some((limit) => windowDurationRank(limit) >= 0),
+  )
+  const isMultiPool = harnessId === 'antigravity' || (scopedPools.length >= 2 && !hasTimedBasePool)
+
+  if (!isMultiPool) {
+    if (hasModelSelection(model)) {
+      const matched = limitsForModel(eligible, model)
+      if (matched.length > 0) {
+        const matchedKeys = new Set(matched.map((limit) => limit.window))
+        const excluded = eligible.filter((limit) => !matchedKeys.has(limit.window))
+        const primary = pickTightestLimit(matched, now)
+        const poolWindows = sortSummaryWindows(matched)
+        return {
+          primary,
+          poolWindows,
+          poolLabel: null,
+          primaryReached: primary !== null && isLimitExhausted(primary, now),
+          exhaustedSecondary: collectExhaustedSecondary(groupLimitPools(excluded), null, now, true),
+        }
+      }
+    }
     const primary = pickTightestLimit(eligible, now)
     return {
       primary,
+      poolWindows: sortSummaryWindows(eligible),
+      poolLabel: null,
       primaryReached: primary !== null && isLimitExhausted(primary, now),
       exhaustedSecondary: [],
     }
   }
 
-  const pools: LimitPoolBucket[] = []
-  const byKey = new Map<string, LimitPoolBucket>()
-  for (const limit of eligible) {
-    const scope = windowParts(limit).scope?.trim() || null
-    const key = scope ? scope.toLowerCase() : '__plan__'
-    let bucket = byKey.get(key)
-    if (!bucket) {
-      bucket = {
-        key,
-        scope,
-        shortName: shortLimitScope(limit) ?? scope ?? limit.label,
-        limits: [],
-        families: new Set(),
-      }
-      byKey.set(key, bucket)
-      pools.push(bucket)
-    }
-    bucket.limits.push(limit)
-    for (const family of limitFamilies(limit)) bucket.families.add(family)
-  }
+  const { pool: selectedPool, matchedByModel } = pickSelectedPool(
+    pools,
+    eligible,
+    harnessId,
+    now,
+    model,
+  )
+  const poolWindows = pickPoolSummaryWindows(selectedPool.limits, now)
+  const primary = matchedByModel
+    ? pickTightestLimit(selectedPool.limits, now)
+    : pickPoolSummaryLimit(selectedPool.limits, now)
+  const primaryReached =
+    poolWindows.some((limit) => isLimitExhausted(limit, now)) ||
+    (primary !== null && isLimitExhausted(primary, now))
+  const poolLabel =
+    scopedPools.length > 1 && selectedPool.scope !== null ? selectedPool.compactName : null
+  const exhaustedSecondary = collectExhaustedSecondary(pools, selectedPool.key, now)
 
-  const primaryPool = pickPrimaryAntigravityPool(pools)
-  const primary = pickPoolSummaryLimit(primaryPool.limits, now)
-  const primaryReached = primary !== null && isLimitExhausted(primary, now)
-
-  const exhaustedSecondary: SecondaryPoolExhaustion[] = []
-  for (const pool of pools) {
-    if (pool.key === primaryPool.key) continue
-    const exhausted = pool.limits.filter((limit) => isLimitExhausted(limit, now))
-    if (exhausted.length === 0) continue
-    const chosen = pickSecondaryExhaustedLimit(exhausted)
-    exhaustedSecondary.push({
-      limit: chosen,
-      pool: pool.shortName,
-      kind: windowParts(chosen).kind,
-    })
-  }
-
-  return { primary, primaryReached, exhaustedSecondary }
+  return { primary, poolWindows, poolLabel, primaryReached, exhaustedSecondary }
 }
 
 /** Formats exhausted secondary pool notices using localized templates from `catalog`. */

@@ -12,6 +12,7 @@ import { addressKey, addressText, parseAddress } from '@shared/remote/address'
 import { DEVICE_NAME_CHARS } from '@shared/remote/device'
 import {
   hostDisplayName,
+  hostOriginalName,
   MAX_HOST_ADDRESSES,
   type HostPairingState,
   type HostRelayRoute,
@@ -69,11 +70,12 @@ import {
   changeHost,
   configuredRelay,
   hostHasDualRelay,
+  hostOriginalNameText,
   hostVersionText,
   isOlderHostVersion,
   mainRelayOrigin,
-  nextHostDisplayName,
   platformName,
+  renameRemoteHost,
   routeName,
   routeText,
 } from './host-text'
@@ -121,7 +123,7 @@ export function HostPage({ id }: { id: string }) {
       ) : (
         <>
           <ItemPageHeader
-            back={t('sections.hosts')}
+            back={t('sections.remote')}
             onBack={back}
             item={id}
             icon={null}
@@ -145,7 +147,8 @@ export function HostPage({ id }: { id: string }) {
 function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () => void }) {
   const { t } = useTranslation('settings')
   const name = hostDisplayName(host)
-  const original = host.displayName && host.displayName !== host.name ? host.name : null
+  const original = hostOriginalName(host)
+  const online = host.connection.state === 'online'
   const version = useHostsStore((s) => s.status?.self.version ?? null)
   const mainRelayUrl = useHostsStore((s) => mainRelayOrigin(s.status?.relayNodes))
   const sshHost = host.ssh ? (host as HostStatus & { ssh: SshRoute }) : null
@@ -153,31 +156,30 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
   const remoteVersion = host.version.trim()
   const pairedOlder = isOlderHostVersion(remoteVersion, version)
   const [browserOpen, setBrowserOpen] = useState(false)
-  const saveDisplayName = async (draft: string): Promise<string | null> => {
-    const next = nextHostDisplayName(host.displayName, host.name, draft)
-    if (!next.changed) return null
-    return changeHost(t, host, () => window.kettu.hosts.setDisplayName(host.id, next.value))
-  }
+  const saveHostName = (draft: string): Promise<string | null> => renameRemoteHost(t, host, draft)
   return (
     <>
       <ItemPageHeader
-        back={t('sections.hosts')}
+        back={t('sections.remote')}
         onBack={back}
         item={host.id}
         icon={<DeviceTile large icon={<HostIcon platform={host.platform} />} />}
         title={
           <InlineHostName
             value={name}
-            placeholder={host.name}
-            label={t('hosts.rename.host', { name })}
-            onSave={saveDisplayName}
+            placeholder={host.systemName || host.name}
+            label={
+              online ? t('hosts.rename.host', { name }) : t('hosts.failed.not_connected', { name })
+            }
+            disabled={!online}
+            onSave={saveHostName}
           />
         }
         subtitle={[
-          original,
           platformName(host.platform),
           hostVersionText(t, host.version),
           t('hosts.page.added', { date: monthDay(host.addedAt) }),
+          hostOriginalNameText(t, original),
         ]
           .filter((part): part is string => !!part)
           .join(' \u00b7 ')}

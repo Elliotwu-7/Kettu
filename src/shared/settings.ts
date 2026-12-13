@@ -16,7 +16,7 @@ import {
 import type { DirectAddress } from './remote/protocol'
 import type { CustomShortcutOverrides } from './shortcuts'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
-import { BUILTIN_THEME_ID } from './themes'
+import { BUILTIN_THEME_ID, THEME_MIX_PARTS, type ThemeMix, type ThemeMixPart } from './themes'
 import type { AgentId, HarnessId } from './thread'
 import {
   DEFAULT_TOOLBAR_HIDDEN,
@@ -45,6 +45,13 @@ import {
   type WorkingStepLimit,
   type WorkflowDefaultStepAgent,
 } from './workflow'
+import {
+  DEFAULT_NEW_SESSION_WORKSPACE,
+  isNewSessionWorkspace,
+  NEW_SESSION_WORKSPACES,
+  normalizeNewSessionWorkspace,
+  type NewSessionWorkspace,
+} from './worktree-workspace'
 
 export {
   DEFAULT_TOOLBAR_HIDDEN,
@@ -76,6 +83,14 @@ export {
   type TrayIconStyle,
 }
 export { DEFAULT_WORKFLOW_STEP_AGENT, type WorkflowDefaultStepAgent }
+export { THEME_MIX_PARTS, type ThemeMix, type ThemeMixPart }
+export {
+  DEFAULT_NEW_SESSION_WORKSPACE,
+  isNewSessionWorkspace,
+  NEW_SESSION_WORKSPACES,
+  normalizeNewSessionWorkspace,
+  type NewSessionWorkspace,
+}
 export {
   cjkFontKey,
   isFontFamilyName,
@@ -130,14 +145,6 @@ export type AutoExpandTools = (typeof AUTO_EXPAND_TOOLS)[number]
 /** How far auto-expanded work in a thread opens: step list, card details, or full content. */
 export const AUTO_EXPAND_DEPTHS = ['groups', 'details', 'full'] as const
 export type AutoExpandDepth = (typeof AUTO_EXPAND_DEPTHS)[number]
-
-/** 思考强度控件样式：弧形刻度盘或分段选择器。 */
-export const EFFORT_CONTROLS = ['dial', 'segments'] as const
-export type EffortControl = (typeof EFFORT_CONTROLS)[number]
-
-export function isEffortControl(value: unknown): value is EffortControl {
-  return (EFFORT_CONTROLS as readonly unknown[]).includes(value)
-}
 
 /** Whether thinking blocks in a thread start collapsed or expanded. */
 export const THOUGHT_EXPAND_MODES = ['collapsed', 'expanded'] as const
@@ -199,6 +206,8 @@ export interface SettingsFile {
   agentRegistrationVersion?: 1
   /** Set once direct connections were turned on for a host that already had remote access on. */
   remoteDirectVersion?: 1
+  /** Set once legacy default startedSessions limits (working: 3, reports: 10) were migrated to unlimited. */
+  startedSessionsLimitsVersion?: 1
   initialSetup: InitialSetup
   general: {
     language: LanguageSetting
@@ -219,6 +228,10 @@ export interface SettingsFile {
     autoResumeInterrupted: boolean // automatically continue non-waiting interrupted sessions on launch
     /** 遇限额时自动切换至同 Harness 同模型就绪备用账号（默认关闭）。 */
     autoSwitchAccountOnLimit: boolean
+    /** 允许智能体按需归档普通顶层会话（默认开启，授予归档权限而非做完直接归档；正处于打开视野内的会话永不归档）。 */
+    autoArchiveFinishedSessions: boolean
+    /** 允许自动归档已完成的 Bot 工作会话（默认关闭；关闭后保留在侧栏并由用户手动归档）。 */
+    autoArchiveFinishedBotWork: boolean
     agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
     documentProjectFiles: boolean // a document an agent makes in a project is saved there and kept in sync
     lightModel: LightModel // replaced whole
@@ -230,8 +243,12 @@ export interface SettingsFile {
   }
   thread: {
     outlineSummaries: boolean // a small model titles the outline's messages
+    promptCacheExpiryNotice: boolean // warn above the composer when starting a message on an expired prompt cache
     promptCacheDropNotice: boolean // warn after a turn when measured prompt cache hits drop sharply
     guidedQuestions: boolean // single-select advances questions and multi-question cards open a review step
+    autoHideFloatingBoard: boolean // temporarily collapse the floating board rail while the right side panel is open
+    restorePromptOnCancel: boolean // restore the last sent prompt into the composer when stopping a turn
+    restoreAttachmentsOnCancel: boolean // also restore the last sent attachments when restoring on cancel
     autoExpandTools: AutoExpandTools // which tool steps and runs open by default
     autoExpandDepth: AutoExpandDepth // how far auto-expanded steps open
     thoughtExpand: ThoughtExpandMode // whether thinking blocks start collapsed or expanded
@@ -253,6 +270,7 @@ export interface SettingsFile {
   appearance: {
     theme: 'system' | 'light' | 'dark' // the color mode, which picks a theme's variant
     colorTheme: string // an installed theme's id, or BUILTIN_THEME_ID
+    themeMix: ThemeMix // replaced whole; absent part follows the chosen theme
     appIcon: AppIcon // the app's icon in the Dock, taskbar, windows and in-app brand marks
     trayIconStyle: TrayIconStyle | null // null resolves per platform: brand on Windows, auto on macOS/Linux
     trayIconColor: string // #RRGGBB hex tint used when trayIconStyle is 'color'
@@ -265,6 +283,7 @@ export interface SettingsFile {
     zoom: ZoomLevel // Chromium's page zoom of the whole window
     alwaysOnTop: boolean // 主窗口是否始终置顶于其他应用窗口之上
     sidebarHover: boolean // pointing at the toggle of a collapsed sidebar shows it over the page
+    sidebarAutoFollow: boolean // reveal and scroll to the active session in the sidebar on navigation
     closeSidePanelWithLastTab: boolean // closing the last tab in the side panel collapses it instead of showing the panel list
     sidebarOrder: SidebarPage[] // every page once, as the sidebar lists them; replaced whole
     sidebarHidden: SidebarPage[] // pages the sidebar leaves out; replaced whole
@@ -273,7 +292,6 @@ export interface SettingsFile {
     toolbarHidden: ToolbarHideableItem[] // toolbar entries the user turned off (history allowed); replaced whole
     trayWidgets: TrayWidgetItem[] // menu bar panel widgets in order with sizes; replaced whole
     fonts: UserFonts // replaced whole; a role left out keeps the theme's face
-    effortControl: EffortControl // how the model and agent menus show the effort levels
   }
   notifications: {
     permission: boolean
@@ -294,6 +312,7 @@ export interface SettingsFile {
   // name: 默认 Agent 的自定义展示名，缺省时回退为 Harness 原名。
   // configDir: 历史遗留的默认 Agent 自定义配置目录。
   // autoUpdate: 设为 false 时不再自动跟随 Registry 更新内置安装。
+  // permissionModes: when true, inject Kettu-managed permission modes into interactive Pi sessions (off by default).
   agents: Partial<
     Record<
       HarnessId,
@@ -305,12 +324,15 @@ export interface SettingsFile {
         enabled?: boolean
         uninstalled?: true
         autoUpdate?: false
+        permissionModes?: true
       }
     >
   >
   addedAgents: AddedAgent[] // in the order they were added
   disabledAgents: AgentId[] // turned off: never started, kept with everything they have
   proxy: ProxySettings
+  // Per-agent proxy overrides; absent or 'follow' inherits the global proxy setting.
+  agentProxies: Partial<Record<AgentId, AgentProxySettings>>
   terminal: {
     shellPath?: string // picked in a native dialog; the platform default when absent
     fontSize: 12 | 13 | 14
@@ -318,8 +340,14 @@ export interface SettingsFile {
     ctrlCopyPaste: boolean // Windows and Linux: Ctrl+C copies a selection and Ctrl+V pastes
   }
   // worktreeRoot: where sessions' worktrees go; null puts them beside each project.
+  // newSessionWorkspace: default workspace policy for new project sessions.
   // autoFixMaxFailures: default consecutive AutoFix failure threshold before circuit-breaking.
-  git: { backgroundFetch: boolean; worktreeRoot: string | null; autoFixMaxFailures: number }
+  git: {
+    backgroundFetch: boolean
+    worktreeRoot: string | null
+    newSessionWorkspace: NewSessionWorkspace
+    autoFixMaxFailures: number
+  }
   // Kettu 内置 MCP 的主机全局开关：off 按 Agent 整服关闭，disabledGroups / disabledTools 按组或单工具精细裁剪，external 控制本机对外开放。
   mcp: {
     kettu: {
@@ -362,6 +390,7 @@ export interface SettingsFile {
     sidebar: 'today' | 'cost' | 'limit' | 'off' // what the sidebar's Usage row shows at its end
     limits: 'used' | 'left' // plan limits as the share used or the share left
     tokenUnit: TokenUnit // how compact token and usage counts are abbreviated
+    indicators: UsageIndicator[] // live usage indicators shown on the session composer bar; replaced whole
   }
   remote: {
     enabled: boolean // paired devices may connect to this computer; keeps Kettu in the background
@@ -400,8 +429,8 @@ export interface SettingsFile {
   }
   // 本机桌面应用控制设置；本机窗口与已配对主人设备均可读写（系统级权限授权仍在本机完成）
   computerUse: ComputerUseSettings
-  // 本机/客户端可自定义快捷键覆写表，仅保存偏离默认值的绑定（整体替换）。
-  shortcuts: { overrides: CustomShortcutOverrides }
+  // Local/client customizable shortcut overrides and desktop global toggle-window shortcut (off by default).
+  shortcuts: { overrides: CustomShortcutOverrides; toggleWindow: string }
   // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
   // the self-hosted mode, in which no process of this computer reaches them.
   cloud: { enabled: boolean }
@@ -622,6 +651,26 @@ export function isTokenUnit(value: unknown): value is TokenUnit {
   return (TOKEN_UNITS as readonly unknown[]).includes(value)
 }
 
+/** Live usage indicators that can appear on the session composer bar. */
+export const USAGE_INDICATORS = ['context', 'quota', 'reset'] as const
+export type UsageIndicator = (typeof USAGE_INDICATORS)[number]
+
+export const DEFAULT_USAGE_INDICATORS: readonly UsageIndicator[] = ['context', 'quota', 'reset']
+
+export function isUsageIndicator(value: unknown): value is UsageIndicator {
+  return (USAGE_INDICATORS as readonly unknown[]).includes(value)
+}
+
+/** Reads stored composer usage indicators leniently: preserves canonical order and drops unknown entries. */
+export function readUsageIndicators(value: unknown): UsageIndicator[] {
+  if (!Array.isArray(value)) return [...DEFAULT_USAGE_INDICATORS]
+  const kept = new Set<UsageIndicator>()
+  for (const item of value) {
+    if (isUsageIndicator(item)) kept.add(item)
+  }
+  return USAGE_INDICATORS.filter((item) => kept.has(item))
+}
+
 /** Chrome's page zoom steps from 80% to 150%. */
 export const ZOOM_LEVELS = [0.8, 0.9, 1, 1.1, 1.25, 1.5] as const
 export type ZoomLevel = (typeof ZOOM_LEVELS)[number]
@@ -629,6 +678,7 @@ export type ZoomStep = -1 | 0 | 1
 
 export type ProxySettings =
   | { mode: 'environment' }
+  | { mode: 'off' }
   | {
       mode: 'custom'
       url: string
@@ -653,6 +703,35 @@ export type BrowserProxySettings =
 
 /** 内置浏览器默认代理配置：跟随全局设置（兼容历史行为，无需迁移）。 */
 export const DEFAULT_BROWSER_PROXY: BrowserProxySettings = { mode: 'follow' }
+
+/** Per-agent proxy mode: follow global (default), no proxy (direct), or custom proxy URL. */
+export const AGENT_PROXY_MODES = ['follow', 'direct', 'custom'] as const
+export type AgentProxyMode = (typeof AGENT_PROXY_MODES)[number]
+
+/** Per-agent proxy override applied only to that agent instance's runtime environment. */
+export type AgentProxySettings =
+  | { mode: 'follow' }
+  | { mode: 'direct' }
+  | {
+      mode: 'custom'
+      url: string
+      noProxy: string
+    }
+
+/** Default per-agent proxy setting: follow the global proxy configuration. */
+export const DEFAULT_AGENT_PROXY: AgentProxySettings = { mode: 'follow' }
+
+/** Effective proxy decision for a single agent instance after merging global and per-agent rules. */
+export type EffectiveAgentProxy =
+  | { kind: 'environment' }
+  | { kind: 'direct' }
+  | {
+      kind: 'custom'
+      /** Whether the custom proxy came from this agent's override or the global proxy setting. */
+      source: 'agent' | 'global'
+      url: string
+      noProxy: string
+    }
 
 /** 内置浏览器经三态策略合并后的最终代理决策。 */
 export type EffectiveBrowserProxy =
@@ -717,6 +796,46 @@ export function hasUnsupportedSocksBrowserProxyCredentials(
   )
 }
 
+/** Whether a per-agent custom proxy URL carries unsupported SOCKS credentials. */
+export function hasUnsupportedSocksAgentProxyCredentials(
+  agentProxy: AgentProxySettings | undefined,
+): boolean {
+  return (
+    agentProxy?.mode === 'custom' && checkCustomProxyUrl(agentProxy.url) === 'socks-credentials'
+  )
+}
+
+/**
+ * Resolves the effective proxy policy for an agent instance:
+ * - `direct`: strip all proxy variables and connect directly regardless of global/OS proxy;
+ * - `custom`: use this agent's custom proxy URL and bypass list;
+ * - `follow` (default): inherit the global proxy setting.
+ */
+export function resolveEffectiveAgentProxy(
+  globalProxy: ProxySettings,
+  agentProxy: AgentProxySettings = DEFAULT_AGENT_PROXY,
+): EffectiveAgentProxy {
+  if (agentProxy.mode === 'direct') return { kind: 'direct' }
+  if (agentProxy.mode === 'custom') {
+    return {
+      kind: 'custom',
+      source: 'agent',
+      url: agentProxy.url,
+      noProxy: agentProxy.noProxy,
+    }
+  }
+  if (globalProxy.mode === 'off') return { kind: 'direct' }
+  if (globalProxy.mode === 'custom') {
+    return {
+      kind: 'custom',
+      source: 'global',
+      url: globalProxy.url,
+      noProxy: globalProxy.noProxy,
+    }
+  }
+  return { kind: 'environment' }
+}
+
 /** Whether a proxy setting routes Kettu's built-in browser through the custom proxy. */
 export function appliesCustomProxyToBrowser(
   proxy: ProxySettings,
@@ -743,6 +862,7 @@ export function resolveEffectiveBrowserProxy(
       noProxy: browserProxy.noProxy,
     }
   }
+  if (globalProxy.mode === 'off') return { kind: 'direct' }
   if (appliesCustomProxyToBrowser(globalProxy)) {
     return {
       kind: 'custom',
@@ -758,6 +878,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   version: 1,
   agentRegistrationVersion: 1,
   remoteDirectVersion: 1,
+  startedSessionsLimitsVersion: 1,
   initialSetup: { done: false },
   general: {
     language: 'system',
@@ -777,6 +898,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     continueAfterLimit: true,
     autoResumeInterrupted: false,
     autoSwitchAccountOnLimit: false,
+    autoArchiveFinishedSessions: true,
+    autoArchiveFinishedBotWork: false,
     agentPasswords: false,
     documentProjectFiles: false,
     lightModel: { mode: 'small' },
@@ -787,8 +910,12 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   },
   thread: {
     outlineSummaries: true,
+    promptCacheExpiryNotice: true,
     promptCacheDropNotice: false,
     guidedQuestions: false,
+    autoHideFloatingBoard: true,
+    restorePromptOnCancel: false,
+    restoreAttachmentsOnCancel: false,
     autoExpandTools: 'none',
     autoExpandDepth: 'details',
     thoughtExpand: 'collapsed',
@@ -808,6 +935,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   appearance: {
     theme: 'system',
     colorTheme: BUILTIN_THEME_ID,
+    themeMix: {},
     appIcon: 'kettu',
     trayIconStyle: null,
     trayIconColor: DEFAULT_TRAY_ICON_COLOR,
@@ -821,6 +949,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     zoom: 1,
     alwaysOnTop: false,
     sidebarHover: true,
+    sidebarAutoFollow: true,
     closeSidePanelWithLastTab: false,
     sidebarOrder: [...SIDEBAR_PAGES],
     sidebarHidden: [],
@@ -829,7 +958,6 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     toolbarHidden: [...DEFAULT_TOOLBAR_HIDDEN],
     trayWidgets: cloneTrayWidgets(DEFAULT_TRAY_WIDGETS),
     fonts: {},
-    effortControl: 'segments',
   },
   notifications: {
     permission: true,
@@ -848,8 +976,14 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   addedAgents: [],
   disabledAgents: [],
   proxy: { mode: 'environment' },
+  agentProxies: {},
   terminal: { fontSize: 13, ctrlCopyPaste: false },
-  git: { backgroundFetch: false, worktreeRoot: null, autoFixMaxFailures: AUTOFIX_MAX_FAILURES },
+  git: {
+    backgroundFetch: false,
+    worktreeRoot: null,
+    newSessionWorkspace: DEFAULT_NEW_SESSION_WORKSPACE,
+    autoFixMaxFailures: AUTOFIX_MAX_FAILURES,
+  },
   mcp: { kettu: { off: [], external: { ...DEFAULT_EXTERNAL_MCP_SETTINGS } } },
   marketplace: { mcp: [], skills: [] },
   startModes: {},
@@ -866,7 +1000,13 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   updates: { automatic: 'download', source: 'auto' },
   privacy: { hideAccount: false },
   diagnostics: { verboseUntil: null },
-  usage: { fromComputer: false, sidebar: 'today', limits: 'used', tokenUnit: 'locale' },
+  usage: {
+    fromComputer: false,
+    sidebar: 'today',
+    limits: 'used',
+    tokenUnit: 'locale',
+    indicators: [...DEFAULT_USAGE_INDICATORS],
+  },
   remote: {
     enabled: false,
     name: null,
@@ -886,7 +1026,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     inbox: { ...DEFAULT_REMOTE_INBOX_SETTINGS },
   },
   computerUse: { enabled: false, allowedApps: [], pauseOnUse: true, stopShortcut: '' },
-  shortcuts: { overrides: {} },
+  shortcuts: { overrides: {}, toggleWindow: '' },
   cloud: { enabled: true },
   onboarding: { done: false, step: 'welcome' },
 }
@@ -945,10 +1085,12 @@ export interface SettingsPatch {
         enabled?: boolean
         uninstalled?: boolean
         autoUpdate?: boolean
+        permissionModes?: boolean
       }
     >
   >
   proxy?: ProxySettings
+  agentProxies?: Partial<Record<AgentId, AgentProxySettings | null>> // merged by agent; null or follow clears one
   terminal?: {
     shellPath?: null
     fontSize?: SettingsFile['terminal']['fontSize']
@@ -1030,6 +1172,10 @@ export interface HostSettings {
   addedAgents: AddedAgent[]
   disabledAgents: AgentId[]
   proxy: ProxySettings
+  /** Active self-hosted relay URL (`remote.ownRelay.url` when enabled), auto-bypassed in NO_PROXY. */
+  ownRelayUrl?: string | null
+  /** Per-agent proxy overrides; absent from older hosts or test fixtures, which follow global. */
+  agentProxies?: SettingsFile['agentProxies']
   git: SettingsFile['git']
   mcp: SettingsFile['mcp']
   marketplace: SettingsFile['marketplace']
@@ -1038,13 +1184,17 @@ export interface HostSettings {
   workflow: SettingsFile['workflow']
   startedSessions: SettingsFile['startedSessions']
   bots?: BotGlobalSettings
-  usage: { fromComputer: boolean }
+  usage: { fromComputer: boolean; limits?: SettingsFile['usage']['limits'] }
   sessionTitles: boolean // write a title for a session its agent leaves untitled
   promptSuggestions: boolean // ask the agent for a guess at the next message after each turn
   continueAfterLimit: boolean // carry a session on when the window that stopped it resets
   autoResumeInterrupted?: boolean // automatically continue non-waiting interrupted sessions on launch
   /** 遇限额时自动切换至同 Harness 同模型就绪备用账号；缺省或 false 表示不自动切换。 */
   autoSwitchAccountOnLimit?: boolean
+  /** 允许智能体按需归档普通顶层会话；缺省或 true 表示授予归档权限，false 表示禁止。 */
+  autoArchiveFinishedSessions?: boolean
+  /** 允许自动归档已完成的 Bot 工作会话；缺省或 false 表示关闭。 */
+  autoArchiveFinishedBotWork?: boolean
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
   documentProjectFiles?: boolean // a new document of an agent's is saved into its project and synced
   lightModel: LightModel // which model Kettu's own requests ask
@@ -1058,6 +1208,13 @@ export interface HostSettings {
   // Kettu's download service may be asked, as for the harness compatibility manifest: off in
   // Local mode and with GitHub only as the download source.
   downloadService: boolean
+}
+
+/** Whether Kettu injects its managed permission modes into interactive Pi sessions (off by default). */
+export function piPermissionModesEnabled(
+  settings: Partial<Pick<SettingsFile, 'agents'>> | Partial<Pick<HostSettings, 'agents'>>,
+): boolean {
+  return settings.agents?.pi?.permissionModes === true
 }
 
 /** The part of the settings the terminal host receives. */

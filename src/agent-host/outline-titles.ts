@@ -3,6 +3,7 @@
 // own title is written the same way, from its first message.
 
 import type { OutlineTitle } from '@shared/agent-host'
+import { loweredLevel } from '@shared/effort'
 import type { ConfigOption } from '@shared/thread'
 import { LocalizedError } from './localized-error'
 import { REPORT_TIMEOUT_MS, type HiddenRuntime } from './reports'
@@ -24,23 +25,6 @@ const INSTRUCTION =
 
 const modelOption = (config: readonly ConfigOption[]): ConfigOption | undefined =>
   config.find((option) => option.category === 'model' && option.type === 'select')
-
-const THOUGHT_LEVEL_PREFERENCE = ['none', 'off', 'minimal', 'low'] as const
-
-/** Picks the lowest/fastest reasoning effort choice exposed by an agent, for quick helper tasks. */
-export function pickLowestThoughtLevel(
-  config: readonly ConfigOption[],
-): { id: string; value: string; current: string } | null {
-  const option = config.find((item) => item.category === 'thought_level' && item.type === 'select')
-  const choices = option?.choices ?? []
-  if (!option || choices.length === 0) return null
-  for (const wanted of THOUGHT_LEVEL_PREFERENCE) {
-    const match = choices.find((choice) => choice.value.toLowerCase() === wanted)
-    if (match) return { id: option.id, value: match.value, current: String(option.value) }
-  }
-  const first = choices[0]
-  return first ? { id: option.id, value: first.value, current: String(option.value) } : null
-}
 
 /**
  * Which model a hidden session asks: the first of the agent's small models when `small`, else
@@ -180,18 +164,27 @@ export async function askSmallModelWithModel(
   const work = async (): Promise<SmallModelAnswer> => {
     const setup = await opening
     sessionId = setup.sessionId
-    let activeConfig = setup.config
-    const option = modelOption(activeConfig)
-    const model = pickModel(activeConfig, request.model)
+    const option = modelOption(setup.config)
+    const model = pickModel(setup.config, request.model)
+    let activeConfig: readonly ConfigOption[] = setup.config
     if (option && model !== null && model !== option.value) {
       const updated = await connection.setConfigOption(setup.sessionId, option.id, model)
       if (Array.isArray(updated) && updated.length > 0) activeConfig = updated
     }
-    // Helper tasks (titles, branch names, outlines) never benefit from deep reasoning; lowering
-    // thought_level / reasoning_effort to minimal/low avoids 10-20s extended thinking delays.
-    const thought = pickLowestThoughtLevel(activeConfig)
-    if (thought && thought.value !== thought.current) {
-      await connection.setConfigOption(setup.sessionId, thought.id, thought.value).catch(() => {})
+    // Lower thinking effort for lightweight single-turn utility requests so titles/translations do
+    // not inherit high reasoning tiers and burn extra reasoning tokens.
+    const effortOption = activeConfig.find(
+      (item) => item.category === 'thought_level' && item.type === 'select',
+    )
+    const minimalEffort = loweredLevel(effortOption)
+    if (effortOption && minimalEffort !== null) {
+      try {
+        await connection.setConfigOption(setup.sessionId, effortOption.id, minimalEffort)
+      } catch (error) {
+        request.log(
+          `Could not lower thinking effort for ${request.name}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
     }
     const optionValue = typeof option?.value === 'string' ? option.value : null
     const effectiveValue = model ?? optionValue

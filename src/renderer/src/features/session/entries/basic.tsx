@@ -47,7 +47,11 @@ import { replicaWritingId } from '../turn-phase'
 import { useEntry, useEntryAnimation } from '../use-thread'
 import { ConfigWarningEntry } from './config-warning'
 import { CutTurnEnd } from './cut-turn'
-import { FailedTurnActions, LimitContinueLine } from './failed-turn'
+import {
+  FailedTurnActions,
+  LimitContinueLine,
+  ProtocolConversionFailedActions,
+} from './failed-turn'
 import { OutOfCreditEnd } from './out-of-credit'
 import { UpdateResumeBlockedNotice } from './update-resume-notice'
 import { splitLinks } from './text-links'
@@ -138,7 +142,7 @@ export const UserEntry = memo(function UserEntry({
       : null
   const externalInput = Boolean(entry.from || entry.kettu || fallbackBot)
   return (
-    <div className={cn('ks-user', animation)}>
+    <div data-kettu-slot="message-user" className={cn('ks-user', animation)}>
       {entry.channel && (
         <ChannelSource sessionId={sessionId} channel={entry.channel} at={entry.at} />
       )}
@@ -165,7 +169,11 @@ export const UserEntry = memo(function UserEntry({
         ) : genuiNotice ? (
           <GenUiActionRow notice={genuiNotice} />
         ) : (
-          <div className="ks-user__bubble" data-run-notice={runNotice ? '' : undefined}>
+          <div
+            data-kettu-slot="message-user-bubble"
+            className="ks-user__bubble"
+            data-run-notice={runNotice ? '' : undefined}
+          >
             {runNotice ? (
               <ReplyRunChip terminalId={runNotice.terminalId} command={runNotice.command} />
             ) : (
@@ -253,6 +261,7 @@ export const AgentEntry = memo(function AgentEntry({ sessionId, entryId }: Entry
   const writingLabel = t('thread.phase.writing', { count: 1 })
   return (
     <div
+      data-kettu-slot="message-agent"
       className={cn('ks-answer min-w-0', animation)}
       data-selectable=""
       data-agent-message=""
@@ -278,30 +287,32 @@ export const AgentEntry = memo(function AgentEntry({ sessionId, entryId }: Entry
         </SessionIdContext>
       </AIAnswer>
       {entry.attachments.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-start gap-1.5">
-          {entry.attachments.map((ref, i) =>
-            ref.kind === 'image' ? (
-              <CarriedImage
-                key={i}
-                sessionId={sessionId}
-                entryId={entryId}
-                index={i}
-                image={ref}
-                className="max-h-72 max-w-full rounded-lg shadow-card"
-              />
-            ) : ref.kind === 'audio' || ref.kind === 'video' ? (
-              <CarriedMedia
-                key={i}
-                sessionId={sessionId}
-                entryId={entryId}
-                index={i}
-                carried={ref}
-              />
-            ) : ref.kind === 'plugin' ? null : (
-              <RefChip key={i} contentRef={ref} />
-            ),
-          )}
-        </div>
+        <SessionIdContext value={sessionId}>
+          <div className="mt-2 flex flex-wrap items-start gap-1.5">
+            {entry.attachments.map((ref, i) =>
+              ref.kind === 'image' ? (
+                <CarriedImage
+                  key={i}
+                  sessionId={sessionId}
+                  entryId={entryId}
+                  index={i}
+                  image={ref}
+                  className="max-h-72 max-w-full rounded-lg shadow-card"
+                />
+              ) : ref.kind === 'audio' || ref.kind === 'video' ? (
+                <CarriedMedia
+                  key={i}
+                  sessionId={sessionId}
+                  entryId={entryId}
+                  index={i}
+                  carried={ref}
+                />
+              ) : ref.kind === 'plugin' ? null : (
+                <RefChip key={i} contentRef={ref} />
+              ),
+            )}
+          </div>
+        </SessionIdContext>
       )}
     </div>
   )
@@ -448,6 +459,9 @@ export const NoticeEntry = memo(function NoticeEntry({
           entryId={entryId}
           error={entry.description ? `${entry.title}\n${entry.description}` : entry.title}
         />
+      )}
+      {entry.cause === 'protocol_conversion_failed' && (
+        <ProtocolConversionFailedActions sessionId={sessionId} entryId={entryId} />
       )}
     </Alert>
   )

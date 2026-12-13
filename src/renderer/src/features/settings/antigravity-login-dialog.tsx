@@ -65,7 +65,7 @@ export function AntigravityLoginDialog({
   onOpenChange: (open: boolean) => void
 }) {
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog protected surface="sign-in" open={open} onOpenChange={onOpenChange}>
       {open && (
         <AntigravityLoginDialogBody
           key={status.id}
@@ -186,7 +186,7 @@ function AntigravityLoginDialogBody({
   const footPath = status.configDir?.runs
 
   return (
-    <SettingsDialogContent className="top-18 flex max-h-[calc(100%-108px)] flex-col overflow-hidden sm:max-w-138">
+    <SettingsDialogContent className="flex flex-col overflow-hidden sm:max-w-138">
       <form className="contents" onSubmit={(event) => void submitCode(event)}>
         <div className="k-agy-head">
           <div className="k-agy-head__row">

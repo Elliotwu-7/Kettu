@@ -4,7 +4,7 @@
 // 且任一子模块异常时优雅降级，绝不拖垮其他已就绪域。
 
 import { createHash } from 'node:crypto'
-import type { Project } from '@shared/agent-host'
+import type { Project, ProjectGroup } from '@shared/agent-host'
 import type {
   HostSyncAppliedCustomSkill,
   HostSyncApplyRequest,
@@ -23,6 +23,7 @@ import { folderName } from './paths'
 import type { PluginsService } from './plugins/service'
 import type { ProviderLibrary } from './providers/library'
 import type { RoutinesManager } from './routines/manager'
+import type { WorkflowLibrary } from './workflow/library'
 
 export interface AgentHostSyncBridgeDeps {
   plugins: Pick<PluginsService, 'listForSync' | 'syncUpsert' | 'syncRemove'>
@@ -33,14 +34,18 @@ export interface AgentHostSyncBridgeDeps {
   bots: Pick<BotManager, 'exportPersonasForSync' | 'syncUpsertPersona' | 'syncDeletePersona'>
   routines: Pick<RoutinesManager, 'listRawForSync' | 'syncUpsertTemplate' | 'syncDeleteTemplate'>
   providers: Pick<ProviderLibrary, 'list' | 'syncUpsertStructure' | 'syncRemoveStructure'>
+  /** 可选：工作流库（提供插件工作流过滤列表，并在同步写入/删除工作流后刷新广播）。 */
+  workflows?: Pick<WorkflowLibrary, 'pluginWorkflowIds' | 'syncRefresh'>
   /** 可选：记忆服务（Layer 1 Global / Layer 2 Project / Layer 3 Bot 三层全量同步）。 */
   memory?: Pick<MemoryService, 'list' | 'syncUpsert' | 'syncDelete'>
   /** 返回当前本机已打开/登记的项目列表，用于 Routine、Memory 与项目元数据按项目名自动关联。 */
   listProjects: () => readonly Pick<
     Project,
-    'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt'
+    'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt' | 'groupId'
   >[]
-  /** 可选：将跨机同步的项目元数据（图标、脚本、置顶状态）应用到本机已匹配项目。 */
+  /** 可选：返回当前本机的侧栏项目分组列表，用于跨机同步项目所属分组名。 */
+  listProjectGroups?: () => readonly ProjectGroup[]
+  /** 可选：将跨机同步的项目元数据（图标、脚本、置顶状态、分组名）应用到本机已匹配项目。 */
   applyProjectMeta?: (
     projectPath: string,
     patch: {
@@ -48,6 +53,7 @@ export interface AgentHostSyncBridgeDeps {
       icon?: ProjectIcon | null
       scripts?: ProjectScript[]
       pinnedAt?: number | null
+      groupName?: string | null
     },
   ) => Promise<void> | void
   /** 自建 Skill 变更后触发终端软链同步、事件广播与会话技能库刷新。 */
@@ -243,10 +249,14 @@ export class AgentHostSyncBridge {
       }
     }
 
-    // 7. 读取跨机可移植项目元数据（图标、脚本、置顶顺序，不含本机绝对路径）
+    // 7. 读取跨机可移植项目元数据（图标、脚本、置顶顺序、分组名称，不含本机绝对路径）
     const projectMetas: HostSyncProjectMetaItem[] = []
     try {
       const seenKeys = new Set<string>()
+      const groupNameById = new Map<string, string>()
+      for (const group of this.deps.listProjectGroups?.() ?? []) {
+        groupNameById.set(group.id, group.name)
+      }
       for (const project of this.deps.listProjects()) {
         if (project.archivedAt != null) continue
         const key = this.portableProjectKey(project)
@@ -255,14 +265,18 @@ export class AgentHostSyncBridge {
         const originalFolderName = folderName(project.path, process.platform)
           .normalize('NFC')
           .trim()
+        const syncIcon =
+          project.icon?.kind === 'image' && !project.icon.dataUrl ? undefined : project.icon
+        const groupName = project.groupId ? groupNameById.get(project.groupId) : undefined
         projectMetas.push({
           kind: 'project_meta',
           key,
           name: project.name,
           ...(originalFolderName ? { folderName: originalFolderName } : {}),
-          ...(project.icon !== undefined ? { icon: project.icon } : {}),
+          ...(syncIcon !== undefined ? { icon: syncIcon } : {}),
           ...(project.scripts && project.scripts.length > 0 ? { scripts: project.scripts } : {}),
           ...(project.pinnedAt !== undefined ? { pinnedAt: project.pinnedAt } : {}),
+          ...(groupName ? { groupName } : {}),
         })
       }
     } catch (error: unknown) {
@@ -272,6 +286,10 @@ export class AgentHostSyncBridge {
       this.deps.log?.('warn', msg)
     }
 
+    const pluginWorkflowIds = this.deps.workflows
+      ? this.deps.workflows.pluginWorkflowIds()
+      : undefined
+
     return {
       plugins,
       customSkills,
@@ -280,6 +298,7 @@ export class AgentHostSyncBridge {
       modelProviders,
       memories,
       projectMetas,
+      ...(pluginWorkflowIds && pluginWorkflowIds.length > 0 ? { pluginWorkflowIds } : {}),
       unavailableScopes,
       warnings,
     }
@@ -477,12 +496,28 @@ export class AgentHostSyncBridge {
             ...(meta.icon !== undefined ? { icon: meta.icon } : {}),
             ...(meta.scripts !== undefined ? { scripts: meta.scripts } : {}),
             ...(meta.pinnedAt !== undefined ? { pinnedAt: meta.pinnedAt } : {}),
+            ...(meta.groupName !== undefined ? { groupName: meta.groupName } : {}),
           })
         } catch (error) {
           const msg = `Failed to apply synced project metadata "${meta.key}": ${errorMessage(error)}`
           warnings.push(msg)
           this.deps.log?.('warn', msg)
         }
+      }
+    }
+
+    // 8. 同步写入或删除用户工作流后清理元数据并广播刷新 WorkflowLibrary
+    if (
+      (request.refreshWorkflows ||
+        (request.workflowDeletes && request.workflowDeletes.length > 0)) &&
+      this.deps.workflows
+    ) {
+      try {
+        await this.deps.workflows.syncRefresh(request.workflowDeletes ?? [])
+      } catch (error) {
+        const msg = `Failed to refresh workflows after sync: ${errorMessage(error)}`
+        warnings.push(msg)
+        this.deps.log?.('warn', msg)
       }
     }
 

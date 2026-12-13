@@ -1,12 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import {
-  Add01Icon,
-  ComputerIcon,
-  Edit02Icon,
-  LaptopIcon,
-  QrCodeIcon,
-  UserSwitchIcon,
-} from '@hugeicons/core-free-icons'
+import { Add01Icon, Edit02Icon, QrCodeIcon, UserSwitchIcon } from '@hugeicons/core-free-icons'
 import { Trans, useTranslation } from 'react-i18next'
 import { hostDisplayName, type HostStatus, type HostsStatus } from '@shared/remote/hosts'
 import { DEFAULT_SETTINGS } from '@shared/settings'
@@ -21,26 +14,24 @@ import { nextLocalHostName, useHostsStore } from '@renderer/stores/hosts'
 import { useRemoteStore } from '@renderer/stores/remote'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openSettings, openSettingsItem } from '@renderer/stores/view'
-import { HostFleetUpdatePill } from '@renderer/features/updates/fleet-update-card'
 import { AddHostDialog } from './host-add'
 import {
-  changeHost,
   connectionText,
   hostHasDualRelay,
+  hostOriginalNameText,
   hostRelayRouteLabel,
   hostRouteBadge,
   hostRowLine,
   hostVersionText,
   mainRelayOrigin,
-  nextHostDisplayName,
   platformName,
+  renameRemoteHost,
 } from './host-text'
 import { LoadColumns } from './host-load'
 import { closeRequest } from './pair-close'
 import { relayLatencyTier } from './relay-latency'
 import { PairFlow, type ConfirmHandle } from './remote-pairing'
 import { DeviceTile, HostIcon } from './remote-parts'
-import { deviceShape } from './remote-text'
 import { ControlError, IconAction, Pill, SetButton, SettingSwitch } from './controls'
 import { GroupNote, ItemLine, ItemRow, PendingItemRow, Thing } from './rows'
 import {
@@ -63,6 +54,7 @@ export function InlineHostName({
   label,
   className = 'k-title-edit',
   compact = false,
+  disabled = false,
   after,
   onSave,
 }: {
@@ -71,6 +63,7 @@ export function InlineHostName({
   label: string
   className?: string
   compact?: boolean
+  disabled?: boolean
   after?: ReactNode
   onSave: (draft: string) => Promise<string | null>
 }) {
@@ -143,7 +136,9 @@ export function InlineHostName({
       icon={Edit02Icon}
       size={compact ? 'sm' : 'md'}
       className={compact ? 'k-host-rename' : undefined}
+      disabled={disabled}
       onClick={() => {
+        if (disabled) return
         setDraft(value)
         setError(null)
         live.current = true
@@ -429,7 +424,6 @@ export function SelfRow({ self }: { self: HostsStatus['self'] }) {
   const systemName = self.systemName ?? remoteSystemName
   const shown = customName ?? (self.name || t('hosts.self.label'))
   const original = systemName && shown !== systemName ? systemName : null
-  const laptop = deviceShape({ kind: 'desktop', model: self.model }) === 'laptop'
   useLoadWatch(null)
   const live = useLiveLoad(null)
   const saveSelfName = async (draft: string): Promise<string | null> => {
@@ -445,7 +439,7 @@ export function SelfRow({ self }: { self: HostsStatus['self'] }) {
   return (
     <div className="ui-sg-row">
       <Thing
-        mark={<Icon icon={laptop ? LaptopIcon : ComputerIcon} size={20} />}
+        mark={<DeviceTile icon={<HostIcon platform={self.platform} />} />}
         name={
           <InlineHostName
             value={shown}
@@ -453,12 +447,7 @@ export function SelfRow({ self }: { self: HostsStatus['self'] }) {
             label={t('hosts.rename.self')}
             className="k-host-title"
             compact
-            after={
-              <>
-                <Pill>{t('hosts.self.badge')}</Pill>
-                <HostFleetUpdatePill hostId={null} />
-              </>
-            }
+            after={<Pill>{t('hosts.self.badge')}</Pill>}
             onSave={saveSelfName}
           />
         }
@@ -466,9 +455,9 @@ export function SelfRow({ self }: { self: HostsStatus['self'] }) {
         <ItemLine>
           {[
             t('hosts.self.label'),
-            original,
             platformName(self.platform),
             hostVersionText(t, self.version),
+            hostOriginalNameText(t, original),
           ]
             .filter((part): part is string => !!part)
             .join(' \u00b7 ')}
@@ -483,12 +472,13 @@ export function SelfRow({ self }: { self: HostsStatus['self'] }) {
   )
 }
 
-/** A known host in the list, which opens its page and supports inline display-name editing. */
+/** A known host in the list, which opens its page and supports inline renaming across all devices. */
 export function HostRow({ host }: { host: HostStatus }) {
   const { t } = useTranslation('settings')
   const selfVersion = useHostsStore((s) => s.status?.self.version ?? null)
   const mainRelayUrl = useHostsStore((s) => mainRelayOrigin(s.status?.relayNodes))
   const displayName = hostDisplayName(host)
+  const online = host.connection.state === 'online'
   const dual = hostHasDualRelay(host, mainRelayUrl)
   const routePrefNote =
     dual && host.relayRoute && host.relayRoute !== 'auto'
@@ -496,11 +486,7 @@ export function HostRow({ host }: { host: HostStatus }) {
       : null
   const baseLine = hostRowLine(t, host, selfVersion, mainRelayUrl)
   const line = [baseLine, routePrefNote].filter((part): part is string => !!part).join(' \u00b7 ')
-  const saveDisplayName = async (draft: string): Promise<string | null> => {
-    const next = nextHostDisplayName(host.displayName, host.name, draft)
-    if (!next.changed) return null
-    return changeHost(t, host, () => window.kettu.hosts.setDisplayName(host.id, next.value))
-  }
+  const saveHostName = (draft: string): Promise<string | null> => renameRemoteHost(t, host, draft)
   return (
     <ItemRow
       item={host.id}
@@ -510,17 +496,17 @@ export function HostRow({ host }: { host: HostStatus }) {
       name={
         <InlineHostName
           value={displayName}
-          placeholder={host.name}
-          label={t('hosts.rename.host', { name: displayName })}
+          placeholder={host.systemName || host.name}
+          label={
+            online
+              ? t('hosts.rename.host', { name: displayName })
+              : t('hosts.failed.not_connected', { name: displayName })
+          }
           className="k-host-title"
           compact
-          after={
-            <>
-              <HostRoutePill host={host} />
-              <HostFleetUpdatePill hostId={host.id} />
-            </>
-          }
-          onSave={saveDisplayName}
+          disabled={!online}
+          after={<HostRoutePill host={host} />}
+          onSave={saveHostName}
         />
       }
       right={<HostEnd host={host} />}

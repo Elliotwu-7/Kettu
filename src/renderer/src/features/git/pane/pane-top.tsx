@@ -16,8 +16,7 @@ import {
 import { useTranslation } from 'react-i18next'
 import {
   forgeLabel,
-  forgeOf,
-  forgeWebBase,
+  remoteHostOf,
   type ChangedFile,
   type GitStatus,
   type GitTools,
@@ -168,7 +167,7 @@ export function PaneTools({ status }: { status: GitStatus }) {
   const sessionId = useLinkSessionId()
   const failed = useGitStore((s) => s.failed[status.projectPath] ?? null)
   const name = branchName(status)
-  const forge = forgeOf(status.remote)
+  const remoteHost = remoteHostOf(status.remote)
   return (
     <>
       <FetchButton status={status} />
@@ -197,14 +196,14 @@ export function PaneTools({ status }: { status: GitStatus }) {
             <Glyph icon={Copy01Icon} />
             {t('pane.copyBranch')}
           </DropdownMenuItem>
-          {forge && (
-            <DropdownMenuItem
-              render={<a {...sessionLinkProps(forgeWebBase(forge), sessionId)} />}
-            >
+          {remoteHost && (
+            <DropdownMenuItem render={<a {...sessionLinkProps(remoteHost.webUrl, sessionId)} />}>
               <Glyph icon={LinkSquare02Icon} />
-              {forge.forge === 'gitee'
-                ? t('pane.openRepositoryOn', { provider: forgeLabel(forge.forge) })
-                : t('pane.openRepository')}
+              {remoteHost.provider === 'gitlab'
+                ? t('pane.openRepositoryGitLab')
+                : remoteHost.provider === 'gitee'
+                  ? t('pane.openRepositoryOn', { provider: forgeLabel('gitee') })
+                  : t('pane.openRepository')}
             </DropdownMenuItem>
           )}
           {failed && (

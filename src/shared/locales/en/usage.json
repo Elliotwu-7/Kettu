@@ -392,6 +392,7 @@
     },
     "notFound": "No logs found",
     "notRead": "Not read yet",
+    "sharedWith": "Shares logs with {{agent}}",
     "covers_one": "since {{date}} · {{requests}} request",
     "covers_other": "since {{date}} · {{requests}} requests",
     "coversNone": "No requests yet",
@@ -409,6 +410,14 @@
       "cost": "Today’s estimated cost",
       "limit": "Tightest plan limit",
       "off": "Nothing"
+    },
+    "indicators": {
+      "name": "Composer usage indicators",
+      "description": "Choose which live indicators appear on the session composer bar.",
+      "keywords": "usage indicators composer bar context window model quota reset time status bar",
+      "context": "Context window",
+      "quota": "Model quota",
+      "reset": "Quota reset"
     },
     "tokenUnit": {
       "name": "Token unit",

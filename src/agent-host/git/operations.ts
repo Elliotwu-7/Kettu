@@ -331,6 +331,7 @@ export function createdPullRequest(
   const ref = pullRequestReferenceOf(url)
   if (!ref) throw new Error(t('git.notPullRequestUrl', { url }))
   return {
+    provider: ref.forge,
     url,
     owner: ref.owner,
     repo: ref.repo,

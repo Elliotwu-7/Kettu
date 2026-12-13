@@ -313,6 +313,7 @@ export function startRemoteHost(
   let regions: RemoteRegions | null = null
   // What serves devices now, for the regions to reach.
   let live: Serving | null = null
+  let hostRelayId: string | null = null
   // Serialized snapshot last sent in `remote-host:hosts`, to skip no-op relay-node broadcasts.
   let lastRelayNodesKey = ''
   /** Pushes an updated client relay-node snapshot when shared official relay RTTs changed. */
@@ -664,6 +665,7 @@ export function startRemoteHost(
       ? await importRelayKey(Buffer.from(options.relayKey, 'base64'))
       : null
     const relayId = relayKey ? await relayHostId(relayKey.publicKey) : null
+    hostRelayId = relayId
     // The host's relay while it uses it, for welcomes and pairing codes: the regions with a
     // domain alone, since only a signed list may bring one at an IP address; the owner's own
     // relay with its pin, which the code then carries.
@@ -1256,6 +1258,7 @@ export function startRemoteHost(
         timesChanged: (prefer) => client?.regionsChanged(prefer),
         selectedRegions: relayRegions,
         relayPreference,
+        hostId: () => hostRelayId ?? live?.relayId ?? null,
         hostLegRtt: (url) =>
           relayEnabled && relayCredential()
             ? (live?.relay.current?.legs().find((leg) => leg.url === url)?.hostRtt ?? null)
@@ -1903,15 +1906,35 @@ export function startRemoteHost(
         })
         withRunning(() => client?.resume())
         break
-      case 'remote-host:rename-device':
-        if (typeof message.id === 'string') {
-          withServing(async ({ server: s }) => {
-            if (!(await s.renameDevice(message.id, message.name, 'owner'))) {
-              log('warn', 'A device to rename was not there or its name was not one')
-            }
-          })
+      case 'remote-host:rename-device': {
+        const { requestId, id, name } = message
+        const reply = (renamed: boolean): void => {
+          if (typeof requestId === 'number' && Number.isSafeInteger(requestId)) {
+            send({ type: 'remote-host:device-renamed', requestId, renamed })
+          }
         }
+        if (typeof id !== 'string') {
+          reply(false)
+          break
+        }
+        const started = withServing(
+          async ({ server: s }) => {
+            try {
+              const renamed = await s.renameDevice(id, name, 'owner')
+              if (!renamed) {
+                log('warn', 'A device to rename was not there or its name was not one')
+              }
+              reply(renamed !== null)
+            } catch (error) {
+              log('warn', `Could not rename device ${id}: ${(error as Error).message}`)
+              reply(false)
+            }
+          },
+          () => reply(false),
+        )
+        if (!started) reply(false)
         break
+      }
       case 'remote-host:pair':
         if (Number.isSafeInteger(message.codeId)) {
           withServing(({ server: s }) => s.options.pairing.open(message.codeId))

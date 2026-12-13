@@ -24,7 +24,9 @@ import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionPullRequest, SessionSummary } from '@shared/agent-host'
 import { resolveTaskBotOwner } from '@shared/bot-sidebar-state'
+import { nodeHasDraft } from '@shared/sidebar-drafts'
 import type { TaskSummary, TaskView } from '@shared/workflow'
+import { allTaskStepSessionIds } from '@shared/workflow-step-rows'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import {
   ContextMenu,
@@ -70,6 +72,7 @@ import { startedSteps, type StepRow } from '@renderer/stores/tasks'
 import { useTaskDragSource } from '@renderer/features/split/session-drag-model'
 import { useSidebarRowSortState } from '@renderer/features/split/sidebar-reorder'
 import { openSession, openTask, useViewStore } from '@renderer/stores/view'
+import { useDraftedSelector, useHasSessionDraft } from '@renderer/features/session/composer/drafts'
 import { RemoteHostPill } from './host-pill'
 import { resolveRemoteHostPill } from './host-pill-model'
 import { RenameHints } from './rename-hints'
@@ -159,13 +162,13 @@ export const TaskRow = memo(function TaskRow({
   const setExpanded = (value: boolean) =>
     useViewStore.setState((s) => ({ expandedParents: { ...s.expandedParents, [task.id]: value } }))
 
-  const sessionIds = steps.flatMap((row) => (row.step.sessionId ? [row.step.sessionId] : []))
+  const sessionIds = steps.flatMap((row) => (row.sessionId ? [row.sessionId] : []))
   const sessions = useSessionsStore(useShallow((s) => sessionIds.map((id) => s.byId[id])))
   const missing = steps
     .flatMap((row) => {
-      if (row.step.hostId || !row.step.sessionId) return []
-      const idx = sessionIds.indexOf(row.step.sessionId)
-      return idx >= 0 && sessions[idx] ? [] : [row.step.sessionId]
+      if (row.hostId || !row.sessionId) return []
+      const idx = sessionIds.indexOf(row.sessionId)
+      return idx >= 0 && sessions[idx] ? [] : [row.sessionId]
     })
     .join(',')
   useTaskSessions(task.id, missing, !away)
@@ -213,11 +216,20 @@ export const TaskRow = memo(function TaskRow({
     if (!owner) return null
     return owner.botName || t('sidebar:row.botBadgeFallback')
   })
+  const folded = hasSteps && !expanded
+  const hasDraft = useDraftedSelector(
+    (ids) =>
+      folded &&
+      task.archivedAt == null &&
+      ((origin !== undefined && nodeHasDraft(origin, ids)) ||
+        allTaskStepSessionIds(task).some((id) => ids.has(id))),
+    false,
+  )
   const hasEndContent =
+    hasDraft ||
     Boolean(botBadgeLabel) ||
     Boolean(remoteHostPill) ||
     (!away && hasSessionIndicator(status, null))
-  const folded = hasSteps && !expanded
   const stepCount = steps.length + (originId !== undefined ? 1 : 0)
   const progress =
     folded && task.status === 'running' && task.at !== null
@@ -310,12 +322,24 @@ export const TaskRow = memo(function TaskRow({
             <span className="truncate">{botBadgeLabel}</span>
           </span>
         )}
+        {hasDraft && (
+          <span
+            data-session-draft-tag=""
+            title={t('sidebar:row.draftTooltip')}
+            className={cn(
+              'kettu-draft-tag inline-flex h-4.25 shrink-0 items-center rounded px-1.25 text-caption leading-none text-tertiary',
+              current ? 'bg-surface' : 'bg-subtle',
+            )}
+          >
+            {t('sidebar:row.draft')}
+          </span>
+        )}
         {remoteHostPill && <RemoteHostPill host={remoteHostPill} />}
         {!away && (
           <SessionIndicator
             status={status}
             expiring={null}
-            collapseEmpty={Boolean(botBadgeLabel) || Boolean(remoteHostPill)}
+            collapseEmpty={hasDraft || Boolean(botBadgeLabel) || Boolean(remoteHostPill)}
           />
         )}
       </RowEnd>
@@ -412,7 +436,7 @@ export const TaskRow = memo(function TaskRow({
         className="ui-as-chat-row"
         data-indent={indent || undefined}
         data-menu={menuOpen || moreOpen || undefined}
-        data-has-tools={!rename.renaming ? '' : undefined}
+        data-has-tools={!rename.renaming ? '2' : undefined}
         data-has-badges={hasBadges || inlineStepsToggle ? '' : undefined}
         data-badge-open={activeBadgeOpen ? '' : undefined}
       >
@@ -537,11 +561,7 @@ export const TaskRow = memo(function TaskRow({
                 task={task}
                 view={view}
                 row={step}
-                summary={
-                  step.step.sessionId
-                    ? sessions[sessionIds.indexOf(step.step.sessionId)]
-                    : undefined
-                }
+                summary={step.sessionId ? sessions[sessionIds.indexOf(step.sessionId)] : undefined}
                 tabStopId={tabStopId}
                 base={base}
                 indent={indent}
@@ -591,7 +611,7 @@ function OriginRowItem({
   last: boolean
   away: boolean
 }) {
-  const { t } = useTranslation('tasks')
+  const { t } = useTranslation(['tasks', 'sidebar'])
   const { summary, children } = node
   const current = useViewStore(
     (s) => !s.settings.open && s.main.kind === 'session' && s.main.sessionId === summary.id,
@@ -601,7 +621,8 @@ function OriginRowItem({
   const gone = useGoneLabel(cache)
   const expiring = cache?.state === 'ending' ? cache.cache : null
   const status = rowStatus(node, true)
-  const hasEndContent = !away && hasSessionIndicator(status, expiring)
+  const hasDraft = useHasSessionDraft(summary.id)
+  const hasEndContent = hasDraft || (!away && hasSessionIndicator(status, expiring))
   const open = () => openSession(summary.id, summary.projectPath)
 
   return (
@@ -655,7 +676,21 @@ function OriginRowItem({
               <span className="ui-as-side__text text-(--muted)">{t('row.startedHere')}</span>
               {gone && <span className="sr-only">{gone}</span>}
               <RowEnd empty={!hasEndContent}>
-                {!away && <SessionIndicator status={status} expiring={expiring} />}
+                {hasDraft && (
+                  <span
+                    data-session-draft-tag=""
+                    title={t('sidebar:row.draftTooltip')}
+                    className={cn(
+                      'kettu-draft-tag inline-flex h-4.25 shrink-0 items-center rounded px-1.25 text-caption leading-none text-tertiary',
+                      current ? 'bg-surface' : 'bg-subtle',
+                    )}
+                  >
+                    {t('sidebar:row.draft')}
+                  </span>
+                )}
+                {!away && (
+                  <SessionIndicator status={status} expiring={expiring} collapseEmpty={hasDraft} />
+                )}
               </RowEnd>
             </RowBody>
           </button>
@@ -727,10 +762,12 @@ function StepRowItem({
   last: boolean
   away: boolean
 }) {
-  const { t } = useTranslation('tasks')
+  const { t } = useTranslation(['tasks', 'sidebar'])
   const { step } = row
-  const hostId = step.hostId ?? hostOfPath(task.projectPath)
-  const sessionId = summary?.id ?? step.sessionId ?? null
+  const hostId = row.hostId ?? step.hostId ?? hostOfPath(task.projectPath)
+  const hostName = row.hostName ?? (row.isLatestRound ? step.hostName : undefined)
+  const rowProjectPath = row.projectPath ?? step.projectPath
+  const sessionId = summary?.id ?? row.sessionId ?? null
   const current = useViewStore(
     (s) =>
       !s.settings.open &&
@@ -742,14 +779,26 @@ function StepRowItem({
   const cache = useSessionCache(summary)
   const gone = useGoneLabel(cache)
   const expiring = cache?.state === 'ending' ? cache.cache : null
-  const status = stepRowStatus(step, summary, latestRound(view, step.id))
-  const name = stepTitle(view?.workflow, step.id, step.name)
-  const hasEndContent = Boolean(step.hostName) || (!away && hasSessionIndicator(status, expiring))
+  const status = stepRowStatus(
+    row.isLatestRound ? step : { ...step, state: 'done' },
+    summary,
+    row.isLatestRound ? latestRound(view, step.id) : undefined,
+  )
+  const baseName = stepTitle(view?.workflow, step.id, step.name)
+  const name = row.roundNumber !== null ? `${baseName} #${row.roundNumber}` : baseName
+  const hasDraft = useDraftedSelector((ids) => Boolean(sessionId && ids.has(sessionId)), false)
+  const hasEndContent =
+    hasDraft || Boolean(hostName) || (!away && hasSessionIndicator(status, expiring))
   const open = () =>
     summary
       ? openSession(summary.id, summary.projectPath)
-      : step.sessionId && step.hostId
-        ? openStepSession(step.sessionId, task.projectPath, step.hostId, step.projectPath)
+      : row.sessionId && (row.hostId ?? step.hostId)
+        ? openStepSession(
+            row.sessionId,
+            task.projectPath,
+            (row.hostId ?? step.hostId)!,
+            rowProjectPath,
+          )
         : openTask(task.id)
 
   return (
@@ -797,7 +846,7 @@ function StepRowItem({
               <span className="ui-as-chat-row__logo relative">
                 {(() => {
                   // 优先读取实时会话的 agentId，确保步骤切换 Agent 接手后侧栏图标即时同步。
-                  const agentId = summary?.agentId ?? step.agentId
+                  const agentId = summary?.agentId ?? row.agentId ?? step.agentId
                   return agentId ? (
                     <AgentMark
                       agent={agentId}
@@ -818,12 +867,30 @@ function StepRowItem({
               </span>
               {gone && <span className="sr-only">{gone}</span>}
               <RowEnd empty={!hasEndContent}>
-                {step.hostName && (
-                  <span className="max-w-20 shrink-0 truncate text-[11px] font-normal text-(--faint)">
-                    {step.hostName}
+                {hasDraft && (
+                  <span
+                    data-session-draft-tag=""
+                    title={t('sidebar:row.draftTooltip')}
+                    className={cn(
+                      'kettu-draft-tag inline-flex h-4.25 shrink-0 items-center rounded px-1.25 text-caption leading-none text-tertiary',
+                      current ? 'bg-surface' : 'bg-subtle',
+                    )}
+                  >
+                    {t('sidebar:row.draft')}
                   </span>
                 )}
-                {!away && <SessionIndicator status={status} expiring={expiring} />}
+                {hostName && (
+                  <span className="max-w-20 shrink-0 truncate text-[11px] font-normal text-(--faint)">
+                    {hostName}
+                  </span>
+                )}
+                {!away && (
+                  <SessionIndicator
+                    status={status}
+                    expiring={expiring}
+                    collapseEmpty={hasDraft || Boolean(hostName)}
+                  />
+                )}
               </RowEnd>
             </RowBody>
           </button>
@@ -927,7 +994,7 @@ function NestedSessionRow({
         className="ui-as-chat-row"
         data-indent={indent || undefined}
         data-menu={menuOpen || moreOpen || undefined}
-        data-has-tools=""
+        data-has-tools="1"
       >
         <TreeLine last={last} left={base + 7} />
         <ContextMenu

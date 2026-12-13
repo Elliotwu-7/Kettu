@@ -15,6 +15,10 @@ import {
   type UserContent,
 } from '@shared/thread'
 import {
+  clearSessionCancelRestore,
+  trackNewSessionSend,
+} from '@renderer/features/session/composer/cancel-restore'
+import {
   clearDraft,
   draftedSessions,
   flushDraft,
@@ -108,6 +112,11 @@ import {
   useProjectsStore,
 } from '@renderer/stores/projects'
 import {
+  hostSupportsArchivedLazy,
+  hydrateSessionSummary,
+  scheduleArchivedStatsRefresh,
+} from '@renderer/stores/archived-sessions'
+import {
   hostOfSession,
   isScratchFolder,
   listedSubSessions,
@@ -143,10 +152,12 @@ import {
 import { focusSession, forgetSession } from '@renderer/stores/threads'
 import {
   chooseNewSessionHost,
+  clearFloatingBoardAutoHidden,
   closeLayoutSession,
   closeSplitPane,
   handDraftBrowserPanel,
   newSessionAt,
+  newSessionNoProjectPanel,
   newSessionPanel,
   openNewSession,
   openSession,
@@ -156,7 +167,12 @@ import {
 } from '@renderer/stores/view'
 import { emitAppEvent } from './events'
 import { goneHosts, hostListed } from './host-sessions'
-import { useWorktreeChoice, writeSlug } from '@renderer/stores/worktree-choice'
+import {
+  clearManualWhere,
+  setManualWhere,
+  useWorktreeChoice,
+  writeSlug,
+} from '@renderer/stores/worktree-choice'
 
 export { usePendingSession, type PendingSession, type SubmittedNewSessionDraft }
 
@@ -373,6 +389,13 @@ export async function createSession(
   const submittedPicks = picksOf(useAgentOptionsStore.getState(), hostId, agentId)
   const picksSnapshot = submittedPicks ? { ...submittedPicks } : null
   const submittedSlug = worktree ? useWorktreeChoice.getState().slug : null
+  // Clear a one-off composer workspace override on submit so the next new session returns to its
+  // default policy; restore it below if session creation fails.
+  const submittedManualWhere =
+    !parentId && projectPath ? (useWorktreeChoice.getState().manual[projectPath] ?? null) : null
+  if (!parentId && projectPath && submittedManualWhere !== null) {
+    clearManualWhere(projectPath, submittedManualWhere)
+  }
   // 若本次显式指定了服务商或切回官方，跳过默认预热句柄，由后端按实际参数新建。
   const effectivePreparedId = provider !== undefined ? null : preparedId
   if (!worktree && !role && effectivePreparedId) {
@@ -438,11 +461,24 @@ export async function createSession(
       }
     }
     useSessionsStore.getState().upsert(summary)
+    if (prompt !== null) {
+      trackNewSessionSend(summary.id, {
+        prompt,
+        hostId,
+        held,
+        heldText,
+        heldMentions,
+        heldQuotes,
+        heldArtifacts,
+        heldBrowserAnnotations,
+      })
+    }
     if (paneOfPending(pendingId) !== null) {
       // 用户仍停留在当前启动视图，先预加载线程与 Markdown 渲染器以实现无闪烁过渡。
       await Promise.all([focusSession(summary.id), loadMarkdown().catch(() => {})])
     }
-    const draftBrowserPanel = projectPath !== null ? newSessionPanel(projectPath) : null
+    const draftBrowserPanel =
+      projectPath !== null ? newSessionPanel(projectPath) : newSessionNoProjectPanel(hostId)
     const transferredBrowser =
       !isWeb && draftBrowserPanel !== null && hasDraftBrowser(draftBrowserPanel)
         ? await transferDraftBrowserToSession(draftBrowserPanel, summary.id, summary.projectPath)
@@ -468,6 +504,14 @@ export async function createSession(
       removePendingSession(pendingId)
     }
   } catch (error) {
+    if (
+      !parentId &&
+      projectPath &&
+      submittedManualWhere !== null &&
+      useWorktreeChoice.getState().manual[projectPath] === undefined
+    ) {
+      setManualWhere(projectPath, submittedManualWhere)
+    }
     // Back to New session's draft, above what was written there meanwhile, and stored at once,
     // since a quit can close the window before a later write. The tiles it left with keep their
     // pixel sizes; a retry that left a draft written since alone puts back only into an empty one.
@@ -824,7 +868,10 @@ export async function archiveSession(sessionId: string, subSessions = true): Pro
     throw error
   }
   settle(true)
-  for (const id of archived) forgetSession(id)
+  for (const id of archived) {
+    forgetSession(id)
+    clearFloatingBoardAutoHidden(id)
+  }
   const { main, layout } = useViewStore.getState()
   // In a split every pane of an archived session closes; in the only pane, New session takes it.
   if (!isSplit(layout) && main.kind === 'session' && archived.includes(main.sessionId)) {
@@ -834,7 +881,9 @@ export async function archiveSession(sessionId: string, subSessions = true): Pro
 }
 
 export async function unarchiveSession(sessionId: string): Promise<void> {
+  const targetHost = sessionHost(sessionId)
   await host('sessions.unarchive', { sessionId })
+  scheduleArchivedStatsRefresh(targetHost)
 }
 
 /**
@@ -849,7 +898,10 @@ export async function archiveProject(path: string): Promise<void> {
     .filter((summary) => !summary.scratch && findProjectForSession(before, summary)?.path === path)
     .map((summary) => summary.id)
   await useProjectsStore.getState().archive(path)
-  for (const id of ownIds) forgetSession(id)
+  for (const id of ownIds) {
+    forgetSession(id)
+    clearFloatingBoardAutoHidden(id)
+  }
   const ownSet = new Set(ownIds)
   const remaining = activeProjects(useProjectsStore.getState().projects)
   const hostId = hostOfPath(path)
@@ -909,6 +961,14 @@ export async function regenerateSessionTitle(sessionId: string): Promise<string 
       sessionId,
       ...(language ? { language } : {}),
     })
+    if (result.fallbackFrom && result.agent) {
+      toast(
+        i18n.t('sidebar:row.regenerateTitleFallback', {
+          from: result.fallbackFrom,
+          agent: result.agent,
+        }),
+      )
+    }
     return result.title
   } finally {
     useSessionsStore.getState().setRegeneratingTitle(sessionId, false)
@@ -923,6 +983,7 @@ export async function deleteSession(
   sessionId: string,
   options?: { onRestore?: () => void },
 ): Promise<void> {
+  const targetHost = sessionHost(sessionId)
   const removed = treeIds(sessionId)
   const settle = useSessionsStore.getState().deleteNow(sessionId)
   try {
@@ -933,12 +994,15 @@ export async function deleteSession(
     throw error
   }
   settle(true)
+  scheduleArchivedStatsRefresh(targetHost)
   for (const id of removed) {
     forgetSession(id)
+    clearFloatingBoardAutoHidden(id)
     setDraftArtifactAttachments(id, [])
     setDraftBrowserAnnotations(id, [])
     setDraftQuotes(id, [])
     clearDraft(id)
+    clearSessionCancelRestore(id)
     dropAttachments(id)
     closeSessionInSplit(id)
   }
@@ -948,10 +1012,12 @@ export async function deleteSession(
 export function sessionRemoved(sessionId: string): void {
   useSessionsStore.getState().remove(sessionId)
   forgetSession(sessionId)
+  clearFloatingBoardAutoHidden(sessionId)
   setDraftArtifactAttachments(sessionId, [])
   setDraftBrowserAnnotations(sessionId, [])
   setDraftQuotes(sessionId, [])
   clearDraft(sessionId)
+  clearSessionCancelRestore(sessionId)
   dropAttachments(sessionId)
   closeSessionInSplit(sessionId)
 }
@@ -979,8 +1045,24 @@ export function closeUnlistedPanes(waiting: Set<string>): void {
       waiting.delete(view.sessionId)
       continue
     }
-    if (!hostListed(hostId) && goneHosts([hostId], hosts).length === 0) continue
+    const gone = goneHosts([hostId], hosts).length > 0
+    if (!hostListed(hostId) && !gone) continue
     waiting.delete(view.sessionId)
+    if (!gone && hostSupportsArchivedLazy(hostId)) {
+      const paneId = pane.id
+      const targetSessionId = view.sessionId
+      void hydrateSessionSummary(targetSessionId, hostId, { includeFamily: true }).then((found) => {
+        if (found || useSessionsStore.getState().byId[targetSessionId]) return
+        forgetSessionHost(targetSessionId)
+        const { layout, main } = useViewStore.getState()
+        if (isSplit(layout)) {
+          if (allPanes(layout).some((p) => p.id === paneId)) closeSplitPane(paneId)
+        } else if (main.kind === 'session' && main.sessionId === targetSessionId) {
+          newSessionInPlace()
+        }
+      })
+      continue
+    }
     forgetSessionHost(view.sessionId)
     const { layout, main } = useViewStore.getState()
     if (isSplit(layout)) closeSplitPane(pane.id)

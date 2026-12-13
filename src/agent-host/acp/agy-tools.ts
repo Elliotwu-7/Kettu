@@ -6,13 +6,14 @@
 // `~/.gemini/antigravity-cli/brain/`.
 
 import type * as acp from '@agentclientprotocol/sdk/unstable'
+import { compactDiffItem } from '@shared/diff-hunks'
 import { isBinaryMediaPlaceholder, mediaKindOfName } from '@shared/media'
 import { fenced } from '../codex/mapper'
 import { unsafeCommand, type Shell } from '../command-safety'
 import type { McpServer } from '../connection'
 import { GUIDE_TOOL } from '../guide/guide'
 import { SERVICE_NAME } from '../service-name'
-import { toLf, type MapperContext, type TurnScope } from '../session-updates'
+import { findActiveToolEntryId, toLf, type MapperContext, type TurnScope } from '../session-updates'
 import { GATEWAY_TOOL } from '../tool-gateway'
 
 const RESULT =
@@ -572,7 +573,13 @@ export async function inWholeFile<T extends acp.ToolCallUpdate>(
   const at = text.indexOf(target)
   if (at < 0 || text.indexOf(target, at + 1) >= 0) return update
   const edited = text.slice(0, at) + replacement + text.slice(at + target.length)
-  return { ...update, content: [{ type: 'diff', path: file, oldText: text, newText: edited }] }
+  // Normalize large whole-file edits into structured hunks with real 1-based line numbers so
+  // permission cards and stored entries never carry multi-megabyte unchanged file bodies.
+  const diff = compactDiffItem(
+    { type: 'diff', path: file, oldText: toLf(text), newText: toLf(edited) },
+    { toolKind: update.kind ?? undefined },
+  )
+  return { ...update, content: [diff as acp.ToolCallContent] }
 }
 
 /** Calls on agy's own files that show no row, per turn, for their updates that name no file. */
@@ -661,7 +668,7 @@ export function agyPlanUpdate(
  * shows no row and changes nothing in the project. A call whose row the thread has keeps it.
  */
 export function onAgyOwnFiles(update: acp.ToolCallUpdate, ctx: MapperContext): boolean {
-  if (ctx.thread.byId[`t:${update.toolCallId}`]) return false
+  if (findActiveToolEntryId(ctx, update.toolCallId) !== null) return false
   let calls = ownFileCalls.get(ctx.scope)
   if (calls?.has(update.toolCallId)) return true
   const paths = (update.locations ?? []).map((location) => location.path.replace(/\\/g, '/'))

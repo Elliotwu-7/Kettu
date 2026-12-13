@@ -56,6 +56,7 @@ import {
   type BrowserBounds,
   type BrowserDevToolsMode,
   type BrowserFindOptions,
+  type BrowserOpenLinkResult,
   type BrowserOriginDecision,
   type PanePageSizeMode,
   type SessionBrowserEngine,
@@ -75,10 +76,18 @@ import type {
   IpcInvokeResult,
   IpcSendContract,
   PageRect,
+  PowerState,
   ReportPrepareResult,
   UnsavedFile,
 } from '@shared/ipc'
-import type { ReleaseNotesRangeRequestOptions, ReleaseNotesRequestOptions } from '@shared/updates'
+import { THEME_ID, type ThemesState } from '@shared/themes'
+import {
+  isReleaseHighlightLang,
+  isReleaseHighlightTheme,
+  type ReleaseHighlightRequestOptions,
+  type ReleaseNotesRangeRequestOptions,
+  type ReleaseNotesRequestOptions,
+} from '@shared/updates'
 import { parseReportRequest, type PreparedReport } from '@shared/report'
 import { isHarnessId, type HarnessId } from '@shared/thread'
 import { isTraySwitch, isTraySwitchAction, isTrayTarget, isTrayWidgetList } from '@shared/tray'
@@ -144,6 +153,7 @@ import type {
   SshImportCandidate,
   SshServerUpsertInput,
 } from '@shared/ssh-vault'
+import type { ToggleWindowShortcutStatus } from '@shared/shortcuts'
 import type { MarketKeys } from './market-keys'
 import { computerAppIcon, computerUseStatus, requestComputerPermission } from './computer-use'
 import { fullDiskAccessStatus, openFullDiskAccessSettings, startKettuAppDrag } from './file-access'
@@ -152,11 +162,23 @@ import { systemNameForRun } from './system-name'
 import type { TerminalHost } from './terminal-host'
 import { saveCapture } from './device-captures'
 import type { DeviceHost } from './device-host'
-import { exportThemeFile, installThemeFile, revealThemeFile } from './theme-dialogs'
+import type {
+  ThemePackageExportOptions,
+  ThemeTweakAssetCategory,
+  ThemeTweakSaveInput,
+} from '@shared/theme-tweaks'
+import {
+  exportThemeFile,
+  exportThemePackage,
+  installThemeFile,
+  installThemeFolder,
+  pickThemeTweakAsset,
+  revealThemeFile,
+} from './theme-dialogs'
 import { exportConversationFile } from './conversation-export'
 import { signInGitee, signOutGitee } from './gitee-auth'
 import { exportUsageFile } from './usage-export'
-import { exportBotFile } from './bot-export'
+import { exportBotFile, saveBotWorkspaceFile } from './bot-export'
 import type { ThemeStore } from './themes'
 import type { Updater } from './updater'
 import {
@@ -164,6 +186,7 @@ import {
   isDevToolsContents,
   isOverlay,
   isPanel,
+  reloadMainWindow,
   syncWindowColorMode,
 } from './window'
 
@@ -177,6 +200,10 @@ export interface IpcDeps {
   accountFetch: ShortPairingFetch
   agentFolders: AgentFolders
   themes: ThemeStore
+  allowedThemeIds(): ReadonlySet<string>
+  enterThemeSafeMode(): ThemesState
+  exitThemeSafeMode(keepBuiltin: boolean): ThemesState
+  powerState(): PowerState
   avatars: Avatars
   agentHost: AgentHost
   terminalHost: TerminalHost
@@ -218,6 +245,10 @@ export interface IpcDeps {
   storage: AdminStorage
   island: Pick<IslandBridge, 'state' | 'retry'>
   nativePlugins: NativePluginIpcHost
+  globalShortcut: {
+    status(): ToggleWindowShortcutStatus
+    retry(): ToggleWindowShortcutStatus
+  }
   onPageVisibility?: (windowId: number, hidden: boolean) => void
   /** 远程访问页点击重试中继时同步清除账号刷新冷却并触发中继凭证重刷。 */
   onRetryRelay?: () => void
@@ -243,6 +274,50 @@ export function isTrusted(event: IpcMainInvokeEvent | IpcMainEvent): boolean {
     !isRevoked(event.sender) &&
     BrowserWindow.fromWebContents(event.sender) !== null
   )
+}
+
+/**
+ * Whether `event` comes from an app main window's own main frame on the index page, even while
+ * subframe revocation refuses normal IPC. Reloading the caller's own window exposes no data and
+ * lets `did-navigate` restore trust cleanly once a fresh document commits.
+ */
+export function canReloadWindow(event: IpcMainInvokeEvent | IpcMainEvent): boolean {
+  const frame = event.senderFrame
+  if (frame === null || frame !== event.sender.mainFrame) return false
+  if (
+    isOverlay(event.sender) ||
+    isComputerOverlay(event.sender) ||
+    isDevToolsContents(event.sender)
+  ) {
+    return false
+  }
+  if (!isRendererUrl(frame.url) || rendererPage(frame.url) !== 'index') return false
+  const window = BrowserWindow.fromWebContents(event.sender)
+  if (
+    window === null ||
+    (typeof window.isDestroyed === 'function' && window.isDestroyed()) ||
+    isPanel(event.sender)
+  ) {
+    return false
+  }
+  return window.webContents === event.sender
+}
+
+/**
+ * Registers the narrow zero-argument `app:reload-window` recovery trigger. It bypasses subframe
+ * revocation and pending-frame holds so a revoked or stalled main window can always reload itself.
+ */
+export function registerWindowReloadIpc(reloadWindow: (window: BrowserWindow) => void): void {
+  ipcMain.on('app:reload-window', (event, ...args: unknown[]) => {
+    if (args.length !== 0 || !canReloadWindow(event)) {
+      log.warn('Rejected "app:reload-window" message from untrusted sender')
+      return
+    }
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (!window) return
+    log.info(`Reloading window ${window.id} at renderer request`)
+    reloadWindow(window)
+  })
 }
 
 /**
@@ -328,6 +403,27 @@ function on<C extends keyof IpcSendContract>(
 function harnessId(value: unknown): HarnessId {
   if (!isHarnessId(value)) throw new Error(`Unknown harness "${String(value)}"`)
   return value
+}
+
+function releaseHighlightOptions(value: unknown): ReleaseHighlightRequestOptions {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('Release highlight options must be an object')
+  }
+  const record = value as { lang?: unknown; theme?: unknown; revalidate?: unknown }
+  if (!isReleaseHighlightLang(record.lang)) {
+    throw new Error('Release highlight "lang" must be "zh" or "en"')
+  }
+  if (!isReleaseHighlightTheme(record.theme)) {
+    throw new Error('Release highlight "theme" must be "light" or "dark"')
+  }
+  if (record.revalidate !== undefined && typeof record.revalidate !== 'boolean') {
+    throw new Error('Release highlight "revalidate" must be a boolean')
+  }
+  return {
+    lang: record.lang,
+    theme: record.theme,
+    ...(record.revalidate ? { revalidate: true } : {}),
+  }
 }
 
 function releaseNotesOptions(value: unknown): ReleaseNotesRequestOptions | undefined {
@@ -699,6 +795,32 @@ export function notificationSoundPresetArg(value: unknown): NotificationSoundPre
   return value
 }
 
+/**
+ * Routes a session link open across built-in views, external desktop browsers (Desktop extension
+ * or Chrome direct), and the system browser fallback when the external browser is unavailable.
+ */
+export async function openSessionBrowserLink(
+  id: unknown,
+  url: unknown,
+  deps: {
+    browserViews: Pick<BrowserViews, 'isReadOnly' | 'openLink'>
+    externalBrowser: Pick<ExternalBrowserManager, 'engineOf' | 'openLink'>
+    openExternal?: (targetUrl: string) => Promise<void>
+  },
+): Promise<BrowserOpenLinkResult> {
+  const page = sessionId(id)
+  const address = browserUrl(url)
+  if (deps.browserViews.isReadOnly(page)) return 'ignored'
+  if (deps.externalBrowser.engineOf(page) !== 'builtin') {
+    const opened = await deps.externalBrowser.openLink(page, address)
+    if (opened) return 'external'
+    await (deps.openExternal ?? ((targetUrl) => shell.openExternal(targetUrl)))(address)
+    return 'system'
+  }
+  deps.browserViews.openLink(page, address)
+  return 'builtin'
+}
+
 export function registerIpcHandlers({
   settings,
   account,
@@ -706,6 +828,10 @@ export function registerIpcHandlers({
   accountFetch,
   agentFolders,
   themes,
+  allowedThemeIds,
+  enterThemeSafeMode,
+  exitThemeSafeMode,
+  powerState,
   avatars,
   agentHost,
   terminalHost,
@@ -739,6 +865,7 @@ export function registerIpcHandlers({
   storage,
   island,
   nativePlugins,
+  globalShortcut,
   onPageVisibility,
   onRetryRelay,
 }: IpcDeps): void {
@@ -806,12 +933,78 @@ export function registerIpcHandlers({
 
   handle('themes:get', 0, () => themes.refresh())
   handle('themes:install', 0, ({ window }) => installThemeFile(themes, window))
+  handle('themes:install-folder', 0, ({ window }) => installThemeFolder(themes, window))
   handle('themes:replace', 1, (_, token) => themes.replace(token))
   handle('themes:remove', 1, (_, id) => themes.remove(id))
   handle('themes:export', 1, ({ window }, text) => exportThemeFile(themes, window, text))
   handle('themes:reveal', 1, (_, id) => revealThemeFile(themes, id))
-  handle('themes:catalog', 1, (_, refresh) => themes.catalog(refresh))
-  handle('themes:install-catalog', 1, (_, id) => themes.installCatalog(id))
+  handle('themes:install-marketplace', 2, (_, listingId, options) => {
+    const parsed =
+      options && typeof options === 'object'
+        ? {
+            update: (options as { update?: unknown }).update === true,
+            use: (options as { use?: unknown }).use === true,
+          }
+        : undefined
+    return themes.installMarketplace(listingId, parsed)
+  })
+  handle('themes:read-css', 1, async (_, id) => {
+    if (typeof id !== 'string' || !THEME_ID.test(id)) return null
+    if (!allowedThemeIds().has(id)) return null
+    return themes.readPackageCss(id)
+  })
+  handle('themes:read-tweak-css', 1, async (_, id) => {
+    if (typeof id !== 'string' || !THEME_ID.test(id)) return ''
+    return themes.readTweakCss(id)
+  })
+  handle('themes:read-code-theme', 2, async (_, id, asset) => {
+    if (typeof id !== 'string' || !THEME_ID.test(id)) return null
+    if (typeof asset !== 'string' || !asset.toLowerCase().endsWith('.json')) return null
+    if (!allowedThemeIds().has(id)) return null
+    const loaded = await themes.readPackageAssetBytes(id, asset)
+    return loaded ? loaded.bytes.toString('utf8') : null
+  })
+  handle('themes:set-tweak', 2, (_, id, input) => {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('Invalid theme tweak payload')
+    }
+    return themes.setTweak(id, input as ThemeTweakSaveInput)
+  })
+  handle('themes:clear-tweak', 1, (_, id) => themes.clearTweak(id))
+  handle('themes:pick-tweak-asset', 2, ({ window }, id, category) => {
+    const allowed: readonly ThemeTweakAssetCategory[] = [
+      'background',
+      'font',
+      'icon',
+      'sound',
+      'code',
+      'cssImage',
+    ]
+    if (typeof category !== 'string' || !allowed.includes(category as ThemeTweakAssetCategory)) {
+      throw new Error('Invalid theme tweak asset category')
+    }
+    return pickThemeTweakAsset(themes, window, id, category as ThemeTweakAssetCategory)
+  })
+  handle('themes:remove-tweak-asset', 2, (_, id, asset) => themes.removeTweakAsset(id, asset))
+  handle('themes:export-package', 1, ({ window }, options) => {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+      throw new Error('Invalid theme export options')
+    }
+    const raw = options as Record<string, unknown>
+    const format = raw['format'] === 'folder' ? 'folder' : raw['format'] === 'zip' ? 'zip' : null
+    if (
+      typeof raw['id'] !== 'string' ||
+      !format ||
+      !raw['metadata'] ||
+      typeof raw['metadata'] !== 'object'
+    ) {
+      throw new Error('Invalid theme export options')
+    }
+    return exportThemePackage(themes, window, options as ThemePackageExportOptions)
+  })
+  handle('themes:enter-safe-mode', 0, () => enterThemeSafeMode())
+  handle('themes:exit-safe-mode', 1, (_, keepBuiltin) => exitThemeSafeMode(keepBuiltin === true))
+  handle('power:get', 0, () => powerState())
   handle('avatars:load', 1, (_, url) => {
     if (typeof url !== 'string' || url.length > URL_MAX_CHARS) {
       throw new Error(`An avatar URL must be a string of at most ${URL_MAX_CHARS} characters`)
@@ -912,6 +1105,9 @@ export function registerIpcHandlers({
   )
 
   handle('dialog:export-bot', 2, ({ window }, name, zip) => exportBotFile(window, name, zip))
+  handle('dialog:save-bot-file', 2, ({ window }, botId, relPath) =>
+    saveBotWorkspaceFile(window, botId, relPath),
+  )
 
   handle('dialog:add-attachments', 2, async ({ window }, kind, defaultPath) => {
     if (kind !== 'files' && kind !== 'folder') throw new Error('kind must be files or folder')
@@ -1060,6 +1256,9 @@ export function registerIpcHandlers({
   )
   handle('update:release-notes-range', 2, (_, version, options) =>
     updater.releaseNotesRange(version, releaseNotesRangeOptions(options)),
+  )
+  handle('update:release-notes-highlight', 2, (_, version, options) =>
+    updater.releaseNotesHighlight(version, releaseHighlightOptions(options)),
   )
 
   handle('agent-host:restart', 0, () => {
@@ -1608,12 +1807,10 @@ export function registerIpcHandlers({
     const address = browserUrl(url)
     if (browserViews.paneControl(page)) browserViews.navigate(page, address)
   })
-  // Opening a link from the thread selects a matching tab or opens a user tab without disturbing the agent's.
-  handle('browser:open-link', 2, (_, id, url) => {
-    const page = sessionId(id)
-    if (browserViews.isReadOnly(page)) return
-    browserViews.openLink(page, browserUrl(url))
-  })
+  // Opening a link from the thread selects a matching tab or opens a tab without disturbing the agent's.
+  handle('browser:open-link', 2, (_, id, url) =>
+    openSessionBrowserLink(id, url, { browserViews, externalBrowser }),
+  )
   handle('browser:back', 1, (_, id) => {
     if (browserViews.paneControl(sessionId(id))) browserViews.back(sessionId(id))
   })
@@ -1695,6 +1892,8 @@ export function registerIpcHandlers({
     browserViews.answerOrigin(page, originRequestId(requestId), originDecision(decision))
   })
   handle('computer:status', 0, () => computerUseStatus())
+  handle('shortcuts:global-status', 0, () => globalShortcut.status())
+  handle('shortcuts:retry-global', 0, () => globalShortcut.retry())
   handle('computer:request-permission', 1, (_, kind) => {
     if (!isComputerPermissionKind(kind)) {
       throw new Error('The permission must be accessibility or screen-recording')
@@ -1796,6 +1995,10 @@ export function registerIpcHandlers({
   })
 
   on('app:close-window', (event) => BrowserWindow.fromWebContents(event.sender)?.close())
+
+  registerWindowReloadIpc((window) => {
+    reloadMainWindow(window, (target) => browserViews.hideWindow(target))
+  })
 
   on('app:quit-shortcut', (event) => {
     if (process.platform === 'darwin') return

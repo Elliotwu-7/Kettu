@@ -24,31 +24,21 @@ import { costText } from './usage-row'
 // What the sidebar menu's rows end with: New session's shortcut, and the Routines and Usage marks.
 
 /**
- * Overview nav row end: solid attention pill while requests wait for the user, falling back to
- * the muted ready-to-deliver count; the collapsed rail swaps the pill for a quiet dot.
+ * Home nav row end: solid attention pill counting ONLY blocking requests (`Needs you`) across
+ * all connected hosts; the collapsed rail swaps the pill for an orange dot.
  */
-export function OverviewBadge({ waiting, ready }: { waiting: number; ready: number }) {
+export function OverviewBadge({ waiting }: { waiting: number }) {
   const { t } = useTranslation('overview')
-  if (waiting > 0) {
-    const label = t('badge.waiting', { count: waiting })
-    return (
-      <>
-        <span className="kettu-overview-badge__pill" title={label}>
-          {formatBadgeCount(waiting)}
-        </span>
-        <span aria-hidden className="kettu-overview-badge__dot" />
-      </>
-    )
-  }
-  if (ready > 0) {
-    const label = t('badge.ready', { count: ready })
-    return (
-      <span className="ui-as-side__count" title={label}>
-        {formatBadgeCount(ready)}
+  if (waiting <= 0) return null
+  const label = t('badge.waiting', { count: waiting })
+  return (
+    <>
+      <span className="kettu-overview-badge__pill" title={label}>
+        {formatBadgeCount(waiting)}
       </span>
-    )
-  }
-  return null
+      <span aria-hidden className="kettu-overview-badge__dot" />
+    </>
+  )
 }
 
 /**
@@ -59,21 +49,28 @@ export function SidebarRunningPill({
   count,
   label,
   railDot = false,
+  tone = 'accent',
   className,
 }: {
   count: number
   label: string
   railDot?: boolean
+  tone?: 'accent' | 'subtle'
   className?: string
 }) {
   if (count <= 0) return null
   return (
     <>
       <span
-        className={cn('kettu-nav-running', className)}
+        className={cn(
+          'kettu-nav-running',
+          tone === 'subtle' && 'kettu-nav-running--subtle',
+          className,
+        )}
         title={label}
         aria-label={label}
         data-running-count={count}
+        data-tone={tone}
       >
         <span aria-hidden className="kettu-nav-running__dot" />
         <span className="kettu-nav-running__count">{formatBadgeCount(count)}</span>

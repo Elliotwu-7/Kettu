@@ -137,6 +137,9 @@ describe('sync provider whitelist & sanitization', () => {
         sidebarOrder: ['overview', 'marketplace', 'artifacts', 'routines', 'usage'],
         sidebarHidden: ['usage'],
       },
+      thread: {
+        promptCacheExpiryNotice: false,
+      },
       terminal: {
         shellPath: '/bin/zsh',
         fontSize: 13,
@@ -146,6 +149,7 @@ describe('sync provider whitelist & sanitization', () => {
       git: {
         backgroundFetch: true,
         worktreeRoot: '/Users/alice/worktrees',
+        newSessionWorkspace: 'worktree',
         autoFixMaxFailures: 3,
       },
       startModes: {
@@ -176,8 +180,10 @@ describe('sync provider whitelist & sanitization', () => {
     expect(portable['appearance.theme']).toBe('dark')
     expect(portable['appearance.colorTheme']).toBe('nord')
     expect(portable['appearance.zoom']).toBe(1.1)
+    expect(portable['thread.promptCacheExpiryNotice']).toBe(false)
     expect(portable['terminal.fontSize']).toBe(13)
     expect(portable['git.backgroundFetch']).toBe(true)
+    expect(portable['git.newSessionWorkspace']).toBe('worktree')
     expect(portable['startModes']).toEqual({ 'claude-code': 'plan' })
     expect(portable['workflow.customModels']).toEqual({ codex: ['custom-model-1'] })
     expect(portable['workflow.customModelTiers']).toEqual({ 'codex:custom-model-1': 'strong' })
@@ -206,13 +212,16 @@ describe('sync provider whitelist & sanitization', () => {
     const targetMachine = {
       general: { scratchRoot: '/home/bob/scratch' },
       appearance: { theme: 'light', colorTheme: 'kettu' },
-      git: { worktreeRoot: '/home/bob/wt', backgroundFetch: false },
+      thread: { promptCacheExpiryNotice: true },
+      git: { worktreeRoot: '/home/bob/wt', backgroundFetch: false, newSessionWorkspace: 'local' },
       terminal: { shellPath: '/usr/bin/fish', fontSize: 12 },
     }
     const merged = applyPortableSettings(targetMachine, portable)
     expect(merged.general.scratchRoot).toBe('/home/bob/scratch')
     expect(merged.appearance.theme).toBe('dark')
+    expect(merged.thread.promptCacheExpiryNotice).toBe(false)
     expect(merged.git.worktreeRoot).toBe('/home/bob/wt')
+    expect(merged.git.newSessionWorkspace).toBe('worktree')
     expect(merged.terminal.shellPath).toBe('/usr/bin/fish')
     expect(merged.terminal.fontSize).toBe(13)
   })
@@ -951,6 +960,68 @@ describe('sync provider whitelist & sanitization', () => {
       expect(isValidSyncItemId(metaWire)).toBe(true)
       expect(decodeSyncItemId(memWire)).toBe(memLogical)
       expect(decodeSyncItemId(metaWire)).toBe(metaLogical)
+    }
+  })
+
+  it('validates format 2 theme packages and rejects unsafe CSS or missing assets in theme sync export', () => {
+    const pngBase64 = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    ]).toString('base64')
+    const validManifest = JSON.stringify({
+      kettuTheme: 2,
+      name: 'Studio Glass',
+      backgrounds: { window: { src: 'assets/bg.png' } },
+      dark: { colors: { 'bg-app': '#101218', 'text-primary': '#eef2f6' } },
+    })
+
+    const exported = exportPortableWorkspace({
+      themes: [
+        { id: 'nord', catalogVersion: '1.2.3' },
+        { id: 'plugin-theme', pluginId: 'some-plugin', catalogVersion: '1.0.0' },
+        {
+          id: 'studio-glass',
+          packageFiles: [
+            { path: 'theme.json', dataBase64: Buffer.from(validManifest).toString('base64') },
+            {
+              path: 'theme.css',
+              dataBase64: Buffer.from('.a { background: url("assets/bg.png"); }').toString(
+                'base64',
+              ),
+            },
+            { path: 'assets/bg.png', dataBase64: pngBase64 },
+          ],
+        },
+        {
+          id: 'bad-css-pack',
+          packageFiles: [
+            { path: 'theme.json', dataBase64: Buffer.from(validManifest).toString('base64') },
+            {
+              path: 'theme.css',
+              dataBase64: Buffer.from('@import "https://evil.test/x.css";').toString('base64'),
+            },
+            { path: 'assets/bg.png', dataBase64: pngBase64 },
+          ],
+        },
+      ],
+    })
+
+    expect(Object.keys(exported.themes).sort()).toEqual(['nord', 'studio-glass'])
+    expect(exported.themes['nord']).toEqual({
+      kind: 'catalog',
+      id: 'nord',
+      catalogVersion: '1.2.3',
+    })
+    expect(exported.themes['studio-glass']).toMatchObject({
+      kind: 'custom',
+      id: 'studio-glass',
+    })
+    if (exported.themes['studio-glass']?.kind === 'custom') {
+      expect(exported.themes['studio-glass'].packageFiles?.map((f) => f.path)).toEqual([
+        'assets/bg.png',
+        'theme.css',
+        'theme.json',
+      ])
     }
   })
 })

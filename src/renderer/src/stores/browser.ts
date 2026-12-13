@@ -40,12 +40,15 @@ import {
   clearDraftBrowserPanel,
   closeSidePanel,
   isNewSessionPanel,
+  newSessionNoProjectPanel,
   newSessionPanel,
+  newSessionPanelHost,
   newSessionPanelPath,
   panelOf,
   panelSession,
   sessionsShown,
   shownPanel,
+  showPanelSidePane,
   toggleSidePane,
   useViewStore,
   type SidePane,
@@ -214,7 +217,7 @@ function activeDraftBrowserPanels(): string[] {
   const active = new Set<string>()
   if (sessionsShown(view.main)) {
     for (const pane of allPanes(view.layout)) {
-      if (pane.view.kind !== 'new' || pane.view.noProject) continue
+      if (pane.view.kind !== 'new') continue
       const panel = projectsState.loaded
         ? panelOf(pane.view, view.projectPath, projectsState.projects)
         : (panelOf(pane.view) ?? (view.projectPath ? newSessionPanel(view.projectPath) : null))
@@ -222,9 +225,11 @@ function activeDraftBrowserPanels(): string[] {
     }
   }
   for (const pending of Object.values(pendingById)) {
-    if (pending.projectPath !== null) {
-      active.add(newSessionPanel(pending.projectPath))
-    }
+    active.add(
+      pending.projectPath !== null
+        ? newSessionPanel(pending.projectPath)
+        : newSessionNoProjectPanel(pending.hostId ?? null),
+    )
   }
   return [...active].sort()
 }
@@ -384,7 +389,7 @@ function resolveDraftComposerForBrowser(
   const focused = focusedPane(view.layout)
   const candidates = [focused, ...allPanes(view.layout).filter((p) => p.id !== focused.id)]
   const pane = candidates.find((candidate) => {
-    if (candidate.view.kind !== 'new' || candidate.view.noProject) return false
+    if (candidate.view.kind !== 'new') return false
     const resolved = projectsState.loaded
       ? panelOf(candidate.view, view.projectPath, projectsState.projects)
       : (panelOf(candidate.view) ?? (view.projectPath ? newSessionPanel(view.projectPath) : null))
@@ -396,13 +401,14 @@ function resolveDraftComposerForBrowser(
     ? useSessionsStore.getState().byId[pane.view.parentId]
     : undefined
   const startPath = parent?.projectPath ?? newSessionPanelPath(panel)
-  const hostId = startPath === null ? (pane.view.hostId ?? null) : hostOfPath(startPath)
+  const hostId =
+    startPath === null ? (pane.view.hostId ?? newSessionPanelHost(panel)) : hostOfPath(startPath)
   return {
     status: 'ready',
     paneId: pane.id,
     draft: newSessionDraftId({
       projectPath: startPath,
-      noProject: !!parent?.scratch,
+      noProject: pane.view.noProject || !!parent?.scratch,
       hostId,
       parentId: pane.view.parentId ?? null,
     }),
@@ -507,9 +513,7 @@ export function initBrowser(): void {
       shouldAutoOpenBotBrowserOnState(prev, state, origin)
     ) {
       if (useViewStore.getState().sidePane[state.sessionId] !== 'browser') {
-        useViewStore.setState((s) => ({
-          sidePane: { ...s.sidePane, [state.sessionId]: 'browser' },
-        }))
+        showPanelSidePane(state.sessionId, 'browser')
       }
     } else if (shouldAutoCloseBotBrowserOnState(prev, state, origin, ext?.engine)) {
       if (useViewStore.getState().sidePane[state.sessionId] === 'browser') {
@@ -561,17 +565,13 @@ export function initBrowser(): void {
     if (byId[sessionId]?.origin === 'bot_main') {
       // Bot workbench does not mount SidePanelArea; opening the browser drawer directly reveals the
       // live page so the user can inspect it or take over manual sign-in (#4751).
-      useViewStore.setState((s) =>
-        s.sidePane[sessionId] === 'browser'
-          ? s
-          : { sidePane: { ...s.sidePane, [sessionId]: 'browser' } },
-      )
+      showPanelSidePane(sessionId, 'browser')
       return
     }
     const shown = useViewStore.getState().sidePane[sessionId]
     if (shown === undefined || shown === 'surfaces') {
       // Nothing else in the session's panel: show the browser, without taking the focus.
-      useViewStore.setState((s) => ({ sidePane: { ...s.sidePane, [sessionId]: 'browser' } }))
+      showPanelSidePane(sessionId, 'browser')
       return
     }
     // A terminal or a device showing has the page's tab beside its own in the row.
@@ -710,8 +710,7 @@ export function initBrowser(): void {
         (view.sidePane[panel] === 'browser' ||
           useBrowserStore.getState().externalBySession[panel]?.engine === 'extension')
       ) {
-        const draftPath = newSessionPanelPath(panel)
-        const hostId = draftPath ? hostOfPath(draftPath) : null
+        const hostId = newSessionPanelHost(panel)
         const focusedView = focusedPane(view.layout).view
         const draftAgent = focusedView.kind === 'new' ? focusedView.agentId : null
         return {

@@ -2,6 +2,7 @@
 // It never imports ACP types; only the mapper in src/agent-host/acp/ does.
 
 import { isAgentId, type AgentId } from './agents'
+import { AGENT_INBOX_LIMITS, isAgentInboxKind, type AgentInboxKind } from './agent-inbox'
 import {
   normalizeBotAvatar,
   isBotCardFields,
@@ -208,6 +209,11 @@ export interface SessionView {
   queue: QueuedPrompt[] // prompts waiting for the running turn to end, oldest first
   queuePaused: boolean // after Stop, a failed turn or a restart, until the user resumes it
   /**
+   * Read-only tasks sent from another session (such as a parent/main session) waiting in
+   * `pendingInterSession` in FIFO order; absent or empty when none. Kept separate from `queue`.
+   */
+  pendingInterSession?: PendingInterSessionTask[]
+  /**
    * Ephemeral: the library's MCP servers added or changed since the agent attached, by name, which
    * reach the session once it attaches again; absent or empty when none.
    */
@@ -330,14 +336,37 @@ export interface SideChatView {
   canSteer?: boolean
 }
 
+/** An image attached to a side-chat question, queued item, or steered follow-up. */
+export interface SideChatImage {
+  /** Unique id within the side chat, for rendering keys and media viewer lookup. */
+  id: string
+  /** Display name, such as "Image 1" or the chosen file's name. */
+  name: string
+  mimeType: string
+  /** Raw image byte size (after any client-side scaling). */
+  size: number
+  /** 224 px WebP/PNG/JPEG data URL thumbnail for instant preview without fetching the blob. */
+  thumb: string | null
+  /** SHA-256 hex hash of the bytes stored in the session's thread blob store. */
+  blob: string
+}
+
 /** A side question waiting for the currently running side question to finish. */
 export interface SideChatQueuedItem {
   id: string
   question: string
   /** A passage of a reply the question is about. */
   quote: string | null
-  /** The agent picked to answer when the session's own agent cannot, if specified. */
+  /** Optional images attached to this queued side question. */
+  images?: SideChatImage[]
+  /** The agent picked to answer when overriding or when the session's own agent cannot. */
   agentId?: AgentId | null
+  /** Optional model override for this queued side question. */
+  model?: string | null
+  /** Optional reasoning effort override for this queued side question. */
+  effort?: string | null
+  /** Optional fast-mode override for this queued side question. */
+  fast?: boolean | null
   queuedAt: number
 }
 
@@ -346,6 +375,8 @@ export interface SideChatSteer {
   id: string
   question: string
   quote: string | null
+  /** Optional images attached to this steered follow-up. */
+  images?: SideChatImage[]
   at: number
 }
 
@@ -354,8 +385,16 @@ export interface SideChatEntry {
   question: string
   /** A passage of a reply the question is about. */
   quote: string | null
+  /** Optional images attached to this side question (stored in the session's blob store). */
+  images?: SideChatImage[]
   /** The agent that answers it, which is another one for a session whose route is `none`. */
   agentId: AgentId
+  /** Optional model override requested for this side question. */
+  model?: string | null
+  /** Optional reasoning effort override requested for this side question. */
+  effort?: string | null
+  /** Optional fast-mode override requested for this side question. */
+  fast?: boolean | null
   route: Exclude<SideChatRoute, 'none'>
   status: 'answering' | 'answered' | 'failed' | 'stopped'
   /** Markdown; grows while a streamed answer arrives. */
@@ -467,6 +506,29 @@ export interface ComputerUseView {
   window?: { id: number; title: string | null } | null
   /** Its latest action in that window, where the pane draws its pointer. */
   act?: ComputerAct | null
+}
+
+/** Maximum code points kept in a pending inter-session task preview summary. */
+export const PENDING_INTER_SESSION_SUMMARY_CHARS = 240
+
+/**
+ * Read-only view of a task queued on a session's `pendingInterSession` channel (for example, a
+ * follow-up task dispatched by a parent/main session while a child session is running).
+ */
+export interface PendingInterSessionTask {
+  id: string
+  /** 1-based FIFO position in the waiting inter-session task queue. */
+  order: number
+  /** Concise single-line task preview (whitespace collapsed and bounded in length). */
+  summary: string
+  /** Epoch ms when the task was enqueued. */
+  enqueuedAt: number
+  /** Display label of the sending session or Bot, when available. */
+  sourceLabel: string | null
+  /** Origin session id, when dispatched by another session. */
+  sourceSessionId?: string
+  /** Origin host display name, when dispatched from another paired host. */
+  sourceHostName?: string
 }
 
 export interface QueuedPrompt {
@@ -587,6 +649,14 @@ export type FromKettuEvent =
       decisionId: string
       title?: string
     }
+  | {
+      kind: 'inbox_answer'
+      inboxId: string
+      inboxKind: AgentInboxKind
+      title?: string
+      label?: string
+      note?: string
+    }
 
 /** Whether a Kettu event renders as a full-width divider rather than an inline event line. */
 export function isKettuDividerEvent(event: FromKettuEvent): event is KettuDividerEvent {
@@ -695,6 +765,30 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
       kind: 'decision_undo',
       decisionId: raw.decisionId.slice(0, DECISION_LIMITS.maxIdChars),
       ...(title !== undefined ? { title } : {}),
+    }
+  }
+  if (raw.kind === 'inbox_answer') {
+    if (typeof raw.inboxId !== 'string' || raw.inboxId === '') return undefined
+    if (!isAgentInboxKind(raw.inboxKind)) return undefined
+    const title =
+      typeof raw.title === 'string' && raw.title !== ''
+        ? raw.title.slice(0, FROM_EVENT_LABEL_CHARS)
+        : undefined
+    const label =
+      typeof raw.label === 'string' && raw.label !== ''
+        ? raw.label.slice(0, FROM_EVENT_LABEL_CHARS)
+        : undefined
+    const note =
+      typeof raw.note === 'string' && raw.note !== ''
+        ? raw.note.slice(0, FROM_EVENT_LABEL_CHARS)
+        : undefined
+    return {
+      kind: 'inbox_answer',
+      inboxId: raw.inboxId.slice(0, AGENT_INBOX_LIMITS.maxIdChars),
+      inboxKind: raw.inboxKind,
+      ...(title !== undefined ? { title } : {}),
+      ...(label !== undefined ? { label } : {}),
+      ...(note !== undefined ? { note } : {}),
     }
   }
   return undefined
@@ -1150,12 +1244,14 @@ export type ThreadEntry =
       severity: 'info' | 'warning' | 'error'
       title: string
       description?: string
-      // agent_stopped, out_of_credit and turn_failed end the turn; reports_paused pauses started
-      // session reports; update_resumed and update_resume_blocked record post-update recovery.
+      // agent_stopped, out_of_credit, turn_failed and protocol_conversion_failed end the turn;
+      // reports_paused pauses started session reports; update_resumed and update_resume_blocked
+      // record post-update recovery.
       cause?:
         | 'agent_stopped'
         | 'out_of_credit'
         | 'turn_failed'
+        | 'protocol_conversion_failed'
         | 'reports_paused'
         | 'update_resumed'
         | 'update_resume_blocked'
@@ -2572,6 +2668,21 @@ export interface ToolEntry {
   structured?: Record<string, unknown>
   /** True once the file changes produced by this tool call have been undone via turn undo. */
   undone?: boolean
+  /** Upstream auto-review decision metadata (e.g. Antigravity CLI 1.5.25+ `autoReview`). */
+  autoReview?: ToolAutoReview
+}
+
+/** Structured trigger reported by an agent's automatic permission review (e.g. agy 1.5.25+). */
+export interface ToolAutoReviewTrigger {
+  type: string
+  detail?: string
+}
+
+/** Approval metadata emitted by an agent's automatic permission review (e.g. agy 1.5.25+). */
+export interface ToolAutoReview {
+  decision: 'approved' | 'escalated'
+  mode?: string
+  trigger?: ToolAutoReviewTrigger
 }
 
 /** 结构化 Diff 中的单个变更块（含自适应唯一上下文与精确 1-based 行号）。 */
@@ -2645,6 +2756,8 @@ export interface PendingPermission {
   risk?: 'safe' | 'risky' | 'destructive'
   /** 主进程给出的拦截原因说明（例如 Auto 模式下解释为何需要确认）。 */
   reason?: string
+  /** Upstream auto-review escalation metadata attached to this permission request. */
+  autoReview?: ToolAutoReview
 }
 
 export interface PermissionOption {
@@ -2967,7 +3080,7 @@ function turnEndedOn(
   return null
 }
 
-const RETRYABLE_CAUSES = ['out_of_credit', 'turn_failed'] as const
+const RETRYABLE_CAUSES = ['out_of_credit', 'turn_failed', 'protocol_conversion_failed'] as const
 
 /** The latest turn, when its model provider refused it for want of credit: its notice and prompt. */
 export function outOfCreditTurn(state: Pick<ThreadState, 'order' | 'byId'>): EndedTurn | null {
@@ -3117,7 +3230,7 @@ export function failedAfterTurnEnd(
 
 /** The id the agent gave a message, from its entry id (`m:<messageId>`); null when it gave none. */
 export function entryMessageId(id: string): string | null {
-  return id.startsWith('m:') ? id.slice(2).replace(/#(agent|thought|user)$/, '') : null
+  return id.startsWith('m:') ? id.slice(2).replace(/#(agent|thought|user)(?:#\d+)?$/, '') : null
 }
 
 /** Puts older entries before the thread's own, skipping any it already has. */
@@ -3653,6 +3766,17 @@ function isSurfaceAccessBrowserUpload(value: unknown): value is SurfaceAccessBro
   )
 }
 
+export function isToolAutoReview(value: unknown): value is ToolAutoReview {
+  if (!isRecord(value)) return false
+  if (value.decision !== 'approved' && value.decision !== 'escalated') return false
+  if (value.mode !== undefined && typeof value.mode !== 'string') return false
+  if (value.trigger !== undefined) {
+    if (!isRecord(value.trigger) || typeof value.trigger.type !== 'string') return false
+    if (value.trigger.detail !== undefined && typeof value.trigger.detail !== 'string') return false
+  }
+  return true
+}
+
 /**
  * Whether a value has the shape of a thread entry: a known kind, an id, and the fields the
  * renderer reads without checking. Entries read back from disk pass through it.
@@ -3686,8 +3810,12 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         isListOf(value.locations, isRecord) &&
         (value.description === undefined || typeof value.description === 'string') &&
         (value.undone === undefined || typeof value.undone === 'boolean') &&
+        (value.autoReview === undefined || isToolAutoReview(value.autoReview)) &&
         (value.permission == null ||
-          (isRecord(value.permission) && isListOf(value.permission.options, isRecord)))
+          (isRecord(value.permission) &&
+            isListOf(value.permission.options, isRecord) &&
+            (value.permission.autoReview === undefined ||
+              isToolAutoReview(value.permission.autoReview))))
       )
     case 'subagent':
       return typeof value.sessionId === 'string'
@@ -3707,6 +3835,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           value.cause === 'agent_stopped' ||
           value.cause === 'out_of_credit' ||
           value.cause === 'turn_failed' ||
+          value.cause === 'protocol_conversion_failed' ||
           value.cause === 'reports_paused' ||
           value.cause === 'update_resumed' ||
           value.cause === 'update_resume_blocked') &&
@@ -3983,7 +4112,10 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         typeof value.toolKind === 'string' &&
         isListOf(value.locations, isRecord) &&
         (value.permission == null ||
-          (isRecord(value.permission) && isListOf(value.permission.options, isRecord))) &&
+          (isRecord(value.permission) &&
+            isListOf(value.permission.options, isRecord) &&
+            (value.permission.autoReview === undefined ||
+              isToolAutoReview(value.permission.autoReview)))) &&
         (value.permissionResult === null ||
           value.permissionResult === 'cancelled' ||
           value.permissionResult === 'withdrawn' ||
@@ -4761,4 +4893,97 @@ export function sessionReportFrom(source: {
     return parseLegacyBotWorkReport(source.content, source.at)
   }
   return null
+}
+
+/**
+ * Builds a concise single-line preview summary from prompt content, stripping any legacy Bot
+ * context preamble, collapsing whitespace, and capping length without splitting surrogate pairs.
+ */
+export function summarizePendingInterSessionContent(content: readonly UserContent[]): string {
+  const parts: string[] = []
+  for (const part of content) {
+    if (part.type === 'text') {
+      const text = stripLegacyBotContext(part.text).trim()
+      if (text) parts.push(text)
+    } else if (part.ref.kind === 'link') {
+      const link = part.ref.name.trim() || part.ref.uri.trim()
+      if (link) parts.push(link)
+    } else if (part.ref.kind === 'attachment') {
+      const name = part.ref.attachment.name.trim()
+      if (name) parts.push(name)
+    }
+  }
+  const collapsed = parts.join(' ').replace(/\s+/g, ' ').trim()
+  if (!collapsed) return ''
+  const chars = Array.from(collapsed)
+  if (chars.length <= PENDING_INTER_SESSION_SUMMARY_CHARS) return collapsed
+  return `${chars
+    .slice(0, PENDING_INTER_SESSION_SUMMARY_CHARS - 1)
+    .join('')
+    .trimEnd()}\u2026`
+}
+
+/**
+ * Projects internal `pendingInterSession` items into read-only `PendingInterSessionTask` entries
+ * in FIFO order. Internal completion reports (`ended` / `handoff`) and Kettu system events are
+ * excluded so only incoming executable tasks are shown.
+ */
+export function toPendingInterSessionTasks(
+  items: readonly QueuedPrompt[],
+  resolveSourceTitle?: (sessionId: string) => string | null,
+): PendingInterSessionTask[] {
+  const out: PendingInterSessionTask[] = []
+  for (const item of items) {
+    if (
+      item.from?.ended !== undefined ||
+      item.from?.handoff !== undefined ||
+      item.from?.event !== undefined ||
+      sessionReportFrom(item) !== null
+    ) {
+      continue
+    }
+    const sourceSessionId = item.from?.sessionId?.trim() || undefined
+    const rawLabel =
+      item.from?.bot?.name?.trim() ||
+      item.from?.title?.trim() ||
+      (sourceSessionId ? resolveSourceTitle?.(sourceSessionId)?.trim() : null) ||
+      null
+    const sourceHostName = item.from?.hostName?.trim() || undefined
+    out.push({
+      id: item.id,
+      order: out.length + 1,
+      summary: summarizePendingInterSessionContent(item.content),
+      enqueuedAt: item.at,
+      sourceLabel: rawLabel,
+      ...(sourceSessionId ? { sourceSessionId } : {}),
+      ...(sourceHostName ? { sourceHostName } : {}),
+    })
+  }
+  return out
+}
+
+/** Structural equality check for two read-only pending inter-session task lists. */
+export function samePendingInterSessionTasks(
+  a: readonly PendingInterSessionTask[] | undefined,
+  b: readonly PendingInterSessionTask[] | undefined,
+): boolean {
+  const left = a ?? []
+  const right = b ?? []
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    const x = left[i]!
+    const y = right[i]!
+    if (
+      x.id !== y.id ||
+      x.order !== y.order ||
+      x.summary !== y.summary ||
+      x.enqueuedAt !== y.enqueuedAt ||
+      x.sourceLabel !== y.sourceLabel ||
+      x.sourceSessionId !== y.sourceSessionId ||
+      x.sourceHostName !== y.sourceHostName
+    ) {
+      return false
+    }
+  }
+  return true
 }

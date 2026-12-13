@@ -28,6 +28,7 @@ import {
 import { Trans, useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
+import { isActiveBotRequest } from '@shared/bots'
 import { sessionPinScope } from '@shared/session-pin'
 import type { SessionView } from '@shared/thread'
 import {
@@ -74,9 +75,12 @@ import { PrIcon } from '@renderer/features/git/pr-icon'
 import { modelName } from '@renderer/features/session/conversation-markdown'
 import { exportConversation } from '@renderer/features/session/export-conversation'
 import { sessionLinkProps } from '@renderer/features/session/open-link'
+import { ProjectScriptsMenu } from '@renderer/features/session/project-scripts-menu'
+import type { SessionWorkspaceModel } from '@renderer/features/session/session-header-hooks'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
+import { findBotWorkRequest } from '@renderer/lib/bot-ui-state'
 import { basename, tokens } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
 import { hostPath } from '@renderer/lib/host-paths'
@@ -90,6 +94,7 @@ import {
   usableAgents,
   useAgentsStore,
 } from '@renderer/stores/agents'
+import { useBotsStore } from '@renderer/stores/bots'
 import { pullRequestOf, useGitStore } from '@renderer/stores/git'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { clearSelection } from '@renderer/stores/session-selection'
@@ -265,9 +270,12 @@ export function SessionMenuItems({
   onNewSubSession,
   onDelete,
   subagents,
+  scripts,
 }: {
   summary: SessionSummary
   place?: SessionMenuPlace
+  /** The project's scripts, which the More menu runs and opens the workspace popover to manage. */
+  scripts?: { model: SessionWorkspaceModel; onManage: () => void }
   /** Left out where nothing renames the session, which leaves Rename out of the menu. */
   onRename?: () => void
   /** New session opens for a sub-session, and its composer takes the focus from the menu. */
@@ -297,6 +305,14 @@ export function SessionMenuItems({
   const terminal = useTerminalAllowed(summary.projectPath)
   const unread = summary.attention === 'unread'
   const running = isRunning(summary)
+  const botWorkActive = useBotsStore((s) =>
+    summary.origin === 'bot_work'
+      ? isActiveBotRequest(findBotWorkRequest(s.requestsById, summary))
+      : false,
+  )
+  const archiveDisabled =
+    summary.origin === 'bot_work' &&
+    !canArchiveSession(botWorkActive ? { ...summary, activeBotRequest: true } : summary)
   // Only this computer's folders open in its file manager and its editors.
   const local = isLocalProject(summary.projectPath)
   const resume = resumeCommand(summary, hostPath(sessionFolder(summary)))
@@ -618,6 +634,17 @@ export function SessionMenuItems({
             {shortcut}
           </DropdownMenuItem>
         )
+      case 'projectScripts':
+        return (
+          scripts && (
+            <ProjectScriptsMenu
+              key={name}
+              summary={summary}
+              model={scripts.model}
+              onManage={scripts.onManage}
+            />
+          )
+        )
       case 'closeTerminals':
         return (
           <DropdownMenuItem
@@ -696,6 +723,22 @@ export function SessionMenuItems({
           </DropdownMenuItem>
         )
       case 'archive': {
+        if (archiveDisabled) {
+          return (
+            <DropdownMenuItem
+              key={name}
+              {...props}
+              disabled
+              title={t('row.archiveBotWorkRunningTooltip')}
+            >
+              <MenuGlyph icon={Archive01Icon} />
+              {t('row.archive')}
+              <span className="ml-auto pl-3 text-xs text-tertiary">
+                {t('row.archiveBotWorkRunningHint')}
+              </span>
+            </DropdownMenuItem>
+          )
+        }
         const title = t('row.archived', { title: sessionTitle(summary) })
         if (subSessions === 0) {
           return (
@@ -761,6 +804,8 @@ export function SessionMenuItems({
     removeWorktree: canRemoveWorktree(summary),
     subagents: listed.length > 0,
     leave: canLeave,
+    botWorkActive,
+    scripts: place === 'more' && scripts !== undefined,
   }
   return sessionMenuGroups(summary, context).map((group, index) => (
     <DropdownMenuGroup key={group[0]}>
@@ -855,9 +900,22 @@ export function MultiSessionMenuItems({
     clearSelection()
     void Promise.all(summaries.map(run)).catch((error: unknown) => toast(errorMessage(error)))
   }
+  const activeBotWork = useBotsStore(
+    useShallow((s) =>
+      summaries.map(
+        (summary) =>
+          summary.origin === 'bot_work' &&
+          isActiveBotRequest(findBotWorkRequest(s.requestsById, summary)),
+      ),
+    ),
+  )
   const listed = summaries.map((s) => s.id)
   const subSessions = useListedSubSessions(listed)
-  const groups = multiSessionMenuGroups(summaries, (index) => front[index] ?? false)
+  const groups = multiSessionMenuGroups(
+    summaries,
+    (index) => front[index] ?? false,
+    (index) => activeBotWork[index] ?? false,
+  )
   const shortcut = (accelerator: string | undefined) =>
     accelerator && <DropdownMenuShortcut>{shortcutLabel(accelerator)}</DropdownMenuShortcut>
 
@@ -1387,8 +1445,9 @@ function DeleteSessionDialogInner({
         <AlertDialogFooter className="pt-1">
           {canArchive && (
             <Button
-              variant="ghost"
-              className="mr-auto text-secondary"
+              variant="outline"
+              size="dialog"
+              className="sm:mr-auto"
               onClick={() => {
                 onOpenChange(false)
                 clearSelection()

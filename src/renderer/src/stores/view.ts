@@ -1,8 +1,19 @@
 import { create } from 'zustand'
 import type { Project } from '@shared/agent-host'
 import { DRAFT_BROWSER_PREFIX } from '@shared/browser'
+import {
+  applyManualFloatingBoardChange,
+  applyNewSessionFloatingBoardDefault,
+  clearAllFloatingBoardAutoHidden,
+  clearPanelFloatingBoardAutoHidden,
+  handoffFloatingBoardAutoHidden,
+  reconcileFloatingBoardSidePanelMapTransition,
+  reconcileFloatingBoardSidePanelTransition,
+} from '@shared/floating-board-auto-hide'
 import { PLUGIN_ID } from '@shared/plugins'
 import { PLUGIN_VIEW_ID, type PluginViewParams } from '@shared/plugin-views'
+import { readProjectSortMode, type ProjectSortMode } from '@shared/project-sort'
+import { DEFAULT_SETTINGS } from '@shared/settings'
 import type { AgentId, HarnessId } from '@shared/thread'
 import { ARRANGEMENTS, type ArtifactArrange } from '@renderer/features/artifacts/model'
 import {
@@ -40,7 +51,7 @@ import { readJson, writeRaw } from '@renderer/lib/storage'
 import { resetArtifactsListState, useArtifactsStore } from '@renderer/stores/artifacts'
 import { detachPendingPane, reconcilePendingPanes } from '@renderer/stores/pending-sessions'
 import { useSettingsStore } from '@renderer/stores/settings-store'
-import type { SettingsSection } from '@shared/settings-catalog'
+import { settingsPlace, type SettingsPart, type SettingsSection } from '@shared/settings-catalog'
 
 /** Pre-filled New Bot draft opened from "Edit first" on a create_bot proposal card. */
 export interface BotPrefillDraft {
@@ -138,11 +149,11 @@ export type RoutinesSectionView = Extract<PageView, { kind: 'routines' | 'routin
 
 /** The Marketplace directory's tabs. */
 export type MarketplaceTab =
-  'all' | 'plugins' | 'skills' | 'mcp' | 'workflow' | 'installed' | 'published'
+  'all' | 'plugins' | 'skills' | 'mcp' | 'workflow' | 'themes' | 'installed' | 'published'
 
 /** Installed 空间下的二级子页签。 */
 export type MarketplaceInstalledTab =
-  'overview' | 'plugins' | 'mcp' | 'skills' | 'workflows' | 'commands' | 'builtin'
+  'overview' | 'plugins' | 'mcp' | 'skills' | 'workflows' | 'themes' | 'commands' | 'builtin'
 
 // An artifact in the viewer, which Back leaves for what the main area showed before; `history`
 // opens it with its version history.
@@ -298,6 +309,8 @@ export function isSingleTab(pane: SidePane | null | undefined): pane is SingleTa
 
 // No session id takes these forms, so New session's and task pages' panels have keys of their own.
 const NEW_SESSION_PANEL = DRAFT_BROWSER_PREFIX
+const NEW_SESSION_NO_PROJECT_PANEL = `${NEW_SESSION_PANEL}no-project:`
+const LOCAL_PANEL_HOST = 'local'
 const TASK_PANEL = 'task:'
 const BOT_PANEL = 'bot:'
 
@@ -307,7 +320,7 @@ const REMEMBERED_PANELS = 200
 /** Which list fills the sidebar body under the top menu. */
 export type SidebarView = 'projects' | 'activity'
 
-export type { SettingsSection }
+export type { SettingsPart, SettingsSection }
 
 /** Where the terminal docks relative to the session main area. */
 export type TerminalPlacement = 'side' | 'bottom'
@@ -386,8 +399,8 @@ interface ViewStore {
   shortcutsOpen: boolean
   /** Search, over whatever the window shows. Not persisted. */
   searchOpen: boolean
-  /** Initial scope and query for the next Search open, cleared when it closes. */
-  searchInit: { scope?: string; query?: string } | null
+  /** Initial scope, query and archived filter for the next Search open, cleared when it closes. */
+  searchInit: { scope?: string; query?: string; includeArchived?: boolean } | null
   /** Whether the sidebar body shows the project list or the Activity view. Not persisted. */
   sidebarView: SidebarView
   /** Back and Forward through what the main area showed, nearest last. Not persisted. */
@@ -402,6 +415,8 @@ interface ViewStore {
   sidebarPeek: 'open' | 'closing' | null
   /** Groups the user collapsed, by path, `NO_PROJECT_GROUP` or `PINNED_GROUP`; open by default. */
   collapsedProjects: Record<string, true>
+  /** How the sidebar orders each host's non-pinned projects and No project group. */
+  projectSort: ProjectSortMode
   /** 侧边栏主机筛选：远端 hostId、`THIS_COMPUTER`（本机）、`ONLINE_HOSTS`（仅在线电脑）或 `null`（全部电脑）。 */
   hostFilter: string | null
   /**
@@ -469,6 +484,11 @@ interface ViewStore {
   boardLastOpen: boolean
   /** Sessions whose floating board rail is open while `boardPlacement === 'floating'`. */
   floatingBoardOpen: Record<string, true>
+  /**
+   * Sessions whose floating board rail was temporarily collapsed when the right side panel opened
+   * while `thread.autoHideFloatingBoard` is enabled (not persisted).
+   */
+  floatingBoardAutoHidden: Record<string, true>
   /** Explicit board open/close override recorded on a New session draft panel before handoff (not persisted). */
   boardDraftChoice: Record<string, boolean>
   /** Session panels currently too narrow to show floating board cards beside the thread (not persisted). */
@@ -482,6 +502,7 @@ interface Persisted {
   lastSessionId: string | null
   sidebarCollapsed: boolean
   collapsedProjects: Record<string, true>
+  projectSort?: ProjectSortMode
   hostFilter?: string | null
   hostOrder?: string[]
   botOrder?: Record<string, string[]>
@@ -546,6 +567,7 @@ export const useViewStore = create<ViewStore>()(() => ({
   sidebarDrawer: false,
   sidebarPeek: null,
   collapsedProjects: saved.collapsedProjects ?? {},
+  projectSort: readProjectSortMode(saved.projectSort),
   hostFilter: readHostFilter(saved.hostFilter),
   hostOrder: Array.isArray(saved.hostOrder)
     ? saved.hostOrder.filter((id): id is string => typeof id === 'string')
@@ -559,6 +581,7 @@ export const useViewStore = create<ViewStore>()(() => ({
   showFinishedSubagents: saved.showFinishedSubagents === true,
   renamingIn: null,
   ...savedPanels(saved),
+  floatingBoardAutoHidden: {},
   newSessionBoardMode: readNewSessionBoardMode(saved.newSessionBoardMode),
   boardLastOpen: saved.boardLastOpen === true,
   boardDraftChoice: {},
@@ -741,8 +764,10 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
   // start closed by default.
   if (from.floatingBoardOpen && typeof from.floatingBoardOpen === 'object') {
     for (const [panel, open] of Object.entries(from.floatingBoardOpen)) {
-      // Bot 主对话面板不支持悬浮看板，恢复时直接丢弃旧版本遗留的悬浮开启记录。
-      if (open === true && !isSavedBotPanel(panel)) floatingBoardOpen[panel] = true
+      // Bot main chat and New session panels always dock Board in the side panel.
+      if (open === true && !isSavedBotPanel(panel) && !isNewSessionPanel(panel)) {
+        floatingBoardOpen[panel] = true
+      }
     }
   }
   const panels = { sidePane, sideLast, sideTabs, sideOrder, sideDocs, sideDoc }
@@ -764,7 +789,7 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
       (panel) => {
         floatingBoardOpen[panel] = true
       },
-      (panel) => !isSavedBotPanel(panel),
+      (panel) => !isSavedBotPanel(panel) && !isNewSessionPanel(panel),
     )
   } else {
     for (const panel of Object.keys(floatingBoardOpen)) delete floatingBoardOpen[panel]
@@ -835,6 +860,7 @@ useViewStore.subscribe((state, previous) => {
     state.main === previous.main &&
     state.sidebarCollapsed === previous.sidebarCollapsed &&
     state.collapsedProjects === previous.collapsedProjects &&
+    state.projectSort === previous.projectSort &&
     state.hostFilter === previous.hostFilter &&
     state.hostOrder === previous.hostOrder &&
     state.botOrder === previous.botOrder &&
@@ -867,6 +893,7 @@ useViewStore.subscribe((state, previous) => {
       lastSessionId: state.main.kind === 'session' ? state.main.sessionId : null,
       sidebarCollapsed: state.sidebarCollapsed,
       collapsedProjects: state.collapsedProjects,
+      projectSort: state.projectSort,
       hostFilter: state.hostFilter,
       hostOrder: state.hostOrder,
       botOrder: state.botOrder,
@@ -916,6 +943,18 @@ useViewStore.subscribe((state, previous) => {
   if (next !== state.retainedSidePanel) {
     useViewStore.setState({ retainedSidePanel: next })
   }
+})
+
+useSettingsStore.subscribe((state, previous) => {
+  const prevEnabled =
+    previous.settings.thread.autoHideFloatingBoard ?? DEFAULT_SETTINGS.thread.autoHideFloatingBoard
+  const nextEnabled =
+    state.settings.thread.autoHideFloatingBoard ?? DEFAULT_SETTINGS.thread.autoHideFloatingBoard
+  if (nextEnabled === prevEnabled) return
+  useViewStore.setState((s) => {
+    const floatingBoardAutoHidden = clearAllFloatingBoardAutoHidden(s.floatingBoardAutoHidden)
+    return floatingBoardAutoHidden === s.floatingBoardAutoHidden ? s : { floatingBoardAutoHidden }
+  })
 })
 
 /** Whether the main area shows sessions, New session or a session being created. */
@@ -969,14 +1008,40 @@ export function newSessionPanel(projectPath: string): string {
   return `${NEW_SESSION_PANEL}${projectPath}`
 }
 
+/** The key of New session's side panel when no project is chosen on `hostId` (local by default). */
+export function newSessionNoProjectPanel(hostId?: string | null): string {
+  return `${NEW_SESSION_NO_PROJECT_PANEL}${hostId || LOCAL_PANEL_HOST}`
+}
+
 /** Whether `panel` belongs to a New session draft screen rather than an existing session. */
 export function isNewSessionPanel(panel: string): boolean {
   return panel.startsWith(NEW_SESSION_PANEL)
 }
 
-/** The project path encoded in a New session side panel key, or null for other panels. */
+/** Whether `panel` belongs to a New session draft screen without a selected project folder. */
+export function isNewSessionNoProjectPanel(panel: string): boolean {
+  return panel.startsWith(NEW_SESSION_NO_PROJECT_PANEL)
+}
+
+/** The project path encoded in a New session side panel key, or null for project-less or other panels. */
 export function newSessionPanelPath(panel: string): string | null {
-  return panel.startsWith(NEW_SESSION_PANEL) ? panel.slice(NEW_SESSION_PANEL.length) : null
+  if (!panel.startsWith(NEW_SESSION_PANEL) || isNewSessionNoProjectPanel(panel)) return null
+  return panel.slice(NEW_SESSION_PANEL.length)
+}
+
+/** The host id encoded in a New session panel key (null for this computer), or null for other panels. */
+export function newSessionPanelHost(panel: string): string | null {
+  if (isNewSessionNoProjectPanel(panel)) {
+    const host = panel.slice(NEW_SESSION_NO_PROJECT_PANEL.length)
+    return !host || host === LOCAL_PANEL_HOST ? null : host
+  }
+  const path = newSessionPanelPath(panel)
+  return path ? hostOfPath(path) : null
+}
+
+/** Whether `panel` is backed by a project folder (false for project-less New session drafts). */
+export function hasPanelProject(panel: string | null | undefined): boolean {
+  return !!panel && !isNewSessionNoProjectPanel(panel)
 }
 
 /** Whether `panel` belongs to a task page rather than a session or New session screen. */
@@ -1033,7 +1098,23 @@ export function paneProjectPath(
   return view.projectPath
 }
 
-/** Whose side panel a pane's view has: its session's, or New session's in its project. */
+function newSessionViewHost(
+  view: Extract<PaneView, { kind: 'new' }>,
+  selected: string | null = null,
+  projects?: readonly Project[],
+): string | null {
+  if (view.noProject) return view.hostId ?? null
+  if (view.parentId) return view.projectPath ? hostOfPath(view.projectPath) : (view.hostId ?? null)
+  if (projects) {
+    const project = newSessionProject(view, selected, projects)
+    const folder = newSessionFolder(view, selected, project)
+    if (folder) return hostOfPath(folder)
+    return view.hostId ?? null
+  }
+  return view.projectPath ? hostOfPath(view.projectPath) : (view.hostId ?? null)
+}
+
+/** Whose side panel a pane's view has: its session's, or New session's (with or without a project). */
 export function panelOf(
   view: PaneView,
   selected: string | null = null,
@@ -1041,7 +1122,9 @@ export function panelOf(
 ): string | null {
   if (view.kind === 'session') return view.sessionId
   const path = paneProjectPath(view, selected, projects)
-  return path ? newSessionPanel(path) : null
+  return path
+    ? newSessionPanel(path)
+    : newSessionNoProjectPanel(newSessionViewHost(view, selected, projects))
 }
 
 /** Unfocused split pane whose open side panel stays displayed while another pane is focused. */
@@ -1120,7 +1203,10 @@ function panePanelKey(
     return { panel: newSessionPanel(projectPath), projectPath }
   }
   if (!projects && !pane.view.noProject && !pane.view.parentId) {
-    if (state.projectPath) {
+    if (
+      state.projectPath &&
+      (pane.view.hostId === undefined || hostOfPath(state.projectPath) === pane.view.hostId)
+    ) {
       return { panel: newSessionPanel(state.projectPath), projectPath: state.projectPath }
     }
     const openNewPanel = Object.keys(state.sidePane).find(isNewSessionPanel)
@@ -1128,7 +1214,10 @@ function panePanelKey(
       return { panel: openNewPanel, projectPath: newSessionPanelPath(openNewPanel) }
     }
   }
-  return { panel: null, projectPath: null }
+  return {
+    panel: newSessionNoProjectPanel(newSessionViewHost(pane.view, state.projectPath, projects)),
+    projectPath: null,
+  }
 }
 
 function paneSidePanelInfo(
@@ -1147,7 +1236,10 @@ function paneSidePanelInfo(
   if (!panel || (options?.expectedPanel !== undefined && panel !== options.expectedPanel)) {
     return { panel, projectPath, open: false, mayHideRemoteTerminal: false }
   }
-  const remote = projectPath !== null && hostOfPath(projectPath) !== null
+  const remote =
+    projectPath !== null
+      ? hostOfPath(projectPath) !== null
+      : isNewSessionPanel(panel) && newSessionPanelHost(panel) !== null
   const terminalAllowed =
     projectPath !== null && options?.terminalAllowed ? options.terminalAllowed(projectPath) : true
   const shown = visibleSidePane(state, panel, {
@@ -1425,11 +1517,21 @@ export function shownBotId(state: Pick<ViewStore, 'main' | 'settings'>): string 
   return state.main.kind === 'bot' ? state.main.botId : null
 }
 
+type OpenSessionHydrator = (sessionId: string, projectPath: string) => void
+
+let openSessionHydrator: OpenSessionHydrator | null = null
+
+/** Registers on-demand summary hydration triggered whenever `openSession` targets an uncached session. */
+export function registerOpenSessionHydrator(hydrator: OpenSessionHydrator): void {
+  openSessionHydrator = hydrator
+}
+
 export function openSession(
   sessionId: string,
   projectPath: string,
   options?: { created?: boolean },
 ): void {
+  openSessionHydrator?.(sessionId, projectPath)
   const before = useViewStore.getState()
   if (
     before.sidebarDrawer ||
@@ -1457,6 +1559,7 @@ export function openSession(
             sidePane: s.sidePane,
             sideTabs: s.sideTabs,
             floatingBoardOpen: s.floatingBoardOpen,
+            floatingBoardAutoHidden: s.floatingBoardAutoHidden,
             sidePaneMaximized: s.sidePaneMaximized,
             focusedPanel: nextFocusedPanel,
           },
@@ -1608,7 +1711,11 @@ export function showCreatedSession(
   const pane = findPane(layout, paneId)
   if (!pane || pane.view.kind !== 'new') return false
   const from =
-    fromPanel ?? panelOf(pane.view) ?? (pane.view.noProject ? null : newSessionPanel(projectPath))
+    fromPanel ??
+    panelOf(pane.view) ??
+    (pane.view.noProject
+      ? newSessionNoProjectPanel(pane.view.hostId ?? null)
+      : newSessionPanel(projectPath))
   inPlace(() =>
     useViewStore.setState((s) => {
       const layoutChanges = withLayout(
@@ -1634,6 +1741,8 @@ export function showCreatedSession(
           sidePane: handedPanels?.sidePane ?? s.sidePane,
           sideTabs: handedPanels?.sideTabs ?? s.sideTabs,
           floatingBoardOpen: handedPanels?.floatingBoardOpen ?? s.floatingBoardOpen,
+          floatingBoardAutoHidden:
+            handedPanels?.floatingBoardAutoHidden ?? s.floatingBoardAutoHidden,
           sidePaneMaximized: s.sidePaneMaximized,
           focusedPanel: nextFocusedPanel,
         },
@@ -1690,17 +1799,61 @@ function handPanel(
   s: ViewStore,
   from: string,
   to: string,
-): Omit<SidePanels, 'terminalPlacement' | 'boardPlacement'> {
+): Omit<SidePanels, 'terminalPlacement' | 'boardPlacement'> &
+  Pick<ViewStore, 'floatingBoardAutoHidden'> {
+  const sidePane = handed(s.sidePane, from, to)
+  const sideLast = handed(s.sideLast, from, to)
+  const sideTabs = handed(s.sideTabs, from, to)
+  const sideOrder = handed(s.sideOrder, from, to)
+  const sideDocs = handed(s.sideDocs, from, to)
+  const sideDoc = handed(s.sideDoc, from, to)
+  const sideFile = handed(s.sideFile, from, to)
+  const bottomTerminalOpen = handed(s.bottomTerminalOpen, from, to)
+  const floatingBoardOpen = handed(s.floatingBoardOpen, from, to)
+  const floatingBoardAutoHidden = handoffFloatingBoardAutoHidden(
+    s.floatingBoardAutoHidden,
+    from,
+    to,
+  )
+  // On New session, Board always docks in the side panel because there is no floating rail.
+  // When handing off to a created session in floating mode, migrate an active docked board to
+  // the floating rail and keep any other open tabs tucked behind `sideLast`.
+  if (isNewSessionPanel(from) && isBoardFloatingNow(s, to)) {
+    if (sidePane[to] === 'board') {
+      const fallback = defaultFallbackExcluding({ sideOrder, sideTabs, sideDocs }, to, 'board')
+      delete sidePane[to]
+      floatingBoardOpen[to] = true
+      if (fallback) {
+        if (typeof fallback === 'object') {
+          sideLast[to] = fallback.docKey.slice(0, fallback.docKey.indexOf(':')) as SidePane
+          sideDoc[to] = fallback.docKey
+        } else {
+          sideLast[to] = fallback
+        }
+      } else if (sideLast[to] === 'board') {
+        delete sideLast[to]
+      }
+    } else if (sideLast[to] === 'board') {
+      delete sideLast[to]
+    }
+    const keptTabs = sideTabs[to]?.filter((tab) => tab !== 'board')
+    if (keptTabs && keptTabs.length > 0) sideTabs[to] = keptTabs
+    else delete sideTabs[to]
+    const keptOrder = sideOrder[to]?.filter((key) => key !== 'board:')
+    if (keptOrder && keptOrder.length > 0) sideOrder[to] = keptOrder
+    else delete sideOrder[to]
+  }
   return {
-    sidePane: handed(s.sidePane, from, to),
-    sideLast: handed(s.sideLast, from, to),
-    sideTabs: handed(s.sideTabs, from, to),
-    sideOrder: handed(s.sideOrder, from, to),
-    sideDocs: handed(s.sideDocs, from, to),
-    sideDoc: handed(s.sideDoc, from, to),
-    sideFile: handed(s.sideFile, from, to),
-    bottomTerminalOpen: handed(s.bottomTerminalOpen, from, to),
-    floatingBoardOpen: handed(s.floatingBoardOpen, from, to),
+    sidePane,
+    sideLast,
+    sideTabs,
+    sideOrder,
+    sideDocs,
+    sideDoc,
+    sideFile,
+    bottomTerminalOpen,
+    floatingBoardOpen,
+    floatingBoardAutoHidden,
   }
 }
 
@@ -1741,6 +1894,13 @@ export function clearDraftBrowserPanel(panel: string): void {
       const sidePane = { ...s.sidePane }
       delete sidePane[panel]
       changes.sidePane = sidePane
+      const floatingBoardAutoHidden = clearPanelFloatingBoardAutoHidden(
+        s.floatingBoardAutoHidden,
+        panel,
+      )
+      if (floatingBoardAutoHidden !== s.floatingBoardAutoHidden) {
+        changes.floatingBoardAutoHidden = floatingBoardAutoHidden
+      }
       if (s.retainedSidePanel?.panel === panel) {
         changes.retainedSidePanel = null
       }
@@ -1773,8 +1933,30 @@ export function handDraftBrowserPanel(from: string, to: string): void {
     if (wasBrowserPane) {
       const sidePane = { ...s.sidePane }
       delete sidePane[from]
-      if (!sidePane[to]) sidePane[to] = 'browser'
+      const openedTarget = !sidePane[to]
+      if (openedTarget) sidePane[to] = 'browser'
       changes.sidePane = sidePane
+      const cleanedAutoHidden = clearPanelFloatingBoardAutoHidden(s.floatingBoardAutoHidden, from)
+      if (openedTarget) {
+        const phone = isPhoneViewport()
+        const nextState = { ...s, sidePane }
+        const step = reconcileFloatingBoardSidePanelTransition(
+          { open: s.floatingBoardOpen, autoHidden: cleanedAutoHidden },
+          to,
+          {
+            wasSidePanelOpen: visibleSidePane(s, to, { phone }) !== undefined,
+            isSidePanelOpen: visibleSidePane(nextState, to, { phone }) !== undefined,
+            enabled: isAutoHideFloatingBoardEnabled(),
+            floating: isBoardFloatingNow(nextState, to, phone),
+          },
+        )
+        if (step.open !== s.floatingBoardOpen) changes.floatingBoardOpen = step.open
+        if (step.autoHidden !== s.floatingBoardAutoHidden) {
+          changes.floatingBoardAutoHidden = step.autoHidden
+        }
+      } else if (cleanedAutoHidden !== s.floatingBoardAutoHidden) {
+        changes.floatingBoardAutoHidden = cleanedAutoHidden
+      }
       if (s.retainedSidePanel?.panel === from) {
         changes.retainedSidePanel = null
       }
@@ -1942,6 +2124,11 @@ export function openRoutine(
   else open()
 }
 
+/** Sets how the sidebar orders each host's non-pinned projects and No project group. */
+export function setProjectSort(projectSort: ProjectSortMode): void {
+  useViewStore.setState({ projectSort })
+}
+
 /** 设置侧边栏 Bot 列表的缩放密度档位。 */
 export function setBotDensity(botDensity: BotSidebarDensity): void {
   useViewStore.setState({ botDensity })
@@ -1956,12 +2143,12 @@ export function cycleBotDensity(): void {
   })
 }
 
-/** 生成指定主机侧边栏 Bot 分区在 `collapsedProjects` 中的持久化折叠键。 */
+/** Generates the `collapsedProjects` persistence key for a host's Bots section. */
 export function botsGroupKey(hostId: string | null): string {
   return `bots:${hostId ?? THIS_COMPUTER}`
 }
 
-/** 判断指定主机的侧边栏 Bot 分区当前是否处于展开状态（默认展开）。 */
+/** Whether a host's sidebar Bots section is currently expanded (expanded by default). */
 export function isBotsGroupOpen(
   collapsedProjects: Readonly<Record<string, true>>,
   hostId: string | null,
@@ -1969,9 +2156,33 @@ export function isBotsGroupOpen(
   return !collapsedProjects[botsGroupKey(hostId)]
 }
 
-/** 切换指定主机侧边栏 Bot 分区的展开/收起状态，并复用 `collapsedProjects` 自动持久化。 */
+/** Toggles a host's sidebar Bots section and persists it in `collapsedProjects`. */
 export function toggleBotsGroup(hostId: string | null): void {
   const key = botsGroupKey(hostId)
+  useViewStore.setState((s) => {
+    const collapsedProjects = { ...s.collapsedProjects }
+    if (collapsedProjects[key]) delete collapsedProjects[key]
+    else collapsedProjects[key] = true
+    return { collapsedProjects }
+  })
+}
+
+/** Generates the `collapsedProjects` persistence key for a host's nested Projects subsection. */
+export function projectsGroupKey(hostId: string | null): string {
+  return `projects:${hostId ?? THIS_COMPUTER}`
+}
+
+/** Whether a host's nested Projects subsection is currently expanded (expanded by default). */
+export function isProjectsGroupOpen(
+  collapsedProjects: Readonly<Record<string, true>>,
+  hostId: string | null,
+): boolean {
+  return !collapsedProjects[projectsGroupKey(hostId)]
+}
+
+/** Toggles a host's nested Projects subsection and persists it in `collapsedProjects`. */
+export function toggleProjectsGroup(hostId: string | null): void {
+  const key = projectsGroupKey(hostId)
   useViewStore.setState((s) => {
     const collapsedProjects = { ...s.collapsedProjects }
     if (collapsedProjects[key]) delete collapsedProjects[key]
@@ -2603,13 +2814,17 @@ export function chooseNewSessionHost(hostId: string | null, projectPath: string 
   chooseNewSession({ hostId, noProject: false, projectPath })
 }
 
-/** Without a section, shows the one shown last; with one, switches to it even when already open. */
-export function openSettings(section: SettingsSection | null = null): void {
+/**
+ * Without a section, shows the one shown last; with one, switches to it even when already open. A
+ * part gathered into another section opens there, at its own page when it has one.
+ */
+export function openSettings(section: SettingsPart | null = null): void {
   // A phone shows one screen at a time, so Settings opens at its list of sections there.
   const list = isPhoneWindow()
+  const place = section ? settingsPlace(section, null) : null
   useViewStore.setState((s) => ({
-    settings: section
-      ? { open: true, section, item: null }
+    settings: place
+      ? { open: true, ...place }
       : list
         ? { open: true, section: null, item: null }
         : { ...s.settings, open: true },
@@ -2617,13 +2832,13 @@ export function openSettings(section: SettingsSection | null = null): void {
 }
 
 /** Opens a section at one of its items' own pages, or at the list with null. */
-export function openSettingsItem(section: SettingsSection, item: string | null): void {
-  useViewStore.setState({ settings: { open: true, section, item } })
+export function openSettingsItem(section: SettingsPart, item: string | null): void {
+  useViewStore.setState({ settings: { open: true, ...settingsPlace(section, item) } })
 }
 
 /** Opens a section, or one of its items' pages, at a row, which flashes as a search result does. */
-export function openSettingsRow(section: SettingsSection, item: string | null, row: string): void {
-  useViewStore.setState({ settings: { open: true, section, item, row } })
+export function openSettingsRow(section: SettingsPart, item: string | null, row: string): void {
+  useViewStore.setState({ settings: { open: true, ...settingsPlace(section, item), row } })
 }
 
 /** Opens Agents at one agent's page, or at the list with null. */
@@ -2636,7 +2851,7 @@ export function openHarnessSettings(harness: HarnessId | null): void {
   openSettingsItem('harnesses', harness)
 }
 
-/** 打开 设置 › 模型服务商 列表页或指定服务商详情页。 */
+/** Opens Model providers at its list, or at one provider's page. */
 export function openProviderSettings(providerId: string | null): void {
   openSettingsItem('providers', providerId)
 }
@@ -2700,8 +2915,12 @@ export function showSearch(open: boolean): void {
   useViewStore.setState({ searchOpen: open, ...(open ? {} : { searchInit: null }) })
 }
 
-/** Closes Settings when open and opens Search pre-set to a scope and optional query. */
-export function openSearch(init?: { scope?: string; query?: string }): void {
+/** Closes Settings when open and opens Search pre-set to a scope, optional query and archived filter. */
+export function openSearch(init?: {
+  scope?: string
+  query?: string
+  includeArchived?: boolean
+}): void {
   useViewStore.setState((s) => ({
     searchOpen: true,
     searchInit: init ?? null,
@@ -2750,18 +2969,96 @@ function withTab(
   return { ...tabs, [panel]: [...(tabs[panel] ?? []), pane] }
 }
 
+/** Whether opening the right side panel should automatically hide the floating board rail. */
+function isAutoHideFloatingBoardEnabled(): boolean {
+  return (
+    useSettingsStore.getState().settings.thread.autoHideFloatingBoard ??
+    DEFAULT_SETTINGS.thread.autoHideFloatingBoard
+  )
+}
+
+/** Computes floating board auto-hide/restore updates atomically for a `sidePane` change. */
+function withFloatingBoardAutoHide(
+  s: ViewStore,
+  nextSidePane: Record<string, SidePane>,
+  options?: {
+    nextTerminalPlacement?: TerminalPlacement
+    panels?: Iterable<string>
+  },
+): Partial<Pick<ViewStore, 'floatingBoardOpen' | 'floatingBoardAutoHidden'>> {
+  const nextTerminalPlacement = options?.nextTerminalPlacement ?? s.terminalPlacement
+  const phone = isPhoneViewport()
+  const enabled = isAutoHideFloatingBoardEnabled()
+  const nextState = {
+    sidePane: nextSidePane,
+    terminalPlacement: nextTerminalPlacement,
+    boardPlacement: s.boardPlacement,
+    botPagePanel: s.botPagePanel,
+    sideTabs: s.sideTabs,
+  }
+  const panels =
+    options?.panels ??
+    new Set([
+      ...Object.keys(s.sidePane),
+      ...Object.keys(nextSidePane),
+      ...Object.keys(s.floatingBoardAutoHidden),
+    ])
+  const result = reconcileFloatingBoardSidePanelMapTransition(
+    { open: s.floatingBoardOpen, autoHidden: s.floatingBoardAutoHidden },
+    panels,
+    (panel) => ({
+      wasSidePanelOpen: visibleSidePane(s, panel, { phone }) !== undefined,
+      isSidePanelOpen: visibleSidePane(nextState, panel, { phone }) !== undefined,
+      enabled,
+      floating: isBoardFloatingNow(nextState, panel, phone),
+    }),
+  )
+  if (!result.changed) return {}
+  return {
+    ...(result.open !== s.floatingBoardOpen ? { floatingBoardOpen: result.open } : {}),
+    ...(result.autoHidden !== s.floatingBoardAutoHidden
+      ? { floatingBoardAutoHidden: result.autoHidden }
+      : {}),
+  }
+}
+
+/** Clears temporary floating board auto-hide state for one panel or all panels. */
+export function clearFloatingBoardAutoHidden(panel?: string): void {
+  useViewStore.setState((s) => {
+    const floatingBoardAutoHidden =
+      panel === undefined
+        ? clearAllFloatingBoardAutoHidden(s.floatingBoardAutoHidden)
+        : clearPanelFloatingBoardAutoHidden(s.floatingBoardAutoHidden, panel)
+    return floatingBoardAutoHidden === s.floatingBoardAutoHidden ? s : { floatingBoardAutoHidden }
+  })
+}
+
+/** Shows `pane` in `panel`'s side panel without changing focus, tab lists, or retained split state. */
+export function showPanelSidePane(panel: string, pane: SidePane): void {
+  useViewStore.setState((s) => {
+    if (s.sidePane[panel] === pane) return s
+    const sidePane = { ...s.sidePane, [panel]: pane }
+    return {
+      sidePane,
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
+    }
+  })
+}
+
 /** The state with the panel closed, remembering what it showed for its button. */
 function closedPanel(
   s: ViewStore,
   panel: string,
 ): Pick<ViewStore, 'sidePane' | 'sideLast' | 'sidePaneMaximized'> &
-  Partial<Pick<ViewStore, 'retainedSidePanel'>> {
+  Partial<Pick<ViewStore, 'retainedSidePanel' | 'floatingBoardOpen' | 'floatingBoardAutoHidden'>> {
   const shown = s.sidePane[panel]
+  const sidePane = withPane(s.sidePane, panel, null)
   return {
-    sidePane: withPane(s.sidePane, panel, null),
+    sidePane,
     sideLast: shown ? withPane(s.sideLast, panel, shown) : s.sideLast,
     sidePaneMaximized: false,
     ...clearedRetained(s, panel, false),
+    ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
   }
 }
 
@@ -2773,13 +3070,15 @@ function emptySidePanelState(
   s: ViewStore,
   panel: string,
 ): Pick<ViewStore, 'sidePane' | 'sideLast' | 'sidePaneMaximized'> &
-  Partial<Pick<ViewStore, 'retainedSidePanel'>> {
+  Partial<Pick<ViewStore, 'retainedSidePanel' | 'floatingBoardOpen' | 'floatingBoardAutoHidden'>> {
   if (useSettingsStore.getState().settings.appearance.closeSidePanelWithLastTab) {
+    const sidePane = withPane(s.sidePane, panel, null)
     return {
-      sidePane: withPane(s.sidePane, panel, null),
+      sidePane,
       sideLast: withPane(s.sideLast, panel, null),
       sidePaneMaximized: shownPanel(s) === panel ? false : s.sidePaneMaximized,
       ...clearedRetained(s, panel, false),
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
     }
   }
   return {
@@ -2830,12 +3129,14 @@ export function toggleSidePane(panel: string, pane: SidePane, open?: boolean): v
     }
     const boardPatch = dockedBoard ? boardManualChange(s, panel, next) : {}
     if (shown) return { ...closedPanel(s, panel), ...boardPatch }
+    const sidePane = withPane(s.sidePane, panel, pane)
     return {
-      sidePane: withPane(s.sidePane, panel, pane),
+      sidePane,
       sideTabs: withTab(s.sideTabs, panel, pane),
       // Changing tabs keeps a maximized panel as it is; opening it starts beside the thread.
       sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
       ...clearedRetained(s, panel, true),
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
       ...boardPatch,
     }
   })
@@ -2878,11 +3179,13 @@ export function openSingleTab(
     const after = !alreadyOpen && fromPanel ? order.indexOf(selectedKeys.get(panel) ?? '') : -1
     const dockedBoard =
       tab === 'board' && !isBoardFloatingNow(s, panel) && !isBotBoardPanel(s, panel)
+    const sidePane = withPane(s.sidePane, panel, tab)
     return {
-      sidePane: withPane(s.sidePane, panel, tab),
+      sidePane,
       sideTabs: withTab(s.sideTabs, panel, tab),
       sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
       ...clearedRetained(s, panel, true),
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
       ...(dockedBoard ? boardManualChange(s, panel, true) : {}),
       ...(after >= 0 &&
         !order.includes(key) && {
@@ -2918,17 +3221,23 @@ export function toggleBoard(
 ): void {
   if (options?.allowFloating !== false && isBoardFloatingNow(useViewStore.getState(), sessionId)) {
     useViewStore.setState((s) => {
-      const currentlyOpen = s.floatingBoardOpen[sessionId] === true
-      const next = open ?? !currentlyOpen
-      if (next === currentlyOpen) {
-        if (isNewSessionPanel(sessionId) && s.boardDraftChoice[sessionId] !== next) {
-          return { boardDraftChoice: { ...s.boardDraftChoice, [sessionId]: next } }
+      const result = applyManualFloatingBoardChange(
+        { open: s.floatingBoardOpen, autoHidden: s.floatingBoardAutoHidden },
+        sessionId,
+        open,
+      )
+      if (!result.changed) {
+        if (isNewSessionPanel(sessionId) && s.boardDraftChoice[sessionId] !== result.nextOpen) {
+          return { boardDraftChoice: { ...s.boardDraftChoice, [sessionId]: result.nextOpen } }
         }
         return s
       }
       return {
-        floatingBoardOpen: withFloatingBoardOpen(s.floatingBoardOpen, sessionId, next),
-        ...boardManualChange(s, sessionId, next),
+        ...(result.open !== s.floatingBoardOpen ? { floatingBoardOpen: result.open } : {}),
+        ...(result.autoHidden !== s.floatingBoardAutoHidden
+          ? { floatingBoardAutoHidden: result.autoHidden }
+          : {}),
+        ...boardManualChange(s, sessionId, result.nextOpen),
       }
     })
     return
@@ -2948,9 +3257,12 @@ export function toggleSwarmPane(panel: string, open?: boolean): void {
 
 /** Shows the pane in the side panel in view, when the pane in focus works in `projectPath`. */
 export function showSidePane(projectPath: string, pane: SidePane): void {
-  const view = focusedPane(useViewStore.getState().layout).view
-  const panel = panelOf(view)
-  if (panel && view.projectPath === projectPath) toggleSidePane(panel, pane, true)
+  const s = useViewStore.getState()
+  const view = focusedPane(s.layout).view
+  const panel = panelOf(view, s.projectPath)
+  if (panel && paneProjectPath(view, s.projectPath) === projectPath) {
+    toggleSidePane(panel, pane, true)
+  }
 }
 
 /** A canvas page the artifact pane brings into view once it has laid it out. */
@@ -3008,12 +3320,14 @@ export function openDoc(
   useViewStore.setState((s) => {
     const docs = s.sideDocs[panel] ?? []
     const order = s.sideOrder[panel] ?? []
+    const sidePane = withPane(s.sidePane, panel, target.kind)
     const shown = {
-      sidePane: withPane(s.sidePane, panel, target.kind),
+      sidePane,
       sideDoc: { ...s.sideDoc, [panel]: key },
       // Changing tabs keeps a maximized panel as it is; opening it starts beside the thread.
       sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
       ...clearedRetained(s, panel, true),
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
     }
     const open = docs.find((tab) => docKey(tab) === key)
     if (open) {
@@ -3053,11 +3367,13 @@ export function selectDoc(panel: string, key: string): void {
   useViewStore.setState((s) => {
     const tab = s.sideDocs[panel]?.find((other) => docKey(other) === key)
     if (!tab || (s.sidePane[panel] === tab.kind && s.sideDoc[panel] === key)) return s
+    const sidePane = withPane(s.sidePane, panel, tab.kind)
     return {
-      sidePane: withPane(s.sidePane, panel, tab.kind),
+      sidePane,
       sideDoc: { ...s.sideDoc, [panel]: key },
       sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
       ...clearedRetained(s, panel, true),
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
     }
   })
 }
@@ -3108,12 +3424,14 @@ export function openFileTab(
   let replaced: FileDocTab | null = null
   useViewStore.setState((s) => {
     const docs = s.sideDocs[panel] ?? []
+    const sidePane = withPane(s.sidePane, panel, 'files')
     const shown = {
-      sidePane: withPane(s.sidePane, panel, 'files'),
+      sidePane,
       sideTabs: withTab(s.sideTabs, panel, 'files'),
       sideFile: { ...s.sideFile, [panel]: key },
       sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
       ...clearedRetained(s, panel, true),
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
     }
     const open = docs.find((tab): tab is FileDocTab => tab.kind === 'file' && docKey(tab) === key)
     if (open) {
@@ -3143,12 +3461,14 @@ export function selectFileTab(panel: string, key: string): void {
   useViewStore.setState((s) => {
     const exists = s.sideDocs[panel]?.some((tab) => tab.kind === 'file' && docKey(tab) === key)
     if (!exists) return s
+    const sidePane = withPane(s.sidePane, panel, 'files')
     return {
-      sidePane: withPane(s.sidePane, panel, 'files'),
+      sidePane,
       sideTabs: withTab(s.sideTabs, panel, 'files'),
       sideFile: { ...s.sideFile, [panel]: key },
       sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
       ...clearedRetained(s, panel, true),
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
     }
   })
 }
@@ -3443,6 +3763,10 @@ export function setTerminalPlacement(
         sideDoc: undocked.sideDoc,
         bottomTerminalOpen,
         sidePaneMaximized,
+        ...withFloatingBoardAutoHide(s, undocked.sidePane, {
+          nextTerminalPlacement: 'bottom',
+          panels: undocked.undockedPanels,
+        }),
       }
     }
 
@@ -3463,6 +3787,10 @@ export function setTerminalPlacement(
       sidePane,
       bottomTerminalOpen: {},
       sidePaneMaximized,
+      ...withFloatingBoardAutoHide(s, sidePane, {
+        nextTerminalPlacement: 'side',
+        panels: panelsToDock,
+      }),
     }
   })
 }
@@ -3522,13 +3850,20 @@ export function setNewSessionBoardMode(mode: NewSessionBoardMode): void {
 function withNewSessionBoardDefault(
   s: Pick<
     ViewStore,
-    'boardPlacement' | 'newSessionBoardMode' | 'boardLastOpen' | 'floatingBoardOpen'
+    | 'boardPlacement'
+    | 'terminalPlacement'
+    | 'newSessionBoardMode'
+    | 'boardLastOpen'
+    | 'floatingBoardOpen'
+    | 'botPagePanel'
+    | 'sideTabs'
   >,
   sessionId: string,
   base: {
     sidePane: Record<string, SidePane>
     sideTabs: Record<string, SingleTab[]>
     floatingBoardOpen: Record<string, true>
+    floatingBoardAutoHidden: Record<string, true>
     sidePaneMaximized: boolean
     focusedPanel: string | null
   },
@@ -3539,9 +3874,29 @@ function withNewSessionBoardDefault(
   const phone = options?.phone ?? isPhoneViewport()
   if (!shouldAutoOpenNewSessionBoard(s, { wide: options?.wide, phone })) return {}
   if (isBoardFloatingNow(s, sessionId, phone)) {
-    if (base.floatingBoardOpen[sessionId] === true) return {}
+    const sidePanelOpen =
+      visibleSidePane(
+        {
+          sidePane: base.sidePane,
+          terminalPlacement: s.terminalPlacement,
+          boardPlacement: s.boardPlacement,
+          botPagePanel: s.botPagePanel,
+          sideTabs: base.sideTabs,
+        },
+        sessionId,
+        { phone },
+      ) !== undefined
+    const result = applyNewSessionFloatingBoardDefault(
+      { open: base.floatingBoardOpen, autoHidden: base.floatingBoardAutoHidden },
+      sessionId,
+      { sidePanelOpen, enabled: isAutoHideFloatingBoardEnabled() },
+    )
+    if (!result.changed) return {}
     return {
-      floatingBoardOpen: withFloatingBoardOpen(base.floatingBoardOpen, sessionId, true),
+      ...(result.open !== base.floatingBoardOpen ? { floatingBoardOpen: result.open } : {}),
+      ...(result.autoHidden !== base.floatingBoardAutoHidden
+        ? { floatingBoardAutoHidden: result.autoHidden }
+        : {}),
     }
   }
   // Docked ('side') mode: open board tab only when the panel is not already showing another side tab.
@@ -3566,6 +3921,7 @@ export function applyNewSessionBoardDefault(
         sidePane: s.sidePane,
         sideTabs: s.sideTabs,
         floatingBoardOpen: s.floatingBoardOpen,
+        floatingBoardAutoHidden: s.floatingBoardAutoHidden,
         sidePaneMaximized: s.sidePaneMaximized,
         focusedPanel: shownPanel(s),
       },
@@ -3602,7 +3958,12 @@ export function isBoardFloatingNow(
   panel?: string | null,
   phone = isPhoneViewport(),
 ): boolean {
-  return state.boardPlacement === 'floating' && !phone && !isBotBoardPanel(state, panel)
+  return (
+    state.boardPlacement === 'floating' &&
+    !phone &&
+    !isBotBoardPanel(state, panel) &&
+    !(panel ? isNewSessionPanel(panel) : false)
+  )
 }
 
 /** Sets whether `panel` has its floating board rail open; the most recently changed comes last. */
@@ -3673,8 +4034,8 @@ export function setBoardPlacement(
     if (placement === 'floating') {
       const undocked = undockSidePaneKind(s, 'board', {
         ...options,
-        // Bot 主对话面板的看板保持停靠在侧边面板中，不迁移到悬浮看板。
-        shouldUndock: (panel) => !isBotBoardPanel(s, panel),
+        // Bot main chat and New session panels keep Board docked in the side panel.
+        shouldUndock: (panel) => !isBotBoardPanel(s, panel) && !isNewSessionPanel(panel),
       })
       let floatingBoardOpen: Record<string, true> = {}
       for (const panel of undocked.undockedPanels) {
@@ -3686,6 +4047,7 @@ export function setBoardPlacement(
         sideLast: undocked.sideLast,
         sideDoc: undocked.sideDoc,
         floatingBoardOpen,
+        floatingBoardAutoHidden: clearAllFloatingBoardAutoHidden(s.floatingBoardAutoHidden),
         sidePaneMaximized: undocked.sidePaneMaximized,
       }
     }
@@ -3706,6 +4068,7 @@ export function setBoardPlacement(
       sidePane,
       sideTabs,
       floatingBoardOpen: {},
+      floatingBoardAutoHidden: clearAllFloatingBoardAutoHidden(s.floatingBoardAutoHidden),
       sidePaneMaximized,
     }
   })
@@ -3740,6 +4103,7 @@ export function resetLayout(projectPath: string | null, agentId: AgentId | null)
   useViewStore.setState((s) => ({
     ...withLayout(s, createLayout({ kind: 'new', agentId, projectPath, noProject: false }), true),
     retainedSidePanel: null,
+    floatingBoardAutoHidden: clearAllFloatingBoardAutoHidden(s.floatingBoardAutoHidden),
     settings: { ...s.settings, open: false },
   }))
 }
@@ -3749,6 +4113,7 @@ export function restoreLayout(layout: Layout): void {
   useViewStore.setState((s) => ({
     ...withLayout(s, layout, true),
     retainedSidePanel: null,
+    floatingBoardAutoHidden: clearAllFloatingBoardAutoHidden(s.floatingBoardAutoHidden),
     settings: { ...s.settings, open: false },
   }))
 }

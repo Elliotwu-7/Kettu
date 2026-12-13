@@ -10,6 +10,7 @@ export const INTEGRATION_TESTS = [
   'src/agent-host/integration/**/*.test.ts',
   'src/agent-host/sessions.test.ts',
   'src/agent-host/git/push-tags.test.ts',
+  'src/agent-host/git/stash.test.ts',
   'src/agent-host/session-router/router.test.ts',
   'src/agent-host/acp/antigravity.test.ts',
   'src/agent-host/claude/connection.test.ts',
@@ -26,6 +27,10 @@ export const INTEGRATION_TESTS = [
   'src/agent-host/ssh/ssh.test.ts',
   'src/daemon/plugin-host.test.ts',
   'src/daemon/service.test.ts',
+  // Exercises electron-updater's GenericDifferentialDownloader, which closes its file descriptor
+  // on error while an attached WriteStream may still flush a buffered chunk; isolate its OS FD
+  // table in a forked worker so recycled FDs cannot corrupt concurrent unit-thread filesystem tests.
+  'src/main/update-http.test.ts',
   'src/plugin-host/plugins.test.ts',
   'src/remote-host/client-forwards.test.ts',
   'src/remote-host/data-lane.test.ts',
@@ -61,6 +66,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/main/browser/extension.test.ts',
   'src/main/browser/external.test.ts',
   'src/main/browser/upload.test.ts',
+  'src/main/computer-use.test.ts',
   'src/main/host-sessions.test.ts',
   'src/main/ipc.test.ts',
   'src/main/open-file.test.ts',

@@ -333,6 +333,7 @@ export function mapGiteePullRequest(raw: unknown, fallbackRepo?: { owner: string
   const crossRepository = Boolean(headFull && fullName && headFull.toLowerCase() !== fullName.toLowerCase())
 
   return {
+    provider: 'gitee',
     url,
     owner,
     repo,

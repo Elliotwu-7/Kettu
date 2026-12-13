@@ -2,10 +2,15 @@ import type { KeyboardEvent } from 'react'
 import type { BaseUIEvent } from '@base-ui/react/types'
 import { isDefaultAgent } from '@shared/agents'
 import type { SessionPinScope, SessionSummary } from '@shared/agent-host'
-import { archiveWavesForAlone, canArchiveSession, rootSessionIds } from '@shared/session-archive'
+import {
+  archiveWavesForAlone,
+  canArchiveSession,
+  isBotWorkSessionActive,
+  rootSessionIds,
+} from '@shared/session-archive'
 import { sessionPinScope, supportsProjectPin } from '@shared/session-pin'
 
-export { archiveWavesForAlone, canArchiveSession, rootSessionIds }
+export { archiveWavesForAlone, canArchiveSession, isBotWorkSessionActive, rootSessionIds }
 
 export type SessionMenuItem =
   | 'stop'
@@ -27,6 +32,7 @@ export type SessionMenuItem =
   | 'openInEditor'
   | 'showInFolder'
   | 'openTerminal'
+  | 'projectScripts'
   | 'closeTerminals'
   | 'copyResume'
   | 'copySessionId'
@@ -120,6 +126,10 @@ export interface SessionMenuContext {
   subagents?: boolean
   /** 单窗格会话顶栏菜单支持离开当前会话回到新建会话。 */
   leave?: boolean
+  /** True when a Bot work session's linked BotRequest is still active (running/waiting_user). */
+  botWorkActive?: boolean
+  /** The More menu lists the project's scripts. */
+  scripts?: boolean
 }
 
 /**
@@ -133,6 +143,8 @@ export function sessionMenuGroups(
     pinnedAt?: number | null
     pinScope?: SessionPinScope
     scratch?: boolean
+    workPending?: boolean
+    stillRunning?: SessionSummary['stillRunning']
   },
   {
     canFork,
@@ -147,6 +159,8 @@ export function sessionMenuGroups(
     removeWorktree = false,
     subagents = false,
     leave = false,
+    botWorkActive = false,
+    scripts = false,
   }: SessionMenuContext,
 ): SessionMenuItem[][] {
   const running = isRunning(summary)
@@ -161,19 +175,23 @@ export function sessionMenuGroups(
       running ? ['stop'] : [],
     ].filter((group) => group.length > 0) as SessionMenuItem[][]
   }
-  // Bot 工作会话对用户保持只读：仅提供只读查看项、运行中停止，以及完成后在项目侧独立归档。
+  // Bot work sessions stay read-only to the user: offer read-only actions, Stop while active,
+  // and top-level project-side Archive (disabled with an explanation while running/active).
   if (summary.origin === 'bot_work') {
-    const canArchive = canArchiveSession(summary)
+    const canStop = running || summary.status === 'starting'
+    const topLevelUnarchived = summary.parentId === null && summary.archivedAt == null
+    const archiveCandidate = botWorkActive ? { ...summary, activeBotRequest: true } : summary
+    const canArchive = canArchiveSession(archiveCandidate)
+    const showArchive =
+      topLevelUnarchived && (canArchive || isBotWorkSessionActive(archiveCandidate))
+    const ending: SessionMenuItem[] = [
+      ...(place === 'more' && leave ? (['leave'] as const) : []),
+      ...(canStop ? (['stop'] as const) : []),
+      ...(showArchive ? (['archive'] as const) : []),
+    ]
     const groups: SessionMenuItem[][] =
       place === 'more'
-        ? [
-            ['openInEditor', 'showInFolder'],
-            ['copySessionId', 'exportConversation'],
-            [
-              ...(leave ? (['leave'] as const) : []),
-              ...(running ? (['stop'] as const) : canArchive ? (['archive'] as const) : []),
-            ],
-          ]
+        ? [['openInEditor', 'showInFolder'], ['copySessionId', 'exportConversation'], ending]
         : [
             [
               ...(shown ? [] : (['openInSplit'] as const)),
@@ -184,7 +202,7 @@ export function sessionMenuGroups(
               'showInFolder',
               'exportConversation',
             ],
-            running ? ['stop'] : canArchive ? ['archive'] : [],
+            ending,
           ]
     const missing = new Set<SessionMenuItem>(local ? [] : ['openInEditor', 'showInFolder'])
     return groups
@@ -243,7 +261,13 @@ export function sessionMenuGroups(
       ? [
           recovery,
           ['rename', 'regenerateTitle', ...pinItems, ...forks],
-          ['openInEditor', 'showInFolder', 'openTerminal', 'closeTerminals'],
+          [
+            'openInEditor',
+            'showInFolder',
+            'openTerminal',
+            ...(scripts ? (['projectScripts'] as const) : []),
+            'closeTerminals',
+          ],
           ['copyResume', 'copySessionId', 'exportConversation'],
           ending,
         ]
@@ -291,8 +315,15 @@ export function multiSessionMenuGroups(
   summaries: readonly (Pick<
     SessionSummary,
     'status' | 'parentId' | 'origin' | 'attention' | 'pinnedAt'
-  > & { archivedAt?: number | null; pinScope?: SessionPinScope; scratch?: boolean })[],
+  > & {
+    archivedAt?: number | null
+    pinScope?: SessionPinScope
+    scratch?: boolean
+    workPending?: boolean
+    stillRunning?: SessionSummary['stillRunning']
+  })[],
   inFront: (index: number) => boolean = () => false,
+  isActiveBotWork?: (index: number) => boolean,
 ): MultiSessionMenuItem[][] {
   const every = (test: (s: (typeof summaries)[number], index: number) => boolean) =>
     summaries.length > 0 && summaries.every(test)
@@ -301,8 +332,10 @@ export function multiSessionMenuGroups(
   )
   const topLevel = own && every((s) => s.parentId === null && s.origin !== 'task')
   // Allow ordinary sessions, ordinary sub-sessions, and finished top-level bot_work in bulk archive
-  // while keeping subagent, bot_main, task, and running/nested bot_work boundaries intact.
-  const canArchive = every(canArchiveSession)
+  // while keeping subagent, bot_main, task, and running/active/nested bot_work boundaries intact.
+  const canArchive = every((s, index) =>
+    canArchiveSession(isActiveBotWork?.(index) === true ? { ...s, activeBotRequest: true } : s),
+  )
   const running = every(isRunning)
   const reading: MultiSessionMenuItem[] = every((s) => s.attention === 'unread')
     ? ['read']

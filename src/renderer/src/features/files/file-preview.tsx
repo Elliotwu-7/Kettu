@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -30,8 +31,20 @@ import {
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { officeFormatOf } from '@shared/artifact-office-file'
-import { isLargeHtmlPreview } from '@shared/files'
+import {
+  filePreviewHeaderNoteState,
+  isLargeHtmlPreview,
+  isMarkdownPath,
+  isMarkdownRendered,
+} from '@shared/files'
 import type { ChangeStatus } from '@shared/git'
+import { selectMarkdownFileTarget, type ResolvedMarkdownFileLink } from '@shared/markdown-file-link'
+import type { MarkdownModeAnchor } from '@shared/markdown-scroll-anchor'
+import {
+  MIN_TOC_HEADINGS,
+  extractMarkdownHeadings,
+  type MarkdownHeading,
+} from '@shared/markdown-toc'
 import { compareVersions } from '@shared/market-publish'
 import {
   DOCX_TYPE,
@@ -44,6 +57,7 @@ import {
   type MediaGrant,
 } from '@shared/media'
 import { Skeleton } from '@renderer/components/ui/skeleton'
+import { MarkdownTocTrigger } from '@renderer/components/markdown-toc'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -95,8 +109,10 @@ import {
   getBuffer,
   isSvgFile,
   keepEdits,
+  openFile,
   readAgain,
   renewOpenFile,
+  revealFolder,
   saveFile,
   showMarkdownRendered,
   showSvgSource,
@@ -176,7 +192,7 @@ export function FilePreview({
   const fileRoot = file.root ?? projectPath
   const relPath = file.relativePath ?? file.path
   const displayPath = displayPathOf(file)
-  const markdown = isMarkdown(relPath) && file.content?.kind === 'text'
+  const markdown = isMarkdownPath(relPath) && file.content?.kind === 'text'
   const office = officeFormatOf(relPath)
   const local = isLocalProject(fileRoot)
   const remoteDownloadable = canDownloadFromProject(fileRoot)
@@ -319,6 +335,50 @@ export function FilePreview({
     if (limitReached) toast(t('floatingChat.contextLimit'))
     setCodeToolbar(null)
   }
+  const [pendingModeAnchor, setPendingModeAnchor] = useState<{
+    viewKey: string
+    mode: 'preview' | 'edit'
+    anchor: MarkdownModeAnchor
+  } | null>(null)
+  const modeAnchorCaptureRef = useRef<(() => MarkdownModeAnchor | null) | null>(null)
+  const registerModeAnchorCapture = useCallback(
+    (capture: (() => MarkdownModeAnchor | null) | null) => {
+      modeAnchorCaptureRef.current = capture
+    },
+    [],
+  )
+  const consumeModeAnchor = useCallback(() => {
+    setPendingModeAnchor(null)
+  }, [])
+  const activeViewKey = `${projectPath}\0${panel}\0${file.path}`
+  const tocPanelId = useId()
+  const markdownPreviewText =
+    markdown && rendered(file, source) && file.content?.kind === 'text'
+      ? (editedText(projectPath, file) ?? file.content.text)
+      : null
+  const tocHeadings = useMemo(
+    () => (markdownPreviewText !== null ? extractMarkdownHeadings(markdownPreviewText) : []),
+    [markdownPreviewText],
+  )
+  const hasMarkdownToc = tocHeadings.length >= MIN_TOC_HEADINGS
+  const [tocOpenFor, setTocOpenFor] = useState<string | null>(null)
+  const tocOpen = hasMarkdownToc && tocOpenFor === activeViewKey
+  const setTocOpen = useCallback(
+    (open: boolean) => setTocOpenFor(open ? activeViewKey : null),
+    [activeViewKey],
+  )
+  const previewInitialAnchor =
+    pendingModeAnchor &&
+    pendingModeAnchor.viewKey === activeViewKey &&
+    pendingModeAnchor.mode === 'preview'
+      ? pendingModeAnchor.anchor
+      : null
+  const editInitialAnchor =
+    pendingModeAnchor &&
+    pendingModeAnchor.viewKey === activeViewKey &&
+    pendingModeAnchor.mode === 'edit'
+      ? pendingModeAnchor.anchor
+      : null
   const largeHtmlKey = `${projectPath}\0${file.path}`
   const [dismissedLargeHtml, setDismissedLargeHtml] = useState<ReadonlySet<string>>(() => new Set())
   const showLargeHtmlBanner =
@@ -414,6 +474,12 @@ export function FilePreview({
         : selected[0] === selected[1]
           ? t('preview.quoteLine', { line: selected[0] })
           : t('preview.quoteLines', { start: selected[0], end: selected[1] })
+  const headerNote = filePreviewHeaderNoteState({
+    rendered: rendered(file, source),
+    isAgentFile: Boolean(file.agent),
+    contentKind: file.content?.kind,
+    selected,
+  })
   return (
     <div
       ref={root}
@@ -465,11 +531,17 @@ export function FilePreview({
             {markdown && (
               <PreviewEditToggle
                 value={rendered(file, source) ? 'preview' : 'edit'}
-                onChange={(next) =>
-                  next === 'edit'
-                    ? useFilesStore.setState({ markdownSource: true })
-                    : showMarkdownRendered(projectPath, file.path)
-                }
+                onChange={(next) => {
+                  const captured = modeAnchorCaptureRef.current?.() ?? null
+                  setPendingModeAnchor(
+                    captured ? { viewKey: activeViewKey, mode: next, anchor: captured } : null,
+                  )
+                  if (next === 'edit') {
+                    useFilesStore.setState({ markdownSource: true })
+                  } else {
+                    showMarkdownRendered(projectPath, file.path)
+                  }
+                }}
               />
             )}
             {isSvgFile(relPath) && file.content && (
@@ -491,8 +563,14 @@ export function FilePreview({
                 <PaneIcon icon={GitCompareIcon} />
               </PanelButton>
             )}
-            {selected !== null && !file.agent && file.content?.kind === 'text' && (
-              <PanelButton label={t('preview.addNote')} onClick={openSelectionReview}>
+            {headerNote.mounted && (
+              <PanelButton
+                label={
+                  headerNote.unavailable ? t('preview.addNoteSelectHint') : t('preview.addNote')
+                }
+                unavailable={headerNote.unavailable}
+                onClick={openSelectionReview}
+              >
                 <PaneIcon icon={Comment01Icon} />
               </PanelButton>
             )}
@@ -563,6 +641,15 @@ export function FilePreview({
           </>
         }
       >
+        {hasMarkdownToc && (
+          <MarkdownTocTrigger
+            open={tocOpen}
+            count={tocHeadings.length}
+            variant="bar"
+            controlsId={tocPanelId}
+            onToggle={() => setTocOpen(!tocOpen)}
+          />
+        )}
         <PathCopy path={displayPath} />
         {change && <ChangeBadge status={change} />}
       </PaneContext>
@@ -584,6 +671,20 @@ export function FilePreview({
           draftRange={activeDraftPop?.range ?? null}
           onGutterSelect={file.agent ? undefined : openGutterPop}
           onEditorBlur={() => void autoSaveFile(projectPath, file.path)}
+          previewInitialAnchor={previewInitialAnchor}
+          editInitialAnchor={editInitialAnchor}
+          onConsumeModeAnchor={consumeModeAnchor}
+          registerModeAnchorCapture={registerModeAnchorCapture}
+          markdownToc={
+            hasMarkdownToc
+              ? {
+                  headings: tocHeadings,
+                  open: tocOpen,
+                  panelId: tocPanelId,
+                  onOpenChange: setTocOpen,
+                }
+              : undefined
+          }
         />
         {activeCodeToolbar && (
           <PreviewSelectionToolbar
@@ -627,8 +728,6 @@ function displayPathOf(file: OpenFile): string {
     ? `${nameOf(file.root.replace(/\\/g, '/').replace(/\/+$/, ''))}/${relPath}`
     : relPath
 }
-
-const isMarkdown = (path: string) => /\.(md|markdown|mdx)$/i.test(path)
 
 /**
  * The passage selected in the file as it shows: in the editor, by its main selection, or in the
@@ -745,7 +844,7 @@ function useSelectedLines(
 
 /** Markdown shows rendered unless the source was chosen or a reference asks for a line. */
 const rendered = (file: OpenFile, source: boolean) =>
-  isMarkdown(file.relativePath ?? file.path) && !source && file.line === null
+  isMarkdownRendered(file.relativePath ?? file.path, source, file.line)
 
 /** The text with its unsaved edits, when it has any. */
 function editedText(projectPath: string, file: OpenFile): string | null {
@@ -898,6 +997,11 @@ function Body({
   draftRange,
   onGutterSelect,
   onEditorBlur,
+  previewInitialAnchor,
+  editInitialAnchor,
+  onConsumeModeAnchor,
+  registerModeAnchorCapture,
+  markdownToc,
 }: {
   projectPath: string
   panel: string
@@ -908,6 +1012,16 @@ function Body({
   draftRange: [number, number] | null
   onGutterSelect?: (range: [number, number], at: AnchorBox) => void
   onEditorBlur: () => void
+  previewInitialAnchor?: MarkdownModeAnchor | null
+  editInitialAnchor?: MarkdownModeAnchor | null
+  onConsumeModeAnchor?: () => void
+  registerModeAnchorCapture?: (capture: (() => MarkdownModeAnchor | null) | null) => void
+  markdownToc?: {
+    headings: readonly MarkdownHeading[]
+    open: boolean
+    panelId: string
+    onOpenChange: (open: boolean) => void
+  }
 }) {
   const { t } = useTranslation('files')
   const source = useFilesStore((s) => s.markdownSource)
@@ -994,6 +1108,10 @@ function Body({
         panel={panel}
         file={file}
         text={editedText(projectPath, file) ?? content.text}
+        initialAnchor={previewInitialAnchor}
+        onConsumeInitialAnchor={onConsumeModeAnchor}
+        registerAnchorCapture={registerModeAnchorCapture}
+        markdownToc={markdownToc}
       />
     )
   }
@@ -1009,6 +1127,9 @@ function Body({
         draftRange={draftRange}
         onGutterSelect={onGutterSelect}
         onEditorBlur={onEditorBlur}
+        initialAnchor={editInitialAnchor}
+        onConsumeInitialAnchor={onConsumeModeAnchor}
+        registerAnchorCapture={registerModeAnchorCapture}
       />
     </Suspense>
   )
@@ -1115,11 +1236,24 @@ function FileReader({
   panel,
   file,
   text,
+  initialAnchor,
+  onConsumeInitialAnchor,
+  registerAnchorCapture,
+  markdownToc,
 }: {
   projectPath: string
   panel: string
   file: OpenFile
   text: string
+  initialAnchor?: MarkdownModeAnchor | null
+  onConsumeInitialAnchor?: () => void
+  registerAnchorCapture?: (capture: (() => MarkdownModeAnchor | null) | null) => void
+  markdownToc?: {
+    headings: readonly MarkdownHeading[]
+    open: boolean
+    panelId: string
+    onOpenChange: (open: boolean) => void
+  }
 }) {
   const fileRoot = file.root ?? projectPath
   const relPath = file.relativePath ?? file.path
@@ -1129,6 +1263,34 @@ function FileReader({
     [file.agent, fileRoot, relPath],
   )
   const send = usePassageSend(projectPath, panel, file)
+  const handleOpenFileLink = useCallback(
+    (resolved: ResolvedMarkdownFileLink) => {
+      const state = useFilesStore.getState()
+      const projectFiles = state.byProject[fileRoot]
+      const openPaths = new Set(
+        (state.open[projectPath] ?? [])
+          .filter((item) => (item.root ?? projectPath) === fileRoot && !item.agent)
+          .map((item) => item.relativePath ?? item.path),
+      )
+      const target = selectMarkdownFileTarget(resolved, {
+        known: projectFiles?.known,
+        knownFolders: projectFiles?.knownFolders,
+        ignored: projectFiles?.ignored,
+        ignoredFolders: projectFiles?.ignoredFolders,
+        openPaths,
+      })
+      if (target.kind === 'folder') {
+        revealFolder(projectPath, target.path, { fromPanel: true, root: file.root })
+        return
+      }
+      openFile(projectPath, target.path, target.line, {
+        fromPanel: true,
+        root: file.root,
+        preview: false,
+      })
+    },
+    [file.root, fileRoot, projectPath],
+  )
   return (
     <Suspense fallback={<Lines />}>
       <MarkdownReader
@@ -1136,6 +1298,14 @@ function FileReader({
         text={text}
         preview={preview}
         sessionId={send.sessionId}
+        onOpenFile={handleOpenFileLink}
+        initialAnchor={initialAnchor}
+        onConsumeInitialAnchor={onConsumeInitialAnchor}
+        registerAnchorCapture={registerAnchorCapture}
+        tocHeadings={markdownToc?.headings}
+        tocOpen={markdownToc?.open}
+        tocPanelId={markdownToc?.panelId}
+        onTocOpenChange={markdownToc?.onOpenChange}
         {...send.actions}
       />
     </Suspense>

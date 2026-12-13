@@ -97,6 +97,7 @@ import type {
 } from './providers'
 import type { GenUiState } from './genui'
 import type { DecisionAnswerKind } from './decision'
+import type { AgentInboxAnswer, AgentInboxItem, AgentInboxListStatus } from './agent-inbox'
 import type { ArtifactChanges } from './artifact-changes'
 import type { OfficeSummary } from './artifact-office-file'
 import type { ArtifactConsentAsk, ArtifactConsentRow, RuntimeAnswer } from './artifact-capabilities'
@@ -184,9 +185,24 @@ import type {
 import type { HostLoad, HostLoadWatch } from './host-load'
 import type { IdleReleaseState } from './idle-release'
 import type { WorkflowPermissionMode } from './permission-modes'
-import type { ProjectIcon } from './project-icon'
-export type { ProjectIcon, ProjectIconColor, ProjectIconName } from './project-icon'
+import type { ProjectGroup } from './project-groups'
+export {
+  MAX_PROJECT_GROUP_ID,
+  MAX_PROJECT_GROUP_NAME,
+  MAX_PROJECT_GROUPS,
+  type ProjectGroup,
+} from './project-groups'
+import type { DetectedProjectIcon, ProjectIcon } from './project-icon'
+export type {
+  DetectedProjectIcon,
+  ProjectIcon,
+  ProjectIconColor,
+  ProjectIconImageMimeType,
+  ProjectIconName,
+  ProjectIconSourceMimeType,
+} from './project-icon'
 import type { ProjectScript } from './project-scripts'
+import type { ProtocolBridgeStatus } from './protocol-bridge'
 export type { ProjectScript, ProjectScriptIcon } from './project-scripts'
 export type { SessionInterrupted, SessionInterruptedReason } from './thread'
 import type {
@@ -222,9 +238,9 @@ import type {
   MarketVersionFiles,
   MineListing,
   PublishDraft,
-  PublishKind,
   PublishResult,
   PublishVisibility,
+  PublishableKind,
 } from './market-publish'
 import type { PluginNoticeKind } from './plugin-channels'
 import type { ConvertFrom, PluginConverted } from './plugin-convert'
@@ -247,7 +263,13 @@ import type {
   PluginViewParams,
   PluginViewResult,
 } from './plugin-views'
-import type { InstalledKettuPlugin, PluginPlan, PluginResource, PluginSource } from './plugins'
+import type {
+  InstalledKettuPlugin,
+  PluginPlan,
+  PluginResource,
+  PluginSource,
+  PluginTemplateSummary,
+} from './plugins'
 import type { MediaAuthorization, MediaOpenResult } from './media'
 import type {
   McpCallQuery,
@@ -296,6 +318,7 @@ import type {
   RepositorySummary,
   RepositoryVisibility,
   SessionWorktree,
+  StashEntry,
   WorktreeInspection,
 } from './git'
 import type { PortConnectionState } from './port-rpc'
@@ -315,12 +338,17 @@ import type { AgentColor } from './settings'
 import type { CatalogSection } from './settings-catalog'
 import type { SwarmBadgeSummary } from './swarm'
 export type { SwarmBadgeSummary } from './swarm'
-import type { AllowProjectConfigResult, ProjectConfigConsentRow } from './project-config-consent'
+import type {
+  AllowProjectConfigResult,
+  ProjectConfigConsentRow,
+  TrustGeminiFolderResult,
+} from './project-config-consent'
 export type {
   AllowProjectConfigResult,
   ProjectConfigConsentRow,
   ProjectConfigConsentStatus,
   ProjectConfigSkippedView,
+  TrustGeminiFolderResult,
 } from './project-config-consent'
 import type { ProjectMcpOverview } from './project-mcp-view'
 export type {
@@ -337,6 +365,7 @@ import type {
   WorkflowSaveParams,
   WorkflowSaveResult,
   WireWorkflowEntry,
+  AutoModelCandidate,
   WorkflowSettings,
   WorkflowSettingsChange,
   WorkflowSuggestion,
@@ -452,6 +481,15 @@ export type LimitsReason =
   // Signed in with an API key or a cloud project, whose use the provider's console shows.
   | 'console-managed'
 
+/** Structured recovery details paired with a failed plan limits read. */
+export interface LimitsErrorAction {
+  kind: 'verify-account'
+  /** Optional vendor account verification URL (validated https URL). */
+  url?: string
+  /** Optional vendor help URL (validated https URL). */
+  learnMoreUrl?: string
+}
+
 export interface ProviderBalance {
   label: string
   amount: number
@@ -548,6 +586,10 @@ export interface OutlineTitle {
   title: string
 }
 
+/** Default and maximum page sizes for `sessions.listArchived`. */
+export const DEFAULT_ARCHIVED_LIST_LIMIT = 50
+export const MAX_ARCHIVED_LIST_LIMIT = 200
+
 /** The latest message of a session that holds every word of a search. */
 export interface ConversationHit {
   sessionId: string
@@ -558,6 +600,60 @@ export interface ConversationHit {
   snippet: string
   /** How many of the session's messages hold every word; absent from hosts before it was sent. */
   matches?: number
+  /**
+   * Session summary attached for archived hits so clients omitting archived sessions from
+   * startup sync can render titles and open them without an extra round-trip; absent on older hosts.
+   */
+  summary?: SessionSummary
+  /** True when the matched session is archived itself or under an archived parent; absent on older hosts. */
+  archived?: boolean
+}
+
+/** One entry returned by `sessions.listArchived`. */
+export interface ArchivedSessionItem {
+  summary: SessionSummary
+  /** Title of the unarchived parent when this sub-session was archived on its own. */
+  parentTitle: string | null
+  /** Number of non-subagent sub-sessions archived together under this session. */
+  subSessionCount: number
+}
+
+/** Cursor-paginated archived sessions page returned by `sessions.listArchived`. */
+export interface ArchivedSessionsPage {
+  items: ArchivedSessionItem[]
+  /** Opaque cursor for fetching the next page, or null when no further pages exist. */
+  nextCursor: string | null
+  /** Total archived entries matching the active filters across all pages. */
+  total: number
+  /** Total archived entries on this host before filters, for headers and empty states. */
+  totalArchived: number
+  /** Distinct project facet counts matching `query` + `agentId` (ignoring `projectPath`). */
+  projectFacets: Array<{ projectPath: string | null; count: number }>
+  /** Distinct agent facet counts matching `query` + `projectPath` (ignoring `agentId`). */
+  agentFacets: Array<{ agentId: AgentId; count: number }>
+}
+
+/** Lightweight aggregate stats over archived sessions, returned by `sessions.archivedStats`. */
+export interface ArchivedSessionsStats {
+  /** Total listed archived sessions (including archived descendants and subagents). */
+  total: number
+  /** Total top-level archived entries shown in Settings > Archived. */
+  topLevel: number
+  /** Latest `createdAt` across archived user-started non-prepared sessions, or null if none. */
+  lastUserStartedAt: number | null
+  /** Archived non-scratch, non-subagent, non-prepared session counts keyed by owning project path. */
+  byProject: Record<string, number>
+  /** Archived top-level project-listed session counts keyed by owning project path. */
+  byProjectTopLevel: Record<string, number>
+  /** Archived Bot session counts keyed by botId. */
+  byBot: Record<string, { mainChats: number; workSessions: number }>
+}
+
+/** Single-session summary lookup returned by `sessions.summary`. */
+export interface SessionSummaryResult {
+  summary: SessionSummary | null
+  /** Ancestor summaries (and archived descendants when `includeFamily` is true). */
+  related?: SessionSummary[]
 }
 
 /** A message of one session that holds every word of a search in it. */
@@ -646,7 +742,7 @@ export interface InstalledCli {
 }
 
 export type InstalledCliProblem =
-  | { kind: 'unsupported' } // cannot run without a shell
+  | { kind: 'unsupported'; reason?: 'windows-shim' } // cannot run without a shell, or Windows .cmd/.bat shim for a native-exe CLI
   | { kind: 'failed'; reason: string } // its version could not be read
   | { kind: 'too-old'; minimum: string }
 
@@ -768,6 +864,18 @@ export interface AgyIsolationInfo {
   }
 }
 
+/** How Kettu talks to an agent; each protocol has its driver in `src/agent-host/drivers.ts`. */
+export type AgentProtocol =
+  | 'acp'
+  | 'acp-folders'
+  | 'claude-sdk'
+  | 'cline-sdk'
+  | 'codex-app-server'
+  | 'dsh-sdk'
+  | 'opencode-server'
+  | 'pi-rpc'
+  | 'zcode-cli'
+
 export interface AgentStatus {
   id: AgentId
   name: string // the agent's: the harness's own for its default agent
@@ -841,6 +949,8 @@ export interface AgentStatus {
   movedAccounts?: { to: HarnessId; audience: string; refused: boolean }
   limits: PlanLimit[] // subscription windows, see plan limits in the session model
   limitsError?: string // why the last limits read failed, until one succeeds; `limits` stay
+  /** Structured recovery action paired with `limitsError`, such as vendor account verification. */
+  limitsErrorAction?: LimitsErrorAction
   /** Codex's reset credits on a ChatGPT sign-in; absent when none were read or it holds none. */
   resets?: PlanResets
   resetsError?: ResetsError
@@ -852,6 +962,10 @@ export interface AgentStatus {
   installNotice?: string | null // the vendor installer's effects, shown before installation
   progress: string[] // latest npm output or stderr lines while installing or starting
   launchCommand: string // as shown in Settings › Agents, quoted for the platform
+  // The protocol Kettu uses to drive this harness: active while running, or chosen for the
+  // installed version; null when a preferred protocol depends on an unknown version, and absent on
+  // older hosts.
+  protocol?: AgentProtocol | null
   binaryOverride: string | null // the program picked in Settings, if any
   binaryCommand: string | null // the command a binary agent's launch runs; null for the others
   // The harness's program as its page names it, which one picked in Settings replaces; `onPath`
@@ -949,6 +1063,8 @@ export interface PromptCapabilities {
   image: boolean
   audio: boolean
   embeddedContext: boolean
+  /** Accepts embedded binary media resources (`application/pdf`, `video/*`, `audio/*`), e.g. agy 1.5.27+. */
+  embeddedMedia?: boolean
 }
 
 /**
@@ -961,6 +1077,10 @@ export interface AgentOptions {
   levels: Record<string, ConfigOption> // the `thought_level` option each model offered, by model
   /** 已观测到不提供 `thought_level` 的模型值列表，避免回退显示默认模型的思考等级。 */
   noLevels?: string[]
+  /** 每个模型对应的速度档位选项（如 Codex 的 `fast-mode` 开关或 `service-tier` 分段选择），按模型值索引。 */
+  speeds?: Record<string, ConfigOption>
+  /** 已观测到不提供速度档位的模型值列表，避免回退显示默认模型的速度选项。 */
+  noSpeeds?: string[]
   remembered: Record<string, string | boolean> // the user's last values, by option id
   // The agent's own values in each folder, by `pathKey`, as its last `session/new` there gave them.
   defaults?: Record<string, Record<string, string | boolean>>
@@ -1190,7 +1310,7 @@ export interface Project {
   name: string
   /** True when `name` is a user-defined display name rather than the folder basename. */
   customName?: true
-  /** Custom sidebar icon (built-in icon with optional color, or emoji). Absent for the default folder. */
+  /** Custom sidebar icon (built-in icon with optional color, emoji, or cached image). Absent for the default folder. */
   icon?: ProjectIcon
   /**
    * All associated source folders for the project, starting with `path`, when the project has
@@ -1206,6 +1326,8 @@ export interface Project {
   // Its place in the host's order: null until the user moves a project there, absent on hosts
   // that cannot reorder projects. `projects.list` already gives them in this order.
   order?: number | null
+  /** Optional sidebar project group ID on this host (omitted when ungrouped). */
+  groupId?: string
   /** How this project's sessions and tasks are ordered; absent on hosts that lack session sorting. */
   sessionSort?: SessionSortMode
   /** Ordered row IDs (sessions and tasks) kept for `custom` sort (absent until custom-ordered). */
@@ -1225,6 +1347,8 @@ export interface Project {
   suggestedFolders?: SuggestedFolder[]
   /** 项目级自定义一键脚本列表，按用户配置的顺序展示（未配置时省略）。 */
   scripts?: ProjectScript[]
+  /** Project-level override for new sessions' default workspace; omitted when inheriting global. */
+  worktreeDefault?: 'local' | 'worktree'
 }
 
 /** One external folder suggested by a `.code-workspace` file in the project folder. */
@@ -1501,6 +1625,23 @@ export interface SideChatAgent {
   agentId: AgentId
   name: string
 }
+
+/** An image attached to `sessions.sideAsk`: base64 bytes, or a session blob hash for retry/undo. */
+export type SideChatImageInput =
+  | {
+      mimeType: string
+      /** Base64-encoded image bytes without a data URL prefix. */
+      data: string
+      name?: string
+      thumb?: string | null
+    }
+  | {
+      /** SHA-256 hex hash of an image already kept in this session's thread blob store. */
+      blob: string
+      mimeType: string
+      name?: string
+      thumb?: string | null
+    }
 
 /** How `sessions.sideAsk` handled a side question. */
 export interface SideChatAskResult {
@@ -1857,7 +1998,7 @@ export interface HostContract {
       error: string | null
       language: string
     }
-    result: { draft: string | null; agent: string | null }
+    result: { draft: string | null; agent: string | null; fallbackFrom?: string | null }
   }
   // For Marketplace › Installed: Kettu's own server and each agent's own file.
   // Neither starts an agent, and neither reads an agent's configuration file.
@@ -2012,7 +2153,7 @@ export interface HostContract {
   'market.community': {
     params: {
       q?: string
-      kind?: PublishKind
+      kind?: PublishableKind
       category?: string
       publisher?: string
       sort?: MarketDirectorySort
@@ -2029,7 +2170,7 @@ export interface HostContract {
   // Where every item installed from the Kettu Marketplace stands with its listing.
   'market.communityInstalled': { params: { refresh?: boolean }; result: CommunityInstalled }
   // Downloads a workflow listing's current version, checks every file and the workflow, and writes
-  // it into the workflow library; approve=true 时直接一步完成批准。
+  // it into the workflow library; when `approve` is true, approves it in one step.
   'market.addCommunityWorkflow': {
     params: { id: string; approve?: boolean }
     result: WireWorkflowEntry
@@ -2085,11 +2226,15 @@ export interface HostContract {
       ignoreRepositories?: string[]
       // 项目级自定义一键脚本列表；传空数组表示清空全部自定义脚本。
       scripts?: ProjectScript[]
+      // Optional sidebar project group ID on this host; null ungroups the project.
+      groupId?: string | null
     }
     result: Project
   }
   // Looks for the project's repositories again now, instead of waiting for a folder to change.
   'projects.rescan': { params: { path: string }; result: Project }
+  // Scans common logo and favicon paths inside a project folder and returns safe candidates.
+  'projects.detectIcons': { params: { path: string }; result: DetectedProjectIcon[] }
   // Runs an on-demand bounded deep scan (up to 6 levels / 500 directories) inside the project
   // folder and persists newly discovered nested repositories on the project.
   'projects.deepScan': { params: { path: string; scanId?: string }; result: ProjectDeepScanResult }
@@ -2109,8 +2254,19 @@ export interface HostContract {
   'projects.touch': { params: { path: string }; result: void }
   // A null path pins the No project group.
   'projects.pin': { params: { path: string | null; pinned: boolean }; result: void }
-  // Puts a project just before another of the same host, or last with a null `before`.
-  'projects.move': { params: { path: string; before: string | null }; result: void }
+  // Puts a project just before another of the same host, or last with a null `before`,
+  // optionally assigning or clearing its sidebar project group atomically.
+  'projects.move': {
+    params: { path: string; before: string | null; groupId?: string | null }
+    result: void
+  }
+  // Named sidebar project groups on this host, ordered by display position.
+  'projects.groups': { params: void; result: ProjectGroup[] }
+  'projects.createGroup': { params: { name: string }; result: ProjectGroup }
+  'projects.renameGroup': { params: { id: string; name: string }; result: ProjectGroup }
+  // Dissolves a group without deleting or archiving any projects inside it.
+  'projects.deleteGroup': { params: { id: string }; result: void }
+  'projects.reorderGroups': { params: { ids: string[] }; result: ProjectGroup[] }
   // Saves the custom order of pinned projects and No project groups in the sidebar's Pinned group.
   'projects.setPinnedOrder': { params: { order: string[] }; result: void }
   // Updates how a project, No project (`path: null`), or the Pinned group (`pinned: true`)
@@ -2143,11 +2299,34 @@ export interface HostContract {
   // Creates a single new folder named `name` directly inside `parent` on the host. Older hosts
   // lack it, as their info's `mkdir` says.
   'paths.mkdir': { params: { parent: string; name: string }; result: { path: string } }
-  // 省略 `since` 时保持兼容返回全量数组；传入 `since` 时返回增量同步结构（含当前修订号与删除墓碑）。
+  // Returns full array when `since` is omitted or delta sync result when `since` is given.
+  // When `excludeArchived` is true, archived sessions (and archived descendants) are omitted.
   'sessions.list': {
-    params: { projectPath?: string; since?: number }
+    params: { projectPath?: string; since?: number; excludeArchived?: boolean }
     result: SessionSummary[]
     deviceResult: SessionSummary[] | SessionListDelta
+  }
+  // Cursor-paginated archived session listing and filtering for Settings > Archived and Search.
+  'sessions.listArchived': {
+    params: {
+      cursor?: string
+      limit?: number
+      projectPath?: string | null
+      agentId?: AgentId
+      query?: string
+      includeDescendants?: boolean
+    }
+    result: ArchivedSessionsPage
+  }
+  // Lightweight aggregate stats over archived sessions for greeting and confirmation counts.
+  'sessions.archivedStats': {
+    params: void
+    result: ArchivedSessionsStats
+  }
+  // Single-session summary lookup for on-demand hydration of archived sessions.
+  'sessions.summary': {
+    params: { sessionId: string; includeFamily?: boolean }
+    result: SessionSummaryResult
   }
   'sessions.create': {
     // projectPath null: No project, in a new scratch folder.
@@ -2327,6 +2506,11 @@ export interface HostContract {
   'bots.unarchiveRequests': {
     params: { requestIds: string[] }
     result: { requests: BotRequest[] }
+  }
+  /** Permanently deletes ended Bot work records and their linked work sessions. */
+  'bots.deleteRequests': {
+    params: { requestIds: string[] }
+    result: { deletedRequestIds: string[]; deletedSessionIds: string[] }
   }
   'bots.answerChange': {
     params: {
@@ -2576,6 +2760,8 @@ export interface HostContract {
     params: { kind: 'commands' | 'roles' | 'themes' | 'templates' }
     result: { items: PluginResource[] }
   }
+  // Validated artifact templates provided by enabled plugins.
+  'plugins.templates': { params: void; result: { templates: PluginTemplateSummary[] } }
   // Kettu's commands that the plugins that are on and the user's own folder hold, for the slash list.
   'commands.list': { params: void; result: { commands: KettuCommand[] } }
   // Kettu's roles that the plugins that are on and the user's own folder hold, for New session.
@@ -2691,6 +2877,16 @@ export interface HostContract {
     params: { taskId: string; stepId?: string; note?: string }
     result: TaskView
   }
+  // Adjusts a running task's effective Auto candidate pool without modifying global settings.
+  'tasks.setAutoPool': {
+    params: { taskId: string; pool: AutoModelCandidate[] | null }
+    result: TaskView
+  }
+  // Explicitly permits same-model review for a step blocked by a review-separation pool conflict.
+  'tasks.allowSharedReview': {
+    params: { taskId: string; stepId: string }
+    result: TaskView
+  }
   'tasks.cancel': { params: { taskId: string }; result: TaskView }
   // A task that is not running, with its steps' sessions.
   'tasks.delete': { params: { taskId: string }; result: void }
@@ -2708,6 +2904,7 @@ export interface HostContract {
       pinned?: boolean
       archived?: boolean
       unread?: boolean
+      permissionMode?: WorkflowPermissionMode
     }
     result: TaskView
   }
@@ -2833,10 +3030,11 @@ export interface HostContract {
   }
   // The sessions whose messages hold every word of `query`, most recently updated first, each
   // with its latest such message; the sessions a session list shows, at most 100. Empty for a
-  // query of fewer than 2 characters. `indexing` is present while the index is built, and the
-  // hits may then be fewer than there are.
+  // query of fewer than 2 characters. Set `includeArchived` to also search archived sessions and
+  // sessions inside archived projects on demand. `indexing` is present while the index is built,
+  // and the hits may then be fewer than there are.
   'sessions.search': {
-    params: { query: string }
+    params: { query: string; includeArchived?: boolean }
     result: { hits: ConversationHit[]; indexing?: SearchIndexing | null }
   }
   // The messages of one session that hold every word of `query`, oldest first, for finding in the
@@ -2860,7 +3058,12 @@ export interface HostContract {
       text: string
       language: string
     }
-    result: { translation: string; agent: string; model?: string | null }
+    result: {
+      translation: string
+      agent: string
+      model?: string | null
+      fallbackFrom?: string | null
+    }
   }
   'sessions.watch': { params: { sessionId: string }; result: void }
   'sessions.unwatch': { params: { sessionId: string }; result: void }
@@ -2909,14 +3112,19 @@ export interface HostContract {
   // Asks a side question, answered beside the session; the answer arrives in `sideChat` patches.
   // While an answer is running, `mode: 'steer'` attempts live steering into the active turn (Codex)
   // and safely falls back to queuing when steering is unavailable or fails; otherwise it queues.
-  // `agentId` picks the agent that answers for a session whose own agent cannot, and is kept.
+  // `agentId` picks the answering agent (persisted for `none` sessions; routes cross-agent overrides
+  // to the hidden path). Optional `model`, `effort` and `fast` override the session's active config.
   'sessions.sideAsk': {
     params: {
       sessionId: string
       question: string
       quote?: string
       agentId?: AgentId
+      model?: string
+      effort?: string
+      fast?: boolean
       mode?: 'queue' | 'steer'
+      images?: SideChatImageInput[]
     }
     result: SideChatAskResult
   }
@@ -3206,7 +3414,7 @@ export interface HostContract {
   // context in `language` (or the host's UI language when omitted), overriding any previous title.
   'sessions.regenerateTitle': {
     params: { sessionId: string; language?: string }
-    result: { title: string }
+    result: { title: string; agent?: string; fallbackFrom?: string }
   }
   'sessions.close': { params: { sessionId: string }; result: void }
   'sessions.pin': {
@@ -3285,7 +3493,7 @@ export interface HostContract {
   // project's preferred agent from the branch's commits and files.
   'git.pullRequestDraft': {
     params: { projectPath: string; base: string }
-    result: { title: string; body: string }
+    result: { title: string; body: string; agent?: string; fallbackFrom?: string }
   }
   'git.incoming': {
     params: { projectPath: string; from: 'upstream' | 'base' }
@@ -3319,6 +3527,19 @@ export interface HostContract {
   }
   // Puts the files back as HEAD has them; an untracked or added file is removed.
   'git.discardChanges': { params: { projectPath: string; paths: string[] }; result: GitOperation }
+  // Lists stash entries, newest first (`stash@{0}` first).
+  'git.stashes': { params: { projectPath: string }; result: StashEntry[] }
+  // Saves working tree changes onto the stash stack.
+  'git.stashPush': {
+    params: { projectPath: string; message?: string; includeUntracked?: boolean }
+    result: GitOperation
+  }
+  // Applies a stash entry onto the working tree while keeping it on the stack.
+  'git.stashApply': { params: { projectPath: string; ref: string }; result: GitOperation }
+  // Applies a stash entry and removes it from the stack when it applies cleanly.
+  'git.stashPop': { params: { projectPath: string; ref: string }; result: GitOperation }
+  // Permanently removes a stash entry from the stack.
+  'git.stashDrop': { params: { projectPath: string; ref: string }; result: GitOperation }
   'git.pullRequest': { params: { url: string; fresh?: boolean }; result: PullRequest }
   // A github.com issue URL, which may turn out to be a pull request.
   'git.issue': { params: { url: string; fresh?: boolean }; result: IssueLookup }
@@ -3390,6 +3611,8 @@ export interface HostContract {
   // an `@` mention named, relative to the project and checked as `files.read` checks a path.
   // `folderPath`: an existing readable folder on this host, chosen for temporary session-only
   // attachment from a remote or web composer without changing sidebar project settings.
+  // `filePath`: an existing readable file on this host, chosen from a remote or web composer's
+  // host file browser without uploading through the controlling device.
   'attachments.add': {
     params: {
       source:
@@ -3397,6 +3620,7 @@ export interface HostContract {
         | { grantId: string }
         | { projectPath: string; path: string }
         | { folderPath: string }
+        | { filePath: string }
       thumb: string | null
     }
     result: Attachment
@@ -3808,6 +4032,35 @@ export interface HostContract {
     params: { sessionId: string; entryId: string }
     result: { dispatched: boolean }
   }
+  // Non-blocking Agent inbox messages (`post_inbox` and auto turn-end/failure reports).
+  'agentInbox.list': {
+    params: { status?: AgentInboxListStatus; limit?: number }
+    result: { items: AgentInboxItem[] }
+  }
+  'agentInbox.answer': {
+    params: { id: string; answer: AgentInboxAnswer; label?: string }
+    result: { item: AgentInboxItem }
+  }
+  'agentInbox.markRead': {
+    params: { id: string; unread?: boolean }
+    result: { item: AgentInboxItem }
+  }
+  'agentInbox.markAllRead': {
+    params: Record<string, never>
+    result: { count: number }
+  }
+  'agentInbox.later': {
+    params: { id: string; until?: number }
+    result: { item: AgentInboxItem }
+  }
+  'agentInbox.reopen': {
+    params: { id: string }
+    result: { item: AgentInboxItem }
+  }
+  'agentInbox.archive': {
+    params: { id: string }
+    result: { item: AgentInboxItem }
+  }
   // Any window's or device's answer to a new site's card, `entryId`, which goes to the page that
   // asked; the first counts, as for `permissions.respond`.
   'browser.answerOrigin': {
@@ -3853,6 +4106,11 @@ export interface HostContract {
   'sessions.allowProjectConfig': {
     params: { sessionId: string }
     result: AllowProjectConfigResult
+  }
+  // Trust the session's folder in Gemini CLI's trustedFolders.json and optionally retry a mode switch.
+  'sessions.trustGeminiFolder': {
+    params: { sessionId: string; optionId?: string; value?: string | boolean }
+    result: TrustGeminiFolderResult
   }
   // Settings › Project config: inspect, switch to allowed, or reset per-folder authorization decisions.
   'projectConfig.consents': { params: void; result: ProjectConfigConsentRow[] }
@@ -4085,6 +4343,8 @@ export interface HostContract {
     }
     result: AgentProviderImportResult
   }
+  // Installs the protocol converter when it is missing; answers once it is there or failed.
+  'protocolBridge.ensure': { params: void; result: ProtocolBridgeStatus }
   'sessions.setProvider': {
     params: {
       sessionId: string
@@ -4246,6 +4506,7 @@ export const HOST_METHODS = [
   'projects.add',
   'projects.update',
   'projects.rescan',
+  'projects.detectIcons',
   'projects.deepScan',
   'projects.cancelDeepScan',
   'projects.addRepository',
@@ -4255,6 +4516,11 @@ export const HOST_METHODS = [
   'projects.touch',
   'projects.pin',
   'projects.move',
+  'projects.groups',
+  'projects.createGroup',
+  'projects.renameGroup',
+  'projects.deleteGroup',
+  'projects.reorderGroups',
   'projects.setPinnedOrder',
   'projects.setSessionSort',
   'projects.noProject',
@@ -4265,6 +4531,9 @@ export const HOST_METHODS = [
   'paths.drives',
   'paths.mkdir',
   'sessions.list',
+  'sessions.listArchived',
+  'sessions.archivedStats',
+  'sessions.summary',
   'sessions.create',
   'sessions.prepare',
   'sessions.discard',
@@ -4421,6 +4690,7 @@ export const HOST_METHODS = [
   'bots.archiveRequests',
   'bots.cleanupRequests',
   'bots.unarchiveRequests',
+  'bots.deleteRequests',
   'bots.answerChange',
   'bots.dismissIdle',
   'bots.uploadAvatar',
@@ -4476,6 +4746,7 @@ export const HOST_METHODS = [
   'plugins.linkCard',
   'links.preview',
   'plugins.resources',
+  'plugins.templates',
   'commands.list',
   'roles.list',
   'workflows.list',
@@ -4505,6 +4776,8 @@ export const HOST_METHODS = [
   'tasks.extendSendBackLimit',
   'tasks.extendCircuitBreaker',
   'tasks.ignorePlanLimits',
+  'tasks.setAutoPool',
+  'tasks.allowSharedReview',
   'tasks.cancel',
   'tasks.delete',
   'tasks.note',
@@ -4534,6 +4807,11 @@ export const HOST_METHODS = [
   'git.publishBranch',
   'git.commitChanges',
   'git.discardChanges',
+  'git.stashes',
+  'git.stashPush',
+  'git.stashApply',
+  'git.stashPop',
+  'git.stashDrop',
   'git.pullRequest',
   'git.issue',
   'git.stack',
@@ -4663,6 +4941,13 @@ export const HOST_METHODS = [
   'genui.promote',
   'decisions.answer',
   'decisions.undo',
+  'agentInbox.list',
+  'agentInbox.answer',
+  'agentInbox.markRead',
+  'agentInbox.markAllRead',
+  'agentInbox.later',
+  'agentInbox.reopen',
+  'agentInbox.archive',
   'browser.answerOrigin',
   'devices.answerAccess',
   'devices.revokeAccess',
@@ -4674,6 +4959,7 @@ export const HOST_METHODS = [
   'sessions.answerProjectMcp',
   'sessions.answerProjectHooks',
   'sessions.allowProjectConfig',
+  'sessions.trustGeminiFolder',
   'projectConfig.consents',
   'projectConfig.allow',
   'projectConfig.reset',
@@ -4731,6 +5017,7 @@ export const HOST_METHODS = [
   'agentProviders.setDefault',
   'agentProviders.discover',
   'agentProviders.import',
+  'protocolBridge.ensure',
   'sessions.setProvider',
 ] as const satisfies readonly HostMethod[]
 
@@ -4764,8 +5051,14 @@ export type HostEvent =
   | { type: 'ssh.forwards'; forwards: SshPortForward[] }
   // To the port whose `agents.authenticate` runs: the agent's sign-in page, for its device to open.
   | { type: 'agents.signInLink'; agentId: AgentId; url: string }
-  // `noProject` is absent from hosts that cannot pin No project.
-  | { type: 'projects.changed'; projects: Project[]; noProject?: NoProject }
+  // `noProject` is absent from hosts that cannot pin No project; `projectGroups` is absent from
+  // older hosts that do not support named project groups.
+  | {
+      type: 'projects.changed'
+      projects: Project[]
+      noProject?: NoProject
+      projectGroups?: ProjectGroup[]
+    }
   | { type: 'projects.deepScanProgress'; progress: ProjectDeepScanProgress }
   | { type: 'environment.changed'; info: EnvironmentInfo }
   | { type: 'git.changed'; status: GitStatus }
@@ -4846,6 +5139,7 @@ export type HostEvent =
   | { type: 'bot.changed'; bot: BotView } // Bot definition, role, channels or aggregate status changed
   | { type: 'bot.removed'; botId: string }
   | { type: 'bot.request'; request: BotRequest } // Dispatched work or offline pending item updated
+  | { type: 'bot.requestsRemoved'; botId: string; requestIds: string[] }
   | { type: 'bot.memoryProposals'; botId: string; proposals: BotMemoryProposal[] } // Bot memories waiting for the user
   | { type: 'bot.channelsChanged'; channels: BotChannelView[] } // Plugin Bot channel states or config changed
   | { type: 'bot.targetsChanged' } // This computer's target metadata (such as its display name) changed
@@ -4867,6 +5161,15 @@ export type HostEvent =
   | { type: 'browser.tabs'; sessionId: string; tabs: SessionBrowserTab[] }
   | { type: 'providers.changed' }
   | { type: 'agentProviders.changed'; agentId: AgentId }
+  // The protocol converter's download started, moved on, finished or failed.
+  | { type: 'protocolBridge.changed'; status: ProtocolBridgeStatus }
+  // Non-blocking Agent inbox item created/updated, removed, or all marked read.
+  | {
+      type: 'agentInbox.changed'
+      item?: AgentInboxItem
+      removedId?: string
+      allRead?: boolean
+    }
 
 /** 后台任务完整运行日志的分段读取结果（供居中日志弹窗按需向前分页加载与实时跟随）。 */
 export interface TaskLogResult {

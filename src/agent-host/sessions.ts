@@ -34469,7 +34469,13 @@ export class SessionManager {
     limit = 16,
   ): Promise<{
     session: SessionSummary
-    messages: { role: 'user' | 'assistant'; text: string; runId: string; at: number | null }[]
+    messages: {
+      role: 'user' | 'assistant'
+      text: string
+      runId: string
+      at: number | null
+      images?: { mimeType: string; blob?: string; data?: string }[]
+    }[]
     itemCount: number
     turnCount: number
   } | null> {
@@ -34484,7 +34490,13 @@ export class SessionManager {
       const stored = await this.readThread(record)
       if (stored) entries = stored.entries.map((item) => item.entry)
     }
-    const all: { role: 'user' | 'assistant'; text: string; runId: string; at: number | null }[] = []
+    const all: {
+      role: 'user' | 'assistant'
+      text: string
+      runId: string
+      at: number | null
+      images?: { mimeType: string; blob?: string; data?: string }[]
+    }[] = []
     let turnOrd = 0
     for (const entry of entries) {
       if (entry.kind === 'user') {
@@ -34495,12 +34507,33 @@ export class SessionManager {
           .filter((part) => part.length > 0)
           .join('\n')
           .trim()
-        if (text) {
+        const images: { mimeType: string; blob?: string; data?: string }[] = []
+        for (const part of entry.content) {
+          if (part.type !== 'ref') continue
+          if (part.ref.kind === 'image') {
+            if ('blob' in part.ref) {
+              images.push({ mimeType: part.ref.mimeType, blob: part.ref.blob })
+            } else if ('data' in part.ref) {
+              images.push({ mimeType: part.ref.mimeType, data: part.ref.data })
+            }
+          } else if (
+            part.ref.kind === 'attachment' &&
+            part.ref.attachment.type === 'image' &&
+            part.ref.attachment.blob
+          ) {
+            images.push({
+              mimeType: part.ref.attachment.mimeType || 'image/png',
+              blob: part.ref.attachment.blob,
+            })
+          }
+        }
+        if (text || images.length > 0) {
           all.push({
             role: 'user',
             text,
             runId: `${sessionId}:ordinal:${turnOrd}`,
             at: entry.at ?? null,
+            ...(images.length > 0 ? { images } : {}),
           })
         }
         continue
@@ -34564,11 +34597,12 @@ export class SessionManager {
     return { session: summary, runId: `${summary.id}:ordinal:1` }
   }
 
-  /** Sends or queues a follow-up prompt from the local loopback control API. */
+  /** Sends or queues a follow-up prompt (with optional image attachments) from the local loopback control API. */
   async sendLocalMessage(
     sessionId: string,
     text: string,
     now = false,
+    images?: readonly { mimeType: string; data: string }[],
   ): Promise<{
     sessionId: string
     delivered: 'sent' | 'queued' | 'steered' | 'interrupted'
@@ -34577,7 +34611,7 @@ export class SessionManager {
   }> {
     const before = await this.readConversationMessages(sessionId, 1)
     if (!before) throw notFound(t('session.notFound'))
-    const result = await this.sendFromTool(sessionId, text, undefined, now)
+    const result = await this.sendFromTool(sessionId, text, undefined, now, images)
     const after = await this.readConversationMessages(sessionId, 1)
     const afterTurns = after?.turnCount ?? before.turnCount
     let ordinal = afterTurns
@@ -35847,6 +35881,7 @@ export class SessionManager {
     text: string,
     from: FromSession | undefined,
     now: boolean,
+    images?: readonly { mimeType: string; data: string }[],
   ): Promise<ToolDelivery> {
     const targetRecord = this.recordOf(sessionId)
     if (this.isProjectArchived(targetRecord)) {
@@ -35855,7 +35890,16 @@ export class SessionManager {
     if (targetRecord.worktree?.removed === 'branch') {
       throw new HostError('restricted', t('session.worktreeGone'), { worktreeGone: true })
     }
-    const content: UserContent[] = [{ type: 'text', text }]
+    const content: UserContent[] = [
+      ...(images ?? []).map(
+        (img): UserContent => ({
+          type: 'ref',
+          ref: { kind: 'image', mimeType: img.mimeType, data: img.data },
+        }),
+      ),
+      ...(text ? [{ type: 'text' as const, text }] : []),
+    ]
+    if (content.length === 0) content.push({ type: 'text', text: '' })
     await this.unarchive(sessionId)
     const live = await this.revive(sessionId)
     if (live.record.worktree?.removed === 'branch') {

@@ -312,4 +312,73 @@ describe('LocalApiService', () => {
     expect(eventText).toContain('"status":"running"')
     ac.abort()
   })
+
+  it('supports image attachments on send and creating Bot sibling chats', async () => {
+    const createBotChat = vi.fn(async ({ botId, title }: { botId: string; title?: string }) => ({
+      botId,
+      chatId: 'chat-new-1',
+      sessionId: 'sess-chat-1',
+      title: title || 'New sub-chat',
+    }))
+    const { service, deps, baseUrl } = await setup({ createBotChat })
+    const headers = {
+      Authorization: `Bearer ${service.token}`,
+      'Content-Type': 'application/json',
+    }
+    const samplePngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')
+
+    const healthRes = await fetch(`${baseUrl}/health`, { headers })
+    const health = (await healthRes.json()) as { capabilities: string[] }
+    expect(health.capabilities).toEqual(['images', 'bot-chats'])
+
+    // Image-only send (empty prompt allowed when images provided)
+    const imgSend = await fetch(`${baseUrl}/sessions/sess-1/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt: '',
+        images: [{ mimeType: 'image/png', data: `data:image/png;base64,${samplePngB64}`, name: 'shot.png' }],
+      }),
+    })
+    expect(imgSend.status).toBe(200)
+    expect(deps.sendSession).toHaveBeenCalledWith('sess-1', '', false, [
+      { mimeType: 'image/png', data: samplePngB64, name: 'shot.png' },
+    ])
+
+    // Rejects unsupported mimeType
+    const badMime = await fetch(`${baseUrl}/sessions/sess-1/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt: 'hi',
+        images: [{ mimeType: 'application/pdf', data: samplePngB64 }],
+      }),
+    })
+    expect(badMime.status).toBe(400)
+
+    // Create Bot sibling chat with title + prompt + image
+    const chatRes = await fetch(`${baseUrl}/bots/@bear/chats`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Ambient Light Debug',
+        prompt: 'Check screenshot',
+        images: [{ mimeType: 'image/png', data: samplePngB64 }],
+      }),
+    })
+    expect(chatRes.status).toBe(200)
+    const chatBody = (await chatRes.json()) as { ok: boolean; chatId: string; sessionId: string; handle: string }
+    expect(chatBody).toMatchObject({
+      ok: true,
+      chatId: 'chat-new-1',
+      sessionId: 'sess-chat-1',
+      handle: 'bear',
+    })
+    expect(createBotChat).toHaveBeenCalledWith({
+      botId: 'bot-1',
+      title: 'Ambient Light Debug',
+      prompt: 'Check screenshot',
+      images: [{ mimeType: 'image/png', data: samplePngB64 }],
+    })
+  })
 })

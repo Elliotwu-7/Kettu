@@ -4245,11 +4245,51 @@ export class AgentHost {
       readSession: (sessionId, messages) =>
         this.sessions.readConversationMessages(sessionId, messages),
       startSession: (params) => this.sessions.startLocalSession(params),
-      sendSession: (sessionId, prompt, now) =>
-        this.sessions.sendLocalMessage(sessionId, prompt, now),
+      sendSession: (sessionId, prompt, now, images) =>
+        this.sessions.sendLocalMessage(sessionId, prompt, now, images),
       cancelSession: (sessionId) => this.sessions.cancel(sessionId),
       archiveSession: (sessionId) => this.sessions.archive(sessionId),
       listBots: async () => (await this.bots.list()).bots,
+      createBotChat: async ({ botId, title, prompt, images }) => {
+        const { chatId, bot } = await this.bots.newChat(botId)
+        const cleanTitle = title?.trim()
+        if (cleanTitle) {
+          await this.bots.renameChat(botId, chatId, cleanTitle).catch(() => undefined)
+        }
+        const cleanPrompt = prompt?.trim() ?? ''
+        const hasImages = Boolean(images && images.length > 0)
+        if (cleanPrompt || hasImages) {
+          const content: UserContent[] = [
+            ...(images ?? []).map(
+              (img): UserContent => ({
+                type: 'ref',
+                ref: { kind: 'image', mimeType: img.mimeType, data: img.data },
+              }),
+            ),
+            ...(cleanPrompt ? [{ type: 'text' as const, text: cleanPrompt }] : []),
+          ]
+          const sent = await this.bots.sendChat({
+            botId,
+            chatId,
+            text: cleanPrompt,
+            content,
+          })
+          const createdChat = sent.bot.chats?.find((c) => c.id === chatId)
+          return {
+            botId,
+            chatId,
+            sessionId: sent.sessionId,
+            title: createdChat?.title || cleanTitle || '',
+          }
+        }
+        const createdChat = bot.chats?.find((c) => c.id === chatId)
+        return {
+          botId,
+          chatId,
+          sessionId: createdChat?.sessionId ?? null,
+          title: createdChat?.title || cleanTitle || '',
+        }
+      },
       log,
     })
     this.hub = new PortHub({

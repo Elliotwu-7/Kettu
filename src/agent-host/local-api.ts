@@ -24,16 +24,39 @@ import type { LogFn } from './storage'
 
 export const LOCAL_API_FILE = 'local-api.json'
 export const LOCAL_API_CONFIG_FILE = 'local-api-config.json'
-const MAX_BODY_BYTES = 2 * 1024 * 1024
+const MAX_BODY_BYTES = 24 * 1024 * 1024
+const MAX_LOCAL_IMAGES = 6
+const MAX_LOCAL_IMAGE_BYTES = 8 * 1024 * 1024
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const MAX_SSE_CLIENTS = 16
 const SSE_KEEPALIVE_MS = 25_000
 const MAX_OWNED_SESSIONS = 500
+
+export interface LocalImageInput {
+  mimeType: string
+  data: string
+  name?: string
+}
+
+export interface LocalMessageImage {
+  mimeType: string
+  blob?: string
+  data?: string
+}
 
 export interface LocalMessageItem {
   role: 'user' | 'assistant'
   text: string
   runId: string
   at: number | null
+  images?: LocalMessageImage[]
+}
+
+export interface LocalBotChatResult {
+  botId: string
+  chatId: string
+  sessionId: string | null
+  title: string
 }
 
 export interface LocalSessionDetail {
@@ -72,10 +95,21 @@ export interface LocalApiDeps {
     title?: string
     prompt: string
   }) => Promise<LocalStartResult>
-  sendSession: (sessionId: string, prompt: string, now?: boolean) => Promise<LocalSendResult>
+  sendSession: (
+    sessionId: string,
+    prompt: string,
+    now?: boolean,
+    images?: readonly LocalImageInput[],
+  ) => Promise<LocalSendResult>
   cancelSession?: (sessionId: string) => Promise<void>
   archiveSession?: (sessionId: string) => Promise<void>
   listBots: () => Promise<BotView[]> | BotView[]
+  createBotChat?: (params: {
+    botId: string
+    title?: string
+    prompt?: string
+    images?: readonly LocalImageInput[]
+  }) => Promise<LocalBotChatResult>
   log: LogFn
 }
 
@@ -128,6 +162,39 @@ function optionalString(value: unknown): string | undefined {
   }
   const trimmed = value.trim()
   return trimmed === '' ? undefined : trimmed
+}
+
+function parseLocalImages(raw: unknown): LocalImageInput[] {
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw)) {
+    throw new HostError('invalid_params', 'images must be an array')
+  }
+  if (raw.length > MAX_LOCAL_IMAGES) {
+    throw new HostError('invalid_params', `images must have at most ${MAX_LOCAL_IMAGES} items`)
+  }
+  const out: LocalImageInput[] = []
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new HostError('invalid_params', 'each image must be an object')
+    }
+    const obj = item as Record<string, unknown>
+    const rawMime = typeof obj.mimeType === 'string' ? obj.mimeType.trim().toLowerCase() : ''
+    const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime
+    if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+      throw new HostError('invalid_params', `unsupported image mimeType: ${rawMime || 'empty'}`)
+    }
+    if (typeof obj.data !== 'string' || obj.data.trim() === '') {
+      throw new HostError('invalid_params', 'image data must be a non-empty base64 string')
+    }
+    const cleaned = obj.data.trim().replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')
+    const approxBytes = Math.floor((cleaned.length * 3) / 4)
+    if (approxBytes === 0 || approxBytes > MAX_LOCAL_IMAGE_BYTES) {
+      throw new HostError('invalid_params', 'image exceeds maximum allowed size (8 MiB)')
+    }
+    const name = optionalString(obj.name)
+    out.push({ mimeType, data: cleaned, ...(name ? { name } : {}) })
+  }
+  return out
 }
 
 function statusOfError(error: unknown): number {
@@ -477,7 +544,15 @@ export class LocalApiService {
     if (this.config.allowSendToUserSessions) return
     if (this.ownedSessions.has(sessionId)) return
     const bots = await this.deps.listBots()
-    if (bots.some((b) => b.mainSessionId === sessionId)) return
+    if (
+      bots.some(
+        (b) =>
+          b.mainSessionId === sessionId ||
+          (Array.isArray(b.chats) && b.chats.some((c) => c.sessionId === sessionId)),
+      )
+    ) {
+      return
+    }
     throw new HostError(
       'restricted',
       'Sending to user-created sessions is disabled in Local Control API settings',
@@ -526,6 +601,10 @@ export class LocalApiService {
           ok: true,
           pid: process.pid,
           version: this.deps.appVersion,
+          capabilities: [
+            'images',
+            ...(this.deps.createBotChat ? ['bot-chats'] : []),
+          ],
           defaultAgent: this.deps.defaultAgent(),
           maxMode: this.config.maxMode,
           allowSendToUserSessions: this.config.allowSendToUserSessions,
@@ -579,6 +658,39 @@ export class LocalApiService {
         return
       }
 
+      const botChatsMatch = /^\/bots\/([^/]+)\/chats$/.exec(pathname)
+      if (method === 'POST' && botChatsMatch) {
+        if (!this.deps.createBotChat) {
+          sendJson(res, 501, { ok: false, error: 'bot_chats_unsupported' })
+          return
+        }
+        const targetRef = decodeURIComponent(botChatsMatch[1]!)
+          .trim()
+          .replace(/^@/, '')
+          .toLowerCase()
+        const body = await readJsonBody(req)
+        const title = optionalString(body.title)
+        const prompt = optionalString(body.prompt)
+        const images = parseLocalImages(body.images)
+        const bots = await this.deps.listBots()
+        const bot = bots.find(
+          (b) => b.id.toLowerCase() === targetRef || b.handle.toLowerCase() === targetRef,
+        )
+        if (!bot) {
+          sendJson(res, 404, { ok: false, error: 'bot_not_found' })
+          return
+        }
+        const created = await this.deps.createBotChat({
+          botId: bot.id,
+          ...(title ? { title } : {}),
+          ...(prompt ? { prompt } : {}),
+          ...(images.length > 0 ? { images } : {}),
+        })
+        if (created.sessionId) this.rememberOwnedSession(created.sessionId)
+        sendJson(res, 200, { ok: true, handle: bot.handle, ...created })
+        return
+      }
+
       const botSendMatch = /^\/bots\/([^/]+)\/send$/.exec(pathname)
       if (method === 'POST' && botSendMatch) {
         const targetRef = decodeURIComponent(botSendMatch[1]!)
@@ -586,7 +698,8 @@ export class LocalApiService {
           .replace(/^@/, '')
           .toLowerCase()
         const body = await readJsonBody(req)
-        const prompt = nonEmptyString(body.prompt, 'prompt')
+        const images = parseLocalImages(body.images)
+        const prompt = images.length > 0 ? (optionalString(body.prompt) ?? '') : nonEmptyString(body.prompt, 'prompt')
         const now = body.now === true
         const bots = await this.deps.listBots()
         const bot = bots.find(
@@ -596,7 +709,12 @@ export class LocalApiService {
           sendJson(res, 404, { ok: false, error: 'bot_not_found' })
           return
         }
-        const sent = await this.deps.sendSession(bot.mainSessionId, prompt, now)
+        const sent = await this.deps.sendSession(
+          bot.mainSessionId,
+          prompt,
+          now,
+          images.length > 0 ? images : undefined,
+        )
         sendJson(res, 200, { ok: true, botId: bot.id, handle: bot.handle, ...sent })
         return
       }
@@ -649,9 +767,15 @@ export class LocalApiService {
         const sessionId = decodeURIComponent(sendMatch[1]!)
         await this.assertCanSendToSession(sessionId)
         const body = await readJsonBody(req)
-        const prompt = nonEmptyString(body.prompt, 'prompt')
+        const images = parseLocalImages(body.images)
+        const prompt = images.length > 0 ? (optionalString(body.prompt) ?? '') : nonEmptyString(body.prompt, 'prompt')
         const now = body.now === true
-        const sent = await this.deps.sendSession(sessionId, prompt, now)
+        const sent = await this.deps.sendSession(
+          sessionId,
+          prompt,
+          now,
+          images.length > 0 ? images : undefined,
+        )
         sendJson(res, 200, { ok: true, ...sent })
         return
       }

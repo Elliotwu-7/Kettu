@@ -9,7 +9,7 @@ import type { AdminAnswer, HostToMain } from '@shared/host-control'
 import type { RunningWork } from '@shared/ipc'
 import type { Platform } from '@shared/platform'
 import type { MarketKeyState } from '@shared/marketplace'
-import type { PortErrorCode } from '@shared/port-rpc'
+import { PortRequestError, type PortErrorCode } from '@shared/port-rpc'
 import type { DeviceActivity } from '@shared/remote/activity'
 import {
   DEVICE_ID,
@@ -26,6 +26,7 @@ import {
   type ReverseHost,
 } from '@shared/remote/discovery'
 import {
+  assertRemoteSettingsPatchAllowed,
   hostSettingsPart,
   isHostAdminMethod,
   readOnlyHostKeys,
@@ -92,6 +93,7 @@ import type {
   SshCredentialUpsertInput,
   SshImportCandidate,
   SshServerUpsertInput,
+  SshTrustHostKeyEntry,
   SshVaultSnapshot,
 } from '@shared/ssh-vault'
 import {
@@ -118,9 +120,22 @@ import { createLogger } from './log'
 import { MarketKeysError } from './market-keys'
 import type { SettingsStore } from './settings'
 import { assertSafeScratchRootOnDisk, SettingsError } from './settings-schema'
-import { parseOwnRelayInput } from './own-relay'
-import type { OwnRelayCheck, OwnRelayInput } from '@shared/remote/own-relay'
+import {
+  parseAddOwnRelayInput,
+  parseOwnRelayInput,
+  parseRelayModeInput,
+  parseRelayOrderInput,
+  parseUpdateOwnRelayInput,
+} from './own-relay'
+import type {
+  AddOwnRelayInput,
+  OwnRelayCheck,
+  OwnRelayInput,
+  UpdateOwnRelayInput,
+} from '@shared/remote/own-relay'
+import { isOwnRelayId, type RelayRoutingMode } from '@shared/remote/relay'
 import type { SshAuditLog } from './ssh-audit'
+import { inspectLocalSshKeyFile } from './ssh-key-file'
 import type { SshVault } from './ssh-vault'
 import {
   checkThemeText,
@@ -230,6 +245,16 @@ export interface AdminRemote {
   measureRelays(): Promise<void>
   /** Checks the owner's own relay and switches to it once it passed; the key is never answered. */
   useOwnRelay(input: OwnRelayInput): Promise<OwnRelayCheck>
+  /** Adds a new verified self-hosted relay entry under its own ID. */
+  addOwnRelay?(input: AddOwnRelayInput): Promise<OwnRelayCheck>
+  /** Updates an existing self-hosted relay entry by ID. */
+  updateOwnRelay?(input: UpdateOwnRelayInput): Promise<OwnRelayCheck>
+  /** Removes a saved self-hosted relay entry and purges its key. */
+  removeOwnRelay?(id: string): Promise<void>
+  /** Updates the host relay slot priority order. */
+  reorderRelays?(order: string[]): Promise<void>
+  /** Updates the host relay routing mode (`'priority'` or `'auto'`). */
+  setRelayMode?(mode: RelayRoutingMode): Promise<void>
 }
 
 /** Publishing artifacts, whose methods check their own arguments. */
@@ -345,6 +370,8 @@ export interface HostAdminDeps {
   runningWork?: () => Promise<RunningWork>
   /** Read-only computer use status of this host; null where unavailable, as under the daemon. */
   computerStatus?: (() => Promise<ComputerUseStatus>) | null
+  /** Whether this host supports Remote Desktop (false on headless daemons). Defaults to true when omitted. */
+  remoteDesktopSupported?: boolean
   /** Host diagnostics actions and live status; null where unavailable. */
   diagnostics?: AdminDiagnostics | null
   /** Lossless local storage scan and safe cleanup; null where unavailable. */
@@ -445,6 +472,9 @@ export class HostAdmin {
       return { result: await this.run(deviceId, method, params) }
     } catch (error) {
       if (error instanceof AdminError) {
+        return { error: { code: error.code, message: error.message } }
+      }
+      if (error instanceof PortRequestError) {
         return { error: { code: error.code, message: error.message } }
       }
       if (error instanceof SettingsError) {
@@ -622,6 +652,7 @@ export class HostAdmin {
     if (!this.deps.allowWebRemoteAdmin) part.remote.webRemoteAdmin = false
     if (this.deps.cloudAlwaysOn) part.cloud = { enabled: true }
     if (!this.deps.computerStatus) delete part.computerUse
+    if (this.deps.remoteDesktopSupported === false) delete part.remoteDesktop
     return part
   }
 
@@ -730,10 +761,17 @@ export class HostAdmin {
         if (this.deps.remoteAlwaysOn && (record as SettingsPatch).remote?.enabled === false) {
           throw invalid(t('hostAdmin.remoteAlwaysOn'))
         }
-        // 无头 daemon 没有桌面环境与 computerStatus，不允许远程写入 computerUse 设置
+        // Headless daemons have no desktop session and do not accept remote computerUse writes.
         if (!this.deps.computerStatus && (record as SettingsPatch).computerUse !== undefined) {
           throw invalid('Computer use is not supported on this host')
         }
+        if (
+          this.deps.remoteDesktopSupported === false &&
+          (record as SettingsPatch).remoteDesktop !== undefined
+        ) {
+          throw invalid('Remote desktop is not supported on this host')
+        }
+        assertRemoteSettingsPatchAllowed(settings.get(), record)
         const generalPatch = record.general
         if (
           typeof generalPatch === 'object' &&
@@ -906,6 +944,68 @@ export class HostAdmin {
           throw invalid('Own relay input must specify a relay URL and optional key or pin')
         }
         return remote.useOwnRelay(input)
+      }
+      case 'remote.addOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.addOwnRelay) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const input = parseAddOwnRelayInput(params)
+        if (!input) {
+          throw invalid('Add own relay input must specify a relay URL and valid key/pin/name')
+        }
+        return remote.addOwnRelay(input)
+      }
+      case 'remote.updateOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.updateOwnRelay) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const input = parseUpdateOwnRelayInput(params)
+        if (!input) {
+          throw invalid('Update own relay input must specify a valid own relay id and fields')
+        }
+        return remote.updateOwnRelay(input)
+      }
+      case 'remote.removeOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.removeOwnRelay) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const id = fields(params).id
+        if (!isOwnRelayId(id)) throw invalid('"id" must be a valid own relay identifier')
+        await remote.removeOwnRelay(id)
+        return null
+      }
+      case 'remote.reorderRelays': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.reorderRelays) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const order = parseRelayOrderInput(fields(params).order)
+        if (!order) throw invalid('"order" must be an array of relay slot identifiers')
+        await remote.reorderRelays(order)
+        return null
+      }
+      case 'remote.setRelayMode': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.setRelayMode) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const mode = parseRelayModeInput(fields(params).mode)
+        if (!mode) throw invalid('"mode" must be "priority" or "auto"')
+        await remote.setRelayMode(mode)
+        return null
       }
       case 'host.info':
         return this.deps.info()
@@ -1455,20 +1555,22 @@ export class HostAdmin {
         const { entries } = fields(params)
         if (
           !Array.isArray(entries) ||
-          !entries.every(
-            (e) =>
-              typeof e === 'object' &&
-              e !== null &&
-              typeof (e as Record<string, unknown>).serverId === 'string' &&
-              typeof (e as Record<string, unknown>).algorithm === 'string' &&
-              typeof (e as Record<string, unknown>).fingerprint === 'string',
-          )
+          !entries.every((e) => {
+            if (typeof e !== 'object' || e === null) return false
+            const rec = e as Record<string, unknown>
+            return (
+              typeof rec.serverId === 'string' &&
+              typeof rec.algorithm === 'string' &&
+              typeof rec.fingerprint === 'string' &&
+              (rec.publicKeyBase64 === undefined || typeof rec.publicKeyBase64 === 'string') &&
+              (rec.hostPattern === undefined || typeof rec.hostPattern === 'string') &&
+              (rec.replace === undefined || typeof rec.replace === 'boolean')
+            )
+          })
         ) {
           throw invalid('entries must be a list of host key records')
         }
-        return this.deps.sshVault.trustHostKeys(
-          entries as { serverId: string; algorithm: string; fingerprint: string }[],
-        )
+        return this.deps.sshVault.trustHostKeys(entries as SshTrustHostKeyEntry[])
       }
       case 'sshVault.upsertCredential': {
         if (!this.deps.sshVault) throw new AdminError('unavailable', 'Managed SSH is unavailable')
@@ -1514,6 +1616,12 @@ export class HostAdmin {
       case 'sshVault.exportAudit': {
         if (!this.deps.sshAudit) throw new AdminError('unavailable', 'Managed SSH is unavailable')
         return this.deps.sshAudit.exportJsonl()
+      }
+      case 'sshVault.inspectKeyFile': {
+        if (!this.deps.sshVault) throw new AdminError('unavailable', 'Managed SSH is unavailable')
+        const { filePath } = fields(params)
+        if (typeof filePath !== 'string') throw invalid('filePath must be a string')
+        return inspectLocalSshKeyFile(filePath)
       }
       case 'avatars.load': {
         const { url } = fields(params)

@@ -7,14 +7,16 @@ import {
   ArrowDown01Icon,
   Cancel01Icon,
   CancelCircleIcon,
+  CodeFolderIcon,
   ComputerIcon,
   Folder01Icon,
   FolderAddIcon,
   Tick02Icon,
   TickDouble02Icon,
 } from '@hugeicons/core-free-icons'
-import { Trans, useTranslation } from 'react-i18next'
-import { grantLevelRank } from '@shared/bot-grants'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
+import { botTargetAccessMigrationLevel, grantLevelRank } from '@shared/bot-grants'
 import {
   BOT_GRANT_LEVELS,
   normalizeBotProjectPath,
@@ -140,6 +142,14 @@ function BotTargetAccessCard({
 
   const busy = answering !== null || away
   const registerOnly = entry.registerProjectOnly === true
+  const existingFolderLevel = entry.existingFolderGrantLevel
+  const isFolderMigration =
+    !fleet &&
+    !registerOnly &&
+    !entry.requestedFolder &&
+    requested !== null &&
+    existingFolderLevel !== undefined
+  const migration = botTargetAccessMigrationLevel(level, existingFolderLevel)
   const canPromoteProject =
     entry.requestedFolder === true && entry.hostId === null && requested !== null
 
@@ -194,19 +204,24 @@ function BotTargetAccessCard({
       ? `${requested.name} · ${hostName}`
       : hostName
   const levelWord = t(`bots:grants.levels.${level}`)
+  const effectiveLevelWord = t(
+    `bots:grants.levels.${isFolderMigration ? migration.targetLevel : level}`,
+  )
   const action = fleet
     ? t('bots:targetAccess.wantsFleet')
     : registerOnly
       ? t('bots:targetAccess.wantsRegisterProject')
-      : !requested
-      ? t('bots:targetAccess.wantsHost')
-      : entry.requestedFolder
-        ? askedLevel === 'read'
-          ? t('bots:targetAccess.wantsReadFolder')
-          : t('bots:targetAccess.wantsWriteFolder')
-        : askedLevel === 'read'
-          ? t('bots:targetAccess.wantsRead')
-          : t('bots:targetAccess.wantsWrite')
+      : isFolderMigration
+        ? t('bots:targetAccess.wantsMigrateProject')
+        : !requested
+          ? t('bots:targetAccess.wantsHost')
+          : entry.requestedFolder
+            ? askedLevel === 'read'
+              ? t('bots:targetAccess.wantsReadFolder')
+              : t('bots:targetAccess.wantsWriteFolder')
+            : askedLevel === 'read'
+              ? t('bots:targetAccess.wantsRead')
+              : t('bots:targetAccess.wantsWrite')
 
   return (
     <div ref={card} data-entry-id={entry.id} className={cn('min-w-0', className)}>
@@ -220,10 +235,18 @@ function BotTargetAccessCard({
             ) : undefined,
           }}
           action={action}
-          target={levels.length > 1 ? place : `${place} · ${levelWord}`}
+          target={levels.length > 1 ? place : `${place} · ${effectiveLevelWord}`}
           toolIcon={
             <Icon
-              icon={registerOnly ? FolderAddIcon : requested ? Folder01Icon : ComputerIcon}
+              icon={
+                registerOnly
+                  ? FolderAddIcon
+                  : requested
+                    ? entry.requestedFolder
+                      ? Folder01Icon
+                      : CodeFolderIcon
+                    : ComputerIcon
+              }
               size={12}
             />
           }
@@ -241,12 +264,26 @@ function BotTargetAccessCard({
               void submit('allow_permanent', true)
               return
             }
+            if (isFolderMigration) {
+              void submit('allow_permanent')
+              return
+            }
             void submit('allow_once')
           }}
           revocable={false}
           disabled={busy}
           trailingActions={
-            registerOnly ? undefined : (
+            registerOnly ? undefined : isFolderMigration ? (
+              <button
+                type="button"
+                className="ui-prc__btn ks-permission__always"
+                disabled={busy}
+                onClick={() => void submit('allow_once')}
+              >
+                <Icon icon={Tick02Icon} size={14} />
+                {t('bots:targetAccess.allowOnce')}
+              </button>
+            ) : (
               <>
                 <button
                   type="button"
@@ -289,6 +326,11 @@ function BotTargetAccessCard({
                   <Icon icon={FolderAddIcon} size={14} />
                   {t('bots:targetAccess.addAsProjectAndAllow')}
                 </>
+              ) : isFolderMigration ? (
+                <>
+                  <Icon icon={TickDouble02Icon} size={14} />
+                  {t('bots:targetAccess.migrateToProject')}
+                </>
               ) : (
                 <>
                   <Icon icon={Tick02Icon} size={14} />
@@ -303,8 +345,20 @@ function BotTargetAccessCard({
             ),
           }}
         >
-          {(levels.length > 1 || !requested || fleet !== null) && (
+          {(levels.length > 1 || !requested || fleet !== null || isFolderMigration) && (
             <div className="ks-bot-access__body">
+              {isFolderMigration && existingFolderLevel && (
+                <p className="ks-bot-access__note">
+                  {migration.raisesLevel
+                    ? t('bots:targetAccess.migrateFolderUpgradeNote', {
+                        existingLevel: t(`bots:grants.levels.${existingFolderLevel}`),
+                        targetLevel: effectiveLevelWord,
+                      })
+                    : t('bots:targetAccess.migrateFolderSameLevelNote', {
+                        existingLevel: t(`bots:grants.levels.${existingFolderLevel}`),
+                      })}
+                </p>
+              )}
               {fleet && (
                 <div className="ks-bot-access__picks">
                   {fleet.candidates.map((node) => {
@@ -439,7 +493,12 @@ function BotTargetAccessLine({ entry, className }: { entry: Entry; className?: s
               )
             })
             .join(', ')
-    const level = t(`grants.levels.${outcome.level ?? entry.level ?? 'read'}`)
+    const rawLevel = outcome.level ?? entry.level ?? 'read'
+    const displayLevel =
+      outcome.decision === 'allow_permanent' && entry.existingFolderGrantLevel
+        ? botTargetAccessMigrationLevel(rawLevel, entry.existingFolderGrantLevel).targetLevel
+        : rawLevel
+    const level = t(`grants.levels.${displayLevel}`)
     return (
       <div
         data-entry-id={entry.id}
@@ -454,7 +513,9 @@ function BotTargetAccessLine({ entry, className }: { entry: Entry; className?: s
               outcome.decision === 'allow_permanent'
                 ? outcome.promotedProject
                   ? 'targetAccess.promotedLine'
-                  : 'targetAccess.addedLine'
+                  : entry.existingFolderGrantLevel
+                    ? 'targetAccess.migratedLine'
+                    : 'targetAccess.addedLine'
                 : 'targetAccess.onceLine'
             }
             values={{ name: names, level }}

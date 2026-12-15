@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties
 import { ArrowDown01Icon, Copy01Icon, GitBranchIcon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
+import { computeProjectCardRowLayout } from '@shared/board'
 import { Button } from '@renderer/components/ui/button'
 import { openGitPane } from '@renderer/features/git/pane/open-pane'
 import { contextSummary, shownUsage } from '@renderer/features/session/composer/context-bar'
@@ -34,6 +35,23 @@ function shortenDisplayPath(raw: string): string {
   return raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~')
 }
 
+/** Computes a pill's natural width from its unclipped text width so wrap checks never latch on container width. */
+function measurePillWidth(pill: HTMLElement, textEl: HTMLElement): number {
+  const style = getComputedStyle(pill)
+  const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+  const gapX = parseFloat(style.columnGap) || 0
+  const textWidth = Math.max(textEl.getBoundingClientRect().width, textEl.scrollWidth)
+  let extrasWidth = 0
+  let childCount = 0
+  for (const child of pill.children) {
+    childCount += 1
+    if (child !== textEl) {
+      extrasWidth += child.getBoundingClientRect().width
+    }
+  }
+  return Math.ceil(padX + extrasWidth + textWidth + Math.max(0, childCount - 1) * gapX)
+}
+
 /**
  * Expandable project location and context card pinned at the top of the Board pane:
  * - Row 1: project mark, name, host/workspace scope, active git branch, context meter, chevron
@@ -63,6 +81,10 @@ export function ProjectCard({
   const nameRef = useRef<HTMLSpanElement>(null)
   const nameTrackRef = useRef<HTMLSpanElement>(null)
   const tagsRef = useRef<HTMLSpanElement>(null)
+  const scopeRef = useRef<HTMLSpanElement>(null)
+  const scopeTextRef = useRef<HTMLSpanElement>(null)
+  const branchRef = useRef<HTMLSpanElement>(null)
+  const branchTextRef = useRef<HTMLSpanElement>(null)
   const endRef = useRef<HTMLSpanElement>(null)
 
   useEffect(() => {
@@ -167,23 +189,35 @@ export function ProjectCard({
     const name = nameRef.current
     const nameTrack = nameTrackRef.current
     const tags = tagsRef.current
+    const scope = scopeRef.current
+    const scopeTextEl = scopeTextRef.current
     const end = endRef.current
-    if (!row1 || !mark || !name || !nameTrack || !tags || !end) return
+    if (!row1 || !mark || !name || !nameTrack || !tags || !scope || !scopeTextEl || !end) return
 
     const measure = (): void => {
-      const rowWidth = row1.clientWidth
+      const rowWidth = Math.floor(row1.getBoundingClientRect().width)
       if (rowWidth <= 0) return
-      const markWidth = mark.offsetWidth
-      const endWidth = end.offsetWidth
-      const nameNatural = nameTrack.scrollWidth
-      const tagsWidth = tags.scrollWidth
-      // 4 inline items (mark, name, tags, end) take 3 * 7px flex gaps; wrapped Row 1 (3 items) takes 2 * 7px.
-      const fitsInline = markWidth + nameNatural + tagsWidth + endWidth + 21 <= rowWidth
-      const wrapTags = !fitsInline
-      const availableForName = wrapTags
-        ? Math.max(0, rowWidth - markWidth - endWidth - 14)
-        : Math.max(0, rowWidth - markWidth - tagsWidth - endWidth - 21)
-      const overflowPx = Math.max(0, Math.ceil(nameNatural - availableForName))
+      const rowGap = parseFloat(getComputedStyle(row1).columnGap) || 7
+      const tagsGap = parseFloat(getComputedStyle(tags).columnGap) || 6
+      const markWidth = Math.ceil(mark.getBoundingClientRect().width)
+      const endWidth = Math.ceil(end.getBoundingClientRect().width)
+      const nameNatural = Math.ceil(
+        Math.max(nameTrack.getBoundingClientRect().width, nameTrack.scrollWidth),
+      )
+      const scopeWidth = measurePillWidth(scope, scopeTextEl)
+      const branchEl = branchRef.current
+      const branchTextEl = branchTextRef.current
+      const branchWidth = branchEl && branchTextEl ? measurePillWidth(branchEl, branchTextEl) : 0
+      const { wrapTags, overflowPx } = computeProjectCardRowLayout({
+        rowWidth,
+        rowGap,
+        tagsGap,
+        markWidth,
+        nameNatural,
+        scopeWidth,
+        branchWidth,
+        endWidth,
+      })
       setRowLayout((current) =>
         current.wrapTags === wrapTags && current.overflowPx === overflowPx
           ? current
@@ -200,7 +234,8 @@ export function ProjectCard({
     })
     observer.observe(row1)
     observer.observe(nameTrack)
-    observer.observe(tags)
+    observer.observe(scope)
+    if (branchRef.current) observer.observe(branchRef.current)
     observer.observe(end)
     return () => {
       resizeDefer.dispose()
@@ -257,11 +292,17 @@ export function ProjectCard({
             </span>
           </span>
           <span ref={tagsRef} className="kb-proj__tags">
-            <span className="kb-proj__scope">{scopeText}</span>
+            <span ref={scopeRef} className="kb-proj__scope" title={scopeText}>
+              <span ref={scopeTextRef} className="kb-proj__scope-text">
+                {scopeText}
+              </span>
+            </span>
             {branch && (
-              <span className="kb-proj__branch" title={branch}>
+              <span ref={branchRef} className="kb-proj__branch" title={branch}>
                 <PaneIcon icon={GitBranchIcon} size={11} />
-                <span className="kb-proj__branch-text">{branch}</span>
+                <span ref={branchTextRef} className="kb-proj__branch-text">
+                  {branch}
+                </span>
               </span>
             )}
           </span>

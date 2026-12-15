@@ -23,6 +23,7 @@ import {
   type SessionSortMode,
 } from '@shared/agent-host'
 import { PROJECT_SORT_MODES, type ProjectSortMode } from '@shared/project-sort'
+import { SIDEBAR_PINS_MODES, type SidebarPinsMode } from '@shared/settings'
 import { newSession } from '@renderer/app/actions'
 import {
   DropdownMenuGroup,
@@ -470,14 +471,17 @@ function SessionSortSubMenu({
 export function PinnedSortMenuItems({
   value,
   onChange,
+  label,
 }: {
   value: PinnedSessionSortMode
   onChange: (next: PinnedSessionSortMode) => void
+  /** The group's title, where the menu holds more than this choice. */
+  label?: string
 }) {
   const { t } = useTranslation('sidebar')
   return (
     <DropdownMenuGroup>
-      <DropdownMenuLabel>{t('project.menu.sortBy')}</DropdownMenuLabel>
+      <DropdownMenuLabel>{label ?? t('project.menu.sortBy')}</DropdownMenuLabel>
       <DropdownMenuRadioGroup
         value={value}
         onValueChange={(next) => onChange(next as PinnedSessionSortMode)}
@@ -511,6 +515,32 @@ export function ProjectSortMenuItems({
         {PROJECT_SORT_MODES.map((mode) => (
           <DropdownMenuRadioItem key={mode} value={mode}>
             {t(`projectSort.${mode}`)}
+          </DropdownMenuRadioItem>
+        ))}
+      </DropdownMenuRadioGroup>
+    </DropdownMenuGroup>
+  )
+}
+
+/** Direct single-level radio menu for choosing where multi-computer pinned items appear. */
+export function SidebarPinsMenuItems({
+  value,
+  onChange,
+}: {
+  value: SidebarPinsMode
+  onChange: (next: SidebarPinsMode) => void
+}) {
+  const { t } = useTranslation('sidebar')
+  return (
+    <DropdownMenuGroup>
+      <DropdownMenuLabel>{t('pinned.placementLabel')}</DropdownMenuLabel>
+      <DropdownMenuRadioGroup
+        value={value}
+        onValueChange={(next) => onChange(next as SidebarPinsMode)}
+      >
+        {SIDEBAR_PINS_MODES.map((mode) => (
+          <DropdownMenuRadioItem key={mode} value={mode}>
+            {t(`pinned.placement.${mode}`)}
           </DropdownMenuRadioItem>
         ))}
       </DropdownMenuRadioGroup>

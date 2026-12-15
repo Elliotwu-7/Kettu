@@ -8,6 +8,7 @@ import path from 'node:path'
 import JSZip from 'jszip'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentStatus, HostEvent, Project } from '@shared/agent-host'
+import { botDeliveryMerged, botDeliveryWaits } from '@shared/bot-delivery'
 import {
   BOT_WORKSPACE_READ_MAX_BYTES,
   DEFAULT_BOT_LIMITS,
@@ -20,8 +21,9 @@ import {
   type BotRequest,
   type BotWorkSessionState,
 } from '@shared/bots'
+import type { ModeRank } from '@shared/permission-modes'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
-import type { BotHandoffDispatchRef, FromSession } from '@shared/thread'
+import type { BotHandoffDispatchRef, FromDevice, FromSession } from '@shared/thread'
 import { MemoryService } from '../memory/service'
 import { BotManager, legacyView, type BotManagerDeps, type BotSessionBridge } from './manager'
 import { BotStorage } from './storage'
@@ -126,7 +128,14 @@ function fakeAgent(
 
 function makeFakeSessionBridge() {
   let seq = 1
-  const sent: { sessionId: string; text: string; kettu?: true; from?: FromSession }[] = []
+  const sent: {
+    sessionId: string
+    text: string
+    kettu?: true
+    from?: FromSession
+    portId?: string
+    device?: FromDevice
+  }[] = []
   const dispatches: Array<{ sessionId: string; requestId: string; status: string }> = []
   const archived: string[] = []
   const deleted: string[] = []
@@ -162,6 +171,7 @@ function makeFakeSessionBridge() {
   const handoffUpdateErrors = new Set<string>()
   const reports: { sessionId: string; text: string; from: FromSession }[] = []
   const stopped: string[] = []
+  const cancelledContinues: string[] = []
 
   const shownReports: { sessionId: string; text: string; from: FromSession }[] = []
   const bridge: BotSessionBridge = {
@@ -173,6 +183,9 @@ function makeFakeSessionBridge() {
     }),
     stopSession: vi.fn(async (sessionId) => {
       stopped.push(sessionId)
+    }),
+    cancelContinue: vi.fn((sessionId) => {
+      cancelledContinues.push(sessionId)
     }),
     createMainSession: vi.fn(async ({ bot, title }) => {
       const sessionId = `main-${seq++}`
@@ -193,6 +206,8 @@ function makeFakeSessionBridge() {
         text,
         kettu: options?.kettu,
         ...(options?.from ? { from: options.from } : {}),
+        ...(options?.portId !== undefined ? { portId: options.portId } : {}),
+        ...(options?.device !== undefined ? { device: options.device } : {}),
       })
       const main = mainSessions.get(sessionId)
       if (main) main.nonEmpty = true
@@ -323,6 +338,7 @@ function makeFakeSessionBridge() {
     reports,
     shownReports,
     stopped,
+    cancelledContinues,
   }
 }
 
@@ -5281,6 +5297,11 @@ describe('Work in the Bot own folder reaches granted projects (#3711)', () => {
 
     await manager.onLocalSessionUpdate({
       sessionId: folder.sessionId!,
+      status: 'running',
+      permissionCount: 0,
+    })
+    await manager.onLocalSessionUpdate({
+      sessionId: folder.sessionId!,
       status: 'ready',
       permissionCount: 0,
     })
@@ -5778,6 +5799,81 @@ describe('Bot topics and grouped retries (#3696)', () => {
     expect(reloaded.get(r2.id)).toMatchObject({ taskId: r1.id, attempt: 2, supersededBy: r3.id })
   })
 
+  it('cancels planned limit continuation when retry_of supersedes an earlier attempt and on restart (#5441)', async () => {
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Ship release' })
+
+    const r1 = await manager.dispatch({ botId: bot.id, ...work('Ship release') })
+    await manager.onLocalSessionUpdate({
+      sessionId: r1.sessionId!,
+      status: 'failed',
+      permissionCount: 0,
+      error: "You've hit your 5-hour limit",
+    })
+    expect(manager.isWorkSessionSuperseded(r1.sessionId!)).toBe(false)
+    expect(sessions.cancelledContinues).toEqual([])
+
+    const r2 = await manager.dispatch({ botId: bot.id, ...work('Ship release retry', r1.id) })
+    expect(manager.isWorkSessionSuperseded(r1.sessionId!)).toBe(true)
+    expect(manager.isWorkSessionSuperseded(r2.sessionId!)).toBe(false)
+    expect(sessions.cancelledContinues).toEqual([r1.sessionId!])
+
+    // On restart, load() proactively cancels any persisted continuation on superseded attempts.
+    sessions.cancelledContinues.length = 0
+    await manager.dispose()
+    manager = new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => makeHostSettings(),
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1 }],
+      agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+      sessions: sessions.bridge,
+      remote: async (): Promise<BotRemoteAnswer> => ({ ok: true, data: [] }),
+      emit: () => {},
+      log: () => {},
+      reportDebounceMs: 5,
+    })
+    await manager.load()
+    expect(manager.isWorkSessionSuperseded(r1.sessionId!)).toBe(true)
+    expect(manager.isWorkSessionSuperseded(r2.sessionId!)).toBe(false)
+    expect(sessions.cancelledContinues).toEqual([r1.sessionId!])
+  })
+
+  it('identifies Bot-reported work sessions via reportsWorkSessionTo and excludes other chats or paused bots (#5479)', async () => {
+    const bot = await makeBot()
+    const { sessionId: mainSessionId } = await manager.sendMain({
+      botId: bot.id,
+      text: 'Build feature',
+    })
+    const req = await manager.dispatch({
+      botId: bot.id,
+      ...work('Build feature'),
+      source: { kind: 'main', sessionId: mainSessionId, hostId: null },
+    })
+
+    expect(manager.reportsWorkSessionTo(null, req.sessionId!, mainSessionId)).toBe(true)
+    expect(manager.reportsWorkSessionTo(null, req.sessionId!, 'other-chat-session')).toBe(false)
+
+    // Paused bots do not deliver main reports, so reportsWorkSessionTo returns false.
+    await manager.setPaused(bot.id, true)
+    expect(manager.reportsWorkSessionTo(null, req.sessionId!, mainSessionId)).toBe(false)
+    await manager.setPaused(bot.id, false)
+    expect(manager.reportsWorkSessionTo(null, req.sessionId!, mainSessionId)).toBe(true)
+
+    // Archived work requests are not reported until re-armed.
+    await manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now(),
+    })
+    await manager.archiveRequest(req.id)
+    expect(manager.reportsWorkSessionTo(null, req.sessionId!, mainSessionId)).toBe(false)
+    await manager.rearmForRework(null, req.sessionId!)
+    expect(manager.reportsWorkSessionTo(null, req.sessionId!, mainSessionId)).toBe(true)
+  })
+
   it("refuses a retry of work that is not this Bot's", async () => {
     const bot = await makeBot()
     await expect(
@@ -6259,6 +6355,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
       sessionId: req.sessionId!,
       status: 'ready',
       permissionCount: 0,
+      lastTurnEndedAt: clock,
     })
     await vi.waitFor(() => {
       expect(
@@ -6280,6 +6377,7 @@ describe('Bot terminal and archived request guard (#3681)', () => {
           sessionId,
           status: 'ready',
           permissionCount: 0,
+          lastTurnEndedAt: clock,
         })
       },
     )
@@ -6328,6 +6426,242 @@ describe('Bot terminal and archived request guard (#3681)', () => {
     expect(remoteAfterFail.endedAt).toBe(remoteBefore.endedAt)
     expect(remoteAfterFail.error).toBe(remoteBefore.error)
     expect(remoteAfterFail.updatedAt).toBe(remoteBefore.updatedAt)
+  })
+
+  it('ignores stale prior-turn ready updates after rework rearm until the new turn runs or ends after rearm (#5801)', async () => {
+    const bot = await makeBot()
+    await manager.sendMain({ botId: bot.id, text: 'Run rework guard flow' })
+
+    const req = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Rework task',
+      prompt: 'Turn 1',
+    })
+    const turn1EndedAt = (clock += 1_000)
+    sessions.repliesBySession.set(req.sessionId!, 'Turn 1 complete')
+    await manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      workPending: false,
+      lastTurnEndedAt: turn1EndedAt,
+      lastTurnReason: 'end_turn',
+    })
+    await vi.waitFor(() => {
+      expect(
+        sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+      ).toHaveLength(1)
+    })
+
+    // Rearm for follow-up work; simulate the new user entry having no assistant reply yet.
+    clock += 1_000
+    sessions.repliesBySession.set(req.sessionId!, null)
+    const rearm = await manager.rearmForRework(null, req.sessionId!)
+    expect(rearm).not.toBeNull()
+
+    // Stale ready updates arriving before openTurn (prior timestamp, null, or omitted) must not
+    // mark the request delivered with summary: null or fire a stale completion report.
+    for (const staleUpdate of [
+      {
+        status: 'ready',
+        permissionCount: 0,
+        workPending: false,
+        lastTurnEndedAt: turn1EndedAt,
+        lastTurnReason: 'end_turn' as const,
+      },
+      {
+        status: 'ready',
+        permissionCount: 0,
+        workPending: false,
+        lastTurnEndedAt: null,
+        lastTurnReason: null,
+      },
+      {
+        status: 'ready',
+        permissionCount: 0,
+        workPending: false,
+      },
+    ]) {
+      await manager.onLocalSessionUpdate({
+        sessionId: req.sessionId!,
+        ...staleUpdate,
+      })
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    const stillRunning = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
+    expect(stillRunning.status).toBe('running')
+    expect(stillRunning.endedAt).toBeNull()
+    expect(stillRunning.summary).toBeNull()
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+    ).toHaveLength(1)
+
+    // Rollback must still work cleanly if delivery fails after stale ready updates arrived.
+    await rearm!.rollback()
+    const rolledBack = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
+    expect(rolledBack.status).toBe('delivered')
+    expect(rolledBack.summary).toBe('Turn 1 complete')
+    expect(rolledBack.endedAt).toBe(turn1EndedAt)
+
+    // Re-arm again, ignore stale ready, then enter running and finish Turn 2 cleanly.
+    clock += 500
+    const secondRearm = await manager.rearmForRework(null, req.sessionId!)
+    expect(secondRearm).not.toBeNull()
+    await manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      workPending: false,
+      lastTurnEndedAt: turn1EndedAt,
+      lastTurnReason: 'end_turn',
+    })
+    expect((await manager.workOf(bot.id)).find((r) => r.id === req.id)?.status).toBe('running')
+
+    await manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'running',
+      permissionCount: 0,
+      workPending: false,
+      lastTurnEndedAt: null,
+      lastTurnReason: null,
+    })
+    clock += 1_000
+    sessions.repliesBySession.set(req.sessionId!, 'Turn 2 real summary')
+    await manager.onLocalSessionUpdate({
+      sessionId: req.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      workPending: false,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'end_turn',
+    })
+    await vi.waitFor(() => {
+      expect(
+        sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+      ).toHaveLength(2)
+    })
+    const deliveredTurn2 = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
+    expect(deliveredTurn2.status).toBe('delivered')
+    expect(deliveredTurn2.summary).toBe('Turn 2 real summary')
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')).at(-1)?.text,
+    ).toContain('Turn 2 real summary')
+  })
+
+  it('rearms cancelled work after stop_session without reverting on stale cancelled ready and suppresses stale visibility reports (#5710)', async () => {
+    const bot = await makeBot()
+    const { sessionId: mainSessionId } = await manager.sendMain({
+      botId: bot.id,
+      text: 'Start and resume work',
+    })
+
+    const req = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Resumable Codex job',
+      prompt: 'Initial attempt',
+      source: { kind: 'main', sessionId: mainSessionId, hostId: null },
+    })
+    const workSessionId = req.sessionId!
+
+    // 1. stop_session cancels the work request.
+    clock += 1_000
+    const stopId = manager.beginSessionStop({
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionId: workSessionId,
+      cascade: true,
+    })
+    await manager.finishSessionStop({
+      stopId,
+      callerSessionId: mainSessionId,
+      targetHostId: null,
+      sessionIds: [workSessionId],
+      cascade: true,
+    })
+    const stoppedAt = clock
+    expect((await manager.workOf(bot.id)).find((r) => r.id === req.id)?.status).toBe('cancelled')
+
+    // 2. Resuming via send_message re-arms the cancelled request back to running.
+    clock += 1_000
+    const rearm = await manager.rearmForRework(null, workSessionId)
+    expect(rearm).not.toBeNull()
+    expect(manager.reportsWorkSessionTo(null, workSessionId, mainSessionId)).toBe(true)
+
+    // Stale ready/cancelled summaries (e.g. addPrompt or set_session_visibility before openTurn)
+    // must not revert the request to cancelled or replay a stale report.
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'ready',
+      permissionCount: 0,
+      workPending: false,
+      lastTurnEndedAt: stoppedAt,
+      lastTurnReason: 'cancelled',
+    })
+    manager.onWorkVisibilityChanged(workSessionId, 'project')
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'ready',
+      permissionCount: 0,
+      workPending: false,
+      lastTurnEndedAt: null,
+      lastTurnReason: 'cancelled',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    const activeAfterStale = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
+    expect(activeAfterStale.status).toBe('running')
+    expect(activeAfterStale.visibility).toBe('project')
+    expect(activeAfterStale.endedAt).toBeNull()
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+    ).toHaveLength(0)
+
+    // 3. Resumed turn enters running, toggles visibility again, and finishes with a real report.
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'running',
+      permissionCount: 0,
+      workPending: false,
+      lastTurnEndedAt: null,
+      lastTurnReason: null,
+    })
+    manager.onWorkVisibilityChanged(workSessionId, 'bot_private')
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'running',
+      permissionCount: 0,
+      workPending: false,
+      lastTurnEndedAt: null,
+      lastTurnReason: null,
+    })
+    expect(
+      sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+    ).toHaveLength(0)
+
+    clock += 2_000
+    sessions.repliesBySession.set(workSessionId, 'Resumed run succeeded')
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'ready',
+      permissionCount: 0,
+      workPending: false,
+      lastTurnEndedAt: clock,
+      lastTurnReason: 'end_turn',
+    })
+    await vi.waitFor(() => {
+      expect(
+        sessions.sent.filter((s) => s.kettu && s.text.includes('[Bot work report')),
+      ).toHaveLength(1)
+    })
+    const completed = (await manager.workOf(bot.id)).find((r) => r.id === req.id)!
+    expect(completed.status).toBe('delivered')
+    expect(completed.summary).toBe('Resumed run succeeded')
+    expect(
+      sessions.sent.find((s) => s.kettu && s.text.includes('[Bot work report'))?.text,
+    ).toContain('Resumed run succeeded')
   })
 
   it('skips remote target probes for local-only Bots, bounds slow remote preambles, deduplicates main creation, and emits bot.changed after sendMessage (#3736)', async () => {
@@ -7979,6 +8313,11 @@ describe('Peer Bot-to-Bot handoff, provenance and 30-day idle dismissal (#3905)'
     expect(sessions.handoffs.find((h) => h.entryId === handoff.entryId)?.status).toBe('sent')
 
     sessions.repliesBySession.set(jobSessionId, 'Updated the relay pairing guide.')
+    await manager.onLocalSessionUpdate({
+      sessionId: jobSessionId,
+      status: 'running',
+      permissionCount: 0,
+    })
     await manager.onLocalSessionUpdate({
       sessionId: jobSessionId,
       status: 'ready',
@@ -10782,6 +11121,874 @@ describe('Bot cross-agent model fallback guard (#5092)', () => {
       const refreshedPreamble = await mgr.mainContextPreamble(bot.id)
       expect(listTargetsCalls).toBe(3)
       expect(refreshedPreamble).toContain('wcc-dev')
+    } finally {
+      await mgr.dispose()
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('forwards sender portId and device on sendMain and sendChat (#5607)', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-sender-'))
+    const localSessions = makeFakeSessionBridge()
+    const mgr = new BotManager({
+      userDataPath: tmp,
+      platform: 'darwin',
+      hostName: () => 'Local Mac',
+      settings: () => makeHostSettings(),
+      projects: () => [],
+      agents: () => [fakeAgent('claude-code', 'Claude Code')],
+      sessions: localSessions.bridge,
+      emit: () => {},
+      log: () => {},
+    })
+    try {
+      await mgr.load()
+      const bot = await mgr.create({
+        name: 'Forward Bot',
+        handle: 'forward-bot',
+        agentId: 'claude-code',
+      })
+      const device: FromDevice = { id: 'win-client-1', name: 'Windows PC' }
+
+      const mainRes = await mgr.sendMain(
+        { botId: bot.id, text: 'First main prompt' },
+        { portId: 'port-mac-1', device },
+      )
+      expect(localSessions.sent.at(-1)).toMatchObject({
+        sessionId: mainRes.sessionId,
+        text: 'First main prompt',
+        portId: 'port-mac-1',
+        device,
+      })
+
+      const { chatId } = await mgr.newChat(bot.id)
+      const chatRes = await mgr.sendChat(
+        { botId: bot.id, chatId, text: 'First chat prompt' },
+        { portId: 'port-win-2', device },
+      )
+      expect(localSessions.sent.at(-1)).toMatchObject({
+        sessionId: chatRes.sessionId,
+        text: 'First chat prompt',
+        portId: 'port-win-2',
+        device,
+      })
+    } finally {
+      await mgr.dispose()
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('converges locally merged Bot delivery cards on merged_kept, reused turns, sibling merges, and pre-merge clicks (#5613)', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-delivery-sync-'))
+    const localSessions = makeFakeSessionBridge()
+    const removeOutcome = new Map<string, 'removed' | 'merged_kept' | 'kept' | 'gone'>()
+    const mergedFlag = new Map<string, boolean>()
+    const heldSessions = new Set<string>()
+    const changesBySession = new Map<
+      string,
+      { base: string; added: number; removed: number; files: number; uncommitted: number }
+    >()
+    const removeCalls: Array<{ sessionId: string; why: string }> = []
+    const mgr = new BotManager({
+      userDataPath: tmp,
+      platform: 'darwin',
+      hostName: () => 'Local Mac',
+      settings: () => makeHostSettings(),
+      projects: () => [
+        {
+          path: '/local/repo',
+          name: 'repo',
+          missing: false,
+          lastOpenedAt: 1,
+          archivedAt: null,
+        },
+      ],
+      agents: () => [fakeAgent('claude-code', 'Claude Code')],
+      sessions: {
+        ...localSessions.bridge,
+        botWorkChange: async (sessionId) =>
+          changesBySession.get(sessionId) ?? {
+            base: 'main',
+            added: 5,
+            removed: 1,
+            files: 1,
+            uncommitted: 0,
+          },
+        isBotWorktreeMerged: async (sessionId) => mergedFlag.get(sessionId) === true,
+        removeBotWorktree: async (sessionId, why) => {
+          removeCalls.push({ sessionId, why })
+          return removeOutcome.get(sessionId) ?? 'kept'
+        },
+        sessionHoldReason: (sessionId) => (heldSessions.has(sessionId) ? 'background' : null),
+      },
+      emit: () => {},
+      log: () => {},
+    })
+    try {
+      await mgr.load()
+      const bot = await mgr.create({
+        name: 'Ship Bot',
+        handle: 'ship-bot',
+        agentId: 'claude-code',
+        grants: [{ kind: 'project', hostId: null, path: '/local/repo', level: 'commands' }],
+      })
+
+      // 1. Work A finishes with rule: null -> waiting delivery card.
+      const workA = await mgr.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: '/local/repo',
+        title: 'Task A',
+        prompt: 'Implement A',
+      })
+      await mgr.reportDelivery(workA.sessionId!, {
+        summary: 'Implemented A',
+        checks: [{ name: 'Tests', ok: true }],
+        checksMs: 500,
+        rule: null,
+        steps: [],
+      })
+      removeOutcome.set(workA.sessionId!, 'kept')
+      await mgr.onLocalSessionUpdate({
+        sessionId: workA.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: 1_000,
+      })
+      let latestA = (await mgr.workOf(bot.id)).find((w) => w.id === workA.id)!
+      expect(botDeliveryWaits(latestA.delivery)).toBe(true)
+      expect(botDeliveryMerged(latestA.delivery)).toBe(false)
+
+      // 2. Work B runs in the same project, cherry-picks A, merges to main, and reports merge: done.
+      // Work A's worktree is kept due to another open session (`merged_kept`), yet Work A converges immediately!
+      const workB = await mgr.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: '/local/repo',
+        title: 'Task B',
+        prompt: 'Merge A and B',
+      })
+      removeOutcome.set(workA.sessionId!, 'merged_kept')
+      mergedFlag.set(workA.sessionId!, true)
+      removeOutcome.set(workB.sessionId!, 'removed')
+      changesBySession.set(workB.sessionId!, {
+        base: 'main',
+        added: 0,
+        removed: 0,
+        files: 0,
+        uncommitted: 0,
+      })
+      await mgr.reportDelivery(workB.sessionId!, {
+        summary: 'Merged A and B',
+        checks: [{ name: 'Tests', ok: true }],
+        checksMs: 400,
+        rule: null,
+        steps: [{ kind: 'merge', state: 'done', into: 'main' }],
+      })
+      await vi.waitFor(async () => {
+        latestA = (await mgr.workOf(bot.id)).find((w) => w.id === workA.id)!
+        expect(botDeliveryMerged(latestA.delivery)).toBe(true)
+      })
+      expect(botDeliveryWaits(latestA.delivery)).toBe(false)
+      expect(latestA.delivery?.cleanedAt).toBeUndefined()
+
+      // 3. Reused delivered work session finishes a subsequent turn after local merge -> converges immediately.
+      const workC = await mgr.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: '/local/repo',
+        title: 'Task C',
+        prompt: 'Implement C',
+      })
+      await mgr.reportDelivery(workC.sessionId!, {
+        summary: 'Implemented C',
+        checks: [{ name: 'Tests', ok: true }],
+        checksMs: 300,
+        rule: null,
+        steps: [],
+      })
+      removeOutcome.set(workC.sessionId!, 'kept')
+      await mgr.onLocalSessionUpdate({
+        sessionId: workC.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: 2_000,
+      })
+      let latestC = (await mgr.workOf(bot.id)).find((w) => w.id === workC.id)!
+      expect(botDeliveryWaits(latestC.delivery)).toBe(true)
+
+      // Follow-up reused turn completes after merging locally (status stays terminal 'delivered').
+      removeOutcome.set(workC.sessionId!, 'removed')
+      await mgr.onLocalSessionUpdate({
+        sessionId: workC.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: 3_000,
+      })
+      await vi.waitFor(async () => {
+        latestC = (await mgr.workOf(bot.id)).find((w) => w.id === workC.id)!
+        expect(latestC.delivery?.cleanedAt).toBeDefined()
+      })
+      expect(botDeliveryMerged(latestC.delivery)).toBe(true)
+      expect(botDeliveryWaits(latestC.delivery)).toBe(false)
+
+      // 4. Clicking Merge on a card already merged externally in terminal converges without sending a merge prompt.
+      const workD = await mgr.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: '/local/repo',
+        title: 'Task D',
+        prompt: 'Implement D',
+      })
+      await mgr.reportDelivery(workD.sessionId!, {
+        summary: 'Implemented D',
+        checks: [{ name: 'Tests', ok: true }],
+        checksMs: 300,
+        rule: null,
+        steps: [],
+      })
+      removeOutcome.set(workD.sessionId!, 'kept')
+      await mgr.onLocalSessionUpdate({
+        sessionId: workD.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: 4_000,
+      })
+      const sentBeforeMergeClick = localSessions.sent.length
+      // User merged manually in terminal, then clicked Merge on the stale card while session is held.
+      heldSessions.add(workD.sessionId!)
+      mergedFlag.set(workD.sessionId!, true)
+      const afterClick = await mgr.deliveryAction(workD.id, 'merge')
+      expect(botDeliveryMerged(afterClick.delivery)).toBe(true)
+      expect(botDeliveryWaits(afterClick.delivery)).toBe(false)
+      expect(afterClick.delivery?.cleanedAt).toBeUndefined()
+      expect(localSessions.sent.length).toBe(sentBeforeMergeClick)
+    } finally {
+      await mgr.dispose()
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('Bot read-only mode worktree bypass and handoff full-access preservation (#5701, #5780)', () => {
+  it('treats explicit mode="read-only" as non-writing without forcing worktrees or writer serialization (#5701)', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-ro-mode-'))
+    const userDataDir = path.join(dir, 'user-data')
+    const homeDir = path.join(dir, 'home')
+    const extraDir = path.join(dir, 'shared-notes')
+    await mkdir(userDataDir, { recursive: true })
+    await mkdir(homeDir, { recursive: true })
+    await mkdir(extraDir, { recursive: true })
+
+    const sessions = makeFakeSessionBridge()
+    const ranks = new Map<string, ModeRank | null>()
+    sessions.bridge.starterRank = (sid) => ranks.get(sid) ?? null
+    const remoteCalls: BotRemoteCall[] = []
+    let remoteSeq = 1
+    const manager = new BotManager({
+      userDataPath: userDataDir,
+      platform: 'darwin',
+      homeDir,
+      hostName: () => 'My Mac',
+      settings: () => makeHostSettings({ bots: { maxConcurrent: 20, allowAgentHandoff: true } }),
+      sessions: sessions.bridge,
+      agents: () => [fakeAgent('codex', 'Codex', true)],
+      projects: () => [
+        { path: '/Users/dev/monorepo', name: 'monorepo', missing: false, lastOpenedAt: 0 },
+      ],
+      remote: async (call) => {
+        remoteCalls.push(call)
+        if (call.kind === 'list_targets') {
+          return {
+            ok: true,
+            data: [
+              {
+                hostId: 'host-linux',
+                name: 'Linux Box',
+                platform: 'linux',
+                online: true,
+                self: false,
+                projects: [{ path: '/srv/monorepo', name: 'monorepo' }],
+                agents: [{ id: 'codex', name: 'Codex', ready: true, mcp: true }],
+                load: { cpuPct: null, memPct: null, workingSessions: 0 },
+              },
+            ] satisfies BotHostTarget[],
+          }
+        }
+        if (call.kind === 'dispatch_session') {
+          return {
+            ok: true,
+            data: {
+              sessionId: `remote-work-${remoteSeq++}`,
+              branch: call.worktree ? 'kettu/remote' : null,
+            },
+          }
+        }
+        return { ok: true, data: null }
+      },
+      emit: () => {},
+      log: () => {},
+    })
+    try {
+      await manager.load()
+      const bot = await manager.create({
+        name: 'AuditBot',
+        handle: 'auditbot',
+        agentId: 'codex',
+        grants: [
+          { kind: 'project', hostId: null, path: '/Users/dev/monorepo', level: 'full' },
+          { kind: 'folder', hostId: null, path: extraDir, level: 'full' },
+          { kind: 'project', hostId: 'host-linux', path: '/srv/monorepo', level: 'full' },
+        ],
+      })
+      const mainId = await manager.ensureMainSession(bot.id)
+      ranks.set(mainId, 4)
+
+      // 1. Local project dispatch with explicit mode="read-only" narrows to level="read" and skips worktree.
+      const roLocal = await manager.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: '/Users/dev/monorepo',
+        title: 'Read-only audit',
+        prompt: 'Audit files',
+        mode: 'read-only',
+        source: { kind: 'main', sessionId: mainId, hostId: null },
+      })
+      expect(roLocal.status).toBe('running')
+      expect(roLocal.level).toBe('read')
+      expect(roLocal.scope).toEqual({ level: 'read', web: true })
+      expect(roLocal.worktree).toBe(false)
+      expect(vi.mocked(sessions.bridge.createWorkSession).mock.calls.at(-1)?.[0]).toMatchObject({
+        level: 'read',
+        mode: 'read-only',
+        worktree: false,
+      })
+
+      // 2. Remote project dispatch with mode="read-only" omits permissionMode and requests worktree: false.
+      const roRemote = await manager.dispatch({
+        botId: bot.id,
+        targetHostId: 'host-linux',
+        projectPath: '/srv/monorepo',
+        title: 'Remote read-only audit',
+        prompt: 'Audit remote files',
+        mode: 'READ_ONLY',
+        source: { kind: 'main', sessionId: mainId, hostId: null },
+      })
+      expect(roRemote.level).toBe('read')
+      expect(roRemote.worktree).toBe(false)
+      const remoteRoCall = remoteCalls.find(
+        (c): c is Extract<BotRemoteCall, { kind: 'dispatch_session' }> =>
+          c.kind === 'dispatch_session' && c.title === 'Remote read-only audit',
+      )
+      expect(remoteRoCall).toMatchObject({
+        worktree: false,
+        scope: { level: 'read', web: true },
+        mode: 'READ_ONLY',
+      })
+      expect(remoteRoCall?.permissionMode).toBeUndefined()
+
+      // 3. Extra folder: an active in-place writer does NOT block a concurrent mode="read-only" audit.
+      const writerTask = await manager.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: extraDir,
+        title: 'Write notes',
+        prompt: 'Edit notes',
+        source: { kind: 'main', sessionId: mainId, hostId: null },
+      })
+      expect(writerTask.status).toBe('running')
+      expect(writerTask.inPlace).toBe(true)
+
+      const concurrentRo = await manager.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: extraDir,
+        title: 'Read notes concurrently',
+        prompt: 'Inspect notes',
+        mode: 'read-only',
+        source: { kind: 'main', sessionId: mainId, hostId: null },
+      })
+      expect(concurrentRo.status).toBe('running')
+      expect(concurrentRo.level).toBe('read')
+      expect(concurrentRo.inPlace).toBeUndefined()
+      expect(concurrentRo.waitsFor).toBeUndefined()
+
+      // 4. Writable project dispatch (without read-only mode) still enforces mandatory worktree isolation.
+      const writable = await manager.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: '/Users/dev/monorepo',
+        title: 'Fix bug',
+        prompt: 'Edit code',
+        worktree: false,
+        source: { kind: 'main', sessionId: mainId, hostId: null },
+      })
+      expect(writable.level).toBe('full')
+      expect(writable.worktree).toBe(true)
+      expect(vi.mocked(sessions.bridge.createWorkSession).mock.calls.at(-1)?.[0]).toMatchObject({
+        level: 'full',
+        worktree: true,
+      })
+    } finally {
+      await manager.dispose()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves full-access on Bot-to-Bot handoff when both Bots and Agent Full access setting authorize it (#5780)', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-handoff-full-'))
+    const userDataDir = path.join(dir, 'user-data')
+    const homeDir = path.join(dir, 'home')
+    await mkdir(userDataDir, { recursive: true })
+    await mkdir(homeDir, { recursive: true })
+
+    const sessions = makeFakeSessionBridge()
+    const ranks = new Map<string, ModeRank | null>()
+    sessions.bridge.starterRank = (sid) => ranks.get(sid) ?? null
+    const remoteCalls: BotRemoteCall[] = []
+    let remoteSeq = 1
+    const manager = new BotManager({
+      userDataPath: userDataDir,
+      platform: 'darwin',
+      homeDir,
+      hostName: () => 'My Mac',
+      settings: () =>
+        makeHostSettings({
+          startModes: { codex: 'agent-full-access' },
+          bots: { maxConcurrent: 20, allowAgentHandoff: true },
+        }),
+      sessions: sessions.bridge,
+      agents: () => [fakeAgent('codex', 'Codex', true)],
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 0 }],
+      remote: async (call) => {
+        remoteCalls.push(call)
+        if (call.kind === 'list_targets') {
+          return {
+            ok: true,
+            data: [
+              {
+                hostId: 'host-linux',
+                name: 'Linux Box',
+                platform: 'linux',
+                online: true,
+                self: false,
+                projects: [{ path: '/srv/app', name: 'app' }],
+                agents: [{ id: 'codex', name: 'Codex', ready: true, mcp: true }],
+                load: { cpuPct: null, memPct: null, workingSessions: 0 },
+              },
+            ] satisfies BotHostTarget[],
+          }
+        }
+        if (call.kind === 'dispatch_session') {
+          return {
+            ok: true,
+            data: { sessionId: `remote-handoff-${remoteSeq++}`, branch: 'kettu/dev' },
+          }
+        }
+        return { ok: true, data: null }
+      },
+      emit: () => {},
+      log: () => {},
+    })
+    try {
+      await manager.load()
+      const fullGrants = [
+        { kind: 'computer' as const, hostId: null, level: 'full' as const },
+        { kind: 'computer' as const, hostId: 'host-linux', level: 'full' as const },
+      ]
+      const pm = await manager.create({
+        name: 'PM',
+        handle: 'pm',
+        agentId: 'codex',
+        chatLevel: 'full',
+        grants: fullGrants,
+      })
+      // Target Bot relies on Agent Full access start mode (chatLevel unset, main chat never opened).
+      const dev = await manager.create({
+        name: 'Dev',
+        handle: 'dev',
+        agentId: 'codex',
+        grants: fullGrants,
+      })
+      // Narrowed target Bot explicitly sets chatLevel: 'write' and must stay capped even with startModes full-access.
+      const narrow = await manager.create({
+        name: 'Narrow',
+        handle: 'narrow',
+        agentId: 'codex',
+        chatLevel: 'write',
+        grants: fullGrants,
+      })
+
+      const pmMain = await manager.ensureMainSession(pm.id)
+      ranks.set(pmMain, 4)
+
+      const handed = await manager.handoff({
+        botId: dev.id,
+        sessionId: pmMain,
+        text: 'Fix build and commit in worktree',
+        title: 'Fix build',
+      })
+      const devWsWork = (await manager.workOf(dev.id)).find((r) => r.id === handed.requestId)
+      expect(devWsWork).toMatchObject({ workspace: true, level: 'full' })
+
+      // Local project work dispatched from Dev's handoff workspace preserves full access.
+      const localChild = await manager.dispatch({
+        botId: dev.id,
+        targetHostId: null,
+        projectPath: '/Users/dev/app',
+        title: 'Local handoff fix',
+        prompt: 'Commit fix locally',
+        parentSessionId: handed.botSessionId!,
+      })
+      expect(localChild.level).toBe('full')
+      expect(vi.mocked(sessions.bridge.createWorkSession).mock.calls.at(-1)?.[0]).toMatchObject({
+        level: 'full',
+        bot: expect.objectContaining({ sourceKind: 'handoff' }),
+      })
+
+      // Remote project work dispatched from Dev's handoff workspace forwards permissionMode: 'full-access'.
+      const remoteChild = await manager.dispatch({
+        botId: dev.id,
+        targetHostId: 'host-linux',
+        projectPath: '/srv/app',
+        title: 'Remote handoff fix',
+        prompt: 'Commit fix remotely',
+        parentSessionId: handed.botSessionId!,
+      })
+      expect(remoteChild.level).toBe('full')
+      expect(
+        remoteCalls.find(
+          (c): c is Extract<BotRemoteCall, { kind: 'dispatch_session' }> =>
+            c.kind === 'dispatch_session' && c.title === 'Remote handoff fix',
+        ),
+      ).toMatchObject({
+        permissionMode: 'full-access',
+        bot: expect.objectContaining({ sourceKind: 'handoff' }),
+      })
+
+      // Explicit chatLevel: 'write' on target Bot still caps handoff to 'write' (never escalates).
+      const capped = await manager.handoff({
+        botId: narrow.id,
+        sessionId: pmMain,
+        text: 'Edit docs only',
+      })
+      const narrowWork = (await manager.workOf(narrow.id)).find((r) => r.id === capped.requestId)
+      expect(narrowWork).toMatchObject({ workspace: true, level: 'write' })
+    } finally {
+      await manager.dispose()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves cached paired hosts as offline on bridge discovery timeout and recovers without losing writer-queue work (#5862)', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'kettu-bots-5862-'))
+    const localSessions = makeFakeSessionBridge()
+    let nowMs = 50_000
+    let listTargetsMode: 'ok' | 'timeout' | 'empty' = 'ok'
+    let dispatchMode: 'ok' | 'offline' = 'ok'
+    let listTargetsCalls = 0
+    let remoteSeq = 1
+    const remoteTargets: BotHostTarget[] = [
+      {
+        hostId: 'remote-linux',
+        name: 'Office Linux',
+        platform: 'linux',
+        online: true,
+        self: false,
+        projects: [{ path: '/srv/api', name: 'api' }],
+        agents: [{ id: 'claude-code', name: 'Claude Code', ready: true, mcp: true }],
+        load: { cpuPct: null, memPct: null, workingSessions: 2 },
+      },
+    ]
+
+    const mgr = new BotManager({
+      userDataPath: tmp,
+      platform: 'darwin',
+      hostName: () => 'MacBook',
+      settings: () => makeHostSettings({ bots: { maxConcurrent: 4, allowAgentHandoff: false } }),
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1000 }],
+      agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+      sessions: localSessions.bridge,
+      remote: async (call) => {
+        if (call.kind === 'list_targets') {
+          listTargetsCalls += 1
+          if (listTargetsMode === 'timeout') {
+            return {
+              ok: false,
+              code: 'offline',
+              message: 'Remote Bot bridge timed out after 10000 ms (list_targets).',
+            }
+          }
+          if (listTargetsMode === 'empty') {
+            return { ok: true, data: [] }
+          }
+          return { ok: true, data: remoteTargets }
+        }
+        if (call.kind === 'dispatch_session') {
+          if (dispatchMode === 'offline') {
+            return { ok: false, code: 'offline', message: 'Host remote-linux is offline.' }
+          }
+          return { ok: true, data: { sessionId: `remote-sess-${remoteSeq++}`, branch: null } }
+        }
+        return { ok: true, data: null }
+      },
+      emit: () => {},
+      log: () => {},
+      now: () => nowMs,
+    })
+
+    try {
+      const bot = await mgr.create({
+        name: 'Ops Bot',
+        handle: 'ops',
+        agentId: 'claude-code',
+        grants: [
+          { kind: 'computer', hostId: null, level: 'commands' },
+          { kind: 'computer', hostId: 'remote-linux', level: 'commands' },
+          { kind: 'folder', hostId: 'remote-linux', path: '/data/notes', level: 'write' },
+        ],
+      })
+
+      // 1. Initial discovery warms remoteTargetsCache with the paired remote host.
+      const initial = await mgr.listTargets()
+      expect(initial.find((t) => t.hostId === 'remote-linux')).toMatchObject({
+        hostId: 'remote-linux',
+        name: 'Office Linux',
+        online: true,
+        projects: [{ path: '/srv/api', name: 'api' }],
+        load: { workingSessions: 2 },
+      })
+
+      // 2. When bridge list_targets times out (ok: false), preserve cached paired hosts as offline
+      //    with preserved projects and cleared load, and do NOT mark the cache fresh.
+      listTargetsMode = 'timeout'
+      const degraded = await mgr.listTargets()
+      expect(degraded.find((t) => t.hostId === 'remote-linux')).toMatchObject({
+        hostId: 'remote-linux',
+        name: 'Office Linux',
+        online: false,
+        projects: [{ path: '/srv/api', name: 'api' }],
+        load: null,
+      })
+
+      // Bot-filtered discovery also retains the paired host instead of erasing it.
+      const degradedForBot = await mgr.listTargetsForBot(bot.id)
+      expect(degradedForBot.authorized.find((t) => t.hostId === 'remote-linux')).toMatchObject({
+        hostId: 'remote-linux',
+        online: false,
+        projects: [{ path: '/srv/api', name: 'api' }],
+      })
+
+      // Because timeout cleared cache freshness, an allowCached call still probes and recovers.
+      listTargetsMode = 'ok'
+      const callsBeforeRecovery = listTargetsCalls
+      nowMs += 1_000
+      const recovered = await mgr.listTargetsForBot(bot.id, undefined, { allowCached: true })
+      expect(listTargetsCalls).toBe(callsBeforeRecovery + 1)
+      expect(recovered.authorized.find((t) => t.hostId === 'remote-linux')).toMatchObject({
+        hostId: 'remote-linux',
+        online: true,
+        projects: [{ path: '/srv/api', name: 'api' }],
+      })
+
+      // 3. Writer-queue wait finishing during a transient bridge timeout must NOT fail the queued
+      //    work as "not a paired host".
+      const writer1 = await mgr.dispatch({
+        botId: bot.id,
+        targetHostId: 'remote-linux',
+        projectPath: '/data/notes',
+        title: 'Writer 1',
+        prompt: 'First edit',
+      })
+      expect(writer1.status).toBe('running')
+      expect(writer1.inPlace).toBe(true)
+
+      const writer2 = await mgr.dispatch({
+        botId: bot.id,
+        targetHostId: 'remote-linux',
+        projectPath: '/data/notes',
+        title: 'Writer 2',
+        prompt: 'Second edit',
+      })
+      expect(writer2.status).toBe('queued')
+      expect(writer2.waitsFor).toBe(writer1.id)
+
+      // Trigger bridge discovery timeout right as Writer 1 completes and drainQueueOnce runs.
+      listTargetsMode = 'timeout'
+      dispatchMode = 'ok'
+      await mgr.onRemoteEvent({
+        kind: 'session_update',
+        hostId: 'remote-linux',
+        sessionId: writer1.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: nowMs + 100,
+        lastTurnReason: 'end_turn',
+      })
+
+      await vi.waitFor(async () => {
+        const current = (await mgr.workOf(bot.id)).find((r) => r.id === writer2.id)
+        expect(current?.status).toBe('running')
+      })
+      const startedWriter2 = (await mgr.workOf(bot.id)).find((r) => r.id === writer2.id)
+      expect(startedWriter2?.status).toBe('running')
+      expect(startedWriter2?.error).toBeNull()
+
+      // 4. If Writer 3 queues behind Writer 2 and both discovery and dispatch report offline,
+      //    Writer 3 transitions cleanly to waiting_host instead of failing as unpaired.
+      listTargetsMode = 'ok'
+      const writer3 = await mgr.dispatch({
+        botId: bot.id,
+        targetHostId: 'remote-linux',
+        projectPath: '/data/notes',
+        title: 'Writer 3',
+        prompt: 'Third edit',
+      })
+      expect(writer3.status).toBe('queued')
+      expect(writer3.waitsFor).toBe(writer2.id)
+
+      listTargetsMode = 'timeout'
+      dispatchMode = 'offline'
+      await mgr.onRemoteEvent({
+        kind: 'session_update',
+        hostId: 'remote-linux',
+        sessionId: startedWriter2!.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: nowMs + 200,
+        lastTurnReason: 'end_turn',
+      })
+
+      await vi.waitFor(async () => {
+        const current = (await mgr.workOf(bot.id)).find((r) => r.id === writer3.id)
+        expect(current?.status).toBe('waiting_host')
+      })
+
+      // 5. A successful empty response ({ ok: true, data: [] }) still clears unpaired hosts.
+      listTargetsMode = 'empty'
+      const unpaired = await mgr.listTargets()
+      expect(unpaired).toHaveLength(1)
+      expect(unpaired[0]?.self).toBe(true)
+
+      // 6. After a restart (cold remoteTargetsCache), a transient bridge discovery timeout while
+      //    a waiting_host request wakes up keeps it waiting_host instead of failing as unpaired.
+      await mgr.dispose()
+      listTargetsMode = 'timeout'
+      dispatchMode = 'ok'
+      const reloaded = new BotManager({
+        userDataPath: tmp,
+        platform: 'darwin',
+        hostName: () => 'MacBook',
+        settings: () => makeHostSettings({ bots: { maxConcurrent: 4, allowAgentHandoff: false } }),
+        projects: () => [
+          { path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1000 },
+        ],
+        agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+        sessions: localSessions.bridge,
+        remote: async (call) => {
+          if (call.kind === 'list_targets') {
+            if (listTargetsMode === 'timeout') {
+              return {
+                ok: false,
+                code: 'offline',
+                message: 'Remote Bot bridge timed out after 10000 ms (list_targets).',
+              }
+            }
+            return { ok: true, data: remoteTargets }
+          }
+          if (call.kind === 'dispatch_session') {
+            return { ok: true, data: { sessionId: `remote-sess-${remoteSeq++}`, branch: null } }
+          }
+          return { ok: true, data: null }
+        },
+        emit: () => {},
+        log: () => {},
+        now: () => nowMs + 500,
+      })
+      try {
+        await reloaded.onRemoteEvent({
+          kind: 'host_online',
+          hostId: 'remote-linux',
+          hostName: 'Office Linux',
+        })
+        const stillWaiting = (await reloaded.workOf(bot.id)).find((r) => r.id === writer3.id)
+        expect(stillWaiting?.status).toBe('waiting_host')
+        expect(stillWaiting?.error).toBeNull()
+
+        // Once discovery recovers, the waiting_host request launches cleanly.
+        listTargetsMode = 'ok'
+        await reloaded.onRemoteEvent({
+          kind: 'host_online',
+          hostId: 'remote-linux',
+          hostName: 'Office Linux',
+        })
+        const launchedAfterRecovery = (await reloaded.workOf(bot.id)).find(
+          (r) => r.id === writer3.id,
+        )
+        expect(launchedAfterRecovery?.status).toBe('running')
+      } finally {
+        await reloaded.dispose()
+      }
+    } finally {
+      await mgr.dispose()
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('forwards now=true and surfaces ToolDelivery in handoffFollowUp via sendFromTool (#6061)', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'kettu-bots-6061-'))
+    const localSessions = makeFakeSessionBridge()
+    const sendFromTool = vi.fn(
+      async (
+        _sessionId: string,
+        _text: string,
+        _from: unknown,
+        now: boolean,
+      ): Promise<{ delivered: 'sent' | 'queued' | 'steered' | 'interrupted'; reason?: string }> =>
+        now ? { delivered: 'interrupted' } : { delivered: 'steered' },
+    )
+    const mgr = new BotManager({
+      userDataPath: tmp,
+      platform: 'darwin',
+      hostName: () => 'MacBook',
+      settings: () => makeHostSettings({ bots: { maxConcurrent: 4, allowAgentHandoff: true } }),
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1000 }],
+      agents: () => [fakeAgent('omp', 'OMP', true)],
+      sessions: { ...localSessions.bridge, sendFromTool },
+      emit: () => {},
+      log: () => {},
+      now: () => 100_000,
+    })
+    try {
+      await mgr.load()
+      const bot = await mgr.create({
+        name: 'Debugger',
+        handle: 'debugger',
+        agentId: 'omp',
+        grants: [{ kind: 'computer', hostId: null, level: 'full' }],
+      })
+      const handed = await mgr.handoff({
+        botId: bot.id,
+        sessionId: 'orch-1',
+        text: 'Debug the browser issue',
+      })
+      const workSessionId = handed.botSessionId!
+
+      const urgent = await mgr.handoffFollowUp('orch-1', workSessionId, 'Stop and deliver', true)
+      expect(urgent).toEqual({ delivered: 'interrupted' })
+      expect(sendFromTool).toHaveBeenCalledWith(
+        workSessionId,
+        'Stop and deliver',
+        expect.objectContaining({ sessionId: 'orch-1', report: false }),
+        true,
+      )
+
+      sendFromTool.mockResolvedValueOnce({ delivered: 'queued', reason: 'its turn was ending' })
+      const queued = await mgr.handoffFollowUp('orch-1', workSessionId, 'Wrap up', true)
+      expect(queued).toEqual({ delivered: 'queued', reason: 'its turn was ending' })
+
+      const normal = await mgr.handoffFollowUp('orch-1', workSessionId, 'Also check logs', false)
+      expect(normal).toEqual({ delivered: 'steered' })
     } finally {
       await mgr.dispose()
       await rm(tmp, { recursive: true, force: true })

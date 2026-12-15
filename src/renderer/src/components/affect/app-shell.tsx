@@ -68,10 +68,15 @@ import {
   applySubmenuLayout,
   deepActiveElement,
   eventTargetsContainer,
+  resolvePopoverAnchor,
 } from "../../lib/affect-popover";
 import { useBackLayer } from "@renderer/stores/back-layers";
 import { ThemeRegionBackground } from "@renderer/components/theme-region-background";
 import { armStopGuard } from "@renderer/features/session/composer/stop-guard";
+import { attachGlideFill, supportsFineHover } from "@renderer/lib/glide-fill";
+import { useProtectedContainer } from "@renderer/components/ui/protected-surface-context";
+import { useHostModalLayerId } from "@renderer/components/ui/top-layer-context";
+import { activateTopLayer, deactivateTopLayer, nextTopLayerId } from "@renderer/lib/top-layer";
 
 /*
  * App Shell – the frame every affectUI screen sits in, in a single file.
@@ -398,6 +403,8 @@ export function AppShell({
     root.current?.toggleAttribute("data-resizing", dragging);
   };
   const sideRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
   const [narrow, setNarrow] = useState(false);
   const narrowNow = useRef(false);
   const [drawerOwn, setDrawerOwn] = useState(false);
@@ -1069,16 +1076,41 @@ export function AppShell({
       </aside>
       {/* Drag handles on the edges of the main area – wide screens only; in the tab order after the sidebar and before the work area */}
       {!sideHidden && !narrow && !rail && (
-        <Resizer edge="left" label={labels?.resize ?? "Resize sidebar"} value={sideW} {...side} onPreview={previewSideW} onChange={setSideW} onDrag={setResizing} root={root} onCollapse={onCollapsedChange && (() => setCollapsed(true))} />
+        <Resizer
+          edge="left"
+          label={labels?.resize ?? "Resize sidebar"}
+          value={sideW}
+          {...side}
+          otherCol={panel && paneOpen && !narrow ? paneW : 0}
+          onChange={setSideW}
+          onDrag={setResizing}
+          root={root}
+          sideRef={sideRef}
+          mainRef={mainRef}
+          panelRef={panelRef}
+          onCollapse={onCollapsedChange && (() => setCollapsed(true))}
+        />
       )}
-      <main className="ui-as-main" inert={!!overlay || overlayClosing}>
+      <main ref={mainRef} className="ui-as-main" inert={!!overlay || overlayClosing}>
         {children}
       </main>
       {panel && paneOpen && !narrow && (
-        <Resizer edge="right" label={`Resize ${panelTitle.toLowerCase()}`} value={paneW} {...pane} onPreview={previewPaneW} onChange={setPaneW} onDrag={setResizing} root={root} />
+        <Resizer
+          edge="right"
+          label={`Resize ${panelTitle.toLowerCase()}`}
+          value={paneW}
+          {...pane}
+          otherCol={sideW}
+          onChange={setPaneW}
+          onDrag={setResizing}
+          root={root}
+          sideRef={sideRef}
+          mainRef={mainRef}
+          panelRef={panelRef}
+        />
       )}
       {panel && (
-        <aside className="ui-as-panel" aria-label={panelTitle} inert={!paneOpen || overlay === "side"}>
+        <aside ref={panelRef} className="ui-as-panel" aria-label={panelTitle} inert={!paneOpen || overlay === "side"}>
           <header className="ui-as-panel__head">
             <span className="ui-as-panel__title" title={typeof (panelHeading ?? panelTitle) === "string" ? String(panelHeading ?? panelTitle) : undefined}>
                 {panelHeading ?? panelTitle}
@@ -1096,8 +1128,9 @@ export function AppShell({
 
 /**
  * The edge between the main area and a sidebar: drag it, use the arrow keys, or double-click it for the default width.
- * On hover the whole edge of the page darkens. The pointer's travel is divided by the app's scale, so a scaled-down
- * preview still follows the pointer exactly.
+ * On hover the whole edge of the page darkens. During pointer dragging it writes `grid-template-columns`, the adjacent
+ * column width, and the handle offset synchronously in `pointermove` without mutating custom properties on `.ui-as-app`
+ * or spamming `aria-valuenow`, eliminating extra-frame pipeline lag and per-frame accessibility / root invalidations.
  */
 function Resizer({
   edge,
@@ -1106,10 +1139,13 @@ function Resizer({
   default: initial,
   min,
   max,
-  onPreview,
+  otherCol,
   onChange,
   onDrag,
   root,
+  sideRef,
+  mainRef,
+  panelRef,
   onCollapse,
 }: {
   edge: "left" | "right";
@@ -1118,36 +1154,79 @@ function Resizer({
   default: number;
   min: number;
   max: number;
-  onPreview?: (width: number) => void;
+  otherCol: number;
   onChange: (width: number) => void;
   onDrag: (dragging: boolean) => void;
   root: RefObject<HTMLDivElement | null>;
+  sideRef: RefObject<HTMLElement | null>;
+  mainRef: RefObject<HTMLElement | null>;
+  panelRef: RefObject<HTMLElement | null>;
   /** Dragged well past the minimum, the sidebar folds away */
   onCollapse?: () => void;
 }) {
   const elRef = useRef<HTMLDivElement>(null);
-  const start = useRef<{ x: number; width: number; scale: number } | null>(null);
-  const raf = useRef(0);
-  const pending = useRef<number | null>(null);
-  const lastCommitted = useRef<number | null>(null);
+  const start = useRef<{
+    x: number;
+    startWidth: number;
+    initialValue: number;
+    currentWidth: number;
+    moved: boolean;
+    scale: number;
+    appWidth: number;
+    otherCol: number;
+    isKettuFrame: boolean;
+    isFlat: boolean;
+  } | null>(null);
+  const restoreRaf = useRef(0);
   const onDragRef = useRef(onDrag);
   onDragRef.current = onDrag;
-  const [dragging, setDragging] = useState(false);
   const sign = edge === "left" ? 1 : -1;
 
-  const cancelFrame = () => {
-    if (raf.current !== 0) {
-      cancelAnimationFrame(raf.current);
-      raf.current = 0;
+  const cancelRestore = () => {
+    if (restoreRaf.current !== 0) {
+      cancelAnimationFrame(restoreRaf.current);
+      restoreRaf.current = 0;
     }
-    pending.current = null;
+  };
+
+  const clearDirectOverrides = (resizerEl: HTMLDivElement | null, deferTransitionRestore: boolean) => {
+    const app = root.current;
+    const sideEl = sideRef.current;
+    const mainEl = mainRef.current;
+    const panelEl = panelRef.current;
+
+    if (app) app.style.gridTemplateColumns = "";
+    if (edge === "left") {
+      if (sideEl) sideEl.style.width = "";
+      if (resizerEl) resizerEl.style.left = "";
+    } else {
+      if (panelEl) panelEl.style.width = "";
+      if (resizerEl) resizerEl.style.right = "";
+    }
+
+    const restoreTransitions = () => {
+      restoreRaf.current = 0;
+      if (app) app.style.transition = "";
+      if (sideEl) sideEl.style.transition = "";
+      if (mainEl) mainEl.style.transition = "";
+      if (panelEl) panelEl.style.transition = "";
+    };
+
+    cancelRestore();
+    if (deferTransitionRestore && typeof requestAnimationFrame === "function") {
+      restoreRaf.current = requestAnimationFrame(restoreTransitions);
+    } else {
+      restoreTransitions();
+    }
   };
 
   useEffect(() => {
     return () => {
-      cancelFrame();
+      cancelRestore();
       if (start.current) {
         start.current = null;
+        elRef.current?.removeAttribute("data-dragging");
+        clearDirectOverrides(elRef.current, false);
         onDragRef.current(false);
       }
     };
@@ -1156,63 +1235,111 @@ function Resizer({
   const down = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const el = root.current;
-    const scale = el && el.offsetWidth ? el.getBoundingClientRect().width / el.offsetWidth : 1;
-    start.current = { x: e.clientX, width: value, scale: scale || 1 };
-    lastCommitted.current = value;
-    cancelFrame();
+    const appWidth = el ? el.offsetWidth : 0;
+    const scale = appWidth > 0 && el ? el.getBoundingClientRect().width / appWidth : 1;
+    const isKettuFrame = Boolean(el && el.classList.contains("kettu-frame"));
+    const isFlat = Boolean(
+      el &&
+        (el.dataset.layout === "flat" ||
+          (el.dataset.layout !== "inset" && el.closest('[data-shell="flat"]'))),
+    );
+    const measuredOther = edge === "left" ? otherCol : (sideRef.current?.offsetWidth ?? otherCol);
+    // Match the medium-window cap in affect.css (`min(--side-w, max(220px, 100cqi - 440px))`) so
+    // dragging starts from the visible edge without a dead zone on medium-width windows.
+    const cap =
+      edge === "left" && isKettuFrame && appWidth > NARROW
+        ? Math.max(220, appWidth - 440)
+        : max;
+    const startWidth = edge === "left" ? Math.min(value, cap) : value;
+
+    cancelRestore();
+    start.current = {
+      x: e.clientX,
+      startWidth,
+      initialValue: value,
+      currentWidth: startWidth,
+      moved: false,
+      scale: scale || 1,
+      appWidth,
+      otherCol: measuredOther,
+      isKettuFrame,
+      isFlat,
+    };
+
+    if (el) el.style.transition = "none";
+    if (sideRef.current) sideRef.current.style.transition = "none";
+    if (mainRef.current) mainRef.current.style.transition = "none";
+    if (panelRef.current) panelRef.current.style.transition = "none";
+
+    e.currentTarget.setAttribute("data-dragging", "");
     e.currentTarget.setPointerCapture(e.pointerId);
     e.preventDefault();
-    setDragging(true);
     onDrag(true);
   };
   const move = (e: ReactPointerEvent<HTMLDivElement>) => {
     const s = start.current;
     if (!s) return;
-    const width = Math.round(s.width + ((e.clientX - s.x) / s.scale) * sign);
+    if (e.buttons === 0) {
+      up(e);
+      return;
+    }
+    const width = Math.round(s.startWidth + ((e.clientX - s.x) / s.scale) * sign);
     if (onCollapse && width < min / 2) {
-      const committed = lastCommitted.current;
-      cancelFrame();
+      const committed = s.currentWidth;
+      const moved = s.moved;
       start.current = null;
-      setDragging(false);
+      e.currentTarget.removeAttribute("data-dragging");
+      clearDirectOverrides(e.currentTarget, false);
       onDrag(false);
-      if (committed !== null && committed !== s.width) onChange(committed);
+      if (moved && committed !== s.initialValue) {
+        e.currentTarget.setAttribute("aria-valuenow", String(committed));
+        onChange(committed);
+      }
       onCollapse();
       return;
     }
     const clamped = clamp(width, min, max);
-    if (clamped === pending.current || (pending.current === null && clamped === lastCommitted.current)) {
-      return;
-    }
-    pending.current = clamped;
-    if (raf.current === 0) {
-      raf.current = requestAnimationFrame(() => {
-        raf.current = 0;
-        const next = pending.current;
-        pending.current = null;
-        if (next === null || next === lastCommitted.current) return;
-        lastCommitted.current = next;
-        elRef.current?.setAttribute("aria-valuenow", String(next));
-        (onPreview ?? onChange)(next);
-      });
+    if (clamped === s.currentWidth) return;
+    s.moved = true;
+    s.currentWidth = clamped;
+
+    const app = root.current;
+    if (app) {
+      if (edge === "left") {
+        const effective =
+          s.isKettuFrame && s.appWidth > NARROW
+            ? Math.min(clamped, Math.max(220, s.appWidth - 440))
+            : clamped;
+        app.style.gridTemplateColumns = `${effective}px minmax(0, 1fr) ${s.otherCol}px`;
+        if (sideRef.current) sideRef.current.style.width = `${effective}px`;
+        e.currentTarget.style.left = `${effective - 6}px`;
+      } else {
+        app.style.gridTemplateColumns = `${s.otherCol}px minmax(0, 1fr) ${clamped}px`;
+        if (panelRef.current) {
+          panelRef.current.style.width = s.isFlat
+            ? `${clamped}px`
+            : `calc(${clamped}px - 1.5 * var(--frame-gap))`;
+        }
+        e.currentTarget.style.right = s.isFlat
+          ? `${clamped - 6}px`
+          : `calc(${clamped}px - var(--frame-gap) / 2 - 6px)`;
+      }
     }
   };
-  const up = () => {
+  const up = (e?: ReactPointerEvent<HTMLDivElement>) => {
     const s = start.current;
     if (!s) return;
-    const queued = pending.current;
-    cancelFrame();
+    const finalWidth = s.currentWidth;
+    const moved = s.moved;
     start.current = null;
-    const finalWidth = queued ?? lastCommitted.current ?? s.width;
-    if (queued !== null && queued !== lastCommitted.current) {
-      lastCommitted.current = queued;
-      elRef.current?.setAttribute("aria-valuenow", String(queued));
-      (onPreview ?? onChange)(queued);
-    }
-    setDragging(false);
-    onDrag(false);
-    if (finalWidth !== s.width) {
+    const handleEl = e?.currentTarget ?? elRef.current;
+    handleEl?.removeAttribute("data-dragging");
+    if (moved && finalWidth !== s.initialValue) {
+      handleEl?.setAttribute("aria-valuenow", String(finalWidth));
       onChange(finalWidth);
     }
+    clearDirectOverrides(handleEl, true);
+    onDrag(false);
   };
   const key = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     const step = e.shiftKey ? 48 : 16;
@@ -1235,7 +1362,10 @@ function Resizer({
       aria-valuemin={min}
       aria-valuemax={max}
       tabIndex={0}
-      data-dragging={dragging || undefined}
+      onMouseDown={(e) => {
+        // Prevent pointer grabs from stealing focus out of the editor (which forces a full reflow).
+        if (e.button === 0) e.preventDefault();
+      }}
       onPointerDown={down}
       onPointerMove={move}
       onPointerUp={up}
@@ -1421,8 +1551,23 @@ export function Popover({
   className?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const protectedContainer = useProtectedContainer();
+  const ownerModalId = useHostModalLayerId();
+  const useTopLayer = protectedContainer === null;
+  const [layerId] = useState(() => nextTopLayerId("as-popover"));
   const [place, setPlace] = useState({ side, align });
   useBackLayer(open, onClose);
+
+  // Promote into the controlled host Top Layer while open so popovers stack cleanly above
+  // inline protected surfaces and inside modals stay above their owning dialog.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!useTopLayer || !open || !el) return;
+    activateTopLayer({ id: layerId, element: el, tier: "popover", ownerId: ownerModalId });
+    return () => {
+      deactivateTopLayer(layerId);
+    };
+  }, [useTopLayer, open, layerId, ownerModalId]);
 
   // Mark enclosing virtualized thread items while a popover is open so paint containment lifts
   // without relying on a per-item `:has(.ui-as-popover)` selector across heavy thread subtrees.
@@ -1491,6 +1636,9 @@ export function Popover({
     window.addEventListener("scroll", onScroll, true);
     shadowRoot?.addEventListener("scroll", onScroll, true);
     el.addEventListener("animationend", onAnimationEnd);
+    const anchor = resolvePopoverAnchor(el);
+    const ro = typeof ResizeObserver !== "undefined" && anchor ? new ResizeObserver(schedule) : null;
+    if (anchor) ro?.observe(anchor);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(schedule) : null;
     mo?.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-open", "hidden"] });
 
@@ -1500,6 +1648,7 @@ export function Popover({
       window.removeEventListener("scroll", onScroll, true);
       shadowRoot?.removeEventListener("scroll", onScroll, true);
       el.removeEventListener("animationend", onAnimationEnd);
+      ro?.disconnect();
       mo?.disconnect();
     };
   }, [open, side, align]);
@@ -1556,7 +1705,16 @@ export function Popover({
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div ref={ref} data-overlay-layer="" className={["ui-as-popover", className].filter(Boolean).join(" ")} data-align={place.align} data-side={place.side} role="dialog">
+    <div
+      ref={ref}
+      popover={useTopLayer ? "manual" : undefined}
+      data-kettu-top-layer={useTopLayer ? "popover" : undefined}
+      data-overlay-layer=""
+      className={["ui-as-popover", className].filter(Boolean).join(" ")}
+      data-align={place.align}
+      data-side={place.side}
+      role="dialog"
+    >
       {children}
     </div>
   );
@@ -1660,10 +1818,60 @@ function onMenuKey(e: ReactKeyboardEvent<HTMLDivElement>) {
   }
 }
 
+/** Finds the direct `.ui-as-menu__sub` child of `list` containing `target`, if any. */
+function directSubmenuOf(list: HTMLElement, target: Element): Element | null {
+  let sub = target.closest(".ui-as-menu__sub");
+  while (sub && sub.parentElement !== list) {
+    sub = sub.parentElement?.closest(".ui-as-menu__sub") ?? null;
+  }
+  return sub;
+}
+
 /** List of actions or choices inside a popover */
-export function MenuList({ items, onPick }: { items: MenuItem[]; onPick: () => void }) {
+export function MenuList({
+  items,
+  onPick,
+  restOnChecked = false,
+}: {
+  items: MenuItem[];
+  onPick: () => void;
+  /** Keep the gliding fill resting on the checked item while nothing is pointed at. */
+  restOnChecked?: boolean;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || !supportsFineHover()) return;
+    return attachGlideFill(list, {
+      resolve: (target) => {
+        const sub = directSubmenuOf(list, target);
+        if (sub) {
+          // Keep the parent fill anchored on the submenu trigger while crossing the bridge or
+          // browsing a nested MenuList, which manages its own independent glide fill.
+          const trigger = sub.querySelector(":scope > .ui-as-menu__item");
+          return trigger && !trigger.matches(":disabled") ? trigger : null;
+        }
+        const row = target.closest(".ui-as-menu__item");
+        if (row && row.closest(".ui-as-menu__list") === list) {
+          return row.matches(":disabled") ? null : row;
+        }
+        if (target.closest(".ui-as-menu__heading, .ui-as-menu__empty")) return null;
+        return undefined;
+      },
+      ownsFill: restOnChecked
+        ? undefined
+        : (row) =>
+            row.matches('[aria-checked="true"]') && Boolean(list.closest(".k-select-anchor--full")),
+      rest: restOnChecked
+        ? () => list.querySelector(':scope > .ui-as-menu__item[aria-checked="true"]')
+        : undefined,
+      followFocus: true,
+    });
+  }, [restOnChecked]);
+
   return (
-    <div role="menu" className="ui-as-menu__list" onKeyDown={onMenuKey}>
+    <div ref={listRef} role="menu" className="ui-as-menu__list" onKeyDown={onMenuKey}>
       {items.length === 0 && <span className="ui-as-menu__empty">Nothing here yet</span>}
       {items.map((item, i) => {
         const face = (
@@ -3002,8 +3210,8 @@ export const css = /* css */ `
 .ui-as-user-menu { display: flex; align-items: center; gap: 2px; }
 .ui-as-user-action { flex: none; }
 .ui-as-user-menu > .ui-as-user { flex: 1; min-width: 0; }
-.ui-as-user-menu .ui-as-menu { width: 100%; }
-.ui-as-user-menu .ui-as-user-pop { width: 100%; min-width: 260px; }
+.ui-as-user-menu .ui-as-popover.ui-as-menu { width: var(--as-popover-anchor-w, 100%); }
+.ui-as-user-menu .ui-as-user-pop { width: var(--as-popover-anchor-w, 100%); min-width: min(260px, var(--as-popover-max-w, calc(100vw - 16px))); }
 /* The account menu's head: picture, name and email */
 .ui-as-account { display: flex; align-items: center; gap: 10px; padding: 8px 10px 10px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .ui-as-account img, .ui-as-account .ui-as-user__initials { flex: none; width: 30px; height: 30px; border-radius: 50%; font-size: 11px; }
@@ -3544,6 +3752,8 @@ a.ui-as-side__item { text-decoration: none; cursor: pointer; }
 .ui-as-popover[data-side="top"] { top: auto; bottom: calc(100% + 6px); transform-origin: bottom left; animation-name: ui-as-popover-up; }
 .ui-as-popover[data-side="top"][data-align="end"] { transform-origin: bottom right; }
 .ui-as-popover[data-side="right"] { top: auto; bottom: 0; left: calc(100% + 12px); transform-origin: bottom left; }
+:where(.ui-as-popover[popover]) { inset: auto; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; color: inherit; max-width: var(--as-popover-max-w, calc(100vw - 16px)); }
+.ui-as-popover[popover]:popover-open { position: fixed; }
 .ui-as-popover[data-overflow]:not(:has(> .ui-as-menu__list, .ui-pmc)) { overflow-y: auto; overscroll-behavior: contain; }
 /* ProfileMenu scrolls its own card when constrained so its flyout side submenu (.ui-pmc__side) stays unclipped */
 .ui-as-popover[data-overflow] .ui-pmc__card { max-height: var(--as-popover-max-h); overflow-y: auto; overscroll-behavior: contain; }
@@ -3566,6 +3776,8 @@ a.ui-as-side__item { text-decoration: none; cursor: pointer; }
 .ui-as-menu__title { display: block; padding: 6px 10px 4px; font-size: 12px; font-weight: 500; color: var(--faint); }
 .ui-as-menu__list {
   position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--hover);
   display: grid;
   align-content: start;
   flex: 1 1 auto;

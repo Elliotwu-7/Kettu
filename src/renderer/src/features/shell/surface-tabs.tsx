@@ -29,10 +29,18 @@ import {
   Tick02Icon,
   UnavailableIcon,
 } from '@hugeicons/core-free-icons'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
 import { useShallow } from 'zustand/react/shallow'
 import { useSessionBotWorkReadOnly } from '@renderer/stores/bots'
+import {
+  effectiveBrowserPanelEngine,
+  EXTERNAL_BROWSER_TAB_ID,
+  resolveBrowserSurfaceStripMode,
+  shouldFoldBrowserSurface,
+} from '@shared/browser'
 import type { SurfaceControl } from '@shared/control'
+import { countSwarmActivity } from '@shared/swarm'
 import { terminalTabTooltip } from '@shared/terminal-tab-tooltip'
 import type { AgentId } from '@shared/thread'
 import { SESSION_DEVICE_LIMIT, type DeviceInfo } from '@shared/device-host'
@@ -81,6 +89,7 @@ import { DeviceRow } from '@renderer/features/devices/device-row'
 import { useSessionView } from '@renderer/features/session/use-thread'
 import { markSwarmAutoOpenDismissed } from '@renderer/features/swarm/swarm-store'
 import { useSwarmContext } from '@renderer/features/swarm/use-swarm'
+import { useSwarmApprovals } from '@renderer/features/swarm/use-swarm-approvals'
 import { runSessionMenuAccelerator } from '@renderer/features/sidebar/session-menu-model'
 import { requestCloseAllTerminals } from '@renderer/features/terminal/close-all-terminals-model'
 import { TerminalFolderSubmenu } from '@renderer/features/terminal/terminal-folder-menu'
@@ -224,10 +233,6 @@ interface SurfaceItem {
   /** A terminal or tab the user opened that the agent may use, which the menu can take back. */
   shared: boolean
 }
-
-// Synthetic tab id representing an externally controlled desktop browser when the user manually
-// opens the Browser side panel.
-const EXTERNAL_BROWSER_TAB_ID = '__external__'
 
 // How far back from the thread's end a card asking for a tab is looked for: it waits at the end.
 const ASKING_LOOKBACK = 60
@@ -406,11 +411,23 @@ function useSingleItems(
   const boardNews = useBoardNews(sessionId)
   const chatNews = useSideChatNews(sessionId)
   const swarm = useSwarmContext(sessionId)
-  const swarmActiveCount = swarm.snapshot
-    ? swarm.snapshot.members.filter((member) => member.state === 'working').length
-    : (swarm.badge?.activeCount ?? 0)
-  const swarmNeeds = swarm.badge?.waitingApprovalCount ?? 0
-  const computer = useSessionView(sessionId ?? '')?.computer?.control
+  const { approvals: swarmApprovals } = useSwarmApprovals(
+    swarm.coordinatorSessionId,
+    swarm.snapshot,
+  )
+  const { workingCount: swarmActiveCount, needsYouCount: swarmNeeds } = countSwarmActivity(
+    swarm.snapshot,
+    swarmApprovals,
+    swarm.badge,
+  )
+  const computerView = useSessionView(sessionId ?? '')?.computer
+  const computerControlKind: SurfaceItem['control'] = !computerView
+    ? null
+    : computerView.ask
+      ? 'asks'
+      : computerView.control === 'you'
+        ? 'you'
+        : 'agent'
   const summary = useSessionsStore((s) => (sessionId ? s.byId[sessionId] : undefined))
   const sessionAgent = summary?.agentId ?? null
 
@@ -432,8 +449,7 @@ function useSingleItems(
                     label: t('shell:surfaces.swarmLive', { count: swarmActiveCount }),
                   }
                 : null
-        const control: SurfaceItem['control'] =
-          kind === 'computer' && computer ? (computer === 'you' ? 'you' : 'agent') : null
+        const control: SurfaceItem['control'] = kind === 'computer' ? computerControlKind : null
         const needs =
           kind === 'board' && !selected
             ? activity.needs
@@ -477,7 +493,7 @@ function useSingleItems(
     activity.needs,
     boardNews,
     chatNews,
-    computer,
+    computerControlKind,
     sessionAgent,
     hostId,
   ])
@@ -490,6 +506,7 @@ function useSurfaceItems(
   kinds: SurfaceKinds,
   includeTerminals: boolean,
   includeBoard: boolean,
+  readOnly: boolean,
 ): SurfaceItem[] {
   const { t } = useTranslation(['terminal', 'browser', 'devices', 'shell'])
   const { t: td } = useTranslation('devices')
@@ -511,6 +528,9 @@ function useSurfaceItems(
   )
   const externalBrowser = useBrowserStore((s) =>
     kinds.browser && browserSessionId ? s.externalBySession[browserSessionId] : undefined,
+  )
+  const externalTabOpen = useBrowserStore((s) =>
+    kinds.browser && browserSessionId ? s.externalTabOpen[browserSessionId] === true : false,
   )
   const devices = useDevicesStore((s) => s.devices)
   const deviceId = useDevicesStore((s) => (sessionId ? s.selected[sessionId] : undefined))
@@ -583,12 +603,18 @@ function useSurfaceItems(
       })
     }
     const asking = new Set(askingTabs.split('\n'))
-    const externalActive =
-      shown === 'browser' && externalBrowser !== undefined && externalBrowser.engine !== 'builtin'
-    if (externalActive) {
+    const browserEngine = effectiveBrowserPanelEngine(externalBrowser, readOnly)
+    const browserStripMode = resolveBrowserSurfaceStripMode({
+      engine: browserEngine,
+      shown,
+      externalTabOpen,
+    })
+    if (browserStripMode === 'external-tab' && externalBrowser) {
       const extName = externalBrowser.browserName
         ? shortBrowserName(externalBrowser.browserName)
-        : t('browser:external.engineChrome')
+        : externalBrowser.engine === 'extension'
+          ? t('browser:external.engineExtension')
+          : t('browser:external.engineChrome')
       const extControl = controlOf(externalBrowser.control)
       list.push({
         key: surfaceKey('browser', EXTERNAL_BROWSER_TAB_ID),
@@ -602,7 +628,7 @@ function useSurfaceItems(
         ]
           .filter(Boolean)
           .join(' · '),
-        selected: true,
+        selected: shown === 'browser',
         control: extControl,
         icon: <BrowserMark browser={browserMarkId(externalBrowser.browserName)} size={14} />,
         dot: null,
@@ -613,7 +639,7 @@ function useSurfaceItems(
         agent: agent(sessionAgent),
         shared: false,
       })
-    } else {
+    } else if (browserStripMode === 'builtin') {
       for (const tab of browser?.tabs ?? []) {
         const control =
           tab.id === browser?.agentTab
@@ -714,6 +740,8 @@ function useSurfaceItems(
     controls,
     browser,
     externalBrowser,
+    externalTabOpen,
+    readOnly,
     kinds.devices,
     devices,
     deviceId,
@@ -756,7 +784,9 @@ function selectSurface(panel: string, item: Pick<SurfaceItem, 'kind' | 'id' | 'k
   toggleSidePane(panel, item.kind, true)
   if (item.kind === 'terminal') showTerminal(panel, item.id)
   else if (item.kind === 'browser') {
-    if (browserSessionId && item.id !== EXTERNAL_BROWSER_TAB_ID) {
+    if (browserSessionId && item.id === EXTERNAL_BROWSER_TAB_ID) {
+      useBrowserStore.getState().setExternalTabOpen(browserSessionId, true)
+    } else if (browserSessionId) {
       void window.kettu.browser.selectTab(browserSessionId, item.id)
     }
   } else if (sessionId) selectDevice(sessionId, item.id)
@@ -797,11 +827,22 @@ export function SurfaceTabs({
   // Bot main chats and New session views always keep Board docked in the side panel tab strip.
   const boardFloating = useViewStore((s) => !isBotMain && isBoardFloatingNow(s, panel, phone))
   const kinds = useSurfaceKinds(panel, projectPath)
-  const items = useSurfaceItems(panel, projectPath, kinds, !terminalInBottom, !boardFloating)
+  const items = useSurfaceItems(
+    panel,
+    projectPath,
+    kinds,
+    !terminalInBottom,
+    !boardFloating,
+    readOnly,
+  )
   useGonePluginPanes(panel, panelHostId(panel, projectPath))
   const browserTabs = useBrowserStore((s) =>
     browserSessionId ? s.bySession[browserSessionId]?.tabs.length : 0,
   )
+  const externalBrowser = useBrowserStore((s) =>
+    browserSessionId ? s.externalBySession[browserSessionId] : undefined,
+  )
+  const browserEngine = effectiveBrowserPanelEngine(externalBrowser, readOnly)
   // Tabs whose close waits for the user's answer, the first one asked about.
   const [closing, setClosing] = useState<SurfaceItem[]>([])
   const [starting, setStarting] = useState(false)
@@ -814,11 +855,11 @@ export function SurfaceTabs({
     .join('\n')
   const { stripRef, tight } = useTabRowFit(`${signature}|${starting}`)
   const shown = useViewStore((s) => s.sidePane[panel])
-  const pages = items.filter(
+  const builtinPages = items.filter(
     (item) => item.kind === 'browser' && item.id !== EXTERNAL_BROWSER_TAB_ID,
   ).length
   const devices = items.filter((item) => item.kind === 'devices').length
-  const before = useRef({ pages, devices })
+  const before = useRef({ panel, engine: browserEngine, builtinPages, devices })
   // On macOS, maximized with the sidebar collapsed or in a narrow drawer shell, the head sits in
   // the window's top left corner and leaves room for the traffic lights and corner controls.
   const cornered = corneredArea && maximized
@@ -833,15 +874,31 @@ export function SurfaceTabs({
     if (sessionId && kinds.browser) void restorePages(sessionId)
   }, [sessionId, kinds.browser])
 
+  // Keep the synthetic external browser tab open in the strip once shown on an external engine.
+  useEffect(() => {
+    if (browserSessionId && browserEngine !== 'builtin' && shown === 'browser') {
+      useBrowserStore.getState().setExternalTabOpen(browserSessionId, true)
+    }
+  }, [browserSessionId, browserEngine, shown])
+
   // A page or device kind that loses its last tab some other way, such as the agent closing the
   // page or the device leaving, gives way to the row's other tabs. The terminals' store does this
   // for its own; a kind still opening its first tab has had none, so it stays.
   useEffect(() => {
     const was = before.current
-    before.current = { pages, devices }
-    if (shown === 'browser' && was.pages > 0 && pages === 0) foldSurface(panel, 'browser')
-    if (shown === 'devices' && was.devices > 0 && devices === 0) foldSurface(panel, 'devices')
-  }, [shown, pages, devices, panel])
+    before.current = { panel, engine: browserEngine, builtinPages, devices }
+    if (
+      shouldFoldBrowserSurface(
+        { panel: was.panel, engine: was.engine, builtinPages: was.builtinPages },
+        { panel, engine: browserEngine, builtinPages, shown },
+      )
+    ) {
+      foldSurface(panel, 'browser')
+    }
+    if (shown === 'devices' && was.panel === panel && was.devices > 0 && devices === 0) {
+      foldSurface(panel, 'devices')
+    }
+  }, [shown, panel, browserEngine, builtinPages, devices])
 
   // Ends what the tab holds, or for a kind of one only takes its tab off the row.
   const drop = useCallback(
@@ -851,7 +908,11 @@ export function SurfaceTabs({
         if (item.terminal.stale) forgetTerminal(item.id)
         else void killTerminal(item.id)
       } else if (item.kind === 'browser') {
-        if (!browserSessionId || item.id === EXTERNAL_BROWSER_TAB_ID) return
+        if (!browserSessionId) return
+        if (item.id === EXTERNAL_BROWSER_TAB_ID) {
+          useBrowserStore.getState().setExternalTabOpen(browserSessionId, false)
+          return
+        }
         const state = useBrowserStore.getState().bySession[browserSessionId]
         const closingTab = state?.tabs.find((tab) => tab.id === item.id)
         const endsTakeover =
@@ -925,7 +986,7 @@ export function SurfaceTabs({
       let pagesLeft = browserTabs ?? 0
       for (const item of going.filter((other) => !endsRun(other))) {
         drop(item, pagesLeft)
-        if (item.kind === 'browser') pagesLeft -= 1
+        if (item.kind === 'browser' && item.id !== EXTERNAL_BROWSER_TAB_ID) pagesLeft -= 1
       }
       setClosing((waiting) => [...waiting, ...going.filter(endsRun)])
     },

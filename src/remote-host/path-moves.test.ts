@@ -57,7 +57,7 @@ function late(transport: Transport, ms: number, sendMs = 0): Transport {
 }
 
 /**
- * A host on the relay at MAIN, which it hears through 100 ms late and sends through `sendsLate` ms
+ * A host on the relay at MAIN, which it hears through 250 ms late and sends through `sendsLate` ms
  * late, and with `regions` also on HK, which it hears at once; the device then ranks both, MAIN
  * first.
  */
@@ -103,8 +103,8 @@ async function setup({ regions = false, sendsLate = 0 } = {}) {
         server.accept(
           socket.url.startsWith(HK.replace('https', 'wss'))
             ? transport
-            : late(transport, 100, sendsLate),
-          'relay',
+            : late(transport, 250, sendsLate),
+          'official-relay',
         ),
       ),
     profile: () => null,
@@ -377,7 +377,10 @@ describe('a device moving its session between paths', () => {
             list.push(transport)
             serverTransports.set(origin, list)
             // HK is fast (10ms) and MAIN is a slower overseas backup (40ms).
-            server.accept(origin === HK ? late(transport, 10) : late(transport, 40), 'relay')
+            server.accept(
+              origin === HK ? late(transport, 10) : late(transport, 40),
+              'official-relay',
+            )
           }),
         profile: () => null,
         changed: () => {},
@@ -537,7 +540,10 @@ describe('a device moving its session between paths', () => {
         fetchInfo: relays.fetchInfo,
         accepted: (socket, origin) =>
           void webSocketTransport(socket, true).then((transport) =>
-            server.accept(origin === HK ? wrapHk(transport) : late(transport, 30), 'relay'),
+            server.accept(
+              origin === HK ? wrapHk(transport) : late(transport, 30),
+              'official-relay',
+            ),
           ),
         profile: () => null,
         changed: () => {},
@@ -672,7 +678,7 @@ describe("the web client's link moving between relay regions", () => {
       })
       cleanups.push(() => server.stop('stopping'))
 
-      // Two regions: the slow one's host side hears 100 ms late, the fast one is down at first.
+      // Two regions: the slow one's host side hears 250 ms late, the fast one is down at first.
       const dials = { slow: 0, fast: 0 }
       let fastUp = false
       const route = (key: 'slow' | 'fast'): LinkRoute => ({
@@ -682,7 +688,7 @@ describe("the web client's link moving between relay regions", () => {
           if (key === 'fast' && !fastUp) throw new Error('The region is down')
           dials[key]++
           const [deviceEnd, hostEnd] = memoryTransports()
-          server.accept(key === 'slow' ? late(hostEnd, 100) : hostEnd, 'relay')
+          server.accept(key === 'slow' ? late(hostEnd, 250) : hostEnd, 'official-relay')
           return deviceEnd
         },
       })
@@ -788,7 +794,7 @@ describe("the web client's link moving between relay regions", () => {
       const link = new HostLink({
         dial: async () => {
           const [deviceEnd, hostEnd] = memoryTransports()
-          server.accept(jittery(hostEnd), 'relay')
+          server.accept(jittery(hostEnd), 'official-relay')
           return deviceEnd
         },
         routes: () => [
@@ -797,7 +803,7 @@ describe("the web client's link moving between relay regions", () => {
             relay: true,
             dial: async () => {
               const [deviceEnd, hostEnd] = memoryTransports()
-              server.accept(jittery(hostEnd), 'relay')
+              server.accept(jittery(hostEnd), 'official-relay')
               return deviceEnd
             },
           },

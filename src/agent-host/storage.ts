@@ -77,7 +77,7 @@ import {
   type Routine,
   type RoutineRef,
 } from '@shared/routines'
-import type { AgentInit, RewindPoint } from './connection'
+import type { AgentInit, ForkPoint, RewindPoint } from './connection'
 import type { StorageWriteOutcome } from './disk-full'
 import { isVersion } from './versions'
 
@@ -533,6 +533,8 @@ export interface SessionRecord {
   customTitle?: string // the user's own title, which wins over the agent's
   cache?: PromptCache // the main thread's prompt cache as its last turn left it, for the sidebar
   model?: string // the model option as its last turn left it, which an estimate of the cache needs
+  /** Confirmed active reasoning effort (`thought_level`) from the agent's session config. */
+  effort?: string
   /** 本会话显式选用的第三方模型服务商；缺省表示不注入服务商覆盖。 */
   provider?: SessionProviderView
   /** 仅当用户显式从第三方服务商切回官方订阅时置为 true，此时允许隔离终端第三方配置。 */
@@ -1510,6 +1512,26 @@ function outsideOf(value: unknown): { outside?: OutsideValues } {
 const isContentList = (value: unknown): value is UserContent[] =>
   Array.isArray(value) && value.every(isUserContent)
 
+function forkPointOf(value: unknown): ForkPoint | null | undefined {
+  if (value === null) return null
+  if (
+    !isRecord(value) ||
+    !isString(value.messageId) ||
+    value.messageId === '' ||
+    !isString(value.text) ||
+    typeof value.occurrence !== 'number' ||
+    !Number.isInteger(value.occurrence) ||
+    value.occurrence < 1
+  ) {
+    return undefined
+  }
+  return {
+    messageId: value.messageId,
+    text: value.text,
+    occurrence: value.occurrence,
+  }
+}
+
 function rewoundOf(value: unknown): { rewound?: RewoundRecord } {
   if (
     !isRecord(value) ||
@@ -1529,6 +1551,7 @@ function rewoundOf(value: unknown): { rewound?: RewoundRecord } {
   ) {
     return {}
   }
+  const previousForkPoint = forkPointOf(value.point.previousForkPoint)
   const { carry } = carryOf(value.carry)
   return {
     rewound: {
@@ -1540,6 +1563,8 @@ function rewoundOf(value: unknown): { rewound?: RewoundRecord } {
         ref: value.point.ref,
         text: value.point.text,
         occurrence: value.point.occurrence,
+        ...(typeof value.point.isFirst === 'boolean' ? { isFirst: value.point.isFirst } : {}),
+        ...(previousForkPoint !== undefined ? { previousForkPoint } : {}),
       },
       ...(carry ? { carry } : {}),
       ...lastTurnOf(value.lastTurn),
@@ -1943,7 +1968,6 @@ function accountOf(value: unknown): AgentAccount | null {
     label: value.label,
     email: isString(value.email) ? value.email : null,
     ...(isString(value.tier) ? { tier: value.tier } : {}),
-    ...(isTime(value.signInEnds) ? { signInEnds: value.signInEnds } : {}),
   }
 }
 
@@ -2534,6 +2558,7 @@ function parseAgentProvidersConfig(value: unknown): AgentProvidersConfig | null 
   return {
     bindings,
     ...(defaultSelection ? { defaultSelection } : {}),
+    ...(value.officialDisabled === true ? { officialDisabled: true } : {}),
   }
 }
 

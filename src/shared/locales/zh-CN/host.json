@@ -177,6 +177,12 @@
         "noChange": "找不到这次对 MCP 服务器的更改",
         "noUndo": "这次更改不能撤销"
       },
+      "extensionChange": {
+        "gone": "这张扩展卡片已不再等待回答",
+        "answered": "这张扩展卡片已经回答过了",
+        "noChange": "找不到这次对扩展的更改",
+        "noUndo": "这次更改不能撤销"
+      },
       "bot": {
         "gone": "这张 Bot 确认卡片已不再等待回答",
         "answered": "这张 Bot 确认卡片已经回答过了"
@@ -273,7 +279,6 @@
     "notArchivedByAgent": {
       "title": "{{agent}} 没有归档此会话",
       "description": "它要求这一轮结束后归档，但这一轮留下了仍在运行的工作：{{work}}。",
-      "inViewDescription": "它要求这一轮结束后归档，但你正在查看此会话，已为你保留在侧栏。",
       "disabledDescription": "它要求这一轮结束后归档，但你已关闭「允许智能体归档会话」，已为你保留在侧栏。"
     },
     "scheduledJobs_other": "{{count}} 个定时唤醒",
@@ -425,6 +430,8 @@
     "mcpAdd": "想添加 MCP 服务器「{{name}}」",
     "mcpOn": "想开启 MCP 服务器「{{name}}」",
     "mcpOff": "想关闭 MCP 服务器「{{name}}」",
+    "extensionInstall": "想安装扩展「{{name}}」",
+    "extensionSwitch": "想调整扩展「{{name}}」",
     "botCreate": "想新建 Bot「{{name}}」",
     "botUpdate": "想修改 Bot「{{name}}」",
     "botDelete": "想删除 Bot「{{name}}」",
@@ -2089,7 +2096,9 @@
     "showHere": "“显示应用”只能在这台电脑上使用。",
     "fileAccessHere": "macOS 文件访问权限只能在那台 Mac 上授予。",
     "tooManyRequests": "这台设备等待处理的请求太多了",
-    "agentStopping": "智能体正在停止"
+    "agentStopping": "智能体正在停止",
+    "noticeNotFound": "这条提示已不存在",
+    "noticeCannotDismiss": "只有已恢复的本轮失败提示可以关闭"
   },
   "agentFile": {
     "foreign": "{{file}} 不属于这个会话的智能体",

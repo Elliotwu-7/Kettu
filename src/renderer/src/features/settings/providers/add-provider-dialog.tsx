@@ -8,7 +8,6 @@ import {
   Add01Icon,
   Alert02Icon,
   ArrowDown01Icon,
-  ArrowRight01Icon,
   ArrowUpRight01Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
@@ -20,6 +19,7 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { isProviderKeyQuota } from '@shared/agent-providers'
 import {
   isKettuDeepLink,
   parseProviderImportLink,
@@ -49,7 +49,14 @@ import type { AgentId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { ProviderMark } from '@renderer/components/providers/provider-mark'
+import { Checkbox } from '@renderer/components/ui/checkbox'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@renderer/components/ui/collapsible'
 import { Dialog } from '@renderer/components/ui/dialog'
+import { PANEL } from '@renderer/features/session/entries/helpers'
 import { errorMessage } from '@renderer/lib/host'
 import { agentName } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
@@ -65,18 +72,26 @@ import {
 } from '../settings-dialog'
 import {
   PARTNER_APPLY_URL,
+  balanceSpecToDraft,
   catalogGroupOf,
+  draftToBalanceSpec,
+  emptyBalanceSpecDraft,
   enabledModelsCount,
   formatCurrencyAmount,
   headersToRecord,
   hostOfEndpoints,
+  isBalanceSpecDraftValid,
   openExternalUrl,
   presetConsoleName,
   presetDescription,
   presetDisplayName,
+  presetRouteDisplayName,
   protocolShortName,
+  resolveActivePresetRoute,
   searchCatalogPresets,
+  type BalanceSpecDraft,
 } from './helpers'
+import { BalanceSpecFields } from './balance-fields'
 import { ModelFamilyPicker } from './model-family-picker'
 import { ProtocolTestTable, ProviderErrorAlert } from './provider-alert'
 
@@ -85,6 +100,15 @@ export type AddProviderStart =
   | { kind: 'preset'; preset: ProviderPreset }
   | { kind: 'custom' }
   | { kind: 'import'; draft: ProviderImportLink; nonce: number }
+
+export interface AddProviderFromAgentOfficialOption {
+  isNativeProviders: boolean
+  defaultChecked: boolean
+}
+
+export interface AddProviderCreateOptions {
+  disableOfficial?: boolean
+}
 
 type ScreenState =
   { kind: 'pick' } | { kind: 'preset'; preset: ProviderPreset } | { kind: 'custom' }
@@ -98,6 +122,19 @@ interface ImportNoticeState {
 }
 
 type KeyState = 'empty' | 'testing' | 'error' | 'ok'
+
+function defaultBalanceDraftForScreen(screen: ScreenState): BalanceSpecDraft {
+  if (screen.kind === 'custom') {
+    return { ...emptyBalanceSpecDraft(), reader: 'auto' }
+  }
+  if (screen.kind === 'preset') {
+    if (screen.preset.balance) return balanceSpecToDraft(screen.preset.balance)
+    if (!screen.preset.noBalanceApi && screen.preset.category !== 'local') {
+      return { ...emptyBalanceSpecDraft(), reader: 'auto' }
+    }
+  }
+  return emptyBalanceSpecDraft()
+}
 
 function buildInitialModelsFromPreset(preset: ProviderPreset): ProviderModel[] {
   return preset.models.map((m) => ({
@@ -209,6 +246,7 @@ export function AddProviderDialog({
   presets,
   existingProviders = [],
   fromAgentId = null,
+  fromAgentOfficialOption = null,
   onOpenChange,
   onTest,
   onCreate,
@@ -219,9 +257,14 @@ export function AddProviderDialog({
   existingProviders?: readonly ModelProvider[]
   /** When opened from an Agent's detail page, auto-enables on that agent and shows an inline note. */
   fromAgentId?: AgentId | null
+  /** Present only when opened from an agent whose official/native source is currently enabled. */
+  fromAgentOfficialOption?: AddProviderFromAgentOfficialOption | null
   onOpenChange: (open: boolean) => void
   onTest: (input: ProviderTestInput) => Promise<ProviderTestResult>
-  onCreate: (input: ProviderCreateInput) => Promise<ModelProvider>
+  onCreate: (
+    input: ProviderCreateInput,
+    options?: AddProviderCreateOptions,
+  ) => Promise<ModelProvider>
 }) {
   const { t } = useTranslation(['settings', 'common'])
   const { hostId } = useHostScope()
@@ -242,13 +285,21 @@ export function AddProviderDialog({
       ? presetBaseAddress(start.preset.endpoints)
       : '',
   )
+  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(() =>
+    start.kind === 'preset' ? (start.preset.routes?.[0]?.id ?? null) : null,
+  )
   const [overrideEndpoints, setOverrideEndpoints] = useState<ProviderEndpoints>(() =>
-    start.kind === 'preset' ? { ...start.preset.endpoints } : {},
+    start.kind === 'preset'
+      ? { ...(start.preset.routes?.[0]?.endpoints ?? start.preset.endpoints) }
+      : {},
   )
   const [authKind, setAuthKind] = useState<ProviderAuthKind>(() =>
     start.kind === 'preset' ? start.preset.authKind : 'bearer',
   )
   const [headers, setHeaders] = useState<Array<{ name: string; value: string }>>([])
+  const [balanceDraft, setBalanceDraft] = useState<BalanceSpecDraft>(() =>
+    defaultBalanceDraftForScreen(start.kind === 'import' ? { kind: 'pick' } : start),
+  )
   const [advOpen, setAdvOpen] = useState(false)
 
   const [testing, setTesting] = useState(false)
@@ -258,6 +309,10 @@ export function AddProviderDialog({
   )
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  const canOfferDisableOfficial = Boolean(fromAgentId && fromAgentOfficialOption)
+  const [disableOfficial, setDisableOfficial] = useState(() =>
+    Boolean(fromAgentId && fromAgentOfficialOption?.defaultChecked),
+  )
 
   const keyInputRef = useRef<HTMLInputElement>(null)
   const addressInputRef = useRef<HTMLInputElement>(null)
@@ -284,14 +339,21 @@ export function AddProviderDialog({
         ? presetBaseAddress(next.preset.endpoints)
         : '',
     )
-    setOverrideEndpoints(next.kind === 'preset' ? { ...next.preset.endpoints } : {})
+    setSelectedRouteId(next.kind === 'preset' ? (next.preset.routes?.[0]?.id ?? null) : null)
+    setOverrideEndpoints(
+      next.kind === 'preset'
+        ? { ...(next.preset.routes?.[0]?.endpoints ?? next.preset.endpoints) }
+        : {},
+    )
     setAuthKind(next.kind === 'preset' ? next.preset.authKind : 'bearer')
     setHeaders([])
+    setBalanceDraft(defaultBalanceDraftForScreen(next))
     setAdvOpen(false)
     setTesting(false)
     setTestResult(null)
     setModels(next.kind === 'preset' ? buildInitialModelsFromPreset(next.preset) : [])
     setSaveError(null)
+    setDisableOfficial(Boolean(fromAgentId && fromAgentOfficialOption?.defaultChecked))
   }
 
   const applyImportDraft = (draft: ProviderImportLink) => {
@@ -311,6 +373,8 @@ export function AddProviderDialog({
     setSaveError(null)
 
     if (resolved.kind === 'preset') {
+      const initialRoute = resolved.route ?? resolved.preset.routes?.[0] ?? null
+      const initialEndpoints = initialRoute ? initialRoute.endpoints : resolved.preset.endpoints
       const headerRows = resolved.headers
         ? Object.entries(resolved.headers).map(([name, value]) => ({ name, value }))
         : []
@@ -319,11 +383,13 @@ export function AddProviderDialog({
       setCustomName('')
       setCustomAddress('')
       setPresetAddress(
-        resolved.preset.category === 'local' ? presetBaseAddress(resolved.preset.endpoints) : '',
+        resolved.preset.category === 'local' ? presetBaseAddress(initialEndpoints) : '',
       )
-      setOverrideEndpoints({ ...resolved.preset.endpoints })
+      setSelectedRouteId(initialRoute?.id ?? null)
+      setOverrideEndpoints({ ...initialEndpoints })
       setAuthKind(resolved.preset.authKind)
       setHeaders(headerRows)
+      setBalanceDraft(defaultBalanceDraftForScreen({ kind: 'preset', preset: resolved.preset }))
       setAdvOpen(headerRows.length > 0)
       setModels(buildInitialModelsFromPreset(resolved.preset))
       setImportNotice({
@@ -345,14 +411,25 @@ export function AddProviderDialog({
       normalizedName !== '' &&
       existingProviders.some((p) => p.name.trim().toLowerCase() === normalizedName)
     setScreen({ kind: 'custom' })
+    setSelectedRouteId(null)
     setCustomName(resolved.name)
     setCustomAddress(resolved.baseUrl ?? '')
     setPresetAddress('')
     setOverrideEndpoints({ ...resolved.endpoints })
     setAuthKind(resolved.authKind)
     setHeaders(headerRows)
+    setBalanceDraft(
+      resolved.balanceSpec
+        ? balanceSpecToDraft(resolved.balanceSpec)
+        : defaultBalanceDraftForScreen({ kind: 'custom' }),
+    )
     setApiKey(resolved.apiKey ?? '')
-    setAdvOpen(hasExplicitEndpoints || resolved.authKind !== 'bearer' || headerRows.length > 0)
+    setAdvOpen(
+      hasExplicitEndpoints ||
+        resolved.authKind !== 'bearer' ||
+        headerRows.length > 0 ||
+        Boolean(resolved.balanceSpec),
+    )
     setModels(
       resolved.models.map((id) => ({
         id,
@@ -399,6 +476,7 @@ export function AddProviderDialog({
       setLinkBarOpen(false)
       setLinkInput('')
       setLinkError(null)
+      setDisableOfficial(Boolean(fromAgentId && fromAgentOfficialOption?.defaultChecked))
       if (start.kind === 'import') {
         applyImportDraft(start.draft)
       } else {
@@ -452,6 +530,14 @@ export function AddProviderDialog({
     return {}
   }, [screen, overrideEndpoints, testResult])
 
+  const activePresetRoute = useMemo(
+    () =>
+      screen.kind === 'preset'
+        ? resolveActivePresetRoute(screen.preset, effectiveEndpoints, selectedRouteId)
+        : null,
+    [screen, effectiveEndpoints, selectedRouteId],
+  )
+
   const isLocalPreset = screen.kind === 'preset' && screen.preset.category === 'local'
   const isLocalTarget =
     screen.kind === 'preset'
@@ -459,19 +545,20 @@ export function AddProviderDialog({
       : (customAddress.trim() !== '' && isLoopbackUrl(customAddress.trim())) ||
         isLocalEndpoints(overrideEndpoints)
 
-  const runTest = async (overrideKey?: string) => {
+  const runTest = async (overrideKey?: string, endpointsOverride?: ProviderEndpoints) => {
     if (screen.kind === 'pick') return
     const keyVal = (overrideKey ?? apiKey).trim()
     const customHdrs = headersToRecord(headers)
+    const targetEndpoints = endpointsOverride ?? effectiveEndpoints
 
     if (screen.kind === 'preset') {
-      if (providerProtocols({ endpoints: effectiveEndpoints }).length === 0) return
+      if (providerProtocols({ endpoints: targetEndpoints }).length === 0) return
       if (!isLocalTarget && !keyVal) return
     }
     if (
       screen.kind === 'custom' &&
       !customAddress.trim() &&
-      providerProtocols({ endpoints: effectiveEndpoints }).length === 0
+      providerProtocols({ endpoints: targetEndpoints }).length === 0
     ) {
       return
     }
@@ -479,12 +566,16 @@ export function AddProviderDialog({
     setTesting(true)
     setSaveError(null)
     try {
+      const testBalanceSpec =
+        !isLocalTarget && isBalanceSpecDraftValid(balanceDraft)
+          ? draftToBalanceSpec(balanceDraft)
+          : null
       let input: ProviderTestInput
       if (screen.kind === 'custom') {
         const hasManualOverrides = providerProtocols({ endpoints: overrideEndpoints }).length > 0
         input = {
           ...(hasManualOverrides
-            ? { endpoints: effectiveEndpoints }
+            ? { endpoints: targetEndpoints }
             : { baseUrl: customAddress.trim() }),
           authKind: keyVal
             ? authKind === 'none'
@@ -495,11 +586,12 @@ export function AddProviderDialog({
               : authKind,
           ...(Object.keys(customHdrs).length > 0 ? { headers: customHdrs } : {}),
           apiKey: keyVal || null,
+          balanceSpec: testBalanceSpec,
         }
       } else {
         input = {
           presetId: screen.preset.id,
-          endpoints: effectiveEndpoints,
+          endpoints: targetEndpoints,
           authKind: keyVal
             ? authKind === 'none'
               ? 'bearer'
@@ -509,11 +601,14 @@ export function AddProviderDialog({
               : authKind,
           ...(Object.keys(customHdrs).length > 0 ? { headers: customHdrs } : {}),
           apiKey: keyVal || null,
-          balanceSpec: screen.preset.balance ?? null,
+          balanceSpec: testBalanceSpec,
         }
       }
       const res = await onTest(input)
       setTestResult(res)
+      if (res.detectedBalanceSpec) {
+        setBalanceDraft(balanceSpecToDraft(res.detectedBalanceSpec))
+      }
       if (res.outcome === 'ok' || res.outcome === 'no_models_endpoint') {
         setModels((prev) => {
           if (screen.kind === 'preset') {
@@ -587,23 +682,27 @@ export function AddProviderDialog({
         ? summarizeImportTargetHosts(
             effectiveEndpoints,
             screen.kind === 'custom' ? customAddress.trim() || undefined : undefined,
+            screen.kind === 'custom' ? balanceDraft.url.trim() || undefined : undefined,
           )
         : [],
-    [importNotice, effectiveEndpoints, screen.kind, customAddress],
+    [importNotice, effectiveEndpoints, screen.kind, customAddress, balanceDraft.url],
   )
 
+  const canSaveAfterTest = testPassed || errorKind === 'insufficient_balance'
+  const balanceValid = isLocalTarget || isBalanceSpecDraftValid(balanceDraft)
+
   const canSubmit = (() => {
-    if (saving || testing || screen.kind === 'pick') return false
+    if (saving || testing || screen.kind === 'pick' || !balanceValid) return false
     if (screen.kind === 'preset') {
       if (providerProtocols({ endpoints: effectiveEndpoints }).length === 0) return false
       if (isLocalTarget) {
         return true
       }
-      return testPassed
+      return canSaveAfterTest
     }
     return (
       Boolean(customName.trim()) &&
-      (testPassed || providerProtocols({ endpoints: overrideEndpoints }).length > 0)
+      (canSaveAfterTest || providerProtocols({ endpoints: overrideEndpoints }).length > 0)
     )
   })()
 
@@ -627,18 +726,28 @@ export function AddProviderDialog({
           ? 'none'
           : authKind
       const customHdrs = headersToRecord(headers)
+      const finalBalanceSpec = isLocalTarget
+        ? null
+        : balanceDraft.reader === 'auto'
+          ? testResult?.detectedBalanceSpec
+            ? testResult.detectedBalanceSpec
+            : testResult?.outcome === 'ok' || testResult?.outcome === 'no_models_endpoint'
+              ? null
+              : draftToBalanceSpec(balanceDraft)
+          : draftToBalanceSpec(balanceDraft)
       const input: ProviderCreateInput =
         screen.kind === 'preset'
           ? {
               name: importNotice?.customName?.trim() || presetDisplayName(screen.preset),
               icon: screen.preset.icon,
               presetId: screen.preset.id,
+              ...(activePresetRoute ? { routeId: activePresetRoute.id } : {}),
               endpoints: finalEndpoints,
               authKind: finalAuth,
               ...(Object.keys(customHdrs).length > 0 ? { headers: customHdrs } : {}),
               apiKey: trimmedKey,
               currency: importNotice?.currency ?? screen.preset.currency ?? null,
-              balanceSpec: screen.preset.balance ?? null,
+              balanceSpec: finalBalanceSpec,
               models: models.length > 0 ? models : buildInitialModelsFromPreset(screen.preset),
             }
           : {
@@ -649,9 +758,16 @@ export function AddProviderDialog({
               ...(Object.keys(customHdrs).length > 0 ? { headers: customHdrs } : {}),
               apiKey: trimmedKey,
               ...(importNotice?.currency ? { currency: importNotice.currency } : {}),
+              balanceSpec: finalBalanceSpec,
               models,
             }
-      await onCreate(input)
+      const shouldDisableOfficial =
+        canOfferDisableOfficial && (testPassed || canSubmit) && disableOfficial
+      if (canOfferDisableOfficial) {
+        await onCreate(input, { disableOfficial: shouldDisableOfficial })
+      } else {
+        await onCreate(input)
+      }
       onOpenChange(false)
     } catch (e) {
       setSaveError(errorMessage(e))
@@ -740,12 +856,28 @@ export function AddProviderDialog({
       if (models.length > 0) {
         parts.push(t('providers.test.summaryModels', { count: models.length }))
       }
-      if (testResult.balance && testResult.balance.total !== null) {
-        parts.push(
-          t('providers.test.summaryBalance', {
-            amount: formatCurrencyAmount(testResult.balance.total, testResult.balance.currency),
-          }),
-        )
+      if (
+        testResult.balance &&
+        (testResult.balance.unlimited || testResult.balance.total !== null)
+      ) {
+        if (testResult.balance.unlimited) {
+          parts.push(t('providers.test.summaryKeyUnlimited'))
+        } else {
+          const amount = formatCurrencyAmount(
+            testResult.balance.total!,
+            testResult.balance.currency,
+          )
+          const effectiveBalanceSpec =
+            testResult.detectedBalanceSpec ??
+            draftToBalanceSpec(balanceDraft) ??
+            (screen.kind === 'preset' ? screen.preset.balance : null)
+          const isKeyQuota = isProviderKeyQuota(testResult.balance, effectiveBalanceSpec)
+          parts.push(
+            t(isKeyQuota ? 'providers.test.summaryKeyQuota' : 'providers.test.summaryBalance', {
+              amount,
+            }),
+          )
+        }
       }
       return (
         <span className="kmp-sum kmp-sum--ok">
@@ -1139,6 +1271,49 @@ export function AddProviderDialog({
                 </>
               )}
 
+              {/* Multi-route preset selector (e.g. China Accelerated vs CF Accelerated) */}
+              {screen.kind === 'preset' &&
+                screen.preset.routes &&
+                screen.preset.routes.length > 1 && (
+                  <div className="kmp-m5-field">
+                    <div className="kmp-m5-label">
+                      <label>{t('providers.add.routeLabel')}</label>
+                    </div>
+                    <div
+                      className="kmp-routes kmp-routes--full"
+                      role="group"
+                      aria-label={t('providers.add.routeLabel')}
+                    >
+                      {screen.preset.routes.map((route) => {
+                        const active = activePresetRoute?.id === route.id
+                        const routeHost = hostOfEndpoints(route.endpoints)
+                        return (
+                          <button
+                            key={route.id}
+                            type="button"
+                            className="kmp-routes__btn"
+                            aria-pressed={active}
+                            disabled={testing || saving}
+                            onClick={() => {
+                              setSelectedRouteId(route.id)
+                              const nextEndpoints = { ...route.endpoints }
+                              setOverrideEndpoints(nextEndpoints)
+                              if (testResult && apiKey.trim()) {
+                                void runTest(undefined, nextEndpoints)
+                              } else if (testResult) {
+                                setTestResult(null)
+                              }
+                            }}
+                          >
+                            <span>{presetRouteDisplayName(route)}</span>
+                            {routeHost && <small className="k-mono">{routeHost}</small>}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
               {/* API key + same-height Test button */}
               <div className="kmp-m5-field">
                 <div className="kmp-m5-label">
@@ -1275,7 +1450,7 @@ export function AddProviderDialog({
               </section>
 
               {/* Models family picker (shown once connected or models available after pass) */}
-              {testPassed && models.length > 0 && (
+              {canSaveAfterTest && models.length > 0 && (
                 <section className="kmp-m5-sec">
                   <div className="kmp-m5-h">
                     <h3>
@@ -1319,23 +1494,18 @@ export function AddProviderDialog({
               )}
 
               {/* Collapsible Advanced: per-protocol endpoint overrides, authKind, custom headers */}
-              <div className="kmp-m5-adv-wrap">
-                <button
-                  type="button"
-                  className="kmp-m5-adv"
-                  aria-expanded={advOpen}
-                  onClick={() => setAdvOpen((prev) => !prev)}
-                >
-                  <Icon icon={advOpen ? ArrowDown01Icon : ArrowRight01Icon} size={12} />
+              <Collapsible className="kmp-m5-adv-wrap" open={advOpen} onOpenChange={setAdvOpen}>
+                <CollapsibleTrigger className="kmp-m5-adv">
+                  <Icon icon={ArrowDown01Icon} size={12} />
                   {t('providers.add.advancedToggle')}
                   <span>
                     {screen.kind === 'custom'
                       ? t('providers.add.advancedHintCustom')
                       : t('providers.add.advancedHintPreset')}
                   </span>
-                </button>
+                </CollapsibleTrigger>
 
-                {advOpen && (
+                <CollapsibleContent className={PANEL}>
                   <div className="kmp-m5-adv-body">
                     {PROVIDER_PROTOCOLS.map((proto) => (
                       <div key={proto} className="kmp-m5-addr">
@@ -1436,9 +1606,24 @@ export function AddProviderDialog({
                         ))}
                       </div>
                     )}
+
+                    {!isLocalTarget && (
+                      <BalanceSpecFields
+                        draft={balanceDraft}
+                        endpoints={effectiveEndpoints}
+                        baseUrl={screen.kind === 'custom' ? customAddress : undefined}
+                        presetReader={
+                          screen.kind === 'preset' ? (screen.preset.balance?.reader ?? null) : null
+                        }
+                        onChange={(next) => {
+                          setBalanceDraft(next)
+                          if (testResult) setTestResult(null)
+                        }}
+                      />
+                    )}
                   </div>
-                )}
-              </div>
+                </CollapsibleContent>
+              </Collapsible>
 
               {/* Bottom next-step note (context-aware: Settings page vs Agent page) */}
               {testPassed && (
@@ -1459,6 +1644,37 @@ export function AddProviderDialog({
                   )}
                 </p>
               )}
+
+              {canOfferDisableOfficial &&
+                fromAgentId &&
+                fromAgentOfficialOption &&
+                (testPassed || canSubmit) && (
+                  <label className="kmp-m5-off">
+                    <Checkbox
+                      checked={disableOfficial}
+                      onCheckedChange={(checked) => setDisableOfficial(checked === true)}
+                    />
+                    <span className="kmp-m5-off__body">
+                      <span className="kmp-m5-off__title">
+                        {t(
+                          fromAgentOfficialOption.isNativeProviders
+                            ? 'providers.add.disableNativeTitle'
+                            : 'providers.add.disableOfficialTitle',
+                          { agent: agentName(fromAgentId, hostId) },
+                        )}
+                      </span>
+                      <span className="kmp-m5-off__desc">
+                        {t(
+                          fromAgentOfficialOption.defaultChecked
+                            ? 'providers.add.disableOfficialSignedOutDesc'
+                            : fromAgentOfficialOption.isNativeProviders
+                              ? 'providers.add.disableNativeDesc'
+                              : 'providers.add.disableOfficialDesc',
+                        )}
+                      </span>
+                    </span>
+                  </label>
+                )}
 
               <ControlError error={saveError} wrap />
             </div>

@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { cacheHitOf } from '@shared/prompt-cache'
 import {
   applyPatches,
+  isStepInfoNotice,
   threadEntries,
   threadFromSnapshot,
   type Patch,
@@ -24,6 +25,7 @@ import tools from './fixtures/tools.json'
 import {
   activeBranch,
   forkEntry,
+  isMachineSubagentTitle,
   mcpTool,
   piLastRequest,
   rewindEntry,
@@ -429,6 +431,45 @@ describe('other events', () => {
     ])
     expect(thread.session.title).toBe('Refactor auth')
     expect(effects).toEqual([{ kind: 'title', title: 'Refactor auth' }])
+  })
+
+  it('maps info extension notifications as collapsible step info notices while keeping warning and error top-level (#4559)', () => {
+    const { entries } = run([
+      {
+        type: 'extension_ui_request',
+        id: 'n-info',
+        method: 'notify',
+        message: 'RTK: git status -> rtk git status',
+        notifyType: 'info',
+      },
+      {
+        type: 'extension_ui_request',
+        id: 'n-default',
+        method: 'notify',
+        message: 'RTK: saved 82% tokens',
+      },
+      {
+        type: 'extension_ui_request',
+        id: 'n-warn',
+        method: 'notify',
+        message: 'RTK binary missing',
+        notifyType: 'warning',
+      },
+      {
+        type: 'extension_ui_request',
+        id: 'n-err',
+        method: 'notify',
+        message: 'RTK rewrite failed',
+        notifyType: 'error',
+      },
+    ])
+    expect(entries).toMatchObject([
+      { kind: 'notice', severity: 'info', title: 'RTK: git status -> rtk git status' },
+      { kind: 'notice', severity: 'info', title: 'RTK: saved 82% tokens' },
+      { kind: 'notice', severity: 'warning', title: 'RTK binary missing' },
+      { kind: 'notice', severity: 'error', title: 'RTK rewrite failed' },
+    ])
+    expect(entries.map((entry) => isStepInfoNotice(entry))).toEqual([true, true, false, false])
   })
 
   it("leave what belongs to the run or to pi's terminal UI to the connection", () => {
@@ -1021,5 +1062,217 @@ describe('where an edit from a message cuts', () => {
       entry: tree[2],
       hasPriorHistory: true,
     })
+  })
+})
+
+describe('pi-subagents tool semantics and subagent-notify custom messages (#5556)', () => {
+  it('formats semantic titles for subagent, bg_wait, subagent_supervisor, and subagents_enable', () => {
+    expect(
+      toolFacts(
+        'subagent',
+        { agent: 'scout', label: 'Map auth flow', task: 'Find token refresh' },
+        '/repo',
+      ),
+    ).toMatchObject({
+      title: 'Subagent (scout): Map auth flow',
+      description: 'Find token refresh',
+      toolKind: 'other',
+    })
+    expect(
+      toolFacts(
+        'subagent',
+        {
+          tasks: [
+            { agent: 'scout', label: 'Auth' },
+            { agent: 'worker', label: 'Cache' },
+          ],
+        },
+        '/repo',
+      ),
+    ).toMatchObject({ title: 'Subagents (2): Auth, Cache' })
+    expect(
+      toolFacts('subagent', { chain: [{ agent: 'worker' }, { agent: 'reviewer' }] }, '/repo'),
+    ).toMatchObject({ title: 'Subagent chain (2): worker -> reviewer' })
+    expect(toolFacts('subagent', { workflow: 'release-check' }, '/repo')).toMatchObject({
+      title: 'Subagent workflow: release-check',
+    })
+    expect(toolFacts('bg_wait', { ids: ['run-01a2b3c4'] }, '/repo')).toMatchObject({
+      title: 'Wait for subagent: run-01a2b3c4',
+    })
+    expect(toolFacts('bg_wait', { ids: ['r1', 'r2'] }, '/repo')).toMatchObject({
+      title: 'Wait for 2 subagents',
+    })
+    expect(
+      toolFacts('subagent_supervisor', { action: 'inspect', asyncId: 'wf-09e8d7c6' }, '/repo'),
+    ).toMatchObject({
+      title: 'Subagent supervisor: inspect (wf-09e8d7c6)',
+    })
+    expect(toolFacts('subagents_enable', { enabled: true }, '/repo')).toMatchObject({
+      title: 'Enable subagents',
+    })
+    expect(toolFacts('subagents_enable', { enabled: false }, '/repo')).toMatchObject({
+      title: 'Disable subagents',
+    })
+  })
+
+  it('forwards subagent-notify details even when display is false without dumping raw text into agent entries', () => {
+    const notified: Array<{ content: string; details: unknown; replaying: boolean }> = []
+    const mapper = new SessionMapper('/repo', {
+      onSubagentNotify: (payload) => notified.push(payload),
+    })
+    const thread = fresh()
+    const scope = newTurnScope()
+    let seq = 0
+    const context = (replaying: boolean): MapperContext => ({
+      thread,
+      replaying,
+      cancelling: false,
+      scope,
+      now: 1000,
+      nextId: () => `e:${++seq}`,
+      sessionIdFor: () => null,
+    })
+
+    const hiddenOut = mapper.entry(
+      {
+        type: 'custom_message',
+        id: 'entry_notify_01',
+        parentId: null,
+        customType: 'subagent-notify',
+        content: 'Background task completed: **scout**\n\nFound 3 handlers.',
+        display: false,
+        details: {
+          runs: [{ runId: 'run-01a2b3c4', agent: 'scout', status: 'completed' }],
+        },
+      },
+      context(true),
+    )
+    expect(notified).toHaveLength(1)
+    expect(notified[0]).toMatchObject({
+      replaying: true,
+      details: { runs: [{ runId: 'run-01a2b3c4', agent: 'scout', status: 'completed' }] },
+    })
+    expect(hiddenOut?.patches).toEqual([])
+
+    // Visible notifications render as a structured notice rather than a plain agent message.
+    const visibleOut = mapper.event(
+      {
+        type: 'message_end',
+        message: {
+          role: 'custom',
+          customType: 'subagent-notify',
+          content: 'Background task failed: **worker**\n\nBuild exited with code 1.',
+          display: true,
+          details: {
+            runs: [{ runId: 'run-fail-1', agent: 'worker', status: 'failed' }],
+          },
+        },
+      },
+      context(false),
+    )
+    expect(notified).toHaveLength(2)
+    expect(visibleOut?.patches).toHaveLength(1)
+    const added = visibleOut?.patches[0]
+    expect(added).toMatchObject({
+      op: 'entry.add',
+      entry: {
+        kind: 'notice',
+        severity: 'error',
+        title: 'Background task failed: worker',
+        description: 'Build exited with code 1.',
+      },
+    })
+    expect(thread.order).toEqual([])
+  })
+
+  it('skips session_info title updates for subagent sessions and machine-generated subagent names (#5856)', () => {
+    const makeState = (origin: 'user' | 'subagent', title: string | null) =>
+      threadFromSnapshot({
+        session: {
+          id: 's-title',
+          agentId: 'pi',
+          projectPath: CWD,
+          acpSessionId: 'pi-s-title',
+          title,
+          status: 'ready',
+          createdAt: 0,
+          updatedAt: 0,
+          config: [],
+          commands: [],
+          usage: null,
+          error: null,
+          turnStartedAt: null,
+          turnStartUsed: null,
+          parentId: origin === 'subagent' ? 'parent-1' : null,
+          origin,
+          subagent:
+            origin === 'subagent'
+              ? { description: null, canCancel: false, stateKnown: true, stopReason: null }
+              : null,
+          routine: null,
+          queue: [],
+          queuePaused: false,
+        },
+        entries: [],
+        seq: 0,
+      })
+
+    const ctxFor = (thread: ReturnType<typeof makeState>): MapperContext => ({
+      thread,
+      replaying: true,
+      cancelling: false,
+      scope: newTurnScope(),
+      now: 1000,
+      nextId: () => 'e:1',
+      sessionIdFor: () => null,
+    })
+
+    const machineName = 'subagent-delegate-7b945e68-ccd1-4fdb-ae0e-694966600001'
+    expect(isMachineSubagentTitle(machineName)).toBe(true)
+
+    // 1. Subagent origin ignores both session_info and session_info_changed (even with non-machine names).
+    const defaultMapper = new SessionMapper(CWD)
+    const subCtx = ctxFor(makeState('subagent', 'delegate'))
+    expect(
+      defaultMapper.entry(
+        { type: 'session_info', id: 'si-1', parentId: null, name: 'Other' },
+        subCtx,
+      ),
+    ).toBeNull()
+    expect(defaultMapper.event({ type: 'session_info_changed', name: 'Other' }, subCtx)).toBeNull()
+
+    // 2. Explicit ignoreSessionInfo option also suppresses session_info regardless of origin.
+    const subagentMapper = new SessionMapper(CWD, undefined, { ignoreSessionInfo: true })
+    const userCtx = ctxFor(makeState('user', 'delegate'))
+    expect(
+      subagentMapper.entry(
+        { type: 'session_info', id: 'si-2', parentId: null, name: 'Internal' },
+        userCtx,
+      ),
+    ).toBeNull()
+
+    // 3. Machine-generated subagent-<agent>-<uuid> names are rejected even on a default mapper.
+    expect(
+      defaultMapper.entry(
+        { type: 'session_info', id: 'si-3', parentId: null, name: machineName },
+        userCtx,
+      ),
+    ).toBeNull()
+    expect(
+      defaultMapper.event({ type: 'session_info_changed', name: machineName }, userCtx),
+    ).toBeNull()
+
+    // 4. Normal user sessions still apply regular session_info titles and title clears.
+    const normalOut = defaultMapper.entry(
+      { type: 'session_info', id: 'si-4', parentId: null, name: 'Refactor cache' },
+      userCtx,
+    )
+    expect(normalOut?.effects).toEqual([{ kind: 'title', title: 'Refactor cache' }])
+
+    const clearedOut = defaultMapper.entry(
+      { type: 'session_info', id: 'si-5', parentId: null, name: '' },
+      userCtx,
+    )
+    expect(clearedOut?.effects).toEqual([{ kind: 'title', title: null }])
   })
 })

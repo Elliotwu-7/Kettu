@@ -3,6 +3,7 @@
 import * as React from 'react'
 import { Menu as MenuPrimitive } from '@base-ui/react/menu'
 import { useProtectedContainer } from '@renderer/components/ui/protected-surface'
+import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import { cn } from 'cn'
 import { ArrowRight01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -24,14 +25,16 @@ function DropdownMenu({ open, defaultOpen, onOpenChange, ...props }: MenuPrimiti
   )
 }
 
-function DropdownMenuPortal({ container, ...props }: MenuPrimitive.Portal.Props) {
+function DropdownMenuPortal({ container, children, ...props }: MenuPrimitive.Portal.Props) {
   const protectedContainer = useProtectedContainer()
   return (
     <MenuPrimitive.Portal
       data-slot="dropdown-menu-portal"
       container={container ?? protectedContainer ?? undefined}
       {...props}
-    />
+    >
+      {container === undefined ? <HostPopoverTopLayer>{children}</HostPopoverTopLayer> : children}
+    </MenuPrimitive.Portal>
   )
 }
 
@@ -46,41 +49,47 @@ function DropdownMenuContent({
   side = 'bottom',
   sideOffset = 4,
   anchor,
+  restOnChecked,
   className,
   ...props
 }: MenuPrimitive.Popup.Props &
   Pick<
     MenuPrimitive.Positioner.Props,
     'align' | 'alignOffset' | 'anchor' | 'side' | 'sideOffset'
-  >) {
+  > & {
+    /** The highlight rests on the checked radio item while no item is highlighted. */
+    restOnChecked?: boolean
+  }) {
   const protectedContainer = useProtectedContainer()
   return (
     <MenuPrimitive.Portal container={protectedContainer ?? undefined}>
-      {/* The portal comes after the page, so its no-drag wins over a top bar's drag region under
-          it and a row lying over the bar still takes its clicks. */}
-      <MenuPrimitive.Positioner
-        className="isolate z-(--layer-menu) outline-none app-region-no-drag"
-        anchor={anchor}
-        align={align}
-        alignOffset={alignOffset}
-        side={side}
-        sideOffset={sideOffset}
-        collisionPadding={menuCollisionPadding}
-      >
-        <MenuPrimitive.Popup
-          data-slot="dropdown-menu-content"
-          data-kettu-slot="popover"
-          data-overlay-layer=""
-          className={cn(
-            'relative z-50 max-h-(--available-height) min-w-40 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-xl bg-popover p-1.25 text-popover-foreground shadow-menu duration-(--duration-fast) ease-standard outline-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:overflow-hidden data-closed:fade-out-0 data-closed:zoom-out-95',
-            className,
-          )}
-          {...props}
+      <HostPopoverTopLayer>
+        {/* The portal comes after the page, so its no-drag wins over a top bar's drag region under
+            it and a row lying over the bar still takes its clicks. */}
+        <MenuPrimitive.Positioner
+          className="isolate z-(--layer-menu) outline-none app-region-no-drag"
+          anchor={anchor}
+          align={align}
+          alignOffset={alignOffset}
+          side={side}
+          sideOffset={sideOffset}
+          collisionPadding={menuCollisionPadding}
         >
-          <GlideHighlight />
-          {children}
-        </MenuPrimitive.Popup>
-      </MenuPrimitive.Positioner>
+          <MenuPrimitive.Popup
+            data-slot="dropdown-menu-content"
+            data-kettu-slot="popover"
+            data-overlay-layer=""
+            className={cn(
+              'relative z-50 max-h-(--available-height) min-w-40 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-xl bg-popover p-1.25 text-popover-foreground shadow-menu duration-(--duration-fast) ease-standard outline-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:overflow-hidden data-closed:fade-out-0 data-closed:zoom-out-95',
+              className,
+            )}
+            {...props}
+          >
+            <GlideHighlight rest={restOnChecked ? '[data-checked]' : undefined} />
+            {children}
+          </MenuPrimitive.Popup>
+        </MenuPrimitive.Positioner>
+      </HostPopoverTopLayer>
     </MenuPrimitive.Portal>
   )
 }
@@ -236,28 +245,34 @@ function DropdownMenuRadioItem({
   className,
   children,
   inset,
+  check = true,
   ...props
 }: MenuPrimitive.RadioItem.Props & {
   inset?: boolean
+  /** False in a menu whose highlight rests on the checked item (`restOnChecked`). */
+  check?: boolean
 }) {
   return (
     <MenuPrimitive.RadioItem
       data-slot="dropdown-menu-radio-item"
       data-inset={inset}
       className={cn(
-        "relative flex min-h-row cursor-default items-center gap-2.5 rounded-lg px-2 py-1 text-menu outline-hidden select-none focus:text-accent-foreground data-inset:pl-8.25 data-disabled:pointer-events-none data-disabled:opacity-40 [&>svg:not([class*='text-'])]:text-icon [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.75 pr-8",
+        "relative flex min-h-row cursor-default items-center gap-2.5 rounded-lg px-2 py-1 text-menu outline-hidden select-none focus:text-accent-foreground data-inset:pl-8.25 data-disabled:pointer-events-none data-disabled:opacity-40 [&>svg:not([class*='text-'])]:text-icon [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.75",
+        check && 'pr-8',
         className,
       )}
       {...props}
     >
-      <span
-        className="pointer-events-none absolute top-0 right-2 flex h-row items-center justify-center [&_svg]:size-3"
-        data-slot="dropdown-menu-radio-item-indicator"
-      >
-        <MenuPrimitive.RadioItemIndicator>
-          <HugeiconsIcon icon={Tick02Icon} strokeWidth={1.9} aria-hidden />
-        </MenuPrimitive.RadioItemIndicator>
-      </span>
+      {check && (
+        <span
+          className="pointer-events-none absolute top-0 right-2 flex h-row items-center justify-center [&_svg]:size-3"
+          data-slot="dropdown-menu-radio-item-indicator"
+        >
+          <MenuPrimitive.RadioItemIndicator>
+            <HugeiconsIcon icon={Tick02Icon} strokeWidth={1.9} aria-hidden />
+          </MenuPrimitive.RadioItemIndicator>
+        </span>
+      )}
       {children}
     </MenuPrimitive.RadioItem>
   )

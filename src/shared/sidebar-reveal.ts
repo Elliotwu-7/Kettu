@@ -33,10 +33,6 @@ export function hostGroupKey(hostId: string | null): string {
   return `host:${hostId ?? SIDEBAR_THIS_COMPUTER}`
 }
 
-export function projectsSubgroupKey(hostId: string | null): string {
-  return `projects:${hostId ?? SIDEBAR_THIS_COMPUTER}`
-}
-
 export function noProjectStoreKey(hostId: string | null): string {
   return hostId ?? ''
 }
@@ -73,7 +69,6 @@ export interface SidebarRevealKeyBuilders {
   pinnedGroup?: string
   noProjectGroup?: (hostId: string | null) => string
   hostGroup?: (hostId: string | null) => string
-  projectsGroup?: (hostId: string | null) => string
   noProjectKey?: (hostId: string | null) => string
 }
 
@@ -90,6 +85,8 @@ export interface SidebarRevealInput {
    * reported as `'host-filtered'` so user-selected host filters are never silently overwritten.
    */
   hosts?: readonly (string | null)[] | null
+  /** Collect pinned items from all shown hosts into one top-level Pinned group. */
+  globalPins?: boolean
   /**
    * Session IDs holding unsent composer drafts: drafted rows stay visible past `rowsShown` and
    * sort below project-pinned rows in non-`custom` modes.
@@ -681,22 +678,27 @@ export function computeSessionRevealPlan(input: SidebarRevealInput): SidebarReve
   const pinnedGroup = input.keys?.pinnedGroup ?? SIDEBAR_PINNED_GROUP
   const getNoProjectGroup = input.keys?.noProjectGroup ?? noProjectGroupKey
   const getHostGroup = input.keys?.hostGroup ?? hostGroupKey
-  const getProjectsGroup = input.keys?.projectsGroup ?? projectsSubgroupKey
   const getNoProjectKey = input.keys?.noProjectKey ?? noProjectStoreKey
   const hasHostHeadings = (input.hosts?.length ?? 0) > 1
+  const pinsUnderHost = hasHostHeadings && !input.globalPins
 
   const expandCollapsedKeys: string[] = []
   const expandParentIds: string[] = []
   let showAllRowsKey: string | null = null
 
+  const openHost = (hostId: string | null) => {
+    if (hasHostHeadings) pushUnique(expandCollapsedKeys, getHostGroup(hostId))
+  }
+  // With host headings and per-host pins, pins live under their host heading; otherwise under Pinned.
+  const openPins = (hostId: string | null) => {
+    pushUnique(expandCollapsedKeys, pinsUnderHost ? getHostGroup(hostId) : pinnedGroup)
+  }
+
   const expandProjectFolder = (project: Project, hostId: string | null) => {
     if (project.pinnedAt != null) {
-      pushUnique(expandCollapsedKeys, pinnedGroup)
+      openPins(hostId)
     } else {
-      if (hasHostHeadings) {
-        pushUnique(expandCollapsedKeys, getHostGroup(hostId))
-        pushUnique(expandCollapsedKeys, getProjectsGroup(hostId))
-      }
+      openHost(hostId)
       if (project.groupId) {
         const groups = projectGroups[getNoProjectKey(hostId)] ?? []
         if (groups.some((group) => group.id === project.groupId)) {
@@ -711,7 +713,7 @@ export function computeSessionRevealPlan(input: SidebarRevealInput): SidebarReve
     case 'task-step': {
       pushUnique(expandParentIds, resolved.task.id)
       if (resolved.task.pinnedAt != null) {
-        pushUnique(expandCollapsedKeys, pinnedGroup)
+        openPins(resolved.hostId)
       } else if (resolved.project) {
         expandProjectFolder(resolved.project, resolved.hostId)
         if (
@@ -733,7 +735,7 @@ export function computeSessionRevealPlan(input: SidebarRevealInput): SidebarReve
       break
     }
     case 'pinned-session': {
-      pushUnique(expandCollapsedKeys, pinnedGroup)
+      openPins(resolved.hostId)
       if (resolved.adoptingTask) pushUnique(expandParentIds, resolved.adoptingTask.id)
       for (const parentId of resolved.ancestorSessionIds) pushUnique(expandParentIds, parentId)
       break
@@ -741,12 +743,8 @@ export function computeSessionRevealPlan(input: SidebarRevealInput): SidebarReve
     case 'scratch-session': {
       const noProject = noProjects[getNoProjectKey(resolved.hostId)]
       const groupKey = getNoProjectGroup(resolved.hostId)
-      if (noProject?.pinnedAt != null) {
-        pushUnique(expandCollapsedKeys, pinnedGroup)
-      } else if (hasHostHeadings) {
-        pushUnique(expandCollapsedKeys, getHostGroup(resolved.hostId))
-        pushUnique(expandCollapsedKeys, getProjectsGroup(resolved.hostId))
-      }
+      if (noProject?.pinnedAt != null) openPins(resolved.hostId)
+      else openHost(resolved.hostId)
       pushUnique(expandCollapsedKeys, groupKey)
       for (const parentId of resolved.ancestorSessionIds) pushUnique(expandParentIds, parentId)
       if (

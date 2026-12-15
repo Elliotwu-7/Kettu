@@ -19,7 +19,7 @@ import { noProjectKey, useProjectsStore } from '@renderer/stores/projects'
 import { hostGroup, noProjectGroup, useSessionsStore } from '@renderer/stores/sessions'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useTasksStore } from '@renderer/stores/tasks'
-import { PINNED_GROUP, projectsGroupKey, useViewStore } from '@renderer/stores/view'
+import { PINNED_GROUP, useViewStore } from '@renderer/stores/view'
 
 export type RevealSessionSource = 'manual' | 'auto'
 
@@ -45,7 +45,6 @@ const SIDEBAR_REVEAL_KEYS = {
   pinnedGroup: PINNED_GROUP,
   noProjectGroup,
   hostGroup,
-  projectsGroup: projectsGroupKey,
   noProjectKey,
 } as const
 
@@ -183,6 +182,7 @@ export function revealSession(
     noProjects: projectsState.noProjects,
     projectGroups: projectsState.projectGroups,
     hosts,
+    globalPins: useSettingsStore.getState().settings.appearance.sidebarPins === 'global',
     draftedIds: draftedIds(),
     shownBotIds: parseShownProjectBotIds(shownProjectBotIdsKey(useBotsStore.getState().byId)),
     fallbackTitle: i18n.t('app:newSession'),

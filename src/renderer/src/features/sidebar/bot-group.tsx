@@ -15,7 +15,12 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
-import { collectBotWorkflowTasks, resolveBotLiveSidebarState } from '@shared/bot-sidebar-state'
+import {
+  collectBotWorkflowTasks,
+  countVisibleRunningBotChats,
+  resolveBotLiveSidebarState,
+  resolveBotRowRunningHeader,
+} from '@shared/bot-sidebar-state'
 import {
   BOT_WORKING_STATUSES,
   botChats,
@@ -51,6 +56,7 @@ import { errorMessage } from '@renderer/lib/host'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
+import { useHostModelProviders } from '@renderer/stores/agent-providers'
 import { agentName } from '@renderer/stores/agents'
 import { openBotColumn } from '@renderer/stores/bot-panel'
 import { botsOn, requestsOfBot, useBotsStore } from '@renderer/stores/bots'
@@ -80,7 +86,6 @@ import {
 import {
   countBotRunningSessions,
   countHostRunningBots,
-  resolveHostBotsSection,
   shouldShowBotsSectionRunningBadge,
 } from './bot-group-model'
 import { BotMenuItems, BotSizeMenuItems, BotSubChatDialogs, BotSubChatMenuItems } from './bot-menu'
@@ -340,155 +345,12 @@ export function BotsGroup({
   )
 }
 
-/**
- * Multi-host "All computers" nested Bots subsection under each computer heading:
- * matches the symmetric Projects subsection with plain counts (no parentheses), direct
- * per-host creation, hover density menu, and a single-line quiet empty state when empty.
- */
+/** A host's Bots under its heading in the all-hosts view, with no heading of their own. */
 export function HostBots({ hostId, away }: { hostId: string | null; away: boolean }) {
-  const { t } = useTranslation('bots')
   const loaded = useBotsStore((s) => s.loaded)
   const botCount = useBotsStore((s) => botsOn(s.byId, s.homes, hostId).length)
-  const runningCount = useHostBotsRunningCount(hostId, away)
-  const density = useViewStore((s) => s.botDensity)
-  const open = useViewStore((s) => isBotsGroupOpen(s.collapsedProjects, hostId))
-  const [sizeOpen, setSizeOpen] = useState(false)
-  const [sizeMounted, setSizeMounted] = useState(false)
-  const [ctxOpen, setCtxOpen] = useState(false)
-  const [ctxMounted, setCtxMounted] = useState(false)
-
-  if (!loaded) return null
-
-  const section = resolveHostBotsSection({
-    hostId,
-    botCount,
-    open,
-    runningCount,
-    title: t('sidebar.section'),
-  })
-  const runningLabel = section.showRunningBadge
-    ? t('sidebar.runningCount', { count: runningCount })
-    : ''
-  const sizeMenuItems =
-    sizeMounted || ctxMounted ? <BotSizeMenuItems value={density} onChange={setBotDensity} /> : null
-
-  const headerLeft = section.collapsible ? (
-    <button
-      type="button"
-      data-sidebar-row=""
-      data-bots-group-toggle={section.foldKey}
-      tabIndex={-1}
-      aria-expanded={section.open}
-      onClick={() => toggleBotsGroup(hostId)}
-      onKeyDown={(event) => {
-        if (event.key === 'ArrowRight' && !section.open) toggleBotsGroup(hostId)
-        else if (event.key === 'ArrowLeft' && section.open) toggleBotsGroup(hostId)
-      }}
-      className="kettu-host-sub__btn kettu-side-label"
-    >
-      <span className="kettu-host-sub__title">{section.title}</span>
-      <span className="kettu-host-sub__count tabular-nums">{section.count}</span>
-      <span className="kettu-side-label__arrow" aria-hidden>
-        <Glyph icon={ArrowRight01Icon} size={11} />
-      </span>
-      {section.showRunningBadge && (
-        <SidebarRunningPill
-          count={runningCount}
-          label={runningLabel}
-          tone="subtle"
-          className="kettu-bot-section-running"
-        />
-      )}
-    </button>
-  ) : (
-    <div className="kettu-host-sub__btn kettu-host-sub__btn--static">
-      <span className="kettu-host-sub__title">{section.title}</span>
-      <span className="kettu-host-sub__empty">{t('sidebar.emptyInline')}</span>
-    </div>
-  )
-
-  return (
-    <div className="kettu-host-sub kettu-host-bots" role="group" aria-label={section.title}>
-      <div
-        className="kettu-host-sub__head kettu-host-bots__head"
-        data-menu={sizeOpen || ctxOpen || undefined}
-      >
-        {section.collapsible ? (
-          <ContextMenu
-            onOpenChange={(next) => {
-              setCtxOpen(next)
-              if (next) setCtxMounted(true)
-            }}
-            onOpenChangeComplete={(next) => {
-              if (!next) setCtxMounted(false)
-            }}
-          >
-            <ContextMenuTrigger render={headerLeft} />
-            {ctxMounted && <ContextMenuContent>{sizeMenuItems}</ContextMenuContent>}
-          </ContextMenu>
-        ) : (
-          headerLeft
-        )}
-        <span className="kettu-host-sub__tools">
-          {section.collapsible && (
-            <DropdownMenu
-              open={sizeOpen}
-              onOpenChange={(next) => {
-                setSizeOpen(next)
-                if (next) setSizeMounted(true)
-              }}
-              onOpenChangeComplete={(next) => {
-                if (!next) setSizeMounted(false)
-              }}
-            >
-              <DropdownMenuTrigger
-                render={
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    aria-label={t('sidebar.menu.rowSize')}
-                    title={t('sidebar.menu.rowSize')}
-                    className="ui-as-chat-row__tool kettu-bot-size-tool"
-                  />
-                }
-              >
-                <Glyph icon={UnfoldMoreIcon} size={13} />
-              </DropdownMenuTrigger>
-              {sizeMounted && (
-                <DropdownMenuContent align="end">{sizeMenuItems}</DropdownMenuContent>
-              )}
-            </DropdownMenu>
-          )}
-          {!away &&
-            (section.empty ? (
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label={t('sidebar.add')}
-                title={t('sidebar.add')}
-                onClick={() => openBotEditor(null, { hostId })}
-                className="kettu-host-sub__new"
-              >
-                <Glyph icon={Add01Icon} size={11.5} />
-                <span>{t('sidebar.newShort')}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label={t('sidebar.add')}
-                title={t('sidebar.add')}
-                onClick={() => openBotEditor(null, { hostId })}
-                className="ui-as-chat-row__tool kettu-host-sub__add"
-              >
-                <Glyph icon={Add01Icon} size={13.5} />
-              </button>
-            ))}
-        </span>
-      </div>
-      {section.showList && <BotList hostId={hostId} away={away} />}
-    </div>
-  )
+  if (!loaded || botCount === 0) return null
+  return <BotList hostId={hostId} away={away} />
 }
 
 /** 单台电脑下的 Bot 列表，支持拖拽排序。 */
@@ -595,24 +457,38 @@ const BotRow = memo(function BotRow({
   const tree = useSessionsStore(
     useShallow((s) => botWorkTrees(s.byId).get(bot.id) ?? EMPTY_BOT_TREES),
   )
-  const hasPendingSend = useBotsStore(
-    (s) =>
-      Boolean(s.pendingMain?.[bot.id]) ||
-      openChats.some((chat) => Boolean(s.pendingChat?.[chat.id])),
+  const pendingMain = useBotsStore((s) => Boolean(s.pendingMain?.[bot.id]))
+  const pendingChat = useBotsStore(
+    useShallow((s) => {
+      const map: Record<string, boolean> = {}
+      for (const chat of openChats) {
+        if (s.pendingChat?.[chat.id]) map[chat.id] = true
+      }
+      return map
+    }),
   )
+  const hasPendingSend = pendingMain || Object.keys(pendingChat).length > 0
   const workflowTasks = useTasksStore(
     useShallow((s) => collectBotWorkflowTasks(bot, requests, s.summaries)),
   )
   const channels = useBotChannels(bot.id)
 
+  const { providers: hostProviders } = useHostModelProviders(home)
   const modelChoices = useAgentOptionsStore(
     (s) =>
       optionsOn(s, home)[bot.agentId]?.config?.find((option) => option.category === 'model')
         ?.choices,
   )
   const modelShort = useMemo(
-    () => formatBotModelShort(bot.agentId, bot.model, agentName(bot.agentId), modelChoices),
-    [bot.agentId, bot.model, modelChoices],
+    () =>
+      formatBotModelShort(
+        bot.agentId,
+        bot.model,
+        agentName(bot.agentId),
+        modelChoices,
+        hostProviders,
+      ),
+    [bot.agentId, bot.model, modelChoices, hostProviders],
   )
 
   const liveState = useMemo(
@@ -653,8 +529,6 @@ const BotRow = memo(function BotRow({
       liveState.liveWorkingCount,
     )
   }, [bot, chatSummaries, tree, requests, away, liveState.liveWorkingCount])
-  const showRowRunningBadge =
-    !away && status.waiting === 0 && !status.failed && runningSessionCount > 0
   const openNeedsYou = () => {
     openBot(bot.id)
     openBotColumn(bot.id, 'tasks')
@@ -678,11 +552,63 @@ const BotRow = memo(function BotRow({
     () => (showSubchats ? sortBotSidebarChats(bot, openChats, chatSummaries) : []),
     [showSubchats, bot, openChats, chatSummaries],
   )
+  const visibleChats = useMemo(() => orderedChats.slice(0, MAX_EXPANDED_CHATS), [orderedChats])
   const defaultChatId = botDefaultChat(bot)?.id ?? null
   const activeChatId = shownChatId ?? defaultChatId ?? orderedChats[0]?.id ?? null
+  const visibleRunningChatCount = useMemo(
+    () =>
+      showSubchats
+        ? countVisibleRunningBotChats({
+            openChats,
+            visibleChats,
+            chatSummaries,
+            defaultChatId,
+            pendingMain,
+            pendingChatIds: pendingChat,
+            away,
+          })
+        : 0,
+    [
+      showSubchats,
+      openChats,
+      visibleChats,
+      chatSummaries,
+      defaultChatId,
+      pendingMain,
+      pendingChat,
+      away,
+    ],
+  )
+  const headerRunning = useMemo(
+    () =>
+      resolveBotRowRunningHeader({
+        away,
+        showSubchats,
+        waitingCount: status.waiting,
+        failed: status.failed,
+        running: status.running,
+        totalRunningCount: runningSessionCount,
+        visibleRunningChatCount,
+      }),
+    [
+      away,
+      showSubchats,
+      status.waiting,
+      status.failed,
+      status.running,
+      runningSessionCount,
+      visibleRunningChatCount,
+    ],
+  )
+  const headerIndicatorStatus = useMemo(
+    () =>
+      headerRunning.suppressRunningIndicator
+        ? { ...status, running: false, starting: false }
+        : status,
+    [headerRunning.suppressRunningIndicator, status],
+  )
   // 展开子对话时选中高亮落在当前打开的子对话上，与项目会话行一致。
-  const chatSelected =
-    viewing && orderedChats.slice(0, MAX_EXPANDED_CHATS).some((chat) => chat.id === activeChatId)
+  const chatSelected = viewing && visibleChats.some((chat) => chat.id === activeChatId)
   const avatarSize = DENSITY_AVATAR_SIZE[density]
 
   const menuItems =
@@ -752,11 +678,17 @@ const BotRow = memo(function BotRow({
             </span>
           )}
           <span className="kettu-bot-row__top-end">
-            <BotRowTime away={away} running={status.running} lastActivityAt={lastActivityAt} />
-            {showRowRunningBadge ? (
+            {!headerRunning.hideTimeText && (
+              <BotRowTime
+                away={away}
+                running={headerRunning.showActiveNow}
+                lastActivityAt={lastActivityAt}
+              />
+            )}
+            {headerRunning.showRunningBadge ? (
               <SidebarRunningPill
-                count={runningSessionCount}
-                label={t('bots:sidebar.runningCount', { count: runningSessionCount })}
+                count={headerRunning.badgeCount}
+                label={t('bots:sidebar.runningCount', { count: headerRunning.badgeCount })}
                 className="ml-0"
               />
             ) : !away && status.waiting > 0 ? (
@@ -778,8 +710,8 @@ const BotRow = memo(function BotRow({
                 </span>
               </RowEnd>
             ) : (
-              <RowEnd empty={!hasSessionIndicator(status, null)}>
-                <SessionIndicator status={status} expiring={null} />
+              <RowEnd empty={!hasSessionIndicator(headerIndicatorStatus, null)}>
+                <SessionIndicator status={headerIndicatorStatus} expiring={null} />
               </RowEnd>
             )}
           </span>

@@ -55,6 +55,15 @@ const started = startRemoteHost(
           }
           return
         }
+        if (message?.type === 'remote-host:open-rd-viewer') {
+          const port = ports[0]
+          if (port && typeof message.hostId === 'string' && message.hostId.length > 0) {
+            started.openRemoteDesktopViewer(message.hostId, message.params, channel(port))
+          } else {
+            port?.close()
+          }
+          return
+        }
         if (message?.type !== 'remote-host:port' && message?.type !== 'remote-host:host-port') {
           return listener(message)
         }
@@ -72,6 +81,24 @@ const started = startRemoteHost(
       askPort((requestId) => ({ type: 'remote-host:open-terminal-port', requestId, device })),
     openDevicePort: (device) =>
       askPort((requestId) => ({ type: 'remote-host:open-device-port', requestId, device })),
+    openRemoteDesktopPort: (device, via) =>
+      askPort((requestId) => ({
+        type: 'remote-host:open-remote-desktop-port',
+        requestId,
+        device,
+        via,
+      })),
+    openRemoteDesktopLanePort: ({ device, via, channel, meta }) =>
+      askPort((requestId) => ({
+        type: 'remote-host:open-remote-desktop-lane-port',
+        requestId,
+        device,
+        via,
+        channel,
+        ...(meta !== undefined ? { meta } : {}),
+      })) as Promise<PortChannel<
+        import('../main/remote-desktop/host-service').RemoteDesktopLanePortMessage
+      > | null>,
     openMainPort: (hostId) =>
       askPort((requestId) => ({ type: 'remote-host:open-host-port', requestId, hostId })),
   },

@@ -277,7 +277,12 @@ export class BrowserTools {
     projectPath = '',
     waiting?: (waiting: boolean) => void,
     allowTab?: string,
-    options?: { allowTarget?: string; allowUpload?: string; isolated?: boolean },
+    options?: {
+      allowTarget?: string
+      allowUpload?: string
+      isolated?: boolean
+      strictOrigins?: boolean
+    },
   ): Promise<BrowserCallAnswer> {
     const startedAt = Date.now()
     if (!isName(tool)) {
@@ -345,6 +350,9 @@ export class BrowserTools {
     }
     // The page's rules read the project its always-allowed sites are stored under.
     this.deps.views.setProject(sessionId, projectPath)
+    if (options?.strictOrigins !== undefined) {
+      this.deps.views.setStrictOrigins(sessionId, options.strictOrigins)
+    }
     // A wait for a new origin and a wait for the user may overlap; the call's limit grows while
     // either lasts, and main's execution timeout pauses for the same duration.
     const report = waiting ?? ((on: boolean) => this.deps.waiting?.(callId, on))
@@ -492,11 +500,15 @@ export class BrowserTools {
   ): Promise<BrowserCallAnswer> {
     const builtinOnline = this.deps.views.hasWindow()
     if (this.deps.external) {
-      return this.deps.external.selectTarget(sessionId, target, {
+      const answer = await this.deps.external.selectTarget(sessionId, target, {
         isolated,
         builtinOnline,
         allowTarget,
       })
+      if ('result' in answer && this.deps.external.engineOf(sessionId) === 'builtin') {
+        this.deps.views.reattachVisibleWindow?.(sessionId)
+      }
+      return answer
     }
     const lower = target.trim().toLowerCase()
     if (isolated && lower !== 'builtin') {

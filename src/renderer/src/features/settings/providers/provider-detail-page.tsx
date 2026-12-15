@@ -13,11 +13,16 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { isProviderKeyQuota, resolveConvertedProtocolProbe } from '@shared/agent-providers'
 import {
   PROVIDER_PROTOCOLS,
+  providerProtocols,
   type ModelProvider,
   type ProviderModel,
   type ProviderPreset,
+  type ProviderPresetRoute,
+  type ProviderProtocol,
+  type ProviderProtocolTestResult,
   type ProviderSyncModelsResult,
 } from '@shared/providers'
 import { Icon } from '@renderer/components/affect/app-shell'
@@ -36,6 +41,7 @@ import { toast } from '@renderer/components/ui/toast'
 import { mediumAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { useNow } from '@renderer/lib/use-now'
+import { useConnectionStore } from '@renderer/stores/connection'
 import { useHostScope } from '@renderer/stores/host-scope'
 import {
   loadHostProviders,
@@ -43,7 +49,7 @@ import {
   useProvidersActions,
 } from '@renderer/stores/providers'
 import { openProviderSettings } from '@renderer/stores/view'
-import { ControlError, IconAction, SetButton } from '../controls'
+import { ControlError, IconAction, SetButton, WindowRevokedNotice } from '../controls'
 import { EmptyCard, PendingCard } from '../rows'
 import {
   enabledModelsCount,
@@ -52,14 +58,16 @@ import {
   hostOfEndpoints,
   openExternalUrl,
   presetConsoleName,
+  presetRouteDisplayName,
   protocolBrandId,
   protocolShortName,
   providerErrorKindOf,
+  resolveActivePresetRoute,
   shortEndpointUrl,
   type ModelPickerFilterTab,
 } from './helpers'
 import { ModelFamilyPicker } from './model-family-picker'
-import { ProviderErrorAlert } from './provider-alert'
+import { ConvertedProtocolStatus, ProviderErrorAlert } from './provider-alert'
 import {
   EditEndpointsDialog,
   ModelMetaDialog,
@@ -72,6 +80,8 @@ export function ProviderDetailPage({ providerId }: { providerId: string }) {
   const { t } = useTranslation('settings')
   const { hostId, request } = useHostScope()
   const state = useHostProviders(hostId)
+  const connectionRevoked = useConnectionStore((s) => s.agentHost === 'revoked')
+  const windowRevoked = state.windowRevoked || connectionRevoked
   const actions = useProvidersActions()
 
   useEffect(() => {
@@ -79,6 +89,10 @@ export function ProviderDetailPage({ providerId }: { providerId: string }) {
       void loadHostProviders({ hostId, request })
     }
   }, [hostId, request, state.loaded, state.loading])
+
+  useEffect(() => {
+    void actions.refreshModels({ providerIds: [providerId] }).catch(() => {})
+  }, [actions, providerId])
 
   const provider = useMemo(
     () => state.providers.find((item) => item.id === providerId) ?? null,
@@ -101,13 +115,23 @@ export function ProviderDetailPage({ providerId }: { providerId: string }) {
           <Icon icon={ArrowLeft01Icon} size={14} />
           {t('providers.detail.back')}
         </button>
-        <EmptyCard title={t('providers.list.empty')} />
+        {windowRevoked ? (
+          <WindowRevokedNotice className="kmp-detail-alert" />
+        ) : (
+          <EmptyCard title={t('providers.list.empty')} />
+        )}
       </div>
     )
   }
 
   return (
-    <ProviderDetailBody key={provider.id} provider={provider} preset={preset} actions={actions} />
+    <ProviderDetailBody
+      key={provider.id}
+      provider={provider}
+      preset={preset}
+      actions={actions}
+      windowRevoked={windowRevoked}
+    />
   )
 }
 
@@ -115,10 +139,12 @@ function ProviderDetailBody({
   provider,
   preset,
   actions,
+  windowRevoked,
 }: {
   provider: ModelProvider
   preset: ProviderPreset | null
   actions: ReturnType<typeof useProvidersActions>
+  windowRevoked: boolean
 }) {
   const { t } = useTranslation('settings')
   const now = useNow()
@@ -187,6 +213,28 @@ function ProviderDetailBody({
       ? `${t('providers.list.statusConnected')} · ${testedAgoLabel}`
       : t('providers.list.statusConnected')
   })()
+
+  const activePresetRoute = useMemo(
+    () => resolveActivePresetRoute(preset, provider.endpoints, provider.routeId),
+    [preset, provider.endpoints, provider.routeId],
+  )
+
+  const handleSelectRoute = (route: ProviderPresetRoute) => {
+    if (activePresetRoute?.id === route.id) return
+    setActionError(null)
+    void testRefresh
+      .run(async () => {
+        await actions.updateProvider(provider.id, {
+          routeId: route.id,
+          endpoints: { ...route.endpoints },
+        })
+        if (provider.key.set || provider.isLocal) {
+          await actions.test({ providerId: provider.id })
+        }
+        await actions.refresh()
+      })
+      .catch((e: unknown) => setActionError(errorMessage(e)))
+  }
 
   const runConnectionTest = () => {
     setActionError(null)
@@ -276,6 +324,22 @@ function ProviderDetailBody({
   const hasBalanceApi = !provider.isLocal && provider.balanceSpec !== null
   const dashboardUrl = preset?.dashboardUrl || preset?.keyUrl || null
   const isTesting = testRefresh.phase === 'turning'
+  const effectiveProtocolResults = useMemo<Partial<
+    Record<ProviderProtocol, ProviderProtocolTestResult>
+  > | null>(() => {
+    if (provider.status.protocols) return provider.status.protocols
+    if (provider.status.state !== 'connected') return null
+    const synthetic: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>> = {}
+    for (const proto of providerProtocols(provider)) {
+      synthetic[proto] = {
+        protocol: proto,
+        status: 'ok',
+        url: provider.endpoints[proto] ?? null,
+        latencyMs: provider.status.latencyMs,
+      }
+    }
+    return Object.keys(synthetic).length > 0 ? synthetic : null
+  }, [provider])
 
   const allSelected = totalCount > 0 && enabledCount === totalCount
   const newModelsCount = useMemo(
@@ -296,6 +360,8 @@ function ProviderDetailBody({
         <Icon icon={ArrowLeft01Icon} size={14} />
         {t('providers.detail.back')}
       </button>
+
+      {windowRevoked && <WindowRevokedNotice className="kmp-detail-alert" />}
 
       {/* Compact hero */}
       <header className="kmp-hero">
@@ -509,31 +575,85 @@ function ProviderDetailBody({
             </span>
           </div>
 
-          {/* Rows 2-4: Per-protocol endpoints and last test status */}
+          {/* Optional Row: Multi-route selector (e.g. China Accelerated vs CF Accelerated) */}
+          {preset?.routes && preset.routes.length > 1 && (
+            <div className="kmp-row">
+              <span className="kmp-row__l">{t('providers.detail.connection.route')}</span>
+              <span className="kmp-row__r">
+                {!activePresetRoute && (
+                  <span className="kmp-meta">{t('providers.detail.connection.routeCustom')}</span>
+                )}
+                <div
+                  className="kmp-routes kmp-routes--compact"
+                  role="group"
+                  aria-label={t('providers.detail.connection.route')}
+                >
+                  {preset.routes.map((route) => {
+                    const active = activePresetRoute?.id === route.id
+                    return (
+                      <button
+                        key={route.id}
+                        type="button"
+                        className="kmp-routes__btn"
+                        aria-pressed={active}
+                        disabled={isTesting}
+                        onClick={() => handleSelectRoute(route)}
+                      >
+                        <span>{presetRouteDisplayName(route)}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </span>
+            </div>
+          )}
+
+          {/* Rows 2-5: Per-protocol endpoints and last test status */}
           {PROVIDER_PROTOCOLS.map((proto) => {
             const url = provider.endpoints[proto]
-            const protoRes = provider.status.protocols?.[proto]
+            const protoRes = effectiveProtocolResults?.[proto]
+            const nativeUrlLabel = shortEndpointUrl(url)
+            const converted = isTesting
+              ? null
+              : resolveConvertedProtocolProbe(proto, effectiveProtocolResults)
 
             let resNode: React.ReactNode
-            if (!url) {
-              resNode = (
-                <span className="kmp-res" data-s="idle">
-                  {t('providers.test.notOfferedConverted')}
-                </span>
-              )
-            } else if (isTesting) {
-              resNode = (
-                <span className="kmp-res" data-s="testing">
-                  <Spinner aria-hidden className="size-3" />
-                </span>
-              )
+            if (isTesting) {
+              if (!url) {
+                resNode = (
+                  <span className="kmp-res" data-s="idle">
+                    {t('providers.test.notOfferedConverted')}
+                  </span>
+                )
+              } else {
+                resNode = (
+                  <span className="kmp-res" data-s="testing">
+                    <Spinner aria-hidden className="size-3" />
+                  </span>
+                )
+              }
             } else if (protoRes?.status === 'ok') {
               resNode = (
-                <span className="kmp-res" data-s="ok">
+                <span className="kmp-res kmp-res--ms" data-s="ok">
                   <Icon icon={Tick02Icon} size={12} />
                   {protoRes.latencyMs !== null
                     ? `${protoRes.latencyMs} ms`
                     : t('providers.test.okShort')}
+                </span>
+              )
+            } else if (converted) {
+              resNode = (
+                <ConvertedProtocolStatus
+                  upstream={converted.upstream}
+                  latencyMs={converted.latencyMs}
+                  nativeResult={protoRes}
+                  nativeEndpointLabel={nativeUrlLabel}
+                />
+              )
+            } else if (!url) {
+              resNode = (
+                <span className="kmp-res" data-s="idle">
+                  {t('providers.test.notOfferedConverted')}
                 </span>
               )
             } else if (protoRes?.status === 'skipped') {
@@ -542,22 +662,24 @@ function ProviderDetailBody({
                   {t('providers.test.skipped')}
                 </span>
               )
+            } else if (protoRes?.status === 'unsupported') {
+              resNode = (
+                <span className="kmp-res" data-s="idle">
+                  {t('providers.test.notOfferedConverted')}
+                </span>
+              )
             } else if (protoRes?.status === 'error') {
+              const errLabel = protoRes.httpStatus
+                ? String(protoRes.httpStatus)
+                : protoRes.errorKind === 'timeout'
+                  ? t('providers.test.timeoutShort')
+                  : protoRes.errorKind === 'not_running'
+                    ? t('providers.test.notRunningShort')
+                    : t('providers.test.failedShort')
               resNode = (
                 <span className="kmp-res" data-s="err" title={protoRes.error ?? undefined}>
                   <Icon icon={Cancel01Icon} size={12} />
-                  {protoRes.httpStatus
-                    ? String(protoRes.httpStatus)
-                    : t('providers.test.failedShort')}
-                </span>
-              )
-            } else if (provider.status.state === 'connected') {
-              resNode = (
-                <span className="kmp-res" data-s="ok">
-                  <Icon icon={Tick02Icon} size={12} />
-                  {provider.status.latencyMs !== null
-                    ? `${provider.status.latencyMs} ms`
-                    : t('providers.test.okShort')}
+                  {errLabel}
                 </span>
               )
             } else {
@@ -575,56 +697,106 @@ function ProviderDetailBody({
                   {protocolShortName(proto)}
                 </span>
                 <span className="kmp-row__r">
-                  <span className="kmp-meta k-mono">{shortEndpointUrl(url)}</span>
+                  <span className={converted ? 'kmp-meta kmp-meta--via' : 'kmp-meta k-mono'}>
+                    {converted
+                      ? t('providers.test.viaProtocol', {
+                          protocol: protocolShortName(converted.upstream),
+                        })
+                      : nativeUrlLabel}
+                  </span>
                   {resNode}
                 </span>
               </div>
             )
           })}
 
-          {/* Row 5: Balance (or "doesn't offer balance API" + console link for non-local providers) */}
-          {!provider.isLocal && (
-            <div className="kmp-row">
-              <span className="kmp-row__l">{t('providers.detail.balance.group')}</span>
-              <span className="kmp-row__r">
-                {hasBalanceApi ? (
-                  <>
-                    {balance?.error ? (
-                      <span className="kmp-meta kmp-warn">{balance.error}</span>
-                    ) : balance && balance.total !== null ? (
-                      <span className="kmp-num">
-                        {formatCurrencyAmount(balance.total, balance.currency)}
-                      </span>
+          {/* Row 5: Balance or API key quota (or "doesn't offer balance API" + console link for non-local providers) */}
+          {!provider.isLocal &&
+            (() => {
+              const isKeyQuota = hasBalanceApi && isProviderKeyQuota(balance, provider.balanceSpec)
+              return (
+                <div className="kmp-row">
+                  <span className="kmp-row__l">
+                    {t(
+                      isKeyQuota
+                        ? 'providers.detail.balance.keyQuotaGroup'
+                        : 'providers.detail.balance.group',
+                    )}
+                  </span>
+                  <span className="kmp-row__r">
+                    {hasBalanceApi ? (
+                      <>
+                        {balance?.error ? (
+                          <span className="kmp-meta kmp-warn">{balance.error}</span>
+                        ) : balance?.unlimited ? (
+                          <>
+                            <span className="kmp-num">
+                              {t('providers.detail.balance.keyUnlimitedShort')}
+                            </span>
+                            <span className="kmp-meta">
+                              {t('providers.detail.balance.keyUnlimitedHint')}
+                            </span>
+                            {dashboardUrl && (
+                              <button
+                                type="button"
+                                className="kmp-link"
+                                onClick={() => openExternalUrl(dashboardUrl)}
+                              >
+                                {t('providers.detail.balance.viewAccountBalance')}
+                                <Icon icon={ArrowUpRight01Icon} size={12} />
+                              </button>
+                            )}
+                          </>
+                        ) : balance && balance.total !== null ? (
+                          <span className="kmp-num">
+                            {formatCurrencyAmount(balance.total, balance.currency)}
+                          </span>
+                        ) : (
+                          <span className="kmp-faint">—</span>
+                        )}
+                        <IconAction
+                          label={t(
+                            isKeyQuota
+                              ? 'providers.detail.balance.refreshKeyQuota'
+                              : 'providers.detail.balance.refresh',
+                          )}
+                          icon={RefreshIcon}
+                          busy={balanceRefresh.phase === 'turning'}
+                          onClick={runBalanceRefresh}
+                        />
+                      </>
+                    ) : dashboardUrl ? (
+                      <>
+                        <span className="kmp-meta">
+                          {t('providers.detail.balance.noBalanceApi', { name: provider.name })}
+                        </span>
+                        <button
+                          type="button"
+                          className="kmp-link"
+                          onClick={() => openExternalUrl(dashboardUrl)}
+                        >
+                          {t('providers.detail.balance.openDashboard', { name: consoleLabel })}
+                          <Icon icon={ArrowUpRight01Icon} size={12} />
+                        </button>
+                      </>
                     ) : (
-                      <span className="kmp-faint">—</span>
+                      <>
+                        <span className="kmp-meta">
+                          {t('providers.detail.balance.notConfigured')}
+                        </span>
+                        <button
+                          type="button"
+                          className="kmp-link"
+                          onClick={() => setEndpointsDialogOpen(true)}
+                        >
+                          {t('providers.detail.balance.configure')}
+                        </button>
+                      </>
                     )}
-                    <IconAction
-                      label={t('providers.detail.balance.refresh')}
-                      icon={RefreshIcon}
-                      busy={balanceRefresh.phase === 'turning'}
-                      onClick={runBalanceRefresh}
-                    />
-                  </>
-                ) : (
-                  <>
-                    <span className="kmp-meta">
-                      {t('providers.detail.balance.noBalanceApi', { name: provider.name })}
-                    </span>
-                    {dashboardUrl && (
-                      <button
-                        type="button"
-                        className="kmp-link"
-                        onClick={() => openExternalUrl(dashboardUrl)}
-                      >
-                        {t('providers.detail.balance.openDashboard', { name: consoleLabel })}
-                        <Icon icon={ArrowUpRight01Icon} size={12} />
-                      </button>
-                    )}
-                  </>
-                )}
-              </span>
-            </div>
-          )}
+                  </span>
+                </div>
+              )
+            })()}
         </div>
       </section>
 
@@ -663,10 +835,16 @@ function ProviderDetailBody({
       <EditEndpointsDialog
         open={endpointsDialogOpen}
         provider={provider}
+        presetBalanceReader={preset?.balance?.reader ?? null}
         onOpenChange={setEndpointsDialogOpen}
         onSave={async (patch) => {
           await actions.updateProvider(provider.id, patch)
-          void actions.test({ providerId: provider.id }).then(() => actions.refresh())
+          void actions
+            .test({
+              providerId: provider.id,
+              ...(patch.balanceSpec !== undefined ? { balanceSpec: patch.balanceSpec } : {}),
+            })
+            .then(() => actions.refresh())
         }}
       />
 

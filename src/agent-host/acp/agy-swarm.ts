@@ -14,12 +14,16 @@ import {
   deriveSwarmOverview,
   deriveSwarmStatus,
   inferSwarmMemberRole,
+  inferSwarmNaiveOffsetFromCreatedAt,
+  inferSwarmNaiveTimezoneOffsetMs,
   inferSwarmPostKind,
   normalizeSwarmWorkspaceMode,
+  parseNaiveSwarmTimestampAsUtc,
   parseSwarmMentions,
   parseSwarmRefs,
   type SwarmExplicitOverview,
   type SwarmMember,
+  type SwarmMemberRole,
   type SwarmMemberState,
   type SwarmPost,
   type SwarmSnapshot,
@@ -50,6 +54,8 @@ const SUMMARY_MAX_CHARS = 100
 /** 外部提供的成员运行态回调结果（通常结合 Kettu 正在运行的 prompt 与 SQLite/AgySubagents 状态）。 */
 export interface AgySwarmMemberRuntime {
   running: boolean
+  /** True when Kettu currently has a direct `session/prompt` in flight for this member. */
+  directPrompting?: boolean
   killed?: boolean
   quotaPaused?: boolean
 }
@@ -192,6 +198,61 @@ async function readOptionalText(file: string): Promise<string | null> {
   }
 }
 
+async function readOptionalMtimeMs(file: string): Promise<number | null> {
+  try {
+    const info = await stat(file)
+    return Number.isFinite(info.mtimeMs) ? info.mtimeMs : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Normalizes timezone-naive datetime strings in `board.jsonl` posts into canonical UTC ISO-8601
+ * strings so remote and cross-timezone clients share exact epochs.
+ * Calibration order:
+ * 1. Explicit UTC/offset `created_at` from `swarm.json` paired with the earliest naive post.
+ * 2. `stat(board.jsonl).mtimeMs` paired with the latest naive post.
+ * 3. Host local timezone fallback when neither anchor resolves a valid offset.
+ * Timestamps already carrying `Z` / `+/-HH:MM` or short `HH:MM` clocks are left untouched.
+ */
+async function normalizeNaiveBoardPostTimes(
+  posts: SwarmPost[],
+  createdAt: string | null,
+  boardFile: string,
+): Promise<void> {
+  let latestNaiveMs: number | null = null
+  for (let i = posts.length - 1; i >= 0; i--) {
+    const naiveMs = parseNaiveSwarmTimestampAsUtc(posts[i]!.time)
+    if (naiveMs !== null) {
+      latestNaiveMs = naiveMs
+      break
+    }
+  }
+  if (latestNaiveMs === null) return
+
+  let offsetMs = inferSwarmNaiveOffsetFromCreatedAt(createdAt, posts)
+  if (offsetMs === null) {
+    const mtimeMs = await readOptionalMtimeMs(boardFile)
+    if (mtimeMs !== null) {
+      offsetMs = inferSwarmNaiveTimezoneOffsetMs(latestNaiveMs, mtimeMs, 'before')
+    }
+  }
+
+  for (const post of posts) {
+    const naiveUtcMs = parseNaiveSwarmTimestampAsUtc(post.time)
+    if (naiveUtcMs === null) continue
+    if (offsetMs !== null) {
+      post.time = new Date(naiveUtcMs - offsetMs).toISOString()
+    } else {
+      const localMs = Date.parse(post.time.trim().replace(' ', 'T'))
+      if (Number.isFinite(localMs)) {
+        post.time = new Date(localMs).toISOString()
+      }
+    }
+  }
+}
+
 /** 逐行容错解析 `board.jsonl`：跳过空行、半写行与损坏 JSON，永不抛错。 */
 export function parseAgySwarmBoardJsonl(content: string): SwarmPost[] {
   const bySeq = new Map<number, SwarmPost>()
@@ -292,15 +353,50 @@ function parseExplicitOverview(raw: Record<string, unknown> | null): SwarmExplic
   }
 }
 
+function isWaitingOnBoard(
+  raw: Record<string, unknown>,
+  memberName: string,
+  memberChannels: ReadonlySet<string>,
+  posts: readonly SwarmPost[],
+): boolean {
+  const waitSince = nonNegInt(raw.wait_since)
+  const latestBoardSeq = posts.length > 0 ? posts[posts.length - 1]!.seq : 0
+  if (waitSince <= 0 || latestBoardSeq <= 0) return false
+  const selfName = memberName.trim().toLowerCase()
+  const lowerChannels = new Set<string>()
+  for (const ch of memberChannels) lowerChannels.add(ch.trim().toLowerCase())
+  for (let i = posts.length - 1; i >= 0; i--) {
+    const post = posts[i]!
+    if (post.seq <= waitSince) break
+    if (post.agent.trim().toLowerCase() === selfName) continue
+    const wakes = post.mentions.some(
+      (mention) =>
+        mention === 'all' ||
+        (selfName !== '' && mention === selfName) ||
+        (mention.startsWith('#') && lowerChannels.has(mention.slice(1))),
+    )
+    if (wakes) return false
+  }
+  return true
+}
+
 function resolveMemberState(
   raw: Record<string, unknown>,
-  latestBoardSeq: number,
+  role: SwarmMemberRole,
+  memberName: string,
+  memberChannels: ReadonlySet<string>,
+  posts: readonly SwarmPost[],
   runtime: AgySwarmMemberRuntime | null,
 ): { state: SwarmMemberState; quotaPaused: boolean } {
   const phase = (nonEmptyString(raw.phase) ?? '').toUpperCase()
   const desired = (nonEmptyString(raw.desired_state) ?? '').toUpperCase()
+  const rawState = (nonEmptyString(raw.state) ?? '').toUpperCase()
   const killed =
-    raw.killed === true || runtime?.killed === true || phase === 'KILLED' || desired === 'KILLED'
+    raw.killed === true ||
+    runtime?.killed === true ||
+    phase === 'KILLED' ||
+    desired === 'KILLED' ||
+    rawState === 'KILLED'
   const quotaPaused =
     raw.quota_paused === true ||
     raw.quotaPaused === true ||
@@ -315,7 +411,31 @@ function resolveMemberState(
     phase === 'EXITED' ||
     phase === 'OFFLINE' ||
     desired === 'STOPPED' ||
-    desired === 'OFFLINE'
+    desired === 'OFFLINE' ||
+    rawState === 'STOPPED'
+
+  if (runtime?.directPrompting === true) {
+    return { state: 'working', quotaPaused }
+  }
+
+  const waitingOnDisk =
+    quotaPaused ||
+    phase === 'WAITING' ||
+    phase === 'IDLE' ||
+    phase === 'PARKED' ||
+    phase === 'SLEEPING' ||
+    phase === 'PAUSED' ||
+    rawState === 'WAITING' ||
+    rawState === 'IDLE'
+
+  // For Swarm workers (non-coordinators), explicit disk waiting/stopped status or an unanswered
+  // `swarm_wait` cursor (`wait_since`) overrides stale SQLite RUNNING status.
+  if (role !== 'coordinator') {
+    if (stoppedOnDisk) return { state: 'stopped', quotaPaused }
+    if (waitingOnDisk || isWaitingOnBoard(raw, memberName, memberChannels, posts)) {
+      return { state: 'waiting', quotaPaused }
+    }
+  }
 
   if (runtime !== null) {
     if (runtime.running) return { state: 'working', quotaPaused }
@@ -324,26 +444,7 @@ function resolveMemberState(
   }
 
   if (stoppedOnDisk) return { state: 'stopped', quotaPaused }
-  if (
-    quotaPaused ||
-    phase === 'WAITING' ||
-    phase === 'IDLE' ||
-    phase === 'PARKED' ||
-    phase === 'SLEEPING' ||
-    phase === 'PAUSED'
-  ) {
-    return { state: 'waiting', quotaPaused }
-  }
-
-  // agy 实测：成员完成后可能仍保留 `phase: "RUNNING"`，但 `wait_since` 与 `last_read_seq` 已追平最新帖子序号。
-  const waitSince = nonNegInt(raw.wait_since)
-  const lastReadSeq = nonNegInt(raw.last_read_seq)
-  if (
-    waitSince > 0 &&
-    latestBoardSeq > 0 &&
-    waitSince >= latestBoardSeq &&
-    lastReadSeq >= latestBoardSeq
-  ) {
+  if (waitingOnDisk || isWaitingOnBoard(raw, memberName, memberChannels, posts)) {
     return { state: 'waiting', quotaPaused }
   }
 
@@ -368,10 +469,11 @@ export async function readAgySwarmFromDisk(
   )
   if (!dir) return null
 
+  const boardFile = path.join(dir, 'board.jsonl')
   const [swarmJson, membersJson, boardText] = await Promise.all([
     readOptionalJson(path.join(dir, 'swarm.json')),
     readOptionalJson(path.join(dir, 'members.json')),
-    readOptionalText(path.join(dir, 'board.jsonl')),
+    readOptionalText(boardFile),
   ])
   if (!swarmJson && !membersJson && boardText === null) return null
 
@@ -385,7 +487,9 @@ export async function readAgySwarmFromDisk(
     }
   }
 
+  const createdAt = nonEmptyString(swarmJson?.created_at) ?? null
   const posts = boardText !== null ? parseAgySwarmBoardJsonl(boardText) : []
+  await normalizeNaiveBoardPostTimes(posts, createdAt, boardFile)
   const latestBoardSeq = posts.length > 0 ? posts[posts.length - 1]!.seq : 0
 
   const lastPostByAgent = new Map<string, SwarmPost>()
@@ -422,16 +526,6 @@ export async function readAgySwarmFromDisk(
       const conversationId =
         nonEmptyString(raw.conversation_id) ?? (role === 'coordinator' ? coordinatorSessionId : '')
       const sessionId = conversationId ? (options.sessionIdFor?.(conversationId) ?? null) : null
-      const runtime = conversationId
-        ? (options.memberRuntimeState?.(conversationId, coordinatorSessionId) ?? null)
-        : null
-      const { state, quotaPaused } = resolveMemberState(raw, latestBoardSeq, runtime)
-      const model =
-        nonEmptyString(raw.applied_model) ??
-        nonEmptyString(raw.model) ??
-        nonEmptyString(raw.desired_model) ??
-        null
-      const workspaceMode = normalizeSwarmWorkspaceMode(raw.workspace_mode)
       const memberChannels = new Set<string>()
       if (Array.isArray(raw.channels)) {
         for (const ch of raw.channels) {
@@ -446,6 +540,24 @@ export async function readAgySwarmFromDisk(
         memberChannels.add(ch)
       }
       if (memberChannels.size === 0) memberChannels.add(DEFAULT_SWARM_CHANNEL)
+
+      const runtime = conversationId
+        ? (options.memberRuntimeState?.(conversationId, coordinatorSessionId) ?? null)
+        : null
+      const { state, quotaPaused } = resolveMemberState(
+        raw,
+        role,
+        name,
+        memberChannels,
+        posts,
+        runtime,
+      )
+      const model =
+        nonEmptyString(raw.applied_model) ??
+        nonEmptyString(raw.model) ??
+        nonEmptyString(raw.desired_model) ??
+        null
+      const workspaceMode = normalizeSwarmWorkspaceMode(raw.workspace_mode)
 
       const latestPost = lastPostByAgent.get(name)
       const summary =
@@ -511,7 +623,6 @@ export async function readAgySwarmFromDisk(
       : null
   const title = nonEmptyString(membersJson?.title) ?? goalTitle ?? 'Swarm'
   const swarmId = nonEmptyString(swarmJson?.swarm_id) ?? coordinatorSessionId
-  const createdAt = nonEmptyString(swarmJson?.created_at) ?? null
 
   return {
     swarmId,
@@ -1001,6 +1112,23 @@ export class AgySwarm {
     if (toolName === 'read_board') {
       this.ensureFallbackCoordinator(tracker)
       fb.dirty = true
+      return
+    }
+
+    if (toolName === 'swarm_wait') {
+      if (update.status === 'completed' && sessionId !== tracker.coordinatorId) {
+        for (const member of fb.members.values()) {
+          if (
+            member.conversationId &&
+            member.conversationId === sessionId &&
+            member.state !== 'killed'
+          ) {
+            member.state = 'waiting'
+            fb.dirty = true
+            break
+          }
+        }
+      }
     }
   }
 

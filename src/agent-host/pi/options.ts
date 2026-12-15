@@ -3,6 +3,7 @@
 // and names are the ones Kettu's stored sessions and remembered choices already hold.
 
 import type { ModelProvider } from '@shared/agent-host'
+import { carriedEffort } from '@shared/effort'
 import type { ConfigOption } from '@shared/thread'
 import { t } from '../i18n'
 import type { PiModel } from './protocol'
@@ -81,7 +82,7 @@ export function parseScope(text: string | undefined): ReadonlySet<string> | null
 export function modelProviders(models: readonly PiModel[]): ModelProvider[] {
   const counts = new Map<string, number>()
   for (const model of models) {
-    if (!model.provider || !model.id) continue
+    if (!model.provider || !model.id || model.provider.startsWith('kettu_')) continue
     counts.set(model.provider, (counts.get(model.provider) ?? 0) + 1)
   }
   return [...counts].map(([id, count]) => ({ id, models: count }))
@@ -94,6 +95,8 @@ export interface Choices {
   level: string
   models: readonly PiModel[]
   levels: readonly string[]
+  /** Configured effort levels for a custom provider model (`[]` when reasoning is disabled). */
+  customLevels?: readonly string[]
   /** The models pi scoped the session to; null for every model. */
   scope: ReadonlySet<string> | null
 }
@@ -127,43 +130,70 @@ export function configOptions(choices: Choices): ConfigOption[] {
     })
   }
   const current = choices.model ? modelValue(choices.model) : null
-  const listed = choices.models.filter((model) => model.provider && model.id)
+  const currentIsManaged = choices.model?.provider.startsWith('kettu_') === true
+  const listed = choices.models.filter(
+    (model) => model.provider && model.id && !model.provider.startsWith('kettu_'),
+  )
   if (listed.length > 0 || current) {
     const shown = listed.filter((model) => {
       const value = modelValue(model)
       return !choices.scope || choices.scope.has(value) || value === current
     })
-    // A model pi runs but no longer lists stays the session's, so the menu still names it.
-    const known = current === null || shown.some((model) => modelValue(model) === current)
+    // A native model pi runs but no longer lists stays in the menu; a Kettu-managed `kettu_*`
+    // model keeps its active `value` without adding a duplicate entry to the native choice list.
+    const known =
+      current === null || currentIsManaged || shown.some((model) => modelValue(model) === current)
     const ordered = known || !choices.model ? shown : [choices.model, ...shown]
     const models = groupByProvider(ordered)
-    const grouped = new Set(models.map((model) => model.provider).filter(Boolean)).size > 1
+    if (models.length > 0 || current) {
+      const grouped = new Set(models.map((model) => model.provider).filter(Boolean)).size > 1
+      options.push({
+        id: CONFIG.model,
+        name: 'Model',
+        description: 'Select the model for this session',
+        category: 'model',
+        type: 'select',
+        value: current ?? modelValue(models[0]!),
+        choices: models.map((model) => ({
+          value: modelValue(model),
+          name: `${model.provider}/${model.name?.trim() || model.id}`,
+          modelId: model.id,
+          ...(grouped && model.provider ? { group: model.provider } : {}),
+        })),
+      })
+    }
+  }
+  if (choices.customLevels !== undefined) {
+    if (choices.customLevels.length > 0) {
+      const value = choices.customLevels.includes(choices.level)
+        ? choices.level
+        : (carriedEffort(choices.customLevels, choices.level) ?? choices.customLevels[0]!)
+      options.push({
+        id: CONFIG.level,
+        name: 'Thinking',
+        description: 'Set the reasoning effort for this session',
+        category: 'thought_level',
+        type: 'select',
+        value,
+        choices: choices.customLevels.map((level) => ({
+          value: level,
+          name: `Thinking: ${level}`,
+        })),
+      })
+    }
+  } else {
+    const levels = choices.levels.includes(choices.level)
+      ? choices.levels
+      : [...choices.levels, choices.level]
     options.push({
-      id: CONFIG.model,
-      name: 'Model',
-      description: 'Select the model for this session',
-      category: 'model',
+      id: CONFIG.level,
+      name: 'Thinking',
+      description: 'Set the reasoning effort for this session',
+      category: 'thought_level',
       type: 'select',
-      value: current ?? modelValue(models[0]!),
-      choices: models.map((model) => ({
-        value: modelValue(model),
-        name: `${model.provider}/${model.name?.trim() || model.id}`,
-        modelId: model.id,
-        ...(grouped && model.provider ? { group: model.provider } : {}),
-      })),
+      value: choices.level,
+      choices: levels.map((level) => ({ value: level, name: `Thinking: ${level}` })),
     })
   }
-  const levels = choices.levels.includes(choices.level)
-    ? choices.levels
-    : [...choices.levels, choices.level]
-  options.push({
-    id: CONFIG.level,
-    name: 'Thinking',
-    description: 'Set the reasoning effort for this session',
-    category: 'thought_level',
-    type: 'select',
-    value: choices.level,
-    choices: levels.map((level) => ({ value: level, name: `Thinking: ${level}` })),
-  })
   return options
 }

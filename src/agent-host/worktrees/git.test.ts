@@ -178,6 +178,58 @@ describe('createWorktreeGit', () => {
     expect(git(project, 'branch', '--list', record.branch)).toBe('')
   })
 
+  it('detects a cherry-picked branch as merged even after main modifies overlapping lines (#5613)', async () => {
+    const record = await create('cherry-picked one')
+    await commit(record.path, 'a.txt', 'from-branch\n')
+    const branchCommit = git(record.path, 'rev-parse', 'HEAD').trim()
+    expect((await worktrees.inspect(project, record)).merged).toBe(false)
+
+    // Cherry-pick onto main, then advance main with an overlapping edit so merge-tree conflicts.
+    git(project, 'cherry-pick', branchCommit)
+    await commit(project, 'a.txt', 'from-branch-then-main\n')
+
+    const mergedState = await worktrees.inspect(project, record)
+    expect(mergedState.merged).toBe(true)
+
+    // A branch with an additional un-cherry-picked commit must still be reported unmerged.
+    await commit(record.path, 'extra.txt', 'not-picked\n')
+    const unmergedState = await worktrees.inspect(project, record)
+    expect(unmergedState.merged).toBe(false)
+  })
+
+  it('does not mark a branch merged when cherry-picked commits sit beside a merge commit with unique changes (#5738)', async () => {
+    const record = await create('merge-with-unique-fix')
+    await commit(record.path, 'topic.txt', 'topic\n')
+    const topicCommit = git(record.path, 'rev-parse', 'HEAD').trim()
+
+    await commit(project, 'upstream.txt', 'upstream\n')
+    git(record.path, 'merge', '--no-ff', '--no-commit', 'main')
+    await writeFile(path.join(record.path, 'fix.txt'), 'unique merge fix\n')
+    git(record.path, 'add', 'fix.txt')
+    git(record.path, 'commit', '-q', '-m', 'merge main with unique fix')
+
+    // Cherry-pick only the non-merge commit onto main; fix.txt exists only on the branch merge commit.
+    git(project, 'cherry-pick', topicCommit)
+    expect(await isThere(path.join(project, 'fix.txt'))).toBe(false)
+
+    const unmerged = await worktrees.inspect(project, record)
+    expect(unmerged.merged).toBe(false)
+    expect(unmerged.uncommitted).toBe(0)
+
+    // Cleanup with branch: 'delete' must preserve the branch ref while unique merge changes remain unmerged.
+    expect(
+      await worktrees.remove(project, record, { branch: 'delete', expected: unmerged }),
+    ).toEqual({ branchDeleted: false })
+    expect(git(project, 'branch', '--list', record.branch).trim()).not.toBe('')
+    expect(await isThere(path.join(project, 'fix.txt'))).toBe(false)
+
+    // Once main actually incorporates the branch's merge changes, inspect reports merged: true.
+    git(project, 'merge', '--squash', '-q', record.branch)
+    git(project, 'commit', '-q', '-m', 'squash merge including fix')
+    expect(await isThere(path.join(project, 'fix.txt'))).toBe(true)
+    expect((await worktrees.inspect(project, record)).merged).toBe(true)
+  })
+
   it('handles a folder deleted outside Kettu and a branch that is gone', async () => {
     const record: WorktreeRecord = await create('gone one')
     await rm(record.path, { recursive: true, force: true })

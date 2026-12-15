@@ -65,6 +65,13 @@ import type {
   AutoFixWatch,
 } from './autofix'
 import type { DeviceAccessDecision } from './device-agent'
+import type {
+  ComputerToolName,
+  RemoteComputerCallResult,
+  RemoteComputerCaller,
+  RemoteComputerControlAction,
+  RemoteComputerHoldSnapshot,
+} from './computer-use'
 import type { ExternalMcpStatus } from './external-mcp'
 import type {
   SshAccessLease,
@@ -89,6 +96,8 @@ import type {
   ProviderImportInput,
   ProviderImportResult,
   ProviderPresetsState,
+  ProviderRefreshModelsInput,
+  ProviderRefreshModelsResult,
   ProviderSyncApplyInput,
   ProviderSyncModelsResult,
   ProviderTestInput,
@@ -427,12 +436,6 @@ export interface AgentAccount {
   email: string | null
   /** The subscription's multiple of the base plan, such as "5x" of Claude Max; absent when unknown. */
   tier?: string
-  /**
-   * The latest a stored subscription sign-in is expected to end, in ms; it can end up to 3 days
-   * sooner, and only signing in again moves it. Absent when unknown, for other kinds of sign-in
-   * and on older hosts.
-   */
-  signInEnds?: number
 }
 
 export interface PlanLimit {
@@ -1489,6 +1492,8 @@ export interface SessionSummary {
   dismissedReferences?: string[] // GitHub PR/issue/stack URLs manually detached from this session
   cache: PromptCache | null // the main thread's prompt cache as its last turn or request left it
   model: string | null // the model option then, for an estimate of the cache's lifetime
+  /** Confirmed active reasoning effort of this session; null when unsupported or unconfirmed, absent on older hosts. */
+  effort?: string | null
   /** 会话选用的第三方模型服务商；为 null 或缺省表示走默认透传或官方登录。 */
   provider?: SessionProviderView | null
   pinnedAt: number | null // when the user pinned it; a top-level session only
@@ -1552,6 +1557,29 @@ export interface StillRunning {
  */
 export function isWaitingBackground(summary: Pick<SessionSummary, 'status' | 'phase'>): boolean {
   return summary.status === 'running' && summary.phase === 'waiting_background'
+}
+
+/**
+ * Whether a session currently has active background work expected to finish or report back
+ * (non-daemon commands, sub-agents, monitors, schedules, or an unnamed wait). When the host
+ * explicitly reports `stillRunning: null`, passive waits (such as idle Swarm workers or daemon
+ * preview servers) do not count as active background work even while the prompt stays open.
+ */
+export function hasActiveBackgroundWork(
+  summary: Pick<SessionSummary, 'status' | 'phase' | 'stillRunning'>,
+): boolean {
+  const still = summary.stillRunning
+  if (still != null) {
+    return (
+      still.commands > 0 ||
+      still.subagents > 0 ||
+      (still.monitors ?? 0) > 0 ||
+      (still.scheduled ?? 0) > 0 ||
+      still.unnamed === true
+    )
+  }
+  if (still === null) return false
+  return isWaitingBackground(summary)
 }
 
 /**
@@ -2074,6 +2102,13 @@ export interface HostContract {
   }
   // Undo on the line of an agent's switches: puts back what they did, unless one changed since.
   'market.undoMcpChange': { params: { sessionId: string; entryId: string }; result: void }
+  // Any window's or device's answer to an extension install or switch card; the first counts.
+  'market.answerExtensionChange': {
+    params: { sessionId: string; entryId: string; decision: 'confirm' | 'decline' }
+    result: void
+  }
+  // Undo on an extension install or switch line: restores prior state unless modified since.
+  'market.undoExtensionChange': { params: { sessionId: string; entryId: string }; result: void }
   // How each library server's tools differ from those the user accepted, for those that do.
   'market.mcpToolChanges': { params: void; result: McpToolChanges[] }
   // One server's changed tools as accepted and as listed now.
@@ -3069,7 +3104,8 @@ export interface HostContract {
   'sessions.watch': { params: { sessionId: string }; result: void }
   'sessions.unwatch': { params: { sessionId: string }; result: void }
   // The sessions a port shows in front, none for a page; a turn that ends out of view is unread.
-  'sessions.show': { params: { sessionIds: string[] }; result: void }
+  // `focused` reports whether that window has OS focus (defaults to true when omitted).
+  'sessions.show': { params: { sessionIds: string[]; focused?: boolean }; result: void }
   'sessions.prompt': {
     params: { sessionId: string; content: UserContent[]; language?: string }
     result: void
@@ -3110,6 +3146,8 @@ export interface HostContract {
   'sessions.resumeInterrupted': { params: { sessionId: string }; result: { resumed: boolean } }
   // Dismisses the interrupted-by-restart marker on a session without sending a prompt.
   'sessions.dismissInterrupted': { params: { sessionId: string }; result: void }
+  // Permanently dismisses a recovered `turn_failed` notice entry and broadcasts the update.
+  'sessions.dismissNotice': { params: { sessionId: string; entryId: string }; result: void }
   // Asks a side question, answered beside the session; the answer arrives in `sideChat` patches.
   // While an answer is running, `mode: 'steer'` attempts live steering into the active turn (Codex)
   // and safely falls back to queuing when steering is unavailable or fails; otherwise it queues.
@@ -3432,6 +3470,17 @@ export interface HostContract {
    * own until it is restored; without it, its whole tree is archived.
    */
   'sessions.archive': { params: { sessionId: string; subSessions?: boolean }; result: void }
+  /**
+   * Archives all idle/completed direct sub-sessions started by `sessionId` without affecting
+   * running sub-sessions or unrelated user sessions.
+   */
+  'sessions.archiveCompletedSubsessions': {
+    params: { sessionId: string; includeFailed?: boolean; excludeIds?: string[] }
+    result: {
+      archived: Array<{ id: string; title: string }>
+      skipped: Array<{ id: string; title: string; reason: string }>
+    }
+  }
   'sessions.unarchive': { params: { sessionId: string }; result: void }
   // unread false: seen, as showing it would mark it.
   'sessions.markUnread': { params: { sessionId: string; unread: boolean }; result: void }
@@ -4213,6 +4262,23 @@ export interface HostContract {
     params: { sessionId: string; entryId: string }
     result: void
   }
+  // Cross-host Computer use: a paired computer's local Agent invokes a `computer_*` tool on this host.
+  'computer.remoteCall': {
+    params: {
+      caller: RemoteComputerCaller
+      tool: ComputerToolName
+      input: Record<string, unknown>
+    }
+    result: RemoteComputerCallResult
+  }
+  // Cross-host Computer use control: Take over, Hand back, Stop or Release from the calling session.
+  'computer.remoteControl': {
+    params: {
+      sourceSessionId: string
+      action: RemoteComputerControlAction
+    }
+    result: { hold: RemoteComputerHoldSnapshot | null }
+  }
   // macOS file access cards: decline, single-file picker copy, live probe, reopen, and fallback actions.
   'fileAccess.decline': {
     params: { sessionId: string; entryId: string }
@@ -4313,6 +4379,10 @@ export interface HostContract {
   }
   'providers.syncModels': { params: { providerId: string }; result: ProviderSyncModelsResult }
   'providers.applyModelSync': { params: ProviderSyncApplyInput; result: ProviderEntry }
+  'providers.refreshModels': {
+    params: ProviderRefreshModelsInput | undefined
+    result: ProviderRefreshModelsResult
+  }
   'providers.discover': {
     params: ProviderDiscoverInput | undefined
     result: DiscoveredConfigProvider[]
@@ -4334,6 +4404,10 @@ export interface HostContract {
   }
   'agentProviders.setDefault': {
     params: { agentId: AgentId; choice: AgentDefaultProviderChoice | null }
+    result: AgentProvidersConfig
+  }
+  'agentProviders.setOfficialDisabled': {
+    params: { agentId: AgentId; disabled: boolean }
     result: AgentProvidersConfig
   }
   'agentProviders.discover': {
@@ -4466,6 +4540,8 @@ export const HOST_METHODS = [
   'market.mcpStop',
   'market.answerMcpChange',
   'market.undoMcpChange',
+  'market.answerExtensionChange',
+  'market.undoExtensionChange',
   'market.mcpToolChanges',
   'market.mcpToolDiff',
   'market.acceptMcpTools',
@@ -4593,6 +4669,7 @@ export const HOST_METHODS = [
   'sessions.cancelContinue',
   'sessions.resumeInterrupted',
   'sessions.dismissInterrupted',
+  'sessions.dismissNotice',
   'sessions.rewind',
   'sessions.putBack',
   'sessions.previewUndoTurn',
@@ -4649,6 +4726,7 @@ export const HOST_METHODS = [
   'sessions.close',
   'sessions.pin',
   'sessions.archive',
+  'sessions.archiveCompletedSubsessions',
   'sessions.unarchive',
   'sessions.markUnread',
   'sessions.dismissReference',
@@ -4988,6 +5066,8 @@ export const HOST_METHODS = [
   'computer.handBack',
   'computer.show',
   'computer.declineSetup',
+  'computer.remoteCall',
+  'computer.remoteControl',
   'fileAccess.decline',
   'fileAccess.pickFile',
   'fileAccess.probe',
@@ -5014,6 +5094,7 @@ export const HOST_METHODS = [
   'providers.refreshBalance',
   'providers.syncModels',
   'providers.applyModelSync',
+  'providers.refreshModels',
   'providers.discover',
   'providers.import',
   'agentProviders.listAll',
@@ -5022,6 +5103,7 @@ export const HOST_METHODS = [
   'agentProviders.updateBinding',
   'agentProviders.disconnect',
   'agentProviders.setDefault',
+  'agentProviders.setOfficialDisabled',
   'agentProviders.discover',
   'agentProviders.import',
   'protocolBridge.ensure',
@@ -5048,6 +5130,12 @@ export type HostEvent =
   | { type: 'session.summary'; summary: SessionSummary; rev?: number }
   | { type: 'session.removed'; sessionId: string; rev?: number }
   | { type: 'session.returned'; sessionId: string | null }
+  | {
+      type: 'session.returnedCleared'
+      sessionId: string
+      text?: string
+      attachmentIds?: string[]
+    }
   // To a port that watches the session: the others that have it in front, never the port's own
   // computer or device.
   | { type: 'session.viewers'; sessionId: string; viewers: SessionViewer[] }

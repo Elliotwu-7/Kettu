@@ -1,6 +1,6 @@
 // Bot MCP tool group for Kettu's MCP service:
-// 1. list_bots, read_bot_work, handoff_to_bot, and request_bot_target_access, which shows a card
-//    for a grant the Bot lacks. Dispatching goes through the unified session tools.
+// 1. list_bots, get_bot, read_bot_work, handoff_to_bot, and request_bot_target_access, which shows
+//    a card for a grant the Bot lacks. Dispatching goes through the unified session tools.
 // 2. Controlled self-management tools: create_bot, update_bot, delete_bot always show a mandatory
 //    bot_change confirmation card in every permission mode (including Full access), at most 1 at a time.
 
@@ -72,6 +72,7 @@ import type { FleetTaskInput } from './fleet'
 import type { BotTargetAccessCardDraft } from './manager'
 
 export const LIST_BOTS = 'list_bots'
+export const GET_BOT = 'get_bot'
 export const REQUEST_BOT_TARGET_ACCESS = 'request_bot_target_access'
 export const DISPATCH_FLEET = 'dispatch_fleet'
 export const SYNC_FLEET_PROGRESS = 'sync_fleet_progress'
@@ -92,6 +93,7 @@ export const OPEN_BOT_CHAT_BRIEF_CHARS = 12_000
 
 export const BOT_TOOL_NAMES = [
   LIST_BOTS,
+  GET_BOT,
   REQUEST_BOT_TARGET_ACCESS,
   DISPATCH_FLEET,
   SYNC_FLEET_PROGRESS,
@@ -122,9 +124,10 @@ export const BOT_CHANGE_WAIT_MS = 10 * 60_000
 
 const NAMES = new Set<string>(BOT_TOOL_NAMES)
 
-/** A top-level session's Bot tools: listing, hand-off and card-confirmed changes, no work tools. */
+/** A top-level session's Bot tools: listing, inspection, hand-off and card-confirmed changes. */
 const USER_SESSION_BOT_TOOLS: ReadonlySet<string> = new Set([
   LIST_BOTS,
+  GET_BOT,
   HANDOFF_TO_BOT,
   CREATE_BOT,
   UPDATE_BOT,
@@ -134,6 +137,7 @@ const USER_SESSION_BOT_TOOLS: ReadonlySet<string> = new Set([
 /** Bot main-chat MCP tools: session dispatch uses SESSION_TOOLS; peers hand work via handoff_to_bot. */
 const BOT_MAIN_BOT_TOOLS: ReadonlySet<string> = new Set([
   LIST_BOTS,
+  GET_BOT,
   READ_BOT_WORK,
   HANDOFF_TO_BOT,
   OPEN_BOT_CHAT,
@@ -334,9 +338,30 @@ export const BOT_TOOLS: Tool[] = [
     name: LIST_BOTS,
     title: 'List Kettu Bots',
     description:
-      'Lists all Bots on this Home Host with their ids, @handles, avatars, agents, status, ' +
-      'managed targets and active work counts. Call this before creating or updating a Bot.',
+      'Lists all Bots on this Home Host with their ids, @handles, avatars, agents, models, ' +
+      'efforts, status, managed targets and active work counts. Call this before creating or updating a Bot.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: GET_BOT,
+    title: 'Inspect a Kettu Bot',
+    description:
+      'Reads one Bot configuration (agent, model, effort, description, avatar, grants, limits, ' +
+      'status counts, and optionally ROLE.md) by id or @handle before calling update_bot. ' +
+      'Never exposes chats, memory, workspace files, or webhook/channel secrets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        bot: { type: 'string', description: 'Bot id or @handle to inspect.' },
+        includeRole: {
+          type: 'boolean',
+          description: 'Include ROLE.md content (default true).',
+        },
+      },
+      required: ['bot'],
+      additionalProperties: false,
+    },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
   {
@@ -868,6 +893,7 @@ export type BotTargetAccessAsk = Pick<
   | 'requestedProjectName'
   | 'requestedFolder'
   | 'registerProjectOnly'
+  | 'existingFolderGrantLevel'
   | 'availableProjects'
   | 'existingProjects'
   | 'reason'
@@ -1067,12 +1093,29 @@ export interface BotToolsDeps {
   ): { entryId: string; answer: Promise<BotAnswer> } | null
   settle(sessionId: string, entryId: string, outcome: BotChangeOutcome): void
   /**
+   * True when `sessionId` may create or update any Bot directly without a blocking confirmation
+   * card (interactive user session or owner-direct `bot_main` when Strict permissions is off).
+   * Never applies to `delete_bot`.
+   */
+  canAutoApplyBotChange?(sessionId: string): boolean
+  /**
    * True when `sessionId` is an owner-direct `bot_main` session running in Full access mode,
    * allowed to apply non-privilege self-updates directly without a blocking confirmation card.
    */
   canAutoApplySelfUpdate?(sessionId: string): boolean
-  /** Records an inline receipt entry for a Bot self-update applied directly without a card. */
+  /** Records an inline receipt entry for a Bot change applied directly without a card. */
   recordApplied?(sessionId: string, ask: BotAsk, outcome: BotChangeOutcome): void
+  /**
+   * True when `sessionId` is an owner-direct `bot_main` session allowed to grant target project,
+   * folder, paired host, or `register_project` access directly while Strict permissions is off.
+   */
+  canAutoApproveTargetAccess?(sessionId: string): boolean
+  /** Records an inline receipt entry for a Bot target authorization applied directly. */
+  recordTargetAccessApplied?(
+    sessionId: string,
+    ask: BotTargetAccessAsk,
+    outcome: BotTargetAccessOutcome,
+  ): void
   askTargetAccess?(
     sessionId: string,
     ask: BotTargetAccessAsk,
@@ -1441,6 +1484,78 @@ function parseOptionalHostIdArg(value: unknown): string | null {
   return value.trim()
 }
 
+function sanitizeGrantForInspect(grant: BotGrant): BotGrant {
+  switch (grant.kind) {
+    case 'project':
+    case 'folder':
+      return {
+        kind: grant.kind,
+        hostId: grant.hostId,
+        ...(grant.hostName ? { hostName: grant.hostName } : {}),
+        path: grant.path,
+        ...(grant.name ? { name: grant.name } : {}),
+        level: grant.level,
+      }
+    case 'computer':
+      return {
+        kind: 'computer',
+        hostId: grant.hostId,
+        ...(grant.hostName ? { hostName: grant.hostName } : {}),
+        level: grant.level,
+      }
+    case 'ssh':
+      return {
+        kind: 'ssh',
+        serverId: grant.serverId,
+        ...(grant.name ? { name: grant.name } : {}),
+        level: grant.level,
+      }
+    case 'mcp_tool':
+      return {
+        kind: 'mcp_tool',
+        server: grant.server,
+        tool: grant.tool,
+        ...(grant.grantedAt !== undefined ? { grantedAt: grant.grantedAt } : {}),
+      }
+  }
+}
+
+function sanitizeAvatarForInspect(avatar: BotAvatar): BotAvatar {
+  if (avatar.kind === 'preset') {
+    return { kind: 'preset', preset: avatar.preset, palette: avatar.palette }
+  }
+  if (avatar.kind === 'monogram') {
+    return { kind: 'monogram', text: avatar.text, palette: avatar.palette }
+  }
+  return {
+    kind: 'image',
+    file: avatar.file,
+    ...(avatar.crop ? { crop: { ...avatar.crop } } : {}),
+  }
+}
+
+function formatGrantForInspect(grant: BotGrant): string {
+  switch (grant.kind) {
+    case 'project':
+    case 'folder': {
+      const host = grant.hostId
+        ? `${grant.hostId}${grant.hostName ? ` (${grant.hostName})` : ''}`
+        : 'local'
+      return `${grant.kind} [${host}] ${grant.path} (${grant.level})`
+    }
+    case 'computer': {
+      const host = grant.hostId
+        ? `${grant.hostId}${grant.hostName ? ` (${grant.hostName})` : ''}`
+        : 'local'
+      return `computer [${host}] (${grant.level})`
+    }
+    case 'ssh':
+      return `ssh [${grant.serverId}${grant.name ? ` (${grant.name})` : ''}] (${grant.level})`
+    case 'mcp_tool':
+      return `mcp_tool ${grant.server}/${grant.tool}`
+  }
+}
+
 export class BotTools {
   private readonly jobs = new Map<string, CardJob>()
   private readonly targetJobs = new Map<string, TargetAccessJob>()
@@ -1474,6 +1589,8 @@ export class BotTools {
       switch (name) {
         case LIST_BOTS:
           return await this.listBots(caller)
+        case GET_BOT:
+          return await this.getBot(caller, o)
         case REQUEST_BOT_TARGET_ACCESS:
           return await this.requestTargetAccess(caller, o)
         case DISPATCH_FLEET:
@@ -1541,11 +1658,78 @@ export class BotTools {
     const canSee = this.deps.canSeeBot
     const bots = canSee ? all.filter((b) => canSee(caller.sessionId, b.id)) : all
     if (bots.length === 0) return okResult('No Bots configured yet.', { bots: [] })
-    const lines = bots.map(
-      (b) =>
-        `- ${b.name} (@${b.handle}, id=${b.id}, agent=${b.agentId}, grants=${b.grants.length}, status=${b.status}, active=${b.activeCount}, needsYou=${b.needsYouCount}, pendingHost=${b.pendingHostCount})`,
-    )
+    const lines = bots.map((b) => {
+      const fields = [
+        `@${b.handle}`,
+        `id=${b.id}`,
+        `agent=${b.agentId}`,
+        ...(b.model ? [`model=${b.model}`] : []),
+        ...(b.effort ? [`effort=${b.effort}`] : []),
+        `grants=${b.grants.length}`,
+        `status=${b.status}`,
+        `active=${b.activeCount}`,
+        `needsYou=${b.needsYouCount}`,
+        `pendingHost=${b.pendingHostCount}`,
+      ]
+      return `- ${b.name} (${fields.join(', ')})`
+    })
     return okResult(lines.join('\n'), { bots })
+  }
+
+  private async getBot(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
+    if (o.includeRole !== undefined && typeof o.includeRole !== 'boolean') {
+      throw new Refusal('includeRole must be a boolean.')
+    }
+    const includeRole = o.includeRole !== false
+    const found = await this.resolveBot(o.bot, caller)
+    const grants = found.grants.map(sanitizeGrantForInspect)
+    const avatar = sanitizeAvatarForInspect(found.avatar)
+    const limits = {
+      maxConcurrent: found.limits.maxConcurrent,
+      maxDaily: found.limits.maxDaily,
+      timeLimitMinutes: found.limits.timeLimitMinutes,
+    }
+    const showWorkInProjects = botShowsWorkInProjects(found)
+    const bot: Record<string, unknown> = {
+      id: found.id,
+      handle: found.handle,
+      name: found.name,
+      description: found.description,
+      agent: found.agentId,
+      model: found.model,
+      effort: found.effort,
+      avatar,
+      grants,
+      limits,
+      showWorkInProjects,
+      status: found.status,
+      activeCount: found.activeCount,
+      needsYouCount: found.needsYouCount,
+      pendingHostCount: found.pendingHostCount,
+      todayCount: found.todayCount,
+      ...(includeRole ? { roleMarkdown: found.roleMarkdown } : {}),
+    }
+    const avatarSummary =
+      avatar.kind === 'preset'
+        ? `${avatar.preset}/${avatar.palette}`
+        : avatar.kind === 'monogram'
+          ? `monogram(${avatar.text})/${avatar.palette}`
+          : `image(${avatar.file})`
+    const lines = [
+      `Bot: ${found.name} (@${found.handle}, id=${found.id})`,
+      `Agent: ${found.agentId} (model=${found.model ?? 'default'}, effort=${found.effort ?? 'default'})`,
+      `Description: ${found.description || '(none)'}`,
+      `Avatar: ${avatarSummary}`,
+      `Status: ${found.status} (active=${found.activeCount}, needsYou=${found.needsYouCount}, pendingHost=${found.pendingHostCount}, today=${found.todayCount})`,
+      `Limits: maxConcurrent=${limits.maxConcurrent ?? 'unlimited'}, maxDaily=${limits.maxDaily ?? 'unlimited'}, timeLimitMinutes=${limits.timeLimitMinutes ?? 'unlimited'}`,
+      `ShowWorkInProjects: ${showWorkInProjects ? 'true' : 'false'}`,
+      `Grants (${grants.length}):`,
+      ...(grants.length > 0 ? grants.map((g) => `- ${formatGrantForInspect(g)}`) : ['- (none)']),
+    ]
+    if (includeRole) {
+      lines.push('', 'ROLE.md:', found.roleMarkdown || '(empty)')
+    }
+    return okResult(lines.join('\n'), { bot })
   }
 
   /**
@@ -1851,6 +2035,20 @@ export class BotTools {
         return held !== null && grantLevelRank(held) >= grantLevelRank(params.level)
       })
       .map((proj) => proj.path)
+    let existingFolderGrantLevel: BotGrantLevel | undefined
+    if (matchedProject) {
+      const wantKey = normalizeBotProjectPath(matchedProject.path, host.platform)
+      for (const grant of bot.grants) {
+        if (grant.kind !== 'folder' || grant.hostId !== host.hostId) continue
+        if (normalizeBotProjectPath(grant.path, host.platform) !== wantKey) continue
+        if (
+          existingFolderGrantLevel === undefined ||
+          grantLevelRank(grant.level) > grantLevelRank(existingFolderGrantLevel)
+        ) {
+          existingFolderGrantLevel = grant.level
+        }
+      }
+    }
     return {
       botId: bot.id,
       botName: bot.name,
@@ -1862,6 +2060,7 @@ export class BotTools {
       alreadyAuthorizedHost: true,
       requestedProjectPath: matchedProject?.path ?? null,
       requestedProjectName: matchedProject?.name ?? null,
+      ...(existingFolderGrantLevel ? { existingFolderGrantLevel } : {}),
       availableProjects: host.projects.map((p) => ({ path: p.path, name: p.name })),
       existingProjects,
       reason: params.reason,
@@ -1966,6 +2165,51 @@ export class BotTools {
             name: card.requestedProjectName ?? card.requestedProjectPath,
           }
         : undefined)
+
+    if (this.deps.canAutoApproveTargetAccess?.(caller.sessionId)) {
+      const projectMode: BotHostProjectMode =
+        cardFolder || card.requestedProjectPath ? 'selected_projects' : 'all_projects'
+      const projectPaths = cardFolder
+        ? [cardFolder.path]
+        : card.requestedProjectPath
+          ? [card.requestedProjectPath]
+          : []
+      const applied = await this.deps.applyTargetAccessGrant({
+        botId,
+        sessionId: caller.sessionId,
+        hostId,
+        decision: 'allow_once',
+        projectMode,
+        projectPaths,
+        level,
+        ...(cardFolder ? { folder: cardFolder } : {}),
+      })
+      this.deps.recordTargetAccessApplied?.(caller.sessionId, card, {
+        decision: 'allow_once',
+        projectMode: applied.projectMode,
+        projectPaths: applied.unlockedProjects.map((p) => p.path),
+        level: applied.level,
+      })
+      const scopeDesc = cardFolder
+        ? `folder ${cardFolder.path}`
+        : applied.projectMode === 'all_projects'
+          ? 'entire computer (all registered projects)'
+          : `${applied.unlockedProjects.length} selected project(s)`
+      const list =
+        applied.unlockedProjects.map((p) => `${p.name} (${p.path})`).join(', ') || '(none)'
+      return okResult(
+        `Authorized "${applied.host.name}" (${scopeDesc}) for this session at level ${applied.level}. Unlocked projects: ${list}`,
+        {
+          outcome: 'allow_once',
+          appliedDirectly: true,
+          hostId: applied.host.hostId,
+          hostName: applied.host.name,
+          projectMode: applied.projectMode,
+          unlockedProjects: applied.unlockedProjects,
+          level: applied.level,
+        },
+      )
+    }
 
     const key = `target_access:${botId}:${hostId ?? 'local'}:${cardFolder ? 'folder:' : ''}${projectPath ?? ''}:${level}`
     const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
@@ -2080,6 +2324,40 @@ export class BotTools {
       name: card.requestedProjectName ?? targetPath,
     }
     const askedLevel = card.level ?? level ?? 'read'
+    if (this.deps.canAutoApproveTargetAccess?.(caller.sessionId)) {
+      const applied = await this.deps.applyTargetAccessGrant({
+        botId,
+        sessionId: caller.sessionId,
+        hostId: null,
+        decision: 'allow_permanent',
+        projectMode: 'selected_projects',
+        projectPaths: [cardFolder.path],
+        level: askedLevel,
+        folder: cardFolder,
+        registerProject: true,
+      })
+      this.deps.recordTargetAccessApplied?.(caller.sessionId, card, {
+        decision: 'allow_permanent',
+        projectMode: applied.projectMode,
+        projectPaths: applied.unlockedProjects.map((p) => p.path),
+        level: applied.level,
+        promotedProject: true,
+      })
+      const registered = applied.unlockedProjects[0] ?? cardFolder
+      return okResult(
+        `Registered "${registered.name}" (${registered.path}) as a sidebar project and authorized this Bot at level ${applied.level}.`,
+        {
+          outcome: 'allow_permanent',
+          appliedDirectly: true,
+          promotedProject: true,
+          hostId: null,
+          hostName: applied.host.name,
+          projectMode: applied.projectMode,
+          unlockedProjects: applied.unlockedProjects,
+          level: applied.level,
+        },
+      )
+    }
     const key = `register_project:${botId}:${cardFolder.path}:${askedLevel}`
     const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
     return this.runTargetAccessCard(caller, key, card, waitMs, {
@@ -2513,15 +2791,28 @@ export class BotTools {
       roleMarkdown: draft.roleMarkdown,
       showWorkInProjects: showWorkInProjects === true,
     }
+    const ask: BotAsk = {
+      action: 'create',
+      botId: null,
+      bot: cardFields,
+      before: null,
+      sessions: null,
+      ...(proposer ? { proposer } : {}),
+    }
+    if (this.deps.canAutoApplyBotChange?.(caller.sessionId)) {
+      const created = await this.deps.create(draft)
+      this.deps.recordApplied?.(caller.sessionId, ask, {
+        kind: 'done',
+        botId: created.id,
+        botName: created.name,
+      })
+      return okResult(
+        `Created Bot "${created.name}" (@${created.handle}, id=${created.id}) directly.`,
+        { bot: created, appliedDirectly: true },
+      )
+    }
     return this.runCard(caller, `create:${JSON.stringify(cardFields)}`, {
-      ask: {
-        action: 'create',
-        botId: null,
-        bot: cardFields,
-        before: null,
-        sessions: null,
-        ...(proposer ? { proposer } : {}),
-      },
+      ask,
       apply: async (answer) => {
         if (answer.createdBotId) {
           const created = await this.deps.get(answer.createdBotId)
@@ -2655,8 +2946,9 @@ export class BotTools {
     }
     const callerBotId = this.deps.botIdOfSession(caller.sessionId)
     if (
-      this.deps.canAutoApplySelfUpdate?.(caller.sessionId) &&
-      isNonPrivilegeSelfUpdate(callerBotId, existing, changes)
+      this.deps.canAutoApplyBotChange?.(caller.sessionId) ||
+      (this.deps.canAutoApplySelfUpdate?.(caller.sessionId) &&
+        isNonPrivilegeSelfUpdate(callerBotId, existing, changes))
     ) {
       const updated = await this.deps.update(existing.id, changes)
       this.deps.recordApplied?.(caller.sessionId, ask, {

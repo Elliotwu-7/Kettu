@@ -21,6 +21,7 @@ import type {
   OwnRelayInit,
 } from '@shared/host-control'
 import type { InboxRecentItem } from '@shared/remote/inbox'
+import type { RemoteDesktopBinaryViewerOpenParams } from '@shared/remote-desktop'
 import type { PluginRemoteAnswer, PluginRemoteCall } from '@shared/plugin-remote'
 import type { ClientForwardTunnel, RemoteTransferItem } from '@shared/remote/transfers'
 import type { ActiveUserForwardTunnel, DiscoveredLoopbackPort } from '@shared/remote/user-forwards'
@@ -65,7 +66,13 @@ import {
   type JoinedVia,
 } from '@shared/remote/host-admin'
 import type { DirectAddress, WelcomeDaemonClientInfo } from '@shared/remote/protocol'
-import type { OwnRelayCheck, OwnRelayInput } from '@shared/remote/own-relay'
+import type {
+  AddOwnRelayInput,
+  OwnRelayCheck,
+  OwnRelayInput,
+  UpdateOwnRelayInput,
+} from '@shared/remote/own-relay'
+import type { RelayGroup, RelayRoutingMode } from '@shared/remote/relay'
 import { parseRelayRegionStatuses, parseRelayStatuses } from '@shared/remote/relay-host'
 import type { DirectSettings, RemoteInboxSettings } from '@shared/settings'
 import remoteHostPath from '../remote-host/index?modulePath'
@@ -113,14 +120,33 @@ export interface RemoteHostDeps {
   /** The push gateway's origin. */
   pushUrl: string
   /**
-   * The relay to sign in to, as the settings are now: the Kettu relay while it may be used,
-   * explicit official relay regions (or null for automatic), and the owner's own relay.
+   * The relays to sign in to, as the settings and per-ID access keys are now.
    */
-  relay(): { enabled: boolean; own: OwnRelayInit | null; regions?: string[] | null }
+  relay(): {
+    enabled: boolean
+    officialEnabled?: boolean
+    communityEnabled?: boolean
+    relayGroups?: RelayGroup[]
+    mode?: RelayRoutingMode
+    order?: string[]
+    own: OwnRelayInit | null
+    owns?: OwnRelayInit[]
+    regions?: string[] | null
+  }
   /** Serialized client-side relay preference (`'auto'`, `'official:<id>'`, or `'own:<origin>'`). */
   relayPreference?(): string
   /** Checks the owner's own relay and switches to it once it passed. */
   useOwnRelay(input: OwnRelayInput): Promise<OwnRelayCheck>
+  /** Adds a new verified self-hosted relay entry. */
+  addOwnRelay?(input: AddOwnRelayInput): Promise<OwnRelayCheck>
+  /** Updates an existing self-hosted relay entry by ID. */
+  updateOwnRelay?(input: UpdateOwnRelayInput): Promise<OwnRelayCheck>
+  /** Removes a saved self-hosted relay entry and purges its access key. */
+  removeOwnRelay?(id: string): Promise<void>
+  /** Updates the host relay slot priority order. */
+  reorderRelays?(order: string[]): Promise<void>
+  /** Updates the host relay routing mode (`'priority'` or `'auto'`). */
+  setRelayMode?(mode: RelayRoutingMode): Promise<void>
   /** Whether devices of the account find this computer on the relay, as the setting is now. */
   discoverable(): boolean
   /**
@@ -186,6 +212,18 @@ export interface RemoteHostDeps {
   openTerminalPort(device: PortDevice): MessagePortMain | null
   /** A port to the device host for a device's mobile devices, or null while it cannot run. */
   openDevicePort?(device: PortDevice): MessagePortMain | null
+  /** A port to the Remote Desktop host service in main, or null where unsupported. */
+  openRemoteDesktopPort?(
+    device: PortDevice,
+    via: 'direct' | 'p2p' | 'relay',
+  ): MessagePortMain | null
+  /** A binary Data Lane bridge port to main for `sh.kettu.remote-desktop`. */
+  openRemoteDesktopLanePort?(params: {
+    device: PortDevice
+    via: 'direct' | 'p2p' | 'relay'
+    channel: string
+    meta?: Record<string, unknown>
+  }): MessagePortMain | null
   /** Answers an owner's call beyond its sessions, which a device made through the remote host. */
   admin?(deviceId: unknown, method: unknown, params: unknown): Promise<AdminAnswer>
   /** 以当前登录账号为未登录的 daemon 代签发独立凭证。 */
@@ -221,10 +259,22 @@ const folded = (host: HostStatus): boolean =>
 
 function isStatus(value: unknown): value is RemoteHostStatus {
   if (typeof value !== 'object' || value === null) return false
-  const { publicKey, plainTextKey, devices, online, refused, direct, relays, availableRelays } =
-    value as Record<string, unknown>
+  const {
+    publicKey,
+    plainTextKey,
+    devices,
+    online,
+    refused,
+    direct,
+    relays,
+    officialRelays,
+    communityRelays,
+    availableRelays,
+  } = value as Record<string, unknown>
   return (
     parseRelayStatuses(relays) !== null &&
+    (officialRelays === undefined || parseRelayStatuses(officialRelays) !== null) &&
+    (communityRelays === undefined || parseRelayStatuses(communityRelays) !== null) &&
     (availableRelays === undefined || parseRelayRegionStatuses(availableRelays) !== null) &&
     typeof publicKey === 'string' &&
     typeof plainTextKey === 'boolean' &&
@@ -691,7 +741,15 @@ export class RemoteHost {
       this.host?.post({
         type: 'remote-host:relay',
         enabled: relay.enabled,
+        ...(relay.officialEnabled !== undefined ? { officialEnabled: relay.officialEnabled } : {}),
+        ...(relay.communityEnabled !== undefined
+          ? { communityEnabled: relay.communityEnabled }
+          : {}),
+        ...(relay.relayGroups !== undefined ? { relayGroups: relay.relayGroups } : {}),
+        ...(relay.mode !== undefined ? { mode: relay.mode } : {}),
+        ...(relay.order !== undefined ? { order: relay.order } : {}),
         own: relay.own,
+        ...(relay.owns !== undefined ? { owns: relay.owns } : {}),
         regions: relay.regions ?? null,
       })
     ) {
@@ -845,6 +903,33 @@ export class RemoteHost {
     return this.deps.useOwnRelay(input)
   }
 
+  /** Validates and adds a new self-hosted relay entry. */
+  addOwnRelay(input: AddOwnRelayInput): Promise<OwnRelayCheck> {
+    if (!this.deps.addOwnRelay) return Promise.resolve({ ok: false, problem: 'unreachable' })
+    return this.deps.addOwnRelay(input)
+  }
+
+  /** Updates an existing self-hosted relay entry by ID. */
+  updateOwnRelay(input: UpdateOwnRelayInput): Promise<OwnRelayCheck> {
+    if (!this.deps.updateOwnRelay) return Promise.resolve({ ok: false, problem: 'unreachable' })
+    return this.deps.updateOwnRelay(input)
+  }
+
+  /** Removes a saved self-hosted relay entry and immediately purges its access key. */
+  async removeOwnRelay(id: string): Promise<void> {
+    await this.deps.removeOwnRelay?.(id)
+  }
+
+  /** Updates the host relay slot order. */
+  async reorderRelays(order: string[]): Promise<void> {
+    await this.deps.reorderRelays?.(order)
+  }
+
+  /** Updates the host relay routing mode (`'priority'` or `'auto'`). */
+  async setRelayMode(mode: RelayRoutingMode): Promise<void> {
+    await this.deps.setRelayMode?.(mode)
+  }
+
   /** Tries every relay now, after a conflict or an error. */
   retryRelay(): void {
     this.toServer({ type: 'remote-host:relay-retry' })
@@ -992,6 +1077,33 @@ export class RemoteHost {
     if (this.host?.state === 'ready') {
       this.handOffWindowEvents(this.host, windowId, webContents)
     }
+  }
+
+  /** Hands off a direct MessagePort between a renderer window and `remote-host` for binary Remote Desktop. */
+  openRemoteDesktopViewer(
+    webContents: WebContents,
+    sessionId: number,
+    hostId: string,
+    params?: RemoteDesktopBinaryViewerOpenParams,
+  ): void {
+    if (webContents.isDestroyed()) return
+    const { port1, port2 } = new MessageChannelMain()
+    if (
+      this.host?.state !== 'ready' ||
+      !this.host.post(
+        { type: 'remote-host:open-rd-viewer', hostId, ...(params ? { params } : {}) },
+        [port1],
+      )
+    ) {
+      port1.close()
+      port2.postMessage({
+        type: 'error',
+        error: { code: 'unavailable', message: 'Remote host service is not running' },
+      })
+      port2.close()
+      return
+    }
+    webContents.postMessage('remote-desktop:viewer-port', sessionId, [port2])
   }
 
   private handOffWindowEvents(
@@ -1481,7 +1593,13 @@ export class RemoteHost {
     return {
       url: this.deps.relayUrl,
       enabled: relay.enabled,
+      ...(relay.officialEnabled !== undefined ? { officialEnabled: relay.officialEnabled } : {}),
+      ...(relay.communityEnabled !== undefined ? { communityEnabled: relay.communityEnabled } : {}),
+      ...(relay.relayGroups !== undefined ? { relayGroups: relay.relayGroups } : {}),
+      ...(relay.mode !== undefined ? { mode: relay.mode } : {}),
+      ...(relay.order !== undefined ? { order: relay.order } : {}),
       own: relay.own,
+      ...(relay.owns !== undefined ? { owns: relay.owns } : {}),
       regions: relay.regions ?? null,
       preference,
       token: this.token,
@@ -1706,6 +1824,40 @@ export class RemoteHost {
           return
         }
         const port = this.deps.openDevicePort?.(device) ?? null
+        const answer: MainToRemoteHost = { type: 'remote-host:port', requestId: message.requestId }
+        if (!host.post(answer, port ? [port] : [])) port?.close()
+        break
+      }
+      case 'remote-host:open-remote-desktop-port': {
+        const device = parsePortDevice(message.device)
+        if (!Number.isSafeInteger(message.requestId) || !device) {
+          log.warn('Ignored a remote desktop port request that names no device')
+          return
+        }
+        const via = message.via === 'direct' ? 'direct' : message.via === 'p2p' ? 'p2p' : 'relay'
+        const port = this.deps.openRemoteDesktopPort?.(device, via) ?? null
+        const answer: MainToRemoteHost = { type: 'remote-host:port', requestId: message.requestId }
+        if (!host.post(answer, port ? [port] : [])) port?.close()
+        break
+      }
+      case 'remote-host:open-remote-desktop-lane-port': {
+        const device = parsePortDevice(message.device)
+        if (
+          !Number.isSafeInteger(message.requestId) ||
+          !device ||
+          typeof message.channel !== 'string'
+        ) {
+          log.warn('Ignored a malformed remote desktop lane port request')
+          return
+        }
+        const via = message.via === 'direct' ? 'direct' : message.via === 'p2p' ? 'p2p' : 'relay'
+        const port =
+          this.deps.openRemoteDesktopLanePort?.({
+            device,
+            via,
+            channel: message.channel,
+            ...(message.meta !== undefined ? { meta: message.meta } : {}),
+          }) ?? null
         const answer: MainToRemoteHost = { type: 'remote-host:port', requestId: message.requestId }
         if (!host.post(answer, port ? [port] : [])) port?.close()
         break

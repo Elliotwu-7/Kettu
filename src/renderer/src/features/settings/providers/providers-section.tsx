@@ -10,6 +10,7 @@ import { toast } from '@renderer/components/ui/toast'
 import { useHostContext } from '@renderer/lib/host-features'
 import { agentName } from '@renderer/stores/agents'
 import { reloadAgentProviderConfig } from '@renderer/stores/agent-providers'
+import { useConnectionStore } from '@renderer/stores/connection'
 import { useHostScope } from '@renderer/stores/host-scope'
 import {
   clearPendingProviderImport,
@@ -20,7 +21,7 @@ import {
 } from '@renderer/stores/providers'
 import { openProviderSettings, useViewStore } from '@renderer/stores/view'
 import { ImportConfigProviderDialog } from '../agent-model-providers'
-import { ControlError, SetButton } from '../controls'
+import { ControlError, SetButton, WindowRevokedNotice } from '../controls'
 import type { GroupDef, RowDef, SectionDef } from '../model'
 import { PendingCard } from '../rows'
 import { AddProviderDialog, type AddProviderStart } from './add-provider-dialog'
@@ -36,6 +37,8 @@ export function useProvidersSection(): SectionDef {
   const { hostId, request } = useHostScope()
   const active = useViewStore((s) => s.settings.open && s.settings.section === 'providers')
   const state = useHostProviders(hostId)
+  const connectionRevoked = useConnectionStore((s) => s.agentHost === 'revoked')
+  const windowRevoked = state.windowRevoked || connectionRevoked
   const actions = useProvidersActions()
   const [discovered, setDiscovered] = useState<DiscoveredConfigProvider[]>([])
   const [importing, setImporting] = useState<DiscoveredConfigProvider | null>(null)
@@ -135,6 +138,13 @@ export function useProvidersSection(): SectionDef {
         onCreate={async (input) => {
           const added = await actions.createProvider(input)
           toast(t('providers.toast.providerAdded'))
+          void actions
+            .test({
+              providerId: added.id,
+              ...(input.balanceSpec !== undefined ? { balanceSpec: input.balanceSpec } : {}),
+            })
+            .then(() => actions.refresh())
+            .catch(() => {})
           return added
         }}
       />
@@ -208,6 +218,11 @@ export function useProvidersSection(): SectionDef {
       layout: 'bare',
       render: () => (
         <div className="kmp-page">
+          {windowRevoked && (
+            <WindowRevokedNotice
+              className={state.providers.length > 0 ? 'kmp-detail-alert' : undefined}
+            />
+          )}
           <DiscoveredStrip entries={discovered} onImport={setImporting} />
           {state.providers.length > 0 ? (
             <ProviderListTable
@@ -217,7 +232,7 @@ export function useProvidersSection(): SectionDef {
               onRetry={handleRetry}
               onChangeKey={setKeyTarget}
             />
-          ) : (
+          ) : windowRevoked ? null : (
             <EmptyProvidersCatalog
               presets={presets}
               onPickPreset={(preset) => openAdd({ kind: 'preset', preset })}
@@ -244,7 +259,7 @@ export function useProvidersSection(): SectionDef {
     rows,
     footer: (
       <>
-        <ControlError error={state.error} wrap />
+        {!windowRevoked && <ControlError error={state.error} wrap />}
         {dialogs}
       </>
     ),

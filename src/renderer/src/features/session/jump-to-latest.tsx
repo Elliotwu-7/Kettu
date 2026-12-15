@@ -7,8 +7,10 @@ import {
   MessageScrollerButton,
   useMessageScrollerScrollable,
 } from '@renderer/components/ui/message-scroller'
+import { useToastFloor } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { Glyph } from '@renderer/features/shell/glyph'
+import { usePaneFocused } from '@renderer/features/split/pane-context'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { stopReasonText } from './entries/helpers'
 import { useDotLoops } from './dot-loops'
@@ -37,6 +39,7 @@ const AFTER_END = new Set([
   'settings_change',
   'routine_change',
   'mcp_change',
+  'extension_change',
   'bot_change',
   'bot_target_access',
   'bot_ssh_access',
@@ -81,7 +84,11 @@ function turnEnding(state: ThreadState | null | undefined): Ending {
       if (entry.stopReason === 'cancelled') return NO_ENDING
       return { kind: 'ended', stopReason: entry.stopReason, durationMs: entry.durationMs }
     }
-    if (entry.kind === 'notice' && (entry.cause || entry.severity === 'error')) {
+    if (
+      entry.kind === 'notice' &&
+      !entry.dismissed &&
+      (entry.cause || entry.severity === 'error')
+    ) {
       return { ...NO_ENDING, kind: 'failed' }
     }
     if (!AFTER_END.has(entry.kind)) return NO_ENDING
@@ -107,6 +114,9 @@ export const JumpToLatest = memo(function JumpToLatest({
 }) {
   const { t } = useTranslation('session')
   const { end: below } = useMessageScrollerScrollable()
+  const paneFocused = usePaneFocused()
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  useToastFloor('scroll-bottom', buttonRef, below && paneFocused)
   const { phase, count } = useThreadsStore(
     useShallow((s) => replicaTurnPhase(s.replicas[sessionId])),
   )
@@ -145,6 +155,7 @@ export const JumpToLatest = memo(function JumpToLatest({
       <TooltipTrigger
         render={
           <MessageScrollerButton
+            ref={buttonRef}
             variant="ghost"
             data-jump=""
             data-mark={mark}

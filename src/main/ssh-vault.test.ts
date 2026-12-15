@@ -12,6 +12,7 @@ import {
   parseSshPublicKeyFilter,
   sshSecretsFile,
 } from './ssh-secrets'
+import { sshKnownHostsFile } from './ssh-known-hosts'
 import { SshVault, isSshAgentSocketPath, sshVaultFile } from './ssh-vault'
 import { utils as sshUtils } from 'ssh2'
 
@@ -365,6 +366,8 @@ describe('SshVault, SshSecretsStore and SshAuditLog', () => {
           username: '测试用户',
           groups: [],
           tier: 'standard',
+          source: 'ssh_config',
+          configFile: join(fakeHome, '.ssh', 'config'),
           alreadyAdded: false,
         },
       ],
@@ -381,8 +384,133 @@ describe('SshVault, SshSecretsStore and SshAuditLog', () => {
         tier: 'standard',
       },
     ])
-    expect(imported.imported.map((s) => [s.alias, s.username])).toEqual([['win-cfg', '测试用户']])
+    expect(imported.imported.map((s) => [s.alias, s.username, s.signIn, s.source])).toEqual([
+      ['win-cfg', '测试用户', 'ssh_config', 'ssh_config'],
+    ])
     expect(imported.skipped).toEqual(['bad-import'])
+  })
+
+  it('migrates credential-less servers present in SSH config to ssh_config while keeping bound servers intact', async () => {
+    const home = join(dir, 'home')
+    await mkdir(join(home, '.ssh'), { recursive: true })
+    await writeFile(join(home, '.ssh', 'config'), 'Host prod-web\nHost bound-web\n')
+
+    const secrets = await SshSecretsStore.load({
+      file: sshSecretsFile(dir),
+      cipher: fakeCipher(),
+      changed: () => {},
+      log: createLogger('ssh-secrets-migrate'),
+    })
+
+    // Seed a legacy v1 ssh-servers.json without signIn or configSignInMigrated.
+    await writeFile(
+      sshVaultFile(dir),
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        servers: [
+          {
+            id: 'srv-config',
+            alias: 'prod-web',
+            host: '10.0.1.11',
+            port: 22,
+            username: 'deploy',
+            groups: ['Cloud'],
+            tier: 'production',
+            note: '',
+            updatedAt: 1,
+          },
+          {
+            id: 'srv-bound',
+            alias: 'bound-web',
+            host: '10.0.1.12',
+            port: 22,
+            username: 'deploy',
+            groups: ['Cloud'],
+            tier: 'standard',
+            note: '',
+            credentialId: 'cred-1',
+            updatedAt: 1,
+          },
+          {
+            id: 'srv-manual',
+            alias: 'manual-only',
+            host: '10.0.9.9',
+            port: 22,
+            username: 'ops',
+            groups: [],
+            tier: 'standard',
+            note: '',
+            updatedAt: 1,
+          },
+        ],
+        credentials: [
+          {
+            id: 'cred-1',
+            name: 'ops-pass',
+            authType: 'managed_password',
+            updatedAt: 1,
+          },
+        ],
+      }),
+    )
+
+    const vault = await SshVault.load({
+      file: sshVaultFile(dir),
+      secrets,
+      changed: () => {},
+      log: createLogger('ssh-vault-migrate'),
+      sshConfig: {
+        home,
+        platform: 'linux',
+        resolve: async (alias) => ({
+          stdout: `user deploy\nhostname 10.0.1.11\nport 22\nproxyjump bastion\nhost ${alias}\n`,
+        }),
+      },
+    })
+
+    const snap = vault.snapshot()
+    const migrated = snap.servers.find((s) => s.id === 'srv-config')
+    const bound = snap.servers.find((s) => s.id === 'srv-bound')
+    const manual = snap.servers.find((s) => s.id === 'srv-manual')
+
+    expect(migrated?.signIn).toBe('ssh_config')
+    expect(migrated?.source).toBe('ssh_config')
+    expect(migrated?.proxyJump).toBe('bastion')
+    expect(bound?.signIn).toBeUndefined()
+    expect(bound?.credentialId).toBe('cred-1')
+    expect(manual?.signIn).toBeUndefined()
+    expect(manual?.credentialId).toBeUndefined()
+
+    // New SSH agent credentials default to system (SSH_AUTH_SOCK), not 1Password.
+    const defaultAgent = await vault.upsertCredential({
+      name: 'default-agent',
+      authType: 'ssh_agent',
+    })
+    expect(defaultAgent.agentProvider).toBe('system')
+
+    // Trusting an ssh_config server writes to Kettu's own ssh-known-hosts file (0600).
+    const keyBlob = Buffer.concat([
+      Buffer.from([0, 0, 0, 11]),
+      Buffer.from('ssh-ed25519', 'ascii'),
+      Buffer.from([0, 0, 0, 32]),
+      Buffer.alloc(32, 5),
+    ])
+    const pubB64 = keyBlob.toString('base64')
+    await vault.trustHostKeys([
+      {
+        serverId: 'srv-config',
+        algorithm: 'ssh-ed25519',
+        fingerprint: 'SHA256:ignored-derived',
+        publicKeyBase64: pubB64,
+        hostPattern: '10.0.1.11',
+      },
+    ])
+    const khContent = await readFile(sshKnownHostsFile(dir), 'utf8')
+    expect(khContent).toContain(`10.0.1.11 ssh-ed25519 ${pubB64}`)
+    expect(vault.snapshot().servers.find((s) => s.id === 'srv-config')?.hostKey?.trustSource).toBe(
+      'kettu_known_hosts',
+    )
   })
 
   it('appends and queries local SSH audit records in reverse chronological order', async () => {
@@ -422,5 +550,90 @@ describe('SshVault, SshSecretsStore and SshAuditLog', () => {
     const onlyExec = await audit.query({ action: 'exec', query: 'nginx' })
     expect(onlyExec).toHaveLength(1)
     expect(onlyExec[0]?.id).toBe('a2')
+  })
+
+  it('validates local key_file credentials on save and persists sanitized probe error codes', async () => {
+    const secrets = await SshSecretsStore.load({
+      file: sshSecretsFile(dir),
+      cipher: fakeCipher(),
+      changed: () => {},
+      log: createLogger('ssh-secrets-keyfile'),
+    })
+    const vault = await SshVault.load({
+      file: sshVaultFile(dir),
+      secrets,
+      changed: () => {},
+      log: createLogger('ssh-vault-keyfile'),
+    })
+
+    const pair = generateEd25519Pair()
+    const validKeyPath = join(dir, 'id_ed25519')
+    const ppkPath = join(dir, 'putty.ppk')
+    const pubPath = join(dir, 'id_ed25519.pub')
+    const emptyPath = join(dir, 'empty.key')
+    const folderPath = join(dir, 'keys-dir')
+    await Promise.all([
+      writeFile(validKeyPath, pair.private, 'utf8'),
+      writeFile(ppkPath, 'PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\n', 'utf8'),
+      writeFile(pubPath, pair.public, 'utf8'),
+      writeFile(emptyPath, '', 'utf8'),
+      mkdir(folderPath),
+    ])
+
+    await expect(
+      vault.upsertCredential({ name: 'bad-ppk', authType: 'key_file', keyFilePath: ppkPath }),
+    ).rejects.toThrow(/PuTTY \.ppk/i)
+    await expect(
+      vault.upsertCredential({ name: 'bad-pub', authType: 'key_file', keyFilePath: pubPath }),
+    ).rejects.toThrow(/public key/i)
+    await expect(
+      vault.upsertCredential({
+        name: 'missing',
+        authType: 'key_file',
+        keyFilePath: join(dir, 'missing_key'),
+      }),
+    ).rejects.toThrow(/not found/i)
+    await expect(
+      vault.upsertCredential({ name: 'folder', authType: 'key_file', keyFilePath: folderPath }),
+    ).rejects.toThrow(/folder/i)
+    await expect(
+      vault.upsertCredential({ name: 'empty', authType: 'key_file', keyFilePath: emptyPath }),
+    ).rejects.toThrow(/empty/i)
+
+    const savedCred = await vault.upsertCredential({
+      name: 'local-ed25519',
+      authType: 'key_file',
+      keyFilePath: `"${validKeyPath}"`,
+    })
+    expect(savedCred.keyFilePath).toBe(validKeyPath)
+    expect(savedCred.keyAlgorithm).toBe('ssh-ed25519')
+
+    const srv = await vault.upsertServer({
+      alias: 'check-err-box',
+      host: '10.0.0.9',
+      username: 'ops',
+      tier: 'standard',
+      credentialId: savedCred.id,
+    })
+    await vault.applyProbeResults([
+      {
+        serverId: srv.id,
+        alias: srv.alias,
+        host: srv.host,
+        port: srv.port,
+        username: srv.username,
+        status: 'auth_failed',
+        authReason: 'unsupported_key_format',
+        errorCode: 'unsupported_key_format',
+        error:
+          'Cannot parse privateKey: Unsupported key format\n-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n-----END OPENSSH PRIVATE KEY-----',
+      },
+    ])
+
+    const updated = vault.snapshot().servers.find((s) => s.id === srv.id)
+    expect(updated?.lastCheck?.status).toBe('signin_failed')
+    expect(updated?.lastCheck?.errorCode).toBe('unsupported_key_format')
+    expect(updated?.lastCheck?.error).toContain('Unsupported key format')
+    expect(updated?.lastCheck?.error).not.toContain('SECRET')
   })
 })

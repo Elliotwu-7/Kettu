@@ -99,7 +99,12 @@ import {
   parseBotChannelKey,
 } from '@shared/plugin-bot-channels'
 import { isControlOutcome, isSurfaceAccessDecision } from '@shared/control'
-import { isComputerAppDecision } from '@shared/computer-use'
+import {
+  isComputerAppDecision,
+  isComputerToolName,
+  type RemoteComputerCaller,
+  type RemoteComputerControlAction,
+} from '@shared/computer-use'
 import { FILE_READ_LIMIT, fileReadLimit } from '@shared/files'
 import {
   FOLDER_NAME_MAX_CHARS,
@@ -290,6 +295,7 @@ import {
   validateApiKeyValue,
   validateProviderCreate,
   validateProviderId,
+  validateProviderRefreshModels,
   validateProviderSyncApply,
   validateProviderTest,
   validateProviderUpdate,
@@ -299,6 +305,7 @@ import {
   validateAgentProviderDisconnect,
   validateAgentProviderImport,
   validateAgentProviderSetDefault,
+  validateAgentProviderSetOfficialDisabled,
   validateAgentProvidersSetSelected,
   validateAgentProviderUpdateBinding,
   validateOptionalSessionProvider,
@@ -3085,6 +3092,21 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ID_CHARS) }
     },
+    'market.answerExtensionChange': (params) => {
+      const o = fields(params)
+      if (o.decision !== 'confirm' && o.decision !== 'decline') {
+        throw invalidParams('decision must be confirm or decline')
+      }
+      return {
+        sessionId: sessionId(o),
+        entryId: string(o, 'entryId', ID_CHARS),
+        decision: o.decision,
+      }
+    },
+    'market.undoExtensionChange': (params) => {
+      const o = fields(params)
+      return { sessionId: sessionId(o), entryId: string(o, 'entryId', ID_CHARS) }
+    },
     'settings.undoChange': (params) => {
       const o = fields(params)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ID_CHARS) }
@@ -3991,8 +4013,12 @@ export function createValidators(platform: Platform): Validators {
       if (o.sessionIds.length > SHOWN_SESSIONS) {
         throw invalidParams(`sessionIds holds more than ${SHOWN_SESSIONS}`)
       }
+      if (o.focused !== undefined && typeof o.focused !== 'boolean') {
+        throw invalidParams('focused must be a boolean')
+      }
       return {
         sessionIds: o.sessionIds.map((value) => sessionId({ sessionId: value })),
+        ...(o.focused !== undefined ? { focused: o.focused } : {}),
       }
     },
     'sessions.prompt': (params) => {
@@ -4081,6 +4107,10 @@ export function createValidators(platform: Platform): Validators {
     'sessions.cancelContinue': session,
     'sessions.resumeInterrupted': session,
     'sessions.dismissInterrupted': session,
+    'sessions.dismissNotice': (params) => {
+      const o = fields(params)
+      return { sessionId: sessionId(o), entryId: string(o, 'entryId', ACP_ID_CHARS) }
+    },
     'sessions.rewind': (params) => {
       const o = fields(params)
       // An empty composer keeps nothing for Put back.
@@ -4604,6 +4634,27 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       const subSessions = optionalFlag(o, 'subSessions')
       return { sessionId: sessionId(o), ...(subSessions === undefined ? {} : { subSessions }) }
+    },
+    'sessions.archiveCompletedSubsessions': (params) => {
+      const o = fields(params)
+      const includeFailed = optionalFlag(o, 'includeFailed')
+      let excludeIds: string[] | undefined
+      if (o.excludeIds !== undefined) {
+        if (!Array.isArray(o.excludeIds) || o.excludeIds.length > 50) {
+          throw invalidParams('excludeIds must be an array of at most 50 session ids')
+        }
+        excludeIds = o.excludeIds.map((item) => {
+          if (typeof item !== 'string' || item.trim() === '' || item.length > 200) {
+            throw invalidParams('excludeIds entries must be non-empty session ids')
+          }
+          return item.trim()
+        })
+      }
+      return {
+        sessionId: sessionId(o),
+        ...(includeFailed === undefined ? {} : { includeFailed }),
+        ...(excludeIds === undefined ? {} : { excludeIds }),
+      }
     },
     'sessions.unarchive': session,
     'sessions.markUnread': (params) => {
@@ -7097,6 +7148,40 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       return { id: string(o, 'id', 80) }
     },
+    'computer.remoteCall': (params) => {
+      const o = fields(params)
+      const tool = o.tool
+      if (typeof tool !== 'string' || !isComputerToolName(tool)) {
+        throw invalidParams('tool must be a computer_* tool name')
+      }
+      const rawCaller = fields(o.caller)
+      const caller: RemoteComputerCaller = {
+        sourceHostName: string(rawCaller, 'sourceHostName', 200),
+        sourceSessionId: string(rawCaller, 'sourceSessionId', ID_CHARS),
+        agentId: optionalString(rawCaller, 'agentId', 120) ?? '',
+        agentName: string(rawCaller, 'agentName', 200),
+        sessionTitle: optionalString(rawCaller, 'sessionTitle', 300) ?? '',
+      }
+      const rawInput = o.input
+      if (typeof rawInput !== 'object' || rawInput === null || Array.isArray(rawInput)) {
+        throw invalidParams('input must be an object')
+      }
+      return { caller, tool, input: rawInput as Record<string, unknown> }
+    },
+    'computer.remoteControl': (params) => {
+      const o = fields(params)
+      const sourceSessionId = string(o, 'sourceSessionId', ID_CHARS)
+      const action = o.action
+      if (
+        action !== 'take-over' &&
+        action !== 'hand-back' &&
+        action !== 'stop' &&
+        action !== 'release'
+      ) {
+        throw invalidParams('action must be "take-over", "hand-back", "stop", or "release"')
+      }
+      return { sourceSessionId, action: action as RemoteComputerControlAction }
+    },
     'fileAccess.decline': (params) => {
       const o = fields(params)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ID_CHARS) }
@@ -7175,6 +7260,7 @@ export function createValidators(platform: Platform): Validators {
       providerId: validateProviderId(fields(params).providerId),
     }),
     'providers.applyModelSync': validateProviderSyncApply,
+    'providers.refreshModels': validateProviderRefreshModels,
     'providers.discover': validateProvidersDiscover,
     'providers.import': validateAgentProviderImport,
     'agentProviders.listAll': none,
@@ -7183,6 +7269,7 @@ export function createValidators(platform: Platform): Validators {
     'agentProviders.updateBinding': validateAgentProviderUpdateBinding,
     'agentProviders.disconnect': validateAgentProviderDisconnect,
     'agentProviders.setDefault': validateAgentProviderSetDefault,
+    'agentProviders.setOfficialDisabled': validateAgentProviderSetOfficialDisabled,
     'agentProviders.discover': validateAgentProviderAgentParam,
     'agentProviders.import': validateAgentProviderImport,
     'protocolBridge.ensure': none,

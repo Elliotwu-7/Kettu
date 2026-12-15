@@ -9,15 +9,14 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '@renderer/components/affect/app-shell'
-import { FleetUpdateCard } from '@renderer/features/updates/fleet-update-card'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { useHostContext } from '@renderer/lib/host-features'
 import { isWeb } from '@renderer/lib/platform'
 import { openSettingsItem, type SettingsSection } from '@renderer/stores/view'
-import { useHostsStore } from '@renderer/stores/hosts'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import type { SettingId } from '@shared/settings-catalog'
 import { useAdvancedSection } from './advanced-section'
+import { ArtifactsBuiltinMcpControl } from './artifacts-section'
 import { useComputerUseSection } from './computer-section'
 import { useDevicesSection } from './devices-section'
 import { useMemorySection } from './memory-section'
@@ -43,6 +42,7 @@ import {
   useRemoteSection,
   useSharingSection,
   useTerminalSection,
+  useUpdatesSection,
   useUsageSection,
 } from './section-defs'
 import { useShortcutsSection } from './shortcuts-section'
@@ -107,25 +107,6 @@ function edge(section: SectionDef | null | undefined, which: 'hero' | 'footer'):
       unsearched: true,
       group: { id, label: section.title, unlabeled: true, plain: true },
       render: () => shown,
-    },
-  ]
-}
-
-/** The Updates group over the Computers list when paired remote computers exist. */
-function fleetRow(hosts: SectionDef, hasRemoteHosts: boolean, label: string): RowDef[] {
-  const setting = hosts.rows[0]?.setting
-  if (isWeb || !hasRemoteHosts || !setting) return []
-  return [
-    {
-      id: 'fleet-update',
-      setting,
-      unsearched: true,
-      group: {
-        id: 'fleet-update',
-        label,
-        card: () => <FleetUpdateCard />,
-      },
-      render: () => null,
     },
   ]
 }
@@ -226,6 +207,7 @@ export function useClientParts() {
     browser: useBrowserSection(),
     hosts: useHostsSection(),
     devices: useDevicesSection(),
+    updates: useUpdatesSection(),
     about: useAboutSection(),
   }
 }
@@ -233,14 +215,13 @@ export function useClientParts() {
 export type ClientParts = ReturnType<typeof useClientParts>
 
 /**
- * Settings' sections, in clusters: this client's, the host's, then About. Each section gathers
- * the parts that set one thing, so the rows of a former section keep their own hooks. Read under
- * the host the picker chose, as the host's parts are.
+ * Settings' sections, in clusters: this client's, the host's, then Updates & About. Each section
+ * gathers the parts that set one thing, so the rows of a former section keep their own hooks. Read
+ * under the host the picker chose, as the host's parts are.
  */
 export function useSettingsSections(client: ClientParts): SectionDef[][] {
   const { t } = useTranslation(['settings', 'updates'])
   const onHost = useHostContext()
-  const hasRemoteHosts = useHostsStore((s) => (s.status?.hosts?.length ?? 0) > 0)
   const {
     cloudOff,
     showSync,
@@ -254,6 +235,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     browser,
     hosts,
     devices,
+    updates,
     about,
   } = client
   const remote = useRemoteSection()
@@ -291,7 +273,13 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
           id: 'startup',
           label: t('general.groups.startup'),
         },
-        take(general, ['open-at-login', 'restore', 'background', 'confirm-quit']),
+        take(general, [
+          'open-at-login',
+          'restore',
+          'auto-resume-after-update',
+          'background',
+          'confirm-quit',
+        ]),
       ),
       ...under(
         group('integrations', t('general.groups.integrations')),
@@ -401,11 +389,8 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     [
       ...part(remote),
       // What this client connects to: another host's page leaves it out.
-      ...here([
-        ...(showSync ? under(group('sync-push', t('sections.sync')), relayPush) : []),
-        ...fleetRow(hosts, hasRemoteHosts, t('updates:fleet.groupTitle')),
-        ...part(hosts),
-      ]),
+      ...here(showSync ? under(group('sync-push', t('sections.sync')), relayPush) : []),
+      ...here(part(hosts)),
     ],
     [remote, hosts],
   )
@@ -416,6 +401,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     (r) =>
       !r.id.startsWith('workflow-') &&
       !r.id.startsWith('bots-') &&
+      r.id !== 'strict-permissions' &&
       r.id !== 'agent-passwords' &&
       r.id !== 'continue-after-limit',
   )
@@ -494,6 +480,10 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       icon: SquareLock02Icon,
     },
     [
+      ...under(
+        group('strict-permissions', t('general.strictPermissions.name'), { unlabeled: true }),
+        take(agents, ['strict-permissions']),
+      ),
       ...(systemPermissions
         ? part(systemPermissions, headed(systemPermissions.rows, 'system', systemPermissions.title))
         : []),
@@ -522,7 +512,16 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       description: t('pages.artifactsSection'),
       icon: artifacts.icon,
     },
-    [...take(artifacts, ['document-project-files']), ...part(sharing)],
+    [
+      {
+        id: 'builtin-mcp',
+        setting: 'artifacts.builtin-mcp',
+        group: { id: 'builtin-mcp', label: t('artifacts.builtinMcp.group') },
+        render: () => <ArtifactsBuiltinMcpControl />,
+      },
+      ...take(artifacts, ['document-project-files']),
+      ...part(sharing),
+    ],
     [artifacts, sharing],
   )
 
@@ -590,6 +589,6 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       storagePage,
       advancedPage,
     ],
-    [about],
+    [updates, about],
   ]
 }

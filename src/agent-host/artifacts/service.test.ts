@@ -100,6 +100,7 @@ describe('the servers a session attaches with', () => {
       'get_session',
       'rename_session',
       'archive_session',
+      'archive_completed_subsessions',
       'unarchive_session',
       'mark_session_read',
       'start_session',
@@ -119,6 +120,10 @@ describe('the servers a session attaches with', () => {
       'marketplace_publish',
       'marketplace_unlist',
       'marketplace_delete',
+      'search_marketplace',
+      'list_extensions',
+      'install_extension',
+      'switch_extension',
       'find_settings',
       'open_settings',
       'change_settings',
@@ -136,6 +141,7 @@ describe('the servers a session attaches with', () => {
       'switch_mcp_servers',
       // Every change of a Bot asks the user in Kettu's own card, in every mode.
       'list_bots',
+      'get_bot',
       'request_bot_target_access',
       'register_project',
       'report_delivery',
@@ -209,6 +215,7 @@ describe('the servers a session attaches with', () => {
       'terminal_stop',
       'computer_list_windows',
       'computer_get_window_state',
+      'computer_screen_snapshot',
     ]
     const guarded = [
       'delete_artifact',
@@ -222,6 +229,7 @@ describe('the servers a session attaches with', () => {
       'computer_scroll',
       'computer_drag',
       'computer_invoke_menu',
+      'computer_screen_act',
     ]
     for (const server of [
       ...service.servers('s1', '/repo'),
@@ -382,7 +390,12 @@ describe('what an agent reads before it searches its tools', () => {
     expect(tools.length).toBeGreaterThan(0)
     expect(tools.every((tool) => tool._meta?.['antigravity/alwaysLoad'] === true)).toBe(true)
     expect(tools.map((tool) => tool.name)).toEqual(
-      expect.arrayContaining(['read_kettu_guide', 'list_skills', 'call_kettu_tool']),
+      expect.arrayContaining([
+        'read_kettu_guide',
+        'list_skills',
+        'archive_session',
+        'call_kettu_tool',
+      ]),
     )
   })
 
@@ -498,6 +511,45 @@ describe('the memory tools of a session whose memory starts empty', () => {
     expect(again.loaded).toEqual(first.loaded)
     for (const name of ENTRY_TOOLS) expect(again.loaded).not.toContain(name)
   })
+
+  it('exposes matching directToolsForSession for deferred hosts and keeps it stable across the grant (#5390)', async () => {
+    let empty = true
+    const service = await withMemory(async () => empty)
+    service.servers('pi-s1', '/repo', 'all', false, true, true)
+    const firstDirect = await service.directToolsForSession('pi-s1')
+    expect(firstDirect).toEqual(expect.arrayContaining(['set_plan', 'create_artifact', 'remember']))
+    for (const name of [
+      ...ENTRY_TOOLS,
+      'list_memories',
+      'read_kettu_guide',
+      'update_artifact',
+      'read_artifact',
+      'list_artifacts',
+    ]) {
+      expect(firstDirect).not.toContain(name)
+    }
+
+    // Memory becoming non-empty mid-session does not flip the grant's directTools list.
+    empty = false
+    expect(await service.directToolsForSession('pi-s1')).toEqual(firstDirect)
+
+    // A fresh session with non-empty memory includes ENTRY_MEMORY_TOOLS in directTools.
+    service.servers('pi-s2', '/repo', 'all', false, true, true)
+    const nonEmptyDirect = await service.directToolsForSession('pi-s2')
+    expect(nonEmptyDirect).toEqual(
+      expect.arrayContaining(['set_plan', 'create_artifact', 'remember', ...ENTRY_TOOLS]),
+    )
+
+    // Bot sessions keep ENTRY_MEMORY_TOOLS preloaded even when listsNothing returns true.
+    const botService = await withMemory(async () => true, { origin: 'bot_work' })
+    botService.servers('pi-bot', '/repo', 'all', false, true, true)
+    expect(await botService.directToolsForSession('pi-bot')).toEqual(
+      expect.arrayContaining(['remember', ...ENTRY_TOOLS]),
+    )
+
+    // Unknown session returns undefined so deferred hosts can safely fall back.
+    expect(await service.directToolsForSession('missing-session')).toBeUndefined()
+  })
 })
 
 // Only an agent that cannot fork its session suggests by the tool, so no other is asked to call it.
@@ -574,6 +626,49 @@ describe('the Marketplace tools', () => {
       'marketplace_unlist',
       'marketplace_delete',
     ])
+  })
+
+  it('lists Marketplace extension tools in the marketplace group even while signed out and keeps them lazy-loaded', () => {
+    const signedIn = { current: false }
+    const market = {
+      get on() {
+        return signedIn.current
+      },
+    } as unknown as MarketTools
+    const extensions = {
+      call: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    }
+    const deps = {
+      log: () => {},
+      plan: {},
+      sessions: {},
+      market,
+      extensions,
+    } as unknown as ArtifactServiceDeps
+    const service = new ArtifactService(deps)
+    const extSummaries = service
+      .toolSummaries()
+      .filter((tool) =>
+        ['search_marketplace', 'list_extensions', 'install_extension', 'switch_extension'].includes(
+          tool.name,
+        ),
+      )
+    expect(extSummaries.map((t) => t.name)).toEqual([
+      'search_marketplace',
+      'list_extensions',
+      'install_extension',
+      'switch_extension',
+    ])
+    for (const summary of extSummaries) {
+      expect(summary.group).toBe('marketplace')
+      expect(summary.tiered).toBe(true)
+      expect(summary.core).toBeUndefined()
+      expect(summary.alwaysLoad).toBeUndefined()
+    }
+    expect(extSummaries.find((t) => t.name === 'search_marketplace')?.asks).toBe(false)
+    expect(extSummaries.find((t) => t.name === 'list_extensions')?.asks).toBe(false)
+    expect(extSummaries.find((t) => t.name === 'install_extension')?.asks).toBe(true)
+    expect(extSummaries.find((t) => t.name === 'switch_extension')?.asks).toBe(true)
   })
 })
 
@@ -1024,6 +1119,36 @@ describe("a plugin's tools", () => {
         body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }),
       })
       expect(afterRevoke.status).toBe(401)
+
+      // Async DELETE cleanup with the recently revoked token succeeds idempotently with 204 (#5536),
+      // while GET/POST with the revoked token and DELETE with an unknown bearer token return 401.
+      const getAfterRevoke = await fetch(s2Server.url, {
+        method: 'GET',
+        headers: {
+          ...headersOf(s2Server),
+          Accept: 'text/event-stream',
+          'Mcp-Session-Id': s2McpId!,
+        },
+      })
+      expect(getAfterRevoke.status).toBe(401)
+
+      const deleteAfterRevoke = await fetch(s2Server.url, {
+        method: 'DELETE',
+        headers: {
+          ...headersOf(s2Server),
+          'Mcp-Session-Id': s2McpId!,
+        },
+      })
+      expect(deleteAfterRevoke.status).toBe(204)
+
+      const deleteUnknown = await fetch(s2Server.url, {
+        method: 'DELETE',
+        headers: {
+          Authorization: 'Bearer unknown-token-000000',
+          'Mcp-Session-Id': s2McpId!,
+        },
+      })
+      expect(deleteUnknown.status).toBe(401)
     } finally {
       await client.close()
     }
@@ -1362,6 +1487,7 @@ describe('MCP tool exposure by session role', () => {
     expect(userTop.listed).toContain('mark_session_read')
     expect(userTop.listed).toContain('handoff_to_bot')
     expect(userTop.listed).toContain('list_bots')
+    expect(userTop.listed).toContain('get_bot')
     expect(userTop.listed).not.toContain('read_bot_work')
     expect(userTop.listed).not.toContain('request_bot_target_access')
     expect(userTop.listed).not.toContain('report_delivery')
@@ -1382,6 +1508,7 @@ describe('MCP tool exposure by session role', () => {
     expect(botMain.listed).toContain('answer_work_request')
     expect(botMain.listed).toContain('escalate_work_request')
     expect(botMain.listed).toContain('list_bots')
+    expect(botMain.listed).toContain('get_bot')
     expect(botMain.listed).toContain('request_bot_target_access')
     expect(botMain.listed).toContain('handoff_to_bot')
     expect(botMain.listed).toContain('create_bot')
@@ -1401,6 +1528,7 @@ describe('MCP tool exposure by session role', () => {
     expect(child.listed).not.toContain('unarchive_session')
     expect(child.listed).not.toContain('mark_session_read')
     expect(child.listed).not.toContain('list_bots')
+    expect(child.listed).not.toContain('get_bot')
     expect(child.listed).not.toContain('answer_work_request')
     expect(child.listed).not.toContain('escalate_work_request')
     expect(child.listed).not.toContain('handoff_to_bot')
@@ -1515,6 +1643,8 @@ describe('MCP tool exposure by session role', () => {
         'get_session',
         'read_session_history',
         'list_sessions',
+        'archive_session',
+        'archive_completed_subsessions',
       ]),
     )
     expect(top.instructions).not.toContain('Session scope:')
@@ -1522,11 +1652,17 @@ describe('MCP tool exposure by session role', () => {
     // 2. Derived leaf session omits dispatch tools but explains why in MCP instructions & guide.
     const derived = await inspectSession('codex-derived', 'all')
     expect(derived.listed).toEqual(
-      expect.arrayContaining(['get_session', 'read_session_history', 'list_sessions']),
+      expect.arrayContaining([
+        'get_session',
+        'read_session_history',
+        'list_sessions',
+        'archive_session',
+      ]),
     )
     expect(derived.listed).not.toContain('start_session')
     expect(derived.listed).not.toContain('list_targets')
     expect(derived.listed).not.toContain('list_agents')
+    expect(derived.listed).not.toContain('archive_completed_subsessions')
     expect(derived.instructions).toContain('Session scope:')
     expect(derived.instructions).toContain('start_session')
     expect(derived.instructions).toContain('list_targets')
@@ -2869,5 +3005,50 @@ describe('browser_upload_file 工具目录、首屏预算、强制审批卡与�
         after: null,
       }),
     ).toBe(false)
+  })
+})
+
+describe('browser and terminal lifecycle guidance (#5907)', () => {
+  it('documents reuse and cleanup expectations across guides, service instructions, and tool descriptions', async () => {
+    const service = await everythingOn()
+    const { instructions } = await rpc<{ instructions?: string }>(service, 'initialize', INITIALIZE)
+    expect(instructions).toContain('browser_tabs (action: "close")')
+    expect(instructions).toContain('reuse idle terminals')
+    expect(instructions).toContain('terminal_stop close: true')
+
+    const browserGuide = await rpc<CallToolResult>(service, 'tools/call', {
+      name: GUIDE_TOOL,
+      arguments: { topic: 'browser' },
+    })
+    const browserBody = browserGuide.content
+      .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n')
+    expect(browserBody).toContain('browser_tabs(action: "new")')
+    expect(browserBody).toContain('browser_tabs(action: "close")')
+    expect(browserBody).toContain('Kettu` tab group')
+    expect(browserBody).toContain('Never close user-shared tabs')
+
+    const terminalGuide = await rpc<CallToolResult>(service, 'tools/call', {
+      name: GUIDE_TOOL,
+      arguments: { topic: 'terminals' },
+    })
+    const terminalBody = terminalGuide.content
+      .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n')
+    expect(terminalBody).toContain('ordinary one-shot commands')
+    expect(terminalBody).toContain('reusing the previous idle terminal')
+    expect(terminalBody).toContain('terminal_stop(close: true)')
+
+    const { tools } = await rpc<{ tools: Tool[] }>(service, 'tools/list', {})
+    const byName = new Map(tools.map((tool) => [tool.name, tool.description ?? '']))
+    expect(byName.get('browser_navigate')).toContain('reusing your active tab')
+    expect(byName.get('browser_navigate')).toContain('browser_tabs (action: "close")')
+    expect(byName.get('browser_tabs')).toContain('Kettu tab group')
+    expect(byName.get('browser_tabs')).toContain('Never close user-shared tabs')
+    expect(byName.get('terminal_run')).toContain('ordinary one-shot commands')
+    expect(byName.get('terminal_run')).toContain('reusing the previous idle terminal')
+    expect(byName.get('terminal_stop')).toContain('close temporary agent terminals')
   })
 })

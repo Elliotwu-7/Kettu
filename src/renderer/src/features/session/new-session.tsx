@@ -23,10 +23,9 @@ import { StarLine } from '@renderer/features/github-star/star-prompts'
 import type { KettuRole, Project, SessionSummary, StartNotice } from '@shared/agent-host'
 import { harnessOf } from '@shared/agents'
 import {
-  buildProviderEffortOption,
   providerEffortOptionId,
-  resolveProviderRoute,
-  routeUpstreamProtocol,
+  resolveAgentDefaultProviderView,
+  resolveProviderEffortOption,
   supportsModelProviders,
 } from '@shared/agent-providers'
 import {
@@ -104,7 +103,7 @@ import {
   preparedFor,
   useAgentOptionsStore,
 } from '@renderer/stores/agent-options'
-import { useAgentProviderConfig } from '@renderer/stores/agent-providers'
+import { hasUsableBoundProvider, useAgentProviderConfig } from '@renderer/stores/agent-providers'
 import {
   agentName,
   agentsOn,
@@ -253,7 +252,7 @@ import {
 import { WorktreeMenu, WorktreeNote } from './new-session/worktree-menu'
 import { ParentLink } from './session-header'
 import { ColumnScroller } from './session-states'
-import { TurnDots } from './turn-dots'
+import { StatusGlint, TurnDots } from './turn-dots'
 import { useSessionView } from './use-thread'
 import { isPhoneWindow } from '@renderer/features/shell/narrow'
 
@@ -349,9 +348,9 @@ export function NewSessionView({
   return (
     <div className="relative flex h-full min-h-0 flex-col" {...drop.handlers}>
       {/* The screen's own bar names nothing and draws no line: the heading below says where you
-          are. A sub-session still leads with its parent. The scroller below pads its end by the
-          bar's height, so the start centers in the whole main area as in App Shell while menus
-          opened in it stay clear of the bar. */}
+          are. A sub-session still leads with its parent. The start section pins from a fixed top
+          offset inside the scroller so menus stay clear of the bar and typing does not create
+          phantom bottom overflow. */}
       <TopBar className="shadow-none" cornered={cornered}>
         {parent && (
           <NoDrag className="min-w-0 gap-0.5">
@@ -364,7 +363,7 @@ export function NewSessionView({
         <span className="flex-1" />
         <HeaderTools projectPath={toolsPath} panel={panel} />
       </TopBar>
-      <ColumnScroller className="flex flex-col pb-(--top-bar)">
+      <ColumnScroller className="flex flex-col">
         <section className="ui-as-start kettu-start" data-phase="start">
           <StartStyles />
           <WelcomeHeading />
@@ -703,34 +702,36 @@ function DraftComposer({
   } | null>(null)
   const draftProvider =
     draftProviderState?.key === providerScopeKey ? draftProviderState.value : undefined
-  const defaultProviderView = useMemo<SessionProviderView | null>(() => {
-    if (!agentId) return null
-    const harnessId = harnessOf(agentId)
-    if (!supportsModelProviders(harnessId)) return null
-    const def = agentProviderConfig.defaultSelection
-    if (!def || def.kind !== 'provider') return null
-    const binding = agentProviderConfig.bindings.find((b) => b.providerId === def.providerId)
-    const provider = hostProviders.find((p) => p.id === def.providerId)
-    if (!binding || !provider) return null
-    const protocol = routeUpstreamProtocol(resolveProviderRoute(harnessId, provider, binding))
-    if (!protocol) return null
-    const chosenModel =
-      def.model?.trim() ||
-      binding.mainModel?.trim() ||
-      provider.models.find((m) => m.enabled)?.id ||
-      provider.models[0]?.id ||
-      ''
-    if (!chosenModel) return null
-    return {
-      providerId: provider.id,
-      protocol,
-      model: chosenModel,
-    }
-  }, [agentId, agentProviderConfig, hostProviders])
-  // 用于界面高亮展示的当前来源；提交给后端时，未手选且无默认第三方服务商须传 undefined 而非 null。
-  const displayProvider = draftProvider !== undefined ? draftProvider : defaultProviderView
+  const agentOfficialDisabled = Boolean(
+    agentId &&
+    supportsModelProviders(harnessOf(agentId)) &&
+    agentProviderConfig.officialDisabled === true,
+  )
+  const agentHasUsableProvider = Boolean(
+    agentId && hasUsableBoundProvider(agentId, agentProviderConfig, hostProviders),
+  )
+  const agentMissingNativeSignIn = Boolean(
+    status && (status.signIn === 'required' || status.account?.kind === 'none'),
+  )
+  const defaultProviderView = useMemo<SessionProviderView | null>(
+    () =>
+      resolveAgentDefaultProviderView({
+        harnessId: agentId ? harnessOf(agentId) : null,
+        providerConfig: agentProviderConfig,
+        providers: hostProviders,
+        missingNativeSignIn: agentMissingNativeSignIn,
+      }),
+    [agentId, agentProviderConfig, hostProviders, agentMissingNativeSignIn],
+  )
+  // Display the active source; pass undefined (not null) to backend unless user explicitly chose official.
+  const effectiveDraftProvider =
+    agentOfficialDisabled && draftProvider === null ? undefined : draftProvider
+  const displayProvider =
+    effectiveDraftProvider !== undefined ? effectiveDraftProvider : defaultProviderView
   const providerArg: SessionProviderView | null | undefined =
-    draftProvider !== undefined ? draftProvider : (defaultProviderView ?? undefined)
+    effectiveDraftProvider !== undefined
+      ? effectiveDraftProvider
+      : (defaultProviderView ?? undefined)
   // The role chosen for the next session, which a workflow's steps replace with their own.
   const roles = useKettuRoles(hostId)
   useEffect(() => {
@@ -751,30 +752,23 @@ function DraftComposer({
     : undefined
   const effort = useMemo<SelectOption | undefined>(() => {
     if (!agentId) return undefined
-    if (!displayProvider) return rawEffort
     const harnessId = harnessOf(agentId)
-    const providerRecord = hostProviders.find((p) => p.id === displayProvider.providerId)
-    const modelMeta = providerRecord?.models.find((m) => m.id === displayProvider.model) ?? null
-    if (modelMeta?.reasoning === false) return undefined
+    const providerRecord = displayProvider
+      ? hostProviders.find((p) => p.id === displayProvider.providerId)
+      : undefined
     const effortOptId = providerEffortOptionId(harnessId)
     const picked =
       effortOptId && typeof activePicks?.[effortOptId] === 'string'
         ? (activePicks[effortOptId] as string)
-        : rawEffort?.value !== undefined
-          ? String(rawEffort.value)
-          : undefined
-    if (!modelMeta?.reasoningLevels?.length) {
-      const known = cachedEntry?.levels?.[displayProvider.model]
-      if (known && isSelect(known) && known.choices.length > 0) {
-        return {
-          ...known,
-          value:
-            picked && known.choices.some((c) => c.value === picked) ? picked : String(known.value),
-        }
-      }
-    }
-    const built = buildProviderEffortOption(harnessId, modelMeta, picked)
-    return built && isSelect(built) ? built : undefined
+        : undefined
+    return resolveProviderEffortOption({
+      harnessId,
+      providerView: displayProvider,
+      providerRecord,
+      knownLevels: cachedEntry?.levels,
+      fallbackOption: rawEffort,
+      pickedValue: picked,
+    })
   }, [agentId, displayProvider, rawEffort, hostProviders, activePicks, cachedEntry?.levels])
   // 供 Workflow 执行蓝图实时展示当前所选 Agent、Model 与思考力度（所见即所得）。
   const sessionPick = useMemo<StepPick | null>(() => {
@@ -792,12 +786,18 @@ function DraftComposer({
     }
   }, [agentId, model, effort])
   // A used-up window of another model does not hold the picked one back.
-  const tightest = limits ? tightestLimit(limitsForModel(limits, model), now) : null
+  const tightest =
+    !displayProvider && !agentOfficialDisabled && limits
+      ? tightestLimit(limitsForModel(limits, model), now)
+      : null
   const reached = tightest?.state === 'reached' ? tightest : null
   // An agent that must sign in first opens no session until it has, which is known once this
   // computer's agents are read after launch.
   const agentsRead = useAgentsStore((s) => hostId !== null || s.loaded)
-  const signIn = !!status && agentNeed(status) === 'sign-in'
+  const signIn =
+    !!status &&
+    agentNeed(status) === 'sign-in' &&
+    !(agentOfficialDisabled && agentHasUsableProvider)
   const parentId = parent?.id ?? null
   // The commands the session will list once it starts, as its agent reported them to the session
   // the first message will use.
@@ -1611,11 +1611,7 @@ function DraftComposer({
             <TurnDots phase="working" />
             <span className="ks-status__label ks-status__label--shimmer min-w-0 truncate">
               {t('agentStart.sending')}
-              <span
-                className="ks-status__glint"
-                aria-hidden="true"
-                data-text={t('agentStart.sending')}
-              />
+              <StatusGlint text={t('agentStart.sending')} />
             </span>
           </div>
         )}
@@ -1925,31 +1921,33 @@ function PickUp({ hidden }: { hidden: boolean }) {
       className="kettu-pickup"
       data-hidden={hidden || undefined}
     >
-      <h2 id="new-session-pickup" className="kettu-pickup__label">
-        {t('newSession.pickup.title')}
-      </h2>
-      {sessions.map((session) => (
-        <button
-          key={session.id}
-          type="button"
-          onClick={() => openSession(session.id, session.projectPath)}
-          className="kettu-pickup__row"
-        >
-          <AgentMark
-            agent={session.agentId}
-            size={16}
-            className="shrink-0"
-            hostId={hostOfSession(session)}
-          />
-          <span className="kettu-pickup__title">{sessionTitle(session)}</span>
-          <PickupStatus session={session} now={now} />
-          <span className="kettu-pickup__project">
-            {session.scratch
-              ? t('newSession.noProject')
-              : (findProjectForSession(projects, session)?.name ?? basename(session.projectPath))}
-          </span>
-        </button>
-      ))}
+      <div className="kettu-pickup__body">
+        <h2 id="new-session-pickup" className="kettu-pickup__label">
+          {t('newSession.pickup.title')}
+        </h2>
+        {sessions.map((session) => (
+          <button
+            key={session.id}
+            type="button"
+            onClick={() => openSession(session.id, session.projectPath)}
+            className="kettu-pickup__row"
+          >
+            <AgentMark
+              agent={session.agentId}
+              size={16}
+              className="shrink-0"
+              hostId={hostOfSession(session)}
+            />
+            <span className="kettu-pickup__title">{sessionTitle(session)}</span>
+            <PickupStatus session={session} now={now} />
+            <span className="kettu-pickup__project">
+              {session.scratch
+                ? t('newSession.noProject')
+                : (findProjectForSession(projects, session)?.name ?? basename(session.projectPath))}
+            </span>
+          </button>
+        ))}
+      </div>
     </section>
   )
 }

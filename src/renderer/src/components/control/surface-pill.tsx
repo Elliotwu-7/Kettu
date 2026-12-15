@@ -7,7 +7,8 @@ import {
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { motion } from 'motion/react'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
 import type { ActiveControl, ControlAgent } from '@shared/control'
 import { CONTROL_EASE, CONTROL_LEAVE_EASE } from './motion'
 import { StaticAgentMark } from './static-agent-mark'
@@ -107,7 +108,7 @@ export function SurfacePill({
               <button
                 type="button"
                 data-slot="button"
-                className={`${CONTROL_ACTION_BASE} ctl-action ctl-action--quiet`}
+                className={`${CONTROL_ACTION_BASE} ctl-action ctl-action--agent`}
                 data-control-action=""
                 onClick={onTakeOver}
               >
@@ -170,7 +171,7 @@ export function SurfacePill({
               <button
                 type="button"
                 data-slot="button"
-                className={`${CONTROL_ACTION_BASE} ctl-action ctl-action--amber`}
+                className={`${CONTROL_ACTION_BASE} ctl-action ctl-action--asks`}
                 data-control-action=""
                 onClick={onDone}
               >

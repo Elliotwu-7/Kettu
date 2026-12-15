@@ -1639,6 +1639,8 @@ export interface BotGrantAsk {
   expiresAt: number
   /** True when this card asks to register an unregistered local folder as a sidebar project. */
   registerProjectOnly?: true
+  /** Existing exact same-path permanent folder grant level when migrating to a project grant. */
+  existingFolderGrantLevel?: BotGrantLevel
   /** An ask for an SSH server instead, `hostName` being its endpoint. */
   ssh?: { alias: string; level: BotSshGrantLevel }
 }
@@ -2537,6 +2539,8 @@ export type BotRemoteCall =
       text: string
       /** Who the text comes from, so the session draws it as theirs or as Kettu's event. */
       from?: FromSession
+      /** When true, steer into or interrupt a running turn instead of queuing behind it. */
+      now?: boolean
     }
   | { kind: 'archive_session'; hostId: string; sessionId: string }
   | { kind: 'delete_session'; hostId: string; sessionId: string }
@@ -2582,7 +2586,9 @@ export type BotWorkDeliveryOp =
 
 /** What a work session on another computer answers about its delivery. */
 export type BotWorkDeliveryAnswer =
-  { delivery: BotDelivery | null } | { result: 'removed' | 'kept' | 'gone' } | Record<string, never>
+  | { delivery: BotDelivery | null }
+  | { result: 'removed' | 'kept' | 'gone'; merged?: boolean }
+  | Record<string, never>
 
 /** Resolved Bot webhook ingress route (official connectors or self-hosted relay). */
 export interface BotWebhookRoute {

@@ -1,14 +1,25 @@
 // Pure presentation, catalog search, family grouping, and error-mapping helpers for Model Providers.
 
 import {
+  currencySymbolPrefix,
+  formatContextWindowCompact,
+  formatInlineModelPrice,
+  formatModelPriceAmount,
+  resolveModelRowAction,
+} from '@shared/provider-model-display'
+import {
+  PROVIDER_MAX_BALANCE_SCALE,
   PROVIDER_PROTOCOLS,
+  parseBalanceJsonPath,
   providerProtocols,
   type ModelProvider,
+  type ProviderBalanceSpec,
   type ProviderCatalogGroup,
   type ProviderEndpoints,
   type ProviderErrorKind,
   type ProviderModel,
   type ProviderPreset,
+  type ProviderPresetRoute,
   type ProviderProtocol,
 } from '@shared/providers'
 import { brandKeyForModelFamily, resolveBrandKey } from '@renderer/components/providers/brand-icons'
@@ -53,6 +64,40 @@ export function presetConsoleName(
   return preset.consoleName || preset.name
 }
 
+export function presetRouteDisplayName(
+  route: Pick<ProviderPresetRoute, 'name' | 'zhName'>,
+): string {
+  if (isZhLocale() && route.zhName) return route.zhName
+  return route.name
+}
+
+export function resolveActivePresetRoute(
+  preset: Pick<ProviderPreset, 'routes'> | null | undefined,
+  endpoints: ProviderEndpoints,
+  preferredRouteId?: string | null,
+): ProviderPresetRoute | null {
+  const routes = preset?.routes
+  if (!routes || routes.length === 0) return null
+  const matchesExact = (candidate: ProviderEndpoints): boolean => {
+    let compared = 0
+    for (const proto of PROVIDER_PROTOCOLS) {
+      const a = endpoints[proto]?.trim().replace(/\/+$/, '') || ''
+      const b = candidate[proto]?.trim().replace(/\/+$/, '') || ''
+      if (a !== b) return false
+      if (a) compared++
+    }
+    return compared > 0
+  }
+  if (preferredRouteId) {
+    const preferred = routes.find((r) => r.id === preferredRouteId)
+    if (preferred && matchesExact(preferred.endpoints)) return preferred
+  }
+  for (const route of routes) {
+    if (matchesExact(route.endpoints)) return route
+  }
+  return null
+}
+
 export function catalogGroupOf(preset: ProviderPreset): ProviderCatalogGroup {
   if (preset.catalogGroup) return preset.catalogGroup
   if (preset.category === 'partner') return 'partner'
@@ -80,6 +125,9 @@ export function searchCatalogPresets(
 
   for (const preset of presets) {
     const host = hostOfEndpoints(preset.endpoints).toLowerCase()
+    const routeHosts = (preset.routes ?? [])
+      .map((r) => `${r.name} ${r.zhName ?? ''} ${hostOfEndpoints(r.endpoints)}`)
+      .join(' ')
     const haystack = [
       preset.id,
       preset.name,
@@ -87,6 +135,7 @@ export function searchCatalogPresets(
       preset.description ?? '',
       preset.zhDescription ?? '',
       host,
+      routeHosts,
     ]
       .join(' ')
       .toLowerCase()
@@ -141,11 +190,16 @@ export function formatNameList(names: readonly string[]): string {
   }
 }
 
+export {
+  currencySymbolPrefix,
+  formatContextWindowCompact,
+  formatInlineModelPrice,
+  formatModelPriceAmount,
+  resolveModelRowAction,
+}
+
 export function formatContextWindow(tokens: number): string {
-  if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
-  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`
-  return String(tokens)
+  return formatContextWindowCompact(tokens) ?? String(tokens)
 }
 
 export function formatCurrencyAmount(amount: number, currency: string): string {
@@ -157,21 +211,6 @@ export function formatCurrencyAmount(amount: number, currency: string): string {
   if (upper === 'EUR') return `€${fixed}`
   if (upper === 'GBP') return `£${fixed}`
   return money(amount, currency)
-}
-
-export function currencySymbolPrefix(currency: string | null | undefined): string {
-  const upper = (currency ?? '').trim().toUpperCase()
-  if (upper === 'CNY' || upper === 'RMB') return '¥'
-  if (upper === 'USD' || !upper) return '$'
-  if (upper === 'EUR') return '€'
-  if (upper === 'GBP') return '£'
-  return upper
-}
-
-export function formatModelPriceAmount(amount: number, currency: string): string {
-  const prefix = currencySymbolPrefix(currency)
-  const text = Number.isInteger(amount) ? String(amount) : amount.toFixed(2).replace(/\.?0+$/, '')
-  return `${prefix}${text}`
 }
 
 export function enabledModelsCount(models: readonly ProviderModel[]): number {
@@ -308,6 +347,8 @@ export interface ModelChipItem {
   vendorKey: string | null
   vendorName: string | null
   brandKey: string | null
+  /** Brand inferred solely from the model id/family (never `defaultBrandKey`). */
+  modelBrandKey?: string | null
 }
 
 export interface ModelFamilyGroup {
@@ -328,10 +369,34 @@ export interface ModelVendorGroup {
 
 const VENDOR_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   openai: 'OpenAI',
+  codex: 'Codex',
+  'openai-codex': 'Codex',
   anthropic: 'Anthropic',
   claude: 'Anthropic',
+  claudecode: 'Claude Code',
+  'claude-code': 'Claude Code',
   google: 'Google',
   gemini: 'Google',
+  aistudio: 'Google',
+  'ai-studio': 'Google',
+  'google-ai-studio': 'Google',
+  'google-aistudio': 'Google',
+  geminicli: 'Gemini CLI',
+  'gemini-cli': 'Gemini CLI',
+  antigravity: 'Antigravity',
+  copilot: 'GitHub Copilot',
+  'github-copilot': 'GitHub Copilot',
+  githubcopilot: 'GitHub Copilot',
+  cursor: 'Cursor',
+  'cursor-local': 'Cursor',
+  devin: 'Devin',
+  droid: 'Factory',
+  factory: 'Factory',
+  cline: 'Cline',
+  opencode: 'OpenCode',
+  qoder: 'Qoder',
+  zcode: 'ZCode',
+  github: 'GitHub',
   qwen: 'Qwen',
   bailian: 'Qwen',
   grok: 'xAI',
@@ -354,15 +419,114 @@ const VENDOR_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   hunyuan: 'Tencent',
   tencent: 'Tencent',
   baidu: 'Baidu',
+  qianfan: 'Baidu',
   stepfun: 'StepFun',
   baichuan: 'Baichuan',
   '01-ai': '01.AI',
   yi: '01.AI',
+  mimo: 'Xiaomi',
+  xiaomi: 'Xiaomi',
+  longcat: 'LongCat',
+  sensenova: 'SenseNova',
+  spark: 'Spark',
   cohere: 'Cohere',
   amazon: 'Amazon',
+  bedrock: 'AWS Bedrock',
+  vertex: 'Vertex AI',
+  azure: 'Azure',
   nvidia: 'NVIDIA',
   microsoft: 'Microsoft',
   perplexity: 'Perplexity',
+  magpie: 'Magpie',
+  ollama: 'Ollama',
+  lmstudio: 'LM Studio',
+  openrouter: 'OpenRouter',
+  siliconflow: 'SiliconFlow',
+  together: 'Together AI',
+  fireworks: 'Fireworks',
+  groq: 'Groq',
+  ai2: 'AllenAI',
+  ai21: 'AI21',
+  ai302: '302.AI',
+  ai360: '360 AI',
+  aihubmix: 'AiHubMix',
+  alibaba: 'Alibaba',
+  arcee: 'Arcee',
+  baai: 'BAAI',
+  baseten: 'Baseten',
+  cerebras: 'Cerebras',
+  chutes: 'Chutes',
+  cloudflare: 'Cloudflare',
+  codegeex: 'CodeGeeX',
+  cogvideo: 'CogVideo',
+  cogview: 'CogView',
+  cometapi: 'CometAPI',
+  dalle: 'DALL-E',
+  dbrx: 'Databricks',
+  deepcogito: 'Deep Cogito',
+  deepinfra: 'DeepInfra',
+  dolphin: 'Dolphin',
+  elevenlabs: 'ElevenLabs',
+  fal: 'fal',
+  fishaudio: 'Fish Audio',
+  flux: 'Flux',
+  hailuo: 'Hailuo',
+  huawei: 'Huawei',
+  huggingface: 'Hugging Face',
+  hyperbolic: 'Hyperbolic',
+  ibm: 'IBM',
+  ideogram: 'Ideogram',
+  inception: 'Inception',
+  inflection: 'Inflection',
+  internlm: 'InternLM',
+  jimeng: 'Jimeng',
+  jina: 'Jina AI',
+  kling: 'Kling',
+  kolors: 'Kolors',
+  kwaikat: 'KwaiKAT',
+  leptonai: 'Lepton AI',
+  lg: 'LG AI',
+  ling: 'Ling',
+  liquid: 'Liquid AI',
+  llava: 'LLaVA',
+  luma: 'Luma',
+  meshy: 'Meshy',
+  midjourney: 'Midjourney',
+  morph: 'Morph',
+  muse: 'Muse',
+  nanobanana: 'Nano Banana',
+  nebius: 'Nebius',
+  newapi: 'NewAPI',
+  nousresearch: 'Nous Research',
+  nova: 'Amazon Nova',
+  omlx: 'oMLX',
+  openchat: 'OpenChat',
+  phind: 'Phind',
+  pika: 'Pika',
+  pixverse: 'PixVerse',
+  recraft: 'Recraft',
+  reka: 'Reka',
+  relace: 'Relace',
+  replicate: 'Replicate',
+  runway: 'Runway',
+  rwkv: 'RWKV',
+  sambanova: 'SambaNova',
+  skywork: 'Skywork',
+  snowflake: 'Snowflake',
+  sora: 'Sora',
+  stability: 'Stability AI',
+  sub2api: 'Sub2API',
+  suno: 'Suno',
+  tii: 'TII',
+  tripo: 'Tripo',
+  typesafe: 'TypeSafe AI',
+  udio: 'Udio',
+  upstage: 'Upstage',
+  v0: 'v0',
+  vercel: 'Vercel',
+  vidu: 'Vidu',
+  voyage: 'Voyage AI',
+  zenmux: 'ZenMux',
 }
 
 function titleSegment(raw: string): string {
@@ -399,26 +563,31 @@ export function parseModelFamilyAndVariant(
   let vendorRaw: string | null = null
   let bareId = fullId
 
-  const slash = fullId.indexOf('/')
-  if (slash > 0 && slash < fullId.length - 1) {
-    // Handle `accounts/fireworks/models/foo` cleanly by taking last segment
-    const parts = fullId.split('/')
-    if (parts.length === 2) {
-      vendorRaw = parts[0]!.toLowerCase()
-      bareId = parts[1]!
-    } else {
-      vendorRaw =
-        parts[parts.length - 2] === 'models' ? parts[1]!.toLowerCase() : parts[0]!.toLowerCase()
-      bareId = parts[parts.length - 1]!
-    }
+  const parts = fullId.split('/').filter(Boolean)
+  if (parts.length === 2) {
+    const head = parts[0]!.toLowerCase()
+    bareId = parts[1]!
+    // Google/Gemini resource prefix (`models/gemini-2.5-pro`, `models/gemma-...`) is not a vendor.
+    vendorRaw = head === 'models' ? brandKeyForModelFamily(bareId) : head
+  } else if (parts.length >= 3) {
+    // Handle `<vendor>/models/<id>` (e.g. `google/models/gemini-2.5-pro`) as well as
+    // `accounts/<vendor>/models/<id>` and `publishers/<vendor>/models/<id>`.
+    vendorRaw =
+      parts[parts.length - 2]!.toLowerCase() === 'models'
+        ? parts[parts.length - 3]!.toLowerCase()
+        : parts[0]!.toLowerCase()
+    bareId = parts[parts.length - 1]!
   }
 
-  // Strip AWS Bedrock prefixes like `anthropic.claude-...-v1:0`
-  const bedrockMatch = /^([a-z0-9-]+)\.(.+?)(?:-v\d+:\d+)?$/i.exec(bareId)
+  // Strip AWS Bedrock prefixes like `anthropic.claude-...-v1:0` and cross-region `us.anthropic.claude-...`
+  const bedrockMatch =
+    /^(?:(?:us|eu|apac|global|au|jp)\.)?([a-z0-9-]+)\.(.+?)(?:-v\d+:\d+)?$/i.exec(bareId)
   if (
     !vendorRaw &&
     bedrockMatch &&
-    ['anthropic', 'amazon', 'meta', 'mistral', 'deepseek'].includes(bedrockMatch[1]!.toLowerCase())
+    ['anthropic', 'amazon', 'meta', 'mistral', 'deepseek', 'cohere', 'ai21', 'stability'].includes(
+      bedrockMatch[1]!.toLowerCase(),
+    )
   ) {
     vendorRaw = bedrockMatch[1]!.toLowerCase()
     bareId = bedrockMatch[2]!
@@ -497,11 +666,9 @@ export function parseModelFamilyAndVariant(
     }
   }
 
+  const modelBrandKey = brandKeyForModelFamily(bareId) ?? brandKeyForModelFamily(family)
   const brandKey =
-    brandKeyForModelFamily(bareId) ??
-    brandKeyForModelFamily(family) ??
-    (vendorKey ? resolveBrandKey(vendorKey) : null) ??
-    defaultBrandKey
+    modelBrandKey ?? (vendorKey ? resolveBrandKey(vendorKey) : null) ?? defaultBrandKey
 
   return {
     model,
@@ -510,6 +677,7 @@ export function parseModelFamilyAndVariant(
     vendorKey,
     vendorName,
     brandKey,
+    modelBrandKey,
   }
 }
 
@@ -544,32 +712,48 @@ export function groupModelsByVendor(
   const vendorKeys = new Set(items.map((i) => i.vendorKey).filter((v): v is string => Boolean(v)))
   if (vendorKeys.size < 2) return null
 
+  const canonicalInferredKey = (brand: string): string => {
+    if (brand === 'claude' && vendorKeys.has('anthropic')) return 'anthropic'
+    if (brand === 'qwen' && vendorKeys.has('bailian')) return 'bailian'
+    return brand
+  }
+
   const byVendor = new Map<
     string,
-    { name: string; brandKey: string | null; models: ProviderModel[] }
+    { name: string; brandKey: string | null; modelBrands: Set<string>; models: ProviderModel[] }
   >()
   for (const item of items) {
-    const vKey = item.vendorKey ?? 'other'
-    const vName = item.vendorName ?? 'Other'
+    const inferredKey =
+      item.vendorKey ?? (item.modelBrandKey ? canonicalInferredKey(item.modelBrandKey) : null)
+    const vKey = inferredKey ?? 'other'
+    const vName =
+      item.vendorName ??
+      (inferredKey ? (VENDOR_DISPLAY_NAMES[inferredKey] ?? titleSegment(inferredKey)) : 'Other')
     const existing = byVendor.get(vKey)
     if (existing) {
       existing.models.push(item.model)
+      if (item.modelBrandKey) existing.modelBrands.add(item.modelBrandKey)
     } else {
+      const modelBrands = new Set<string>()
+      if (item.modelBrandKey) modelBrands.add(item.modelBrandKey)
       byVendor.set(vKey, {
         name: vName,
         brandKey: resolveBrandKey(vKey),
+        modelBrands,
         models: [item.model],
       })
     }
   }
 
   const groups: ModelVendorGroup[] = [...byVendor.entries()].map(([key, data]) => {
-    const families = groupModelsIntoFamilies(data.models, data.brandKey)
+    const effectiveBrandKey =
+      data.brandKey ?? (data.modelBrands.size === 1 ? [...data.modelBrands][0]! : null)
+    const families = groupModelsIntoFamilies(data.models, effectiveBrandKey)
     const selectedCount = data.models.filter((m) => m.enabled).length
     return {
       key,
       name: data.name,
-      brandKey: data.brandKey,
+      brandKey: effectiveBrandKey,
       families,
       totalCount: data.models.length,
       selectedCount,
@@ -606,4 +790,77 @@ export function filterProviderModels(
 export function openExternalUrl(url: string): void {
   if (!url) return
   window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+export interface BalanceSpecDraft {
+  reader: string
+  url: string
+  jsonPath: string
+  currency: string
+  scale: string
+}
+
+export function emptyBalanceSpecDraft(): BalanceSpecDraft {
+  return { reader: '', url: '', jsonPath: '', currency: '', scale: '' }
+}
+
+export function balanceSpecToDraft(spec: ProviderBalanceSpec | null | undefined): BalanceSpecDraft {
+  if (!spec) return emptyBalanceSpecDraft()
+  return {
+    reader: spec.reader,
+    url: spec.url ?? '',
+    jsonPath: spec.jsonPath ?? '',
+    currency: spec.currency ?? '',
+    scale: spec.scale !== undefined ? String(spec.scale) : '',
+  }
+}
+
+export function isValidBalanceHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    if (parsed.username || parsed.password) return false
+    return Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+export function isBalanceSpecDraftValid(draft: BalanceSpecDraft): boolean {
+  if (!draft.reader) return true
+  const url = draft.url.trim()
+  if (url && !isValidBalanceHttpUrl(url)) return false
+  const scaleRaw = draft.scale.trim()
+  if (scaleRaw) {
+    const scale = Number(scaleRaw)
+    if (!Number.isFinite(scale) || scale <= 0 || scale > PROVIDER_MAX_BALANCE_SCALE) return false
+  }
+  if (draft.reader === 'custom') {
+    if (!url) return false
+    if (!parseBalanceJsonPath(draft.jsonPath)) return false
+  }
+  return true
+}
+
+export function draftToBalanceSpec(draft: BalanceSpecDraft): ProviderBalanceSpec | null {
+  if (!draft.reader) return null
+  const url = draft.url.trim()
+  const jsonPath = draft.jsonPath.trim()
+  const currency = draft.currency.trim().toUpperCase()
+  const scaleRaw = draft.scale.trim()
+  const scale = scaleRaw ? Number(scaleRaw) : undefined
+
+  const spec: ProviderBalanceSpec = { reader: draft.reader }
+  if (url) spec.url = url
+  if (draft.reader === 'custom' && jsonPath) spec.jsonPath = jsonPath
+  if (currency) spec.currency = currency
+  if (
+    scale !== undefined &&
+    Number.isFinite(scale) &&
+    scale > 0 &&
+    scale <= PROVIDER_MAX_BALANCE_SCALE
+  ) {
+    spec.scale = scale
+  }
+  return spec
 }

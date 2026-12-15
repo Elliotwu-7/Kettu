@@ -39,6 +39,7 @@
   font-variant-numeric: tabular-nums;
   font-size: var(--ui-size);
   color: var(--shell-ink);
+  white-space: nowrap;
 }
 .kmp-num.kmp-muted {
   color: var(--shell-muted);
@@ -119,7 +120,7 @@
 .kmp-tr {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 104px 72px 88px 14px;
+  grid-template-columns: minmax(0, 1fr) 104px 72px 100px 14px;
   align-items: center;
   column-gap: var(--space-3);
   height: 40px;
@@ -170,6 +171,9 @@
 }
 .kmp-chev {
   color: var(--shell-faint);
+}
+.kmp-row__r .kmp-num {
+  flex: none;
 }
 .kmp-tr .ui-buttonc {
   height: 24px;
@@ -333,6 +337,9 @@
 }
 .kmp-meta.k-mono {
   font-size: calc(11.5px * var(--type-scale-caption));
+}
+.kmp-meta--via {
+  color: var(--shell-faint);
 }
 
 .kmp-danger {
@@ -530,14 +537,17 @@
   color: var(--success);
 }
 
+/* Same columns as .kmp-cat-grid so partner cards line up with the common tiles below. */
 .kmp-cat-ads {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0 var(--space-1);
   margin: 0 -8px;
 }
-.kmp-cat-ads > :only-child {
-  grid-column: 1 / -1;
+@media (max-width: 600px) {
+  .kmp-cat-ads {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .kmp-cat-ad {
   display: flex;
@@ -832,6 +842,20 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.kmp-ep__u--via {
+  color: var(--shell-faint);
+}
+.kmp-conv-ok {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: calc(6px * var(--spacing-scale));
+  white-space: nowrap;
+}
+.kmp-ep .kmp-res--ms {
+  min-width: 64px;
+}
 .kmp-res {
   display: inline-flex;
   align-items: center;
@@ -862,19 +886,19 @@
 .kmp-m5-models .kmp-fam:hover {
   background: none;
 }
+/* No scroller of its own: the dialog body scrolls, and the filter bar sticks to its top. */
 .kmp-m5-models--big {
-  max-height: 248px;
-  overflow-y: auto;
   border-top: calc(var(--border-width) * 0.5) solid var(--shell-line-soft);
   border-bottom: calc(var(--border-width) * 0.5) solid var(--shell-line-soft);
 }
 .kmp-m5-models--big .kmp-m3-bar {
   position: sticky;
-  top: 0;
+  /* Cancels the dialog body's 14px top padding so the bar sits flush under the header. */
+  top: -14px;
   z-index: 1;
   padding-left: 0;
   padding-right: 0;
-  background: var(--shell-card);
+  background: var(--panel);
 }
 .kmp-m5-models--big .kmp-vendor__h {
   padding-left: 0;
@@ -890,7 +914,6 @@
 .kmp-m5-adv-wrap {
   display: flex;
   flex-direction: column;
-  gap: calc(10px * var(--spacing-scale));
 }
 .kmp-m5-adv {
   display: flex;
@@ -911,11 +934,25 @@
 .kmp-m5-adv:hover {
   color: var(--shell-ink);
 }
+.kmp-m5-adv > svg {
+  flex: none;
+  rotate: -90deg;
+  transition: rotate var(--duration-frame-rise) var(--ease);
+}
+.kmp-m5-adv[data-panel-open] > svg {
+  rotate: 0deg;
+}
+/* The panel clips while it animates: give the fields' focus rings room on every side. */
+.kmp-m5-adv-wrap > [data-slot='collapsible-content'] {
+  margin-inline: calc(-1 * var(--space-1));
+  padding-inline: var(--space-1);
+}
+/* Spacing lives inside the animated panel so opening it never jumps. */
 .kmp-m5-adv-body {
   display: flex;
   flex-direction: column;
   gap: calc(10px * var(--spacing-scale));
-  padding-left: 16px;
+  padding: 10px 0 var(--space-1) 16px;
 }
 .kmp-m5-addr {
   display: grid;
@@ -939,6 +976,37 @@
 .kmp-m5-next svg {
   flex: none;
   color: var(--shell-faint);
+}
+
+.kmp-m5-off {
+  display: flex;
+  align-items: flex-start;
+  gap: calc(10px * var(--spacing-scale));
+  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  background: var(--bg-subtle);
+  box-shadow: inset 0 0 0 0.5px var(--shell-line-soft);
+  cursor: pointer;
+}
+.kmp-m5-off [data-slot='checkbox'] {
+  margin-top: 2px;
+}
+.kmp-m5-off__body {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: calc(2px * var(--spacing-scale));
+}
+.kmp-m5-off__title {
+  font-size: var(--ui-size);
+  font-weight: var(--weight-medium);
+  line-height: 18px;
+  color: var(--shell-ink);
+}
+.kmp-m5-off__desc {
+  font-size: var(--text-small);
+  line-height: 17px;
+  color: var(--shell-muted);
 }
 
 /* Model family picker (.kmp-m3) — color-only selection chips (NO checkmarks) */
@@ -1007,6 +1075,57 @@
   background: var(--shell-card);
   box-shadow: var(--shell-card-shadow);
   color: var(--shell-ink);
+}
+
+/* Preset multi-route switcher (e.g. China Accelerated vs CF Accelerated) */
+.kmp-routes {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: calc(3px * var(--spacing-scale));
+  padding: 2px;
+  border-radius: calc(var(--radius) * 7 / 6);
+  background: var(--bg-subtle);
+}
+.kmp-routes--full {
+  display: flex;
+  width: 100%;
+}
+.kmp-routes__btn {
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  gap: calc(6px * var(--spacing-scale));
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--radius) * 5 / 6);
+  background: none;
+  font-size: var(--text-small);
+  color: var(--shell-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.kmp-routes--compact .kmp-routes__btn {
+  flex: none;
+  min-height: 24px;
+  padding: 0 9px;
+}
+.kmp-routes__btn small {
+  font-size: var(--text-caption);
+  color: var(--shell-faint);
+}
+.kmp-routes__btn:hover {
+  color: var(--shell-ink);
+}
+.kmp-routes__btn[aria-pressed='true'] {
+  background: var(--shell-card);
+  box-shadow: var(--shell-card-shadow);
+  color: var(--shell-ink);
+  font-weight: var(--weight-medium);
+}
+.kmp-routes__btn[aria-pressed='true'] small {
+  color: var(--shell-muted);
 }
 
 .kmp-m3-body {
@@ -1113,6 +1232,107 @@
   color: inherit;
   border-radius: var(--radius-xs);
 }
+.kmp-chip-group {
+  display: inline-flex;
+  align-items: stretch;
+  height: 24px;
+  overflow: hidden;
+  border-radius: var(--radius);
+  background: var(--bg-subtle);
+  transition:
+    background-color var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
+}
+.kmp-chip-group:hover {
+  box-shadow: inset 0 0 0 0.5px var(--shell-line-strong);
+}
+.kmp-chip-group[data-selected] {
+  background: color-mix(in srgb, var(--focus) 12%, transparent);
+}
+.kmp-chip-group > .kmp-chip {
+  height: 100%;
+  gap: calc(5px * var(--spacing-scale));
+  border-radius: 0;
+  background: transparent;
+}
+.kmp-chip-group > .kmp-chip:hover {
+  background: var(--bg-hover);
+  box-shadow: none;
+}
+.kmp-chip-group > .kmp-chip[aria-pressed='true'] {
+  background: transparent;
+}
+.kmp-chip-group > .kmp-chip[aria-pressed='true']:hover {
+  background: color-mix(in srgb, var(--focus) 8%, transparent);
+}
+.kmp-chip-group > .kmp-chip:focus-visible,
+.kmp-chip__edit:focus-visible {
+  outline-offset: -2px;
+}
+.kmp-chip__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(4px * var(--spacing-scale));
+  font-size: var(--text-caption);
+  font-weight: var(--weight-normal);
+  line-height: 1;
+  color: var(--shell-muted);
+  font-variant-numeric: tabular-nums;
+}
+.kmp-chip__ctx,
+.kmp-chip__price {
+  color: var(--shell-muted);
+  font-variant-numeric: tabular-nums;
+}
+.kmp-chip__sep {
+  color: var(--shell-faint);
+}
+.kmp-chip__edit {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: calc(4px * var(--spacing-scale));
+  min-width: 22px;
+  height: 100%;
+  padding: 0 5px;
+  border: 0;
+  border-left: 0.5px solid var(--shell-line-soft);
+  border-radius: 0;
+  background: transparent;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-normal);
+  line-height: 1;
+  color: var(--shell-muted);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+.kmp-chip__edit:hover,
+.kmp-chip__edit:focus-visible {
+  background: var(--bg-hover);
+  color: var(--shell-ink);
+}
+.kmp-chip-group[data-selected] .kmp-chip__edit {
+  border-left-color: color-mix(in srgb, var(--focus) 20%, transparent);
+}
+.kmp-chip-group[data-selected] .kmp-chip__edit:hover,
+.kmp-chip-group[data-selected] .kmp-chip__edit:focus-visible {
+  background: color-mix(in srgb, var(--focus) 10%, transparent);
+  color: color-mix(in srgb, var(--focus) 85%, var(--shell-ink));
+}
+.kmp-chip__edit[data-fill-ctx] {
+  padding: 0 7px;
+  font-weight: var(--weight-medium);
+  color: var(--attention);
+}
+.kmp-chip__edit[data-fill-ctx]:hover,
+.kmp-chip__edit[data-fill-ctx]:focus-visible {
+  background: color-mix(in srgb, var(--attention) 10%, transparent);
+  color: var(--attention);
+}
 .kmp-chip:has(i[data-dot]) {
   padding-right: 11px;
 }
@@ -1201,8 +1421,14 @@
   padding-left: 33px;
   grid-template-columns: 78px minmax(0, 1fr) 32px;
 }
+.kmp-vendor__b[data-mixed] .kmp-fam {
+  grid-template-columns: 100px minmax(0, 1fr) 32px;
+}
 .kmp-vendor__b .kmp-more {
   margin-left: 118px;
+}
+.kmp-vendor__b[data-mixed] .kmp-more {
+  margin-left: 140px;
 }
 
 .kmp-m3-legend {

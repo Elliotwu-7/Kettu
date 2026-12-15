@@ -242,7 +242,7 @@ function HostMenu({
   return (
     <>
       <span className="ui-as-menu__title">{t('account.hosts')}</span>
-      <MenuList items={items} onPick={close} />
+      <MenuList items={items} onPick={close} restOnChecked />
     </>
   )
 }

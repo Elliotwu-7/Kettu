@@ -219,6 +219,68 @@ describe('resolveProviderImportTarget', () => {
       presetId: 'missing',
     })
   })
+
+  it('selects a signed preset route by routeId or matching signed host while rejecting untrusted hosts', () => {
+    const multiRoutePreset = {
+      ...SAMPLE_PRESET,
+      id: 'yuyu',
+      endpoints: {
+        anthropic: 'https://www.anzhiyu.com',
+        chat: 'https://www.anzhiyu.com/v1',
+      },
+      routes: [
+        {
+          id: 'cn',
+          name: 'China Accelerated',
+          zhName: '国内加速',
+          endpoints: {
+            anthropic: 'https://www.anzhiyu.com',
+            chat: 'https://www.anzhiyu.com/v1',
+          },
+        },
+        {
+          id: 'cf',
+          name: 'CF Accelerated',
+          zhName: 'CF 加速',
+          endpoints: {
+            anthropic: 'https://cf.anzhiyu.com',
+            chat: 'https://cf.anzhiyu.com/v1',
+          },
+        },
+      ],
+    }
+
+    const byRouteParam = parseProviderImportLink(
+      'kettu://provider/import?preset=yuyu&route=cf#key=sk-route',
+    )
+    expect(byRouteParam.ok).toBe(true)
+    if (byRouteParam.ok) {
+      const resolved = resolveProviderImportTarget(byRouteParam.draft, [multiRoutePreset])
+      expect(resolved.kind).toBe('preset')
+      if (resolved.kind === 'preset') {
+        expect(resolved.route?.id).toBe('cf')
+        expect(resolved.route?.endpoints.chat).toBe('https://cf.anzhiyu.com/v1')
+      }
+    }
+
+    const bySignedHost = resolveProviderImportTarget(
+      { presetId: 'yuyu', baseUrl: 'https://cf.anzhiyu.com/v1' },
+      [multiRoutePreset],
+    )
+    expect(bySignedHost.kind).toBe('preset')
+    if (bySignedHost.kind === 'preset') {
+      expect(bySignedHost.route?.id).toBe('cf')
+    }
+
+    const untrusted = resolveProviderImportTarget(
+      { presetId: 'yuyu', baseUrl: 'https://evil.example/v1' },
+      [multiRoutePreset],
+    )
+    expect(untrusted.kind).toBe('preset')
+    if (untrusted.kind === 'preset') {
+      expect(untrusted.route).toBeUndefined()
+    }
+  })
 })
 
 describe('redaction, secret extraction, and argv helpers', () => {
@@ -246,7 +308,7 @@ describe('redaction, secret extraction, and argv helpers', () => {
     expect(stripKettuDeepLinksFromArgv(argv)).toEqual(['Kettu.exe', '--debug'])
   })
 
-  it('summarizes distinct target hosts from endpoints and baseUrl', () => {
+  it('summarizes distinct target hosts from endpoints, baseUrl, and custom balanceUrl', () => {
     expect(
       summarizeImportTargetHosts(
         {
@@ -255,7 +317,43 @@ describe('redaction, secret extraction, and argv helpers', () => {
           responses: 'https://responses.relay.example:8443/v1',
         },
         'https://api.relay.example',
+        'https://billing.relay.example/v1/usage',
       ),
-    ).toEqual(['api.relay.example', 'responses.relay.example:8443'])
+    ).toEqual(['api.relay.example', 'responses.relay.example:8443', 'billing.relay.example'])
+  })
+
+  it('round-trips optional custom balanceSpec in import links and rejects unsafe paths', () => {
+    const link = buildProviderImportLink({
+      name: 'MyRelay',
+      baseUrl: 'https://api.relay.example/v1',
+      balanceSpec: {
+        reader: 'custom',
+        url: 'https://billing.relay.example/api/bal',
+        jsonPath: 'data.balance',
+        currency: 'CNY',
+        scale: 100,
+      },
+    })
+    const parsed = parseProviderImportLink(link)
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) {
+      expect(parsed.draft.balanceSpec).toEqual({
+        reader: 'custom',
+        url: 'https://billing.relay.example/api/bal',
+        jsonPath: 'data.balance',
+        currency: 'CNY',
+        scale: 100,
+      })
+      const resolved = resolveProviderImportTarget(parsed.draft, [])
+      expect(resolved.kind).toBe('custom')
+      if (resolved.kind === 'custom') {
+        expect(resolved.balanceSpec).toEqual(parsed.draft.balanceSpec)
+      }
+    }
+
+    const badPath = parseProviderImportLink(
+      'kettu://provider/import?baseUrl=https://api.relay.example/v1&balanceReader=custom&balanceUrl=https://api.relay.example/bal&balancePath=data.__proto__.x',
+    )
+    expect(badPath).toEqual({ ok: false, reason: 'invalid_data' })
   })
 })

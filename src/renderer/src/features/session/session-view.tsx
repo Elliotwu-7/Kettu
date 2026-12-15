@@ -79,8 +79,9 @@ import {
   toggleSidePane,
   useViewStore,
 } from '@renderer/stores/view'
+import { resolveSwarmWorkerBarMode } from '@renderer/features/swarm/swarm-model'
 import { markSwarmAutoRevealed, useSwarmUiStore } from '@renderer/features/swarm/swarm-store'
-import { SwarmWorkerBar } from '@renderer/features/swarm/swarm-worker-bar'
+import { SwarmWorkerKilledBar } from '@renderer/features/swarm/swarm-worker-bar'
 import { DropOverlay } from './attachments/drop-overlay'
 import { useFileDrop } from './attachments/use-file-drop'
 import { cancelTurnWithRestore } from './composer/cancel-restore'
@@ -223,7 +224,8 @@ function SessionBody({
   const paneShown = useViewStore(
     (s) => shownPanel(s) === sessionId && s.sidePane[sessionId] === 'computer',
   )
-  const lit = computer && session?.computer?.control !== 'you' && !paneShown
+  const lit =
+    computer && session?.computer?.control !== 'you' && !session?.computer?.ask && !paneShown
   // The Computer tab joins the side panel's row by itself once the session uses this computer.
   const isBotMain = summary.origin === 'bot_main'
   const computerTab = computer && !isWeb && hostId === null && !isBotMain
@@ -284,6 +286,11 @@ function SessionBody({
   const isSubagent = summary.origin === 'subagent'
   const isBotWork = useBotWorkReadOnly(summary)
   const swarmMember = session?.subagent?.swarmMember ?? null
+  const swarmWorkerMode =
+    isSubagent && swarmMember
+      ? resolveSwarmWorkerBarMode({ swarmMember, archived, away: Boolean(away) })
+      : null
+  const swarmDirect = swarmWorkerMode === 'direct'
   const hasOwnSwarm = !isSubagent && Boolean(session?.swarm || summary.swarm)
   const swarmActive = session?.swarm
     ? session.swarm.status === 'active'
@@ -337,7 +344,7 @@ function SessionBody({
     [sessionId],
   )
   const drop = useFileDrop(
-    session && !archived && !isSubagent && !isBotWork ? sessionId : null,
+    session && !archived && (!isSubagent || swarmDirect) && !isBotWork ? sessionId : null,
     status === 'starting',
   )
 
@@ -353,16 +360,19 @@ function SessionBody({
   // Where the session takes a message, its state is the composer tray's top row.
   const takesMessages =
     !away &&
-    !isSubagent &&
+    (!isSubagent || swarmDirect) &&
     !isBotWork &&
     !sessionIsArchived &&
     !archivedProject &&
     !unreadableWorktree &&
     !!session
 
+  const canCancelTurn =
+    !isSubagent || Boolean(session?.subagent?.canCancel || session?.turnStartedAt !== null)
+
   useEscapeToCancel({
     sessionId,
-    running: !!session && running,
+    running: !!session && running && canCancelTurn,
     focused,
     hostId,
     projectPath: folder,
@@ -499,7 +509,7 @@ function SessionBody({
           agentName={name}
           working={running}
           commenting={
-            !!session && !away && !archived && summary.origin !== 'subagent' && !unreadableWorktree
+            !!session && !away && !archived && (!isSubagent || swarmDirect) && !unreadableWorktree
           }
           locked={Boolean(lockedBar)}
         />
@@ -1004,14 +1014,12 @@ function SessionBody({
                       (awayBar ?? (session && <HostAway host={away} inline />))
                     ) : lockedBar ? (
                       lockedBar
-                    ) : summary.origin === 'subagent' ? (
-                      swarmMember ? (
-                        <SwarmWorkerBar
+                    ) : isSubagent && !swarmDirect ? (
+                      swarmWorkerMode === 'killed' && swarmMember ? (
+                        <SwarmWorkerKilledBar
                           summary={summary}
                           session={session}
                           swarmMember={swarmMember}
-                          archived={archived}
-                          away={Boolean(away)}
                         />
                       ) : (
                         <SubagentBar summary={summary} session={session} />
@@ -1038,6 +1046,7 @@ function SessionBody({
                           session={session}
                           agentName={name}
                           mustSwitch={agentRemoved || agentOff}
+                          swarmWorker={swarmDirect && swarmMember ? swarmMember : undefined}
                           top={
                             <ComposerTray
                               key={sessionId}
@@ -1046,7 +1055,8 @@ function SessionBody({
                               agentId={summary.agentId}
                               hostId={hostId}
                               computerView={computer ? (session.computer ?? null) : null}
-                              showBackground={!showFloatingBoard}
+                              showBackground={!showFloatingBoard && !swarmDirect}
+                              swarmWorker={swarmDirect && swarmMember ? swarmMember : undefined}
                             />
                           }
                         />

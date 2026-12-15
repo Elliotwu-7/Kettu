@@ -1,7 +1,7 @@
 import { Wifi01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useHostContext, useHostHas } from '@renderer/lib/host-features'
-import { isWeb } from '@renderer/lib/platform'
+import { isMac, isWeb, isWindows } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
 import {
   isRemoteDataReadOnly,
@@ -11,6 +11,7 @@ import {
 import { openSettingsItem } from '@renderer/stores/view'
 import type { GroupDef, RowDef, SectionDef } from './model'
 import { DevicePage } from './remote-device'
+import { RemoteDesktopManageRow } from './remote-desktop-row'
 import { DirectPortField, FoundAddresses, OwnAddresses } from './remote-direct'
 import {
   ActiveUserForwardsRow,
@@ -23,7 +24,7 @@ import {
   RemoteDataReadOnlyNote,
   UserForwardsToggleRow,
 } from './remote-data-section'
-import { DirectSwitch, DirectWebSwitch, DiscoverableSwitch } from './remote-relay'
+import { DirectSwitch, DirectWebSwitch, DiscoverableSwitch, MeasureRelays } from './remote-relay'
 import { DevicesCliGuide } from './remote-cli-guide'
 import { useWebRemoteAdmin } from './remote-web-admin'
 import { RelayCard, RelayNote } from './remote-relay-choice'
@@ -60,8 +61,18 @@ export function useRemoteSection(): SectionDef {
   const dataScopeKey = remoteDataScopeKey(isWeb, hostId)
   const enabled = useSettingsStore((s) => s.settings.remote.enabled)
   const allowUserForwards = useSettingsStore((s) => s.settings.remote.allowUserForwards)
-  const officialRelay = useSettingsStore((s) => s.settings.remote.relay)
-  const ownRelayEnabled = useSettingsStore((s) => s.settings.remote.ownRelayEnabled)
+  const officialRelay = useSettingsStore(
+    (s) =>
+      s.settings.remote.officialRelay ||
+      s.settings.remote.communityRelay ||
+      s.settings.remote.relay,
+  )
+  const ownRelayEnabled = useSettingsStore((s) =>
+    s.settings.remote.ownRelays.length > 0
+      ? s.settings.remote.ownRelays.some((entry) => entry.enabled)
+      : s.settings.remote.ownRelayEnabled,
+  )
+  const multiRelay = useHostHas('multiRelay') !== false
   const hasRecentInbox = useRemoteDataServicesStore((s) => {
     const scoped = s.byScope[dataScopeKey]?.inbox ?? (dataScopeKey === 'local' ? s.inbox : null)
     return (scoped?.recent.length ?? 0) > 0
@@ -96,6 +107,16 @@ export function useRemoteSection(): SectionDef {
     layout: 'custom',
     render: () => <RemoteSwitchRow />,
   }
+  const remoteDesktopRow: RowDef | null =
+    !readOnly && !isDaemon && (isMac || isWindows)
+      ? {
+          id: 'remote-desktop',
+          setting: 'remote.remote-desktop',
+          group: state,
+          layout: 'custom',
+          render: () => <RemoteDesktopManageRow />,
+        }
+      : null
   const base = {
     id: 'remote' as const,
     title: t('sections.remote'),
@@ -147,14 +168,25 @@ export function useRemoteSection(): SectionDef {
       : []),
   ]
   // Off, the devices are still listed to rename and remove; only adding one waits.
-  if (!enabled)
-    return { ...base, rows: devices.length > 0 ? [switchRow, ...deviceRows] : [switchRow] }
+  if (!enabled) {
+    const topRows = remoteDesktopRow ? [switchRow, remoteDesktopRow] : [switchRow]
+    return { ...base, rows: devices.length > 0 ? [...topRows, ...deviceRows] : topRows }
+  }
   const direct = group('direct', t('remote.direct.group'))
   // The card draws its rows itself, since the choice decides which rows follow it.
-  const relayGroup = group('relay', t('remote.relay.group'), {
-    note: <RelayNote />,
-    card: () => <RelayCard />,
-  })
+  const relayGroup = group(
+    'relay',
+    t(multiRelay ? 'remote.relay.comboGroup' : 'remote.relay.group'),
+    {
+      description: multiRelay ? t('remote.relay.comboDescription', onHost) : undefined,
+      actions:
+        multiRelay && relayInUse(status) ? (
+          <MeasureRelays label={t('remote.relay.measureAll')} />
+        ) : undefined,
+      note: <RelayNote />,
+      card: () => <RelayCard />,
+    },
+  )
   const tunnelsGroup = group('tunnels', t('remote.tunnels.group'), {
     description: t('remote.tunnels.description'),
     note: dataReadOnly ? <RemoteDataReadOnlyNote /> : undefined,
@@ -200,6 +232,7 @@ export function useRemoteSection(): SectionDef {
           } satisfies RowDef,
         ]
       : []),
+    ...(remoteDesktopRow ? [remoteDesktopRow] : []),
     ...deviceRows,
     {
       id: 'relay',

@@ -26,7 +26,8 @@ import {
   ViewIcon,
   ViewOffSlashIcon,
 } from '@hugeicons/core-free-icons'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
 import { isActiveBotRequest } from '@shared/bots'
@@ -91,7 +92,7 @@ import { cn } from '@renderer/lib/utils'
 import {
   agentName,
   agentsOn,
-  isInstalled,
+  isRunnableHarness,
   usableAgents,
   useAgentsStore,
 } from '@renderer/stores/agents'
@@ -295,7 +296,9 @@ export function SessionMenuItems({
   const agents = useAgentsStore(
     useShallow((s) => {
       const { order, byId } = agentsOn(s, hostId)
-      return usableAgents(order, byId).filter((a) => isInstalled(a) && !a.hidden && !a.disabled)
+      return usableAgents(order, byId).filter(
+        (a) => isRunnableHarness(a) && !a.hidden && !a.disabled,
+      )
     }),
   )
   const canFork = useAgentsStore(

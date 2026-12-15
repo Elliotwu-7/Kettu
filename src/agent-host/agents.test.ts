@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AgentAccount, AgentStatus } from '@shared/agent-host'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { AgentId, ConfigOption } from '@shared/thread'
+import { AgentOptionsStore, hasModelOption, type AgentOptionsFile } from './agent-options'
 import { AgentManager } from './agents'
 import type { ExitInfo, SpawnedAgent } from './agent-process'
 import type { AgentConnection, AgentInit, ConnectionHooks, SessionOptions } from './connection'
@@ -20,17 +21,20 @@ import { CLAUDE_CODE } from './agents/claude-code'
 import { CLINE } from './agents/cline'
 import { CODEX } from './agents/codex'
 import { CURSOR } from './agents/cursor'
+import { DEVIN } from './agents/devin'
 import { HERMES } from './agents/hermes'
 import { KIMI } from './agents/kimi'
 import { MINIMAX } from './agents/minimax'
 import { OMP } from './agents/omp'
 import { OPENCODE } from './agents/opencode'
 import { PI } from './agents/pi'
-import type { AgentDefinition, Detection } from './catalog'
+import { ZCODE } from './agents/zcode'
+import { buildCatalog, type AgentDefinition, type Detection } from './catalog'
+import { BUNDLED } from './harness-versions'
 import { Diagnostics } from './diagnostics'
 import type { CliVersion } from './installed-cli'
 import { EnvironmentService } from './shell-env'
-import type { AgentsFile } from './storage'
+import type { AgentsFile, JsonFile } from './storage'
 import { tempFolder } from './testing/temp'
 
 /** 构造测试用 HostSettings，按需覆盖 agents 配置或禁用列表。 */
@@ -2239,5 +2243,1112 @@ describe('AgentManager.cachedUsageLimits', () => {
       observedAt: 1_770_000_060_000,
     })
     expect(agents.limitsOf('codex~ent').map((l) => l.window)).toEqual(['seven_day'])
+  })
+
+  it('refreshes stale cached options for a non-running generic agent like Devin on age or binary update (#5582)', async () => {
+    const dir = await tempFolder('kettu-devin-stale-options-')
+    const binaryFile = path.join(dir, 'devin')
+    await writeFile(binaryFile, '#!/bin/sh\necho 3000.17.16\n', 'utf8')
+    await chmod(binaryFile, 0o755)
+
+    let currentVersion = '3000.17.16'
+    let now = Date.now()
+    let diskSaves = 0
+    let launches = 0
+    let unprompted = true
+    let serverChoices = [
+      { value: 'gpt-6-2-astra-medium', name: 'GPT-6.2 Astra' },
+      { value: 'gpt-6-3-astra-medium', name: 'GPT-6.3 Astra' },
+    ]
+
+    const savedFiles: AgentOptionsFile[] = []
+    const optionsFile = {
+      file: path.join(dir, 'agent-options.json'),
+      load: async () => ({
+        version: 1 as const,
+        agents: {
+          devin: {
+            agentId: 'devin' as const,
+            config: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model' as const,
+                type: 'select' as const,
+                value: 'gpt-6-2-astra-medium',
+                choices: [{ value: 'gpt-6-2-astra-medium', name: 'GPT-6.2 Astra' }],
+              },
+            ],
+            levels: {},
+            remembered: {},
+            // Two days stale at test start (matching a cached entry from before a model rollout).
+            observedAt: now - 48 * 60 * 60_000,
+          },
+        },
+      }),
+      save: (data: AgentOptionsFile) => {
+        diskSaves++
+        savedFiles.push(structuredClone(data))
+      },
+      flush: async () => {},
+    } as unknown as JsonFile<AgentOptionsFile>
+
+    const optionsStore = new AgentOptionsStore({
+      file: optionsFile,
+      changed: () => {},
+      now: () => now,
+    })
+    await optionsStore.load()
+
+    const settings = makeSettings({
+      agents: { devin: { enabled: true } },
+    })
+
+    const env = new EnvironmentService({
+      platform: process.platform === 'win32' ? 'win32' : process.platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      baseEnv: { PATH: '', HOME: dir },
+      resolve: async ({ baseEnv }) => ({
+        env: baseEnv,
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: null, npmPath: null, nodePath: null }),
+    })
+
+    const agents = new AgentManager({
+      catalog: [DEVIN],
+      platform: process.platform === 'win32' ? 'win32' : process.platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      appVersion: '0.1.71',
+      env,
+      diagnostics: new Diagnostics(),
+      detect: async () => ({
+        state: 'available',
+        spec: {
+          command: binaryFile,
+          args: ['acp'],
+          env: {},
+          shell: false,
+          display: { command: binaryFile, args: ['acp'], env: {} },
+        },
+        adapter: null,
+        cli: { path: binaryFile, version: currentVersion, variable: null, problem: null },
+      }),
+      launcher: {
+        launch: (): SpawnedAgent => {
+          launches++
+          let resolveExited!: (info: ExitInfo) => void
+          let exitedFlag = false
+          const exited = new Promise<ExitInfo>((resolve) => {
+            resolveExited = resolve
+          })
+          const finish = (): void => {
+            if (exitedFlag) return
+            exitedFlag = true
+            resolveExited({ code: 0, signal: null })
+          }
+          return {
+            transport: {
+              kind: 'stdio',
+              stdin: new PassThrough(),
+              stdout: new PassThrough(),
+            },
+            child: {} as SpawnedAgent['child'],
+            pid: 9000 + launches,
+            startedAt: now,
+            exited,
+            get hasExited() {
+              return exitedFlag
+            },
+            stop: async () => {
+              finish()
+              return exited
+            },
+            kill: async () => finish(),
+          }
+        },
+      },
+      drivers: {
+        acp: {
+          kind: 'process',
+          connect: () =>
+            ({
+              unpromptedSessions: unprompted,
+              hiddenSessions: unprompted,
+              initialize: async () => ({
+                name: 'Devin',
+                version: currentVersion,
+                capabilities: {
+                  loadSession: true,
+                  listSessions: true,
+                  resumeSession: false,
+                  closeSession: true,
+                  deleteSession: false,
+                  forkSession: false,
+                  forkAtMessage: false,
+                  ownTitles: null,
+                  logout: false,
+                  steering: false,
+                  mcpHttp: true,
+                  mcpSse: false,
+                  mcpStdio: true,
+                  prompt: { image: true, audio: false, embeddedContext: true },
+                },
+                authMethods: [],
+                raw: {},
+              }),
+              authenticate: async () => {},
+              newSession: async () => ({
+                sessionId: `devin-opt-${launches}`,
+                config: [
+                  {
+                    id: 'model',
+                    name: 'Model',
+                    category: 'model',
+                    type: 'select',
+                    value: serverChoices[serverChoices.length - 1]!.value,
+                    choices: [...serverChoices],
+                  },
+                ],
+              }),
+              loadSession: async () => ({ config: [] }),
+              listSessions: async () => ({ sessions: [], nextCursor: null }),
+              prompt: async () => ({ stopReason: 'end_turn', tokens: null, models: [] }),
+              cancel: async () => {},
+              setConfigOption: async () => [],
+              closeSession: async () => {},
+              removeHidden: async () => {},
+              register: () => () => {},
+              close: () => {},
+              isClosed: false,
+            }) as unknown as AgentConnection,
+        },
+      },
+      settings: () => settings,
+      reportsDir: path.join(dir, 'reports'),
+      adaptersDir: dir,
+      probeCli: async () => ({ version: currentVersion }),
+      timings: { idleMs: 60_000, optionsStaleMs: 6 * 60 * 60_000 },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => 0,
+      activeSessions: () => 0,
+      busySessions: () => 0,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: () => {},
+      optionsKnown: (id) => optionsStore.known(id),
+      optionsMeta: (id) => {
+        const entry = optionsStore.get(id)
+        if (!entry) return null
+        return {
+          observedAt: entry.observedAt,
+          configFingerprint: optionsStore.configFingerprint(id),
+        }
+      },
+      optionsFingerprintSeen: (id, fp) => {
+        optionsStore.setConfigFingerprint(id, fp)
+      },
+      optionsSeen: (id, config) => {
+        optionsStore.started(id, config)
+      },
+      configChanged: () => {},
+    }
+
+    try {
+      await agents.detectAll()
+      expect(agents.runtime('devin')).toBeNull()
+
+      // 1. Stale 48h-old cache is flagged even while Devin is not running.
+      expect(await agents.hasStaleConfigOptions('devin')).toBe(true)
+
+      // 2. readOptions() starts Devin on demand and refreshes GPT-6.3 Astra into agent-options.json.
+      await agents.readOptions('devin')
+      expect(launches).toBe(1)
+      expect(optionsStore.get('devin')?.config[0]?.choices?.map((c) => c.value)).toContain(
+        'gpt-6-3-astra-medium',
+      )
+      expect(optionsStore.configFingerprint('devin')).toContain('3000.17.16')
+      expect(await agents.hasStaleConfigOptions('devin')).toBe(false)
+
+      // Stop Devin to simulate returning to non-running state.
+      await agents.stop('devin')
+      expect(agents.runtime('devin')).toBeNull()
+
+      // 3. While fresh and binary unchanged, readOptions() does not respawn Devin.
+      await agents.readOptions('devin')
+      expect(launches).toBe(1)
+
+      // 4. Upgrading the Devin binary immediately invalidates the cache and refreshes on demand.
+      currentVersion = '3000.17.17'
+      serverChoices = [
+        ...serverChoices,
+        { value: 'gpt-6-3-astra-fusion', name: 'GPT-6.3 Astra Fusion' },
+      ]
+      await writeFile(binaryFile, '#!/bin/sh\necho 3000.17.17\n# updated binary\n', 'utf8')
+      await agents.check('devin')
+      expect(await agents.hasStaleConfigOptions('devin')).toBe(true)
+      await agents.readFirstOptions('devin')
+      expect(launches).toBe(2)
+      expect(optionsStore.get('devin')?.config[0]?.choices?.map((c) => c.value)).toContain(
+        'gpt-6-3-astra-fusion',
+      )
+      expect(await agents.hasStaleConfigOptions('devin')).toBe(false)
+
+      // 5. Even when models stay identical after an age refresh, AgentOptionsStore persists observedAt.
+      const savesBefore = diskSaves
+      now += 2 * 60 * 60_000
+      optionsStore.started('devin', optionsStore.get('devin')!.config)
+      expect(diskSaves).toBe(savesBefore + 1)
+      expect(savedFiles.at(-1)?.agents.devin?.observedAt).toBe(now)
+
+      // 6. An agent whose connection reports unpromptedSessions=false is not repeatedly spawned.
+      await agents.stop('devin')
+      unprompted = false
+      currentVersion = '3000.17.18'
+      await agents.check('devin')
+      expect(await agents.hasStaleConfigOptions('devin')).toBe(true)
+      await agents.readOptions('devin')
+      expect(launches).toBe(3)
+      expect(await agents.hasStaleConfigOptions('devin')).toBe(false)
+      await agents.stop('devin')
+      await agents.readOptions('devin')
+      expect(launches).toBe(3)
+    } finally {
+      await agents.stopAll()
+    }
+  })
+
+  it('refreshes ZCode options when legacy mode-only cache gains defaultModelSelection without tight-loop probing (#5832)', async () => {
+    const dir = await tempFolder('kettu-zcode-missing-model-')
+    const binaryFile = path.join(dir, 'zcode')
+    await writeFile(binaryFile, '#!/bin/sh\necho 1.0.0\n', 'utf8')
+    await chmod(binaryFile, 0o755)
+
+    const providerConfigFile = path.join(dir, '.zcode', 'v2', 'provider_config.json')
+    await mkdir(path.dirname(providerConfigFile), { recursive: true })
+    await writeFile(
+      providerConfigFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        config: {
+          providerConfigRules: {
+            providerRules: [
+              {
+                providerId: 'magpie',
+                providerName: 'Magpie',
+                config: {
+                  access: { type: 'api-key', apiKey: 'sk-zcode-test' },
+                  personalModelIds: ['group/glm-5.4'],
+                },
+              },
+            ],
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const now = Date.now()
+    const optionsFile = {
+      file: path.join(dir, 'agent-options.json'),
+      load: async (): Promise<AgentOptionsFile> => ({
+        version: 1,
+        agents: {
+          zcode: {
+            agentId: 'zcode',
+            config: [
+              {
+                id: 'mode',
+                name: 'Mode',
+                category: 'mode',
+                type: 'select',
+                value: 'build',
+                choices: [{ value: 'build', name: 'Build' }],
+              },
+            ],
+            levels: {},
+            remembered: {},
+            observedAt: now,
+          },
+        },
+      }),
+      save: () => {},
+      flush: async () => {},
+    } as unknown as JsonFile<AgentOptionsFile>
+
+    const changedEvents: AgentId[] = []
+    const optionsStore = new AgentOptionsStore({
+      file: optionsFile,
+      changed: (opts) => changedEvents.push(opts.agentId),
+      now: () => now,
+    })
+    await optionsStore.load()
+
+    let launches = 0
+    const env = new EnvironmentService({
+      platform: process.platform === 'win32' ? 'win32' : process.platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      baseEnv: { PATH: '', HOME: dir },
+      resolve: async ({ baseEnv }) => ({
+        env: baseEnv,
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: null, npmPath: null, nodePath: null }),
+    })
+
+    const agents = new AgentManager({
+      catalog: [ZCODE],
+      platform: process.platform === 'win32' ? 'win32' : process.platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      appVersion: '0.1.71',
+      env,
+      diagnostics: new Diagnostics(),
+      homeDir: dir,
+      detect: async () => ({
+        state: 'available',
+        spec: {
+          command: binaryFile,
+          args: [],
+          env: {},
+          shell: false,
+          display: { command: binaryFile, args: [], env: {} },
+        },
+        adapter: null,
+        cli: { path: binaryFile, version: '1.0.0', variable: null, problem: null },
+      }),
+      launcher: {
+        launch: () => {
+          launches++
+          throw new Error('ZCode process should not launch to refresh provider_config.json models')
+        },
+      },
+      settings: () => makeSettings({ agents: { zcode: { enabled: true } } }),
+      reportsDir: path.join(dir, 'reports'),
+      adaptersDir: dir,
+      probeCli: async () => ({ version: '1.0.0' }),
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    let optionsSeenCalls = 0
+    agents.hooks = {
+      liveSessions: () => 0,
+      activeSessions: () => 0,
+      busySessions: () => 0,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: () => {},
+      optionsKnown: (id) => optionsStore.known(id),
+      optionsMeta: (id) => {
+        const entry = optionsStore.get(id)
+        if (!entry) return null
+        return {
+          observedAt: entry.observedAt,
+          configFingerprint: optionsStore.configFingerprint(id),
+          hasModelOption: hasModelOption(entry.config),
+        }
+      },
+      optionsFingerprintSeen: (id, fp) => {
+        optionsStore.setConfigFingerprint(id, fp)
+      },
+      optionsSeen: (id, config) => {
+        optionsSeenCalls++
+        optionsStore.started(id, config)
+      },
+      configChanged: () => {},
+    }
+
+    try {
+      await agents.detectAll()
+      expect(agents.status('zcode').signIn).toBe('signed-in')
+
+      // 1. Legacy mode-only cache with no zcode fingerprint probes once even when defaultModelSelection is absent.
+      expect(await agents.hasStaleConfigOptions('zcode')).toBe(true)
+      await agents.readFirstOptions('zcode')
+      expect(optionsSeenCalls).toBe(1)
+      expect(launches).toBe(0)
+      expect(hasModelOption(optionsStore.get('zcode')!.config)).toBe(false)
+      expect(optionsStore.configFingerprint('zcode')).toMatch(/^zcode:/)
+
+      // 2. While provider_config.json stays unchanged without defaultModelSelection, it does not re-probe in a loop.
+      expect(await agents.hasStaleConfigOptions('zcode')).toBe(false)
+      await agents.readFirstOptions('zcode')
+      await agents.readOptions('zcode')
+      expect(optionsSeenCalls).toBe(1)
+
+      // 3. Adding defaultModelSelection immediately invalidates the fingerprint and discovers the default model.
+      await writeFile(
+        providerConfigFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          config: {
+            defaultModelSelection: { providerId: 'magpie', modelId: 'group/glm-5.4' },
+            providerConfigRules: {
+              providerRules: [
+                {
+                  providerId: 'magpie',
+                  providerName: 'Magpie',
+                  config: {
+                    access: { type: 'api-key', apiKey: 'sk-zcode-test' },
+                    personalModelIds: ['group/glm-5.4'],
+                  },
+                },
+              ],
+            },
+          },
+        }),
+        'utf8',
+      )
+
+      expect(await agents.hasStaleConfigOptions('zcode')).toBe(true)
+      await agents.readFirstOptions('zcode')
+      expect(optionsSeenCalls).toBe(2)
+      expect(launches).toBe(0)
+      const modelOption = optionsStore
+        .get('zcode')
+        ?.config.find((option) => option.category === 'model')
+      expect(modelOption?.value).toBe('group/glm-5.4')
+      expect(modelOption?.choices).toEqual([{ value: 'group/glm-5.4', name: 'group/glm-5.4' }])
+      expect(changedEvents).toContain('zcode')
+
+      // 4. Once discovered and unchanged, subsequent checks stay clean.
+      expect(await agents.hasStaleConfigOptions('zcode')).toBe(false)
+      await agents.readFirstOptions('zcode')
+      expect(optionsSeenCalls).toBe(2)
+    } finally {
+      await agents.stopAll()
+    }
+  })
+
+  it('refreshes model-less generic cached options once and throttles retries when the agent genuinely offers no models', async () => {
+    const dir = await tempFolder('kettu-generic-missing-model-')
+    const binaryFile = path.join(dir, 'devin')
+    await writeFile(binaryFile, '#!/bin/sh\necho 1.0.0\n', 'utf8')
+    await chmod(binaryFile, 0o755)
+
+    const now = Date.now()
+    const optionsFile = {
+      file: path.join(dir, 'agent-options.json'),
+      load: async (): Promise<AgentOptionsFile> => ({
+        version: 1,
+        agents: {
+          devin: {
+            agentId: 'devin',
+            config: [
+              {
+                id: 'mode',
+                name: 'Mode',
+                category: 'mode',
+                type: 'select',
+                value: 'build',
+                choices: [{ value: 'build', name: 'Build' }],
+              },
+            ],
+            levels: {},
+            remembered: {},
+            observedAt: now,
+          },
+        },
+      }),
+      save: () => {},
+      flush: async () => {},
+    } as unknown as JsonFile<AgentOptionsFile>
+
+    const optionsStore = new AgentOptionsStore({
+      file: optionsFile,
+      changed: () => {},
+      now: () => now,
+    })
+    await optionsStore.load()
+
+    let launches = 0
+    let probeConfig: ConfigOption[] = [
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        value: 'build',
+        choices: [{ value: 'build', name: 'Build' }],
+      },
+    ]
+
+    const env = new EnvironmentService({
+      platform: process.platform === 'win32' ? 'win32' : process.platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      baseEnv: { PATH: '', HOME: dir },
+      resolve: async ({ baseEnv }) => ({
+        env: baseEnv,
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: null, npmPath: null, nodePath: null }),
+    })
+
+    const agents = new AgentManager({
+      catalog: [DEVIN],
+      platform: process.platform === 'win32' ? 'win32' : process.platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      appVersion: '0.1.71',
+      env,
+      diagnostics: new Diagnostics(),
+      detect: async () => ({
+        state: 'available',
+        spec: {
+          command: binaryFile,
+          args: ['acp'],
+          env: {},
+          shell: false,
+          display: { command: binaryFile, args: ['acp'], env: {} },
+        },
+        adapter: null,
+        cli: { path: binaryFile, version: '1.0.0', variable: null, problem: null },
+      }),
+      launcher: {
+        launch: (): SpawnedAgent => {
+          launches++
+          let resolveExited!: (info: ExitInfo) => void
+          let exitedFlag = false
+          const exited = new Promise<ExitInfo>((resolve) => {
+            resolveExited = resolve
+          })
+          const finish = (): void => {
+            if (exitedFlag) return
+            exitedFlag = true
+            resolveExited({ code: 0, signal: null })
+          }
+          return {
+            transport: {
+              kind: 'stdio',
+              stdin: new PassThrough(),
+              stdout: new PassThrough(),
+            },
+            child: {} as SpawnedAgent['child'],
+            pid: 9200 + launches,
+            startedAt: now,
+            exited,
+            get hasExited() {
+              return exitedFlag
+            },
+            stop: async () => {
+              finish()
+              return exited
+            },
+            kill: async () => finish(),
+          }
+        },
+      },
+      drivers: {
+        acp: {
+          kind: 'process',
+          connect: () =>
+            ({
+              unpromptedSessions: true,
+              hiddenSessions: true,
+              initialize: async () => ({
+                name: 'Devin',
+                version: '1.0.0',
+                capabilities: {
+                  loadSession: true,
+                  listSessions: true,
+                  resumeSession: false,
+                  closeSession: true,
+                  deleteSession: false,
+                  forkSession: false,
+                  forkAtMessage: false,
+                  ownTitles: null,
+                  logout: false,
+                  steering: false,
+                  mcpHttp: true,
+                  mcpSse: false,
+                  mcpStdio: true,
+                  prompt: { image: true, audio: false, embeddedContext: true },
+                },
+                authMethods: [],
+                raw: {},
+              }),
+              authenticate: async () => {},
+              newSession: async () => ({
+                sessionId: `devin-model-less-${launches}`,
+                config: [...probeConfig],
+              }),
+              loadSession: async () => ({ config: [] }),
+              listSessions: async () => ({ sessions: [], nextCursor: null }),
+              prompt: async () => ({ stopReason: 'end_turn', tokens: null, models: [] }),
+              cancel: async () => {},
+              setConfigOption: async () => [],
+              closeSession: async () => {},
+              removeHidden: async () => {},
+              register: () => () => {},
+              close: () => {},
+              isClosed: false,
+            }) as unknown as AgentConnection,
+        },
+      },
+      settings: () => makeSettings({ agents: { devin: { enabled: true } } }),
+      reportsDir: path.join(dir, 'reports'),
+      adaptersDir: dir,
+      probeCli: async () => ({ version: '1.0.0' }),
+      timings: { idleMs: 60_000, optionsStaleMs: 6 * 60 * 60_000, optionsStaleRetryMs: 60_000 },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => 0,
+      activeSessions: () => 0,
+      busySessions: () => 0,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: () => {},
+      optionsKnown: (id) => optionsStore.known(id),
+      optionsMeta: (id) => {
+        const entry = optionsStore.get(id)
+        if (!entry) return null
+        return {
+          observedAt: entry.observedAt,
+          configFingerprint: optionsStore.configFingerprint(id),
+          hasModelOption: hasModelOption(entry.config),
+        }
+      },
+      optionsFingerprintSeen: (id, fp) => {
+        optionsStore.setConfigFingerprint(id, fp)
+      },
+      optionsSeen: (id, config) => {
+        optionsStore.started(id, config)
+      },
+      configChanged: () => {},
+    }
+
+    try {
+      await agents.detectAll()
+      // 1. Fresh cache lacking a model option is flagged stale once.
+      expect(await agents.hasStaleConfigOptions('devin')).toBe(true)
+      await agents.readOptions('devin')
+      expect(launches).toBe(1)
+
+      // 2. Because the probe still returned no model option, immediate retries are throttled.
+      await agents.stop('devin')
+      expect(await agents.hasStaleConfigOptions('devin')).toBe(false)
+      await agents.readOptions('devin')
+      expect(launches).toBe(1)
+
+      // 3. Resumed-session opened() also appends newly discovered model options onto a mode-only cache.
+      probeConfig = [
+        ...probeConfig,
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'devin-v2',
+          choices: [{ value: 'devin-v2', name: 'Devin v2' }],
+        },
+      ]
+      optionsStore.opened('devin', probeConfig)
+      expect(hasModelOption(optionsStore.get('devin')!.config)).toBe(true)
+      expect(optionsStore.get('devin')?.config.find((o) => o.category === 'model')?.value).toBe(
+        'devin-v2',
+      )
+    } finally {
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('Withdrawn Agoragentic retirement (#6055)', () => {
+  it('removes agoragentic-mcp from buildCatalog and bundled harness versions while ignoring legacy persisted cache', async () => {
+    const catalog = buildCatalog(null)
+    expect(catalog.some((def) => def.id === 'agoragentic')).toBe(false)
+    expect(
+      catalog.some(
+        (def) => def.launch.kind === 'package' && def.launch.package === 'agoragentic-mcp',
+      ),
+    ).toBe(false)
+    expect(BUNDLED.registry.has('agoragentic-acp')).toBe(false)
+
+    const { agents } = await createManager({
+      catalog: [OPENCODE],
+      settings: () => makeSettings({ agents: { opencode: { enabled: true } } }),
+      detect: async () => availableBinaryDetection('/usr/local/bin/opencode'),
+    })
+    try {
+      expect(() =>
+        agents.restore({
+          version: 1,
+          agents: {
+            agoragentic: {
+              account: null,
+              limits: [],
+            },
+          },
+        }),
+      ).not.toThrow()
+      expect(() =>
+        agents.restoreUpdates({
+          version: 1,
+          agents: {
+            agoragentic: {
+              latest: null,
+              checkedAt: null,
+              attemptedAt: null,
+            },
+          },
+        }),
+      ).not.toThrow()
+    } finally {
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('OpenCode usage cold-start preservation and error retry recovery (#6054)', () => {
+  it('preserves persisted limits on cold-start usage error and retries immediately without 60s cooldown', async () => {
+    const root = await tempFolder('kettu-opencode-usage-')
+    const nodeRuntime = { command: process.execPath, env: {} }
+    let usageMode: 'error' | 'ready' | 'logged-out' = 'error'
+    let integrationCalls = 0
+    let usageCalls = 0
+    let credentialId = 'cred_oc_1'
+
+    const makeRun = (stdout = '', code: number | null = 0, stderr = '') => {
+      const output = new TextRing(4096)
+      output.push(stderr)
+      return { code, signal: null, timedOut: false, aborted: false, output, stdout }
+    }
+
+    const agents = new AgentManager({
+      catalog: [OPENCODE],
+      platform: process.platform,
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env: new EnvironmentService({
+        platform: process.platform,
+        nodeRuntime,
+        baseEnv: { PATH: '' },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({
+          nodeVersion: '22.0.0',
+          npmPath: '/usr/local/bin/npm',
+          nodePath: process.execPath,
+        }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          throw new Error('should not launch OpenCode process during provider refresh')
+        },
+      },
+      settings: () => makeSettings({ agents: { opencode: { enabled: true } } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      detect: async () => availableBinaryDetection('/usr/local/bin/opencode'),
+      runProgram: async (options) => {
+        const [command, method, route] = options.args
+        if (command === 'api' && method === 'get' && route === '/api/integration') {
+          integrationCalls++
+          return makeRun(
+            JSON.stringify({
+              data: [
+                {
+                  id: 'opencode',
+                  name: 'OpenCode',
+                  methods: [{ id: 'device', type: 'oauth', label: 'OpenCode Console' }],
+                  connections:
+                    usageMode === 'logged-out'
+                      ? [
+                          {
+                            type: 'credential',
+                            id: credentialId,
+                            label: 'Personal',
+                            method: 'oauth',
+                            status: { status: 'needs_auth', message: 'Sign in again' },
+                          },
+                        ]
+                      : [
+                          {
+                            type: 'credential',
+                            id: credentialId,
+                            label: 'Personal',
+                            method: 'oauth',
+                          },
+                        ],
+                },
+              ],
+            }),
+          )
+        }
+        if (command === 'api' && method === 'get' && route === '/api/experimental/usage/limits') {
+          usageCalls++
+          if (usageMode === 'error' || usageMode === 'logged-out') {
+            return makeRun(
+              '',
+              1,
+              usageMode === 'logged-out' ? 'HTTP 401\n' : 'network unreachable\n',
+            )
+          }
+          return makeRun(
+            JSON.stringify({
+              data: {
+                workspace: { id: 'ws_1' },
+                go: {
+                  rolling: { percent: 25, resetsAt: '2026-12-20T12:00:00Z' },
+                  weekly: { percent: 40, resetsAt: '2026-12-25T00:00:00Z' },
+                },
+              },
+            }),
+          )
+        }
+        throw new Error(`unexpected OpenCode CLI args: ${options.args.join(' ')}`)
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    try {
+      await agents.list()
+      // Restore historical persisted limits from agents.json (cold start: slot.providers is empty).
+      agents.restore({
+        version: 1,
+        agents: {
+          opencode: {
+            account: { kind: 'external', label: 'OpenCode', email: null },
+            limits: [
+              {
+                window: 'opencode:rolling',
+                label: 'OpenCode · Rolling',
+                usedPercent: 18,
+                resetsAt: Date.parse('2026-12-20T12:00:00Z'),
+                state: 'ok',
+                observedAt: 1_700_000_000_000,
+              },
+            ],
+          },
+        },
+      })
+
+      // 1. Offline / error on cold start must preserve restored historical limits without double-prefixing.
+      await agents.refreshLimits('opencode')
+      expect(integrationCalls).toBe(1)
+      expect(usageCalls).toBe(1)
+      const afterError = agents.status('opencode')
+      expect(afterError.limits).toHaveLength(1)
+      expect(afterError.limits[0]).toMatchObject({
+        window: 'opencode:rolling',
+        label: 'OpenCode · Rolling',
+        usedPercent: 18,
+      })
+      expect(afterError.providers?.[0]?.usage?.state).toBe('error')
+      expect(afterError.providers?.[0]?.usage?.limits).toHaveLength(1)
+      expect(afterError.providers?.[0]?.usage?.limits[0]).toMatchObject({
+        window: 'rolling',
+        label: 'Rolling',
+        usedPercent: 18,
+      })
+
+      // 2. Network recovers immediately: non-forced refresh must NOT be blocked by the 60s cooldown.
+      usageMode = 'ready'
+      await agents.refreshLimits('opencode')
+      expect(integrationCalls).toBe(2)
+      expect(usageCalls).toBe(2)
+      const afterRecovery = agents.status('opencode')
+      expect(afterRecovery.providers?.[0]?.usage?.state).toBe('ready')
+      expect(afterRecovery.limits.map((l) => [l.window, l.usedPercent])).toEqual([
+        ['opencode:rolling', 25],
+        ['opencode:weekly', 40],
+      ])
+
+      // 3. Once healthy, non-forced refreshes within the 60s cooldown are throttled.
+      await agents.refreshLimits('opencode')
+      expect(integrationCalls).toBe(2)
+
+      // 4. Forced refresh after credential change with error clears previous account's limits and
+      // allows immediate non-forced recovery once online again.
+      credentialId = 'cred_oc_2'
+      usageMode = 'error'
+      await agents.refreshLimits('opencode', { force: true })
+      expect(integrationCalls).toBe(3)
+      expect(agents.status('opencode').limits).toEqual([])
+
+      usageMode = 'ready'
+      await agents.refreshLimits('opencode')
+      expect(integrationCalls).toBe(4)
+      expect(agents.status('opencode').limits).toHaveLength(2)
+
+      // 5. Logging out (needsAuth) does not retain old limits.
+      usageMode = 'logged-out'
+      await agents.refreshLimits('opencode', { force: true })
+      expect(agents.status('opencode').limits).toEqual([])
+    } finally {
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('Claude Code autoUpdatesChannel alignment and downgrade prevention (#6044)', () => {
+  it('checks the configured stable channel, never downgrades, and runs claude install <version>', async () => {
+    if (process.platform === 'win32') return
+    const rawRoot = await tempFolder('kettu-claude-channel-')
+    const root = await realpath(rawRoot)
+    const home = path.join(root, 'home')
+    const claudeDir = path.join(home, '.claude')
+    const claudeBinDir = path.join(home, '.local', 'bin')
+    const claudePath = path.join(claudeBinDir, 'claude')
+    await mkdir(claudeDir, { recursive: true })
+    await mkdir(claudeBinDir, { recursive: true })
+    await writeFile(claudePath, '#!/bin/sh\necho claude\n')
+    await chmod(claudePath, 0o755)
+    await writeFile(
+      path.join(claudeDir, 'settings.json'),
+      JSON.stringify({ autoUpdatesChannel: 'stable' }),
+    )
+
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home)
+    const platform = process.platform
+    const nodeRuntime = { command: process.execPath, env: {} }
+    let installedVersion = '2.1.346'
+    const checkedUrls: string[][] = []
+    const ranPrograms: Array<{ program: string; args: readonly string[] }> = []
+
+    const agents = new AgentManager({
+      catalog: [CLAUDE_CODE],
+      platform,
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env: new EnvironmentService({
+        platform,
+        nodeRuntime,
+        baseEnv: { PATH: '', HOME: home },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({
+          nodeVersion: '22.0.0',
+          npmPath: '/usr/local/bin/npm',
+          nodePath: process.execPath,
+        }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          throw new Error('should not launch real agent')
+        },
+      },
+      settings: () => makeSettings({ agents: { 'claude-code': { enabled: true } } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      detect: async () => ({
+        ...availableBinaryDetection(claudePath, []),
+        cli: {
+          path: claudePath,
+          version: installedVersion,
+          variable: null,
+          problem: null,
+        },
+      }),
+      fetchLatest: async () => ({ adapterVersion: '0.3.314', cliVersion: null }),
+      fetchProgramLatest: async ({ urls }) => {
+        checkedUrls.push([...urls])
+        return urls[0]?.endsWith('/stable') ? '2.1.345' : '2.1.347'
+      },
+      runProgram: async (run) => {
+        ranPrograms.push({ program: run.program, args: run.args })
+        if (run.args[0] === 'install' && run.args[1]) {
+          installedVersion = run.args[1]
+        }
+        return {
+          code: 0,
+          signal: null,
+          output: new TextRing(4096),
+          stdout: `Installed ${installedVersion}\n`,
+          timedOut: false,
+          aborted: false,
+        }
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    try {
+      await agents.list()
+      expect(agents.status('claude-code').cli?.method).toBe('script')
+
+      // 1. Installed 2.1.346 with stable channel (2.1.345): checks /stable, offers no update, refuses downgrade.
+      await agents.checkUpdates()
+      expect(checkedUrls).toEqual([['https://downloads.claude.ai/claude-code-releases/stable']])
+      expect(agents.status('claude-code').cli?.update).toBeNull()
+      await expect(agents.updateCli('claude-code')).rejects.toThrow()
+      expect(ranPrograms).toEqual([])
+
+      // 2. Older installed version (2.1.340) on stable channel: offers and executes `claude install 2.1.345`.
+      installedVersion = '2.1.340'
+      await agents.checkUpdates()
+      await vi.waitFor(() => {
+        expect(agents.status('claude-code').cli?.update).toEqual({
+          version: '2.1.345',
+          command: 'claude install 2.1.345',
+        })
+      })
+      await agents.updateCli('claude-code')
+      expect(ranPrograms).toEqual([{ program: claudePath, args: ['install', '2.1.345'] }])
+      expect(agents.status('claude-code').cli?.update).toBeNull()
+
+      // 3. Switching channel to latest (via settings.local.json): checks /latest -> 2.1.347 and
+      // pins `claude install 2.1.347` even if settings flip back to stable before updateCli runs.
+      await writeFile(
+        path.join(claudeDir, 'settings.local.json'),
+        JSON.stringify({ autoUpdatesChannel: 'latest' }),
+      )
+      await agents.checkUpdates()
+      expect(checkedUrls.at(-1)).toEqual([
+        'https://downloads.claude.ai/claude-code-releases/latest',
+      ])
+      await vi.waitFor(() => {
+        expect(agents.status('claude-code').cli?.update).toEqual({
+          version: '2.1.347',
+          command: 'claude install 2.1.347',
+        })
+      })
+
+      // Flip settings back to stable before executing the already-confirmed 2.1.347 update:
+      // pinned `claude install 2.1.347` still installs the confirmed version instead of downgrading.
+      await writeFile(
+        path.join(claudeDir, 'settings.local.json'),
+        JSON.stringify({ autoUpdatesChannel: 'stable' }),
+      )
+      await agents.updateCli('claude-code')
+      expect(ranPrograms.at(-1)).toEqual({ program: claudePath, args: ['install', '2.1.347'] })
+      expect(agents.status('claude-code').cli?.update).toBeNull()
+    } finally {
+      homedirSpy.mockRestore()
+      await agents.stopAll()
+    }
   })
 })

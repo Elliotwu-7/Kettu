@@ -8,6 +8,7 @@ import {
   followShownSession,
   removeEmptySessions,
   sessionRemoved,
+  clearReturnedDraft,
   takeReturnedMessages,
 } from '@renderer/app/actions'
 import { hasPendingSessions } from '@renderer/stores/pending-sessions'
@@ -19,16 +20,24 @@ import { openCatalogRow } from '@renderer/features/marketplace/plugin-landing'
 import {
   botHost,
   errorMessage,
+  followRemoteHosts,
   forgetSessionHost,
+  fromLocalHostEvent,
   host,
   hostAt,
   learnSessionHosts,
+  reloadAppWindow,
   sessionHost,
 } from '@renderer/lib/host'
 import { whenHostHas } from '@renderer/lib/host-features'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isHosted, isWeb, platform } from '@renderer/lib/platform'
-import { followPageVisibility, followWindowFocus } from '@renderer/lib/page-visibility'
+import {
+  followPageVisibility,
+  followWindowFocus,
+  isWindowBlurred,
+  subscribeWindowBlurred,
+} from '@renderer/lib/page-visibility'
 import { setWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { initAccount, useAccountStore } from '@renderer/stores/account'
 import { initConfigSync } from '@renderer/stores/config-sync'
@@ -184,6 +193,7 @@ import {
   loadToday,
   loadUsageStatus,
   receiveUsageStatus,
+  refreshOpenCodeLimits,
   usageChanged,
 } from '@renderer/stores/usage'
 import {
@@ -224,6 +234,7 @@ export function refreshHostPlugins(
 
 /** An event of this computer's agent host, or with `hostId` of another host's. */
 export function onHostEvent(event: HostEvent, hostId: string | null = null): void {
+  if (hostId === null) fromLocalHostEvent(event)
   // Another host's requests of devices of the account, which this computer may answer too.
   if (hostId !== null && hostRequestEvent(hostId, event)) return
   switch (event.type) {
@@ -281,6 +292,9 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     }
     case 'session.returned':
       void takeReturnedMessages(event.sessionId, hostId)
+      return
+    case 'session.returnedCleared':
+      clearReturnedDraft(event.sessionId, event.text, event.attachmentIds)
       return
     case 'session.viewers':
       receiveViewers(event.sessionId, event.viewers)
@@ -523,7 +537,7 @@ export async function loadHostState(): Promise<void> {
 export async function retryHostState(): Promise<void> {
   const state = useConnectionStore.getState().agentHost
   if (state === 'revoked') {
-    window.location.reload()
+    reloadAppWindow()
     return
   }
   if (state !== 'failed') return loadHostState()
@@ -689,7 +703,11 @@ function showFront(again = false): void {
       ? [...layoutIds, botMainSessionId]
       : layoutIds,
   )
-  const key = sessionIds.map((id) => `${sessionHost(id) ?? ''}\0${id}`).join('\n')
+  const focused = !windowHidden && !isWindowBlurred()
+  const key =
+    sessionIds.length === 0
+      ? ''
+      : `${focused ? '1' : '0'}\n${sessionIds.map((id) => `${sessionHost(id) ?? ''}\0${id}`).join('\n')}`
   const sessionsState = useSessionsStore.getState()
   const unreadShownSessions = windowHidden
     ? []
@@ -703,7 +721,7 @@ function showFront(again = false): void {
     key,
     unreadSessionIds: unreadShownSessions,
     force: again,
-    send: (ids) => host('sessions.show', { sessionIds: ids }),
+    send: (ids) => host('sessions.show', { sessionIds: ids, focused }),
     onClearUnread: (ids) => {
       const store = useSessionsStore.getState()
       for (const id of ids) {
@@ -881,7 +899,10 @@ export function bootstrap(): Promise<unknown> {
     window.kettu.app.onFullScreen?.(setWindowFullScreen)
     initDebug().catch((error: unknown) => console.error('Could not read debug mode', error))
     initHosts()
-    followBotHosts((id) => otherHosts(useHostsStore.getState()).some((h) => h.id === id))
+    const knowsRemoteHost = (id: string) =>
+      otherHosts(useHostsStore.getState()).some((h) => h.id === id)
+    followRemoteHosts(knowsRemoteHost)
+    followBotHosts(knowsRemoteHost)
     initFleetUpdates()
     void loadHosts()
     initHostSessions({
@@ -1002,15 +1023,22 @@ export function bootstrap(): Promise<unknown> {
     window.kettu.app?.setPageVisibility?.(hidden)
   })
   const onDesktopWindowFocus = !isWeb ? window.kettu.app?.onWindowFocus : undefined
+  subscribeWindowBlurred(() => {
+    showFront()
+  })
   followWindowFocus(
     onDesktopWindowFocus
       ? (listener) => onDesktopWindowFocus.call(window.kettu.app, listener)
       : undefined,
   )
+  window.addEventListener('online', () => {
+    refreshOpenCodeLimits({ force: true, onlyWhenNeedsRecovery: true, includeRemote: true })
+  })
   window.addEventListener('focus', () => {
     showFront()
     refreshShownProject()
     refreshWatchedFiles()
+    refreshOpenCodeLimits({ force: false, onlyWhenNeedsRecovery: false, includeRemote: false })
   })
   // 窗口短时隐藏时延迟 15s 再向宿主发送空引用列表，避免快速切窗造成 <1 items>/<0 items> 震荡。
   let hideReferencesTimer: ReturnType<typeof setTimeout> | null = null

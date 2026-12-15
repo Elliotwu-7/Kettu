@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
+  assertRemoteSettingsPatchAllowed,
   hostSettingsPart,
   readOnlyHostKeys,
   splitSettingsPatch,
@@ -29,6 +30,8 @@ import {
 } from '@shared/settings'
 import { asksAlways, CATALOG, coerce, lockedNow, mergePatches } from '@shared/settings-catalog'
 import { readThemeMix } from '@shared/theme-mix'
+import enHostsLocale from '@shared/locales/en/hosts.json'
+import zhHostsLocale from '@shared/locales/zh-CN/hosts.json'
 import enSettingsLocale from '@shared/locales/en/settings.json'
 import zhSettingsLocale from '@shared/locales/zh-CN/settings.json'
 import { extractPortableSettings } from './sync/provider'
@@ -514,6 +517,44 @@ describe('autoArchiveFinishedSessions setting', () => {
   })
 })
 
+describe('autoResumeAfterUpdate setting (#3710)', () => {
+  it('defaults to true, validates/persists false, exposes host settings and catalog entry', async () => {
+    expect(DEFAULT_SETTINGS.general.autoResumeAfterUpdate).toBe(true)
+    expect((await SettingsStore.load(dir)).get().general.autoResumeAfterUpdate).toBe(true)
+
+    await save({ version: 1, general: { autoResumeAfterUpdate: false } })
+    expect((await SettingsStore.load(dir)).get().general.autoResumeAfterUpdate).toBe(false)
+
+    const patch = validateSettingsPatch({ general: { autoResumeAfterUpdate: false } })
+    expect(patch).toEqual({ general: { autoResumeAfterUpdate: false } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.general.autoResumeAfterUpdate).toBe(false)
+    expect(hostSettings(next, 'zh-CN').autoResumeAfterUpdate).toBe(false)
+    expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
+
+    const part = hostSettingsPart(next)
+    expect(part.general.autoResumeAfterUpdate).toBe(false)
+    expect(withHostSettings(DEFAULT_SETTINGS, part).general.autoResumeAfterUpdate).toBe(false)
+
+    const olderPart = hostSettingsPart(DEFAULT_SETTINGS)
+    delete olderPart.general.autoResumeAfterUpdate
+    expect(withHostSettings(next, olderPart).general.autoResumeAfterUpdate).toBe(true)
+
+    const entry = CATALOG['general.auto-resume-after-update']
+    expect(entry.section).toBe('general')
+    expect(entry.part).toBe('host')
+    expect(entry.kind).toBe('switch')
+    expect(entry.get?.(DEFAULT_SETTINGS, null)).toBe(true)
+    expect(entry.patch?.(false, DEFAULT_SETTINGS, null)).toEqual({
+      general: { autoResumeAfterUpdate: false },
+    })
+
+    for (const bad of ['false', 0, null, []]) {
+      expect(() => validateSettingsPatch({ general: { autoResumeAfterUpdate: bad } })).toThrow()
+    }
+  })
+})
+
 describe('custom session title naming constraints setting (#3815)', () => {
   const sample = '始终使用简体中文，12 字以内，保留英文技术词'
 
@@ -826,6 +867,24 @@ describe('workflow default step agent (#3466)', () => {
         workflow: { customModelTiers: { 'codex:foo': 'invalid' as never } },
       }),
     ).toThrow()
+  })
+})
+
+describe('strict permissions', () => {
+  it('defaults to false, stays host-scoped, and requires confirmation to change via agent settings', () => {
+    expect(DEFAULT_SETTINGS.general.strictPermissions).toBe(false)
+    expect(hostSettings(DEFAULT_SETTINGS, 'en').strictPermissions).toBe(false)
+    expect(splitSettingsPatch({ general: { strictPermissions: true } })).toEqual({
+      host: { general: { strictPermissions: true } },
+      client: null,
+    })
+    const updated = mergeSettings(DEFAULT_SETTINGS, { general: { strictPermissions: true } })
+    expect(hostSettingsPart(updated).general.strictPermissions).toBe(true)
+    expect(hostSettings(updated, 'en').strictPermissions).toBe(true)
+    const entry = CATALOG['general.strict-permissions']
+    expect(entry.section).toBe('permissions')
+    expect(entry.row).toBe('strict-permissions')
+    expect(entry.access).toBe('ask')
   })
 })
 
@@ -1484,7 +1543,7 @@ describe('the fonts the user picks', () => {
 })
 
 describe('the pages the sidebar lists', () => {
-  const ALL = ['overview', 'artifacts', 'routines', 'marketplace', 'usage']
+  const ALL = ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop']
 
   it('shows every page in its default order until the user changes them', async () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
@@ -1493,7 +1552,7 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('keeps a stored order and hidden pages on load', async () => {
-    const order = ['usage', 'marketplace', 'overview', 'routines', 'artifacts']
+    const order = ['usage', 'marketplace', 'overview', 'routines', 'artifacts', 'remoteDesktop']
     await save({ version: 1, appearance: { sidebarOrder: order, sidebarHidden: ['usage'] } })
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual(order)
@@ -1511,6 +1570,7 @@ describe('the pages the sidebar lists', () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual([
       'usage',
+      'remoteDesktop',
       'overview',
       'artifacts',
       'routines',
@@ -1534,7 +1594,7 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('takes an order of every page once and hidden pages in a change', () => {
-    const order = ['routines', 'overview', 'usage', 'artifacts', 'marketplace']
+    const order = ['routines', 'overview', 'usage', 'artifacts', 'marketplace', 'remoteDesktop']
     expect(
       validateSettingsPatch({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } }),
     ).toEqual({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } })
@@ -1548,10 +1608,10 @@ describe('the pages the sidebar lists', () => {
 
   it('refuses an order that leaves out, repeats or adds a page', () => {
     for (const bad of [
-      ['overview', 'artifacts', 'routines', 'marketplace'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'usage'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'newSession'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'later-page'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop', 'usage'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'newSession'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop', 'later-page'],
       'overview',
       null,
     ]) {
@@ -2185,6 +2245,70 @@ describe('closing the side panel with its last tab', () => {
   })
 })
 
+describe('what this computer is called', () => {
+  it('defaults to thisComputer and keeps a stored choice on load', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.thisComputerName).toBe('thisComputer')
+    await save({ version: 1, appearance: { thisComputerName: 'systemName' } })
+    expect((await SettingsStore.load(dir)).get().appearance.thisComputerName).toBe('systemName')
+    for (const bad of ['hostname', true, null, {}]) {
+      await save({ version: 1, appearance: { thisComputerName: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.thisComputerName).toBe('thisComputer')
+    }
+  })
+
+  it('validates, merges, persists and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ appearance: { thisComputerName: 'systemName' } })
+    expect(patch).toEqual({ appearance: { thisComputerName: 'systemName' } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.appearance.thisComputerName).toBe('systemName')
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(
+      withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.thisComputerName,
+    ).toBe('systemName')
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.thisComputerName).toBe('systemName')
+
+    for (const bad of ['hostname', 1, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { thisComputerName: bad } })).toThrow()
+    }
+  })
+})
+
+describe('multi-computer sidebar pin placement', () => {
+  it('defaults to byHost and keeps a stored choice on load', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('byHost')
+    await save({ version: 1, appearance: { sidebarPins: 'global' } })
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('global')
+    for (const bad of ['top', true, null, {}]) {
+      await save({ version: 1, appearance: { sidebarPins: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('byHost')
+    }
+  })
+
+  it('validates, merges, persists and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ appearance: { sidebarPins: 'global' } })
+    expect(patch).toEqual({ appearance: { sidebarPins: 'global' } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.appearance.sidebarPins).toBe('global')
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.sidebarPins).toBe(
+      'global',
+    )
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('global')
+
+    for (const bad of ['top', 1, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { sidebarPins: bad } })).toThrow()
+    }
+  })
+})
+
 describe('window always on top', () => {
   it('defaults to false and keeps a stored boolean on load', async () => {
     expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(false)
@@ -2570,15 +2694,17 @@ describe('host git.newSessionWorkspace setting exposure and catalog', () => {
 })
 
 describe('host computerUse setting exposure to paired devices', () => {
-  it('includes computerUse in hostSettingsPart as writable and defaults missing older parts safely', () => {
+  it('includes computerUse in hostSettingsPart as writable except local-only allowRemoteAgentAutomation and defaults missing older parts safely', () => {
     const enabled = structuredClone(DEFAULT_SETTINGS)
     enabled.computerUse = {
       enabled: true,
       allowedApps: [{ id: 'com.apple.Safari', name: 'Safari' }],
       pauseOnUse: false,
       stopShortcut: 'Control+Alt+Command+K',
+      allowRemoteAgentAutomation: true,
     }
     const disabled = structuredClone(DEFAULT_SETTINGS)
+    expect(disabled.computerUse.allowRemoteAgentAutomation).toBe(false)
 
     const onPart = hostSettingsPart(enabled)
     const offPart = hostSettingsPart(disabled)
@@ -2604,15 +2730,17 @@ describe('host computerUse setting exposure to paired devices', () => {
       ],
       pauseOnUse: 'yes' as unknown as boolean,
       stopShortcut: 'not-a-shortcut',
+      allowRemoteAgentAutomation: 'true' as unknown as boolean,
     }
     expect(withHostSettings(disabled, partialPart).computerUse).toEqual({
       enabled: true,
       allowedApps: [{ id: 'com.apple.Finder', name: 'Finder' }],
       pauseOnUse: DEFAULT_SETTINGS.computerUse.pauseOnUse,
       stopShortcut: DEFAULT_SETTINGS.computerUse.stopShortcut,
+      allowRemoteAgentAutomation: false,
     })
 
-    // 已配对主机允许远程读写 computerUse 设置
+    // 已配对主机允许远程读写常规 computerUse 设置，但 allowRemoteAgentAutomation 必须保持本机专属只读
     expect(splitSettingsPatch({ computerUse: { enabled: true } })).toEqual({
       host: { computerUse: { enabled: true } },
       client: null,
@@ -2620,6 +2748,29 @@ describe('host computerUse setting exposure to paired devices', () => {
     expect(readOnlyHostKeys({ computerUse: { enabled: true } })).toEqual([])
     expect(readOnlyHostKeys({ computerUse: { allowedApps: [] } })).toEqual([])
     expect(readOnlyHostKeys({ computerUse: {} })).toEqual([])
+    expect(readOnlyHostKeys({ computerUse: { allowRemoteAgentAutomation: true } })).toEqual([
+      'computerUse.allowRemoteAgentAutomation',
+    ])
+    expect(
+      readOnlyHostKeys(
+        { computerUse: { allowRemoteAgentAutomation: false } },
+        { webRemoteAdmin: true },
+      ),
+    ).toEqual(['computerUse.allowRemoteAgentAutomation'])
+    expect(() =>
+      assertRemoteSettingsPatchAllowed(disabled, {
+        computerUse: { allowRemoteAgentAutomation: true },
+      }),
+    ).toThrow(/only be changed locally/i)
+    expect(() =>
+      assertRemoteSettingsPatchAllowed(enabled, {
+        computerUse: { allowRemoteAgentAutomation: false },
+      }),
+    ).toThrow(/only be changed locally/i)
+    // Agent settings catalog exposes allowRemoteAgentAutomation only as read-only info (never writable).
+    const remoteAgentEntry = CATALOG['computer-use.allow-remote-agent-automation']
+    expect(remoteAgentEntry.kind).toBe('info')
+    expect(remoteAgentEntry.patch).toBeUndefined()
   })
 
   it('migrates legacy remote.terminal=false to true on load and always allows devices in terminalSettings', async () => {
@@ -2700,6 +2851,7 @@ describe('host remote read-only vs writable setting split', () => {
   it('projects both writable and read-only remote keys in hostSettingsPart without dropping either', () => {
     const file = structuredClone(DEFAULT_SETTINGS)
     file.remote = {
+      ...file.remote,
       enabled: true,
       name: 'Lab Mac',
       direct: {
@@ -2715,6 +2867,16 @@ describe('host remote read-only vs writable setting split', () => {
       autoUpdateSshDaemons: true,
       ownRelayEnabled: true,
       ownRelay: { url: 'https://relay.example.com', pin: null },
+      ownRelays: [
+        {
+          id: 'default',
+          name: null,
+          url: 'https://relay.example.com',
+          pin: null,
+          enabled: true,
+        },
+      ],
+      relayOrder: ['official', 'community', 'own:default'],
       discoverable: false,
       webRemoteAdmin: false,
       preventSleep: 'ac',
@@ -2742,6 +2904,16 @@ describe('host remote read-only vs writable setting split', () => {
       relayRegions: ['gz-1', 'sh-1'],
       ownRelayEnabled: true,
       ownRelay: { url: 'https://relay.example.com', pin: null },
+      ownRelays: [
+        {
+          id: 'default',
+          name: null,
+          url: 'https://relay.example.com',
+          pin: null,
+          enabled: true,
+        },
+      ],
+      relayOrder: ['official', 'community', 'own:default'],
       discoverable: false,
       webRemoteAdmin: false,
       preventSleep: 'ac',
@@ -4098,8 +4270,12 @@ describe('Kettu 内置 MCP 能力组与单工具裁剪配置校验与合并', ()
       expect(coerce(entry, catalogCtx, null, 'unlimited')).toEqual({ value: null })
       expect(coerce(entry, catalogCtx, null, 5)).toEqual({ value: 5 })
       expect(asksAlways(entry, null, 5)).toBe(false)
-      expect(asksAlways(entry, 5, null)).toBe(true)
-      expect(asksAlways(entry, 5, 10)).toBe(true)
+      expect(asksAlways(entry, 5, null)).toBe(false)
+      expect(asksAlways(entry, 5, 10)).toBe(false)
+      const raiseEntry = { ...entry, access: 'raise' as const }
+      expect(asksAlways(raiseEntry, null, 5)).toBe(false)
+      expect(asksAlways(raiseEntry, 5, null)).toBe(true)
+      expect(asksAlways(raiseEntry, 5, 10)).toBe(true)
     }
   })
 })
@@ -4834,7 +5010,7 @@ describe('agentProxies per-agent proxy settings (#3108)', () => {
     expect(entry.get?.(withCreds, 'claude-code')).toBe('follow')
     expect(lockedNow('agents.proxy', withCreds, 'codex')).toBe(true)
     expect(lockedNow('agents.proxy', withCreds, 'deepseek')).toBe(false)
-    expect(asksAlways(entry, 'follow', 'direct')).toBe(true)
+    expect(asksAlways(entry, 'follow', 'direct')).toBe(false)
     expect(coerce(entry, ctx, 'deepseek', 'http://alice:secret@127.0.0.1:7890')).toHaveProperty(
       'error',
     )
@@ -4981,5 +5157,197 @@ describe('notifications.islandStyle setting', () => {
     await store.flush()
     expect(store.get().notifications.islandStyle).toBe('pill')
     expect((await SettingsStore.load(dir)).get().notifications.islandStyle).toBe('pill')
+  })
+})
+
+describe('appearance effort picker settings', () => {
+  it('defaults to morph with glow off, validates styles, persists, and ignores legacy trigger bars', async () => {
+    const store = await SettingsStore.load(dir)
+    expect(store.get().appearance.effortStyle).toBe('morph')
+    expect(store.get().appearance.effortGlow).toBe(false)
+
+    for (const effortStyle of ['morph', 'vernier', 'spectrum', 'harmonic', 'classic'] as const) {
+      expect(validateSettingsPatch({ appearance: { effortStyle } })).toEqual({
+        appearance: { effortStyle },
+      })
+    }
+    expect(validateSettingsPatch({ appearance: { effortGlow: true } })).toEqual({
+      appearance: { effortGlow: true },
+    })
+
+    expect(() => validateSettingsPatch({ appearance: { effortStyle: 'dial' as never } })).toThrow()
+    expect(() => validateSettingsPatch({ appearance: { effortGlow: 'yes' as never } })).toThrow()
+
+    store.update({
+      appearance: {
+        effortStyle: 'vernier',
+        effortGlow: true,
+      },
+    })
+    await store.flush()
+    expect(store.get().appearance.effortStyle).toBe('vernier')
+    expect(store.get().appearance.effortGlow).toBe(true)
+
+    const reloaded = (await SettingsStore.load(dir)).get().appearance
+    expect(reloaded.effortStyle).toBe('vernier')
+    expect(reloaded.effortGlow).toBe(true)
+
+    const legacy = parseSettingsFile({
+      version: 1,
+      appearance: {
+        effortStyle: 'harmonic',
+        effortGlow: true,
+        effortTriggerBars: true,
+      },
+    })
+    expect(legacy.problems).toEqual([])
+    expect(legacy.settings.appearance.effortStyle).toBe('harmonic')
+    expect(legacy.settings.appearance.effortGlow).toBe(true)
+    expect(Object.hasOwn(legacy.settings.appearance, 'effortTriggerBars')).toBe(false)
+  })
+})
+
+describe('Settings › Remote Access Remote Desktop shortcut catalog & locale parity (#5736)', () => {
+  it('registers remote.remote-desktop action entry for macOS and Windows desktop hosts only', () => {
+    const entry = CATALOG['remote.remote-desktop']
+    expect(entry.section).toBe('remote')
+    expect(entry.row).toBe('remote-desktop')
+    expect(entry.part).toBe('desktop')
+    expect(entry.kind).toBe('action')
+
+    const baseCtx = {
+      cloud: true,
+      agents: [],
+      harnesses: [],
+      modes: {},
+      plugins: [],
+    }
+    expect(entry.on?.({ ...baseCtx, desktop: true, platform: 'darwin' }, null)).toBe(true)
+    expect(entry.on?.({ ...baseCtx, desktop: true, platform: 'win32' }, null)).toBe(true)
+    expect(entry.on?.({ ...baseCtx, desktop: true, platform: 'linux' }, null)).toBe(false)
+    expect(entry.on?.({ ...baseCtx, desktop: false, platform: 'darwin' }, null)).toBe(false)
+  })
+
+  it('keeps en and zh-CN locale keys aligned for remote.remoteDesktop and mainRelayRestricted errors', () => {
+    expect(Object.keys(zhSettingsLocale.remote.remoteDesktop).sort()).toEqual(
+      Object.keys(enSettingsLocale.remote.remoteDesktop).sort(),
+    )
+    expect(Object.keys(zhSettingsLocale.remote.remoteDesktop.status).sort()).toEqual(
+      Object.keys(enSettingsLocale.remote.remoteDesktop.status).sort(),
+    )
+    expect(enHostsLocale.remoteDesktop.mainRelayRestricted.length).toBeGreaterThan(0)
+    expect(zhHostsLocale.remoteDesktop.mainRelayRestricted.length).toBeGreaterThan(0)
+    expect(enHostsLocale.remoteDesktop.officialRelayRestricted.length).toBeGreaterThan(0)
+    expect(zhHostsLocale.remoteDesktop.officialRelayRestricted.length).toBeGreaterThan(0)
+    expect(enHostsLocale.devices.mainRelayRestricted.length).toBeGreaterThan(0)
+    expect(zhHostsLocale.devices.mainRelayRestricted.length).toBeGreaterThan(0)
+  })
+
+  it('forwards terminal.shellPath to hostSettings and notifies agent-host on terminal changes (#5867)', async () => {
+    const store = await SettingsStore.load(dir)
+    expect(hostSettings(store.get(), 'en').terminalShellPath).toBeNull()
+    expect(reachesHost(new Set(['terminal']))).toBe(true)
+
+    store.setShellPath('C:\\Program Files\\Git\\bin\\bash.exe')
+    expect(hostSettings(store.get(), 'en').terminalShellPath).toBe(
+      'C:\\Program Files\\Git\\bin\\bash.exe',
+    )
+
+    store.update({ terminal: { shellPath: null } })
+    expect(hostSettings(store.get(), 'en').terminalShellPath).toBeNull()
+  })
+})
+
+describe('notifications.botWork setting (#5503)', () => {
+  it('defaults to false, validates booleans, persists across reloads, and falls back for legacy files', async () => {
+    expect(DEFAULT_SETTINGS.notifications.botWork).toBe(false)
+
+    const store = await SettingsStore.load(dir)
+    expect(store.get().notifications.botWork).toBe(false)
+    expect(hostSettings(store.get(), 'en').botWorkNotifications).toBe(false)
+
+    expect(validateSettingsPatch({ notifications: { botWork: true } })).toEqual({
+      notifications: { botWork: true },
+    })
+    expect(() => validateSettingsPatch({ notifications: { botWork: 'yes' } })).toThrow()
+    expect(() => validateSettingsPatch({ notifications: { botWork: 1 } })).toThrow()
+
+    store.update({ notifications: { botWork: true } })
+    await store.flush()
+    expect(store.get().notifications.botWork).toBe(true)
+    expect((await SettingsStore.load(dir)).get().notifications.botWork).toBe(true)
+
+    // Older settings files without notifications.botWork load safely as false.
+    const parsed = parseSettingsFile({ version: 1, notifications: { turnEnded: true } })
+    expect(parsed.problems).toEqual([])
+    expect(parsed.settings.notifications.botWork).toBe(false)
+  })
+
+  it('syncs to AgentHost, splits cleanly between host and client, includes cloud sync, and registers catalog/locales', () => {
+    const enabled = mergeSettings(DEFAULT_SETTINGS, { notifications: { botWork: true } })
+
+    expect(reachesHost(new Set(['notifications']))).toBe(true)
+    expect(hostSettings(enabled, 'en').botWorkNotifications).toBe(true)
+
+    expect(splitSettingsPatch({ notifications: { botWork: true, turnEnded: false } })).toEqual({
+      host: { notifications: { botWork: true } },
+      client: { notifications: { turnEnded: false } },
+    })
+
+    const part = hostSettingsPart(enabled)
+    expect(part.notifications).toEqual({ botWork: true })
+    expect(withHostSettings(DEFAULT_SETTINGS, part).notifications.botWork).toBe(true)
+    expect(withHostSettings(DEFAULT_SETTINGS, part).notifications.turnEnded).toBe(true)
+
+    // Older hosts omitting part.notifications fall back to false while preserving local notification keys.
+    const olderPart = hostSettingsPart(enabled)
+    delete olderPart.notifications
+    const localCustom = mergeSettings(DEFAULT_SETTINGS, {
+      notifications: { botWork: true, turnEnded: false, error: false },
+    })
+    const mergedOlder = withHostSettings(localCustom, olderPart)
+    expect(mergedOlder.notifications.botWork).toBe(false)
+    expect(mergedOlder.notifications.turnEnded).toBe(false)
+    expect(mergedOlder.notifications.error).toBe(false)
+
+    expect(extractPortableSettings(enabled)['notifications.botWork']).toBe(true)
+
+    const entry = CATALOG['notifications.bot-work']
+    expect(entry.part).toBe('host')
+    expect(entry.get?.(DEFAULT_SETTINGS, null)).toBe(false)
+    expect(entry.get?.(enabled, null)).toBe(true)
+    expect(entry.patch?.(true, DEFAULT_SETTINGS, null)).toEqual({
+      notifications: { botWork: true },
+    })
+
+    expect(enSettingsLocale.notifications.botWork.name.length).toBeGreaterThan(0)
+    expect(zhSettingsLocale.notifications.botWork.name.length).toBeGreaterThan(0)
+    expect(enSettingsLocale.notifications.botWork.description.length).toBeGreaterThan(0)
+    expect(zhSettingsLocale.notifications.botWork.description.length).toBeGreaterThan(0)
+  })
+
+  it('loads persisted settings referencing retired agoragentic without quarantine and clears defaultAgent (#6055)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-retired-'))
+    try {
+      await writeFile(
+        join(dir, 'settings.json'),
+        JSON.stringify({
+          version: 1,
+          agentRegistrationVersion: 1,
+          remoteDirectVersion: 1,
+          startedSessionsLimitsVersion: 1,
+          initialSetup: { done: true },
+          onboarding: { done: true, step: 'welcome' },
+          general: { defaultAgent: 'agoragentic' },
+          agents: { agoragentic: { enabled: true } },
+        }),
+        'utf8',
+      )
+      const store = await SettingsStore.load(dir)
+      expect(store.get().general.defaultAgent).toBeNull()
+      expect(store.get().agents.agoragentic).toEqual({ enabled: true })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

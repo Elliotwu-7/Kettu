@@ -66,6 +66,8 @@
   --thread-add: var(--ansi-green);
   --thread-del: #dc2626;
   --thread-done: #22a06b;
+  /* The plan popover's Agent Trail blue, which the plan chip's ring shares. */
+  --thread-trail: #0190fe;
   --thread-card-shadow:
     0 0 0 0.5px rgb(0 0 0 / 6%), 0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px 0 rgb(0 0 0 / 5%);
   --thread-float-shadow: 0 0 0 0.5px rgb(0 0 0 / 10%), 0 6px 16px -6px rgb(0 0 0 / 20%);
@@ -686,8 +688,13 @@
   --pane-agent-ink: #b33f0e;
   --pane-asks: #a855f7;
   --pane-asks-ink: #7e22ce;
+  --pane-asks-on: #ffffff;
   --pane-you: #0ea5e9;
   --pane-you-ink: #0369a1;
+  /* How strongly a control row in the composer tray tints its surface and hairline. */
+  --pane-row-tint: 7%;
+  --pane-row-tint-hover: 12%;
+  --pane-row-edge: 22%;
   /* The side panel's and the bottom dock's tabs: bare on the row, the selected one a card. */
   --pane-tab-hover: var(--bg-hover);
   --pane-tab-ink: var(--text-secondary);
@@ -868,6 +875,51 @@
   --dial-name: color-mix(in srgb, var(--composer-strong) 50%, transparent);
   --dial-name-on: color-mix(in srgb, var(--composer-strong) 90%, transparent);
   --dial-lens: color-mix(in srgb, var(--control-on) 8%, transparent);
+  /* Model picker effort controls, spectrum trail, harmonic wave and ambient floor glow. */
+  --effort-well: color-mix(in srgb, var(--composer-strong) 4.5%, transparent);
+  --effort-accent: var(--control-on);
+  --effort-violet: var(--composer-ultra-text);
+  --effort-glow-1: radial-gradient(ellipse at 55% 85%, rgb(60 133 233 / 24%), transparent 72%);
+  --effort-glow-2: radial-gradient(
+    ellipse at 68% 82%,
+    rgb(60 133 233 / 32%),
+    rgb(59 130 246 / 12%) 48%,
+    transparent 75%
+  );
+  --effort-glow-3: radial-gradient(
+    ellipse at 76% 78%,
+    rgb(124 58 237 / 22%),
+    rgb(60 133 233 / 16%) 46%,
+    transparent 74%
+  );
+  --effort-trail-1: linear-gradient(90deg, rgb(60 133 233 / 3%), rgb(60 133 233 / 13%));
+  --effort-trail-2: linear-gradient(90deg, rgb(60 133 233 / 5%), rgb(60 133 233 / 20%));
+  --effort-trail-3: linear-gradient(
+    90deg,
+    rgb(60 133 233 / 4%) 0%,
+    rgb(60 133 233 / 15%) 62%,
+    rgb(124 58 237 / 19%) 100%
+  );
+  --effort-sheen: linear-gradient(
+    105deg,
+    transparent 20%,
+    rgb(255 255 255 / 46%) 50%,
+    transparent 80%
+  );
+  --effort-thumb-ring-2:
+    0 0 0 0.75px color-mix(in srgb, var(--control-on) 42%, transparent),
+    0 2px 6px rgb(60 133 233 / 14%);
+  --effort-thumb-ring-3:
+    0 0 0 0.75px color-mix(in srgb, var(--composer-ultra-text) 46%, transparent),
+    0 2px 8px rgb(124 58 237 / 18%);
+  --effort-wave-line: rgb(18 19 23 / 8%);
+  --effort-wave-node: rgb(18 19 23 / 16%);
+  --effort-wave-node-on: rgb(60 133 233 / 48%);
+  --effort-wave-blue: #3c85e9;
+  --effort-wave-violet: #7c3aed;
+  --effort-wave-halo-blue: rgb(60 133 233 / 36%);
+  --effort-wave-halo-violet: rgb(139 92 246 / 40%);
+  --effort-wave-halo-clear: rgb(60 133 233 / 0%);
   /* The GitHub star card: the glow behind its Star button from its crest down, and the colors
      flowing through its ask. */
   --star-glow-1: color-mix(in srgb, var(--tile-amber) 85%, var(--send));
@@ -909,8 +961,8 @@
     0 0 0 var(--hairline) color-mix(in srgb, var(--fill-ink) 22%, transparent),
     0 8px 18px -6px rgb(0 0 0 / 20%), 0 2px 5px -1px rgb(0 0 0 / 7%);
   --control-pill-shadow-asks:
-    0 0 0 var(--hairline) var(--tone-amber-edge), 0 6px 16px -6px rgb(0 0 0 / 16%),
-    0 2px 4px -1px rgb(0 0 0 / 6%);
+    0 0 0 var(--hairline) color-mix(in srgb, var(--pane-asks) 35%, transparent),
+    0 6px 16px -6px rgb(0 0 0 / 16%), 0 2px 4px -1px rgb(0 0 0 / 6%);
   --control-bubble-shadow:
     0 0 0 var(--hairline) var(--border-strong), 0 10px 26px -8px rgb(0 0 0 / 18%),
     0 2px 6px -1px rgb(0 0 0 / 6%);
@@ -931,6 +983,13 @@
   --tab-active-bg: var(--bg-app);
   --scrollbar-thumb-hover: rgb(20 26 34 / 34%);
   --subagent-bg: #ffffff;
+  --swarm-member-blue: rgb(0 96 226 / 78%);
+  --swarm-member-purple: rgb(166 81 240 / 85%);
+  --swarm-member-green: rgb(46 170 108 / 85%);
+  --swarm-member-cyan: rgb(20 179 240 / 85%);
+  --swarm-member-pink: rgb(238 62 158 / 78%);
+  --swarm-av-bright: #ffffff;
+  --swarm-you-ink: #ffffff;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -989,6 +1048,7 @@
     --thread-add: var(--ansi-green);
     --thread-del: #f87171;
     --thread-done: #3fbf86;
+    --thread-trail: #4fb0fe;
     --thread-card-shadow: 0 0 0 0.5px rgb(255 255 255 / 10%), 0 1px 2px rgb(0 0 0 / 40%);
     --thread-float-shadow: 0 0 0 0.5px rgb(255 255 255 / 14%), 0 6px 16px -6px rgb(0 0 0 / 60%);
     --thread-pill-shadow: 0 6px 16px -6px rgb(0 0 0 / 60%);
@@ -1322,8 +1382,12 @@
     --pane-agent-ink: #ffa47a;
     --pane-asks: #c084fc;
     --pane-asks-ink: #e4c8ff;
+    --pane-asks-on: #1a0d28;
     --pane-you: #38bdf8;
     --pane-you-ink: #a5e0fb;
+    --pane-row-tint: 11%;
+    --pane-row-tint-hover: 16%;
+    --pane-row-edge: 30%;
     --pane-tab-hover: var(--bg-hover);
     --pane-tab-ink: #9898a1;
     --pane-tab-ink-active: #f2f2f5;
@@ -1470,6 +1534,48 @@
     --dial-name: color-mix(in srgb, var(--composer-strong) 50%, transparent);
     --dial-name-on: color-mix(in srgb, var(--composer-strong) 95%, transparent);
     --dial-lens: color-mix(in srgb, var(--control-on) 14%, transparent);
+    --effort-well: color-mix(in srgb, var(--composer-strong) 6.5%, transparent);
+    --effort-glow-1: radial-gradient(ellipse at 55% 85%, rgb(77 148 255 / 26%), transparent 72%);
+    --effort-glow-2: radial-gradient(
+      ellipse at 68% 82%,
+      rgb(77 148 255 / 34%),
+      rgb(59 130 246 / 14%) 48%,
+      transparent 75%
+    );
+    --effort-glow-3: radial-gradient(
+      ellipse at 76% 80%,
+      rgb(139 92 246 / 34%),
+      rgb(77 148 255 / 24%) 46%,
+      transparent 76%
+    );
+    --effort-trail-1: linear-gradient(90deg, rgb(77 148 255 / 4%), rgb(77 148 255 / 16%));
+    --effort-trail-2: linear-gradient(90deg, rgb(77 148 255 / 6%), rgb(77 148 255 / 24%));
+    --effort-trail-3: linear-gradient(
+      90deg,
+      rgb(77 148 255 / 5%) 0%,
+      rgb(77 148 255 / 18%) 62%,
+      rgb(167 139 250 / 24%) 100%
+    );
+    --effort-sheen: linear-gradient(
+      105deg,
+      transparent 20%,
+      rgb(255 255 255 / 22%) 50%,
+      transparent 80%
+    );
+    --effort-thumb-ring-2:
+      0 0 0 0.75px color-mix(in srgb, var(--control-on) 48%, transparent),
+      0 2px 6px rgb(0 0 0 / 32%);
+    --effort-thumb-ring-3:
+      0 0 0 0.75px color-mix(in srgb, var(--composer-ultra-text) 52%, transparent),
+      0 2px 8px rgb(0 0 0 / 38%);
+    --effort-wave-line: rgb(255 255 255 / 8%);
+    --effort-wave-node: rgb(255 255 255 / 16%);
+    --effort-wave-node-on: rgb(77 148 255 / 56%);
+    --effort-wave-blue: #4d94ff;
+    --effort-wave-violet: #a78bfa;
+    --effort-wave-halo-blue: rgb(77 148 255 / 38%);
+    --effort-wave-halo-violet: rgb(167 139 250 / 42%);
+    --effort-wave-halo-clear: rgb(77 148 255 / 0%);
 
     /* The artifact canvas, as in the light theme. */
     --note-ink: #ededed;
@@ -1501,7 +1607,8 @@
       0 0 0 var(--hairline) rgb(255 255 255 / 24%), 0 10px 20px -6px rgb(0 0 0 / 64%),
       0 2px 5px rgb(0 0 0 / 38%);
     --control-pill-shadow-asks:
-      inset 0 var(--hairline) 0 rgb(255 255 255 / 7%), 0 0 0 var(--hairline) var(--tone-amber-edge),
+      inset 0 var(--hairline) 0 rgb(255 255 255 / 7%),
+      0 0 0 var(--hairline) color-mix(in srgb, var(--pane-asks) 35%, transparent),
       0 8px 18px -6px rgb(0 0 0 / 56%), 0 2px 4px rgb(0 0 0 / 32%);
     --control-bubble-shadow:
       inset 0 var(--hairline) 0 rgb(255 255 255 / 7%), 0 0 0 var(--hairline) var(--border-strong),
@@ -1521,6 +1628,13 @@
     --tab-active-bg: #2e2e30;
     --scrollbar-thumb-hover: rgb(230 236 245 / 34%);
     --subagent-bg: #1b1b1e;
+    --swarm-member-blue: rgb(0 96 226 / 78%);
+    --swarm-member-purple: rgb(166 81 240 / 85%);
+    --swarm-member-green: rgb(46 170 108 / 85%);
+    --swarm-member-cyan: rgb(20 179 240 / 85%);
+    --swarm-member-pink: rgb(238 62 158 / 78%);
+    --swarm-av-bright: #ffffff;
+    --swarm-you-ink: #ffffff;
   }
 }
 
@@ -1579,6 +1693,7 @@
   --thread-add: var(--ansi-green);
   --thread-del: #f87171;
   --thread-done: #3fbf86;
+  --thread-trail: #4fb0fe;
   --thread-card-shadow: 0 0 0 0.5px rgb(255 255 255 / 10%), 0 1px 2px rgb(0 0 0 / 40%);
   --thread-float-shadow: 0 0 0 0.5px rgb(255 255 255 / 14%), 0 6px 16px -6px rgb(0 0 0 / 60%);
   --thread-pill-shadow: 0 6px 16px -6px rgb(0 0 0 / 60%);
@@ -1911,8 +2026,12 @@
   --pane-agent-ink: #ffa47a;
   --pane-asks: #c084fc;
   --pane-asks-ink: #e4c8ff;
+  --pane-asks-on: #1a0d28;
   --pane-you: #38bdf8;
   --pane-you-ink: #a5e0fb;
+  --pane-row-tint: 11%;
+  --pane-row-tint-hover: 16%;
+  --pane-row-edge: 30%;
   --pane-tab-hover: var(--bg-hover);
   --pane-tab-ink: #9898a1;
   --pane-tab-ink-active: #f2f2f5;
@@ -2059,6 +2178,47 @@
   --dial-name: color-mix(in srgb, var(--composer-strong) 50%, transparent);
   --dial-name-on: color-mix(in srgb, var(--composer-strong) 95%, transparent);
   --dial-lens: color-mix(in srgb, var(--control-on) 14%, transparent);
+  --effort-well: color-mix(in srgb, var(--composer-strong) 6.5%, transparent);
+  --effort-glow-1: radial-gradient(ellipse at 55% 85%, rgb(77 148 255 / 26%), transparent 72%);
+  --effort-glow-2: radial-gradient(
+    ellipse at 68% 82%,
+    rgb(77 148 255 / 34%),
+    rgb(59 130 246 / 14%) 48%,
+    transparent 75%
+  );
+  --effort-glow-3: radial-gradient(
+    ellipse at 76% 80%,
+    rgb(139 92 246 / 34%),
+    rgb(77 148 255 / 24%) 46%,
+    transparent 76%
+  );
+  --effort-trail-1: linear-gradient(90deg, rgb(77 148 255 / 4%), rgb(77 148 255 / 16%));
+  --effort-trail-2: linear-gradient(90deg, rgb(77 148 255 / 6%), rgb(77 148 255 / 24%));
+  --effort-trail-3: linear-gradient(
+    90deg,
+    rgb(77 148 255 / 5%) 0%,
+    rgb(77 148 255 / 18%) 62%,
+    rgb(167 139 250 / 24%) 100%
+  );
+  --effort-sheen: linear-gradient(
+    105deg,
+    transparent 20%,
+    rgb(255 255 255 / 22%) 50%,
+    transparent 80%
+  );
+  --effort-thumb-ring-2:
+    0 0 0 0.75px color-mix(in srgb, var(--control-on) 48%, transparent), 0 2px 6px rgb(0 0 0 / 32%);
+  --effort-thumb-ring-3:
+    0 0 0 0.75px color-mix(in srgb, var(--composer-ultra-text) 52%, transparent),
+    0 2px 8px rgb(0 0 0 / 38%);
+  --effort-wave-line: rgb(255 255 255 / 8%);
+  --effort-wave-node: rgb(255 255 255 / 16%);
+  --effort-wave-node-on: rgb(77 148 255 / 56%);
+  --effort-wave-blue: #4d94ff;
+  --effort-wave-violet: #a78bfa;
+  --effort-wave-halo-blue: rgb(77 148 255 / 38%);
+  --effort-wave-halo-violet: rgb(167 139 250 / 42%);
+  --effort-wave-halo-clear: rgb(77 148 255 / 0%);
 
   /* The artifact canvas, as in the light theme. */
   --note-ink: #ededed;
@@ -2089,7 +2249,8 @@
     inset 0 var(--hairline) 0 rgb(255 255 255 / 10%), 0 0 0 var(--hairline) rgb(255 255 255 / 24%),
     0 10px 20px -6px rgb(0 0 0 / 64%), 0 2px 5px rgb(0 0 0 / 38%);
   --control-pill-shadow-asks:
-    inset 0 var(--hairline) 0 rgb(255 255 255 / 7%), 0 0 0 var(--hairline) var(--tone-amber-edge),
+    inset 0 var(--hairline) 0 rgb(255 255 255 / 7%),
+    0 0 0 var(--hairline) color-mix(in srgb, var(--pane-asks) 35%, transparent),
     0 8px 18px -6px rgb(0 0 0 / 56%), 0 2px 4px rgb(0 0 0 / 32%);
   --control-bubble-shadow:
     inset 0 var(--hairline) 0 rgb(255 255 255 / 7%), 0 0 0 var(--hairline) var(--border-strong),
@@ -2109,6 +2270,13 @@
   --tab-active-bg: #2e2e30;
   --scrollbar-thumb-hover: rgb(230 236 245 / 34%);
   --subagent-bg: #1b1b1e;
+  --swarm-member-blue: rgb(0 96 226 / 78%);
+  --swarm-member-purple: rgb(166 81 240 / 85%);
+  --swarm-member-green: rgb(46 170 108 / 85%);
+  --swarm-member-cyan: rgb(20 179 240 / 85%);
+  --swarm-member-pink: rgb(238 62 158 / 78%);
+  --swarm-av-bright: #ffffff;
+  --swarm-you-ink: #ffffff;
 }
 
 /* themes: an installed theme sets only the tokens a theme file may hold (THEME_TOKENS in

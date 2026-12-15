@@ -72,20 +72,20 @@
   ::selection {
     background-color: var(--selection);
   }
-  ::highlight(reply-quote) {
+  :root::highlight(reply-quote) {
     background-color: var(--selection);
   }
-  ::highlight(reply-quote-reveal) {
+  :root::highlight(reply-quote-reveal) {
     background-color: var(--selection);
   }
   /* The passages that comments waiting in the composer are on, and the one whose row is pointed at. */
-  ::highlight(reply-comment) {
+  :root::highlight(reply-comment) {
     background-color: var(--comment-mark);
   }
-  ::highlight(reply-comment-hover) {
+  :root::highlight(reply-comment-hover) {
     background-color: var(--comment-mark-hover);
   }
-  ::highlight(file-note) {
+  :root::highlight(file-note) {
     background-color: var(--comment-mark);
   }
   input,
@@ -169,6 +169,35 @@
   .xterm {
     font-variant-ligatures: none;
   }
+  /* Controlled host Top Layer wrappers for non-protected dialogs and popovers. Kept in @layer base
+     so Tailwind pointer-events utilities (such as pointer-events-none on non-interactive popovers)
+     always win over the default child hit-target restore. */
+  .kettu-host-top-layer,
+  .kettu-host-top-layer:popover-open {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    overflow: visible;
+    pointer-events: none;
+    box-sizing: border-box;
+  }
+  .kettu-host-top-layer > * {
+    pointer-events: auto;
+  }
+  .kettu-host-top-layer > [data-base-ui-portal] {
+    pointer-events: none;
+  }
+  .kettu-host-top-layer > [data-base-ui-portal] > * {
+    pointer-events: auto;
+  }
 }
 
 @utility app-region-drag {
@@ -189,13 +218,6 @@
 
 @utility checkerboard {
   background: repeating-conic-gradient(var(--checker) 0 25%, transparent 0 50%) 0 0 / 16px 16px;
-}
-
-/* Marks a reply's last block for its children's style query (.markdown); not inherited, so only
-   the block's own children see it. */
-@property --markdown-last-block {
-  syntax: '*';
-  inherits: false;
 }
 
 /* The color of a thread link's line, registered so a hover can fade it. */
@@ -648,14 +670,23 @@ html[data-window-translucent] .ui-as-side {
   }
 }
 
-/* 侧栏更新卡片不确定进度条的扫光轨道与滑块：隔离合成层并以 20fps 步进限帧，避免高刷屏整窗重绘。 */
-.kettu-update-sheen-track {
-  contain: layout paint style;
-  isolation: isolate;
+/* The sidebar update card's water (features/updates/update-card.tsx), in the plan limit cards'
+   blue. Its paint stays inside the card. */
+.kettu-update-water {
+  --wave-color: var(--plan-wave-safe);
+  --wave-alt: var(--plan-wave-safe-alt);
+  --wave-fill-b: var(--plan-wave-b);
+  --wave-edge-opacity: var(--plan-wave-stroke);
+  contain: strict;
 }
-.kettu-update-sheen {
-  animation: sheen calc(1.4s * var(--motion-scale)) steps(28, end) infinite;
-  will-change: transform;
+/* Once every update installed, the full water holds a moment, then drains away. */
+.kettu-update-water[data-drain] {
+  animation: kettu-update-water-out var(--duration-slower) var(--ease-standard) 1.4s forwards;
+}
+@keyframes kettu-update-water-out {
+  to {
+    opacity: 0;
+  }
 }
 
 /* 运行中状态九点网格（features/session/turn-dots.tsx）：由共享限帧时钟统一驱动，
@@ -723,17 +754,10 @@ span[data-slot='spinner'] {
   .animate-attention,
   .animate-breathe,
   .shimmer,
-  .kettu-update-sheen,
   [data-caret],
   [data-sd-animate],
   [data-sd-animate-marker]::marker {
     animation: none !important;
-  }
-  .kettu-update-sheen {
-    opacity: 0.4;
-  }
-  .kettu-update-sheen > span {
-    width: 100%;
   }
   /* The jump button's dots hold their frame and change at once; it neither nudges nor shakes. */
   [data-jump-dots] circle {
@@ -770,7 +794,6 @@ span[data-slot='spinner'] {
   & .animate-attention,
   & .animate-breathe,
   & .shimmer,
-  & .kettu-update-sheen,
   & [data-caret],
   & [data-sd-animate],
   & [data-sd-animate-marker]::marker,
@@ -784,7 +807,8 @@ span[data-slot='spinner'] {
   & .ui-stc__step-icon[data-status='active'] svg,
   & .ui-cwc__spinner,
   & .ui-cwc__cell[data-busy],
-  & .ui-cwc__cell[data-busy]::after {
+  & .ui-cwc__cell[data-busy]::after,
+  & .ui-gf-bleed {
     animation: none !important;
   }
   /* 应用降动效模式下彻底隐藏所有扫光叠加层，避免空转或残留高亮带。 */
@@ -796,12 +820,6 @@ span[data-slot='spinner'] {
   & .ui-shm::after,
   & .ui-shm-text__glint {
     display: none !important;
-  }
-  & .kettu-update-sheen {
-    opacity: 0.4;
-  }
-  & .kettu-update-sheen > span {
-    width: 100%;
   }
   & [data-jump-dots] circle {
     animation-play-state: paused !important;
@@ -840,7 +858,6 @@ span[data-slot='spinner'] {
   .animate-attention,
   .animate-breathe,
   .shimmer,
-  .kettu-update-sheen,
   [data-caret],
   [data-sd-animate],
   [data-sd-animate-marker]::marker,
@@ -848,7 +865,8 @@ span[data-slot='spinner'] {
   [data-jump-dots],
   .kettu-ring-in > svg,
   .command-run,
-  .command-run-state__dot::before {
+  .command-run-state__dot::before,
+  .ui-gf-bleed {
     animation: none !important;
   }
   [data-jump-dots] circle {
@@ -873,20 +891,17 @@ span[data-slot='spinner'] {
   & .animate-attention,
   & .animate-breathe,
   & .shimmer,
-  & .kettu-update-sheen,
   & [data-caret],
   & [data-jump-dots] circle,
-  & .ks-status__glint,
-  & .ks-status__glint::after,
   &
     .ks-answer
     .ui-ansc[data-phase='writing']
-    .markdown-chunk:last-child
+    .markdown-chunk[data-chunk-last]
     > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
   &
     .ks-answer
     .ui-ansc[data-phase='writing']
-    .markdown-chunk:last-child
+    .markdown-chunk[data-chunk-last]
     > :is(ul, ol):last-child
     > li:last-child::after,
   & .ui-ansc__glint,
@@ -915,8 +930,8 @@ span[data-slot='spinner'] {
   & .ui-shm-text__glint::after,
   & .ui-shm-text__glint > span,
   & .kettu-host-mark__dot[data-state='connecting'],
-  & .kettu-limit__wave-front,
-  & .kettu-limit__wave-back,
+  & .kettu-wave__front,
+  & .kettu-wave__back,
   & .ctl-light__spin,
   & .kp-spin,
   & .kp-load::after,
@@ -927,7 +942,8 @@ span[data-slot='spinner'] {
   & .kb-proj__name-track,
   & .command-run-state__dot::before,
   & .ks-thread .ui-tcc-group__list > .ui-tcc[data-status='running'] > .ui-tcc__top::before,
-  & .ks-jump[data-mark='waiting'] circle[data-cell='4'] {
+  & .ks-jump[data-mark='waiting'] circle[data-cell='4'],
+  & .ui-gf-bleed {
     animation-play-state: paused !important;
   }
 }
@@ -1048,18 +1064,15 @@ span[data-slot='spinner'] {
   & > :first-child > :first-child > :first-child {
     margin-top: 0;
   }
-  /* Adding a child to a parent whose children a structural pseudo-class was tested on restyles
-     all of them in Chromium, with their whole subtrees when the selector goes on after it. So the
-     chunk class keeps the chunks out of that test, and the last block's own last child finds the
-     block by its mark, not by position; otherwise each new chunk restyled the whole reply. */
-  & > :where(.markdown-chunk):last-child > :nth-last-child(1 of :not([data-media-block]:empty)) {
+  /* The component marks the trailing chunk with data-chunk-last (markdown-impl.tsx) so appending
+     chunks never triggers structural :last-child invalidation across settled chunks and avoids
+     allocating Blink container query evaluators for every streamed block. */
+  & > .markdown-chunk[data-chunk-last] > :nth-last-child(1 of :not([data-media-block]:empty)),
+  &
+    > .markdown-chunk[data-chunk-last]
+    > :nth-last-child(1 of :not([data-media-block]:empty))
+    > :last-child {
     margin-bottom: 0;
-    --markdown-last-block: 1;
-  }
-  @container style(--markdown-last-block: 1) {
-    & > :where(.markdown-chunk):last-child > :not([data-media-block]:empty) > :last-child {
-      margin-bottom: 0;
-    }
   }
   /* Media a block's file references name, under it (markdown-impl.tsx). Its captions and
      buttons are interface, so they stay Inter. */
@@ -1336,9 +1349,9 @@ span[data-slot='spinner'] {
     border-top: var(--border-width) solid var(--border-subtle);
   }
 
-  /* A borderless magazine-style table: horizontal rules only, wide tables scroll sideways with
-     fading edges, numeric columns align right, and copy/CSV actions reveal quietly below the
-     bottom rule without ever overlapping header or body cells (markdown-table.tsx). */
+  /* A borderless magazine-style table: horizontal rules only, whole-table weighted column widths,
+     automatic sub-row demotion for oversized notes columns, sticky first column on horizontal
+     scroll, and quiet expand/copy/CSV actions below the bottom rule (markdown-table.tsx). */
   & [data-table-frame] {
     position: relative;
     width: fit-content;
@@ -1372,14 +1385,19 @@ span[data-slot='spinner'] {
       transparent
     );
   }
-  /* Never stretched to the reply's width: the browser would hand the spare room out by content,
-     so a short first column would take most of it. */
+  /* Weighted tables receive explicit colgroup pixel widths sized to content without stretching
+     narrow tables across spare room. */
   & [data-streamdown='table'] {
-    min-width: 100%;
     margin: 0;
     border: 0;
     border-collapse: collapse;
     font-variant-numeric: tabular-nums;
+  }
+  & [data-streamdown='table'][data-weighted] {
+    table-layout: fixed;
+  }
+  & [data-streamdown='table']:not([data-weighted]) {
+    min-width: 100%;
     overflow-wrap: normal;
   }
   & [data-streamdown='table-header'] {
@@ -1389,7 +1407,9 @@ span[data-slot='spinner'] {
     border: 0;
     padding: 9px 18px 9px 0;
     line-height: calc(var(--prose-size) + 6px);
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: break-word;
+    text-wrap: pretty;
     text-align: left;
     vertical-align: top;
   }
@@ -1410,42 +1430,59 @@ span[data-slot='spinner'] {
     font-size: calc(var(--prose-size) - 1.5px);
     vertical-align: top;
   }
-  /* 正文与表头共享同一套折行规则和内容感知最小宽度，避免含行内代码/文件引用的列被压成窄竖条或表头错位。 */
-  & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])[data-prose] {
-    min-width: var(--table-col-min, 12em);
-    white-space: normal;
-    overflow-wrap: anywhere;
-    text-wrap: pretty;
+  &
+    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']):is(
+      [data-col-kind='short'],
+      [data-col-kind='numeric']
+    ) {
+    white-space: nowrap;
   }
-  & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])[data-prose='wide'] {
-    min-width: var(--table-col-min, 18em);
-  }
-  /* 正文为短标签/数字但表头自身较长时，仅允许表头柔和换行并保持基本可读宽，不强行撑宽正文列也不压成单字竖柱。 */
+  /* Allow a long header over a compact short/numeric column to wrap softly instead of widening it. */
   & [data-streamdown='table-header-cell'][data-header-wrap] {
-    min-width: 10em;
     white-space: normal;
     overflow-wrap: break-word;
     text-wrap: pretty;
   }
   &
-    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])[data-prose]
-    :is([data-streamdown='inline-code'], [data-file-ref]) {
+    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])
+    [data-streamdown='inline-code'] {
+    max-width: 100%;
     white-space: normal;
     overflow-wrap: anywhere;
+    text-align: left;
+    vertical-align: baseline;
   }
   &
-    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])[data-prose]
+    :is(
+      [data-streamdown='table-header-cell'],
+      [data-streamdown='table-cell']
+    )[data-col-kind='short']
     [data-streamdown='inline-code'] {
-    display: inline-block;
+    white-space: nowrap;
+  }
+  & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']) .ks-ref-page {
     max-width: 100%;
-    line-height: 1.4;
-    text-align: left;
-    vertical-align: baseline;
+    vertical-align: text-bottom;
   }
   & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']) [data-file-ref] {
+    display: inline-flex;
+    align-items: center;
     max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
     text-align: left;
-    vertical-align: baseline;
+    vertical-align: text-bottom;
+  }
+  &
+    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])
+    [data-file-ref]
+    > [data-kettu-slot='link'] {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])[data-numeric] {
     padding-left: 16px;
@@ -1473,10 +1510,116 @@ span[data-slot='spinner'] {
   & [data-streamdown='table-body'] > [data-streamdown='table-row']:hover {
     background: var(--bg-hover);
   }
+  /* Sticky first column during horizontal overflow on wide tables; opaque surfaces prevent bleed. */
   &
-    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])
+    [data-table-scroll][data-sticky-first]
+    [data-streamdown='table']
+    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']):first-child {
+    position: sticky;
+    left: -1px;
+    z-index: 2;
+    padding-left: 1px;
+    background: var(--bg-app);
+  }
+  &
+    [data-table-scroll][data-sticky-first]
+    [data-streamdown='table-body']
+    > [data-streamdown='table-row']:hover
+    > [data-streamdown='table-cell']:first-child,
+  &
+    [data-table-scroll][data-sticky-first]
+    [data-table-row-group]:hover
+    > [data-subrow-main]
+    > [data-streamdown='table-cell']:first-child {
+    background: color-mix(in srgb, var(--bg-app) 96%, var(--fill-ink));
+  }
+  &
+    [data-table-scroll][data-sticky-first][data-scrolled-x]
+    [data-streamdown='table']
+    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']):first-child {
+    padding-right: 16px;
+    box-shadow:
+      -2px 0 0 var(--bg-app),
+      inset calc(var(--border-width) * -1) 0 0 var(--border-subtle),
+      8px 0 14px -8px color-mix(in srgb, var(--fill-ink) 18%, transparent);
+  }
+  /* Sub-row demotion: primary columns stay aligned while long notes span full width underneath. */
+  & [data-subrow-table] [data-table-row-group] {
+    transition: background-color var(--duration-fast);
+  }
+  & [data-subrow-table] [data-table-row-group]:hover {
+    background: var(--bg-hover);
+  }
+  & [data-subrow-table] [data-table-row-group] > tr {
+    border-bottom: 0;
+  }
+  & [data-subrow-table] [data-table-row-group] > tr:last-child {
+    border-bottom: calc(var(--border-width) * 0.5) solid var(--border-subtle);
+  }
+  & [data-subrow-table] [data-table-row-group]:last-child > tr:last-child {
+    border-bottom: 0;
+  }
+  & [data-subrow-table] [data-subrow-main] > [data-streamdown='table-cell'] {
+    padding-top: 10px;
+    padding-bottom: 4px;
+  }
+  & [data-subrow-table] [data-subrow-main] > [data-streamdown='table-cell']:first-child {
+    color: var(--foreground);
+    font-weight: var(--font-weight-medium);
+  }
+  & [data-subrow-table] [data-subrow-main]:last-child > [data-streamdown='table-cell'] {
+    padding-bottom: 10px;
+  }
+  & [data-subrow-cell] {
+    border: 0;
+    padding: 2px 0 11px;
+    text-align: left;
+    vertical-align: top;
+  }
+  & [data-subrow-stack] {
+    position: sticky;
+    left: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-width: var(--table-subrow-max, 100%);
+  }
+  & [data-subrow-note] {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    color: var(--text-secondary);
+    font-size: calc(var(--prose-size) - 2px);
+    line-height: calc(var(--prose-size) + 5px);
+  }
+  & [data-subrow-label] {
+    flex: none;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    color: var(--text-tertiary);
+    font-size: calc(var(--prose-size) - 3px);
+    font-weight: var(--font-weight-medium);
+    line-height: 18px;
+    white-space: nowrap;
+  }
+  & [data-subrow-text] {
+    min-width: 0;
+    color: var(--text-secondary);
+    overflow-wrap: break-word;
+    text-wrap: pretty;
+  }
+  & [data-subrow-text] :is([data-streamdown='inline-code'], [data-file-ref]) {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  &
+    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'], [data-subrow-text])
     [data-streamdown='inline-code'] {
     font-size: calc(var(--prose-size) - 3px + var(--code-size-offset));
+    line-height: 1.4;
     box-decoration-break: clone;
   }
   & [data-table-tools] {
@@ -2471,4 +2614,164 @@ body > div[id^='dkettu-mermaid-'] {
   background: none;
   color: inherit;
   padding: 0;
+}
+
+/* Expanded Markdown table dialog: wide flat view with sticky header, sticky first column,
+   row filter, and native dialog chrome (markdown-table.tsx). */
+.table-expand-dialog {
+  --prose-size: var(--thread-prose-size);
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  width: fit-content;
+  max-width: min(92vw, 1220px);
+  max-height: 86vh;
+  padding: 0;
+  overflow: hidden;
+}
+[data-table-modal-head] {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px 12px 20px;
+  border-bottom: var(--border-width) solid var(--border-subtle);
+}
+[data-table-modal-title] {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+[data-table-modal-dim] {
+  color: var(--text-tertiary);
+  font-size: var(--text-small);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+[data-table-modal-actions] {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  & .block-frame-action {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+  }
+}
+[data-table-modal-search] {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-right: 4px;
+  & svg {
+    position: absolute;
+    left: 8px;
+    width: 13px;
+    height: 13px;
+    color: var(--text-tertiary);
+    pointer-events: none;
+  }
+  & input {
+    width: 180px;
+    height: 28px;
+    padding: 0 10px 0 26px;
+    border: var(--border-width) solid var(--border-default);
+    border-radius: var(--radius-code);
+    background: var(--bg-app);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: var(--text-small);
+    outline: none;
+    transition:
+      border-color var(--duration-fast),
+      width var(--duration-fast);
+  }
+  & input::placeholder {
+    color: var(--text-placeholder);
+  }
+  & input:focus {
+    width: 220px;
+    border-color: var(--border-strong);
+  }
+}
+[data-table-modal-body] {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 20px 22px;
+  scrollbar-width: var(--scrollbar-width);
+  & > [data-streamdown='table'] {
+    margin-inline: auto;
+  }
+  & [data-streamdown='table-header'] > [data-streamdown='table-row'] {
+    border-bottom: 0;
+  }
+  & [data-streamdown='table-header-cell'] {
+    position: sticky;
+    top: 0;
+    z-index: 4;
+    padding-top: 13px;
+    padding-bottom: 10px;
+    background: var(--shell-card);
+    box-shadow: inset 0 calc(var(--border-width) * -1) 0 var(--border-default);
+  }
+  & [data-streamdown='table-cell'] {
+    padding-top: 10px;
+    padding-bottom: 10px;
+    font-size: calc(var(--prose-size) - 1px);
+    line-height: calc(var(--prose-size) + 7px);
+  }
+  &[data-sticky-first]
+    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']):first-child {
+    position: sticky;
+    left: -1px;
+    z-index: 2;
+    padding-left: 1px;
+    background: var(--shell-card);
+  }
+  &[data-sticky-first] [data-streamdown='table-header-cell']:first-child {
+    z-index: 6;
+  }
+  &[data-sticky-first]
+    [data-streamdown='table-body']
+    > [data-streamdown='table-row']:hover
+    > [data-streamdown='table-cell']:first-child {
+    background: color-mix(in srgb, var(--shell-card) 95%, var(--fill-ink));
+  }
+  &[data-sticky-first][data-scrolled-x]
+    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']):first-child {
+    padding-right: 16px;
+    box-shadow:
+      -2px 0 0 var(--shell-card),
+      inset calc(var(--border-width) * -1) 0 0 var(--border-subtle),
+      8px 0 14px -8px color-mix(in srgb, var(--fill-ink) 18%, transparent);
+  }
+  &[data-sticky-first][data-scrolled-x] [data-streamdown='table-header-cell']:first-child {
+    box-shadow:
+      -2px 0 0 var(--shell-card),
+      inset 0 calc(var(--border-width) * -1) 0 var(--border-default),
+      inset calc(var(--border-width) * -1) 0 0 var(--border-subtle),
+      8px 0 14px -8px color-mix(in srgb, var(--fill-ink) 18%, transparent);
+  }
+}
+[data-table-modal-empty] {
+  padding: 40px 16px;
+  color: var(--text-tertiary);
+  font-size: var(--text-ui);
+  text-align: center;
+}
+@media (max-width: 719px) {
+  .table-expand-dialog {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+  }
+  [data-table-modal-search] input,
+  [data-table-modal-search] input:focus {
+    width: 132px;
+  }
 }

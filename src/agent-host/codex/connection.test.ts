@@ -38,7 +38,7 @@ import {
   turn,
 } from '../testing/fake-app-server'
 import { SIDE_INSTRUCTIONS } from '../side-chat'
-import { CodexConnection, userInputs } from './connection'
+import { CodexConnection, parseCodexResumeProviderError, userInputs } from './connection'
 import type { Model } from './protocol'
 import {
   isSubagentNotification,
@@ -252,6 +252,7 @@ describe('the handshake', () => {
         env: { HOME: '/home', CODEX_MANAGED_BY_NPM: '1' },
       }),
     ])
+    expect(runs[0]!.cwd).not.toBe(os.homedir())
     expect(server.requests.some((r) => r.method.startsWith('account/logout'))).toBe(false)
   })
 })
@@ -1814,8 +1815,37 @@ describe('approvals', () => {
         ],
       })
     expect(await ask('ask-1').answer).toEqual({ answers: {} })
+    expect(t.entry('t:ask-1')).toMatchObject({ status: 'completed' })
     reply = 'cancelled'
     expect(await ask('ask-2').answer).toEqual({ answers: {} })
+    expect(t.entry('t:ask-2')).toMatchObject({ status: 'cancelled' })
+  })
+
+  it('settles requestUserInput tool status to cancelled when withdrawn by serverRequest/resolved', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    const t = threadTarget(
+      (request) =>
+        new Promise<PermissionAnswer>((_, reject) => {
+          const { signal } = t.requests.find((r) => r.request === request)!
+          signal.addEventListener('abort', () => reject(signal.reason as Error))
+        }),
+    )
+    connection.register('thread-1', t.target)
+    const { id } = server.request('item/tool/requestUserInput', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      itemId: 'ask-withdrawn',
+      questions: [{ ...question, options: [choice('A'), choice('B')] }],
+    })
+    await until(() => t.requests.length === 1)
+    expect(t.entry('t:ask-withdrawn')).toMatchObject({ status: 'pending' })
+    server.notify('serverRequest/resolved', { threadId: 'thread-1', requestId: id })
+    await until(() => {
+      const entry = t.entry('t:ask-withdrawn')
+      return entry?.kind === 'tool' && entry.status === 'cancelled'
+    })
+    expect(t.entry('t:ask-withdrawn')).toMatchObject({ status: 'cancelled' })
   })
 
   it('answers the first question alone to a client that sends an option id', async () => {
@@ -3936,6 +3966,66 @@ describe('limits and subagents', () => {
     ])
   })
 
+  it('drops reserved Codex root names in thread/list, thread/name/updated, and root subAgentActivity (#5710)', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/list', () => ({
+      data: [
+        {
+          ...threadResponse('root-named').thread,
+          name: 'root',
+          preview: 'Investigate flaky worker',
+        },
+        {
+          ...threadResponse('slash-root-only').thread,
+          name: '/root',
+          preview: '/root',
+        },
+      ],
+      nextCursor: null,
+    }))
+
+    const listed = await connection.listSessions('/project', null)
+    expect(listed.sessions.map((s) => ({ id: s.sessionId, title: s.title }))).toEqual([
+      { id: 'root-named', title: 'Investigate flaky worker' },
+      { id: 'slash-root-only', title: null },
+    ])
+
+    const parent = threadTarget()
+    connection.register('thread-1', parent.target)
+    await connection.newSession('/project')
+
+    server.notify('thread/name/updated', { threadId: 'thread-1', threadName: 'root' })
+    server.notify('thread/name/updated', { threadId: 'thread-1', threadName: '/root' })
+    server.notify('item/started', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      item: {
+        type: 'subAgentActivity',
+        id: 'sa-root-1',
+        kind: 'started',
+        agentThreadId: 'thread-1',
+        agentPath: '/root',
+      },
+    })
+    server.notify('item/started', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      item: {
+        type: 'subAgentActivity',
+        id: 'sa-child-1',
+        kind: 'started',
+        agentThreadId: 'child-1',
+        agentPath: '/root/worker',
+      },
+    })
+
+    await until(() => parent.effects.some((e) => e.kind === 'subagent'))
+    expect(parent.effects.filter((e) => e.kind === 'title')).toEqual([])
+    expect(parent.effects.filter((e) => e.kind === 'subagent')).toEqual([
+      { kind: 'subagent', sessionId: 'child-1', canCancel: true, title: 'worker' },
+    ])
+  })
+
   it('reuses thread/read metadata on legacy child replay and backfills titles when resuming a subagent directly', async () => {
     const { server, connection } = await connect()
     server.history.set('parent-legacy', [
@@ -4894,6 +4984,206 @@ describe('speed tiers (Fast and Ultrafast)', () => {
       config: expect.objectContaining({ service_tier: 'default' }),
     })
     expect(nativeOpened.sessionId).not.toBe('')
+  })
+
+  it('updates cached seen.settings.model on resumeSession when providerLaunch switches model (#5532)', async () => {
+    const { server, connection } = await connect()
+    const makeLaunch = (model: string) => ({
+      env: {},
+      codexThreadConfig: {
+        modelProvider: 'kettu_custom',
+        model,
+        config: {
+          model_provider: 'kettu_custom',
+          model,
+          service_tier: 'default',
+          model_providers: {
+            kettu_custom: {
+              name: 'Custom',
+              base_url: 'https://proxy.example.com/v1',
+              wire_api: 'responses',
+              requires_openai_auth: false,
+            },
+          },
+        },
+      },
+    })
+
+    const opened = await connection.newSession('/project', {
+      providerLaunch: makeLaunch('gpt-6.2-sol'),
+    })
+    const firstTurn = connection.prompt(opened.sessionId, [{ type: 'text', text: 'first' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject({
+      model: 'gpt-6.2-sol',
+      collaborationMode: expect.objectContaining({
+        settings: expect.objectContaining({ model: 'gpt-6.2-sol' }),
+      }),
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await firstTurn
+
+    // Close and resume the same thread with a different model under the same custom provider.
+    await connection.closeSession(opened.sessionId)
+    const resumed = await connection.resumeSession(opened.sessionId, '/project', {
+      providerLaunch: makeLaunch('gpt-6.3-astra'),
+    })
+    expect(resumed.config.find((o) => o.category === 'model')?.value).toBe('gpt-6.3-astra')
+
+    const secondTurn = connection.prompt(opened.sessionId, [{ type: 'text', text: 'second' }])
+    await until(() => server.sent('turn/start').length === 2)
+    expect(server.sent('turn/start')[1]).toMatchObject({
+      model: 'gpt-6.3-astra',
+      collaborationMode: expect.objectContaining({
+        settings: expect.objectContaining({ model: 'gpt-6.3-astra' }),
+      }),
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-2', 'completed'),
+    })
+    await secondTurn
+  })
+
+  it('allows hidden title sessions with providerLaunch without requiring codex login (#5545)', async () => {
+    const { server, connection } = await connect()
+    server.on('account/read', () => ({ account: null, requiresOpenaiAuth: true }))
+
+    await expect(connection.newSession('/tmp/titles', { hidden: 'titles' })).rejects.toMatchObject({
+      kind: 'auth_required',
+    })
+
+    const providerLaunch = {
+      env: {},
+      codexThreadConfig: {
+        modelProvider: 'kettu_custom',
+        model: 'custom-gpt-5-mini',
+        config: {
+          model_provider: 'kettu_custom',
+          model: 'custom-gpt-5-mini',
+          service_tier: 'default',
+          model_providers: {
+            kettu_custom: {
+              name: 'Custom',
+              base_url: 'https://proxy.example.com/v1',
+              wire_api: 'responses',
+              requires_openai_auth: false,
+            },
+          },
+        },
+      },
+    }
+
+    const opened = await connection.newSession('/tmp/titles', {
+      hidden: 'titles',
+      providerLaunch,
+    })
+    expect(opened.sessionId).not.toBe('')
+    expect(server.sent('thread/start').at(-1)).toMatchObject({
+      ephemeral: true,
+      modelProvider: 'kettu_custom',
+      model: 'custom-gpt-5-mini',
+    })
+  })
+
+  it('parses Codex missing and mismatched model_provider resume errors (#5518, #5523)', () => {
+    expect(
+      parseCodexResumeProviderError(
+        new Error(
+          'This chat uses model provider "kettu_844621257-qq-com", which is no longer configured. Restore this provider\'s configuration to continue',
+        ),
+      ),
+    ).toEqual({ kind: 'missing', modelProvider: 'kettu_844621257-qq-com' })
+
+    expect(
+      parseCodexResumeProviderError(
+        new Error(
+          'This chat uses model provider \u201ckettu_op844\u201d, which is no longer configured. Restore this provider\u2019s configuration to continue.',
+        ),
+      ),
+    ).toEqual({ kind: 'missing', modelProvider: 'kettu_op844' })
+
+    expect(
+      parseCodexResumeProviderError(
+        new Error(
+          "failed to load configuration: Cannot change this thread's model provider from `kettu_op844` to `kettu_844621257-qq-com` on resume.",
+        ),
+      ),
+    ).toEqual({
+      kind: 'mismatch',
+      from: 'kettu_op844',
+      to: 'kettu_844621257-qq-com',
+    })
+
+    expect(
+      parseCodexResumeProviderError(
+        new Error(
+          "Cannot change this thread's model provider from `openai` to `kettu_a` on resume.",
+        ),
+      ),
+    ).toEqual({ kind: 'mismatch', from: 'openai', to: 'kettu_a' })
+
+    expect(parseCodexResumeProviderError(new Error('network timeout'))).toBeNull()
+  })
+
+  it('reports modelProvider, supports explicit codexModelProvider/officialProviderIsolation, and reads cold thread provider (#5518, #5523)', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/start', (params) =>
+      threadResponse('thr-prov-1', {
+        modelProvider: (params.modelProvider as string | undefined) ?? 'kettu_op844',
+        model: (params.model as string | undefined) ?? 'gpt-5',
+      }),
+    )
+    server.on('thread/resume', (params) =>
+      threadResponse(params.threadId as string, {
+        modelProvider: (params.modelProvider as string | undefined) ?? 'openai',
+        model: (params.model as string | undefined) ?? 'gpt-5.4',
+      }),
+    )
+    server.on('thread/read', (params) => ({
+      thread: {
+        ...threadResponse(params.threadId as string).thread,
+        modelProvider: 'kettu_844621257-qq-com',
+        model: 'custom-gpt-5',
+      },
+    }))
+
+    // 1. newSession reports modelProvider even when inherited from config.toml.
+    const opened = await connection.newSession('/project')
+    expect(opened.modelProvider).toBe('kettu_op844')
+    expect(await connection.readSessionProvider(opened.sessionId)).toEqual({
+      modelProvider: 'kettu_op844',
+      model: 'gpt-5',
+    })
+
+    // 2. officialProviderIsolation explicitly pins modelProvider='openai' on thread/start.
+    const isolated = await connection.newSession('/project', { officialProviderIsolation: true })
+    expect(isolated.modelProvider).toBe('openai')
+    expect(server.sent('thread/start').at(-1)).toMatchObject({
+      modelProvider: 'openai',
+      config: expect.objectContaining({ model_provider: 'openai' }),
+    })
+
+    // 3. Cold thread readSessionProvider uses thread/read without includeTurns.
+    expect(await connection.readSessionProvider('cold-thread-9')).toEqual({
+      modelProvider: 'kettu_844621257-qq-com',
+      model: 'custom-gpt-5',
+    })
+    expect(server.sent('thread/read').at(-1)).toEqual({ threadId: 'cold-thread-9' })
+
+    // 4. codexModelProvider passes modelProvider and config.model_provider on thread/resume.
+    const resumed = await connection.resumeSession('cold-openai-1', '/project', {
+      codexModelProvider: 'openai',
+    })
+    expect(resumed.modelProvider).toBe('openai')
+    expect(server.sent('thread/resume').at(-1)).toMatchObject({
+      threadId: 'cold-openai-1',
+      modelProvider: 'openai',
+      config: expect.objectContaining({ model_provider: 'openai' }),
+    })
   })
 
   it('passes additionalDirectories to writableRoots and trust while keeping read-only and full-access intact', async () => {
@@ -6192,5 +6482,206 @@ describe('rewindSession', () => {
         occurrence: 1,
       }),
     ).rejects.toThrow('rollout storage corrupted')
+  })
+})
+
+describe('autonomous turns and dynamic MCP approvals', () => {
+  it('emits agentTurn lifecycle for autonomous /goal continuation turns and routes cancel/steer to them (#5472)', async () => {
+    const { server, connection } = await connect()
+    const opened = await connection.newSession('/project')
+    const t = threadTarget()
+    connection.register(opened.sessionId, t.target)
+    const agentTurns = () =>
+      t.effects.filter(
+        (effect): effect is Extract<MapperEffect, { kind: 'agentTurn' }> =>
+          effect.kind === 'agentTurn',
+      )
+
+    // Initial prompt turn B must NOT emit agentTurn.
+    const promptDone = connection.prompt(opened.sessionId, [{ type: 'text', text: 'start' }])
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('turn/started', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'inProgress'),
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    // Turn C starts autonomously immediately after B completes (even before promptDone is awaited).
+    server.notify('turn/started', {
+      threadId: opened.sessionId,
+      turn: turn('turn-c', 'inProgress'),
+    })
+    await promptDone
+
+    expect(agentTurns()).toEqual([{ kind: 'agentTurn', phase: 'started' }])
+
+    // Steering and cancellation while autonomous turn C is active target turn-c.
+    await expect(
+      connection.steer(opened.sessionId, [{ type: 'text', text: 'adjust' }]),
+    ).resolves.toBe('injected')
+    expect(server.sent('turn/steer')).toEqual([
+      expect.objectContaining({ threadId: opened.sessionId, expectedTurnId: 'turn-c' }),
+    ])
+
+    await connection.cancel(opened.sessionId)
+    expect(server.sent('turn/interrupt')).toEqual([
+      { threadId: opened.sessionId, turnId: 'turn-c' },
+    ])
+
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-c', 'interrupted'),
+    })
+    await until(() => agentTurns().length === 2)
+    expect(agentTurns()).toEqual([
+      { kind: 'agentTurn', phase: 'started' },
+      {
+        kind: 'agentTurn',
+        phase: 'ended',
+        result: { stopReason: 'cancelled', tokens: null, models: [], turnId: 'turn-c' },
+      },
+    ])
+
+    // A subsequent autonomous turn D after host is idle emits started -> ended once on completion.
+    server.notify('turn/started', {
+      threadId: opened.sessionId,
+      turn: turn('turn-d', 'inProgress'),
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-d', 'completed'),
+    })
+    await until(() => agentTurns().length === 4)
+    expect(agentTurns().slice(2)).toEqual([
+      { kind: 'agentTurn', phase: 'started' },
+      {
+        kind: 'agentTurn',
+        phase: 'ended',
+        result: { stopReason: 'end_turn', tokens: null, models: [], turnId: 'turn-d' },
+      },
+    ])
+
+    // Failed autonomous turn emits failed.
+    server.notify('turn/started', {
+      threadId: opened.sessionId,
+      turn: turn('turn-e', 'inProgress'),
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: {
+        ...turn('turn-e', 'failed'),
+        error: { message: 'boom', codexErrorInfo: null, additionalDetails: null },
+      },
+    })
+    await until(() => agentTurns().length === 6)
+    expect(agentTurns().at(-1)).toMatchObject({ kind: 'agentTurn', phase: 'failed' })
+
+    // Connection close fails an active autonomous turn cleanly.
+    server.notify('turn/started', {
+      threadId: opened.sessionId,
+      turn: turn('turn-f', 'inProgress'),
+    })
+    await until(() => agentTurns().length === 7)
+    connection.close()
+    await connection.closed
+    await until(() => agentTurns().length === 8)
+    expect(agentTurns().at(-1)).toMatchObject({ kind: 'agentTurn', phase: 'failed' })
+  })
+
+  it('does not emit agentTurn for subagent threads or hidden threads (#5472)', async () => {
+    const { server, connection } = await connect()
+    const opened = await connection.newSession('/project')
+    const t = threadTarget()
+    connection.register(opened.sessionId, t.target)
+
+    server.notify('thread/started', {
+      thread: {
+        ...threadResponse('child-1').thread,
+        parentThreadId: opened.sessionId,
+        source: { subAgent: { thread_spawn: { parent_thread_id: opened.sessionId, depth: 1 } } },
+      },
+    })
+    server.notify('turn/started', { threadId: 'child-1', turn: turn('child-turn-1', 'inProgress') })
+    server.notify('turn/completed', {
+      threadId: 'child-1',
+      turn: turn('child-turn-1', 'completed'),
+    })
+
+    expect(t.effects.filter((effect) => effect.kind === 'agentTurn')).toEqual([])
+  })
+
+  it('omits allow_always for dynamically thread-injected MCP servers while keeping it for configured servers (#5551)', async () => {
+    const { server, connection } = await connect()
+    server.on('config/read', () => ({
+      config: { mcp_servers: { linear: { url: 'https://mcp.linear.app' } } },
+      layers: [
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: { mcp_servers: { linear: { url: 'https://mcp.linear.app' } } },
+        },
+      ],
+    }))
+    const opened = await connection.newSession('/project', {
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'kettu',
+          url: 'http://127.0.0.1:4321/mcp',
+          headers: [],
+        },
+        {
+          type: 'http',
+          name: 'linear',
+          url: 'http://127.0.0.1:4321/linear',
+          headers: [],
+        },
+      ],
+    })
+    const t = threadTarget(() => ({ optionId: 'allow_session' }))
+    connection.register(opened.sessionId, t.target)
+
+    const approvalFor = (serverName: string) => ({
+      threadId: opened.sessionId,
+      turnId: 'turn-1',
+      serverName,
+      mode: 'form',
+      message: `Allow ${serverName}?`,
+      requestedSchema: { type: 'object', properties: {} },
+      _meta: {
+        codex_approval_kind: 'mcp_tool_call',
+        persist: ['session', 'always'],
+        tool_name: 'terminal_run',
+      },
+    })
+
+    // Dynamically injected `kettu` must NOT offer `allow_always`.
+    await server.request('mcpServer/elicitation/request', approvalFor('kettu')).answer
+    expect(t.requests[0]!.request.options.map((o) => o.id)).toEqual([
+      'allow_once',
+      'allow_session',
+      'decline',
+      'dismiss',
+    ])
+
+    // Dynamically renamed colliding server `linear-kettu` must NOT offer `allow_always`.
+    await server.request('mcpServer/elicitation/request', approvalFor('linear-kettu')).answer
+    expect(t.requests[1]!.request.options.map((o) => o.id)).toEqual([
+      'allow_once',
+      'allow_session',
+      'decline',
+      'dismiss',
+    ])
+
+    // Server configured in `config.toml` (`linear`) retains `allow_always`.
+    await server.request('mcpServer/elicitation/request', approvalFor('linear')).answer
+    expect(t.requests[2]!.request.options.map((o) => o.id)).toEqual([
+      'allow_once',
+      'allow_session',
+      'allow_always',
+      'decline',
+      'dismiss',
+    ])
   })
 })

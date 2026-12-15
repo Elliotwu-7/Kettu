@@ -44,7 +44,8 @@ import type {
   Schedule,
   TimeLimitMinutes,
 } from '@shared/routines'
-import type { SettingsFile } from '@shared/settings'
+import type { HostRelayRoute } from '@shared/remote/hosts'
+import type { OwnRelayConfig, RelayRoutingMode, SettingsFile } from '@shared/settings'
 import type {
   ManagedSshServer,
   SshCredentialSecret,
@@ -107,6 +108,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'general.sessionTitles',
   'general.promptSuggestions',
   'general.continueAfterLimit',
+  'general.autoResumeAfterUpdate',
   'general.autoSwitchAccountOnLimit',
   'general.autoArchiveFinishedSessions',
   'general.autoArchiveFinishedBotWork',
@@ -121,6 +123,8 @@ export const PORTABLE_SETTINGS_KEYS = [
   'appearance.appIcon',
   // Note: appearance.trayIconStyle and appearance.trayIconColor stay local-only so a Windows
   // colored tray choice does not overwrite a macOS monochrome template preference across machines.
+  'appearance.effortStyle',
+  'appearance.effortGlow',
   'appearance.textSize',
   'appearance.codeSize',
   'appearance.conversationWidth',
@@ -132,6 +136,8 @@ export const PORTABLE_SETTINGS_KEYS = [
   'appearance.sidebarHover',
   'appearance.sidebarAutoFollow',
   'appearance.closeSidePanelWithLastTab',
+  'appearance.sidebarPins',
+  'appearance.thisComputerName',
   'appearance.sidebarOrder',
   'appearance.sidebarHidden',
   'appearance.trayWidgets',
@@ -155,6 +161,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'notifications.turnEnded',
   'notifications.error',
   'notifications.routines',
+  'notifications.botWork',
   'notifications.updates',
   'notifications.planLimits',
   'notifications.sound',
@@ -556,6 +563,8 @@ export const CLIENT_PREFS_KEYS = [
   'appearance.theme',
   'appearance.colorTheme',
   'appearance.themeMix',
+  'appearance.effortStyle',
+  'appearance.effortGlow',
   'appearance.textSize',
   'appearance.codeSize',
   'appearance.conversationWidth',
@@ -576,7 +585,7 @@ export type PortableSecretItem =
   | { kind: 'bot_webhook_secret'; entryId: string; secret: string }
   | { kind: 'bot_channel_secret'; connectionId: string; values: Record<string, string> }
   | { kind: 'ssh_secret'; credentialId: string; secret: SshCredentialSecret }
-  | { kind: 'own_relay_key'; accessKey: string }
+  | { kind: 'own_relay_key'; relayId?: string; accessKey: string }
   | { kind: 'cloudflare_token'; apiToken: string }
 
 export type PortableHostsNetworkItem =
@@ -587,6 +596,12 @@ export type PortableHostsNetworkItem =
       ownRelayEnabled?: boolean
       ownRelayUrl?: string | null
       ownRelayPin?: string | null
+      ownRelays?: OwnRelayConfig[]
+      relayMode?: RelayRoutingMode
+      officialRelay?: boolean
+      communityRelay?: boolean
+      relayOrder?: string[]
+      webhookRelayId?: string | null
       allowUserForwards?: boolean
       allowLanForwards?: boolean
       inboxRequireConfirm?: boolean
@@ -596,7 +611,7 @@ export type PortableHostsNetworkItem =
       kind: 'host_alias'
       hostId: string
       displayName?: string | null
-      relayRoute?: 'auto' | 'official' | 'own'
+      relayRoute?: HostRelayRoute
     }
 
 export type PortableTasksBoardItem = HostSyncProjectMetaItem
@@ -616,7 +631,10 @@ export interface LocalSecretsVaultInput {
   botWebhookSecrets?: Record<string, string>
   botChannelSecrets?: Record<string, Record<string, string>>
   sshSecrets?: Record<string, SshCredentialSecret>
+  /** Legacy single self-hosted relay key (kept for older sync adapters). */
   ownRelayKey?: string | null
+  /** Per-ID self-hosted relay access keys synced as `service:own-relay-key:<id>`. */
+  ownRelayKeys?: Record<string, string>
   cloudflareToken?: string | null
 }
 
@@ -628,6 +646,12 @@ export interface LocalHostsNetworkInput {
     ownRelayEnabled?: boolean
     ownRelayUrl?: string | null
     ownRelayPin?: string | null
+    ownRelays?: OwnRelayConfig[]
+    relayMode?: RelayRoutingMode
+    officialRelay?: boolean
+    communityRelay?: boolean
+    relayOrder?: string[]
+    webhookRelayId?: string | null
     allowUserForwards?: boolean
     allowLanForwards?: boolean
     inboxRequireConfirm?: boolean
@@ -636,7 +660,7 @@ export interface LocalHostsNetworkInput {
   hostAliases?: Array<{
     hostId: string
     displayName?: string | null
-    relayRoute?: 'auto' | 'official' | 'own'
+    relayRoute?: HostRelayRoute
   }>
 }
 
@@ -1891,7 +1915,17 @@ export function exportPortableWorkspace(
         }
       }
     }
-    if (vault.ownRelayKey) {
+    if (vault.ownRelayKeys) {
+      for (const [relayId, accessKey] of Object.entries(vault.ownRelayKeys)) {
+        if (relayId && accessKey) {
+          secrets[`service:own-relay-key:${relayId}`] = {
+            kind: 'own_relay_key',
+            relayId,
+            accessKey,
+          }
+        }
+      }
+    } else if (vault.ownRelayKey) {
       secrets['service:own-relay-key'] = { kind: 'own_relay_key', accessKey: vault.ownRelayKey }
     }
     if (vault.cloudflareToken) {

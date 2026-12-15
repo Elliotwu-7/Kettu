@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  agentProvidersFile,
   agentsFile,
   agentUpdatesFile,
   corruptName,
@@ -2054,7 +2055,7 @@ describe('the host files', () => {
       version: 1,
       agents: { 'claude-code': { account: { ...account, tier: '5x' }, limits: [] } },
     })
-    // When a subscription sign-in ends is kept as a time, and dropped as anything else.
+    // Legacy signInEnds fields from older state files are dropped on read.
     const ends = Date.parse('2026-12-02T13:46:01.033Z')
     expect(
       parseAgentsFile({
@@ -2066,7 +2067,7 @@ describe('the host files', () => {
     ).toEqual({
       version: 1,
       agents: {
-        'claude-code': { account: { ...account, signInEnds: ends }, limits: [] },
+        'claude-code': { account, limits: [] },
         codex: { account, limits: [] },
       },
     })
@@ -2398,6 +2399,93 @@ describe('the host files', () => {
       expect(raw.projects[0]?.worktree).toBeUndefined()
     } finally {
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists officialDisabled in agent-providers.json only when true and keeps older configs compatible', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-agent-providers-storage-'))
+    const log = () => {}
+    try {
+      const store = agentProvidersFile(dir, log)
+      store.save({
+        version: 1,
+        legacyMigrated: true,
+        agents: {
+          'claude-code': {
+            bindings: [{ providerId: 'deepseek', mainModel: 'deepseek-chat' }],
+            defaultSelection: {
+              kind: 'provider',
+              providerId: 'deepseek',
+              model: 'deepseek-chat',
+            },
+            officialDisabled: true,
+          },
+          codex: {
+            bindings: [],
+            officialDisabled: false,
+          },
+        },
+      })
+      await store.flush()
+
+      const reloaded = await agentProvidersFile(dir, log).load()
+      expect(reloaded.agents['claude-code']).toEqual({
+        bindings: [{ providerId: 'deepseek', mainModel: 'deepseek-chat' }],
+        defaultSelection: {
+          kind: 'provider',
+          providerId: 'deepseek',
+          model: 'deepseek-chat',
+        },
+        officialDisabled: true,
+      })
+      expect(reloaded.agents.codex).toEqual({ bindings: [] })
+      expect('officialDisabled' in (reloaded.agents.codex ?? {})).toBe(false)
+
+      // Older files without officialDisabled parse cleanly without setting the field.
+      const legacyPath = path.join(dir, 'state', 'agent-providers.json')
+      await writeFile(
+        legacyPath,
+        JSON.stringify({
+          version: 1,
+          legacyMigrated: true,
+          agents: {
+            gemini: { bindings: [{ providerId: 'my-gemini' }] },
+          },
+        }),
+        'utf8',
+      )
+      const legacyLoaded = await agentProvidersFile(dir, log).load()
+      expect(legacyLoaded.agents.gemini).toEqual({ bindings: [{ providerId: 'my-gemini' }] })
+      expect(legacyLoaded.agents.gemini?.officialDisabled).toBeUndefined()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps parsing persisted sessions that reference retired agoragentic (#6055)', () => {
+    const parsed = parseSessionsFile({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-retired-1',
+          agentId: 'agoragentic',
+          acpSessionId: 'acp-1',
+          projectPath: '/tmp/project',
+          title: 'Legacy session',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+        },
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed !== 'string') {
+      expect(parsed.sessions).toHaveLength(1)
+      expect(parsed.sessions[0]?.agentId).toBe('agoragentic')
     }
   })
 })

@@ -131,7 +131,8 @@ describe("send_message to a Bot's job", () => {
     ]
     const send = vi.fn<SessionToolsDeps['send']>(async () => ({ delivered: 'sent' }))
     const handoffFollowUp = vi.fn<NonNullable<SessionToolsDeps['handoffFollowUp']>>(
-      async (_caller, target) => (target === 'job-1' ? true : null),
+      async (_caller, target, _text, urgent) =>
+        target === 'job-1' ? { delivered: urgent ? 'interrupted' : 'sent' } : null,
     )
     const t = new SessionTools({
       info: (id: string) => sessions.find((item) => item.id === id) ?? null,
@@ -142,8 +143,32 @@ describe("send_message to a Bot's job", () => {
 
     const followed = await t.call(caller, 'send_message', { id: 'job-1', text: 'Also check v2' })
     expect(followed.isError).toBeUndefined()
-    expect(handoffFollowUp).toHaveBeenCalledWith('starter', 'job-1', 'Also check v2')
+    expect(handoffFollowUp).toHaveBeenCalledWith('starter', 'job-1', 'Also check v2', false)
+    expect(followed.structuredContent).toEqual({ id: 'job-1', delivered: 'sent' })
     expect(send).not.toHaveBeenCalled()
+
+    const urgentFollow = await t.call(caller, 'send_message', {
+      id: 'job-1',
+      text: 'Stop and wrap up',
+      now: true,
+    })
+    expect(urgentFollow.isError).toBeUndefined()
+    expect(handoffFollowUp).toHaveBeenLastCalledWith('starter', 'job-1', 'Stop and wrap up', true)
+    expect(urgentFollow.structuredContent).toEqual({ id: 'job-1', delivered: 'interrupted' })
+
+    handoffFollowUp.mockResolvedValueOnce({ delivered: 'queued', reason: 'its turn was ending' })
+    const queuedFollow = await t.call(caller, 'send_message', {
+      id: 'job-1',
+      text: 'Urgent note',
+      now: true,
+    })
+    expect(queuedFollow.isError).toBeUndefined()
+    expect(queuedFollow.structuredContent).toEqual({
+      id: 'job-1',
+      delivered: 'queued',
+      reason: 'its turn was ending',
+    })
+    expect(text(queuedFollow)).toContain('its turn was ending')
 
     // Not a job this session handed over: the ordinary path.
     await t.call(caller, 'send_message', { id: 'job-2', text: 'Hello' })
@@ -162,7 +187,7 @@ describe("send_message to a Bot's job", () => {
       },
     )
     const handoffFollowUp = vi.fn<NonNullable<SessionToolsDeps['handoffFollowUp']>>(
-      async (_caller, target) => (target === 'job-handoff' ? true : null),
+      async (_caller, target) => (target === 'job-handoff' ? { delivered: 'sent' } : null),
     )
     const send = vi.fn<SessionToolsDeps['send']>(async (sessionId) => {
       order.push(`send:${sessionId}`)
@@ -312,6 +337,129 @@ describe("send_message to a Bot's job", () => {
     expect(remoteFail.isError).toBe(true)
     expect(order).toEqual(['rearm:devbox:remote-own', 'rollback'])
   })
+
+  it('suppresses generic inter-session reports on send_message when BotManager already reports work completion (#5479)', async () => {
+    const send = vi.fn<SessionToolsDeps['send']>(async () => ({ delivered: 'sent' }))
+    const sendFromBot = vi.fn<NonNullable<SessionToolsDeps['sendFromBot']>>(async () => ({
+      delivered: 'sent',
+    }))
+    const sendRemoteFromTool = vi.fn(async () => ({ delivered: 'sent' as const }))
+    const rearmBotWork = vi.fn<NonNullable<SessionToolsDeps['rearmBotWork']>>(async () => ({
+      rollback: async () => {},
+    }))
+    const botReportsWorkTo = vi.fn<NonNullable<SessionToolsDeps['botReportsWorkTo']>>(
+      (hostId, sessionId, callerId) =>
+        callerId === 'bot-main' &&
+        ((hostId === null && (sessionId === 'job-priv' || sessionId === 'job-collab')) ||
+          (hostId === 'devbox' && sessionId === 'remote-own')),
+    )
+
+    const sessions: ToolSession[] = [
+      { ...session('bot-main', null), origin: 'bot_main', botId: 'bot-a' },
+      { ...session('bot-side', null), origin: 'bot_main', botId: 'bot-a' },
+      { ...session('job-priv', null), origin: 'bot_work', botId: 'bot-a' },
+      {
+        ...session('job-collab', null),
+        origin: 'bot_work',
+        botId: 'bot-a',
+        botVisibility: 'project',
+        projectPath: '/granted',
+      },
+    ]
+    const remoteHost: HostBridgeTarget = {
+      hostId: 'devbox',
+      name: 'DevBox',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/granted', name: 'granted' }],
+      agents: [],
+      load: { cpuPct: 10, memPct: 20, workingSessions: 0 },
+    }
+    const inspectRemoteSession = vi.fn(async (_hostId: string, sessionId: string) => ({
+      summary: {
+        id: sessionId,
+        title: sessionId,
+        agentId: 'codex' as const,
+        status: 'ready' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 0,
+        updatedAt: 0,
+        parentId: null,
+        origin: 'bot_work' as ToolSessionOrigin,
+        routine: null,
+        bot: { botId: 'bot-a', role: 'work' as const, requestId: 'req-r1', homeHostId: null },
+        description: null,
+        missing: false,
+        projectPath: '/granted',
+        archivedAt: null,
+        worktree: null,
+      },
+      mode: null,
+      choices: { model: null, effort: null },
+    }))
+
+    const t = new SessionTools({
+      info: (sid: string) => sessions.find((item) => item.id === sid) ?? null,
+      name: (sid: string) => sid,
+      send,
+      sendFromBot,
+      rearmBotWork,
+      botReportsWorkTo,
+      starterRank: () => null,
+      botIdOfSession: (sid: string) => sessions.find((item) => item.id === sid)?.botId ?? null,
+      botUserSessionLevel: (_caller: string, target: { projectPath: string }) =>
+        target.projectPath === '/granted' ? 'commands' : null,
+      botSender: () => ({ name: 'Dev Bot' }),
+      dispatcher: {
+        resolveHost: async (ref: string) => (ref === 'devbox' ? remoteHost : null),
+        inspectRemoteSession,
+        isRemoteStartedBy: () => false,
+        sendRemoteFromTool,
+      } as unknown as SessionDispatcher,
+    } as unknown as SessionToolsDeps)
+
+    const botMain: Caller = { sessionId: 'bot-main', project: '/repo' }
+    const botSide: Caller = { sessionId: 'bot-side', project: '/repo' }
+
+    // 1. Local private bot_work owned by bot-main suppresses generic report.
+    await t.call(botMain, 'send_message', { id: 'job-priv', text: 'Continue privately' })
+    expect(send).toHaveBeenLastCalledWith(
+      'job-priv',
+      'Continue privately',
+      expect.objectContaining({ sessionId: 'bot-main', report: false }),
+      false,
+    )
+
+    // 2. Local collaborative project-visible bot_work owned by bot-main suppresses generic report.
+    await t.call(botMain, 'send_message', { id: 'job-collab', text: 'Continue collaboratively' })
+    expect(sendFromBot).toHaveBeenLastCalledWith(
+      'job-collab',
+      'Continue collaboratively',
+      expect.objectContaining({ sessionId: 'bot-main', report: false }),
+    )
+
+    // 3. Remote bot_work reported back to bot-main suppresses cross-host report.
+    await t.call(botMain, 'send_message', {
+      host: 'devbox',
+      id: 'remote-own',
+      text: 'Continue remotely',
+    })
+    expect(sendRemoteFromTool).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        originSessionId: 'bot-main',
+        targetSessionId: 'remote-own',
+        report: false,
+      }),
+    )
+
+    // 4. Another chat not targeted by BotManager still keeps generic reporting enabled.
+    await t.call(botSide, 'send_message', { id: 'job-priv', text: 'Side follow-up' })
+    const sideFrom = send.mock.calls.at(-1)?.[2]
+    expect(sideFrom?.sessionId).toBe('bot-side')
+    expect(sideFrom?.report).toBeUndefined()
+  })
 })
 
 function work(sessionId: string, running: Partial<RunningWork> = {}): RunningWork {
@@ -419,34 +567,6 @@ describe('archive_session', () => {
     expect(archiveNow).toHaveBeenCalledWith('started', 'Claude Code')
   })
 
-  it('refuses to auto-archive any session currently open in view (#4923)', async () => {
-    const sessions: ToolSession[] = [
-      { ...session('starter', null), status: 'running' },
-      { ...session('started', 'starter'), status: 'ready' },
-    ]
-    const archiveAfterTurn = vi.fn<SessionToolsDeps['archiveAfterTurn']>()
-    const archiveNow = vi.fn<SessionToolsDeps['archiveNow']>(async () => {})
-    const t = new SessionTools({
-      info: (id: string) => sessions.find((item) => item.id === id) ?? null,
-      agentName: () => 'Claude Code',
-      work: () => [],
-      archiveAfterTurn,
-      archiveNow,
-      isShowing: () => true,
-      autoArchiveSettings: () => ({ finishedSessions: true, finishedBotWork: true }),
-    } as unknown as SessionToolsDeps)
-
-    const selfBlocked = await t.call(caller, 'archive_session', {})
-    expect(selfBlocked.isError).toBe(true)
-    expect(text(selfBlocked)).toContain('open in view')
-    expect(archiveAfterTurn).not.toHaveBeenCalled()
-
-    const childBlocked = await t.call(caller, 'archive_session', { id: 'started' })
-    expect(childBlocked.isError).toBe(true)
-    expect(text(childBlocked)).toContain('open in view')
-    expect(archiveNow).not.toHaveBeenCalled()
-  })
-
   it('respects Settings > Conversation toggles for top-level user and bot_work auto-archiving (#4923)', async () => {
     const sessions: ToolSession[] = [
       { ...session('starter', null), status: 'running', origin: 'user' },
@@ -468,18 +588,23 @@ describe('archive_session', () => {
       work: () => [],
       archiveAfterTurn,
       archiveNow,
-      isShowing: () => false,
       autoArchiveSettings: () => ({ finishedSessions, finishedBotWork }),
     } as unknown as SessionToolsDeps)
 
     // Both off: blocks top-level user self-archive and bot_work, allows delegated child
     const selfBlocked = await t.call(caller, 'archive_session', {})
     expect(selfBlocked.isError).toBe(true)
-    expect(text(selfBlocked)).toContain('Settings > Conversation')
+    expect(text(selfBlocked)).toContain(
+      'Settings > Agents > Sessions agents start > Allow agents to archive sessions',
+    )
+    expect(text(selfBlocked)).toContain('conversation.auto-archive-finished-sessions')
 
     const botBlocked = await t.call(caller, 'archive_session', { id: 'bot-work-1' })
     expect(botBlocked.isError).toBe(true)
-    expect(text(botBlocked)).toContain('Bot work')
+    expect(text(botBlocked)).toContain(
+      'Settings > Bots > Work sessions > Auto-archive finished Bot work sessions',
+    )
+    expect(text(botBlocked)).toContain('conversation.auto-archive-finished-bot-work')
 
     const childAllowed = await t.call(caller, 'archive_session', { id: 'started' })
     expect(childAllowed.isError).toBeUndefined()
@@ -494,7 +619,7 @@ describe('archive_session', () => {
     const stillBlocked = await t.call(caller, 'archive_session', {})
     expect(stillBlocked.isError).toBe(true)
 
-    // Turn on finishedSessions -> top-level user self-archive succeeds when not in view
+    // Turn on finishedSessions -> top-level user self-archive succeeds
     finishedSessions = true
     const selfAllowed = await t.call(caller, 'archive_session', {})
     expect(selfAllowed.isError).toBeUndefined()
@@ -3517,6 +3642,24 @@ describe('SESSION_TOOLS outputSchema validation', () => {
     expect(botRemoteSent.isError).toBeUndefined()
     expectValidOutput('send_message', botRemoteSent)
 
+    const handoffSessions: ToolSession[] = [
+      session('starter', null),
+      { ...session('job-1', null), origin: 'bot_work' },
+    ]
+    const handoffTools = new SessionTools({
+      info: (id: string) => handoffSessions.find((s) => s.id === id) ?? null,
+      name: () => 'Starter',
+      send: async () => ({ delivered: 'sent' }),
+      handoffFollowUp: async () => ({ delivered: 'queued', reason: 'its turn was ending' }),
+    } as unknown as SessionToolsDeps)
+    const handoffOut = await handoffTools.call(caller, 'send_message', {
+      id: 'job-1',
+      text: 'stop now',
+      now: true,
+    })
+    expect(handoffOut.isError).toBeUndefined()
+    expectValidOutput('send_message', handoffOut)
+
     const selfErr = await t.call(caller, 'send_message', { id: 'starter', text: 'loop' })
     expect(selfErr.isError).toBe(true)
     expectValidOutput('send_message', selfErr)
@@ -3730,6 +3873,10 @@ describe('SESSION_TOOLS outputSchema validation', () => {
     expectValidOutput('archive_session', await t.call(caller, 'archive_session', {}))
     expectValidOutput('archive_session', await t.call(caller, 'archive_session', { id: 'child-1' }))
     expectValidOutput(
+      'archive_completed_subsessions',
+      await t.call(caller, 'archive_completed_subsessions', {}),
+    )
+    expectValidOutput(
       'unarchive_session',
       await t.call(caller, 'unarchive_session', { id: 'child-archived' }),
     )
@@ -3751,6 +3898,13 @@ describe('SESSION_TOOLS outputSchema validation', () => {
       await t.call(caller, 'mark_session_read', { id: 'missing-session' }),
     )
     expectValidOutput('start_session', await t.call(caller, 'start_session', { prompt: 'work' }))
+    expectValidOutput(
+      'start_session',
+      await t.call(caller, 'start_session', {
+        prompt: 'work',
+        replaces: ['child-1', 'missing-session'],
+      }),
+    )
     expectValidOutput(
       'read_session_history',
       await t.call(caller, 'read_session_history', { id: 'child-1' }),
@@ -6509,5 +6663,714 @@ describe('Modules 1 & 2: Bot work visibility, unified authorized Project session
     })
     expect(extToggle.isError).toBe(true)
     expect(extToggle.structuredContent).toMatchObject({ code: 'not_allowed' })
+  })
+
+  it('preserves cached paired hosts in SessionDispatcher on bridge timeout and falls back to Bot targets on cold miss (#5862)', async () => {
+    let bridgeMode: 'ok' | 'timeout' | 'offline_empty_projects' | 'empty' = 'ok'
+    const remoteHost: HostBridgeTarget = {
+      hostId: 'host-linux',
+      name: 'Office Linux',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/srv/api', name: 'api' }],
+      agents: [
+        {
+          id: 'claude-code',
+          name: 'Claude Code',
+          harnessId: 'claude-code',
+          harnessName: 'Claude Code',
+          ready: true,
+          status: 'ready',
+          mcp: true,
+        },
+      ],
+      load: { cpuPct: null, memPct: null, workingSessions: 2 },
+    }
+    const dispatcher = new SessionDispatcher({
+      userDataPath: '/tmp/kettu-dispatcher-5862',
+      platform: 'darwin',
+      hostId: () => 'host-local',
+      hostName: () => 'MacBook',
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 0 }],
+      agents: () => [],
+      localWorkingSessions: () => 0,
+      bridge: async (call) => {
+        if (call.kind === 'list_targets') {
+          if (bridgeMode === 'timeout') {
+            return {
+              ok: false,
+              code: 'offline',
+              message: 'Remote host bridge timed out after 10000 ms (list_targets).',
+            }
+          }
+          if (bridgeMode === 'offline_empty_projects') {
+            return {
+              ok: true,
+              data: [{ ...remoteHost, online: false, projects: [], agents: [], load: null }],
+            }
+          }
+          if (bridgeMode === 'empty') {
+            return { ok: true, data: [] }
+          }
+          return { ok: true, data: [remoteHost] }
+        }
+        return { ok: false, code: 'offline', message: 'offline' }
+      },
+      sessionTitle: () => 'Session',
+      recordDelegation: async () => ({ entryId: 'e1' }),
+      deliverRemoteReport: async () => {},
+      createLocalSession: async () => {
+        throw new Error('unexpected local session')
+      },
+      log: () => {},
+    })
+
+    // 1. Warm SessionDispatcher cache with paired remote host.
+    const initial = await dispatcher.listTargets()
+    expect(initial.find((t) => t.hostId === 'host-linux')).toMatchObject({
+      hostId: 'host-linux',
+      name: 'Office Linux',
+      online: true,
+      projects: [{ path: '/srv/api', name: 'api' }],
+    })
+
+    // 2. Bridge timeout preserves cached paired hosts marked offline with preserved projects.
+    bridgeMode = 'timeout'
+    const degraded = await dispatcher.listTargets()
+    expect(degraded.find((t) => t.hostId === 'host-linux')).toMatchObject({
+      hostId: 'host-linux',
+      name: 'Office Linux',
+      online: false,
+      projects: [{ path: '/srv/api', name: 'api' }],
+      load: null,
+    })
+
+    // resolveHost still identifies the paired host by name instead of throwing Unknown host.
+    const resolvedByName = await dispatcher.resolveHost('Office Linux')
+    expect(resolvedByName).toMatchObject({
+      hostId: 'host-linux',
+      name: 'Office Linux',
+      online: false,
+      projects: [{ path: '/srv/api', name: 'api' }],
+    })
+
+    // 3. A live discovery response marking the host offline with empty projects preserves known projects.
+    bridgeMode = 'offline_empty_projects'
+    const offlineLive = await dispatcher.listTargets()
+    expect(offlineLive.find((t) => t.hostId === 'host-linux')).toMatchObject({
+      hostId: 'host-linux',
+      online: false,
+      projects: [{ path: '/srv/api', name: 'api' }],
+    })
+
+    // 4. A genuine empty discovery response clears unpaired hosts.
+    bridgeMode = 'empty'
+    expect(await dispatcher.listTargets()).toHaveLength(1)
+
+    // 5. Cold SessionDispatcher bridge timeout for a Bot caller falls back to Bot targets instead
+    //    of misreporting a paired host as Unknown host.
+    const coldDispatcher = new SessionDispatcher({
+      userDataPath: '/tmp/kettu-dispatcher-5862-cold',
+      platform: 'darwin',
+      hostId: () => 'host-local',
+      hostName: () => 'MacBook',
+      projects: () => [],
+      agents: () => [],
+      localWorkingSessions: () => 0,
+      bridge: async () => ({
+        ok: false,
+        code: 'offline',
+        message: 'Remote host bridge timed out after 10000 ms (list_targets).',
+      }),
+      sessionTitle: () => 'Session',
+      recordDelegation: async () => ({ entryId: 'e1' }),
+      deliverRemoteReport: async () => {},
+      createLocalSession: async () => {
+        throw new Error('unexpected local session')
+      },
+      log: () => {},
+    })
+    const botDispatch = vi.fn(async () => ({
+      requestId: 'req-1',
+      sessionId: null,
+      status: 'waiting_host' as const,
+      targetHostName: 'Office Linux',
+      projectName: 'api',
+      branch: null,
+      error: null,
+    }))
+    const botTargets: BotHostTarget[] = [
+      {
+        hostId: null,
+        name: 'MacBook',
+        platform: 'darwin',
+        online: true,
+        self: true,
+        projects: [],
+        agents: [],
+        load: { cpuPct: null, memPct: null, workingSessions: 0 },
+      },
+      {
+        hostId: 'host-linux',
+        name: 'Office Linux',
+        platform: 'linux',
+        online: false,
+        self: false,
+        projects: [{ path: '/srv/api', name: 'api' }],
+        agents: [{ id: 'claude-code', name: 'Claude Code', ready: true, mcp: true }],
+        load: null,
+      },
+    ]
+    const botMain: ToolSession = {
+      ...session('bot-main-5862', null),
+      origin: 'bot_main',
+      botId: 'bot-1',
+    }
+    const tools = new SessionTools({
+      list: () => [botMain],
+      listAll: () => [botMain],
+      info: (id: string) => (id === botMain.id ? botMain : null),
+      agents: () => [],
+      agentOptions: () => null,
+      agentName: () => 'Claude Code',
+      role: async () => null,
+      roles: async () => [],
+      limits: () => DEFAULT_STARTED_LIMITS,
+      carried: () => ({}),
+      mode: async () => null,
+      choices: async () => ({ model: null, effort: null }),
+      held: () => false,
+      start: async () => 'unused',
+      send: async () => ({ delivered: 'started' }),
+      stop: async () => ({
+        stoppedTurn: false,
+        clearedQueue: 0,
+        stoppedSubagents: [],
+        stoppedSessions: [],
+        stoppedTasks: [],
+        alreadyIdle: true,
+      }),
+      rename: () => {},
+      archive: async () => {},
+      history: async () => [],
+      reply: async () => null,
+      botIdOfSession: (id: string) => (id === botMain.id ? 'bot-1' : null),
+      botTargets: async () => botTargets,
+      botDispatch,
+      dispatcher: coldDispatcher,
+    } as unknown as SessionToolsDeps)
+
+    const botCaller: Caller = { sessionId: botMain.id, project: '/bot' }
+    // start_session resolves Office Linux via Bot fallback and queues waiting_host cleanly.
+    const started = await tools.call(botCaller, 'start_session', {
+      host: 'Office Linux',
+      project: 'api',
+      prompt: 'Check logs',
+    })
+    expect(started.isError).toBeUndefined()
+    expect(botDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ hostId: 'host-linux', projectPath: '/srv/api' }),
+    )
+
+    // list_sessions requires an online host and reports offline (not Unknown host).
+    const listedOffline = await tools.call(botCaller, 'list_sessions', { host: 'Office Linux' })
+    expect(listedOffline.isError).toBe(true)
+    expect(listedOffline.structuredContent).toMatchObject({ code: 'not_allowed' })
+    expect(JSON.stringify(listedOffline.content)).toContain('currently offline')
+  })
+})
+
+describe('start_session replaces and archive_completed_subsessions (#5825)', () => {
+  const readyCodex: AgentStatus = {
+    id: 'codex',
+    name: 'Codex',
+    harnessId: 'codex',
+    harnessName: 'Codex',
+    state: 'ready',
+    signIn: 'signed-in',
+  } as unknown as AgentStatus
+
+  function buildHarness(opts: {
+    sessions: ToolSession[]
+    limits?: StartedSessionLimits
+    workById?: Record<string, RunningWork[]>
+    failStart?: boolean
+    dispatcher?: Partial<SessionDispatcher>
+  }) {
+    const map = new Map<string, ToolSession>(opts.sessions.map((s) => [s.id, { ...s }]))
+    const archivedIds: string[] = []
+    let nextNew = 0
+    const start = vi.fn<SessionToolsDeps['start']>(async (ownerId, params) => {
+      if (opts.failStart) throw new Error('start failed')
+      const id = `new-child-${++nextNew}`
+      map.set(id, {
+        ...session(id, ownerId),
+        title: params.title ?? id,
+        status: 'running',
+        archived: false,
+      })
+      return id
+    })
+    const archiveNow = vi.fn<SessionToolsDeps['archiveNow']>(async (id) => {
+      archivedIds.push(id)
+      const existing = map.get(id)
+      if (existing) existing.archived = true
+    })
+    const deps = {
+      info: (id: string) => map.get(id) ?? null,
+      list: () => [...map.values()],
+      listAll: () => [...map.values()],
+      started: (ownerId: string) => [...map.values()].filter((item) => item.startedBy === ownerId),
+      agents: () => [readyCodex],
+      agentOptions: () => null,
+      agentName: () => 'Codex',
+      name: (id: string) => map.get(id)?.title ?? id,
+      role: async () => null,
+      roles: async () => [],
+      limits: () => opts.limits ?? DEFAULT_STARTED_LIMITS,
+      carried: () => ({}),
+      mode: async () => ({ id: 'agent-full-access', name: 'Full access' }),
+      starterRank: () => 4,
+      inheritanceScope: () => 'same-scope' as StartedScope,
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      choices: async () => ({ model: null, effort: null }),
+      held: () => false,
+      work: (id: string) => opts.workById?.[id] ?? [],
+      start,
+      archiveNow,
+      archiveAfterTurn: vi.fn(),
+      usages: async () => [],
+      now: () => 1_700_000_000_000,
+      ...(opts.dispatcher ? { dispatcher: opts.dispatcher as SessionDispatcher } : {}),
+    } as unknown as SessionToolsDeps
+    return { tools: new SessionTools(deps), map, start, archiveNow, archivedIds }
+  }
+
+  it('auto-archives idle owned children named in start_session(replaces=...) and safely skips unsafe targets', async () => {
+    const { tools, archiveNow, archivedIds } = buildHarness({
+      sessions: [
+        { ...session('starter', null), status: 'running', origin: 'user' },
+        { ...session('child-idle-1', 'starter'), title: 'Old worker 1', status: 'ready' },
+        { ...session('child-idle-2', 'starter'), title: 'Old worker 2', status: 'closed' },
+        { ...session('child-running', 'starter'), title: 'Busy worker', status: 'running' },
+        { ...session('child-bg', 'starter'), title: 'BG worker', status: 'ready' },
+        { ...session('child-archived', 'starter'), status: 'ready', archived: true },
+        { ...session('user-other', null), title: 'User chat', status: 'ready', origin: 'user' },
+        {
+          ...session('bot-main', null),
+          title: 'Bot main',
+          status: 'ready',
+          origin: 'bot_main',
+        },
+      ],
+      workById: {
+        'child-bg': [work('child-bg', { tasks: ['dev server'] })],
+      },
+    })
+
+    // 1. Single string replaces auto-archives one idle child.
+    const single = await tools.call(caller, 'start_session', {
+      prompt: 'Retry step 1',
+      replaces: 'child-idle-1',
+    })
+    expect(single.isError).toBeUndefined()
+    expect(archivedIds).toEqual(['child-idle-1'])
+    expect(single.structuredContent).toMatchObject({
+      archived_replaced: [{ id: 'child-idle-1', title: 'Old worker 1' }],
+    })
+    const singleText = single.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    expect(singleText).toContain('Auto-archived replaced sub-session(s)')
+    expect(singleText).toContain('child-idle-1')
+
+    // 2. Array replaces deduplicates IDs, archives idle child, and skips running/bg/foreign/self/bot_main/archived/missing.
+    const batch = await tools.call(caller, 'start_session', {
+      prompt: 'Retry step 2',
+      replaces: [
+        'child-idle-2',
+        'child-idle-2',
+        'child-running',
+        'child-bg',
+        'user-other',
+        'starter',
+        'bot-main',
+        'child-archived',
+        'nonexistent-id',
+      ],
+    })
+    expect(batch.isError).toBeUndefined()
+    expect(archiveNow).toHaveBeenCalledTimes(2)
+    expect(archivedIds).toEqual(['child-idle-1', 'child-idle-2'])
+    expect(batch.structuredContent).toMatchObject({
+      archived_replaced: [{ id: 'child-idle-2', title: 'Old worker 2' }],
+      skipped_replaced: expect.arrayContaining([
+        expect.objectContaining({
+          id: 'child-running',
+          reason: expect.stringContaining('still running'),
+        }),
+        expect.objectContaining({
+          id: 'child-bg',
+          reason: expect.stringContaining('running background work'),
+        }),
+        expect.objectContaining({
+          id: 'user-other',
+          reason: expect.stringContaining('not a sub-session'),
+        }),
+        expect.objectContaining({
+          id: 'starter',
+          reason: expect.stringContaining('calling session'),
+        }),
+        expect.objectContaining({ id: 'bot-main', reason: expect.stringContaining('Bot main') }),
+        expect.objectContaining({ id: 'child-archived', reason: 'already archived' }),
+        expect.objectContaining({ id: 'nonexistent-id', reason: 'not found' }),
+      ]),
+    })
+    const batchText = batch.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    expect(batchText).toContain('Skipped archiving replaced session(s)')
+  })
+
+  it('honors unarchived child limits with replaces and never archives replaced children if start fails', async () => {
+    const limit = { ...DEFAULT_STARTED_LIMITS, unarchived: 1 }
+
+    // 1. At cap (1/1), replacing the idle owned child succeeds and archives it.
+    const atCap = buildHarness({
+      sessions: [
+        { ...session('starter', null), status: 'running' },
+        { ...session('old-idle', 'starter'), status: 'ready', archived: false },
+      ],
+      limits: limit,
+    })
+    const ok = await atCap.tools.call(caller, 'start_session', {
+      prompt: 'Fresh attempt',
+      replaces: 'old-idle',
+    })
+    expect(ok.isError).toBeUndefined()
+    expect(atCap.archivedIds).toEqual(['old-idle'])
+
+    // 2. At cap (1/1), naming a running child or foreign session in replaces cannot bypass the limit.
+    const blocked = buildHarness({
+      sessions: [
+        { ...session('starter', null), status: 'running' },
+        { ...session('still-busy', 'starter'), status: 'running', archived: false },
+        { ...session('foreign-idle', null), status: 'ready', archived: false },
+      ],
+      limits: limit,
+    })
+    const denied = await blocked.tools.call(caller, 'start_session', {
+      prompt: 'Should fail limit',
+      replaces: ['still-busy', 'foreign-idle'],
+    })
+    expect(denied.isError).toBe(true)
+    expect(denied.structuredContent).toMatchObject({ code: 'limit' })
+    expect(blocked.archiveNow).not.toHaveBeenCalled()
+
+    // 3. When start itself fails, the old idle child is NOT archived.
+    const failedStart = buildHarness({
+      sessions: [
+        { ...session('starter', null), status: 'running' },
+        { ...session('keep-me', 'starter'), status: 'ready', archived: false },
+      ],
+      limits: limit,
+      failStart: true,
+    })
+    await expect(
+      failedStart.tools.call(caller, 'start_session', {
+        prompt: 'Will throw',
+        replaces: 'keep-me',
+      }),
+    ).rejects.toThrow('start failed')
+    expect(failedStart.archiveNow).not.toHaveBeenCalled()
+  })
+
+  it('validates replaces argument format on start_session', async () => {
+    const { tools } = buildHarness({
+      sessions: [{ ...session('starter', null), status: 'running' }],
+    })
+    for (const bad of [
+      '',
+      '   ',
+      [],
+      [''],
+      [123],
+      Array.from({ length: 51 }, (_, i) => `s-${i}`),
+    ]) {
+      const res = await tools.call(caller, 'start_session', { prompt: 'x', replaces: bad })
+      expect(res.isError).toBe(true)
+      expect(res.structuredContent).toMatchObject({ code: 'invalid' })
+    }
+  })
+
+  it('archives completed local sub-sessions in one call while protecting running, excluded, failed, and unrelated sessions', async () => {
+    const { tools, archivedIds } = buildHarness({
+      sessions: [
+        { ...session('starter', null), status: 'running', origin: 'user' },
+        { ...session('child-ready', 'starter'), title: 'Done A', status: 'ready' },
+        { ...session('child-closed', 'starter'), title: 'Done B', status: 'closed' },
+        { ...session('child-failed', 'starter'), title: 'Failed C', status: 'failed' },
+        { ...session('child-auth', 'starter'), title: 'Auth D', status: 'auth_required' },
+        { ...session('child-keep', 'starter'), title: 'Keep E', status: 'ready' },
+        { ...session('child-busy', 'starter'), title: 'Busy F', status: 'running' },
+        { ...session('child-bg', 'starter'), title: 'BG G', status: 'ready' },
+        { ...session('child-already', 'starter'), status: 'ready', archived: true },
+        { ...session('user-unrelated', null), title: 'User chat', status: 'ready', origin: 'user' },
+        { ...session('other-parent-child', 'other-root'), status: 'ready' },
+      ],
+      workById: {
+        'child-bg': [work('child-bg', { tasks: ['watcher'] })],
+      },
+    })
+
+    // First pass with include_failed: false and exclude: ['child-keep']
+    const pass1 = await tools.call(caller, 'archive_completed_subsessions', {
+      include_failed: false,
+      exclude: ['child-keep'],
+    })
+    expect(pass1.isError).toBeUndefined()
+    expect(archivedIds).toEqual(['child-ready', 'child-closed'])
+    expect(pass1.structuredContent).toEqual({
+      archived: [
+        { id: 'child-ready', title: 'Done A' },
+        { id: 'child-closed', title: 'Done B' },
+      ],
+      skipped: expect.arrayContaining([
+        expect.objectContaining({ id: 'child-failed', reason: 'failed (include_failed is false)' }),
+        expect.objectContaining({ id: 'child-auth', reason: 'failed (include_failed is false)' }),
+        expect.objectContaining({ id: 'child-keep', reason: 'excluded' }),
+        expect.objectContaining({ id: 'child-busy', reason: 'still running (running)' }),
+        expect.objectContaining({
+          id: 'child-bg',
+          reason: expect.stringContaining('running background work'),
+        }),
+      ]),
+    })
+    // Unrelated user sessions and other parents' children are never touched or listed.
+    expect(archivedIds).not.toContain('user-unrelated')
+    expect(archivedIds).not.toContain('other-parent-child')
+
+    // Second pass with default include_failed: true archives remaining failed/auth/kept idle children.
+    const pass2 = await tools.call(caller, 'archive_completed_subsessions', {})
+    expect(pass2.isError).toBeUndefined()
+    expect(archivedIds).toEqual([
+      'child-ready',
+      'child-closed',
+      'child-failed',
+      'child-auth',
+      'child-keep',
+    ])
+
+    // Leaf derived sub-sessions are refused.
+    const leafDenied = await tools.call(
+      { sessionId: 'child-busy', project: '/repo' },
+      'archive_completed_subsessions',
+      {},
+    )
+    expect(leafDenied.isError).toBe(true)
+    expect(leafDenied.structuredContent).toMatchObject({ code: 'not_allowed' })
+  })
+
+  it('supports start_session(replaces=...) and archive_completed_subsessions on a paired remote host', async () => {
+    const remoteHost: HostBridgeTarget = {
+      hostId: 'host-remote',
+      name: 'Remote Box',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/srv/app', name: 'app' }],
+      agents: [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          ready: true,
+          mcp: true,
+          status: 'ready',
+        },
+      ],
+      load: null,
+    }
+    const remoteArchived: string[] = []
+    const ownedRemote = new Set(['rem-idle-1', 'rem-idle-2', 'rem-busy', 'rem-failed'])
+    const remoteList = [
+      {
+        id: 'rem-idle-1',
+        agentId: 'codex' as const,
+        projectPath: '/srv/app',
+        title: 'Remote Idle 1',
+        status: 'ready' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 1,
+        updatedAt: 2,
+        parentId: null,
+        origin: 'user' as const,
+        archived: false,
+      },
+      {
+        id: 'rem-idle-2',
+        agentId: 'codex' as const,
+        projectPath: '/srv/app',
+        title: 'Remote Idle 2',
+        status: 'closed' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 1,
+        updatedAt: 3,
+        parentId: null,
+        origin: 'user' as const,
+        archived: false,
+      },
+      {
+        id: 'rem-busy',
+        agentId: 'codex' as const,
+        projectPath: '/srv/app',
+        title: 'Remote Busy',
+        status: 'running' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 1,
+        updatedAt: 4,
+        parentId: null,
+        origin: 'user' as const,
+        archived: false,
+      },
+      {
+        id: 'rem-failed',
+        agentId: 'codex' as const,
+        projectPath: '/srv/app',
+        title: 'Remote Failed',
+        status: 'failed' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 1,
+        updatedAt: 5,
+        parentId: null,
+        origin: 'user' as const,
+        archived: false,
+      },
+      {
+        id: 'rem-foreign',
+        agentId: 'codex' as const,
+        projectPath: '/srv/app',
+        title: 'Remote User Chat',
+        status: 'ready' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 1,
+        updatedAt: 6,
+        parentId: null,
+        origin: 'user' as const,
+        archived: false,
+      },
+    ]
+    const dispatcher = {
+      resolveHost: vi.fn(async () => remoteHost),
+      resolveProject: vi.fn((_host: HostBridgeTarget, project: string | null | undefined) => ({
+        path: project ?? '/srv/app',
+        name: 'app',
+      })),
+      isRemoteStartedBy: vi.fn((_ownerId: string, _hostId: string, id: string) =>
+        ownedRemote.has(id),
+      ),
+      remoteStartedCandidates: vi.fn(() => []),
+      listRemoteAgents: vi.fn(async () => ({
+        agents: [
+          {
+            id: 'codex' as const,
+            name: 'Codex',
+            harnessId: 'codex',
+            harnessName: 'Codex',
+            status: 'ready' as const,
+            offersFullAccess: true,
+            modes: [{ id: 'agent-full-access', name: 'Full access', description: 'Full' }],
+            models: null,
+            efforts: null,
+          },
+        ],
+        roles: [],
+      })),
+      startRemoteFromTool: vi.fn(async () => ({
+        summary: {
+          id: 'rem-new-1',
+          agentId: 'codex' as const,
+          projectPath: '/srv/app',
+          title: 'Remote New',
+          status: 'running' as const,
+          attention: 'none' as const,
+          permissionCount: 0,
+          createdAt: 10,
+          updatedAt: 10,
+          parentId: null,
+          origin: 'user' as const,
+          archivedAt: null,
+        },
+        mode: null,
+      })),
+      inspectRemoteSession: vi.fn(async (_hostId: string, sessionId: string) => {
+        const summary = remoteList.find((item) => item.id === sessionId)
+        if (!summary) throw new HostError('not_found', `Session ${sessionId} not found.`)
+        return {
+          summary: { ...summary, archivedAt: remoteArchived.includes(sessionId) ? 99 : null },
+          lastReply: null,
+          mode: null,
+          choices: { model: null, effort: null },
+          held: false,
+        }
+      }),
+      listRemoteSessions: vi.fn(async () =>
+        remoteList.map((item) => ({
+          ...item,
+          archivedAt: remoteArchived.includes(item.id) ? 99 : null,
+        })),
+      ),
+      archiveRemoteSession: vi.fn(async (_ownerId: string, _hostId: string, sessionId: string) => {
+        remoteArchived.push(sessionId)
+      }),
+    } as unknown as Partial<SessionDispatcher>
+
+    const { tools } = buildHarness({
+      sessions: [{ ...session('starter', null), status: 'running' }],
+      dispatcher,
+    })
+
+    const started = await tools.call(caller, 'start_session', {
+      host: 'Remote Box',
+      project: '/srv/app',
+      prompt: 'Run remote replacement',
+      replaces: ['rem-idle-1', 'rem-busy', 'rem-foreign'],
+    })
+    expect(started.isError).toBeUndefined()
+    expect(remoteArchived).toEqual(['rem-idle-1'])
+    expect(started.structuredContent).toMatchObject({
+      archived_replaced: [{ id: 'rem-idle-1', title: 'Remote Idle 1' }],
+      skipped_replaced: expect.arrayContaining([
+        expect.objectContaining({ id: 'rem-busy', reason: 'still running (running)' }),
+        expect.objectContaining({
+          id: 'rem-foreign',
+          reason: 'not a sub-session started by this session',
+        }),
+      ]),
+    })
+
+    const batch = await tools.call(caller, 'archive_completed_subsessions', {
+      host: 'Remote Box',
+      include_failed: false,
+    })
+    expect(batch.isError).toBeUndefined()
+    expect(remoteArchived).toEqual(['rem-idle-1', 'rem-idle-2'])
+    expect(batch.structuredContent).toEqual({
+      archived: [{ id: 'rem-idle-2', title: 'Remote Idle 2' }],
+      skipped: expect.arrayContaining([
+        expect.objectContaining({ id: 'rem-busy', reason: 'still running (running)' }),
+        expect.objectContaining({ id: 'rem-failed', reason: 'failed (include_failed is false)' }),
+      ]),
+    })
   })
 })

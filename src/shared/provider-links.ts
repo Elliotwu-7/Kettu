@@ -3,6 +3,7 @@
 
 import {
   PROVIDER_ID_RE,
+  PROVIDER_MAX_BALANCE_SCALE,
   PROVIDER_MAX_HEADERS,
   PROVIDER_MAX_HEADER_NAME_CHARS,
   PROVIDER_MAX_HEADER_VALUE_CHARS,
@@ -13,9 +14,12 @@ import {
   PROVIDER_MAX_URL_CHARS,
   PROVIDER_PROTOCOLS,
   isProviderAuthKind,
+  parseBalanceJsonPath,
   type ProviderAuthKind,
+  type ProviderBalanceSpec,
   type ProviderEndpoints,
   type ProviderPreset,
+  type ProviderPresetRoute,
   type ProviderProtocol,
 } from './providers'
 
@@ -54,6 +58,8 @@ const utf8Decoder = new TextDecoder('utf-8', { fatal: true })
 export interface ProviderImportLink {
   /** Bundled or signed preset id (endpoints stay locked to the signed preset when matched). */
   presetId?: string
+  /** Optional signed preset route id (such as `cn` or `cf` in `preset.routes`). */
+  routeId?: string
   /** Optional display name. */
   name?: string
   /** Single base address for automatic multi-protocol detection (custom providers). */
@@ -70,6 +76,8 @@ export interface ProviderImportLink {
   apiKey?: string
   /** Optional ISO 4217 currency code (e.g. `CNY`, `USD`). */
   currency?: string
+  /** Optional balance query specification for custom providers. */
+  balanceSpec?: ProviderBalanceSpec
 }
 
 export type ProviderImportLinkErrorReason =
@@ -88,6 +96,8 @@ export type ResolvedProviderImport =
   | {
       kind: 'preset'
       preset: ProviderPreset
+      /** Matched signed route from `preset.routes`, when specified or inferred from a signed route host. */
+      route?: ProviderPresetRoute
       /** Display name override when the link supplied one distinct from the preset. */
       name?: string
       apiKey?: string
@@ -105,6 +115,7 @@ export type ResolvedProviderImport =
       models: string[]
       apiKey?: string
       currency?: string
+      balanceSpec?: ProviderBalanceSpec
       /** Set when the link named a preset id not present in the local manifest and fell back. */
       unknownPresetId?: string
     }
@@ -420,6 +431,14 @@ export function parseProviderImportLink(raw: string): ProviderImportLinkParseRes
     presetId = normalized
   }
 
+  const rawRoute = pickStr(['route', 'routeId'], ['route', 'routeId'])
+  let routeId: string | undefined
+  if (rawRoute) {
+    const normalized = rawRoute.toLowerCase()
+    if (!PROVIDER_ID_RE.test(normalized)) return { ok: false, reason: 'invalid_data' }
+    routeId = normalized
+  }
+
   const name = sanitizeName(pickStr(['name'], ['name']))
   const currency = sanitizeCurrency(pickStr(['currency'], ['currency']))
 
@@ -520,6 +539,84 @@ export function parseProviderImportLink(raw: string): ProviderImportLinkParseRes
       ? sanitizeModels(modelsQuery)
       : sanitizeModels(dataObj?.['models'])
 
+  // Optional balance specification (custom providers only; signed presets keep their manifest spec).
+  const dataBalance =
+    dataObj?.['balance'] &&
+    typeof dataObj['balance'] === 'object' &&
+    !Array.isArray(dataObj['balance'])
+      ? (dataObj['balance'] as Record<string, unknown>)
+      : null
+  const pickBalanceStr = (
+    queryKeys: readonly string[],
+    dataKeys: readonly string[],
+  ): string | null => {
+    for (const key of queryKeys) {
+      const val = sp.get(key)
+      if (val !== null && val.trim() !== '') return val.trim()
+    }
+    if (dataBalance) {
+      for (const key of dataKeys) {
+        const val = dataBalance[key]
+        if (typeof val === 'string' && val.trim() !== '') return val.trim()
+      }
+    }
+    if (dataObj) {
+      for (const key of queryKeys) {
+        const val = dataObj[key]
+        if (typeof val === 'string' && val.trim() !== '') return val.trim()
+      }
+    }
+    return null
+  }
+  const rawBalanceReader = pickBalanceStr(['balanceReader', 'balance_reader'], ['reader'])
+  let balanceSpec: ProviderBalanceSpec | undefined
+  if (rawBalanceReader) {
+    const reader = rawBalanceReader.toLowerCase()
+    if (!PROVIDER_ID_RE.test(reader)) return { ok: false, reason: 'invalid_data' }
+    const rawBalanceUrl = pickBalanceStr(['balanceUrl', 'balance_url'], ['url'])
+    let balanceUrl: string | undefined
+    if (rawBalanceUrl) {
+      const valid = validateHttpUrl(rawBalanceUrl)
+      if (!valid) return { ok: false, reason: 'invalid_endpoint' }
+      balanceUrl = valid
+    }
+    const rawBalancePath = pickBalanceStr(
+      ['balancePath', 'balance_path', 'balanceJsonPath'],
+      ['jsonPath', 'path'],
+    )
+    let balanceJsonPath: string | undefined
+    if (rawBalancePath) {
+      if (!parseBalanceJsonPath(rawBalancePath)) return { ok: false, reason: 'invalid_data' }
+      balanceJsonPath = rawBalancePath.trim()
+    }
+    const balanceCurrency = sanitizeCurrency(
+      pickBalanceStr(['balanceCurrency', 'balance_currency'], ['currency']),
+    )
+    const rawScale =
+      sp.get('balanceScale') ??
+      sp.get('balance_scale') ??
+      (dataBalance?.['scale'] !== undefined ? String(dataBalance['scale']) : null) ??
+      (dataObj?.['balanceScale'] !== undefined ? String(dataObj['balanceScale']) : null)
+    let balanceScale: number | undefined
+    if (rawScale !== null && rawScale.trim() !== '') {
+      const num = Number(rawScale.trim())
+      if (!Number.isFinite(num) || num <= 0 || num > PROVIDER_MAX_BALANCE_SCALE) {
+        return { ok: false, reason: 'invalid_data' }
+      }
+      balanceScale = num
+    }
+    if (reader === 'custom' && (!balanceUrl || !balanceJsonPath)) {
+      return { ok: false, reason: 'invalid_data' }
+    }
+    balanceSpec = {
+      reader,
+      ...(balanceUrl ? { url: balanceUrl } : {}),
+      ...(balanceJsonPath ? { jsonPath: balanceJsonPath } : {}),
+      ...(balanceCurrency ? { currency: balanceCurrency } : {}),
+      ...(balanceScale !== undefined ? { scale: balanceScale } : {}),
+    }
+  }
+
   // API key: fragment (`#key=...`) has highest priority, then query (`?key=...`), then `data.key`.
   const fragmentKey =
     fragment.get('key') ?? fragment.get('apiKey') ?? fragment.get('api_key') ?? null
@@ -534,6 +631,7 @@ export function parseProviderImportLink(raw: string): ProviderImportLinkParseRes
 
   const draft: ProviderImportLink = {
     ...(presetId ? { presetId } : {}),
+    ...(routeId ? { routeId } : {}),
     ...(name ? { name } : {}),
     ...(baseUrl ? { baseUrl } : {}),
     ...(hasEndpoints ? { endpoints } : {}),
@@ -542,6 +640,7 @@ export function parseProviderImportLink(raw: string): ProviderImportLinkParseRes
     ...(models ? { models } : {}),
     ...(apiKey ? { apiKey } : {}),
     ...(currency ? { currency } : {}),
+    ...(balanceSpec ? { balanceSpec } : {}),
   }
 
   return { ok: true, draft }
@@ -553,6 +652,42 @@ function hostOfUrl(raw: string): string | null {
   } catch {
     return null
   }
+}
+
+function matchSignedPresetRoute(
+  preset: ProviderPreset,
+  draft: ProviderImportLink,
+): ProviderPresetRoute | undefined {
+  const routes = preset.routes
+  if (!routes || routes.length === 0) return undefined
+  if (draft.routeId) {
+    const byId = routes.find((r) => r.id.toLowerCase() === draft.routeId!.toLowerCase())
+    if (byId) return byId
+  }
+  const candidateHosts = new Set<string>()
+  if (draft.baseUrl) {
+    const h = hostOfUrl(draft.baseUrl)?.toLowerCase()
+    if (h) candidateHosts.add(h)
+  }
+  if (draft.endpoints) {
+    for (const proto of PROVIDER_PROTOCOLS) {
+      const val = draft.endpoints[proto]
+      if (!val) continue
+      const h = hostOfUrl(val)?.toLowerCase()
+      if (h) candidateHosts.add(h)
+    }
+  }
+  if (candidateHosts.size > 0) {
+    for (const route of routes) {
+      for (const proto of PROVIDER_PROTOCOLS) {
+        const url = route.endpoints[proto]
+        if (!url) continue
+        const routeHost = hostOfUrl(url)?.toLowerCase()
+        if (routeHost && candidateHosts.has(routeHost)) return route
+      }
+    }
+  }
+  return undefined
 }
 
 /**
@@ -568,9 +703,11 @@ export function resolveProviderImportTarget(
   if (draft.presetId) {
     const matched = presets.find((p) => p.id.toLowerCase() === draft.presetId!.toLowerCase())
     if (matched) {
+      const route = matchSignedPresetRoute(matched, draft)
       return {
         kind: 'preset',
         preset: matched,
+        ...(route ? { route } : {}),
         ...(draft.name ? { name: draft.name } : {}),
         ...(draft.apiKey ? { apiKey: draft.apiKey } : {}),
         ...(draft.currency ? { currency: draft.currency } : {}),
@@ -604,6 +741,7 @@ export function resolveProviderImportTarget(
     models: draft.models ?? [],
     ...(draft.apiKey ? { apiKey: draft.apiKey } : {}),
     ...(draft.currency ? { currency: draft.currency } : {}),
+    ...(draft.balanceSpec ? { balanceSpec: draft.balanceSpec } : {}),
     ...(draft.presetId ? { unknownPresetId: draft.presetId } : {}),
   }
 }
@@ -612,6 +750,7 @@ export function resolveProviderImportTarget(
 export function summarizeImportTargetHosts(
   endpoints: ProviderEndpoints,
   baseUrl?: string,
+  balanceUrl?: string,
 ): string[] {
   const hosts = new Set<string>()
   if (baseUrl) {
@@ -622,6 +761,10 @@ export function summarizeImportTargetHosts(
     const url = endpoints[proto]
     if (!url) continue
     const h = hostOfUrl(url)
+    if (h) hosts.add(h)
+  }
+  if (balanceUrl) {
+    const h = hostOfUrl(balanceUrl)
     if (h) hosts.add(h)
   }
   return [...hosts]
@@ -636,6 +779,7 @@ export function buildProviderImportLink(
   if (options?.useDataPayload) {
     const payload: Record<string, unknown> = {}
     if (draft.presetId) payload['preset'] = draft.presetId
+    if (draft.routeId) payload['route'] = draft.routeId
     if (draft.name) payload['name'] = draft.name
     if (draft.baseUrl) payload['baseUrl'] = draft.baseUrl
     if (draft.endpoints && Object.keys(draft.endpoints).length > 0) {
@@ -647,9 +791,11 @@ export function buildProviderImportLink(
     }
     if (draft.models && draft.models.length > 0) payload['models'] = draft.models
     if (draft.currency) payload['currency'] = draft.currency
+    if (draft.balanceSpec) payload['balance'] = draft.balanceSpec
     sp.set('data', encodeBase64UrlUtf8(JSON.stringify(payload)))
   } else {
     if (draft.presetId) sp.set('preset', draft.presetId)
+    if (draft.routeId) sp.set('route', draft.routeId)
     if (draft.name) sp.set('name', draft.name)
     if (draft.baseUrl) sp.set('baseUrl', draft.baseUrl)
     if (draft.endpoints) {
@@ -666,6 +812,15 @@ export function buildProviderImportLink(
       sp.set('models', draft.models.join(','))
     }
     if (draft.currency) sp.set('currency', draft.currency)
+    if (draft.balanceSpec) {
+      sp.set('balanceReader', draft.balanceSpec.reader)
+      if (draft.balanceSpec.url) sp.set('balanceUrl', draft.balanceSpec.url)
+      if (draft.balanceSpec.jsonPath) sp.set('balancePath', draft.balanceSpec.jsonPath)
+      if (draft.balanceSpec.currency) sp.set('balanceCurrency', draft.balanceSpec.currency)
+      if (draft.balanceSpec.scale !== undefined) {
+        sp.set('balanceScale', String(draft.balanceSpec.scale))
+      }
+    }
   }
 
   const query = sp.toString()

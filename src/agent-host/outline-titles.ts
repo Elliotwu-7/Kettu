@@ -6,6 +6,7 @@ import type { OutlineTitle } from '@shared/agent-host'
 import { loweredLevel } from '@shared/effort'
 import type { ConfigOption } from '@shared/thread'
 import { LocalizedError } from './localized-error'
+import type { SessionProviderLaunchSpec } from './providers/adapters'
 import { REPORT_TIMEOUT_MS, type HiddenRuntime } from './reports'
 
 /** At most this many messages go in one summary, the newest first... */
@@ -120,6 +121,8 @@ export interface SummaryRequest {
   instruction?: string
   log(message: string): void
   timeoutMs?: number
+  /** Optional custom model provider launch config for this hidden session. */
+  providerLaunch?: SessionProviderLaunchSpec
 }
 
 export interface SmallModelRequest {
@@ -131,6 +134,8 @@ export interface SmallModelRequest {
   name: string
   log(message: string): void
   timeoutMs?: number
+  /** Optional custom model provider launch config for this hidden session. */
+  providerLaunch?: SessionProviderLaunchSpec
 }
 
 export interface SmallModelAnswer {
@@ -151,6 +156,7 @@ export async function askSmallModelWithModel(
 ): Promise<SmallModelAnswer> {
   const { connection } = runtime
   if (!connection.hiddenSessions) {
+    request.providerLaunch?.bridgeLease?.release()
     throw new LocalizedError({ key: 'light.noRemoval' })
   }
   const timeoutMs = request.timeoutMs ?? REPORT_TIMEOUT_MS
@@ -158,14 +164,19 @@ export async function askSmallModelWithModel(
     connection.removeHidden(sessionId, (message) =>
       request.log(`Could not remove the session of ${request.name}: ${message}`),
     )
-  const opening = connection.newSession(request.dir, { hidden: 'titles' })
+  const opening = connection.newSession(request.dir, {
+    hidden: 'titles',
+    ...(request.providerLaunch ? { providerLaunch: request.providerLaunch } : {}),
+  })
   let sessionId: string | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
   const work = async (): Promise<SmallModelAnswer> => {
     const setup = await opening
     sessionId = setup.sessionId
     const option = modelOption(setup.config)
-    const model = pickModel(setup.config, request.model)
+    // When launching with a Kettu-managed model provider, providerLaunch already binds the
+    // provider endpoint and model; do not let pickModel switch to an official catalog model.
+    const model = request.providerLaunch ? null : pickModel(setup.config, request.model)
     let activeConfig: readonly ConfigOption[] = setup.config
     if (option && model !== null && model !== option.value) {
       const updated = await connection.setConfigOption(setup.sessionId, option.id, model)
@@ -210,15 +221,17 @@ export async function askSmallModelWithModel(
     ])
   } finally {
     if (timer) clearTimeout(timer)
-    // Remove the temporary hidden session in the background so returning the title is not delayed
-    // by teardown RPCs.
-    if (sessionId) void remove(sessionId)
-    // One that opens after the timeout goes the same way.
-    else
-      void opening.then(
-        (setup) => remove(setup.sessionId),
-        () => {},
-      )
+    try {
+      if (sessionId) await remove(sessionId)
+      // One that opens after the timeout goes the same way.
+      else
+        void opening.then(
+          (setup) => remove(setup.sessionId),
+          () => {},
+        )
+    } finally {
+      request.providerLaunch?.bridgeLease?.release()
+    }
   }
 }
 
@@ -252,6 +265,7 @@ export async function writeTitles(
     name: request.name ?? 'the outline titles',
     log: request.log,
     ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+    ...(request.providerLaunch ? { providerLaunch: request.providerLaunch } : {}),
   })
   const titles = parseTitles(messages.join('\n'), new Set(positions))
   if (!titles) throw new Error('its reply holds no JSON object of titles')

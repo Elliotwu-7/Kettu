@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Safe offline compaction utility for existing bloated Kettu `threads.db` and `search-2.db` files.
+// Safe offline compaction utility for existing bloated Kettu `threads.db`, `search-*.db`, `usage.db`,
+// and `bots-requests.json` files.
 // Preserves 100% of user messages, agent replies, thoughts, plans, and changed diff hunks while
 // trimming giant full-file oldText/newText diffs (>32 KB) and oversized in-session tool rows (>4 KB),
 // then runs VACUUM to reclaim gigabytes of disk and reduce Kettu Helper RAM footprint.
@@ -7,7 +8,7 @@
 // Usage (run while Kettu is quit):
 //   node tools/compact-kettu-state.mjs [--dry-run] [--state-dir "/path/to/Kettu/state"]
 
-import { statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -15,12 +16,12 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 
 const ENTRY_GZIP_PREFIX = 'KTGZ:'
 const LEGACY_ENTRY_GZIP_PREFIX = '__kettu_gz_b64__:'
-const MAX_DIFF_CHARS = 32_768
-const MAX_SIDE_CHARS = 32_768
-const MAX_TOOL_TEXT_CHARS = 32_768
-const MAX_RAW_IO_CHARS = 16_384
-const MAX_SEARCH_TOOL_CHARS = 4_096
-const CONTEXT_LINES = 8
+const MAX_DIFF_CHARS = 16_384
+const MAX_SIDE_CHARS = 12_288
+const MAX_TOOL_TEXT_CHARS = 12_288
+const MAX_RAW_IO_CHARS = 8_192
+const MAX_SEARCH_TOOL_CHARS = 1_024
+const CONTEXT_LINES = 6
 
 const args = process.argv.slice(2)
 const dryRun = args.includes('--dry-run')
@@ -103,10 +104,18 @@ function compactToolObj(entry) {
           part.newText = res.newText
           changed = true
         }
-      } else if (part?.type === 'markdown' && typeof part.markdown === 'string' && part.markdown.length > MAX_TOOL_TEXT_CHARS) {
+      } else if (
+        part?.type === 'markdown' &&
+        typeof part.markdown === 'string' &&
+        part.markdown.length > MAX_TOOL_TEXT_CHARS
+      ) {
         part.markdown = truncateHeadTail(part.markdown, MAX_TOOL_TEXT_CHARS)
         changed = true
-      } else if (part?.type === 'text' && typeof part.text === 'string' && part.text.length > MAX_TOOL_TEXT_CHARS) {
+      } else if (
+        part?.type === 'text' &&
+        typeof part.text === 'string' &&
+        part.text.length > MAX_TOOL_TEXT_CHARS
+      ) {
         part.text = truncateHeadTail(part.text, MAX_TOOL_TEXT_CHARS)
         changed = true
       }
@@ -129,9 +138,13 @@ function compactThreadsDb(file) {
   const db = new DatabaseSync(file, { readOnly: dryRun })
   try {
     const rows = db
-      .prepare("SELECT session_id, pos, json FROM entries WHERE kind = 'tool' AND length(json) > 32768")
+      .prepare(
+        "SELECT session_id, pos, json FROM entries WHERE kind = 'tool' AND length(json) > 4096",
+      )
       .all()
-    const update = dryRun ? null : db.prepare('UPDATE entries SET json = ? WHERE session_id = ? AND pos = ?')
+    const update = dryRun
+      ? null
+      : db.prepare('UPDATE entries SET json = ? WHERE session_id = ? AND pos = ?')
     let touched = 0
     let savedBytes = 0
     if (!dryRun) db.exec('BEGIN')
@@ -166,10 +179,14 @@ function compactThreadsDb(file) {
     }
     if (!dryRun) {
       db.exec('COMMIT')
-      console.log(`[threads.db] Compacted ${touched} oversized tool rows (saved ~${mb(savedBytes)} raw). Running VACUUM...`)
+      console.log(
+        `[threads.db] Compacted ${touched} oversized tool rows (saved ~${mb(savedBytes)} raw). Running VACUUM...`,
+      )
       db.exec('PRAGMA wal_checkpoint(TRUNCATE); VACUUM;')
     } else {
-      console.log(`[threads.db] Would compact ${touched}/${rows.length} oversized tool rows (~${mb(savedBytes)} raw savings).`)
+      console.log(
+        `[threads.db] Would compact ${touched}/${rows.length} oversized tool rows (~${mb(savedBytes)} raw savings).`,
+      )
     }
   } finally {
     db.close()
@@ -180,8 +197,10 @@ function compactThreadsDb(file) {
 }
 
 function compactSearchDb(file) {
+  if (!existsSync(file)) return
+  const label = path.basename(file)
   const before = statSync(file).size
-  console.log(`[search-2.db] Opening ${file} (${mb(before)})${dryRun ? ' [DRY RUN]' : ''}`)
+  console.log(`[${label}] Opening ${file} (${mb(before)})${dryRun ? ' [DRY RUN]' : ''}`)
   const db = new DatabaseSync(file, { readOnly: dryRun })
   try {
     const rows = db
@@ -201,18 +220,95 @@ function compactSearchDb(file) {
     }
     if (!dryRun) {
       db.exec('COMMIT')
-      console.log(`[search-2.db] Trimmed ${rows.length} oversized non-global tool rows (~${mb(savedBytes)} saved). Running VACUUM...`)
+      console.log(
+        `[${label}] Trimmed ${rows.length} oversized non-global tool rows (~${mb(savedBytes)} saved). Running FTS optimize & VACUUM...`,
+      )
+      try {
+        db.exec("INSERT INTO message_fts(message_fts) VALUES('optimize');")
+      } catch {
+        // ignore if FTS table is absent
+      }
       db.exec('PRAGMA auto_vacuum = INCREMENTAL; PRAGMA wal_checkpoint(TRUNCATE); VACUUM;')
     } else {
-      console.log(`[search-2.db] Would trim ${rows.length} non-global tool rows (~${mb(savedBytes)} savings).`)
+      console.log(
+        `[${label}] Would trim ${rows.length} non-global tool rows (~${mb(savedBytes)} savings).`,
+      )
     }
   } finally {
     db.close()
   }
   if (!dryRun) {
-    console.log(`[search-2.db] Done: ${mb(before)} -> ${mb(statSync(file).size)}`)
+    console.log(`[${label}] Done: ${mb(before)} -> ${mb(statSync(file).size)}`)
   }
 }
 
-compactThreadsDb(path.join(stateDir, 'threads.db'))
-compactSearchDb(path.join(stateDir, 'search-2.db'))
+function compactUsageDb(file) {
+  if (!existsSync(file)) return
+  const before = statSync(file).size
+  console.log(`[usage.db] Opening ${file} (${mb(before)})${dryRun ? ' [DRY RUN]' : ''}`)
+  if (dryRun) return
+  const db = new DatabaseSync(file)
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE); VACUUM;')
+  } finally {
+    db.close()
+  }
+  console.log(`[usage.db] Done: ${mb(before)} -> ${mb(statSync(file).size)}`)
+}
+
+function compactBotsRequests(file) {
+  if (!existsSync(file)) return
+  const before = statSync(file).size
+  console.log(`[bots-requests.json] Opening ${file} (${mb(before)})${dryRun ? ' [DRY RUN]' : ''}`)
+  let parsed
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return
+  }
+  if (!parsed || !Array.isArray(parsed.requests)) return
+  const threeDaysAgo = Date.now() - 3 * 24 * 3600 * 1000
+  let trimmed = 0
+  for (const req of parsed.requests) {
+    if (!req || typeof req !== 'object') continue
+    const terminal =
+      req.status === 'delivered' ||
+      req.status === 'cancelled' ||
+      (req.status === 'failed' && typeof req.updatedAt === 'number' && req.updatedAt < threeDaysAgo)
+    if (!terminal) continue
+    const maxChars = req.status === 'failed' ? 4096 : 1024
+    let changed = false
+    if (typeof req.prompt === 'string' && req.prompt.length > maxChars) {
+      req.prompt = truncateHeadTail(req.prompt, maxChars)
+      changed = true
+    }
+    if (typeof req.summary === 'string' && req.summary.length > 2048) {
+      req.summary = truncateHeadTail(req.summary, 2048)
+      changed = true
+    }
+    if (changed) trimmed++
+  }
+  const out = `${JSON.stringify(parsed)}\n`
+  if (dryRun) {
+    console.log(
+      `[bots-requests.json] Would trim ${trimmed} settled requests: ${mb(before)} -> ${mb(Buffer.byteLength(out))}`,
+    )
+    return
+  }
+  const tmp = `${file}.${process.pid}.tmp`
+  writeFileSync(tmp, out, 'utf8')
+  renameSync(tmp, file)
+  console.log(
+    `[bots-requests.json] Trimmed ${trimmed} settled requests: ${mb(before)} -> ${mb(statSync(file).size)}`,
+  )
+}
+
+const threadsFile = path.join(stateDir, 'threads.db')
+if (existsSync(threadsFile)) compactThreadsDb(threadsFile)
+for (const entry of readdirSync(stateDir)) {
+  if (/^search-\d+\.db$/.test(entry)) {
+    compactSearchDb(path.join(stateDir, entry))
+  }
+}
+compactUsageDb(path.join(stateDir, 'usage.db'))
+compactBotsRequests(path.join(stateDir, 'bots-requests.json'))

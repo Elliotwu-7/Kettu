@@ -614,7 +614,8 @@ export interface AgentPlanLimitSummary {
    * The headline window representing this agent:
    * - For multi-pool harnesses (e.g. Antigravity): anchored to the selected pool (matching
    *   `model` when provided, else the Gemini primary pool). Uses the tightest active window in
-   *   that pool when `model` is set, or prefers the 5-hour window over weekly otherwise.
+   *   that pool when `model` is set; otherwise prefers an exhausted window (latest reset first),
+   *   then a higher-severity weekly window over 5-hour, and otherwise 5-hour over weekly.
    * - For all other harnesses: the tightest active window (exhausted first, then highest used%).
    */
   primary: PlanLimit | null
@@ -653,14 +654,19 @@ function limitFamilies(limit: PlanLimit): Set<ModelFamily> {
   return modelFamilies(words(...listed, scope ?? undefined, limit.window, limit.label))
 }
 
-function pickTightestLimit(limits: readonly PlanLimit[], now: number): PlanLimit | null {
-  if (limits.length === 0) return null
+function pickExhaustedLimit(limits: readonly PlanLimit[], now: number): PlanLimit | null {
   const resets = (limit: PlanLimit): number => limit.resetsAt ?? Infinity
   let reached: PlanLimit | null = null
   for (const limit of limits) {
     if (!isLimitExhausted(limit, now)) continue
     if (!reached || resets(limit) > resets(reached)) reached = limit
   }
+  return reached
+}
+
+function pickTightestLimit(limits: readonly PlanLimit[], now: number): PlanLimit | null {
+  if (limits.length === 0) return null
+  const reached = pickExhaustedLimit(limits, now)
   if (reached) return reached
 
   let fullest: PlanLimit | null = null
@@ -744,13 +750,29 @@ function groupLimitPools(limits: readonly PlanLimit[]): LimitPoolBucket[] {
   return pools
 }
 
+const LEVEL_RANK: Readonly<Record<LimitLevel, number>> = { ok: 0, warn: 1, bad: 2 }
+
 function pickPoolSummaryLimit(limits: readonly PlanLimit[], now: number): PlanLimit | null {
+  const reached = pickExhaustedLimit(limits, now)
+  if (reached) return reached
+
   const findKind = (target: WindowKind): PlanLimit | null => {
     const matches = limits.filter((limit) => windowParts(limit).kind === target)
     if (matches.length === 0) return null
     return matches.find((limit) => limit.usedPercent !== null) ?? matches[0]!
   }
-  return findKind('five_hour') ?? findKind('seven_day') ?? pickTightestLimit(limits, now)
+  const fiveHour = findKind('five_hour')
+  const sevenDay = findKind('seven_day')
+  if (fiveHour && sevenDay) {
+    if (
+      !sevenDay.extraUsage &&
+      LEVEL_RANK[limitLevel(sevenDay)] > LEVEL_RANK[limitLevel(fiveHour)]
+    ) {
+      return sevenDay
+    }
+    return fiveHour
+  }
+  return fiveHour ?? sevenDay ?? pickTightestLimit(limits, now)
 }
 
 function pickPoolSummaryWindows(limits: readonly PlanLimit[], now: number): PlanLimit[] {
@@ -993,4 +1015,64 @@ export function resolvePlanCardFaceLayout(input: {
 }): PlanCardFaceLayout {
   const hasFooterRows = input.amountCount > 0 || input.balanceCount > 0
   return { hasFooterRows, centerBody: !hasFooterRows }
+}
+
+/**
+ * Compact display title for a plan-card model pool column: strips a trailing "Model"/"Models"
+ * suffix (case-insensitive) and abbreviates " and " to " & ".
+ */
+export function formatPlanPoolTitle(name: string): string {
+  const collapsed = name.trim().replace(/\s+/g, ' ')
+  if (!collapsed) return ''
+  const stripped = collapsed.replace(/\s+models?$/i, '').trim()
+  const base = stripped || collapsed
+  return base.replace(/\s+and\s+/gi, ' & ')
+}
+
+export interface PlanCardModelGroup<T extends { model: string | null; window: string }> {
+  /** Normalized case-insensitive key for grouping windows of the same pool. */
+  key: string
+  /** Original trimmed pool name for tooltips and screen-reader labels. */
+  fullName: string
+  /** Compact display title for the column heading. */
+  title: string
+  /** Windows in this pool, preserving their incoming sorted order (outermost ring first). */
+  windows: T[]
+}
+
+/**
+ * Groups a plan card's windows by normalized model pool for side-by-side multi-ring rendering.
+ *
+ * Returns ordered groups only when at least one scoped 5-hour window exists, every window belongs
+ * to a non-empty model pool (no top-level unscoped windows), and at least two distinct pools are
+ * present. Returns null otherwise so single-pool, plan-wide, balance-only, and mixed-shape cards
+ * keep the existing single-ring layout.
+ */
+export function groupPlanCardModelPools<T extends { model: string | null; window: string }>(
+  windows: readonly T[],
+): PlanCardModelGroup<T>[] | null {
+  if (windows.length < 2) return null
+
+  let hasScopedFiveHour = false
+  const groups: PlanCardModelGroup<T>[] = []
+  const byKey = new Map<string, PlanCardModelGroup<T>>()
+
+  for (const entry of windows) {
+    const fullName = entry.model?.trim() ?? ''
+    if (!fullName) return null
+    if (entry.window === 'five_hour') hasScopedFiveHour = true
+
+    const title = formatPlanPoolTitle(fullName)
+    const key = title.toLowerCase()
+    let group = byKey.get(key)
+    if (!group) {
+      group = { key, fullName, title, windows: [] }
+      byKey.set(key, group)
+      groups.push(group)
+    }
+    group.windows.push(entry)
+  }
+
+  if (!hasScopedFiveHour || groups.length < 2) return null
+  return groups
 }

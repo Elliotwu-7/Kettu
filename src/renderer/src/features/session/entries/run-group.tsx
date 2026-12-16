@@ -19,6 +19,7 @@ import { useFindRevealGroupNonce } from '@renderer/stores/find'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { useEntryAnimation } from '../use-thread'
 import { NoticeEntry } from './basic'
+import { GeneratedImageGallery } from './generated-images'
 import { runLabels, runSummary, type RunStep, type SummaryPart } from './helpers'
 import { RowThumbs } from './row-thumbs'
 import {
@@ -88,9 +89,43 @@ interface CachedRunSelection {
   sessionId: string
   projectPath: string
   latest: boolean
+  byId: Record<string, ThreadEntry> | undefined
   entryIds: readonly string[]
   rawEntries: (ThreadEntry | undefined)[]
   snapshot: RunSnapshot
+}
+
+const MAX_GLOBAL_RUN_CACHE = 160
+const globalRunSnapshotCache = new Map<string, CachedRunSelection>()
+
+function runCacheKey(
+  sessionId: string,
+  projectPath: string,
+  latest: boolean,
+  entryIds: readonly string[],
+): string {
+  const len = entryIds.length
+  const first = len > 0 ? entryIds[0]! : ''
+  const last = len > 1 ? entryIds[len - 1]! : first
+  return `${sessionId}\0${projectPath}\0${latest ? '1' : '0'}\0${len}\0${first}\0${last}`
+}
+
+function sameIdList(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function storeGlobalRunCache(key: string, value: CachedRunSelection): void {
+  globalRunSnapshotCache.delete(key)
+  globalRunSnapshotCache.set(key, value)
+  if (globalRunSnapshotCache.size > MAX_GLOBAL_RUN_CACHE) {
+    const oldest = globalRunSnapshotCache.keys().next().value
+    if (oldest !== undefined) globalRunSnapshotCache.delete(oldest)
+  }
 }
 
 function useRunSnapshot(
@@ -102,7 +137,8 @@ function useRunSnapshot(
   const cache = useRef<CachedRunSelection | undefined>(undefined)
   return useThreadsStore((s) => {
     const byId = s.replicas[sessionId]?.state?.byId
-    const prev = cache.current
+    const key = runCacheKey(sessionId, projectPath, latest, entryIds)
+    const prev = cache.current ?? globalRunSnapshotCache.get(key)
     if (
       prev &&
       prev.sessionId === sessionId &&
@@ -110,6 +146,10 @@ function useRunSnapshot(
       prev.latest === latest &&
       prev.entryIds.length === entryIds.length
     ) {
+      if (prev.byId === byId && sameIdList(prev.entryIds, entryIds)) {
+        cache.current = prev
+        return prev.snapshot
+      }
       let unchanged = true
       for (let i = 0; i < entryIds.length; i++) {
         const id = entryIds[i]!
@@ -118,20 +158,26 @@ function useRunSnapshot(
           break
         }
       }
-      if (unchanged) return prev.snapshot
+      if (unchanged) {
+        cache.current = prev
+        return prev.snapshot
+      }
     }
 
     const rawEntries = entryIds.map((id) => byId?.[id])
     const candidate = buildRunSnapshot(sessionId, rawEntries, latest, projectPath)
     if (prev && sameRunSnapshot(prev.snapshot, candidate)) {
-      cache.current = {
+      const kept: CachedRunSelection = {
         sessionId,
         projectPath,
         latest,
+        byId,
         entryIds,
         rawEntries,
         snapshot: prev.snapshot,
       }
+      cache.current = kept
+      storeGlobalRunCache(key, kept)
       return prev.snapshot
     }
 
@@ -144,10 +190,26 @@ function useRunSnapshot(
           pictures: samePictures(prev.snapshot.pictures, candidate.pictures)
             ? prev.snapshot.pictures
             : candidate.pictures,
+          generatedPictures: samePictures(
+            prev.snapshot.generatedPictures,
+            candidate.generatedPictures,
+          )
+            ? prev.snapshot.generatedPictures
+            : candidate.generatedPictures,
           lastThoughtTitle: candidate.lastThoughtTitle,
         }
       : candidate
-    cache.current = { sessionId, projectPath, latest, entryIds, rawEntries, snapshot: next }
+    const updated: CachedRunSelection = {
+      sessionId,
+      projectPath,
+      latest,
+      byId,
+      entryIds,
+      rawEntries,
+      snapshot: next,
+    }
+    cache.current = updated
+    storeGlobalRunCache(key, updated)
     return next
   })
 }
@@ -386,22 +448,33 @@ export const RunGroup = memo(function RunGroup({
   })
   children.push(...(rowsBefore.get(null) ?? []))
 
+  const showGeneratedGallery = !groupOpen && snapshot.generatedPictures.length > 0
+
   return (
-    <ToolCallGroup
-      className={cn('min-w-0', animation, opening && 'ks-run-opening')}
-      label={label}
-      runningLabel={label}
-      chevron="before"
-      labels={labels}
-      time={computed.known}
-      duration={computed.summary.running ? undefined : computed.total}
-      icons={computed.icons}
-      trail={trail}
-      open={groupOpen}
-      onOpenChange={open}
-    >
-      {children}
-    </ToolCallGroup>
+    <>
+      <ToolCallGroup
+        className={cn('min-w-0', animation, opening && 'ks-run-opening')}
+        label={label}
+        runningLabel={label}
+        chevron="before"
+        labels={labels}
+        time={computed.known}
+        duration={computed.summary.running ? undefined : computed.total}
+        icons={computed.icons}
+        trail={trail}
+        open={groupOpen}
+        onOpenChange={open}
+      >
+        {children}
+      </ToolCallGroup>
+      {showGeneratedGallery && (
+        <GeneratedImageGallery
+          sessionId={sessionId}
+          pictures={snapshot.generatedPictures}
+          className={animation}
+        />
+      )}
+    </>
   )
 }, sameRun)
 

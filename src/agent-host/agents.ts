@@ -78,6 +78,7 @@ import {
 import type { VendorUsage } from './vendor-usage/common'
 import type { ToolListing } from './tool-gateway'
 import {
+  ANTIGRAVITY_ACP_USAGE_VERSION,
   ANTIGRAVITY_PLAN_SIGN_INS,
   ANTIGRAVITY_USAGE_VERSION,
   antigravityAuthStateFile,
@@ -228,6 +229,7 @@ import {
   fingerprintClaudeUserConfig,
   type ClaudeConfigSnapshot,
 } from './claude/config-fingerprint'
+import { claudeAuthMethods } from './claude/connection'
 import { allowsBypassPermissions } from './claude/config'
 import { claudeUpdateChannel, type ClaudeUpdateChannel } from './agents/claude-code'
 import {
@@ -514,6 +516,13 @@ export interface AgentSessionHooks {
    * active background work (background commands, timers, or subagents).
    */
   busySessions?(agentId: AgentId): number
+  /**
+   * Sessions of `agentId` with an active/unfinished ACP conversation or turn activity (including
+   * `waitingBackground`, running non-schedule background tasks, and working subagents), excluding
+   * idle sessions that only hold scheduled timers/crons or post-turn non-blocking waiting cards;
+   * falls back to `busySessions`.
+   */
+  activeTurnSessions?(agentId: AgentId): number
   agentExited(agentId: AgentId, info: ExitInfo): void
   signedIn(agentId: AgentId): void
   /** The agent's sign-in or account changed: release idle live sessions and defer busy ones. */
@@ -823,6 +832,8 @@ class Slot {
   /** Whether the in-flight `limitsRun` already probes Antigravity's plan tier. */
   limitsRunProbesPlan = false
   limitsReadAt = 0
+  /** Whether this Antigravity slot was busy on the previous activity check, to detect busy->idle flushes. */
+  agyWasBusy = false
   /** Earliest timestamp for the next non-forced limits read after a transient failure. */
   limitsNextReadAt = 0
   /** 最近一次瞬时配额读取失败的时间戳，供已过期窗口按短间隔提前重试。 */
@@ -836,6 +847,8 @@ class Slot {
    * account home were busy, so it should flush automatically once all of them become idle.
    */
   limitsDeferred = false
+  /** Timestamp of the last deferred-limits diagnostic event; 0 when not currently deferred. */
+  limitsDeferredLoggedAt = 0
   claudeAuthStatusRun: Promise<void> | null = null
   claudeAuthStatusReadAt = 0
   /** Upgrades an in-flight `claude auth status` probe to report signed-out state when refreshAccount joins it. */
@@ -857,6 +870,8 @@ class Slot {
   optionsRun: Promise<void> | null = null
   /** Queued background options re-read when an account/plan transition occurs mid-start or mid-read. */
   optionsRefreshPending = false
+  /** Deferred options refresh while an Antigravity home has active turns or subagents. */
+  agyOptionsRefreshPending = false
   firstOptionsRun: Promise<void> | null = null
   /** Last OpenCode user-config fingerprint reflected in cached options, or null before baseline. */
   openCodeOptionsFingerprint: string | null = null
@@ -956,6 +971,8 @@ class Slot {
   signInFile: string | null = null
   /** Whether an isolated Antigravity agent currently holds a usable file-backed OAuth token. */
   agyTokenPresent = false
+  /** Whether the default Antigravity account uses file-based token storage with a usable local token file. */
+  agyUsesFileStorage = false
   /** Observed Google account email for an Antigravity agent (from file token or read-only log). */
   agyEmail: string | null = null
   /** Latest observed local identity fingerprint for the default Antigravity agent. */
@@ -1455,8 +1472,11 @@ export class AgentManager {
   private limitsTimer: ReturnType<typeof setInterval> | null = null
   private openCodeWatchEnabled = false
   private readonly openCodeWatchers = new Map<AgentId, () => void>()
-  /** 待在微任务中补刷配额的 Antigravity 目录映射，值为 true 表示空闲后也主动刷新到期/超冷却配额。 */
-  private readonly deferredLimitsHomes = new Map<string, boolean>()
+  /** 待在微任务中补刷配额的 Antigravity 目录映射，记录是否需在空闲后主动跟进刷新。 */
+  private readonly deferredLimitsHomes = new Map<
+    string,
+    { triggerFresh: boolean; becameIdle: boolean }
+  >()
   private stopped = false
   private readonly cliVersions: CliVersions
   private readonly agyLogin = new AntigravityLoginManager()
@@ -2759,7 +2779,10 @@ export class AgentManager {
     this.clearClaudeRuntimeState(slot)
     slot.proxyRestartPending = false
     slot.unhealthyRestartPending = false
-    if (!slot.starting) slot.optionsRefreshPending = false
+    if (!slot.starting) {
+      slot.optionsRefreshPending = false
+      slot.agyOptionsRefreshPending = false
+    }
     this.emitProcesses()
     if (slot.intentionalStop || slot.starting) {
       // A stop we asked for, or a start that failed and reports itself.
@@ -3593,7 +3616,7 @@ export class AgentManager {
         ) {
           continue
         }
-        if (this.antigravityUsageBusy(slot)) {
+        if (this.shouldDeferAntigravityUsage(slot)) {
           this.deferAntigravityLimits(slot)
           continue
         }
@@ -5167,6 +5190,9 @@ export class AgentManager {
       this.scheduleUnhealthyPendingFlush(slot)
       return
     }
+    if (slot.def.id === 'antigravity' && !this.stopped) {
+      this.flushPendingAntigravityOptions(slot)
+    }
     if (live > 0 || !slot.runtime) {
       if (slot.idleTimer) {
         clearTimeout(slot.idleTimer)
@@ -5190,9 +5216,22 @@ export class AgentManager {
   sessionActivityChanged(agentId: AgentId): void {
     const slot = this.slots.get(agentId)
     if (!slot) return
-    // 会话从忙碌转为空闲时，除了补刷此前延后的请求，也立即跟进已过冷却或已过期的 Antigravity 配额。
-    this.scheduleDeferredLimitsFlush(slot, true)
     const busy = (this.hooks.busySessions ?? this.hooks.liveSessions)(agentId)
+    const agyBusy =
+      slot.def.id === 'antigravity'
+        ? (this.hooks.activeTurnSessions ?? this.hooks.busySessions ?? this.hooks.liveSessions)(
+            agentId,
+          )
+        : busy
+    const wasBusy = slot.agyWasBusy
+    slot.agyWasBusy = agyBusy > 0
+    const becameIdle = wasBusy && agyBusy === 0
+    // When sessions become idle or pause into background wait, flush deferred reads and follow up
+    // on expired or cooldown-eligible Antigravity limits.
+    this.scheduleDeferredLimitsFlush(slot, true, becameIdle)
+    if (slot.def.id === 'antigravity' && agyBusy === 0 && !this.stopped) {
+      this.flushPendingAntigravityOptions(slot)
+    }
     if (busy === 0 && slot.proxyRestartPending && !this.stopped) {
       this.scheduleProxyPendingFlush(slot)
     }
@@ -5320,6 +5359,7 @@ export class AgentManager {
     slot.proxyRestartPending = false
     slot.unhealthyRestartPending = false
     slot.optionsRefreshPending = false
+    slot.agyOptionsRefreshPending = false
     this.givenUp.set(launched, slot)
     this.emitProcesses()
     void this.reapTree(slot, launched)
@@ -5369,7 +5409,7 @@ export class AgentManager {
     this.openCodeWatchers.clear()
     this.deferredLimitsHomes.clear()
     for (const slot of this.slots.values()) {
-      slot.limitsDeferred = false
+      this.clearAntigravityLimitsDeferred(slot)
       slot.openCodeRestartPending = false
       slot.openCodeOptionsDirty = false
       slot.openCodeProbedFingerprint = null
@@ -5483,7 +5523,40 @@ export class AgentManager {
         slot.accountRefused = true
         this.emit(slot)
       },
-      ...(slot.def.id === 'antigravity' ? { isBusy: () => this.antigravityBusy(slot) } : {}),
+      ...(slot.def.id === 'antigravity'
+        ? {
+            isBusy: () => this.antigravityBusy(slot),
+            limitsObserved: (limits: PlanLimit[], now: number) => {
+              if (limits.length === 0 || throughGateway(slot)) return
+              const merged = limits.map((limit) => {
+                if (limit.models && limit.models.length > 0) return limit
+                const existing = slot.limits.get(limit.window)
+                const models = existing?.models
+                const existingReset =
+                  existing?.resetsAt !== null && existing?.resetsAt !== undefined
+                    ? existing.resetsAt
+                    : null
+                const keepExistingReset =
+                  limit.resetsAt !== null &&
+                  existingReset !== null &&
+                  (Math.abs(existingReset - limit.resetsAt) < 60_000 ||
+                    (limit.window.startsWith('five_hour_') &&
+                      existingReset > now &&
+                      existingReset <= now + 6 * 60 * 60 * 1_000 &&
+                      limit.resetsAt > now + 6 * 60 * 60 * 1_000))
+                const resetsAt = keepExistingReset ? existingReset : limit.resetsAt
+                return {
+                  ...limit,
+                  resetsAt,
+                  ...(models && models.length > 0 ? { models: [...models] } : {}),
+                }
+              })
+              this.applyVendorUsage(slot, { limits: merged, balances: [] }, now)
+              this.resetLimitsBackoff(slot)
+              this.limitsReadEnded(slot, null)
+            },
+          }
+        : {}),
     }
   }
 
@@ -5507,7 +5580,7 @@ export class AgentManager {
       slot.agyEmail = null
       slot.limits.clear()
       slot.limitsReadAt = 0
-      slot.limitsDeferred = false
+      this.clearAntigravityLimitsDeferred(slot)
     }
     const enriched =
       agyWithoutAuthStatus && slot.agyEmail ? { ...account, email: slot.agyEmail } : account
@@ -5947,7 +6020,7 @@ export class AgentManager {
       await this.syncCodexConfiguredAccount(slot)
     }
     if (!force && slot.signIn === 'required') {
-      slot.limitsDeferred = false
+      this.clearAntigravityLimitsDeferred(slot)
       return
     }
     if (slot.limitsRun) {
@@ -5981,7 +6054,7 @@ export class AgentManager {
       await this.syncAntigravityIdentity(slot)
       if (slot.limitsRun) return slot.limitsRun
       if (slot.signIn === 'required') {
-        slot.limitsDeferred = false
+        this.clearAntigravityLimitsDeferred(slot)
         return
       }
       now = Date.now()
@@ -5994,14 +6067,24 @@ export class AgentManager {
       return
     }
     if (!force && now - slot.limitsReadAt < minGapOf(expired)) {
-      slot.limitsDeferred = false
+      this.clearAntigravityLimitsDeferred(slot)
       return
     }
-    if (!force && this.antigravityUsageBusy(slot)) {
-      this.deferAntigravityLimits(slot)
-      return
+    if (!force && this.shouldDeferAntigravityUsage(slot)) {
+      if (!inCooldown && slot.def.id === 'antigravity' && !this.ownHome(slot)) {
+        await this.syncAntigravityIdentity(slot)
+        if (slot.limitsRun) return slot.limitsRun
+        if (slot.signIn === 'required') {
+          this.clearAntigravityLimitsDeferred(slot)
+          return
+        }
+      }
+      if (this.shouldDeferAntigravityUsage(slot)) {
+        this.deferAntigravityLimits(slot)
+        return
+      }
     }
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
     const probesPlan = (slot.def.id === 'antigravity' || slot.def.id === 'codex') && probePlan
     slot.limitsRunProbesPlan = probesPlan
     slot.limitsRun = this.afterOpenings(slot)
@@ -6845,7 +6928,7 @@ export class AgentManager {
    */
   private async readAntigravityLimits(slot: Slot, force = false, probePlan = false): Promise<void> {
     await slot.h.binaryVersionAsked
-    const ownHome = this.ownHome(slot)
+    const { ownHome, home } = this.antigravityHome(slot)
     const detection = slot.h.detection
     const version =
       slot.init?.version ??
@@ -6866,10 +6949,22 @@ export class AgentManager {
     if (beforeSync.accountSwitched || slot.agyPlanNeedsRefresh) {
       await this.releaseAfterAntigravitySwitch(slot)
     }
-    // 独立文件 Token 账号会在不含 conversations 的探针目录内执行，不与活跃会话冲突；仅默认账号需检查忙碌状态。
-    if (!force && this.antigravityUsageBusy(slot)) {
-      this.deferAntigravityLimits(slot)
-      return
+    // Isolated probe accounts (added accounts and file-backed default accounts) run `agy usage --json`
+    // in a probe home without `conversations/`, avoiding races with active ACP sessions. Keyring-backed
+    // default accounts prefer in-process ACP `/usage` on agy 1.5.31+ while busy, or defer.
+    if (this.antigravityUsageBusy(slot)) {
+      if (antigravityLimitsRead(method) === 'none') return
+      if ((!force || !probePlan) && this.canReadAntigravityOverAcp(slot)) {
+        const liveLimits = await slot.runtime!.connection.readLiveLimits!([...slot.limits.values()])
+        if (liveLimits && liveLimits.length > 0) {
+          this.applyVendorUsage(slot, { limits: liveLimits, balances: [] }, Date.now())
+          return
+        }
+      }
+      if (!force) {
+        this.deferAntigravityLimits(slot)
+        return
+      }
     }
     let signInProbed = false
     if (ownHome) {
@@ -6905,8 +7000,25 @@ export class AgentManager {
     const baseEnv = { ...this.startEnv(slot), ...command.env }
     const env = ownHome ? withHome(baseEnv, ownHome, this.deps.platform) : baseEnv
     await mkdir(this.deps.reportsDir, { recursive: true })
-    // 在拉起 `agy usage --json` 前再次复核默认账号是否刚进入忙碌状态，防止等待预检期间发生并发冲突。
+    let isolatedTokenHome: string | null = ownHome
+    if (!ownHome && this.antigravityUsesIsolatedProbe(slot)) {
+      const tokenSummary = await readAgyTokenSummary(antigravityTokenFile(home, this.deps.platform))
+      if (tokenSummary.usable) {
+        isolatedTokenHome = home
+      } else {
+        slot.agyUsesFileStorage = false
+      }
+    }
+    // Re-check busy status right before spawning `agy usage --json` (including if a default-account
+    // file token became unavailable above and fell back to the shared home).
     if (!force && this.antigravityUsageBusy(slot)) {
+      if (this.canReadAntigravityOverAcp(slot)) {
+        const liveLimits = await slot.runtime!.connection.readLiveLimits!([...slot.limits.values()])
+        if (liveLimits && liveLimits.length > 0) {
+          this.applyVendorUsage(slot, { limits: liveLimits, balances: [] }, Date.now())
+          return
+        }
+      }
       this.deferAntigravityLimits(slot)
       return
     }
@@ -6923,7 +7035,7 @@ export class AgentManager {
           platform: this.deps.platform,
           timeoutMs: 30_000,
           version,
-          isolatedTokenHome: ownHome,
+          isolatedTokenHome,
           ...(this.deps.runProgram ? { run: this.deps.runProgram } : {}),
         },
         now,
@@ -7064,12 +7176,28 @@ export class AgentManager {
   }
 
   /**
-   * Whether any Antigravity slot sharing `slot`'s home directory currently has busy sessions
-   * (running turns, pending approvals/prompts, or active background commands/subagents).
+   * Whether `slot` executes `agy usage --json` inside an isolated probe home
+   * (`<home>/.kettu-usage-probe`, without `conversations/`), avoiding upstream
+   * `antigravity-cli#1884` races with active ACP sessions.
+   */
+  private antigravityUsesIsolatedProbe(slot: Slot): boolean {
+    if (slot.def.id !== 'antigravity') return false
+    if (this.ownHome(slot) !== null) return true
+    if (!slot.agyUsesFileStorage) return false
+    const detection = slot.h.detection
+    const version =
+      slot.init?.version ??
+      this.programVersion(slot.h, detection?.state === 'available' ? detection.spec : null)
+    return version === null || supportsAgyIsolation(version)
+  }
+
+  /**
+   * Whether any Antigravity slot sharing `slot`'s home directory currently has active ACP
+   * conversation or turn activity that could race with `agy` CLI startup recovery.
    */
   private antigravityBusy(slot: Slot): boolean {
     if (slot.def.id !== 'antigravity') return false
-    const busyCount = this.hooks.busySessions
+    const busyCount = this.hooks.activeTurnSessions ?? this.hooks.busySessions
     if (!busyCount) return false
     if (busyCount(slot.id) > 0) return true
     const targetHome = pathKey(this.antigravityHome(slot).home, this.deps.platform)
@@ -7082,16 +7210,17 @@ export class AgentManager {
   }
 
   /**
-   * 判断当前槽位读取 `agy usage --json` 是否需要因活跃会话而延后：
-   * - 独立文件 Token 账号运行在不含 conversations 的专用探针目录内，不会触发上游 #1884，但自身高并发（>=3 个忙碌会话）时同样延后以避免子进程争抢 CPU/IO；
-   * - 默认账号走系统钥匙串，仍共用用户主目录，因此活跃会话运行期间延后并在空闲时立刻补刷。
+   * Whether reading `agy usage --json` for `slot` must defer due to active sessions:
+   * - Isolated probe accounts (added `antigravity~*` accounts and file-backed default accounts)
+   *   run inside `<home>/.kettu-usage-probe` without `conversations/`, so they never trigger
+   *   upstream `antigravity-cli#1884` and never defer for busy sessions (per-slot `limitsRun`,
+   *   `limitsMs` cooldown, and `afterOpenings()` prevent overlap).
+   * - Keyring-backed default accounts share the user's home directory, so they defer while
+   *   active ACP turns/activity are running on that home.
    */
   private antigravityUsageBusy(slot: Slot): boolean {
     if (slot.def.id !== 'antigravity') return false
-    if (this.ownHome(slot)) {
-      const busyOf = this.hooks.busySessions ?? this.hooks.liveSessions
-      return busyOf(slot.id) >= 3
-    }
+    if (this.antigravityUsesIsolatedProbe(slot)) return false
     return this.antigravityBusy(slot)
   }
 
@@ -7113,21 +7242,63 @@ export class AgentManager {
     return antigravityLimitsRead(slot.signInMethod) === 'read'
   }
 
+  /**
+   * Whether `slot` can read refreshed plan limits in-process via `agy acp` 1.5.31+'s `/usage`
+   * slash command on an already-running session child without spawning a second `agy` process.
+   */
+  private canReadAntigravityOverAcp(slot: Slot): boolean {
+    if (slot.def.id !== 'antigravity') return false
+    const runtime = slot.runtime
+    if (!runtime || runtime.connection.isClosed || !runtime.connection.readLiveLimits) return false
+    if (this.hooks.liveSessions(slot.id) <= 0) return false
+    const version =
+      runtime.init.version ??
+      slot.init?.version ??
+      this.programVersion(
+        slot.h,
+        slot.h.detection?.state === 'available' ? slot.h.detection.spec : null,
+      )
+    return versionAtLeast(version, ANTIGRAVITY_ACP_USAGE_VERSION)
+  }
+
+  /** Whether reading Antigravity limits right now must be deferred due to busy sessions. */
+  private shouldDeferAntigravityUsage(slot: Slot): boolean {
+    return this.antigravityUsageBusy(slot) && !this.canReadAntigravityOverAcp(slot)
+  }
+
+  private clearAntigravityLimitsDeferred(slot: Slot): void {
+    slot.limitsDeferred = false
+    slot.limitsDeferredLoggedAt = 0
+  }
+
   private deferAntigravityLimits(slot: Slot): void {
-    if (slot.limitsDeferred) return
-    slot.limitsDeferred = true
-    this.deps.diagnostics.event(slot.id, 'limits read deferred', 'busy sessions')
+    slot.agyWasBusy = true
+    const now = Date.now()
+    if (!slot.limitsDeferred) {
+      slot.limitsDeferred = true
+      slot.limitsDeferredLoggedAt = now
+      this.deps.diagnostics.event(slot.id, 'limits read deferred', 'busy sessions')
+      return
+    }
+    if (now - slot.limitsDeferredLoggedAt >= DEFERRED_LIMITS_LOG_INTERVAL_MS) {
+      slot.limitsDeferredLoggedAt = now
+      const detail =
+        slot.limitsReadAt > 0
+          ? `busy sessions (last read ${Math.max(0, Math.round((now - slot.limitsReadAt) / 60_000))}m ago)`
+          : 'busy sessions'
+      this.deps.diagnostics.event(slot.id, 'limits read still deferred', detail)
+    }
   }
 
   /**
    * 在微任务中补刷 Antigravity 配额，确保连续 turn 切换稳定后再触发：
    * - `triggerFresh = false`：仅补刷之前因忙碌被延后的读取；
-   * - `triggerFresh = true`（会话活动状态变化时）：账号进入空闲瞬间，若已有窗口过期或距上次读取已满冷却期，也主动跟进刷新。
+   * - `triggerFresh = true`（会话活动状态变化时）：账号进入空闲瞬间，若此前被延后、刚从忙碌转空闲，或已有窗口过期/超冷却，立即跟进刷新。
    */
-  private scheduleDeferredLimitsFlush(slot: Slot, triggerFresh = false): void {
+  private scheduleDeferredLimitsFlush(slot: Slot, triggerFresh = false, becameIdle = false): void {
     if (this.stopped || slot.def.id !== 'antigravity') return
     const targetHome = pathKey(this.antigravityHome(slot).home, this.deps.platform)
-    let hasCandidate = triggerFresh
+    let hasCandidate = triggerFresh || becameIdle
     if (!hasCandidate) {
       for (const peer of this.slots.values()) {
         if (peer.def.id !== 'antigravity' || !peer.limitsDeferred) continue
@@ -7140,20 +7311,21 @@ export class AgentManager {
     if (!hasCandidate) return
     const existing = this.deferredLimitsHomes.get(targetHome)
     if (existing !== undefined) {
-      if (triggerFresh && !existing) this.deferredLimitsHomes.set(targetHome, true)
+      if (triggerFresh) existing.triggerFresh = true
+      if (becameIdle) existing.becameIdle = true
       return
     }
-    this.deferredLimitsHomes.set(targetHome, triggerFresh)
+    this.deferredLimitsHomes.set(targetHome, { triggerFresh, becameIdle })
     queueMicrotask(() => {
-      const shouldTriggerFresh = this.deferredLimitsHomes.get(targetHome) === true
+      const pending = this.deferredLimitsHomes.get(targetHome)
       this.deferredLimitsHomes.delete(targetHome)
-      if (this.stopped) return
+      if (this.stopped || !pending) return
       const now = Date.now()
       for (const peer of this.slots.values()) {
         if (peer.def.id !== 'antigravity') continue
         if (pathKey(this.antigravityHome(peer).home, this.deps.platform) !== targetHome) continue
         if (this.isDisabled(peer.id) || peer.limitsRun) continue
-        if (this.antigravityUsageBusy(peer)) continue
+        if (this.shouldDeferAntigravityUsage(peer)) continue
         const expired = this.hasExpiredLimits(peer, now)
         if (
           throughGateway(peer) ||
@@ -7161,23 +7333,30 @@ export class AgentManager {
           peer.signIn === 'required' ||
           this.isLimitsInBackoff(peer, now, expired)
         ) {
-          peer.limitsDeferred = false
+          this.clearAntigravityLimitsDeferred(peer)
           continue
         }
-        const expiredCooldownMs = Math.min(this.timings.limitsMs, 15_000)
+        const shortDebounceMs = Math.min(this.timings.limitsMs, EXPIRED_LIMITS_DEBOUNCE_MS)
+        const skipCooldown =
+          peer.limitsDeferred ||
+          (pending.becameIdle &&
+            this.canReadAntigravityInBackground(peer) &&
+            now - peer.limitsReadAt >= shortDebounceMs)
         const freshDue =
-          shouldTriggerFresh &&
+          pending.triggerFresh &&
           this.canReadAntigravityInBackground(peer) &&
-          ((expired && now - peer.limitsReadAt >= expiredCooldownMs) ||
+          ((expired && now - peer.limitsReadAt >= shortDebounceMs) ||
             now - peer.limitsReadAt >= this.timings.limitsMs)
-        if (!peer.limitsDeferred && !freshDue) continue
-        this.refreshLimits(peer.id).catch((error: unknown) => {
-          const message = (error as Error).message
-          this.deps.diagnostics.log(
-            'warn',
-            `${peer.name}: the deferred plan limits read failed: ${message}`,
-          )
-        })
+        if (!skipCooldown && !freshDue) continue
+        this.refreshLimits(peer.id, skipCooldown ? { skipCooldown: true } : undefined).catch(
+          (error: unknown) => {
+            const message = (error as Error).message
+            this.deps.diagnostics.log(
+              'warn',
+              `${peer.name}: the deferred plan limits read failed: ${message}`,
+            )
+          },
+        )
       }
     })
   }
@@ -7359,48 +7538,52 @@ export class AgentManager {
           changed = true
         }
       }
-    } else if (!slot.runtime?.init.capabilities.authStatus) {
+    } else {
       // Default Antigravity agent: read-only local log/file lookup so external `agy` switches
-      // refresh cached identity without triggering OS keychain prompts or overriding live
-      // `auth/status` identity.
+      // refresh cached identity (and detect file-backed token storage) without triggering OS
+      // keychain prompts or overriding live `auth/status` identity.
       const observed = await readDefaultAgyObservedIdentity(home, this.deps.platform).catch(() => ({
         email: null,
         usesFileStorage: null,
         sourceKey: null,
+        tokenUsable: false,
       }))
       if (slot.agyStateEpoch !== epoch) return { method: slot.signInMethod, accountSwitched: false }
-      const stalePreLogout =
-        observed.sourceKey !== null && observed.sourceKey === slot.agyClearedIdentityKey
-      if (!stalePreLogout && observed.email) {
-        slot.agyClearedIdentityKey = null
-        slot.agyIdentityKey = observed.sourceKey
-        if (slot.agyEmail !== observed.email) {
-          slot.agyEmail = observed.email
-          changed = true
-        }
-        const isApiKey = slot.account?.kind === 'api_key' || method === 'gemini-api-key'
-        if (slot.signIn !== 'required' && !isApiKey) {
-          const switched = Boolean(beforeEmail && beforeEmail !== observed.email)
-          if (switched) {
-            accountSwitched = true
-            slot.account = { kind: 'account', label: '', email: observed.email }
-            slot.limits.clear()
-            slot.limitsReadAt = 0
-            this.clearLimitsError(slot)
-            this.resetLimitsBackoff(slot)
-            slot.answeredSignIn = null
-            slot.signInAnswered = false
-            slot.agyPlanNeedsRefresh = true
-            method = this.decideSignIn(slot)
+      slot.agyUsesFileStorage = observed.usesFileStorage === true && observed.tokenUsable === true
+      if (!slot.runtime?.init.capabilities.authStatus) {
+        const stalePreLogout =
+          observed.sourceKey !== null && observed.sourceKey === slot.agyClearedIdentityKey
+        if (!stalePreLogout && observed.email) {
+          slot.agyClearedIdentityKey = null
+          slot.agyIdentityKey = observed.sourceKey
+          if (slot.agyEmail !== observed.email) {
+            slot.agyEmail = observed.email
             changed = true
-          } else if (slot.account?.kind === 'account') {
-            if (slot.account.email !== observed.email) {
-              slot.account = { ...slot.account, email: observed.email }
+          }
+          const isApiKey = slot.account?.kind === 'api_key' || method === 'gemini-api-key'
+          if (slot.signIn !== 'required' && !isApiKey) {
+            const switched = Boolean(beforeEmail && beforeEmail !== observed.email)
+            if (switched) {
+              accountSwitched = true
+              slot.account = { kind: 'account', label: '', email: observed.email }
+              slot.limits.clear()
+              slot.limitsReadAt = 0
+              this.clearLimitsError(slot)
+              this.resetLimitsBackoff(slot)
+              slot.answeredSignIn = null
+              slot.signInAnswered = false
+              slot.agyPlanNeedsRefresh = true
+              method = this.decideSignIn(slot)
+              changed = true
+            } else if (slot.account?.kind === 'account') {
+              if (slot.account.email !== observed.email) {
+                slot.account = { ...slot.account, email: observed.email }
+                changed = true
+              }
+            } else if (!slot.account && slot.signIn === 'signed-in') {
+              slot.account = { kind: 'account', label: '', email: observed.email }
               changed = true
             }
-          } else if (!slot.account && slot.signIn === 'signed-in') {
-            slot.account = { kind: 'account', label: '', email: observed.email }
-            changed = true
           }
         }
       }
@@ -7803,7 +7986,7 @@ export class AgentManager {
     slot.account = null
     slot.grokIdentityCache = null
     slot.limits.clear()
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
     slot.balances = []
     slot.resets = null
     slot.resetsError = null
@@ -7833,11 +8016,15 @@ export class AgentManager {
     } else if (slot.account?.kind === 'none') {
       slot.account = null
     }
+    if (slot.def.id === 'antigravity' && !gateway && !slot.account && slot.agyEmail) {
+      slot.account = { kind: 'account', label: '', email: slot.agyEmail }
+    }
     // 成功读到厂商配额即证明当前凭据有效，需同步翻转登录态避免卡在「需要登录」。
     slot.signIn = 'signed-in'
     slot.credentialExpired = false
     slot.accountRefused = false
     slot.limitsReadAt = now
+    this.clearAntigravityLimitsDeferred(slot)
     this.clearLimitsError(slot)
     const dropLimits = gateway || (usage.account?.kind === 'api_key' && usage.limits.length === 0)
     slot.limits = new Map(
@@ -7901,6 +8088,18 @@ export class AgentManager {
     return agentError(error)
   }
 
+  private flushPendingAntigravityOptions(slot: Slot): void {
+    if (this.stopped || slot.def.id !== 'antigravity') return
+    const targetHome = pathKey(this.antigravityHome(slot).home, this.deps.platform)
+    for (const candidate of this.slots.values()) {
+      if (candidate.def.id !== 'antigravity' || !candidate.agyOptionsRefreshPending) continue
+      if (pathKey(this.antigravityHome(candidate).home, this.deps.platform) !== targetHome) continue
+      if (this.antigravityBusy(candidate)) continue
+      candidate.agyOptionsRefreshPending = false
+      this.scheduleOptionsRefresh(candidate)
+    }
+  }
+
   /**
    * Schedules a background options re-read after a meaningful account or subscription-plan change
    * on a signed-in running agent. Coalesces concurrent requests so an in-flight read runs one
@@ -7909,6 +8108,10 @@ export class AgentManager {
   private scheduleOptionsRefresh(slot: Slot): void {
     if (this.stopped || !this.has(slot.id) || this.isDisabled(slot.id)) return
     if (slot.signIn === 'required') return
+    if (slot.def.id === 'antigravity' && this.antigravityBusy(slot)) {
+      slot.agyOptionsRefreshPending = true
+      return
+    }
     if (!slot.runtime) {
       if (slot.starting) slot.optionsRefreshPending = true
       return
@@ -7967,6 +8170,13 @@ export class AgentManager {
     // A limits report running meanwhile reads them too.
     await slot.limitsRun?.catch(() => {})
     if (slot.signIn === 'required') return null
+    if (slot.def.id === 'antigravity' && this.antigravityBusy(slot)) {
+      // Spawning a temporary hidden `agy acp` process in the shared `appDataDir` while active
+      // turns or subagents are running triggers startup SQLite recovery on
+      // `conversation_summaries.db`. Defer until the Antigravity home becomes idle.
+      slot.agyOptionsRefreshPending = true
+      return null
+    }
     const prevState = slot.state
     const prevDetail = slot.detail
     const prevFailures = [...slot.failures]
@@ -8207,6 +8417,14 @@ export class AgentManager {
       return
     }
     if (slot.signIn === 'required') return
+    if (
+      slot.def.id === 'antigravity' &&
+      this.antigravityBusy(slot) &&
+      this.hooks.optionsKnown(agentId)
+    ) {
+      slot.agyOptionsRefreshPending = true
+      return
+    }
     if (!runtime.connection.unpromptedSessions) {
       if (genericCheck) slot.genericOptionsUnsupportedFingerprint = genericCheck.fingerprint
       return
@@ -8293,6 +8511,7 @@ export class AgentManager {
       return null
     }
     try {
+      slot.agyOptionsRefreshPending = false
       if (setup.config.length > 0) {
         this.hooks.optionsSeen(agentId, setup.config, dir, setup.modelLevels, setup.modelSpeeds)
       }
@@ -10039,7 +10258,7 @@ export class AgentManager {
     if (slot.signIn === 'required' && slot.credentialExpired === nextExpired) return
     slot.signIn = 'required'
     slot.credentialExpired = nextExpired
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
     this.emit(slot)
   }
 
@@ -10111,7 +10330,7 @@ export class AgentManager {
     if (slot.signIn === 'required' && slot.credentialExpired === nextExpired) return
     slot.signIn = 'required'
     slot.credentialExpired = nextExpired
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
     this.emit(slot)
   }
 
@@ -10321,6 +10540,7 @@ export class AgentManager {
       slot.signInAnswered = false
       slot.limits.clear()
       slot.limitsReadAt = 0
+      this.clearAntigravityLimitsDeferred(slot)
       this.emit(slot)
       await this.hooks.accountChanged(agentId)
       return
@@ -10340,10 +10560,12 @@ export class AgentManager {
     slot.grokIdentityCache = null
     slot.limits.clear()
     slot.limitsReadAt = 0
+    this.clearAntigravityLimitsDeferred(slot)
     slot.answeredSignIn = null
     slot.signInAnswered = false
     if (slot.def.id === 'antigravity') {
       slot.agyStateEpoch++
+      slot.agyUsesFileStorage = false
       slot.agyEmail = null
       slot.agyPlanNeedsRefresh = false
       slot.agyClearedIdentityKey = await this.captureAgyIdentityKey(slot)
@@ -10392,7 +10614,7 @@ export class AgentManager {
     slot.accountRefused = false
     slot.limits.clear()
     slot.limitsReadAt = 0
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
     slot.answeredSignIn = null
     slot.signInAnswered = false
     this.emit(slot)
@@ -10487,6 +10709,7 @@ export class AgentManager {
     slot.credentialExpired = false
     if (signIn !== undefined) slot.signIn = signIn
     slot.agyStateEpoch++
+    slot.agyUsesFileStorage = false
     slot.account = null
     slot.agyEmail = null
     slot.answeredSignIn = null
@@ -10494,6 +10717,7 @@ export class AgentManager {
     slot.agyPlanNeedsRefresh = true
     slot.limits.clear()
     slot.limitsReadAt = 0
+    this.clearAntigravityLimitsDeferred(slot)
     this.clearLimitsError(slot)
     this.resetLimitsBackoff(slot)
   }
@@ -11207,6 +11431,36 @@ export class AgentManager {
       authMethods.splice(0, authMethods.length, ...(terminal ? [terminal] : []), ...kept)
     }
     const terminalShell = this.terminalShellKind()
+    if (
+      slot.def.id === 'claude-code' &&
+      this.has(agentId) &&
+      !signsInWithKeyOnly(agentId) &&
+      authMethods.length === 0 &&
+      h.detection?.state === 'available'
+    ) {
+      // Expose terminal login before Claude's SDK connection initializes (including right after
+      // native binary installation when the SDK package has not been downloaded yet).
+      const env = this.deps.env.agentEnv(agentId)
+      const cliVar = slot.def.cli?.variable
+      const cliCommand =
+        (this.running(slot) ? slot.launchSpec?.cli : null)?.trim() ||
+        h.detection.spec?.cli?.trim() ||
+        h.detection.cli?.path?.trim() ||
+        (cliVar ? getEnv(env, cliVar, platform)?.trim() : undefined) ||
+        slot.def.cli?.command ||
+        'claude'
+      for (const method of claudeAuthMethods(env, cliCommand, platform)) {
+        authMethods.push({
+          id: method.id,
+          name: method.name,
+          ...(method.description ? { description: method.description } : {}),
+          type: method.type,
+          ...(method.type === 'terminal'
+            ? { command: this.signInCommand(slot, display, method, folderEnv, folderArgs) }
+            : {}),
+        })
+      }
+    }
     if (slot.def.id === 'gemini' && this.has(agentId) && authMethods.length === 0) {
       const launched = slot.def.launch.kind === 'package' ? (slot.def.launch.args ?? []) : []
       authMethods.push(
@@ -11985,6 +12239,8 @@ const LIMITS_BACKOFF_BASE_CAP_MS = 60_000
 const LIMITS_BACKOFF_MAX_MS = 15 * 60_000
 /** 空闲 Antigravity 账号已有配额缓存时的最大陈旧阈值（15 分钟），超时后由后台定时自动补刷。 */
 const IDLE_ANTIGRAVITY_STALE_MS = 15 * 60_000
+/** Rate limit for repeated diagnostic events while Antigravity plan limit reads remain deferred. */
+const DEFERRED_LIMITS_LOG_INTERVAL_MS = 15 * 60_000
 
 /** Waits for `promise`, which never rejects, for at most `ms`. */
 function settledWithin(promise: Promise<void>, ms: number): Promise<void> {

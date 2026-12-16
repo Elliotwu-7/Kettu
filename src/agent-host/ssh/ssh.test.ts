@@ -19,6 +19,7 @@ import {
   probeManagedSshServers,
   resolveSshAgentEndpoint,
   SshClientPool,
+  SshExecAbortedError,
 } from './client-pool'
 import { evaluateSshExecPolicy } from './policy'
 import {
@@ -72,11 +73,24 @@ function generateEd25519Key(): { pair: { private: string; public: string }; key:
 async function startMockSshd(options: {
   hostKeyPem: string
   allowedUser: string
+  allowedPassword?: string
   allowedKey?: ParsedKey
   maxAuthTries?: number
+  onAuthAttempt?: (method: string, username: string) => void
   onPublicKeyAttempt?: () => void
   authDelayMs?: number
   execHandler: (command: string) => { code: number; stdout?: string; stderr?: string }
+  execStreamHandler?: (
+    command: string,
+    stream: import('ssh2').ServerChannel,
+    client: import('ssh2').Connection,
+  ) => void
+  onExecRequest?: (
+    command: string,
+    acceptExec: () => import('ssh2').ServerChannel,
+    rejectExec: () => void,
+    client: import('ssh2').Connection,
+  ) => boolean
   files?: Record<string, string>
   dropSftpOnRead?: boolean
 }): Promise<MockSshd> {
@@ -87,11 +101,29 @@ async function startMockSshd(options: {
   const fingerprint = formatHostKeyFingerprint(parsedHost.getPublicSSH())
   const algorithm = parsedHost.type
 
+  const connections = new Set<import('ssh2').Connection>()
   const server = new SshServer({ hostKeys: [options.hostKeyPem] }, (client) => {
+    connections.add(client)
+    client.once('close', () => {
+      connections.delete(client)
+    })
     let attempts = 0
     client.on('error', () => {})
     client.on('authentication', (ctx) => {
+      options.onAuthAttempt?.(ctx.method, ctx.username)
       const handle = () => {
+        if (options.allowedPassword !== undefined) {
+          if (
+            ctx.username === options.allowedUser &&
+            ctx.method === 'password' &&
+            ctx.password === options.allowedPassword
+          ) {
+            ctx.accept()
+          } else {
+            ctx.reject()
+          }
+          return
+        }
         if (options.allowedKey) {
           if (ctx.method === 'publickey') {
             options.onPublicKeyAttempt?.()
@@ -131,8 +163,15 @@ async function startMockSshd(options: {
     client.on('ready', () => {
       client.on('session', (accept) => {
         const session = accept()
-        session.on('exec', (acceptExec, _rejectExec, info) => {
+        session.on('exec', (acceptExec, rejectExec, info) => {
+          if (options.onExecRequest?.(info.command, acceptExec, rejectExec, client)) {
+            return
+          }
           const stream = acceptExec()
+          if (options.execStreamHandler) {
+            options.execStreamHandler(info.command, stream, client)
+            return
+          }
           const result = options.execHandler(info.command)
           if (result.stdout) stream.write(result.stdout)
           if (result.stderr) stream.stderr.write(result.stderr)
@@ -201,7 +240,17 @@ async function startMockSshd(options: {
     port,
     fingerprint,
     algorithm,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve())
+        for (const conn of connections) {
+          try {
+            conn.end()
+          } catch {
+            // Ignore teardown errors.
+          }
+        }
+      }),
   }
 }
 
@@ -400,7 +449,23 @@ describe('Managed SSH engine, policy gate and MCP tools (in-memory SSHD)', () =>
     }
     const secrets: SshSecretsPush = { byId: {}, plainText: false }
 
-    // 1. 批量探测两台绑定同一 SSH Agent 的服务器：串行执行（maxConcurrentSignOps === 1）且限定公钥一次命中。
+    // 1. Unpinned servers stop at TOFU host-key capture without touching the SSH agent.
+    const unpinnedProbes = await probeManagedSshServers(
+      [server1, server2],
+      [server1, server2],
+      [pinnedCred],
+      secrets,
+    )
+    expect(unpinnedProbes.map((p) => [p.serverId, p.status])).toEqual([
+      ['agent-server-1', 'new_fingerprint'],
+      ['agent-server-2', 'new_fingerprint'],
+    ])
+    expect(signatures).toBe(0)
+    expect(pubkeyAttempts).toBe(0)
+
+    // Pin host keys and verify batch agent probes serialize signing and satisfy MaxAuthTries=3.
+    server1.hostKey = { algorithm: sshd1.algorithm, fingerprint: sshd1.fingerprint, verifiedAt: 1 }
+    server2.hostKey = { algorithm: sshd2.algorithm, fingerprint: sshd2.fingerprint, verifiedAt: 1 }
     const probes = await probeManagedSshServers(
       [server1, server2],
       [server1, server2],
@@ -408,15 +473,13 @@ describe('Managed SSH engine, policy gate and MCP tools (in-memory SSHD)', () =>
       secrets,
     )
     expect(probes.map((p) => [p.serverId, p.status])).toEqual([
-      ['agent-server-1', 'new_fingerprint'],
-      ['agent-server-2', 'new_fingerprint'],
+      ['agent-server-1', 'verified'],
+      ['agent-server-2', 'verified'],
     ])
     expect(maxConcurrentSignOps).toBe(1)
-    // 每台服务器仅需 query + signed 2 次尝试即可完成认证，远低于 MaxAuthTries=3。
     expect(pubkeyAttempts).toBe(2)
 
-    // 2. 信任指纹后执行命令，随后篡改指纹确认不会发起新的 Agent 签名。
-    server1.hostKey = { algorithm: sshd1.algorithm, fingerprint: sshd1.fingerprint, verifiedAt: 1 }
+    // 2. Execute a command with pinned host key, then tamper with the fingerprint and confirm no new signing occurs.
     const execOptions = {
       sessionId: 'agent-session',
       server: server1,
@@ -777,6 +840,143 @@ describe('Managed SSH engine, policy gate and MCP tools (in-memory SSHD)', () =>
     expect(probe.status).toBe('new_fingerprint')
     expect(probe.username).toBe('张三')
     expect(probe.fingerprint).toBe(node.fingerprint)
+
+    winServer.hostKey = { algorithm: node.algorithm, fingerprint: node.fingerprint, verifiedAt: 1 }
+    const verifiedProbe = await probeManagedSshServer(winServer, [winServer], credentials, secrets)
+    expect(verifiedProbe.status).toBe('verified')
+    expect(verifiedProbe.username).toBe('张三')
+  })
+
+  it('captures TOFU host key without authenticating or running remote OS exec until host key is pinned', async () => {
+    const clientKey = generateRsaPem()
+    const hostKey = generateRsaPem()
+    const authAttempts: { method: string; username: string }[] = []
+    const execCommands: string[] = []
+    let agentRequests = 0
+
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-tofu-agent-'))
+    closers.push(() => rm(dir, { recursive: true, force: true }))
+    const agentSocketPath =
+      process.platform === 'win32'
+        ? String.raw`\\.\pipe\kettu-tofu-${randomUUID()}`
+        : join(dir, 'agent.sock')
+    const agentServer = createServer((socket) => {
+      agentRequests++
+      socket.destroy()
+    })
+    await new Promise<void>((resolve, reject) => {
+      agentServer.once('error', reject)
+      agentServer.listen(agentSocketPath, resolve)
+    })
+    closers.push(() => new Promise((resolve) => agentServer.close(() => resolve())))
+
+    const node = await startMockSshd({
+      hostKeyPem: hostKey.privateKey,
+      allowedUser: 'deploy',
+      allowedPassword: 'super-secret-password',
+      onAuthAttempt: (method, username) => {
+        authAttempts.push({ method, username })
+      },
+      execHandler: (command) => {
+        execCommands.push(command)
+        return { code: 0, stdout: '__KETTU_OS__=Linux|Ubuntu 24.04.1 LTS\n' }
+      },
+    })
+    closers.push(() => node.close())
+
+    const credentials: SshCredentialMeta[] = [
+      { id: 'cred-pass', name: 'pass', authType: 'managed_password', updatedAt: 1 },
+      { id: 'cred-key', name: 'key', authType: 'managed_key', updatedAt: 1 },
+      {
+        id: 'cred-agent',
+        name: 'agent',
+        authType: 'ssh_agent',
+        agentProvider: 'custom',
+        agentSocketPath,
+        updatedAt: 1,
+      },
+      {
+        id: 'cred-missing-file',
+        name: 'missing-file',
+        authType: 'key_file',
+        keyFilePath: join(dir, 'does-not-exist'),
+        updatedAt: 1,
+      },
+    ]
+    const secrets: SshSecretsPush = {
+      byId: {
+        'cred-pass': { password: 'super-secret-password' },
+        'cred-key': { privateKey: clientKey.privateKey },
+      },
+      plainText: false,
+    }
+
+    const baseServer: ManagedSshServer = {
+      id: 'tofu-1',
+      alias: 'tofu-box',
+      host: '127.0.0.1',
+      port: node.port,
+      username: 'deploy',
+      groups: [],
+      tier: 'standard',
+      note: '',
+      updatedAt: 1,
+    }
+
+    // Probing an unpinned server with password, private key, SSH agent, or missing key file
+    // must stop at host-key verification with zero userauth attempts, zero agent calls, and zero exec.
+    for (const credentialId of ['cred-pass', 'cred-key', 'cred-agent', 'cred-missing-file']) {
+      const server: ManagedSshServer = { ...baseServer, credentialId }
+      const res = await probeManagedSshServer(server, [server], credentials, secrets)
+      expect(res.status).toBe('new_fingerprint')
+      expect(res.algorithm).toBe(node.algorithm)
+      expect(res.fingerprint).toBe(node.fingerprint)
+      expect(res.remoteOs).toBeUndefined()
+      expect(res.remoteOsLabel).toBeUndefined()
+    }
+    expect(authAttempts).toEqual([])
+    expect(execCommands).toEqual([])
+    expect(agentRequests).toBe(0)
+
+    // Unverified jump hop fails before resolving jump credentials or touching the target.
+    const jumpHost: ManagedSshServer = {
+      ...baseServer,
+      id: 'tofu-jump',
+      alias: 'tofu-jump',
+      credentialId: 'cred-missing-file',
+    }
+    const behindJump: ManagedSshServer = {
+      ...baseServer,
+      id: 'tofu-target',
+      alias: 'tofu-target',
+      jumpServerId: jumpHost.id,
+      credentialId: 'cred-pass',
+    }
+    const jumpRes = await probeManagedSshServer(
+      behindJump,
+      [jumpHost, behindJump],
+      credentials,
+      secrets,
+    )
+    expect(jumpRes.status).toBe('unreachable')
+    expect(jumpRes.error).toMatch(/no trusted host fingerprint/i)
+    expect(authAttempts).toEqual([])
+    expect(execCommands).toEqual([])
+
+    // After pinning the returned host key, probing authenticates, runs remote OS detection, and returns verified.
+    const pinnedServer: ManagedSshServer = {
+      ...baseServer,
+      credentialId: 'cred-pass',
+      hostKey: { algorithm: node.algorithm, fingerprint: node.fingerprint, verifiedAt: 1 },
+    }
+    const verified = await probeManagedSshServer(pinnedServer, [pinnedServer], credentials, secrets)
+    expect(verified.status).toBe('verified')
+    expect(verified.algorithm).toBe(node.algorithm)
+    expect(verified.fingerprint).toBe(node.fingerprint)
+    expect(verified.remoteOs).toBe('linux')
+    expect(verified.remoteOsLabel).toBe('Ubuntu 24.04')
+    expect(authAttempts.some((a) => a.method === 'password')).toBe(true)
+    expect(execCommands.length).toBe(1)
   })
 
   it('reads ssh2 host key before authentication even when no credential is bound', async () => {
@@ -1302,4 +1502,217 @@ describe('Managed SSH tools in a Bot session', () => {
       await node.close()
     }
   })
+
+  it('preserves surviveTurnEnd exec across disconnectSession(keepHeld) and distinguishes pre/post-launch abort and channel drop', async () => {
+    const clientKey = generateEd25519Key()
+    const hostKey = generateEd25519Key()
+    let finishSurviving: (() => void) | null = null
+    let survivingStartedResolve!: () => void
+    const survivingStarted = new Promise<void>((resolve) => {
+      survivingStartedResolve = resolve
+    })
+    let inFlightExecReceivedResolve!: () => void
+    const inFlightExecReceived = new Promise<void>((resolve) => {
+      inFlightExecReceivedResolve = resolve
+    })
+    let acceptInFlightExec: (() => import('ssh2').ServerChannel) | null = null
+    let postAbortWroteResolve!: () => void
+    const postAbortWrote = new Promise<void>((resolve) => {
+      postAbortWroteResolve = resolve
+    })
+    let dropReadyResolve!: () => void
+    const dropReady = new Promise<void>((resolve) => {
+      dropReadyResolve = resolve
+    })
+    let dropClient: import('ssh2').Connection | null = null
+    const node = await startMockSshd({
+      hostKeyPem: hostKey.pair.private,
+      allowedUser: 'deploy',
+      execHandler: () => ({ code: 0 }),
+      onExecRequest: (command, acceptExec) => {
+        if (command === 'abort-during-open') {
+          acceptInFlightExec = acceptExec
+          inFlightExecReceivedResolve()
+          return true
+        }
+        return false
+      },
+      execStreamHandler: (command, stream, client) => {
+        if (command === 'long-approved') {
+          stream.resume()
+          stream.once('end', () => {
+            stream.write('step 1\n', () => {
+              finishSurviving = () => {
+                stream.write('step 2\n')
+                stream.exit(0)
+                stream.end()
+              }
+              survivingStartedResolve()
+            })
+          })
+          return
+        }
+        if (command === 'abort-after-start') {
+          stream.resume()
+          stream.once('end', () => {
+            stream.write('partial output\n', () => {
+              postAbortWroteResolve()
+            })
+          })
+          return
+        }
+        if (command === 'drop-mid-run') {
+          stream.resume()
+          stream.once('end', () => {
+            stream.write('before drop\n', () => {
+              dropClient = client
+              dropReadyResolve()
+            })
+          })
+          return
+        }
+        stream.exit(0)
+        stream.end()
+      },
+    })
+
+    const pool = new SshClientPool()
+    const server: ManagedSshServer = {
+      id: 'life-1',
+      alias: 'life-node',
+      host: '127.0.0.1',
+      port: node.port,
+      username: 'deploy',
+      groups: [],
+      tier: 'standard',
+      note: '',
+      credentialId: 'cred-life',
+      hostKey: {
+        algorithm: node.algorithm,
+        fingerprint: node.fingerprint,
+        verifiedAt: 1,
+      },
+      updatedAt: 1,
+    }
+    const credentials: SshCredentialMeta[] = [
+      { id: 'cred-life', name: 'key', authType: 'managed_key', updatedAt: 1 },
+    ]
+    const secrets: SshSecretsPush = {
+      byId: { 'cred-life': { privateKey: clientKey.pair.private } },
+      plainText: false,
+    }
+
+    const syncBarrier = () =>
+      pool.exec({
+        sessionId: 'sess-life',
+        server,
+        allServers: [server],
+        credentials,
+        secrets,
+        command: 'sync-ping',
+      })
+
+    try {
+      // 1. Approved command with surviveTurnEnd survives disconnectSession({ keepHeld: true }).
+      const survivingPromise = pool.exec({
+        sessionId: 'sess-life',
+        server,
+        allServers: [server],
+        credentials,
+        secrets,
+        command: 'long-approved',
+        timeoutSec: 300,
+        surviveTurnEnd: true,
+      })
+      await survivingStarted
+      expect(pool.disconnectSession('sess-life', { keepHeld: true })).toBe(0)
+      finishSurviving!()
+      const survivingOut = await survivingPromise
+      expect(survivingOut.exitCode).toBe(0)
+      expect(survivingOut.stdout).toBe('step 1\nstep 2\n')
+      expect(survivingOut.remoteStarted).toBe(true)
+
+      // 2. Pre-aborted signal rejects with SshExecAbortedError(remoteStarted: false).
+      const preAc = new AbortController()
+      preAc.abort()
+      await expect(
+        pool.exec({
+          sessionId: 'sess-life',
+          server,
+          allServers: [server],
+          credentials,
+          secrets,
+          command: 'never-starts',
+          signal: preAc.signal,
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof SshExecAbortedError && err.remoteStarted === false,
+      )
+
+      // 3. Aborting while leaf.exec() is still in flight rejects promptly instead of hanging,
+      // and closes any late channel returned by the server.
+      const inFlightAc = new AbortController()
+      const inFlightPromise = pool.exec({
+        sessionId: 'sess-life',
+        server,
+        allServers: [server],
+        credentials,
+        secrets,
+        command: 'abort-during-open',
+        signal: inFlightAc.signal,
+      })
+      await inFlightExecReceived
+      inFlightAc.abort()
+      await expect(inFlightPromise).rejects.toSatisfy(
+        (err: unknown) => err instanceof SshExecAbortedError && err.remoteStarted === true,
+      )
+      const lateStream = acceptInFlightExec!()
+      lateStream.resume()
+      await new Promise<void>((resolve) => lateStream.once('close', () => resolve()))
+
+      // 4. Aborting after launch rejects with SshExecAbortedError(remoteStarted: true) + partial stdout.
+      const postAc = new AbortController()
+      const postPromise = pool.exec({
+        sessionId: 'sess-life',
+        server,
+        allServers: [server],
+        credentials,
+        secrets,
+        command: 'abort-after-start',
+        signal: postAc.signal,
+      })
+      await postAbortWrote
+      // Same-connection FIFO barrier guarantees the client parsed 'partial output\n' before abort.
+      await syncBarrier()
+      postAc.abort()
+      await expect(postPromise).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof SshExecAbortedError &&
+          err.remoteStarted === true &&
+          err.stdout.includes('partial output'),
+      )
+
+      // 5. Unexpected channel/connection drop resolves with disconnectedAfterLaunch: true + partial stdout.
+      const dropPromise = pool.exec({
+        sessionId: 'sess-life',
+        server,
+        allServers: [server],
+        credentials,
+        secrets,
+        command: 'drop-mid-run',
+      })
+      await dropReady
+      await syncBarrier()
+      dropClient!.end()
+      const droppedOut = await dropPromise
+      expect(droppedOut.exitCode).toBeNull()
+      expect(droppedOut.timedOut).toBe(false)
+      expect(droppedOut.remoteStarted).toBe(true)
+      expect(droppedOut.disconnectedAfterLaunch).toBe(true)
+      expect(droppedOut.stdout).toContain('before drop')
+    } finally {
+      pool.disconnectAll()
+      await node.close()
+    }
+  }, 15_000)
 })

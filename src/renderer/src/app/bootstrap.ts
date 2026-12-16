@@ -31,6 +31,7 @@ import {
 } from '@renderer/lib/host'
 import { whenHostHas } from '@renderer/lib/host-features'
 import { hostOfPath } from '@renderer/lib/host-paths'
+import { syncPlatformStyles } from '@renderer/lib/conditional-styles'
 import { isHosted, isWeb, platform } from '@renderer/lib/platform'
 import {
   followPageVisibility,
@@ -422,7 +423,10 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
   if (event.type === 'artifacts.changed') artifactsChanged(hostId)
   if (event.type === 'artifacts.syncStopped') saveBackSyncStopped(event.path)
   if (event.type === 'memory.changed') memoryChanged(hostId)
-  if (event.type === 'plugins.changed') refreshHostPlugins(hostId)
+  if (event.type === 'plugins.changed') {
+    refreshHostPlugins(hostId)
+    memoryChanged(hostId)
+  }
   // The rest is each host's own: another host's goes to its Settings, if they have shown it.
   if (hostId !== null && event.type === 'usage.changed') usageChanged(hostId)
   // Only this window's own host is asked to star, as the prompts show its record.
@@ -512,6 +516,44 @@ function loadAgents(): Promise<void> {
     .catch((error: unknown) => console.warn(`Could not read the agents: ${errorMessage(error)}`))
 }
 
+const MARKETPLACE_WARMUP_DELAY_MS = 4_000
+const MARKETPLACE_WARMUP_INTERVAL_MS = 6 * 60 * 60_000
+let marketplaceWarmupTimer: ReturnType<typeof setTimeout> | null = null
+let marketplaceWarmupInterval: ReturnType<typeof setInterval> | null = null
+
+/**
+ * Lightweight background warmup of installed Marketplace state (plugins, workflows, community
+ * standings, managed skill updates, and MCP statuses) so Sidebar badges and Settings › Updates
+ * reflect pending reviews and available updates without opening Marketplace first.
+ */
+function runMarketplaceWarmup(): void {
+  const market = useMarketplaceStore.getState()
+  const settings = useSettingsStore.getState().settings
+  const tasks: Promise<unknown>[] = [
+    market.loadPlugins(),
+    market.loadCommunityInstalled(false),
+    useWorkflowsStore.getState().load(null),
+  ]
+  if (settings.marketplace.skills.length > 0) {
+    tasks.push(market.checkSkillUpdates())
+  }
+  if (settings.marketplace.mcp.length > 0) {
+    tasks.push(market.loadConnections(), market.loadMcpChecks(), market.loadMcpToolChanges())
+  }
+  void Promise.allSettled(tasks)
+}
+
+function scheduleMarketplaceWarmup(): void {
+  if (marketplaceWarmupTimer !== null) clearTimeout(marketplaceWarmupTimer)
+  marketplaceWarmupTimer = setTimeout(() => {
+    marketplaceWarmupTimer = null
+    runMarketplaceWarmup()
+  }, MARKETPLACE_WARMUP_DELAY_MS)
+  if (marketplaceWarmupInterval === null) {
+    marketplaceWarmupInterval = setInterval(runMarketplaceWarmup, MARKETPLACE_WARMUP_INTERVAL_MS)
+  }
+}
+
 /** Loads everything the shell shows; also runs after the agent host comes back. */
 export async function loadHostState(): Promise<void> {
   useIdleReleaseStore.getState().reload(null)
@@ -528,6 +570,7 @@ export async function loadHostState(): Promise<void> {
     loadHostModelProviders(null),
     loadHostSshForwards(null),
   ])
+  scheduleMarketplaceWarmup()
 }
 
 /**
@@ -786,6 +829,7 @@ let wasDisconnected = false
 export function bootstrap(): Promise<unknown> {
   // Platform styles, such as the Windows scrollbars, key off these.
   document.documentElement.dataset.platform = platform
+  syncPlatformStyles(platform)
   document.documentElement.dataset.client = window.kettu.client
   registerOpenSessionIdsReader(() => {
     const state = useViewStore.getState()
@@ -1015,7 +1059,10 @@ export function bootstrap(): Promise<unknown> {
   // Leaving the launch view waits for the session list, not for the agents or git tools, whose
   // detection and `gh auth status` can take seconds.
   void Promise.allSettled([settingsReady, sessionState]).then(() =>
-    hydrateSavedLaunchSessions().finally(finishLaunch),
+    hydrateSavedLaunchSessions().finally(() => {
+      finishLaunch()
+      scheduleMarketplaceWarmup()
+    }),
   )
 
   // 同步页面遮挡/隐藏态到 DOM 属性及主进程，驱动按窗口独立的流式补丁节流。

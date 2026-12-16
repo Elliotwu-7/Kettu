@@ -132,6 +132,7 @@ import { buildProxyReport } from './proxy-cli'
 import { createDaemonNativePlugins, type DaemonNativePlugins } from './native-plugins'
 import { keyPath } from './paths'
 import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
+import { RESUME_CACHE_DIR_NAME } from './package-download'
 import { DaemonUpdater } from './remote-updater'
 import { readSshPort, writeSshPort } from './ssh-port'
 import { createStorageCleanupService } from '../main/storage-cleanup'
@@ -697,7 +698,12 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       runSyncAction((service) => service.restoreWithRecoveryCode(recoveryCode)),
     'sync.handoff': (params) =>
       runSyncAction((service) => service.requestKeyHandoff(params?.targetHostId)),
-    'sync.now': () => runSyncAction((service) => service.syncNow()),
+    'sync.now': (params) =>
+      runSyncAction((service) =>
+        service.syncNow(
+          params?.acceptGenerationReset ? { acceptGenerationReset: true } : undefined,
+        ),
+      ),
     'sync.setEnabled': ({ enabled }) => runSyncAction((service) => service.setEnabled(enabled)),
     'sync.setDomain': ({ domain, enabled }) =>
       runSyncAction((service) => service.setDomainEnabled(domain, enabled)),
@@ -1263,6 +1269,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     userDataPath: options.dataPath,
     getDeviceId: () => resolvedDaemonDeviceId,
     getDeviceName: hostName,
+    getHostId: async () => {
+      const pub = running.publicKey()
+      const bytes = pub ? Buffer.from(pub, 'base64') : null
+      return bytes && bytes.length === 32 ? deviceId(bytes) : null
+    },
     getAccountStatus: () =>
       account?.status() ?? { state: 'signed-out', reason: null, failure: null },
     isCloudEnabled: () => settings.get().cloud.enabled,
@@ -1441,9 +1452,14 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     proxy: () => settings.get().proxy,
     ownRelayUrl: () => ownRelayBypassUrls(settings.get()),
     logDir: logFolder(),
+    resumeDir: path.join(options.dataPath, RESUME_CACHE_DIR_NAME),
     releaseOptions: () => {
       const current = settings.get()
-      return { cloudEnabled: current.cloud.enabled, source: current.updates.source }
+      return {
+        cloudEnabled: current.cloud.enabled,
+        source: current.updates.source,
+        channel: current.updates.channel,
+      }
     },
     fetch: ((input, init) => updaterFetch(String(input), init ?? {})) as typeof fetch,
     busyWork: (timeoutMs) => collectBusyWork(timeoutMs),
@@ -1569,12 +1585,14 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   settings.onChange((_, changed) => {
     if (changed.has('diagnostics')) applyVerbose()
     if (changed.has('remote')) void account?.syncClientName()
+    if (changed.has('updates')) updater.settingsChanged(changed)
   })
   running.start()
   if (signedIn()) void account?.syncClientName()
   relayToken?.update()
   const clockJump = watchClockJump((jumpMs) => {
     log.info(`Wall clock jumped forward by ${Math.round(jumpMs / 1000)}s; resuming connections`)
+    account?.onResume(jumpMs)
     relayToken?.resume()
     running.resume()
   })

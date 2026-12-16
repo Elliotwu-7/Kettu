@@ -28,6 +28,7 @@ import {
   type SessionUpdate,
   type Stream,
 } from '@agentclientprotocol/sdk/unstable'
+import type { PlanLimit } from '@shared/agent-host'
 import type { ContextBreakdown, ContextEstimates } from '@shared/context'
 import type { Platform } from '@shared/platform'
 import {
@@ -67,7 +68,7 @@ import {
 import { agentEntryBefore } from '../artifacts/entries'
 import type { LaunchSpec, MovedAccounts } from '../catalog'
 import type { AgentTransport, MessageTransport } from '../driver'
-import type { Env } from '../find-command'
+import { getEnv, type Env } from '../find-command'
 import {
   findCommandRoots,
   findUniqueDirectChild,
@@ -77,7 +78,13 @@ import {
   type ProcessId,
 } from '../process-tree'
 import { withHome } from '../shell-env'
-import { isAgyTokenRefreshFailure } from '../antigravity-token'
+import {
+  AGY_FILE_TOKEN_ENV,
+  detectAgyRecentAcpTransientNetworkError,
+  isAgyExplicitAuthRejection,
+  isAgyTokenRefreshFailure,
+  isAgyTransientNetworkError,
+} from '../antigravity-token'
 import { t } from '../i18n'
 import { normalizeLocalPath } from '../paths'
 import {
@@ -99,12 +106,14 @@ import {
   type MapperEffect,
   type MapperOutput,
 } from '../session-updates'
-import { compareVersions } from '../versions'
+import { compareVersions, versionAtLeast } from '../versions'
 import {
+  ANTIGRAVITY_ACP_USAGE_VERSION,
   ANTIGRAVITY_TIER_VERSION,
   antigravityTier,
   antigravityTierMultiple,
   antigravityTierSignIn,
+  parseAntigravityAcpUsage,
 } from '../vendor-usage/antigravity'
 import { AcpMetrics } from './acp-metrics'
 import { geminiOAuthAuthError, inspectGeminiSavedAuth } from './gemini-auth'
@@ -259,6 +268,7 @@ import {
   agyStore,
   agyStoreFile,
   followsSubagents,
+  isActiveSubagentUpdate,
   PARENT_SESSION_META,
   type AgyStore,
 } from './agy-subagents'
@@ -397,8 +407,36 @@ function agyRefreshFailureText(error: RequestError): string | null {
   return null
 }
 
+/** Extracts an Antigravity transient network error from a JSON-RPC error, excluding explicit auth rejections. */
+function agyTransientNetworkText(error: RequestError): string | null {
+  const details = (error.data as { details?: unknown } | null)?.details
+  const formatted = formatRpcErrorMessage(error)
+  const routed = routerText(error)
+  const candidates = [
+    ...(typeof details === 'string' ? [details] : []),
+    formatted,
+    routed,
+    error.message,
+  ]
+  if (candidates.some((text) => isAgyExplicitAuthRejection(text))) return null
+  for (const text of candidates) {
+    if (isAgyTransientNetworkError(text)) return text
+  }
+  return null
+}
+
 /** `session-router` 在会话打开/恢复/分支响应 `_meta` 中回传的当前会话专属子进程身份键。 */
 const SESSION_PROCESS_META = 'sh.kettu/session-process'
+/** `session-router` 复用已存在活跃会话子进程创建临时 guest 会话的内部元信息键。 */
+const REUSE_CHILD_META = 'sh.kettu/reuse-child'
+/** Timeout for in-process `agy acp` `/usage` quota reads. */
+const AGY_ACP_USAGE_TIMEOUT_MS = 15_000
+
+/** Whether a user prompt is a standalone `/usage` slash command for `agy acp`. */
+function isAgyUsagePrompt(prompt: readonly PromptBlock[]): boolean {
+  if (prompt.length !== 1 || prompt[0]?.type !== 'text') return false
+  return /^\/usage(?:\s|$)/i.test(prompt[0].text.trim())
+}
 
 /** 从 ACP 响应 `_meta` 中安全读取当前会话子进程的 `{ pid, startedAt }`。 */
 function readSessionProcessMeta(meta: unknown): ProcessId | null {
@@ -629,6 +667,8 @@ function authMethod(method: AuthMethod): AuthMethodInfo {
 const PENDING_SESSIONS = 32
 const PENDING_UPDATES = 2_000
 const PENDING_TTL_MS = 60_000
+/** Cooldown before retrying self-heal when `prepareSubagent` did not re-attach a child. */
+const SUBAGENT_HEAL_RETRY_MS = 2_000
 // OpenCode marks a subagent's updates, which it sends on the session the subagent runs under.
 const CHILD_SESSION_META = 'opencode/child-session'
 const CHILD_SESSIONS = 1_000
@@ -913,6 +953,16 @@ export class AcpConnection implements AgentConnection {
 
   /** Exposed only for Antigravity connections, where full access depends on the router flag. */
   readonly offersFullAccess?: () => boolean
+  /** Exposed for Antigravity connections to query refreshed plan limits in-process via ACP `/usage`. */
+  readonly readLiveLimits?: (existingLimits?: readonly PlanLimit[]) => Promise<PlanLimit[] | null>
+  /** Whether `agy acp` supports the non-model `/usage` command (1.5.31+ or advertised in commands). */
+  private agyAcpUsageSupported = false
+  /** Reusable hidden guest session for in-process `agy acp` `/usage` quota reads. */
+  private agyUsageGuest: { sessionId: string; pid: number | null } | null = null
+  /** In-flight deduplication promise for `readAgyLiveLimits`. */
+  private agyUsageRead: Promise<PlanLimit[] | null> | null = null
+  /** Captures agent reply text when the user sends `/usage` in an active agy session. */
+  private readonly agyPromptUsageCapture = new Map<string, string[]>()
   /** The session router accepts per-session `--app-data-dir` routing, once `initialize` answered. */
   private agyAppDataDirRouting = false
   /** Resolved `app_data_dir` for loaded/resumed agy sessions (e.g. `'antigravity'` for IDE). */
@@ -973,6 +1023,10 @@ export class AcpConnection implements AgentConnection {
   private agySwarm: AgySwarm | null = null
   /** 已通过 `loadSubagent` 挂入父 agy 进程的子代理会话 ID 集合。 */
   private readonly loadedSubagents = new Set<string>()
+  /** Unloaded agy subagents currently undergoing self-heal re-attachment from live updates. */
+  private readonly healingSubagents = new Set<string>()
+  /** Backoff timestamps avoiding tight retry loops when self-heal cannot re-attach a child. */
+  private readonly healRetryAfter = new Map<string, number>()
   /** Where each agy session was opened and with which servers, which its sub-agents load with. */
   private readonly agyOpened = new Map<string, { cwd: string; options: SessionOptions }>()
   /** Skill names discovered on disk for each agy working directory, to tag skills as stackable. */
@@ -1181,7 +1235,7 @@ export class AcpConnection implements AgentConnection {
             // 遵守 PLUG-7：即便命中自动放行，也必须先经过已安装插件的权限预检（插件可拒绝、不能批准）。
             if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
               const shaped = fromAgy(asked)
-              const context = target.context()
+              const context = this.withPlatform(target.context())
               const toolCall = askedCall(shaped, this.naming, context)
               const { entryId, output } = mapPermissionToolCall(toolCall, context)
               const denied = await target.checkPermissionPlugin(
@@ -1214,7 +1268,7 @@ export class AcpConnection implements AgentConnection {
             (access.mode === GROK_FULL_ACCESS_MODE || access.switchingTo === GROK_FULL_ACCESS_MODE)
           if (grokFullAccess) {
             if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-              const context = target.context()
+              const context = this.withPlatform(target.context())
               const toolCall = askedCall(ctx.params.toolCall, this.naming, context)
               const { entryId, output } = mapPermissionToolCall(toolCall, context)
               const denied = await target.checkPermissionPlugin(
@@ -1253,7 +1307,7 @@ export class AcpConnection implements AgentConnection {
             if (ompDecision.action === 'allow' && allowOnceId !== null) {
               // Respect PLUG-7: even auto-allowed calls run installed permission plugin preflight.
               if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-                const context = target.context()
+                const context = this.withPlatform(target.context())
                 const toolCall = askedCall(ctx.params.toolCall, this.naming, context)
                 const { entryId, output } = mapPermissionToolCall(toolCall, context)
                 const denied = await target.checkPermissionPlugin(
@@ -1283,7 +1337,7 @@ export class AcpConnection implements AgentConnection {
               (file) => target.readProjectFile?.(file) ?? Promise.resolve(null),
             )
           : ctx.params.toolCall
-        const context = target.context()
+        const context = this.withPlatform(target.context())
         const toolCall = askedCall(shaped, this.naming, context)
         const { entryId, output } = mapPermissionToolCall(toolCall, context)
         const options =
@@ -1538,6 +1592,7 @@ export class AcpConnection implements AgentConnection {
           ...(hooks.isBusy ? { canSpawnCli: () => !hooks.isBusy!() } : {}),
         })
       this.offersFullAccess = () => this.fullAccess
+      this.readLiveLimits = (existingLimits) => this.readAgyLiveLimits(existingLimits)
       this.rewindSession = (sessionId, cwd, point) => this.rewindAgySession(sessionId, cwd, point)
       this.readContext = async (sessionId) => {
         const win = this.agyWindows.get(sessionId)
@@ -1940,6 +1995,9 @@ export class AcpConnection implements AgentConnection {
       }
       if (this.agy && update.sessionUpdate === 'available_commands_update') {
         this.agyRawCommands.set(sessionId, update.availableCommands)
+        if (update.availableCommands.some((cmd) => cmd.name.trim().toLowerCase() === 'usage')) {
+          this.agyAcpUsageSupported = true
+        }
         const cwd = this.agyOpened.get(this.agyRootOf(sessionId))?.cwd
         return mapSessionUpdate(update, ctx, cwd ? this.agySkillNames.get(cwd) : undefined)
       }
@@ -1988,11 +2046,16 @@ export class AcpConnection implements AgentConnection {
           ? fromCodeMode(update)
           : update
     const call = ownCall(shaped, this.naming, ctx)
-    const out = call ? mapSessionUpdate(call, ctx) : { patches: [], effects: [] }
+    const out = call ? mapSessionUpdate(call, this.withPlatform(ctx)) : { patches: [], effects: [] }
     const write =
       this.hooks.agentId === 'fake-agent' && !ctx.replaying ? streamedWrite(update) : null
     if (write) out.effects.push(write)
     return out
+  }
+
+  private withPlatform(ctx: MapperContext): MapperContext {
+    if (ctx.platform !== undefined || this.hooks.platform === undefined) return ctx
+    return { ...ctx, platform: this.hooks.platform }
   }
 
   private agySuggestionOf(sessionId: string): AgySuggestionState {
@@ -2071,9 +2134,13 @@ export class AcpConnection implements AgentConnection {
   /** 清理属于指定父会话的已加载子代理标记（父进程重启、关闭或忘记会话时调用）。 */
   private clearLoadedSubagentsOf(parentId: string): void {
     this.loadedSubagents.delete(parentId)
+    this.healingSubagents.delete(parentId)
+    this.healRetryAfter.delete(parentId)
     for (const childId of [...this.loadedSubagents]) {
       if (this.agyRootOf(childId) === parentId || this.subagentParents.get(childId) === parentId) {
         this.loadedSubagents.delete(childId)
+        this.healingSubagents.delete(childId)
+        this.healRetryAfter.delete(childId)
       }
     }
   }
@@ -2212,7 +2279,7 @@ export class AcpConnection implements AgentConnection {
     if (this.shouldSuppressAgyRestartUpdate(sessionId, update)) return
     if (!target.context().replaying && matchesAgyServerRestartUpdate(update)) {
       // agy stopped all subagents when its server restarted; converge tracked running children.
-      this.subagents?.restarted(this.agyRootOf(sessionId))
+      void this.subagents?.reconcileRestarted(this.agyRootOf(sessionId))
     }
     if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
       const replaying = target.context().replaying
@@ -2302,6 +2369,15 @@ export class AcpConnection implements AgentConnection {
     if (target) {
       this.notePlanWrite(sessionId, update)
       const replaying = target.context().replaying
+      if (
+        this.agy &&
+        !replaying &&
+        update.sessionUpdate === 'agent_message_chunk' &&
+        update.content.type === 'text'
+      ) {
+        const captured = this.agyPromptUsageCapture.get(sessionId)
+        if (captured) captured.push(update.content.text)
+      }
       const isAgyWarning =
         this.agy &&
         ((update.sessionUpdate === 'agent_message_chunk' &&
@@ -2361,6 +2437,69 @@ export class AcpConnection implements AgentConnection {
       this.pending.set(sessionId, entry)
     }
     if (entry.updates.length < PENDING_UPDATES) entry.updates.push(update)
+    if (this.agy && isActiveSubagentUpdate(update)) {
+      this.maybeHealUnloadedSubagent(sessionId)
+    }
+  }
+
+  /**
+   * Re-attaches an unloaded agy subagent when live streaming updates keep arriving on the same
+   * connection, preventing updates from sitting in `pending` until `PENDING_TTL_MS` drops them.
+   */
+  private maybeHealUnloadedSubagent(childId: string): void {
+    if (this.isClosed || this.healingSubagents.has(childId) || this.unregistered.has(childId)) {
+      return
+    }
+    if (this.subagents?.isKilled(childId)) return
+    const now = Date.now()
+    const retryAfter = this.healRetryAfter.get(childId)
+    if (retryAfter !== undefined && now < retryAfter) return
+
+    let parentId = this.subagents?.parentOf(childId) ?? this.subagentParents.get(childId) ?? null
+    let parentTarget = parentId ? this.targets.get(parentId) : undefined
+    const rootId = parentId ? this.agyRootOf(parentId) : null
+    if (parentId && !parentTarget && rootId && rootId !== parentId) {
+      parentTarget = this.targets.get(rootId)
+    }
+    if (!parentTarget) {
+      for (const [candidateId, target] of this.targets) {
+        if (target.hasSubagent?.(childId)) {
+          parentId ??= candidateId
+          parentTarget = target
+          break
+        }
+      }
+    }
+    if (!parentId || !parentTarget?.prepareSubagent) return
+
+    const targetParentId = parentId
+    const prepare = parentTarget.prepareSubagent
+    const needsParentHeal =
+      rootId !== null && targetParentId !== rootId && !this.targets.has(targetParentId)
+    this.healingSubagents.add(childId)
+    void (async () => {
+      try {
+        if (needsParentHeal) {
+          await prepare(targetParentId)
+        }
+        await prepare(childId)
+        if (this.isClosed || this.unregistered.has(childId)) return
+        if (!this.targets.has(childId)) {
+          this.healRetryAfter.set(childId, Date.now() + SUBAGENT_HEAL_RETRY_MS)
+          return
+        }
+        this.healRetryAfter.delete(childId)
+        this.subagents?.reviveFromLiveUpdate(childId, targetParentId)
+      } catch (error) {
+        this.healRetryAfter.set(childId, Date.now() + SUBAGENT_HEAL_RETRY_MS)
+        this.hooks.log(
+          'warn',
+          `Could not re-attach unloaded agy sub-agent ${childId}: ${(error as Error).message}`,
+        )
+      } finally {
+        this.healingSubagents.delete(childId)
+      }
+    })()
   }
 
   /** Adds a model call's tokens that a chunk of a turn in flight carries, never a replayed one's. */
@@ -2416,11 +2555,16 @@ export class AcpConnection implements AgentConnection {
   register(sessionId: string, target: SessionTarget): void {
     this.targets.set(sessionId, target)
     this.unregistered.delete(sessionId)
+    this.healRetryAfter.delete(sessionId)
     const early = this.pending.get(sessionId)
     if (!early) return
     this.pending.delete(sessionId)
+    const replaying = target.context().replaying
     for (const update of early.updates) {
       this.applyUpdate(sessionId, update, target)
+      this.subagents?.noted(sessionId, update, replaying)
+      this.agySwarm?.noted(sessionId, update, replaying)
+      this.agyMetrics?.onUpdate(sessionId, update, replaying)
     }
   }
 
@@ -2429,6 +2573,8 @@ export class AcpConnection implements AgentConnection {
     this.targets.delete(sessionId)
     if (options?.unload) return
     this.pending.delete(sessionId)
+    this.healingSubagents.delete(sessionId)
+    this.healRetryAfter.delete(sessionId)
     this.prompting.delete(sessionId)
     this.cancelPromptConfigWaiters(sessionId)
     this.cancelTraces.delete(sessionId)
@@ -2439,6 +2585,13 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.get(sessionId)?.dispose()
     this.agyCommands.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
+    if (this.agyUsageGuest && this.agyUsageGuest.pid !== null) {
+      const stillAlive = [...this.sessionProcesses.values()].some(
+        (proc) => proc.pid === this.agyUsageGuest?.pid,
+      )
+      if (!stillAlive) this.agyUsageGuest = null
+    }
+    this.agyPromptUsageCapture.delete(sessionId)
     this.agyBoundProbed.delete(sessionId)
     this.agyMetrics?.forget(sessionId)
     this.acpMetrics?.forget(sessionId)
@@ -2487,12 +2640,16 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.clear()
     this.sessionProcesses.clear()
     this.agyBoundProbed.clear()
+    this.agyUsageGuest = null
+    this.agyPromptUsageCapture.clear()
     this.agyMetrics?.stop()
     this.acpMetrics?.stop()
     this.agyWait?.stop()
     this.ompWait?.stop()
     this.agySwarm?.stop()
     this.loadedSubagents.clear()
+    this.healingSubagents.clear()
+    this.healRetryAfter.clear()
     this.agyWindows.clear()
     this.agySuggestions.clear()
     this.agyPendingCompact.clear()
@@ -2530,11 +2687,53 @@ export class AcpConnection implements AgentConnection {
   }
 
   private async call<T>(run: () => Promise<T>): Promise<T> {
+    const startedAt = Date.now()
     try {
       return await run()
     } catch (error) {
-      throw this.toError(error)
+      throw await this.toAsyncError(error, startedAt)
     }
+  }
+
+  private async toAsyncError(error: unknown, sinceMs: number): Promise<AgentRequestError> {
+    return this.verifyAgyAuthError(this.toError(error), sinceMs)
+  }
+
+  private async verifyAgyAuthError(
+    mapped: AgentRequestError,
+    sinceMs: number,
+  ): Promise<AgentRequestError> {
+    if (!this.agy || mapped.kind !== 'auth_required' || mapped.code !== AUTH_REQUIRED) {
+      return mapped
+    }
+    if (isAgyExplicitAuthRejection(mapped.message)) return mapped
+    const platform = this.hooks.platform ?? (process.platform as Platform)
+    const home =
+      this.hooks.home ??
+      (this.hooks.env
+        ? (getEnv(this.hooks.env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform) ?? null)
+        : null)
+    if (!home) return mapped
+    const fileTokenRequired =
+      this.hooks.home !== undefined ||
+      (this.hooks.env !== undefined && getEnv(this.hooks.env, AGY_FILE_TOKEN_ENV, platform) === '1')
+    const pids: number[] = []
+    if (this.hooks.process?.pid) pids.push(this.hooks.process.pid)
+    for (const proc of this.sessionProcesses.values()) pids.push(proc.pid)
+    const transient = await detectAgyRecentAcpTransientNetworkError({
+      home,
+      platform,
+      sinceMs,
+      fileTokenRequired,
+      pids,
+      appDataDirs: [...this.agyAppDataDirs.values()],
+    })
+    if (transient === null) return mapped
+    this.hooks.log(
+      'warn',
+      `agy returned bare -32000 while recent acp-server log recorded a transient network error; keeping signed-in state: ${transient}`,
+    )
+    return new AgentRequestError('agent_error', transient, mapped.code, mapped.data)
   }
 
   private toError(error: unknown): AgentRequestError {
@@ -2560,6 +2759,10 @@ export class AcpConnection implements AgentConnection {
             error.code,
             error.data,
           )
+        }
+        const transientError = agyTransientNetworkText(error)
+        if (transientError !== null) {
+          return new AgentRequestError('agent_error', transientError, error.code, error.data)
         }
       }
       if (error.code === AUTH_REQUIRED) {
@@ -2662,6 +2865,8 @@ export class AcpConnection implements AgentConnection {
       raw: init.agentCapabilities ?? null,
     }
     this.version = result.version
+    this.agyAcpUsageSupported =
+      this.agy && versionAtLeast(result.version, ANTIGRAVITY_ACP_USAGE_VERSION)
     this.canCloseSession = result.capabilities.closeSession
     this.fullAccess = this.agy && offersFullAccess(result.version, init._meta)
     this.agyAppDataDirRouting = this.agy && offersSessionArg(init._meta, AGY_APP_DATA_DIR_FLAG)
@@ -2681,6 +2886,7 @@ export class AcpConnection implements AgentConnection {
             {
               target: (id) => this.targets.get(id),
               prompting: (id) => this.prompting.has(id),
+              waitingBackground: (id) => this.agyWait?.isWaiting(id) === true,
               hasStored: (childId, parentId) =>
                 this.targets.get(parentId)?.hasSubagent?.(childId) === true,
               prepareLive: async (childId, parentId) => {
@@ -2730,7 +2936,7 @@ export class AcpConnection implements AgentConnection {
         : null
     if (this.subagents) {
       const subagents = this.subagents
-      void this.connection.closed.then(() => subagents.stop())
+      void this.connection.closed.then(() => subagents.stop({ converge: true }))
     }
     this.agySwarm?.stop()
     this.agySwarm = this.agy
@@ -3269,7 +3475,7 @@ export class AcpConnection implements AgentConnection {
     this.agyMetrics?.onExistingSession(sessionId)
     // Its process started again, without the sub-agents it ran.
     this.clearLoadedSubagentsOf(sessionId)
-    this.subagents?.restarted(sessionId)
+    await this.subagents?.reconcileRestarted(sessionId)
     void this.agySwarm?.refresh(sessionId)
     const previousAccess = this.agy ? this.agyAccess.get(sessionId) : undefined
     const hasNativeModelOption = (response.configOptions ?? []).some(
@@ -3568,6 +3774,13 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.get(sessionId)?.dispose()
     this.agyCommands.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
+    if (this.agyUsageGuest && this.agyUsageGuest.pid !== null) {
+      const stillAlive = [...this.sessionProcesses.values()].some(
+        (proc) => proc.pid === this.agyUsageGuest?.pid,
+      )
+      if (!stillAlive) this.agyUsageGuest = null
+    }
+    this.agyPromptUsageCapture.delete(sessionId)
     this.agyBoundProbed.delete(sessionId)
     this.agyOpened.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
@@ -3694,6 +3907,11 @@ export class AcpConnection implements AgentConnection {
       state.isCompact = isCompact
       if (isCompact) this.agyPendingCompact.add(sessionId)
       else this.agyPendingCompact.delete(sessionId)
+      if (this.agyAcpUsageSupported && isAgyUsagePrompt(prompt)) {
+        this.agyPromptUsageCapture.set(sessionId, [])
+      } else {
+        this.agyPromptUsageCapture.delete(sessionId)
+      }
     }
     const promptToken = Symbol('prompt')
     this.prompting.set(sessionId, promptToken)
@@ -3718,6 +3936,7 @@ export class AcpConnection implements AgentConnection {
     let called: TokenTotals | null = null
     let failed = false
     let ranCompact = false
+    let capturedUsageText: string | null = null
     let pendingSwitch = false
     let totalTokens: TokenTotals | null = null
     let totalModels: ModelTokens[] = []
@@ -3884,6 +4103,9 @@ export class AcpConnection implements AgentConnection {
     } finally {
       if (this.prompting.get(sessionId) === promptToken) {
         ranCompact = this.agyPendingCompact.delete(sessionId)
+        const usageChunks = this.agyPromptUsageCapture.get(sessionId)
+        this.agyPromptUsageCapture.delete(sessionId)
+        if (usageChunks && usageChunks.length > 0) capturedUsageText = usageChunks.join('')
         this.agyTurnNotice.delete(sessionId)
         this.agyNotFoundRetry.get(sessionId)?.close()
         this.agyNotFoundRetry.delete(sessionId)
@@ -3924,6 +4146,32 @@ export class AcpConnection implements AgentConnection {
     if (planning && result.stopReason === 'end_turn') await this.showPlan(sessionId)
     if (this.agy && result.stopReason === 'end_turn' && compactsAgy(this.version)) {
       if (ranCompact) this.showCompaction(sessionId)
+    }
+    if (this.agy && result.stopReason === 'end_turn' && capturedUsageText) {
+      const observedAt = Date.now()
+      const parsed = parseAntigravityAcpUsage(capturedUsageText, observedAt)
+      if (parsed) {
+        if (parsed.usage.limits.length > 0) {
+          this.hooks.limitsObserved?.(parsed.usage.limits, observedAt)
+        }
+        const target = this.targets.get(sessionId)
+        if (parsed.context && target) {
+          target.apply(
+            this.withAccess(
+              sessionId,
+              this.map(
+                sessionId,
+                {
+                  sessionUpdate: 'usage_update',
+                  used: parsed.context.used,
+                  size: parsed.context.size,
+                },
+                target.context(),
+              ),
+            ),
+          )
+        }
+      }
     }
     this.logCancelTiming(sessionId, {
       stopReason: result.stopReason,
@@ -4341,6 +4589,107 @@ export class AcpConnection implements AgentConnection {
       durationMs,
       coldStartMs: null,
     }
+  }
+
+  /**
+   * Reads refreshed Antigravity plan limits in-process via `agy acp` 1.5.31+'s non-model `/usage`
+   * slash command on a reusable hidden guest session hosted inside an already-running `agy acp`
+   * child process (never spawning a second `agy` process or triggering `antigravity-cli#1884`).
+   */
+  private readAgyLiveLimits(existingLimits?: readonly PlanLimit[]): Promise<PlanLimit[] | null> {
+    if (!this.agy || this.isClosed || !this.agyAcpUsageSupported) return Promise.resolve(null)
+    if (this.agyUsageRead) return this.agyUsageRead
+    const run = (async (): Promise<PlanLimit[] | null> => {
+      const ensureGuest = async (): Promise<string | null> => {
+        if (this.agyUsageGuest) {
+          const { pid, sessionId } = this.agyUsageGuest
+          const alive =
+            pid === null || [...this.sessionProcesses.values()].some((proc) => proc.pid === pid)
+          if (alive) return sessionId
+          this.agyUsageGuest = null
+        }
+        try {
+          const created = await this.call(() =>
+            this.connection.agent.request(methods.agent.session.new, {
+              cwd: this.hooks.home ?? os.homedir(),
+              mcpServers: [],
+              _meta: { [REUSE_CHILD_META]: true },
+            }),
+          )
+          if (this.isClosed || typeof created.sessionId !== 'string' || !created.sessionId) {
+            return null
+          }
+          const proc = readSessionProcessMeta(created._meta)
+          this.agyUsageGuest = { sessionId: created.sessionId, pid: proc?.pid ?? null }
+          this.pending.delete(created.sessionId)
+          return created.sessionId
+        } catch {
+          return null
+        }
+      }
+
+      const queryGuest = async (guestId: string): Promise<string> => {
+        const chunks: string[] = []
+        this.unregistered.delete(guestId)
+        this.pending.delete(guestId)
+        const collector: HiddenCollector = {
+          onUpdate: (update) => {
+            if (update.sessionUpdate !== 'agent_message_chunk' || update.content.type !== 'text') {
+              return
+            }
+            chunks.push(update.content.text)
+          },
+          hadDenial: false,
+          deniedTools: new Set(),
+          cancelled: false,
+        }
+        this.collectors.set(guestId, collector)
+        let timer: ReturnType<typeof setTimeout> | null = null
+        try {
+          await Promise.race([
+            this.sendPrompt(guestId, [{ type: 'text', text: '/usage' }]),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                void this.cancel(guestId).catch(() => {})
+                reject(new Error('agy acp /usage timed out'))
+              }, AGY_ACP_USAGE_TIMEOUT_MS)
+              timer.unref?.()
+            }),
+          ])
+          return chunks.join('')
+        } finally {
+          if (timer) clearTimeout(timer)
+          this.collectors.delete(guestId)
+          this.pending.delete(guestId)
+        }
+      }
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const hadCachedGuest = this.agyUsageGuest !== null
+        const guestId = await ensureGuest()
+        if (!guestId) return null
+        try {
+          const text = await queryGuest(guestId)
+          const now = Date.now()
+          const parsed = parseAntigravityAcpUsage(text, now, existingLimits)
+          if (!parsed || parsed.usage.limits.length === 0) return null
+          return parsed.usage.limits
+        } catch (error) {
+          this.agyUsageGuest = null
+          if (hadCachedGuest && attempt === 0 && !this.isClosed) continue
+          this.hooks.log(
+            'warn',
+            `In-process agy acp /usage read failed: ${(error as Error).message}`,
+          )
+          return null
+        }
+      }
+      return null
+    })().finally(() => {
+      if (this.agyUsageRead === run) this.agyUsageRead = null
+    })
+    this.agyUsageRead = run
+    return run
   }
 
   /**
@@ -5238,7 +5587,10 @@ export class AcpConnection implements AgentConnection {
       }
     }
 
-    if (mode !== 'load' && options.allowDetachedModelFallback !== true) {
+    if (
+      options.allowDetachedModelFallback === false ||
+      (mode !== 'load' && options.allowDetachedModelFallback !== true)
+    ) {
       return null
     }
 
@@ -5694,6 +6046,7 @@ export class AcpConnection implements AgentConnection {
       ],
       effects: [],
     })
+    const switchStartedAt = Date.now()
     const run = this.resumeAgy(sessionId, access, full, mode, before.config)
       .then((config) => {
         access.switching = null
@@ -5706,7 +6059,7 @@ export class AcpConnection implements AgentConnection {
           this.isClosed
         ) {
           access.switching = null
-          throw this.toError(error)
+          throw await this.toAsyncError(error, switchStartedAt)
         }
         let recovered = false
         try {
@@ -5730,7 +6083,7 @@ export class AcpConnection implements AgentConnection {
           patches: [{ op: 'session.update', changes: { config: access.config } }],
           effects: [],
         })
-        const failed = this.toError(error)
+        const failed = await this.toAsyncError(error, switchStartedAt)
         if (!recovered) {
           // 主切换与回滚重启均失败时，路由器中该会话子进程已终止，附带失联标记让上层释放连接以便下次自动重连。
           const baseData =
@@ -5799,7 +6152,7 @@ export class AcpConnection implements AgentConnection {
     access.full = full
     access.managedAuto = managedAuto
     this.clearLoadedSubagentsOf(sessionId)
-    this.subagents?.restarted(sessionId)
+    await this.subagents?.reconcileRestarted(sessionId)
     this.readPlan(response._meta)
     this.recordSessionProcess(sessionId, response._meta)
     this.allowWithoutAsking(sessionId, access.options)

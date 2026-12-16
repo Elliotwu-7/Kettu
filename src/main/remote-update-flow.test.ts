@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BusySession, BusyTerminal } from '@shared/host-control'
 import type { HostAdminEvent } from '@shared/remote/host-admin'
@@ -6,6 +9,7 @@ import type { RemoteStatus } from '@shared/remote/status'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
 import type { UpdateStatus } from '@shared/updates'
 import type { AppStateStore } from './app-state'
+import { readUpdateHandoff } from './update-handoff'
 import type { WindowsInstallOptions, WindowsInstallResult } from './windows-installer'
 
 class FakeCancellationToken extends EventEmitter {
@@ -127,6 +131,7 @@ vi.stubEnv('APPIMAGE', '/tmp/Kettu.AppImage')
 const { HostAdmin } = await import('./host-admin')
 const { QuitFlow } = await import('./quit')
 const { Updater } = await import('./updater')
+const { queryUtilityHostBusy } = await import('./utility-host-core')
 
 const DEVICE_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 const DEVICE_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
@@ -169,7 +174,12 @@ function makeAppState(): AppStateStore {
       updateSources: null,
       notifiedUpdate: null,
       askedClients: [],
+      windowsPinnedAppId: null,
+      rolloutSeed: '0123456789abcdef0123456789abcdef',
+      versionActiveMinutes: null,
+      dismissedBetaPromptVersion: null,
     }),
+    ensureRolloutSeed: () => '0123456789abcdef0123456789abcdef',
     update: vi.fn(),
   } as unknown as AppStateStore
 }
@@ -244,6 +254,10 @@ interface HarnessOptions {
   canUpdateDevice?: (deviceId: string) => boolean
   runWindowsInstaller?: (options: WindowsInstallOptions) => Promise<WindowsInstallResult>
   confirmQuitWhileRunning?: boolean
+  waitableSessions?: () => Promise<number | null>
+  busyTerminals?: () => Promise<number | null>
+  userDataDir?: string
+  now?: () => number
 }
 
 function createHarness(options: HarnessOptions = {}) {
@@ -291,8 +305,10 @@ function createHarness(options: HarnessOptions = {}) {
     requestRestart: (confirmed, resumeAfterUpdate = true, reqOptions) =>
       refs.quit!.request('update', confirmed, resumeAfterUpdate, reqOptions),
     clearUpdateResume,
-    waitableSessions: async () => busySessions.filter((s) => s.turnStartedAt !== null).length,
-    busyTerminals: async () => busyTerminals.length,
+    waitableSessions:
+      options.waitableSessions ??
+      (async () => busySessions.filter((s) => s.turnStartedAt !== null).length),
+    busyTerminals: options.busyTerminals ?? (async () => busyTerminals.length),
     requestMove: (reqOptions) => refs.quit!.request('move', false, false, reqOptions),
     respondUpdateConfirmation: (requestId, action, by) =>
       refs.quit!.respondUpdate(requestId, action, by),
@@ -300,6 +316,8 @@ function createHarness(options: HarnessOptions = {}) {
       refs.quit!.cancelPendingUpdate(requestId, code),
     flushRemoteEvents,
     runWindowsInstaller: options.runWindowsInstaller,
+    userDataDir: options.userDataDir,
+    now: options.now,
     changed: (status) => {
       refs.admin?.updatesChanged(status)
     },
@@ -1277,5 +1295,289 @@ describe('Remote update lifecycle & authorization flow (#2786)', () => {
     } finally {
       Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true })
     }
+  })
+
+  it('distinguishes confirmed idle, confirmed busy, and timeout/unavailable in queryUtilityHostBusy (#5951)', async () => {
+    vi.useFakeTimers()
+    try {
+      const pending = new Map<
+        number,
+        (
+          result:
+            { ok: true; items: BusySession[] } | { ok: false; reason: 'timeout' | 'unavailable' },
+        ) => void
+      >()
+      let nextId = 1
+
+      // Non-running host states have no live process and confirm empty.
+      for (const state of ['idle', 'stopped', 'failed'] as const) {
+        const res = await queryUtilityHostBusy<BusySession>({
+          state,
+          timeoutMs: 2_000,
+          nextRequestId: () => nextId++,
+          pending,
+          post: () => true,
+        })
+        expect(res).toEqual({ ok: true, items: [] })
+      }
+
+      // Transitioning host states are unknown/unavailable.
+      for (const state of ['starting', 'waiting', 'stopping'] as const) {
+        const res = await queryUtilityHostBusy<BusySession>({
+          state,
+          timeoutMs: 2_000,
+          nextRequestId: () => nextId++,
+          pending,
+          post: () => true,
+        })
+        expect(res).toEqual({ ok: false, reason: 'unavailable' })
+      }
+
+      // Ready host with timely busy reply returns confirmed items.
+      const busyRes = await queryUtilityHostBusy<BusySession>({
+        state: 'ready',
+        timeoutMs: 2_000,
+        nextRequestId: () => nextId++,
+        pending,
+        post: (requestId) => {
+          queueMicrotask(() => {
+            pending.get(requestId)?.({ ok: true, items: [BUSY_SESSION] })
+            pending.delete(requestId)
+          })
+          return true
+        },
+      })
+      expect(busyRes).toEqual({ ok: true, items: [BUSY_SESSION] })
+
+      // Ready host that fails to post returns unavailable.
+      const postFailRes = await queryUtilityHostBusy<BusySession>({
+        state: 'ready',
+        timeoutMs: 2_000,
+        nextRequestId: () => nextId++,
+        pending,
+        post: () => false,
+      })
+      expect(postFailRes).toEqual({ ok: false, reason: 'unavailable' })
+
+      // Ready host that never answers times out with ok: false instead of empty [].
+      const timeoutPromise = queryUtilityHostBusy<BusySession>({
+        state: 'ready',
+        timeoutMs: 2_000,
+        nextRequestId: () => nextId++,
+        pending,
+        post: () => true,
+      })
+      await vi.advanceTimersByTimeAsync(2_050)
+      expect(await timeoutPromise).toEqual({ ok: false, reason: 'timeout' })
+      expect(pending.size).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('never restarts during wait-until-idle when busy queries time out, and requires consecutive confirmed idle polls (#5951)', async () => {
+    vi.useFakeTimers()
+    try {
+      const pending = new Map<
+        number,
+        (
+          result:
+            { ok: true; items: BusySession[] } | { ok: false; reason: 'timeout' | 'unavailable' },
+        ) => void
+      >()
+      let nextId = 1
+      let sessionMode: 'busy' | 'timeout' | 'idle' = 'busy'
+      let terminalCount: number | null = 0
+      let pollCount = 0
+
+      const h = createHarness({
+        sessions: [BUSY_SESSION],
+        waitableSessions: async () => {
+          pollCount += 1
+          const res = await queryUtilityHostBusy<BusySession>({
+            state: 'ready',
+            timeoutMs: 2_000,
+            nextRequestId: () => nextId++,
+            pending,
+            post: (requestId) => {
+              if (sessionMode === 'timeout') return true
+              const items = sessionMode === 'busy' ? [BUSY_SESSION] : []
+              queueMicrotask(() => {
+                pending.get(requestId)?.({ ok: true, items })
+                pending.delete(requestId)
+              })
+              return true
+            },
+          })
+          return res.ok ? res.items.filter((s) => s.turnStartedAt !== null).length : null
+        },
+        busyTerminals: async () => terminalCount,
+      })
+      await makeUpdateReady(h.updater)
+
+      // Enter wait-until-idle via normal confirmation flow while session is running.
+      await h.admin.answer(DEVICE_A, 'updates.restart', undefined)
+      await flushMicrotasks()
+      const requestId = h.updater.getStatus().confirmation!.requestId
+      await h.admin.answer(DEVICE_A, 'updates.confirm', { requestId, action: 'whenIdle' })
+      await flushMicrotasks()
+      expect(h.updater.getStatus().phase).toBe('waiting_for_idle')
+      expect(h.updater.getStatus().restartWhenIdle).toEqual({ sessions: 1 })
+
+      // 1. Normal busy response blocks restart.
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(pollCount).toBeGreaterThanOrEqual(2)
+      expect(h.shutDown).not.toHaveBeenCalled()
+      expect(mockState.autoUpdater!.quitAndInstall).not.toHaveBeenCalled()
+
+      // 2. Three consecutive busy-query timeouts (2000ms timeout + 3000ms poll interval each)
+      // must be treated as unknown, preserve known busy count, and never trigger restart.
+      sessionMode = 'timeout'
+      const pollsBeforeTimeouts = pollCount
+      await vi.advanceTimersByTimeAsync(16_000)
+      expect(pollCount).toBeGreaterThanOrEqual(pollsBeforeTimeouts + 2)
+      expect(h.shutDown).not.toHaveBeenCalled()
+      expect(mockState.autoUpdater!.quitAndInstall).not.toHaveBeenCalled()
+      expect(h.updater.getStatus().phase).toBe('waiting_for_idle')
+      expect(h.updater.getStatus().restartWhenIdle).toEqual({ sessions: 1 })
+
+      // 3. One confirmed idle poll followed by a terminal timeout resets consecutive idle count.
+      sessionMode = 'idle'
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(h.shutDown).not.toHaveBeenCalled()
+
+      terminalCount = null
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(h.shutDown).not.toHaveBeenCalled()
+
+      // 4. First confirmed idle poll after timeout is still only 1/2 consecutive idle polls.
+      terminalCount = 0
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(h.shutDown).not.toHaveBeenCalled()
+
+      // 5. Second consecutive confirmed idle poll commits restart cleanly.
+      await vi.advanceTimersByTimeAsync(3_100)
+      await flushMicrotasks()
+      expect(h.shutDown).toHaveBeenCalledTimes(1)
+      expect(mockState.autoUpdater!.quitAndInstall).toHaveBeenCalledWith(true, true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('writes update-handoff.json on Windows installer launch and pending autoInstallOnAppQuit, but not on UAC cancel (#6239)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-remote-update-handoff-'))
+    const fixedNow = 1_800_000_000_000
+    try {
+      // 1. UAC cancellation must NOT write a handoff marker.
+      const cancelledH = createHarness({
+        platform: 'win32',
+        confirmQuitWhileRunning: false,
+        userDataDir: dir,
+        now: () => fixedNow,
+        runWindowsInstaller: async () => ({
+          kind: 'cancelled',
+          code: 'host_confirmation_cancelled',
+          exitCode: 1223,
+          message: 'cancelled',
+        }),
+      })
+      await makeUpdateReady(cancelledH.updater)
+      mockState.autoUpdater!.installerPath =
+        'C:\\Users\\me\\AppData\\Local\\kettu-updater\\pending\\Kettu-0.1.29-x64-setup.exe'
+      await cancelledH.admin.answer(DEVICE_A, 'updates.restart', undefined)
+      await flushMicrotasks()
+      expect(await readUpdateHandoff(dir)).toBeNull()
+
+      // 2. Successful direct Windows installer launch records PID, installerName, and target version.
+      const launchedH = createHarness({
+        platform: 'win32',
+        confirmQuitWhileRunning: false,
+        userDataDir: dir,
+        now: () => fixedNow,
+        runWindowsInstaller: async () => ({ kind: 'launched', elevated: false, pid: 4242 }),
+      })
+      await makeUpdateReady(launchedH.updater)
+      mockState.autoUpdater!.installerPath =
+        'C:\\Users\\me\\AppData\\Local\\kettu-updater\\pending\\Kettu-0.1.29-x64-setup.exe'
+      await launchedH.admin.answer(DEVICE_A, 'updates.restart', undefined)
+      await flushMicrotasks()
+
+      expect(await readUpdateHandoff(dir)).toEqual({
+        fromVersion: '0.1.28',
+        toVersion: '0.1.29',
+        startedAt: fixedNow,
+        installerPid: 4242,
+        installerName: 'Kettu-0.1.29-x64-setup.exe',
+        relaunchAfterInstall: true,
+      })
+
+      // 3. Normal quit with autoInstallOnAppQuit enabled records handoff without force-run.
+      const quitDir = await mkdtemp(join(tmpdir(), 'kettu-quit-handoff-'))
+      try {
+        const quitH = createHarness({
+          platform: 'win32',
+          confirmQuitWhileRunning: false,
+          userDataDir: quitDir,
+          now: () => fixedNow + 1000,
+        })
+        await makeUpdateReady(quitH.updater)
+        mockState.autoUpdater!.autoInstallOnAppQuit = true
+        mockState.autoUpdater!.installerPath =
+          'C:\\Users\\me\\AppData\\Local\\kettu-updater\\pending\\Kettu-0.1.29-x64-setup.exe'
+        quitH.updater.recordPendingQuitInstall()
+        expect(await readUpdateHandoff(quitDir)).toEqual({
+          fromVersion: '0.1.28',
+          toVersion: '0.1.29',
+          startedAt: fixedNow + 1000,
+          installerPid: null,
+          installerName: 'Kettu-0.1.29-x64-setup.exe',
+          relaunchAfterInstall: false,
+        })
+      } finally {
+        await rm(quitDir, { recursive: true, force: true })
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('tracks status.channel, checks automatically on stable -> beta switch, and never downgrades on beta -> stable', async () => {
+    let currentSettings = makeSettings()
+    const updater = new Updater({
+      appState: makeAppState(),
+      settings: () => currentSettings,
+      requestRestart: () => false,
+      waitableSessions: async () => 0,
+      requestMove: () => {},
+    })
+
+    expect(updater.getStatus().channel).toBe('stable')
+
+    // Switching stable -> beta updates status.channel and triggers a check immediately.
+    currentSettings = {
+      ...currentSettings,
+      updates: { ...currentSettings.updates, channel: 'beta' },
+    }
+    updater.settingsChanged(currentSettings, new Set(['updates']))
+    await vi.waitFor(() => {
+      expect(mockState.autoUpdater!.checkForUpdates).toHaveBeenCalledTimes(1)
+    })
+
+    expect(updater.getStatus().channel).toBe('beta')
+    expect(mockState.autoUpdater).not.toBeNull()
+    expect(mockState.autoUpdater!.allowDowngrade).toBe(false)
+
+    // Switching beta -> stable updates status.channel without triggering a downgrade check.
+    currentSettings = {
+      ...currentSettings,
+      updates: { ...currentSettings.updates, channel: 'stable' },
+    }
+    updater.settingsChanged(currentSettings, new Set(['updates']))
+    await flushMicrotasks()
+
+    expect(updater.getStatus().channel).toBe('stable')
+    expect(mockState.autoUpdater!.allowDowngrade).toBe(false)
+    expect(mockState.autoUpdater!.checkForUpdates).toHaveBeenCalledTimes(1)
   })
 })

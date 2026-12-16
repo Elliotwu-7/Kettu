@@ -45,7 +45,7 @@ import {
 } from '@shared/project-groups'
 import { parseProjectIcon, type ProjectIcon } from '@shared/project-icon'
 import { parseProjectScripts, type ProjectScript } from '@shared/project-scripts'
-import type { SessionTaskRef } from '@shared/workflow'
+import { isStepMode, type SessionTaskRef } from '@shared/workflow'
 import {
   isAgentId,
   isQueuedComments,
@@ -231,6 +231,12 @@ export interface JsonFileSaveOptions {
 
 export class JsonFile<T> {
   private pending: T | null = null
+  /** Monotonic generation incremented on every `save()` call to reject stale retries. */
+  private generation = 0
+  /** Generation of the snapshot currently waiting in `pending`. */
+  private pendingGeneration = 0
+  /** Highest generation confirmed written to disk. */
+  private persistedGeneration = 0
   private timer: ReturnType<typeof setTimeout> | null = null
   /** 当前已调度防抖定时器的预计触发时间戳，用于支持按更短延时动态提前落盘。 */
   private timerDueAt = 0
@@ -330,7 +336,13 @@ export class JsonFile<T> {
    */
   save(data: T, options?: JsonFileSaveOptions): void {
     if (this.readOnly) return
+    this.generation += 1
     this.pending = data
+    this.pendingGeneration = this.generation
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
     const delay = Math.max(0, options?.delayMs ?? this.options.debounceMs ?? 500)
     const dueAt = Date.now() + delay
     if (this.timer !== null) {
@@ -349,6 +361,7 @@ export class JsonFile<T> {
   private writePending(): Promise<boolean> {
     const data = this.pending
     if (data === null) return this.writing
+    const writeGen = this.pendingGeneration
     this.pending = null
     if (this.retryTimer) {
       clearTimeout(this.retryTimer)
@@ -366,7 +379,17 @@ export class JsonFile<T> {
       .then(() => writer(this.options.file, contents))
       .then(
         () => {
+          if (writeGen > this.persistedGeneration) {
+            this.persistedGeneration = writeGen
+          }
           this.failures = 0
+          if (this.pending !== null && this.pendingGeneration <= this.persistedGeneration) {
+            this.pending = null
+          }
+          if (this.retryTimer && this.pending === null) {
+            clearTimeout(this.retryTimer)
+            this.retryTimer = null
+          }
           if (customWriter) notifyStorageWrite(this.options.file, true)
           this.emitWrite({ file: this.options.file, ok: true })
           return true
@@ -378,9 +401,13 @@ export class JsonFile<T> {
           )
           if (customWriter) notifyStorageWrite(this.options.file, false, error)
           this.emitWrite({ file: this.options.file, ok: false, error })
-          // Kept for the next try, unless a later save has replaced it.
-          this.pending ??= data
-          this.retryLater()
+          // Only retry if this failed write is still the latest snapshot and has not been
+          // superseded by a newer queued or persisted save.
+          if (writeGen === this.generation && writeGen > this.persistedGeneration) {
+            this.pending = data
+            this.pendingGeneration = writeGen
+            this.retryLater()
+          }
           return false
         },
       )
@@ -1357,7 +1384,32 @@ function taskRefOf(value: unknown): { task?: SessionTaskRef } {
   ) {
     return {}
   }
-  return { task: { taskId: value.taskId, stepId: value.stepId, roundId: value.roundId } }
+  const ref: SessionTaskRef = {
+    taskId: value.taskId,
+    stepId: value.stepId,
+    roundId: value.roundId,
+    ...(typeof value.stepIndex === 'number' &&
+    Number.isSafeInteger(value.stepIndex) &&
+    value.stepIndex >= 1
+      ? { stepIndex: value.stepIndex }
+      : {}),
+    ...(isString(value.stepPrefix) && value.stepPrefix.trim()
+      ? { stepPrefix: value.stepPrefix }
+      : {}),
+    ...(typeof value.round === 'number' && Number.isSafeInteger(value.round) && value.round >= 1
+      ? { round: value.round }
+      : {}),
+    ...(isString(value.workflowShortName) && value.workflowShortName.trim()
+      ? { workflowShortName: value.workflowShortName }
+      : {}),
+    ...(isString(value.taskTitle) && value.taskTitle.trim() ? { taskTitle: value.taskTitle } : {}),
+    ...(isStepMode(value.stepMode) ? { stepMode: value.stepMode } : {}),
+    ...(value.generatedTitle === null || isString(value.generatedTitle)
+      ? { generatedTitle: value.generatedTitle }
+      : {}),
+    ...(typeof value.titleLocked === 'boolean' ? { titleLocked: value.titleLocked } : {}),
+  }
+  return { task: ref }
 }
 
 function routineRefOf(value: unknown): { routine?: RoutineRef } {
@@ -1774,6 +1826,10 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
     ) {
       return `session ${index} is malformed`
     }
+    const taskField = taskRefOf(item.task)
+    // A persisted session carrying workflow task metadata must retain `origin: 'task'` so step
+    // tool exposure (`report_step`) and task reconciliation never drift back to `'user'`.
+    const origin = item.origin === 'user' && taskField.task !== undefined ? 'task' : item.origin
     sessions.push({
       id: item.id,
       agentId: item.agentId as AgentId,
@@ -1794,9 +1850,9 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       updatedAt: item.updatedAt,
       lastViewedAt: item.lastViewedAt,
       parentId: item.parentId,
-      origin: item.origin,
+      origin,
       ...routineRefOf(item.routine),
-      ...taskRefOf(item.task),
+      ...taskField,
       ...(item.sessionAlwaysAllow === true ? { sessionAlwaysAllow: true as const } : {}),
       ...(item.botModeChosen === true ? { botModeChosen: true as const } : {}),
       ...botTurnRestoreOf(item.botTurnRestore),
@@ -1826,7 +1882,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isTime(item.pinnedAt) &&
       item.pinScope === 'project' &&
       item.scratch !== true &&
-      item.origin === 'user'
+      origin === 'user'
         ? { pinScope: 'project' as const }
         : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),

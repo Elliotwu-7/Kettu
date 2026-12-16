@@ -51,9 +51,12 @@ import { parseReportRequest, type ReportRequest, type ReportSubmitResult } from 
 import type { RemoteStatus } from '@shared/remote/status'
 import {
   isConfigSyncDomainKey,
+  type ConfigSyncBotTakeoverFallback,
   type ConfigSyncDomainKey,
   type ConfigSyncState,
+  type ConfigSyncTakeoverBotResult,
 } from '@shared/config-sync'
+import { parseBotTakeoverFallback, parseTakeoverBotId } from './sync/ipc'
 import {
   parseCleanableCategories,
   type CleanableStorageCategoryId,
@@ -406,6 +409,11 @@ export interface HostAdminDeps {
     syncNow(): Promise<ConfigSyncState>
     setEnabled(enabled: boolean): Promise<ConfigSyncState>
     setDomainEnabled(domain: ConfigSyncDomainKey, enabled: boolean): Promise<ConfigSyncState>
+    setBotPersonasBackupOnly?(backupOnly: boolean): Promise<ConfigSyncState>
+    takeoverBot?(
+      botId: string,
+      fallback?: ConfigSyncBotTakeoverFallback,
+    ): Promise<ConfigSyncTakeoverBotResult>
     setAutoTrustKeyHandoff(enabled: boolean): Promise<ConfigSyncState>
     setRequireExecutableGate(enabled: boolean): Promise<ConfigSyncState>
     setBackend(backendId: string): Promise<ConfigSyncState>
@@ -1521,8 +1529,10 @@ export class HostAdmin {
         if (typeof input !== 'object' || input === null || Array.isArray(input)) {
           throw invalid('input must be an object')
         }
+        const raw = input as SshServerUpsertInput
+        const sanitized = raw.configFile === null ? raw : { ...raw, configFile: undefined }
         try {
-          return await this.deps.sshVault.upsertServer(input as SshServerUpsertInput)
+          return await this.deps.sshVault.upsertServer(sanitized)
         } catch (error) {
           throw invalid(error instanceof Error ? error.message : String(error))
         }
@@ -1597,7 +1607,12 @@ export class HostAdmin {
       case 'sshVault.importServers': {
         if (!this.deps.sshVault) throw new AdminError('unavailable', 'Managed SSH is unavailable')
         const { candidates, options } = fields(params)
-        if (!Array.isArray(candidates)) throw invalid('candidates must be an array')
+        if (
+          !Array.isArray(candidates) ||
+          !candidates.every((c) => typeof c === 'object' && c !== null && !Array.isArray(c))
+        ) {
+          throw invalid('candidates must be an array of objects')
+        }
         try {
           return await this.deps.sshVault.importServers(
             candidates as SshImportCandidate[],
@@ -1687,6 +1702,29 @@ export class HostAdmin {
         if (!isConfigSyncDomainKey(raw?.domain)) throw invalid('domain is invalid')
         if (typeof raw?.enabled !== 'boolean') throw invalid('enabled must be a boolean')
         return this.deps.sync.setDomainEnabled(raw.domain, raw.enabled)
+      }
+      case 'sync.setBotPersonasBackupOnly': {
+        if (!this.deps.sync?.setBotPersonasBackupOnly) {
+          throw new AdminError('unavailable', 'Cloud sync is unavailable on this host')
+        }
+        const backupOnly = (params as { backupOnly?: unknown } | undefined)?.backupOnly
+        if (typeof backupOnly !== 'boolean') throw invalid('backupOnly must be a boolean')
+        return this.deps.sync.setBotPersonasBackupOnly(backupOnly)
+      }
+      case 'sync.takeoverBot': {
+        if (!this.deps.sync?.takeoverBot) {
+          throw new AdminError('unavailable', 'Cloud sync is unavailable on this host')
+        }
+        const raw = params as { botId?: unknown; fallback?: unknown } | undefined
+        let botId: string
+        let fallback: ConfigSyncBotTakeoverFallback | undefined
+        try {
+          botId = parseTakeoverBotId(raw?.botId)
+          fallback = parseBotTakeoverFallback(raw?.fallback)
+        } catch (error) {
+          throw invalid(error instanceof Error ? error.message : String(error))
+        }
+        return this.deps.sync.takeoverBot(botId, fallback)
       }
       case 'sync.setAutoTrustHandoff': {
         if (!this.deps.sync) {

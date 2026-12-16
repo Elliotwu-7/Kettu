@@ -547,10 +547,127 @@ describe('code blocks the user runs from a reply', () => {
 
   it('refuses a block of several lines where the shell takes no bracketed paste', async () => {
     const { manager, ptys } = host()
-    const answer = await replyRun(manager, ptys, { command: 'sudo true\npnpm dev' })
+    const pending = manager.agentCall({ ...REPLY, command: 'sudo true\npnpm dev' })
+    await vi.advanceTimersByTimeAsync(0)
+    ptys[0]!.emit('% ')
+    await vi.advanceTimersByTimeAsync(500)
+    // Still waiting for DECSET 2004h before READY_LIMIT_MS expires; nothing written prematurely.
+    expect(ptys[0]!.written).toEqual([])
+    await vi.advanceTimersByTimeAsync(2600)
+    const answer = await pending
     expect(answer).toMatchObject({ error: { code: 'failed' } })
     expect(ptys[0]!.written).toEqual([])
     expect(await manager.list()).toEqual([])
+  })
+
+  it('waits past early startup quiet gaps until DECSET 2004h arrives before pasting multi-line commands (#6415)', async () => {
+    const warnings: string[] = []
+    const ptys: FakePty[] = []
+    const projects = new ProjectRegistry('win32', async (p) => p)
+    projects.set(['C:\\work\\app'])
+    const manager = new TerminalManager({
+      platform: 'win32',
+      appVersion: '0.0.0',
+      env: {},
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        const pty = new FakePty()
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+      warn: (msg) => warnings.push(msg),
+    })
+
+    // 1) "Put in terminal" (run: false) survives early pwsh startup pauses before ESC[?2004h.
+    await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      cols: 80,
+      rows: 24,
+      command: { text: "Write-Output 'first'\nWrite-Output 'second'", run: false },
+    })
+    ptys[0]!.emit('PowerShell 7.7.1\r\n')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(ptys[0]!.written).toEqual([])
+    expect(warnings).toEqual([])
+
+    // PSReadLine later enables bracketed paste and draws the prompt.
+    ptys[0]!.emit('\x1b[?2004hPS C:\\work\\app> ')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(ptys[0]!.written).toEqual([
+      "\x1b[200~Write-Output 'first'\rWrite-Output 'second'\x1b[201~",
+    ])
+    expect(warnings).toEqual([])
+
+    // Subsequent output must never re-inject the command.
+    ptys[0]!.emit(' ')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(ptys[0]!.written).toHaveLength(1)
+
+    // 2) If DECSET 2004h never arrives before READY_LIMIT_MS, refuse safely at deadline.
+    await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      cols: 80,
+      rows: 24,
+      command: { text: 'echo one\necho two', run: false },
+    })
+    ptys[1]!.emit('Microsoft Windows [Version 10.0]\r\nC:\\work\\app>')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(ptys[1]!.written).toEqual([])
+    expect(warnings).toEqual([])
+    await vi.advanceTimersByTimeAsync(2700)
+    expect(ptys[1]!.written).toEqual([])
+    expect(warnings).toEqual(['Not typing a multi-line command: the shell has no bracketed paste'])
+
+    // 3) Closing or restarting a terminal while waiting for DECSET 2004h cancels cleanly.
+    const toKill = await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      cols: 80,
+      rows: 24,
+      command: { text: 'line one\nline two', run: false },
+    })
+    ptys[2]!.emit('PowerShell 7.7.1\r\n')
+    await vi.advanceTimersByTimeAsync(300)
+    manager.kill(toKill.id)
+    ptys[2]!.emit('\x1b[?2004hPS> ')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(ptys[2]!.written).toEqual([])
+
+    const toRestart = await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      cols: 80,
+      rows: 24,
+      command: { text: 'line a\nline b', run: false },
+    })
+    ptys[3]!.emit('PowerShell 7.7.1\r\n')
+    await vi.advanceTimersByTimeAsync(300)
+    await manager.restart(toRestart.id)
+    ptys[3]!.emit('\x1b[?2004hPS> ')
+    ptys[4]!.emit('\x1b[?2004hPS> ')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(ptys[3]!.written).toEqual([])
+    expect(ptys[4]!.written).toEqual([])
+  })
+
+  it('keeps multi-line replyRun pending past early quiet gaps until DECSET 2004h enables (#6415)', async () => {
+    const { manager, ptys } = host()
+    const pending = manager.agentCall({ ...REPLY, command: 'sudo true\npnpm dev\n' })
+    await vi.advanceTimersByTimeAsync(0)
+    ptys[0]!.emit('Loading profile...\r\n')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(ptys[0]!.written).toEqual([])
+
+    ptys[0]!.emit('\x1b[?2004h% ')
+    await vi.advanceTimersByTimeAsync(200)
+    const answer = await pending
+    expect(answer).toMatchObject({ result: { kind: 'terminal' } })
+    expect(ptys[0]!.written).toEqual(['\x1b[200~sudo true\rpnpm dev\x1b[201~\r'])
   })
 
   it('refuses a block holding control or invisible characters', async () => {
@@ -614,10 +731,15 @@ describe('用户一键运行的项目自定义脚本终端', () => {
     )
     expect(ptys[0]!.written).toEqual(['\x1b[200~pnpm typecheck\rpnpm test\x1b[201~\r'])
 
-    const rejected = await scriptRun(manager, ptys, {
+    const rejectedPending = manager.agentCall({
+      ...SCRIPT,
       name: 'Check',
       command: 'pnpm typecheck\npnpm test',
     })
+    await vi.advanceTimersByTimeAsync(0)
+    ptys[1]!.emit('% ')
+    await vi.advanceTimersByTimeAsync(3100)
+    const rejected = await rejectedPending
     expect(rejected).toMatchObject({ error: { code: 'failed' } })
     expect(ptys[1]!.written).toEqual([])
     expect(await manager.list()).toHaveLength(1)
@@ -2153,5 +2275,335 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
 
     manager.dispose()
     manager2.dispose()
+  })
+})
+
+describe('SSH password takeover leak protection (#6235)', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  const SSH_RUN = {
+    kind: 'run',
+    sessionId: 's1',
+    agentId: 'claude-code',
+    folder: '/work/app',
+    command: 'ssh root@prod.example.com',
+  } as const
+
+  it('never leaks an echoed SSH password typed char-by-char during terminals.takeOver into terminal_wait or terminal_read while preserving post-auth output', async () => {
+    const { manager, ptys } = host({ echo: true, icanon: true })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    // SSH starts and prints its password prompt.
+    pty.process = 'ssh'
+    pty.emit("ssh root@prod.example.com\r\nroot@prod.example.com's password: ")
+    await vi.advanceTimersByTimeAsync(50)
+
+    // User clicks Take Over before/during password entry.
+    expect(manager.takeOver(id)).toBe(true)
+
+    // While user holds takeover, terminal_read returns `held` and never peeks at mid-takeover output.
+    expect(
+      await manager.agentCall({ kind: 'read', sessionId: 's1', terminalId: id, lines: 50 }),
+    ).toEqual({ result: { kind: 'held' } })
+
+    // Agent calls terminal_wait while the user is actively typing their password.
+    const waitCall = manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: id, lines: 50 })
+
+    // User types password character-by-character, and PTY echoes it (e.g., echo-on transition race).
+    const secret = 'S3cr3t!SshPass#42'
+    for (const ch of secret) {
+      manager.input(id, ch)
+      pty.emit(ch)
+      await vi.advanceTimersByTimeAsync(20)
+    }
+    manager.input(id, '\r')
+    pty.emit('\r\nWelcome to Ubuntu 24.04.2 LTS\r\nroot@prod:~# ')
+    await vi.advanceTimersByTimeAsync(50)
+
+    // User hands the terminal back.
+    expect(manager.handBack(id)).toBe(true)
+
+    // Advance past quiet threshold so terminal_wait settles and returns post-handover state.
+    await vi.advanceTimersByTimeAsync(4_000)
+    const waited = await waitCall
+    expect(waited).toMatchObject({ result: { kind: 'output', reason: 'quiet' } })
+    const waitOutput =
+      'result' in waited && waited.result.kind === 'output' ? waited.result.output : ''
+    expect(waitOutput).not.toContain(secret)
+    expect(waitOutput).toContain("root@prod.example.com's password:")
+    expect(waitOutput).toContain('Welcome to Ubuntu 24.04.2 LTS')
+    expect(waitOutput).toContain('root@prod:~#')
+
+    // Subsequent terminal_read also never exposes the password.
+    const read = await manager.agentCall({
+      kind: 'read',
+      sessionId: 's1',
+      terminalId: id,
+      lines: 50,
+    })
+    const readOutput = 'result' in read && read.result.kind === 'output' ? read.result.output : ''
+    expect(readOutput).not.toContain(secret)
+    expect(readOutput).toContain('Welcome to Ubuntu 24.04.2 LTS')
+    expect(readOutput).toContain('root@prod:~#')
+
+    // Agent-visible buffer stored inside TerminalManager must not retain the plaintext password.
+    const internalTerminal = (
+      manager as unknown as {
+        terminals: Map<string, { agentReplay: { snapshot(): string } }>
+      }
+    ).terminals.get(id)!
+    expect(internalTerminal.agentReplay.snapshot()).not.toContain(secret)
+  })
+
+  it('prevents leaks when password is typed before ssh prompts, after ssh exits to shell, or echoed after handBack', async () => {
+    const { manager, ptys } = host({ echo: true, icanon: true })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    pty.process = 'ssh'
+    pty.emit('ssh root@prod.example.com\r\n')
+    await vi.advanceTimersByTimeAsync(50)
+
+    expect(manager.takeOver(id)).toBe(true)
+
+    // 1. User types password early (before prompt) and ssh drops back to local zsh, which echoes it
+    //    and reports `zsh: command not found: <password>`.
+    const earlySecret = 'EarlyP@ssw0rd!'
+    manager.input(id, `${earlySecret}\r`)
+    pty.emit(`${earlySecret}\r\nConnection closed by remote host\r\n% `)
+    await vi.advanceTimersByTimeAsync(50)
+
+    // 2. User accidentally types a second password into the local zsh prompt, then hands back
+    //    immediately before PTY finishes echoing the error line.
+    const lateSecret = 'LateS3cr3t99!'
+    manager.input(id, `${lateSecret}\r`)
+    expect(manager.handBack(id)).toBe(true)
+
+    // Delayed PTY echo arrives AFTER handBack.
+    pty.process = 'zsh'
+    pty.emit(`${lateSecret}\r\nzsh: command not found: ${lateSecret}\r\n% `)
+    await vi.advanceTimersByTimeAsync(100)
+
+    const waitRes = await (async () => {
+      const p = manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: id, lines: 50 })
+      await vi.advanceTimersByTimeAsync(2_000)
+      return p
+    })()
+    const waitOut =
+      'result' in waitRes && waitRes.result.kind === 'output' ? waitRes.result.output : ''
+    expect(waitOut).not.toContain(earlySecret)
+    expect(waitOut).not.toContain(lateSecret)
+    expect(waitOut).toContain('Connection closed by remote host')
+    expect(waitOut).toContain('zsh: command not found: [redacted]')
+
+    const readRes = await manager.agentCall({
+      kind: 'read',
+      sessionId: 's1',
+      terminalId: id,
+      lines: 50,
+    })
+    const readOut =
+      'result' in readRes && readRes.result.kind === 'output' ? readRes.result.output : ''
+    expect(readOut).not.toContain(earlySecret)
+    expect(readOut).not.toContain(lateSecret)
+  })
+
+  it('scrubs multi-attempt wrong/right passwords, unsubmitted input on handBack/Ctrl+C, and direct password-prompt typing without takeOver', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: true })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    // Case A: Direct password typing when waiting === 'password' without takeOver, with unexpected PTY echo.
+    await prompts(pty, 'ssh', "root@prod's password: ")
+    expect((await manager.list())[0]?.waiting).toBe('password')
+    const directSecret = 'DirectPass#1'
+    manager.input(id, `${directSecret}\r`)
+    pty.emit(`${directSecret}\r\nPermission denied, please try again.\r\nroot@prod's password: `)
+    await vi.advanceTimersByTimeAsync(400)
+
+    // Case B: User clicks takeOver, types a wrong password, retries with the right password, and also
+    // types a partial unsubmitted secret before Ctrl+C and handBack.
+    expect(manager.takeOver(id)).toBe(true)
+    const wrongSecret = 'WrongTry#2'
+    manager.input(id, `${wrongSecret}\r`)
+    pty.emit(`${wrongSecret}\r\nPermission denied, please try again.\r\nroot@prod's password: `)
+    await vi.advanceTimersByTimeAsync(50)
+
+    const rightSecret = 'RightPass#3'
+    manager.input(id, `${rightSecret}\r`)
+    pty.emit(`${rightSecret}\r\nLast login: Tue Dec 16\r\nroot@prod:~# `)
+    await vi.advanceTimersByTimeAsync(50)
+
+    const partialSecret = 'AbortedSecret#4'
+    manager.input(id, partialSecret)
+    pty.emit(partialSecret)
+    manager.input(id, '\x03')
+    pty.emit('^C\r\nroot@prod:~# ')
+    await vi.advanceTimersByTimeAsync(50)
+
+    expect(manager.handBack(id)).toBe(true)
+
+    const readRes = await manager.agentCall({
+      kind: 'read',
+      sessionId: 's1',
+      terminalId: id,
+      lines: 50,
+    })
+    const out = 'result' in readRes && readRes.result.kind === 'output' ? readRes.result.output : ''
+    expect(out).not.toContain(directSecret)
+    expect(out).not.toContain(wrongSecret)
+    expect(out).not.toContain(rightSecret)
+    expect(out).not.toContain(partialSecret)
+    expect(out).toContain('Permission denied, please try again.')
+    expect(out).toContain('Last login: Tue Dec 16')
+    expect(out).toContain('root@prod:~#')
+  })
+
+  it('returns held from terminal_wait when the user keeps takeover past TERMINAL_WAIT_MS without leaking output', async () => {
+    const { manager, ptys } = host({ echo: true, icanon: true })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    pty.process = 'ssh'
+    pty.emit("root@prod's password: ")
+    await vi.advanceTimersByTimeAsync(50)
+    expect(manager.takeOver(id)).toBe(true)
+
+    const waitCall = manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: id, lines: 20 })
+    manager.input(id, 'StillTypingSecret')
+    pty.emit('StillTypingSecret')
+    await vi.advanceTimersByTimeAsync(25_000)
+
+    expect(await waitCall).toEqual({ result: { kind: 'held' } })
+  })
+})
+
+describe('restart lifecycle races and spawn failure rollback (#6156, #6157)', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+  })
+
+  const params = { projectPath: '/work/app', sessionId: 's1', cols: 80, rows: 24 }
+
+  function setupRestartHost() {
+    const ptys: FakePty[] = []
+    const events: Array<{ kind: 'info' | 'removed'; id: string; exitCode?: number | null }> = []
+    let failNextSpawn = false
+    const projects = new ProjectRegistry('linux', async (p) => p)
+    projects.set(['/work/app'])
+    const manager = new TerminalManager({
+      platform: 'linux',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/bash' },
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        if (failNextSpawn) {
+          failNextSpawn = false
+          throw new Error('injected spawn failure')
+        }
+        const pty = new FakePty(4200 + ptys.length)
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: (info) => events.push({ kind: 'info', id: info.id, exitCode: info.exitCode }),
+        removed: (id) => events.push({ kind: 'removed', id }),
+      },
+    })
+    return {
+      manager,
+      ptys,
+      events,
+      failNextSpawn: () => {
+        failNextSpawn = true
+      },
+    }
+  }
+
+  it('cancels a pending restart when the terminal is killed or manager is disposed (#6156)', async () => {
+    const { manager, ptys, events } = setupRestartHost()
+    const { id } = await manager.create('window', params)
+
+    const pending = manager.restart(id)
+    manager.kill(id)
+
+    await expect(pending).rejects.toMatchObject({ code: 'not_found' })
+    expect(await manager.list()).toEqual([])
+    expect(events.at(-1)).toEqual({ kind: 'removed', id })
+
+    manager.dispose()
+    expect(ptys.filter((pty) => pty.killCalls === 0)).toEqual([])
+  })
+
+  it('stops every superseded PTY across overlapping concurrent restarts (#6156)', async () => {
+    const { manager, ptys } = setupRestartHost()
+    const { id } = await manager.create('window', params)
+
+    const [first, second] = await Promise.all([manager.restart(id), manager.restart(id)])
+    expect(first.id).toBe(id)
+    expect(second.id).toBe(id)
+    expect(ptys).toHaveLength(3)
+
+    // Input reaches only the latest replacement PTY.
+    manager.input(id, 'echo ok\r')
+    expect(ptys[2]!.written).toEqual(['echo ok\r'])
+    expect(ptys[1]!.written).toEqual([])
+    expect(ptys[1]!.killCalls).toBe(1)
+
+    manager.kill(id)
+    manager.dispose()
+    expect(ptys.map((pty) => pty.killCalls)).toEqual([1, 1, 1])
+  })
+
+  it('preserves exited status on failed restart of an exited terminal and recovers on retry (#6157)', async () => {
+    const { manager, ptys, failNextSpawn } = setupRestartHost()
+    const { id } = await manager.create('window', params)
+    ptys[0]!.emitExit(0)
+    expect((await manager.list())[0]!.exitCode).toBe(0)
+
+    failNextSpawn()
+    await expect(manager.restart(id)).rejects.toThrow('injected spawn failure')
+
+    const listed = (await manager.list())[0]!
+    expect(listed.exitCode).toBe(0)
+    expect(ptys).toHaveLength(1)
+
+    const recovered = await manager.restart(id)
+    expect(recovered.exitCode).toBeNull()
+    manager.input(id, 'echo recovered\r')
+    expect(ptys[1]!.written).toEqual(['echo recovered\r'])
+    manager.dispose()
+  })
+
+  it('marks a previously running terminal as exited when replacement spawn fails (#6157)', async () => {
+    const { manager, ptys, events, failNextSpawn } = setupRestartHost()
+    const { id } = await manager.create('window', params)
+    expect((await manager.list())[0]!.exitCode).toBeNull()
+
+    failNextSpawn()
+    await expect(manager.restart(id)).rejects.toThrow('injected spawn failure')
+
+    const listed = (await manager.list())[0]!
+    expect(listed.exitCode).toBe(1)
+    expect(listed.busy).toBe(false)
+    expect(ptys[0]!.killCalls).toBe(1)
+    expect(events.at(-1)).toMatchObject({ kind: 'info', id, exitCode: 1 })
+
+    const recovered = await manager.restart(id)
+    expect(recovered.exitCode).toBeNull()
+    manager.input(id, 'echo back\r')
+    expect(ptys[1]!.written).toEqual(['echo back\r'])
+    manager.dispose()
   })
 })

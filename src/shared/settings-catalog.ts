@@ -7,6 +7,7 @@ import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from './autofix'
 import { takesAutoCompact } from './auto-compact'
 import { IDLE_RELEASE_MODES } from './idle-release'
 import { LOCALE_NAMES, LOCALES } from './locale'
+import type { MemoryLayer } from './memory'
 import {
   NOTIFICATION_SOUND_PRESETS,
   NOTIFICATION_SOUND_TIMINGS,
@@ -69,6 +70,7 @@ export const SETTINGS_SECTIONS = [
   'browser',
   'remote',
   'agents',
+  'roles',
   'harnesses',
   'providers',
   'memory',
@@ -195,6 +197,13 @@ export interface CatalogPlugin {
   settings: readonly CatalogPluginSetting[]
 }
 
+export interface CatalogMemoryBackend {
+  id: string
+  /** Localized display name. */
+  name: string
+  layers: readonly MemoryLayer[]
+}
+
 /** What the host knows when it lists its entries: its system, whether it draws a window. */
 export interface CatalogContext {
   platform: Platform
@@ -210,6 +219,8 @@ export interface CatalogContext {
   modes: Readonly<Partial<Record<AgentId, readonly { value: string; name: string }[]>>>
   /** The plugins that are installed, with the settings each declares. */
   plugins: readonly CatalogPlugin[]
+  /** Installed pluggable memory backend plugins available for routing selection. */
+  memoryBackends?: readonly CatalogMemoryBackend[]
 }
 
 export interface CatalogEntry {
@@ -240,8 +251,8 @@ export interface CatalogEntry {
   literal?(ctx: CatalogContext, item: string | null): { name: string; description?: string }
   /** Where the page shows the row, when it is not `row` on the section's page. */
   target?(item: string | null): { item: string | null; row: string }
-  /** The value lives in the plugin's own record, which the host sets, not in the settings file. */
-  store?: 'plugin'
+  /** The value lives in a plugin's own record or in MemoryService's settings, not in the settings file. */
+  store?: 'plugin' | 'memory'
   /** Whether the host has the row; always when absent. */
   on?(ctx: CatalogContext, item: string | null): boolean
   options?:
@@ -1804,6 +1815,17 @@ const ENTRIES = {
     kind: 'action',
     on: (ctx) => ctx.desktop,
   },
+  'sync.bot-personas-backup-only': {
+    section: 'sync',
+    row: 'bot-personas-backup-only',
+    group: 'sync.optional.group',
+    name: 'sync.optional.botPersonasBackupOnly.name',
+    description: 'sync.optional.botPersonasBackupOnly.description',
+    keywords: 'sync.keywords',
+    part: 'desktop',
+    kind: 'action',
+    on: (ctx) => ctx.desktop,
+  },
   'sync.opt-routines': {
     section: 'sync',
     row: 'opt-routines',
@@ -2405,14 +2427,24 @@ const ENTRIES = {
     kind: 'info',
   },
   'agents.user-roles': {
-    section: 'agents',
-    row: 'user-roles',
-    group: 'agents.groups.commandsAndRoles',
-    name: 'agents.commandsAndRoles.rolesName',
-    description: 'agents.commandsAndRoles.rolesDescription',
-    keywords: 'agents.commandsAndRoles.keywords',
+    section: 'roles',
+    row: 'roles-custom',
+    group: 'roles.groups.custom',
+    name: 'roles.groups.custom',
+    description: 'pages.roles',
+    keywords: 'roles.keywords',
     part: 'host',
-    kind: 'info',
+    kind: 'list',
+  },
+  'roles.plugins': {
+    section: 'roles',
+    row: 'roles-plugins',
+    group: 'roles.groups.plugins',
+    name: 'roles.groups.plugins',
+    description: 'roles.plugins.description',
+    keywords: 'roles.keywords',
+    part: 'host',
+    kind: 'list',
   },
   'agents.account': {
     section: 'agents',
@@ -2865,6 +2897,82 @@ const ENTRIES = {
     keywords: ['memory.keywords', 'memory.switch.keywords'],
     part: 'host',
     kind: 'info',
+  },
+  'memory.defaultBackend': {
+    section: 'memory',
+    row: 'providers',
+    name: 'memory.providers.default.name',
+    description: 'memory.providers.default.description',
+    keywords: ['memory.keywords', 'memory.providers.keywords'],
+    part: 'host',
+    kind: 'choice',
+    access: 'ask',
+    warning: 'memory.providers.warning',
+    store: 'memory',
+    options: (ctx) => [
+      { value: 'builtin', label: { key: 'memory.providers.builtin' } },
+      ...(ctx.memoryBackends ?? []).map((backend) => ({
+        value: backend.id,
+        label: { text: backend.name },
+      })),
+    ],
+  },
+  'memory.layerOverrides.global': {
+    section: 'memory',
+    row: 'providers',
+    name: 'memory.providers.global.name',
+    description: 'memory.providers.global.description',
+    keywords: ['memory.keywords', 'memory.providers.keywords'],
+    part: 'host',
+    kind: 'choice',
+    access: 'ask',
+    warning: 'memory.providers.warning',
+    store: 'memory',
+    options: (ctx) => [
+      { value: null, label: { key: 'memory.providers.inherit' } },
+      { value: 'builtin', label: { key: 'memory.providers.builtin' } },
+      ...(ctx.memoryBackends ?? [])
+        .filter((backend) => backend.layers.includes('global'))
+        .map((backend) => ({ value: backend.id, label: { text: backend.name } })),
+    ],
+  },
+  'memory.layerOverrides.project': {
+    section: 'memory',
+    row: 'providers',
+    name: 'memory.providers.project.name',
+    description: 'memory.providers.project.description',
+    keywords: ['memory.keywords', 'memory.providers.keywords'],
+    part: 'host',
+    kind: 'choice',
+    access: 'ask',
+    warning: 'memory.providers.warning',
+    store: 'memory',
+    options: (ctx) => [
+      { value: null, label: { key: 'memory.providers.inherit' } },
+      { value: 'builtin', label: { key: 'memory.providers.builtin' } },
+      ...(ctx.memoryBackends ?? [])
+        .filter((backend) => backend.layers.includes('project'))
+        .map((backend) => ({ value: backend.id, label: { text: backend.name } })),
+    ],
+  },
+  'memory.layerOverrides.bot': {
+    section: 'memory',
+    row: 'providers',
+    name: 'memory.providers.bot.name',
+    description: 'memory.providers.bot.description',
+    keywords: ['memory.keywords', 'memory.providers.keywords'],
+    part: 'host',
+    kind: 'choice',
+    access: 'ask',
+    warning: 'memory.providers.warning',
+    store: 'memory',
+    options: (ctx) => [
+      { value: null, label: { key: 'memory.providers.inherit' } },
+      { value: 'builtin', label: { key: 'memory.providers.builtin' } },
+      ...(ctx.memoryBackends ?? [])
+        .filter((backend) => backend.layers.includes('bot'))
+        .map((backend) => ({ value: backend.id, label: { text: backend.name } })),
+    ],
   },
   'memory.entries': {
     section: 'memory',
@@ -3641,6 +3749,22 @@ const ENTRIES = {
     part: 'host',
     kind: 'info',
   },
+  'about.channel': {
+    section: 'updates',
+    row: 'channel',
+    group: 'about.groups.preferences',
+    name: 'about.channel.name',
+    description: 'about.channel.description',
+    keywords: 'about.channel.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...pick(
+      'updates',
+      'channel',
+      (file) => file.updates.channel,
+      choices(['stable', 'beta'], (channel) => `about.channel.${channel}`),
+    ),
+  },
   'about.automatic': {
     section: 'updates',
     row: 'automatic',
@@ -3672,6 +3796,21 @@ const ENTRIES = {
       'source',
       (file) => file.updates.source,
       choices(['auto', 'github'], (source) => `about.source.${source}`),
+    ),
+  },
+  'about.auto-update-safe-extensions': {
+    section: 'updates',
+    row: 'auto-update-safe-extensions',
+    group: 'about.groups.preferences',
+    name: 'about.autoUpdateSafeExtensions.name',
+    description: 'about.autoUpdateSafeExtensions.description',
+    keywords: 'about.autoUpdateSafeExtensions.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag(
+      'updates',
+      'autoUpdateSafeExtensions',
+      (file) => file.updates.autoUpdateSafeExtensions !== false,
     ),
   },
   'about.issues': {
@@ -3807,7 +3946,7 @@ export function isSettingId(value: unknown): value is SettingId {
 export function changeable(entry: CatalogEntry): boolean {
   return (
     (entry.access === 'change' || entry.access === 'ask' || entry.access === 'raise') &&
-    (entry.patch !== undefined || entry.store === 'plugin') &&
+    (entry.patch !== undefined || entry.store === 'plugin' || entry.store === 'memory') &&
     (entry.kind === 'switch' ||
       entry.kind === 'choice' ||
       entry.kind === 'number' ||

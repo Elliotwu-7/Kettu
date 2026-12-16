@@ -24,6 +24,7 @@ import type { DirectAddress } from '@shared/remote/protocol'
 import { isRelayHostId, isRelayRoutingMode, type RelayRoutingMode } from '@shared/remote/relay'
 import type { ReportExtra, ReportRangeName } from '@shared/report'
 import { checkCustomProxyUrl, type ProxySettings } from '@shared/settings'
+import type { UpdateChannel } from '@shared/updates'
 import { ADDRESS_PROBLEM, PORT_PROBLEM } from './control'
 import { LOG_LEVELS } from './logs'
 
@@ -81,7 +82,7 @@ export type Command =
   | { kind: 'service-install' }
   | { kind: 'service-uninstall' }
   /** Updates to the latest release; `force` skips active-terminal/background-process confirmation. */
-  | { kind: 'update'; force: boolean }
+  | { kind: 'update'; force: boolean; channel?: UpdateChannel }
   /** `noQr`: omit the terminal QR code and print the URL and user code only (`--no-qr`). */
   | { kind: 'login'; noQr: boolean }
   | { kind: 'logout' }
@@ -123,7 +124,7 @@ export type Command =
   | { kind: 'sync-init' }
   | { kind: 'sync-restore'; recoveryCode: string }
   | { kind: 'sync-handoff'; targetHostId: string | null }
-  | { kind: 'sync-now' }
+  | { kind: 'sync-now'; acceptReset: boolean }
   | { kind: 'sync-set-enabled'; enabled: boolean }
   | { kind: 'sync-set-domain'; domain: ConfigSyncDomainKey; enabled: boolean }
   | { kind: 'sync-set-backend'; backendId: string }
@@ -184,7 +185,8 @@ Commands:
   proxy off                    Disable proxy (force direct connections, ignoring environment proxy)
   service install              Run the daemon as a service that starts with the computer
   service uninstall            Stop the service and remove it
-  update [--force|-y]          Update to the latest release, and restart the service with it
+  update [--force|-y] [--beta|--channel <stable|beta>]
+                               Update to the latest release, and restart the service with it
   login [--no-qr]              Sign in to a Kettu account, confirmed in a browser on any device
   logout                       Sign out of the Kettu account
   report                       Save a problem report: the logs and settings, in a zip, and
@@ -204,7 +206,7 @@ Commands:
   sync init                    Create a new 256-bit E2EE master key and run initial sync
   sync restore <code>          Restore an existing E2EE master key from a recovery code
   sync handoff [<host-id>]     Pull the E2EE master key from an online paired computer
-  sync now                     Run a bidirectional E2EE sync immediately
+  sync now [--accept-reset]    Run a bidirectional E2EE sync immediately (or accept a remote vault reset)
   sync on|off                  Enable or pause E2EE cloud sync
   sync domain <name> on|off    Enable or disable a specific sync domain
   sync backend <id>            Switch sync backend (kettu-cloud, own-relay, or plugin id)
@@ -222,6 +224,8 @@ Options:
                                kettu sync reset: confirm wiping the remote encrypted sync vault
   --force                      kettu restart / update: restart without prompting even when built-in
                                terminals or Linux kettu.service cgroup background processes run
+  --beta                       kettu update: update from the beta channel (shorthand for --channel beta)
+  --channel <stable|beta>      kettu update: release channel to check (stable or beta)
   --link                       kettu pair: omit the terminal QR code (print short code and link only)
   --no-qr                      kettu pair / kettu login: omit the terminal QR code
   -w, --watch                  kettu requests: stay open and approve incoming requests interactively
@@ -245,6 +249,7 @@ Options:
   --name <name>                kettu relay add: optional label for the self-hosted relay
   --no-proxy <list>            kettu proxy set: comma-separated hosts/CIDRs that bypass the proxy
   --mode <mode>                kettu proxy set: proxy mode (custom, environment or off)
+  --accept-reset               kettu sync now: accept a newer remote vault generation after a vault reset
   -h, --help                   Show this help
   --version                    Show the version
 
@@ -299,6 +304,8 @@ const OPTIONS = {
   version: { type: 'boolean' },
   yes: { type: 'boolean', short: 'y' },
   force: { type: 'boolean' },
+  beta: { type: 'boolean' },
+  channel: { type: 'string' },
   link: { type: 'boolean' },
   'no-qr': { type: 'boolean' },
   watch: { type: 'boolean', short: 'w' },
@@ -320,12 +327,15 @@ const OPTIONS = {
   'no-proxy': { type: 'string' },
   mode: { type: 'string' },
   name: { type: 'string' },
+  'accept-reset': { type: 'boolean' },
 } as const
 
 type OptionName = keyof typeof OPTIONS
 
 /** The command each option is for; help and version go with any. */
 const OPTION_COMMAND: Partial<Record<OptionName, Command['kind']>> = {
+  beta: 'update',
+  channel: 'update',
   link: 'pair',
   watch: 'requests',
   reverse: 'hosts-pair',
@@ -345,6 +355,7 @@ const OPTION_COMMAND: Partial<Record<OptionName, Command['kind']>> = {
   'no-proxy': 'proxy-set',
   mode: 'proxy-set',
   name: 'relay-add',
+  'accept-reset': 'sync-now',
 }
 
 const RANGES: Record<string, ReportRangeName> = { hour: 'hour', today: 'today', '2d': 'twoDays' }
@@ -424,7 +435,30 @@ export function parseCommand(argv: readonly string[]): Command {
   if (command.kind === 'run') return { ...command, debug }
   if (command.kind === 'restart') return { ...command, debug, force: force || yes }
   if (debug) return { kind: 'usage', message: "'--debug' is only for kettu run and kettu restart" }
-  if (command.kind === 'update') return { ...command, force: force || yes }
+  if (command.kind === 'update') {
+    const channelOpt = given.get('channel')?.value
+    const beta = given.has('beta')
+    if (channelOpt !== undefined && channelOpt !== 'stable' && channelOpt !== 'beta') {
+      return {
+        kind: 'usage',
+        message: `The channel is stable or beta, not ${quote(channelOpt)}`,
+      }
+    }
+    if (beta && channelOpt === 'stable') {
+      return {
+        kind: 'usage',
+        message: "'--beta' cannot be combined with '--channel stable'",
+      }
+    }
+    const channel: UpdateChannel | undefined = beta
+      ? 'beta'
+      : (channelOpt as UpdateChannel | undefined)
+    return {
+      ...command,
+      force: force || yes,
+      ...(channel ? { channel } : {}),
+    }
+  }
   const noQr = given.has('no-qr')
   if (command.kind === 'pair') return { ...command, noQr: noQr || given.has('link'), yes }
   if (command.kind === 'login') return { ...command, noQr }
@@ -439,6 +473,9 @@ export function parseCommand(argv: readonly string[]): Command {
     const label = given.get('name')?.value
     return label !== undefined ? { ...command, name: label } : command
   }
+  if (command.kind === 'sync-now') {
+    return { ...command, acceptReset: given.has('accept-reset') }
+  }
   return command
 }
 
@@ -448,6 +485,7 @@ function commandName(kind: Command['kind']): string {
   if (kind === 'hosts-ssh') return 'hosts ssh'
   if (kind === 'proxy-set') return 'proxy set'
   if (kind === 'relay-add') return 'relay add'
+  if (kind === 'sync-now') return 'sync now'
   return kind
 }
 
@@ -888,7 +926,7 @@ function parseSync(rest: string[], yes: boolean): Command {
   if (action === 'now') {
     return arg1 !== undefined
       ? { kind: 'usage', message: `Unexpected argument ${quote(arg1)}` }
-      : { kind: 'sync-now' }
+      : { kind: 'sync-now', acceptReset: false }
   }
   if (action === 'on' || action === 'off') {
     return arg1 !== undefined

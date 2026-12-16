@@ -1344,11 +1344,207 @@ describe('sessions', () => {
   })
 
   it('unsubscribes on close and deletes for good on delete', async () => {
-    const { server, connection } = await connect()
+    const { server, connection, init } = await connect()
+    expect(init.capabilities.archiveSession).toBe(true)
     await connection.closeSession('thread-3')
     await connection.deleteSession('thread-3')
     expect(server.sent('thread/unsubscribe')).toEqual([{ threadId: 'thread-3' }])
     expect(server.sent('thread/delete')).toEqual([{ threadId: 'thread-3' }])
+  })
+
+  it('propagates thread/delete errors, retries closing threads, and treats missing rollouts as idempotent (#6240)', async () => {
+    const { server, connection } = await connect()
+
+    // Active writer lock must propagate instead of being swallowed.
+    server.on('thread/delete', () => {
+      throw new FakeRpcError(-32600, 'thread thread-locked already has an active writer')
+    })
+    await expect(connection.deleteSession('thread-locked')).rejects.toBeInstanceOf(
+      AgentRequestError,
+    )
+
+    // Missing rollout is treated as idempotent cleanup.
+    server.on('thread/delete', () => {
+      throw new FakeRpcError(-32600, 'no rollout found for thread id thread-missing')
+    })
+    await expect(connection.deleteSession('thread-missing')).resolves.toBeUndefined()
+
+    // Transient closing state waits for thread/closed and retries.
+    let closingRefused = false
+    server.on('thread/delete', (params) => {
+      const threadId = params.threadId as string
+      if (closingRefused) return {}
+      closingRefused = true
+      setTimeout(() => server.notify('thread/closed', { threadId }), 0)
+      throw new FakeRpcError(
+        -32600,
+        `thread ${threadId} is closing; retry thread/delete after the thread is closed`,
+      )
+    })
+    await expect(connection.deleteSession('thread-closing')).resolves.toBeUndefined()
+    expect(
+      server
+        .sent('thread/delete')
+        .filter((params) => (params as { threadId: string }).threadId === 'thread-closing'),
+    ).toHaveLength(2)
+  })
+
+  it('syncs thread/archive and thread/unarchive with retry, idempotency, error propagation, and unsupported latch (#6240)', async () => {
+    const { server, connection } = await connect()
+
+    await connection.archiveSession('thread-a')
+    await connection.unarchiveSession('thread-a')
+    expect(server.sent('thread/archive')).toEqual([{ threadId: 'thread-a' }])
+    expect(server.sent('thread/unarchive')).toEqual([{ threadId: 'thread-a' }])
+
+    // Closing threads are retried until closed.
+    let archiveClosing = false
+    server.on('thread/archive', (params) => {
+      const threadId = params.threadId as string
+      if (archiveClosing) return {}
+      archiveClosing = true
+      setTimeout(() => server.notify('thread/closed', { threadId }), 0)
+      throw new FakeRpcError(-32600, `thread ${threadId} is closing; retry thread/archive`)
+    })
+    await expect(connection.archiveSession('thread-b')).resolves.toBeUndefined()
+    expect(
+      server
+        .sent('thread/archive')
+        .filter((params) => (params as { threadId: string }).threadId === 'thread-b'),
+    ).toHaveLength(2)
+
+    // Already archived / not archived / missing rollouts are idempotent.
+    server.on('thread/archive', () => {
+      throw new FakeRpcError(-32600, 'thread is already archived')
+    })
+    await expect(connection.archiveSession('thread-b')).resolves.toBeUndefined()
+
+    server.on('thread/unarchive', () => {
+      throw new FakeRpcError(-32600, 'thread is not archived')
+    })
+    await expect(connection.unarchiveSession('thread-b')).resolves.toBeUndefined()
+
+    // Real errors (e.g. active writer lock) propagate to caller.
+    server.on('thread/archive', () => {
+      throw new FakeRpcError(-32600, 'thread thread-c already has an active writer')
+    })
+    await expect(connection.archiveSession('thread-c')).rejects.toBeInstanceOf(AgentRequestError)
+
+    server.on('thread/unarchive', () => {
+      throw new FakeRpcError(-32600, 'thread thread-c already has an active writer')
+    })
+    await expect(connection.unarchiveSession('thread-c')).rejects.toBeInstanceOf(AgentRequestError)
+
+    // Unsupported RPC methods latch and skip further calls on older Codex builds.
+    let archiveUnsupportedCalls = 0
+    server.on('thread/archive', () => {
+      archiveUnsupportedCalls++
+      throw new FakeRpcError(-32601, 'Method not found')
+    })
+    await expect(connection.archiveSession('thread-old-1')).resolves.toBeUndefined()
+    await expect(connection.archiveSession('thread-old-2')).resolves.toBeUndefined()
+    expect(archiveUnsupportedCalls).toBe(1)
+
+    let unarchiveUnsupportedCalls = 0
+    server.on('thread/unarchive', () => {
+      unarchiveUnsupportedCalls++
+      throw new FakeRpcError(-32601, 'Method not found')
+    })
+    await expect(connection.unarchiveSession('thread-old-1')).resolves.toBeUndefined()
+    await expect(connection.unarchiveSession('thread-old-2')).resolves.toBeUndefined()
+    expect(unarchiveUnsupportedCalls).toBe(1)
+  })
+
+  it('auto-unarchives and retries thread/resume once when Codex reports an archived session (#6369)', async () => {
+    const { server, connection } = await connect()
+
+    // 1. thread/resume fails with `session <id> is archived` -> auto thread/unarchive -> retry succeeds.
+    let resumeCalls = 0
+    server.on('thread/resume', (params) => {
+      resumeCalls++
+      const threadId = params.threadId as string
+      if (resumeCalls === 1) {
+        throw new FakeRpcError(
+          -32600,
+          `session ${threadId} is archived. Run \`codex resume --unarchive ${threadId}\``,
+        )
+      }
+      return threadResponse(threadId)
+    })
+
+    await expect(connection.resumeSession('thread-arch-1', '/project')).resolves.toBeDefined()
+    expect(resumeCalls).toBe(2)
+    expect(server.sent('thread/unarchive')).toEqual([{ threadId: 'thread-arch-1' }])
+
+    // Follow-up prompt works cleanly on the recovered thread.
+    const followUp = connection.prompt('thread-arch-1', [{ type: 'text', text: 'continue' }])
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('turn/completed', {
+      threadId: 'thread-arch-1',
+      turn: turn('turn-1', 'completed'),
+    })
+    expect((await followUp).stopReason).toBe('end_turn')
+
+    // 2. If thread/unarchive reports `not archived`, still retries thread/resume once cleanly.
+    let secondResumeCalls = 0
+    server.on('thread/resume', (params) => {
+      secondResumeCalls++
+      const threadId = params.threadId as string
+      if (secondResumeCalls === 1) {
+        throw new FakeRpcError(-32600, `thread ${threadId} is archived`)
+      }
+      return threadResponse(threadId)
+    })
+    server.on('thread/unarchive', () => {
+      throw new FakeRpcError(-32600, 'thread is not archived')
+    })
+    await expect(connection.resumeSession('thread-arch-2', '/project')).resolves.toBeDefined()
+    expect(secondResumeCalls).toBe(2)
+
+    // 3. Persistent archived error after one retry stops immediately (no infinite loop).
+    let persistentResumeCalls = 0
+    let persistentUnarchiveCalls = 0
+    server.on('thread/resume', (params) => {
+      persistentResumeCalls++
+      throw new FakeRpcError(-32600, `session ${String(params.threadId)} is archived`)
+    })
+    server.on('thread/unarchive', () => {
+      persistentUnarchiveCalls++
+      return {}
+    })
+    await expect(connection.resumeSession('thread-arch-3', '/project')).rejects.toThrow(
+      /is archived/,
+    )
+    expect(persistentUnarchiveCalls).toBe(1)
+    expect(persistentResumeCalls).toBe(2)
+
+    // 4. Real thread/unarchive failure propagates without retrying thread/resume.
+    let failResumeCalls = 0
+    server.on('thread/resume', (params) => {
+      failResumeCalls++
+      throw new FakeRpcError(-32600, `session ${String(params.threadId)} is archived`)
+    })
+    server.on('thread/unarchive', () => {
+      throw new FakeRpcError(-32600, 'thread thread-arch-4 already has an active writer')
+    })
+    await expect(connection.resumeSession('thread-arch-4', '/project')).rejects.toThrow(
+      /another Codex program/,
+    )
+    expect(failResumeCalls).toBe(1)
+
+    // 5. Unsupported thread/unarchive latches and preserves the original archived error.
+    let unsupportedUnarchiveCalls = 0
+    server.on('thread/unarchive', () => {
+      unsupportedUnarchiveCalls++
+      throw new FakeRpcError(-32601, 'Method not found')
+    })
+    await expect(connection.resumeSession('thread-arch-5', '/project')).rejects.toThrow(
+      /is archived/,
+    )
+    await expect(connection.resumeSession('thread-arch-6', '/project')).rejects.toThrow(
+      /is archived/,
+    )
+    expect(unsupportedUnarchiveCalls).toBe(1)
   })
 })
 
@@ -1556,6 +1752,167 @@ describe('a turn', () => {
     expect(server.sent('turn/interrupt')[0]).toEqual({ threadId: 'thread-1', turnId: 'turn-9' })
     server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-9', 'interrupted') })
     expect((await prompt).stopReason).toBe('cancelled')
+  })
+
+  it('aborts before sending turn/start or review/start when cancelled during listModels or thread/settings/update (#6426)', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+
+    // 1. Cancel prompt() while listModels() is paused (re-opened by account/updated).
+    let releaseModels: (() => void) | null = null
+    let modelsStarted!: () => void
+    const modelsEntered = new Promise<void>((resolve) => {
+      modelsStarted = resolve
+    })
+    server.on('model/list', async () => {
+      modelsStarted()
+      await new Promise<void>((resolve) => {
+        releaseModels = resolve
+      })
+      return { data: FAKE_MODELS, nextCursor: null }
+    })
+    server.notify('account/updated', { authMode: 'chatgpt', planType: 'plus' })
+    await modelsEntered
+
+    const cancelledPrompt = connection.prompt('thread-1', [{ type: 'text', text: 'do not send' }])
+    await tick()
+    await connection.cancel('thread-1')
+    await connection.cancel('thread-1') // Repeated Stop is idempotent.
+    releaseModels!()
+    expect((await cancelledPrompt).stopReason).toBe('cancelled')
+    expect(server.sent('turn/start')).toHaveLength(0)
+    expect(server.sent('turn/interrupt')).toHaveLength(0)
+
+    // 2. Cancel /review while listModels() is paused -> 0 thread/settings/update and 0 review/start.
+    let releaseReviewModels: (() => void) | null = null
+    let reviewModelsStarted!: () => void
+    const reviewModelsEntered = new Promise<void>((resolve) => {
+      reviewModelsStarted = resolve
+    })
+    server.on('model/list', async () => {
+      reviewModelsStarted()
+      await new Promise<void>((resolve) => {
+        releaseReviewModels = resolve
+      })
+      return { data: FAKE_MODELS, nextCursor: null }
+    })
+    server.notify('account/updated', { authMode: 'chatgpt', planType: 'plus' })
+    await reviewModelsEntered
+
+    const cancelledReview1 = connection.prompt('thread-1', [{ type: 'text', text: '/review' }])
+    await tick()
+    await connection.cancel('thread-1')
+    releaseReviewModels!()
+    expect((await cancelledReview1).stopReason).toBe('cancelled')
+    expect(server.sent('thread/settings/update')).toHaveLength(0)
+    expect(server.sent('review/start')).toHaveLength(0)
+
+    // 3. Cancel /review while thread/settings/update is paused -> 0 review/start.
+    server.on('model/list', () => ({ data: FAKE_MODELS, nextCursor: null }))
+    let releaseSettings!: () => void
+    server.on('thread/settings/update', async () => {
+      await new Promise<void>((resolve) => {
+        releaseSettings = resolve
+      })
+      return {}
+    })
+    const cancelledReview2 = connection.prompt('thread-1', [{ type: 'text', text: '/review' }])
+    await until(() => server.sent('thread/settings/update').length === 1)
+    await connection.cancel('thread-1')
+    releaseSettings()
+    expect((await cancelledReview2).stopReason).toBe('cancelled')
+    expect(server.sent('review/start')).toHaveLength(0)
+    expect(server.sent('turn/interrupt')).toHaveLength(0)
+
+    // 4. Subsequent prompt works cleanly on the same thread.
+    const nextTurn = connection.prompt('thread-1', [{ type: 'text', text: 'carry on' }])
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-1', 'completed') })
+    expect((await nextTurn).stopReason).toBe('end_turn')
+  })
+
+  it('deduplicates deferred turn/interrupt across turn/started and turn/start, handles rejection without unhandledRejection, and keeps session usable (#6426)', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const { server, connection, logs } = await connect()
+      await connection.newSession('/project')
+
+      // 1. turn/started arrives BEFORE turn/start response -> turn/interrupt fires at most once.
+      let releaseStart1!: () => void
+      server.on('turn/start', async () => {
+        await new Promise<void>((resolve) => {
+          releaseStart1 = resolve
+        })
+        return { turn: turn('turn-10') }
+      })
+      const p1 = connection.prompt('thread-1', [{ type: 'text', text: 'one' }])
+      await until(() => server.sent('turn/start').length === 1)
+      await connection.cancel('thread-1')
+      server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-10') })
+      await until(() => server.sent('turn/interrupt').length === 1)
+      await connection.cancel('thread-1') // Repeated Stop after turnId arrived stays deduplicated.
+      releaseStart1()
+      await tick()
+      expect(server.sent('turn/interrupt')).toHaveLength(1)
+      server.notify('turn/completed', {
+        threadId: 'thread-1',
+        turn: turn('turn-10', 'interrupted'),
+      })
+      expect((await p1).stopReason).toBe('cancelled')
+
+      // 2. turn/start response arrives BEFORE turn/started AND turn/interrupt rejects with a real error.
+      let releaseStart2!: () => void
+      server.on('turn/start', async () => {
+        await new Promise<void>((resolve) => {
+          releaseStart2 = resolve
+        })
+        return { turn: turn('turn-11') }
+      })
+      server.on('turn/interrupt', () => {
+        throw new FakeRpcError(-32600, 'interrupt rpc failure')
+      })
+
+      const p2 = connection.prompt('thread-1', [{ type: 'text', text: 'two' }])
+      await until(() => server.sent('turn/start').length === 2)
+      await connection.cancel('thread-1')
+      releaseStart2()
+      expect((await p2).stopReason).toBe('cancelled')
+      await tick()
+      expect(server.sent('turn/interrupt')).toHaveLength(2)
+      expect(logs.some((line) => line.includes('deferred turn/interrupt failed'))).toBe(true)
+
+      // 3. Session remains usable immediately, and late turn/started + turn/completed for turn-11
+      //    do not corrupt the next turn while its turnId is still pending.
+      let releaseStart3!: () => void
+      server.on('turn/start', async () => {
+        await new Promise<void>((resolve) => {
+          releaseStart3 = resolve
+        })
+        return { turn: turn('turn-12') }
+      })
+      const p3 = connection.prompt('thread-1', [{ type: 'text', text: 'three' }])
+      await until(() => server.sent('turn/start').length === 3)
+      // Stale notifications from abandoned turn-11 arrive while turn-12 has not returned its id yet.
+      server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-11') })
+      server.notify('turn/completed', {
+        threadId: 'thread-1',
+        turn: turn('turn-11', 'interrupted'),
+      })
+      await tick()
+      releaseStart3()
+      await tick()
+      server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-12', 'completed') })
+      const res3 = await p3
+      expect(res3.stopReason).toBe('end_turn')
+      expect(res3.turnId).toBe('turn-12')
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
   })
 
   it('rejects the turn of a connection that closed', async () => {
@@ -3966,7 +4323,7 @@ describe('limits and subagents', () => {
     ])
   })
 
-  it('drops reserved Codex root names in thread/list, thread/name/updated, and root subAgentActivity (#5710)', async () => {
+  it('drops reserved Codex root names in thread/list, thread/name/updated, and root subAgentActivity (#5710, #6238)', async () => {
     const { server, connection } = await connect()
     server.on('thread/list', () => ({
       data: [
@@ -3980,6 +4337,12 @@ describe('limits and subagents', () => {
           name: '/root',
           preview: '/root',
         },
+        {
+          ...threadResponse('wrapped-root-only').thread,
+          name: '<subagent_notification>\n/root\n</subagent_notification>',
+          preview:
+            '<kettu-guide>x</kettu-guide>\n<subagent_notification>\nroot\n</subagent_notification>',
+        },
       ],
       nextCursor: null,
     }))
@@ -3988,14 +4351,22 @@ describe('limits and subagents', () => {
     expect(listed.sessions.map((s) => ({ id: s.sessionId, title: s.title }))).toEqual([
       { id: 'root-named', title: 'Investigate flaky worker' },
       { id: 'slash-root-only', title: null },
+      { id: 'wrapped-root-only', title: null },
     ])
 
     const parent = threadTarget()
     connection.register('thread-1', parent.target)
     await connection.newSession('/project')
 
+    server.notify('thread/name/updated', { threadId: 'thread-1', threadName: 'Real Parent Title' })
     server.notify('thread/name/updated', { threadId: 'thread-1', threadName: 'root' })
     server.notify('thread/name/updated', { threadId: 'thread-1', threadName: '/root' })
+    server.notify('thread/name/updated', {
+      threadId: 'thread-1',
+      threadName: '<subagent_notification>\n/root\n</subagent_notification>',
+    })
+    server.notify('thread/name/updated', { threadId: 'thread-1' })
+    server.notify('thread/name/updated', { threadId: 'thread-1', threadName: null })
     server.notify('item/started', {
       threadId: 'thread-1',
       turnId: 'turn-1',
@@ -4020,7 +4391,10 @@ describe('limits and subagents', () => {
     })
 
     await until(() => parent.effects.some((e) => e.kind === 'subagent'))
-    expect(parent.effects.filter((e) => e.kind === 'title')).toEqual([])
+    expect(parent.thread().session.title).toBe('Real Parent Title')
+    expect(parent.effects.filter((e) => e.kind === 'title')).toEqual([
+      { kind: 'title', title: 'Real Parent Title' },
+    ])
     expect(parent.effects.filter((e) => e.kind === 'subagent')).toEqual([
       { kind: 'subagent', sessionId: 'child-1', canCancel: true, title: 'worker' },
     ])
@@ -6483,6 +6857,100 @@ describe('rewindSession', () => {
       }),
     ).rejects.toThrow('rollout storage corrupted')
   })
+
+  it('allows custom-provider threads to rewind without official OpenAI sign-in while still gating official threads (#5982)', async () => {
+    const { server, connection } = await connect()
+    server.on('account/read', () => ({ account: null, requiresOpenaiAuth: true }))
+    server.on('thread/turns/list', () => ({
+      data: [turn('turn-1', 'completed'), turn('turn-2', 'completed')],
+      nextCursor: null,
+    }))
+    server.on('thread/revert', (params) => ({
+      thread: threadResponse(String(params.threadId)).thread,
+    }))
+
+    const providerLaunch = {
+      env: {},
+      codexThreadConfig: {
+        modelProvider: 'kettu_custom',
+        model: 'custom-gpt',
+        config: {
+          model_provider: 'kettu_custom',
+          model: 'custom-gpt',
+          service_tier: 'default',
+          model_providers: {
+            kettu_custom: {
+              name: 'Custom',
+              base_url: 'https://proxy.example.com/v1',
+              wire_api: 'responses',
+              requires_openai_auth: false,
+            },
+          },
+        },
+      },
+    }
+
+    // 1. Live custom-provider thread created and resumed without OpenAI login rewinds cleanly.
+    const opened = await connection.newSession('/project', { providerLaunch })
+    await connection.resumeSession(opened.sessionId, '/project', { providerLaunch })
+    expect(
+      await connection.rewindSession(opened.sessionId, '/project', {
+        ref: 'turn-2',
+        text: 'second prompt',
+        occurrence: 1,
+      }),
+    ).toEqual({ sessionId: opened.sessionId })
+    expect(server.sent('thread/revert')).toEqual([
+      { threadId: opened.sessionId, beforeTurnId: 'turn-2' },
+    ])
+
+    // 2. Normal capability checks still apply to custom-provider threads (legacy rollouts rejected).
+    server.on('thread/read', (params) => ({
+      thread: {
+        ...threadResponse(String(params.threadId)).thread,
+        modelProvider: 'kettu_custom',
+        historyMode: 'legacy',
+      },
+    }))
+    await expect(
+      connection.rewindSession(opened.sessionId, '/project', {
+        ref: 'turn-2',
+        text: 'second prompt',
+        occurrence: 1,
+      }),
+    ).rejects.toMatchObject({ kind: 'agent_error' })
+
+    // 3. Cold custom-provider thread (not yet loaded in memory) also rewinds without OpenAI login.
+    server.on('thread/read', (params) => ({
+      thread: {
+        ...threadResponse(String(params.threadId)).thread,
+        modelProvider: params.threadId === 'cold-custom-thread' ? 'kettu_custom' : 'openai',
+        historyMode: 'paginated',
+      },
+    }))
+    expect(
+      await connection.rewindSession('cold-custom-thread', '/project', {
+        ref: 'turn-1',
+        text: 'first prompt',
+        occurrence: 1,
+      }),
+    ).toEqual({ sessionId: 'cold-custom-thread' })
+    expect(server.sent('thread/revert').at(-1)).toEqual({
+      threadId: 'cold-custom-thread',
+      beforeTurnId: 'turn-1',
+    })
+
+    // 4. Official OpenAI threads still require sign-in before issuing thread/revert.
+    const revertCountBefore = server.sent('thread/revert').length
+    await expect(
+      connection.rewindSession('official-thread', '/project', {
+        ref: 'turn-1',
+        text: 'first prompt',
+        occurrence: 1,
+      }),
+    ).rejects.toMatchObject({ kind: 'auth_required' })
+    expect(server.sent('thread/revert')).toHaveLength(revertCountBefore)
+  })
 })
 
 describe('autonomous turns and dynamic MCP approvals', () => {
@@ -6683,5 +7151,68 @@ describe('autonomous turns and dynamic MCP approvals', () => {
       'decline',
       'dismiss',
     ])
+  })
+
+  it('disables Codex native computer_use feature, bundled plugins, and cua_repl across start/resume/fork when disableNativeComputerUse is set (#6145)', async () => {
+    const { server, connection } = await connect()
+    server.on('config/read', () => ({
+      config: {
+        mcp_servers: {
+          cua_repl: { command: '/opt/codex/cua-repl', enabled: true },
+        },
+        plugins: {
+          'unified-computer-use@openai-bundled': { enabled: true },
+          'custom-computer-use@org': { enabled: true },
+          'linear@openai-api-curated': { enabled: true },
+        },
+      },
+      layers: [
+        {
+          name: { type: 'user' },
+          config: {
+            mcp_servers: {
+              cua_repl: { command: '/opt/codex/cua-repl', enabled: true },
+            },
+            plugins: {
+              'unified-computer-use@openai-bundled': { enabled: true },
+              'custom-computer-use@org': { enabled: true },
+              'linear@openai-api-curated': { enabled: true },
+            },
+          },
+        },
+      ],
+    }))
+
+    const opened = await connection.newSession('/project', { disableNativeComputerUse: true })
+    await connection.resumeSession('thread-7', '/project', { disableNativeComputerUse: true })
+    await connection.forkSession(opened.sessionId, '/project', { disableNativeComputerUse: true })
+
+    for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
+      expect(server.sent(method)[0]).toMatchObject({
+        config: {
+          features: {
+            default_mode_request_user_input: true,
+            mcp_tool_list_changed: true,
+            computer_use: false,
+          },
+          plugins: {
+            'unified-computer-use@openai-bundled': { enabled: false },
+            'computer-use@openai-bundled': { enabled: false },
+            'custom-computer-use@org': { enabled: false },
+          },
+          mcp_servers: {
+            cua_repl: { command: '/opt/codex/cua-repl', enabled: false },
+          },
+        },
+      })
+      const sentConfig = (server.sent(method)[0] as { config: Record<string, unknown> }).config
+      expect(sentConfig.plugins).not.toHaveProperty('linear@openai-api-curated')
+    }
+
+    // Without disableNativeComputerUse, Codex computer_use feature and plugins are not overridden.
+    await connection.newSession('/project', {})
+    const unrestricted = server.sent('thread/start')[1] as { config: Record<string, unknown> }
+    expect(unrestricted.config.features).not.toHaveProperty('computer_use')
+    expect(unrestricted.config).not.toHaveProperty('plugins')
   })
 })

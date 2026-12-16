@@ -27,6 +27,7 @@ import {
   summarizeBusyTerminalDetails,
   updateConfirmationChoices,
   type UpdateBusySummary,
+  type UpdateChannel,
   type UpdateConfirmationAction,
   type UpdateInitiator,
   type UpdateOutcome,
@@ -39,6 +40,7 @@ import { quotePosix } from '../agent-host/quote'
 import { applyProxy } from '../agent-host/shell-env'
 import type { AdminUpdates } from '../main/host-admin'
 import { createLogger } from '../main/log'
+import type { SettingsSection } from '../main/settings-schema'
 import { parseServiceCgroup } from './cgroup-processes'
 import {
   downloadVerifiedPackage,
@@ -61,6 +63,7 @@ import {
   RELEASES,
   RELEASES_ENV,
   resolveReleaseSources,
+  type GitHubBetaCache,
   type ReleaseSourceOptions,
 } from './update'
 
@@ -192,6 +195,8 @@ export interface DaemonUpdaterDeps {
   logDir?: string | null
   /** 暂存与更新临时目录根路径，默认 `os.tmpdir()`。 */
   tmpDir?: string
+  /** Optional user-private directory for resumable `.part` downloads. */
+  resumeDir?: string
   /** `restarting` 状态超时兜底时长（毫秒），超时后退出 restarting 进入可重试的 failed 状态。 */
   restartTimeoutMs?: number
   /** 安装包分阶段下载参数覆盖（如超时与慢源阈值，便于单测加速）。 */
@@ -623,12 +628,15 @@ export class DaemonUpdater implements AdminUpdates {
   private idleChecking = false
   private restartTimer: ReturnType<typeof setTimeout> | null = null
   private activeInstallLogFile: string | undefined = undefined
+  private readonly githubBetaCache: GitHubBetaCache = { etag: null, version: null }
+  private lastChannel: UpdateChannel
   private stopped = false
 
   constructor(private readonly deps: DaemonUpdaterDeps) {
     this.versionsDir = installedVersions(deps.bundleDir)
     const installed = this.versionsDir !== null
     this.supported = installed && deps.service
+    this.lastChannel = this.channel()
     this.status = this.supported
       ? {
           state: { kind: 'idle', checkedAt: null },
@@ -638,6 +646,7 @@ export class DaemonUpdater implements AdminUpdates {
           updatedFrom: null,
           dismissed: null,
           restartWhenIdle: null,
+          channel: this.lastChannel,
           phase: 'idle',
           requestId: null,
           initiator: null,
@@ -654,6 +663,7 @@ export class DaemonUpdater implements AdminUpdates {
           updatedFrom: null,
           dismissed: null,
           restartWhenIdle: null,
+          channel: this.lastChannel,
           phase: 'off',
           requestId: null,
           initiator: null,
@@ -673,7 +683,7 @@ export class DaemonUpdater implements AdminUpdates {
   }
 
   getStatus(): UpdateStatus {
-    return structuredClone(this.status)
+    return structuredClone({ ...this.status, channel: this.channel() })
   }
 
   /** 读取当前守护进程上受重启/更新影响的活跃会话、终端与 cgroup 后台进程摘要。 */
@@ -690,12 +700,42 @@ export class DaemonUpdater implements AdminUpdates {
     }
   }
 
+  /**
+   * Synchronizes update channel changes from daemon settings: broadcasts the updated status to
+   * connected clients and triggers an immediate background check when switching `stable -> beta`.
+   */
+  settingsChanged(changed: ReadonlySet<SettingsSection>): void {
+    if (this.stopped || !changed.has('updates')) return
+    const nextChannel = this.channel()
+    const prevChannel = this.lastChannel
+    if (nextChannel === prevChannel) return
+    this.lastChannel = nextChannel
+    if (!this.supported) return
+    // Opting into beta checks immediately; returning to stable never downgrades.
+    if (prevChannel === 'stable' && nextChannel === 'beta') {
+      if (this.checkInFlight) {
+        this.setStatus({ ...this.status })
+        const pending = this.checkInFlight
+        void pending.finally(() => {
+          if (!this.stopped && this.channel() === 'beta' && !this.isBusyPhase(this.status.phase)) {
+            void this.check().catch(() => {})
+          }
+        })
+        return
+      }
+      if (!this.isBusyPhase(this.status.phase)) {
+        void this.check().catch(() => {})
+        return
+      }
+    }
+    this.setStatus({ ...this.status })
+  }
+
   async check(): Promise<UpdateStatus> {
     if (!this.supported) return this.getStatus()
     if (this.checkInFlight) return this.checkInFlight
     if (this.isBusyPhase(this.status.phase)) return this.getStatus()
 
-    const prevState = this.status.state
     this.setStatus({
       ...this.status,
       state: { kind: 'checking', manual: true },
@@ -704,7 +744,7 @@ export class DaemonUpdater implements AdminUpdates {
       progress: null,
     })
 
-    const run = this.performCheck(prevState).finally(() => {
+    const run = this.performCheck().finally(() => {
       if (this.checkInFlight === run) this.checkInFlight = null
     })
     this.checkInFlight = run
@@ -910,6 +950,10 @@ export class DaemonUpdater implements AdminUpdates {
     return resolveReleaseSources(this.deps.env[RELEASES_ENV], this.deps.releaseOptions())
   }
 
+  private channel(): UpdateChannel {
+    return this.deps.releaseOptions().channel === 'beta' ? 'beta' : 'stable'
+  }
+
   private userAgent(): string {
     return daemonUserAgent(this.deps.version, this.platform(), this.arch())
   }
@@ -925,8 +969,9 @@ export class DaemonUpdater implements AdminUpdates {
   }
 
   private setStatus(next: UpdateStatus): void {
-    this.status = next
-    if (!this.stopped) this.deps.onChanged(structuredClone(next))
+    const withChannel: UpdateStatus = { ...next, channel: this.channel() }
+    this.status = withChannel
+    if (!this.stopped) this.deps.onChanged(structuredClone(withChannel))
   }
 
   private abortActiveDownload(): void {
@@ -959,7 +1004,7 @@ export class DaemonUpdater implements AdminUpdates {
     }
   }
 
-  private async performCheck(prevState: UpdateStatus['state']): Promise<UpdateStatus> {
+  private async performCheck(): Promise<UpdateStatus> {
     const releases = this.sources()
     const ua = this.userAgent()
     let lastError: unknown = null
@@ -969,6 +1014,8 @@ export class DaemonUpdater implements AdminUpdates {
       try {
         const version = await latestVersion({
           releases: source,
+          channel: this.channel(),
+          githubBetaCache: this.githubBetaCache,
           userAgent: ua,
           fetch: this.deps.fetch,
         })
@@ -1030,10 +1077,7 @@ export class DaemonUpdater implements AdminUpdates {
     const checkedAt = this.now()
     this.setStatus({
       ...this.status,
-      state:
-        prevState.kind === 'ready' && isNewer(prevState.version, this.deps.version)
-          ? prevState
-          : { kind: 'idle', checkedAt },
+      state: { kind: 'idle', checkedAt },
       phase: 'idle',
       outcome: null,
       progress: null,
@@ -1081,6 +1125,8 @@ export class DaemonUpdater implements AdminUpdates {
       const result = await latestRelease({
         version: this.deps.version,
         releases: sources,
+        channel: this.channel(),
+        githubBetaCache: this.githubBetaCache,
         userAgent: ua,
         fetch: this.deps.fetch,
         keys: this.deps.keys,
@@ -1131,6 +1177,7 @@ export class DaemonUpdater implements AdminUpdates {
         userAgent: ua,
         fetch: this.deps.fetch,
         tmpDir: this.deps.tmpDir,
+        ...(this.deps.resumeDir ? { resumeDir: this.deps.resumeDir } : {}),
         signal,
         now: this.deps.now,
         ...this.deps.downloadOptions,

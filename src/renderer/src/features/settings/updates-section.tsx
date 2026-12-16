@@ -3,8 +3,8 @@
 // single-computer update controls. Always runs in global/local scope regardless of the Settings
 // host picker.
 
-import { useContext, useState } from 'react'
-import { ComputerTerminal01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
+import { useContext, useEffect, useState } from 'react'
+import { ArrowRight01Icon, ComputerTerminal01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import {
@@ -14,6 +14,7 @@ import {
   type FleetHarnessItem,
 } from '@shared/fleet-harness-updates'
 import { FLEET_RESTART_INCOMPLETE_ERROR, type FleetNodeSnapshot } from '@shared/fleet-updates'
+import { shouldShowUpdatesHeroActions } from '@shared/updates'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { CommandLine } from '@renderer/components/command-line'
 import { TurnDots } from '@renderer/features/session/turn-dots'
@@ -31,6 +32,10 @@ import {
   stopFleetHarnessUpdate,
   updateFleetHarnessNow,
 } from '@renderer/features/updates/harness-updates'
+import {
+  BetaChannelPill,
+  BetaVerificationWell,
+} from '@renderer/features/updates/beta-verification-well'
 import { UpdateMark } from '@renderer/features/updates/update-parts'
 import { useHostContext, useHostHas } from '@renderer/lib/host-features'
 import { isWeb } from '@renderer/lib/platform'
@@ -57,8 +62,18 @@ import {
   useFleetCombinedView,
   useFleetUpdatesStore,
 } from '@renderer/stores/fleet-updates'
-import { checkForUpdates, openReleaseNotes, useUpdatesStore } from '@renderer/stores/updates'
-import { openSettings } from '@renderer/stores/view'
+import {
+  checkForUpdates,
+  openReleaseNotes,
+  refreshBetaStatus,
+  useIsLocalBetaBuild,
+  useUpdatesStore,
+} from '@renderer/stores/updates'
+import { useMarketplaceStore } from '@renderer/stores/marketplace'
+import { useSettingsStore } from '@renderer/stores/settings'
+import { openMarketplace, openSettings } from '@renderer/stores/view'
+import { useLocalMarketplaceSummary } from '@renderer/features/marketplace/hooks'
+import { useNativePluginsStore } from '@renderer/features/marketplace/native-plugin-hooks'
 import { NoUpdates, UpdateRow } from './about-section'
 import { Pill, SetButton } from './controls'
 import { openHostSettingsItem } from './host-sections'
@@ -197,8 +212,29 @@ export function UpdatesHero() {
   const hasRemoteHosts = !isWeb && fleet.summary.nodes.some((n) => !n.isSelf)
   const view = deriveFleetViewModel(fleet, { now, t: tUpdates })
   const localChecking = localStatus?.state.kind === 'checking'
-  const showActions =
-    !isWeb && (hasRemoteHosts || (updatable !== false && localStatus?.state.kind !== 'off'))
+  const marketChecking = useMarketplaceStore((s) => s.checkingUpdates)
+  const [checkingLocal, setCheckingLocal] = useState(false)
+  const showActions = shouldShowUpdatesHeroActions({
+    hasRemoteHosts,
+    updatable,
+    statusKind: localStatus?.state.kind ?? null,
+  })
+
+  const handleCheckAll = (): void => {
+    if (hasRemoteHosts) {
+      void checkAllFleetUpdates()
+    } else {
+      setCheckingLocal(true)
+      void checkForUpdates()
+        .catch(() => {})
+        .finally(() => setCheckingLocal(false))
+    }
+    const hasSkills = useSettingsStore.getState().settings.marketplace.skills.length > 0
+    void useMarketplaceStore.getState().checkAllUpdates({
+      hasSkills,
+      checkNative: !isWeb ? () => useNativePluginsStore.getState().checkUpdates() : undefined,
+    })
+  }
 
   return (
     <div className="k-updates-head">
@@ -210,8 +246,10 @@ export function UpdatesHero() {
           <SetButton
             variant="secondary"
             size="md"
-            loading={hasRemoteHosts ? view.checking : localChecking}
-            onClick={() => void (hasRemoteHosts ? checkAllFleetUpdates() : checkForUpdates())}
+            loading={
+              (hasRemoteHosts ? view.checking : localChecking || checkingLocal) || marketChecking
+            }
+            onClick={handleCheckAll}
           >
             {t('updates:fleet.checkUpdates')}
           </SetButton>
@@ -403,11 +441,93 @@ function isExpandableTask(task: FleetTaskItem): boolean {
   )
 }
 
-/** Main body of Settings › Updates: Needs attention, Kettu (all computers), and Agent harnesses. */
+/** Quiet summary card cross-linking to Marketplace › Installed without duplicating extension management. */
+function MarketplaceExtensionsGroup() {
+  const { t } = useTranslation('updates')
+  const summary = useLocalMarketplaceSummary()
+  const { attentionCount, updateCount, deferredUpdateCount, updateNames, attentionNames } = summary
+
+  const namesList = (() => {
+    const combined = attentionCount > 0 ? [...attentionNames, ...updateNames] : updateNames
+    const unique = [...new Set(combined)]
+    if (unique.length === 0) return null
+    return unique.length <= 3 ? unique.join(', ') : `${unique.slice(0, 3).join(', ')}…`
+  })()
+
+  let title: string
+  let dotTone: 'warn' | 'new' | null = null
+  let allUpToDate = false
+
+  if (attentionCount > 0 && updateCount > 0) {
+    title = t('extensions.reviewAndUpdates', {
+      review: t('extensions.reviewCount', { count: attentionCount }),
+      updates: t('extensions.updateCount', { count: updateCount }),
+    })
+    dotTone = 'warn'
+  } else if (attentionCount > 0) {
+    title = t('extensions.reviewOnly', { count: attentionCount })
+    dotTone = 'warn'
+  } else if (updateCount > 0) {
+    title = t('extensions.updatesOnly', { count: updateCount })
+    dotTone = 'new'
+  } else if (deferredUpdateCount > 0) {
+    title = t('extensions.deferredOnly', { count: deferredUpdateCount })
+  } else {
+    title = t('extensions.allUpToDate')
+    allUpToDate = true
+  }
+
+  return (
+    <section className="k-group" aria-label={t('extensions.groupTitle')}>
+      <GroupLabel
+        group={{
+          id: 'marketplace-extensions',
+          label: t('extensions.groupTitle'),
+        }}
+      />
+      <div className="ui-sg-card k-fleet-card">
+        <div className="k-row">
+          <div className="ui-sg-row">
+            <div className="ui-sg-label">
+              <b className="k-row-title">
+                {allUpToDate ? (
+                  <span className="k-ok">
+                    <Icon icon={Tick02Icon} size={14} />
+                  </span>
+                ) : dotTone ? (
+                  <span className="k-dot" data-tone={dotTone} aria-hidden="true" />
+                ) : null}
+                <span>{title}</span>
+              </b>
+              {namesList ? (
+                <small>{namesList}</small>
+              ) : (
+                <small>{t('extensions.managedInMarketplace')}</small>
+              )}
+            </div>
+            <div className="ui-sg-control">
+              <SetButton
+                variant="secondary"
+                size="sm"
+                iconRight={<Icon icon={ArrowRight01Icon} size={13} />}
+                onClick={() => openMarketplace({ tab: 'installed', focusUpdates: true })}
+              >
+                {t('extensions.viewInMarketplace')}
+              </SetButton>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  )
+}
+
+/** Main body of Settings › Updates: Needs attention, Kettu (all computers), Agent harnesses, and Marketplace summary. */
 export function UpdatesOverview() {
   const { t } = useTranslation(['updates', 'settings', 'common'])
   const { t: tUpdates } = useTranslation('updates')
   const status = useUpdatesStore((s) => s.status)
+  const isLocalBeta = useIsLocalBetaBuild()
   const updatable = useHostHas('updates')
   const fleet = useFleetCombinedView()
   const pendingActions = useFleetUpdatesStore((s) => s.pendingActions)
@@ -416,6 +536,10 @@ export function UpdatesOverview() {
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({})
   const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({})
   const [lastFlash, setLastFlash] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!isWeb) void refreshBetaStatus(true)
+  }, [])
 
   const hasRemoteHosts = !isWeb && fleet.summary.nodes.some((n) => !n.isSelf)
   const view = deriveFleetViewModel(fleet, { now, t: tUpdates })
@@ -447,23 +571,26 @@ export function UpdatesOverview() {
     }
   }
 
-  // Single-computer (or web) view: clean Kettu status card without multi-computer clutter.
+  // Single-computer (or web) view: clean Kettu status card + quiet Marketplace extensions summary.
   if (!hasRemoteHosts) {
     return (
-      <div
-        data-setting-row={FLEET_UPDATE_ROW}
-        data-pulse-focus={flash === FLEET_UPDATE_ROW || flash === 'update' || undefined}
-        className="ui-sg-card k-fleet-card"
-      >
-        <div className="k-row">
-          <div className="ui-sg-row ui-sg-row--block">
-            {updatable === false ? (
-              <NoUpdates />
-            ) : (
-              <UpdateRow status={status} hideCrossHost hideCheck />
-            )}
+      <div className="k-groups">
+        <div
+          data-setting-row={FLEET_UPDATE_ROW}
+          data-pulse-focus={flash === FLEET_UPDATE_ROW || flash === 'update' || undefined}
+          className="ui-sg-card k-fleet-card"
+        >
+          <div className="k-row">
+            <div className="k-block">
+              {updatable === false ? (
+                <NoUpdates />
+              ) : (
+                <UpdateRow status={status} hideCrossHost hideCheck showBeta />
+              )}
+            </div>
           </div>
         </div>
+        <MarketplaceExtensionsGroup />
       </div>
     )
   }
@@ -686,6 +813,9 @@ export function UpdatesOverview() {
                           <span className="truncate">{hostLabel}</span>
                           {node.isSelf && <Pill>{t('settings:hosts.self.badge')}</Pill>}
                           <span className="k-fleet-ver">{nodeVersionTransition(node)}</span>
+                          {(node.isSelf ? isLocalBeta : node.status?.channel === 'beta') && (
+                            <BetaChannelPill />
+                          )}
                         </b>
                         {node.phase === 'downloading' ? (
                           <span className="k-meter">
@@ -925,6 +1055,7 @@ export function UpdatesOverview() {
                       <CommandLine command={inlineCommand} wrap />
                     </div>
                   )}
+                  {node.isSelf && <BetaVerificationWell />}
                 </div>
               </div>
             )
@@ -1086,6 +1217,9 @@ export function UpdatesOverview() {
           )}
         </div>
       </section>
+
+      {/* 4. Marketplace extensions summary cross-link */}
+      <MarketplaceExtensionsGroup />
     </div>
   )
 }

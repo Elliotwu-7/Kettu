@@ -11,21 +11,40 @@ import type { RowPicture } from './row-pictures'
 
 /** How many thumbnails a row shows; the rest are counted. */
 const MAX_THUMBS = 3
+/** Cap trailing fallback probes on giant folded runs so missing temp files never cascade hundreds of `media.open` IPCs. */
+const MAX_THUMB_CANDIDATES = 12
+const MAX_REMEMBERED_GONE_PICTURES = 2048
 
 const THUMB = 'h-6.5 w-9.5 shrink-0'
 const NO_PICTURES: ReadonlySet<string> = new Set()
+const rememberedGonePictures = new Set<string>()
+
+function rememberGonePicture(key: string): void {
+  rememberedGonePictures.delete(key)
+  rememberedGonePictures.add(key)
+  if (rememberedGonePictures.size > MAX_REMEMBERED_GONE_PICTURES) {
+    const oldest = rememberedGonePictures.values().next().value
+    if (oldest !== undefined) rememberedGonePictures.delete(oldest)
+  }
+}
 
 /** The pictures a row shows: the last few of those that can be shown, and how many are left out. */
 function useRowThumbs(pictures: readonly RowPicture[]) {
   // A named file that turns out not to be an image, or not to exist, leaves no thumbnail.
   const [gone, setGone] = useState(NO_PICTURES)
-  const markGone = useCallback(
-    (key: string) => setGone((now) => (now.has(key) ? now : new Set(now).add(key))),
-    [],
+  const markGone = useCallback((key: string) => {
+    rememberGonePicture(key)
+    setGone((now) => (now.has(key) ? now : new Set(now).add(key)))
+  }, [])
+  const tail =
+    pictures.length > MAX_THUMB_CANDIDATES ? pictures.slice(-MAX_THUMB_CANDIDATES) : pictures
+  const omittedHead = pictures.length - tail.length
+  const usable = tail.filter(
+    (picture) => !gone.has(picture.key) && !rememberedGonePictures.has(picture.key),
   )
-  const usable = pictures.filter((picture) => !gone.has(picture.key))
   const shown = usable.slice(-MAX_THUMBS)
-  return { shown, more: usable.length - shown.length, markGone }
+  const more = shown.length > 0 ? omittedHead + (usable.length - shown.length) : 0
+  return { shown, more, markGone }
 }
 
 /**

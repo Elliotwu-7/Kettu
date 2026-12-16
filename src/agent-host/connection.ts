@@ -11,6 +11,7 @@ import type {
   SessionBranchesResult,
 } from '@shared/agent-host'
 import type { ContextEstimates } from '@shared/context'
+import type { WorkflowPermissionMode } from '@shared/permission-modes'
 import type {
   ConfigOption,
   DeclaredHook,
@@ -61,6 +62,8 @@ export interface PermissionRequest {
    * the user answers it or the session closes.
    */
   nonBlocking?: true
+  /** True when the adapter already passed this request through `checkPermissionPlugin`. */
+  pluginChecked?: true
 }
 
 /** `note` is set only for an option that takes one, and only when the user wrote something. */
@@ -76,6 +79,15 @@ export type OptionAnswer = { optionId: string; note?: string } | 'cancelled'
 export function optionAnswer(answer: PermissionAnswer): OptionAnswer {
   return answer === 'cancelled' || 'optionId' in answer ? answer : 'cancelled'
 }
+
+/** An unsent message an agent took back from its own queue: plain text, or structured content/images. */
+export type RequeuedMessage =
+  | string
+  | {
+      text: string
+      images?: readonly PromptImageBlock[]
+      content?: readonly UserContent[]
+    }
 
 /** What a live session gives the connection; Kettu types only. */
 export interface SessionTarget {
@@ -104,7 +116,7 @@ export interface SessionTarget {
    * Puts messages the agent took back unsent from a queue of its own, as on a stop, at the front
    * of the session's queue, paused, as a stopped turn leaves it.
    */
-  requeue?(texts: readonly string[]): void
+  requeue?(items: readonly RequeuedMessage[]): void
   /** The permission mode the settings start the agent's new sessions in, or null for none. */
   startMode(): string | null
   /**
@@ -150,6 +162,8 @@ export interface ConnectionHooks {
    * probes (e.g. `agy -p /skills`) unsafe.
    */
   isBusy?(): boolean
+  /** Plan limits observed passively from an in-session report (e.g. `agy acp` `/usage`). */
+  limitsObserved?(limits: PlanLimit[], now: number): void
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
 }
 
@@ -188,6 +202,8 @@ export interface AgentInit {
     resumeSession: boolean
     closeSession: boolean
     deleteSession: boolean
+    /** Syncs session archive/unarchive state with the upstream agent (e.g. Codex `thread/archive`). */
+    archiveSession?: boolean
     forkSession: boolean
     /** A fork up to a message, which only some adapters take, outside ACP. */
     forkAtMessage: boolean
@@ -563,6 +579,18 @@ export interface CollectedTurn {
   coldStartMs?: number | null
 }
 
+/** An assistant reply part stored by the agent for its latest turn, used for crash reconciliation. */
+export interface LatestTurnReply {
+  /** Deterministic entry id suffix (e.g. OpenCode message part key), or null when unnamed. */
+  messageKey: string | null
+  /** Full assistant reply markdown stored by the agent. */
+  markdown: string
+  /** Optional timestamp (ms) recorded by the agent for this message. */
+  at?: number
+  /** User prompt text that opened the turn on the agent, when known, for alignment checks. */
+  promptText?: string | null
+}
+
 /** Per-send options for `prompt` and `steer`. */
 export interface PromptOptions {
   /**
@@ -570,6 +598,12 @@ export interface PromptOptions {
    * user prompts as turn boundaries can keep them inside the active user turn.
    */
   interSession?: boolean
+  /**
+   * Original structured user content (carrying sent attachment/blob references) for steered
+   * messages so a driver that returns unconsumed items from its own queue can restore them
+   * without collapsing attachments to plain text.
+   */
+  requeueContent?: readonly UserContent[]
 }
 
 /** What Kettu opens a session no thread shows for. */
@@ -638,10 +672,19 @@ export interface SessionOptions {
   /** Native branch leaf id to restore when reopening or reconnecting the session (Pi). */
   branchLeafId?: string | null
   /**
-   * Enforce Kettu's permission gate on every tool call (used for Routines and workflow steps on
-   * harnesses such as Pi that enforce tool permissions through Kettu's extension hook).
+   * Enforce Kettu's permission gate on every tool call (used for Routines, workflow steps, Bot
+   * work sessions, and delegated sub-sessions on harnesses such as Pi that enforce tool
+   * permissions through Kettu's extension hook).
    */
   enforcePermissions?: boolean
+  /**
+   * Authoritative permission tier Kettu enforces inside the adapter's permission gate when
+   * `enforcePermissions` is true and opt-in interactive permission modes are off (such as Pi
+   * `bot_work`, routines, workflow steps, and delegated sub-sessions). Omitted for scope-gated
+   * sessions (`routineScope !== null`), which defer every tool call to `SessionsManager`'s outer
+   * scope check.
+   */
+  enforcedPermissionMode?: WorkflowPermissionMode
   /**
    * Set when attaching after Kettu's own clean idle release (with no local turns, commands, or
    * subagents running) so adapters can distinguish an expected idle recycle from a crash.
@@ -664,6 +707,13 @@ export interface SessionOptions {
   signal?: AbortSignal
   /** Preferred available model to use when a stored session's recorded model was deleted. */
   fallbackModel?: string
+  /**
+   * Suppresses a harness's own native computer-use feature/plugins (such as Codex's
+   * `features.computer_use` and bundled `unified-computer-use@openai-bundled` / `mcp__cua_repl`):
+   * set whenever Kettu's Computer use setting is off or Kettu supplies its own policy-guarded
+   * `computer_*` MCP tools.
+   */
+  disableNativeComputerUse?: boolean
   /**
    * When true, allow loading/opening a session whose recorded model was deleted in a detached
    * readable state if the harness cannot reattach live on a fallback model.
@@ -764,6 +814,10 @@ export interface AgentConnection {
   ): Promise<OpenedSession>
   closeSession(sessionId: string): Promise<void>
   deleteSession(sessionId: string): Promise<void>
+  /** Marks a session archived upstream when `capabilities.archiveSession` is true. */
+  archiveSession?(sessionId: string): Promise<void>
+  /** Restores an archived session upstream when `capabilities.archiveSession` is true. */
+  unarchiveSession?(sessionId: string): Promise<void>
   listSessions(
     cwd: string | null,
     cursor: string | null,
@@ -946,6 +1000,12 @@ export interface AgentConnection {
    * runs the agent's report command in a hidden session.
    */
   readLimits?(): Promise<PlanLimit[]>
+  /**
+   * Reads refreshed account plan limits in-process over an already-running session connection
+   * (e.g. `agy acp` 1.5.31+ `/usage`) without spawning a second CLI subprocess.
+   * Returns `null` when unavailable or unsupported.
+   */
+  readLiveLimits?(existingLimits?: readonly PlanLimit[]): Promise<PlanLimit[] | null>
   /** A request of the agent's own protocol outside any session, for what only its harness has. */
   request?<T>(method: string, params?: unknown): Promise<T>
   /**
@@ -958,4 +1018,9 @@ export interface AgentConnection {
     options: SessionOptions,
   ): Promise<ContextBreakdown | null>
   readContextEstimates?(sessionId: string, cwd: string): Promise<ContextEstimates>
+  /**
+   * Reads persisted assistant reply parts for the session's latest turn from the agent itself,
+   * used to reconcile a turn whose thread ended with `agent_stopped` before its reply reached Kettu.
+   */
+  readLatestTurnReplies?(sessionId: string): Promise<LatestTurnReply[] | null>
 }

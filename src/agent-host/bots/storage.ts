@@ -37,6 +37,7 @@ import {
   isBotGrantLevel,
   isBotHandle,
   isBotLimits,
+  isBotSyncMode,
   isBotTargetRef,
   isBotWorkVisibility,
   isDefaultBotCollab,
@@ -47,6 +48,7 @@ import {
   normalizeBotCreatedBy,
   normalizeBotLimits,
   normalizeBotNotify,
+  normalizeBotRelocation,
   normalizeBotWebhookDeliveries,
   normalizeBotWebhooks,
   BOT_PAUSED_CALLS_KEPT,
@@ -1160,6 +1162,10 @@ function parseBotJson(raw: unknown): Bot | null {
   const lastWorkAt = isTime(o.lastWorkAt) ? o.lastWorkAt : undefined
   const idleDismissedAt = isTime(o.idleDismissedAt) ? o.idleDismissedAt : undefined
   const roleChangedAt = isTime(o.roleChangedAt) ? o.roleChangedAt : undefined
+  const homeClaimedAt = isTime(o.homeClaimedAt) ? o.homeClaimedAt : undefined
+  const syncMode = isBotSyncMode(o.syncMode) ? o.syncMode : undefined
+  const rawRelocatedTo = normalizeBotRelocation(o.relocatedTo)
+  const relocatedTo = syncMode === 'replica' ? undefined : rawRelocatedTo
   const notify = normalizeBotNotify(o.notify)
   const collab = normalizeBotCollab(o.collab)
   const mainSessionId =
@@ -1181,7 +1187,7 @@ function parseBotJson(raw: unknown): Bot | null {
     limits,
     ...(Object.keys(channels).length > 0 ? { channels } : {}),
     ...(webhooks.length > 0 ? { webhooks } : {}),
-    paused: o.paused === true,
+    paused: syncMode === 'replica' && rawRelocatedTo ? false : o.paused === true,
     mainSessionId: resolvedDefault?.sessionId ?? mainSessionId,
     ...(defaultChatId ? { defaultChatId } : {}),
     chats,
@@ -1192,6 +1198,10 @@ function parseBotJson(raw: unknown): Bot | null {
     ...(isDefaultBotCollab(collab) ? {} : { collab }),
     // Kept only when explicitly turned on so new and legacy Bots default to `bot_private`.
     ...(o.showWorkInProjects === true ? { showWorkInProjects: true } : {}),
+    // Kept only when non-default (`replica`), so absent defaults to `single_host`.
+    ...(syncMode === 'replica' ? { syncMode } : {}),
+    ...(homeClaimedAt !== undefined ? { homeClaimedAt } : {}),
+    ...(relocatedTo ? { relocatedTo } : {}),
     ...(roleChangedAt !== undefined ? { roleChangedAt } : {}),
     ...(o.unread === true ? { unread: true } : {}),
     ...(createdBy ? { createdBy } : {}),
@@ -1289,6 +1299,7 @@ function parseRequest(raw: unknown): BotRequest | null {
     ...(typeof o.serviceTier === 'string' && o.serviceTier.length > 0
       ? { serviceTier: o.serviceTier }
       : {}),
+    ...(typeof o.role === 'string' && o.role.length > 0 ? { role: o.role } : {}),
     ...(isBotWorkVisibility(o.visibility) ? { visibility: o.visibility } : {}),
     worktree: o.worktree === true,
     ...(Array.isArray(o.repositories) &&
@@ -2324,9 +2335,20 @@ export class BotStorage {
       .filter((r) => !activeSet.has(r))
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, Math.max(0, MAX_STORED_REQUESTS - active.length))
-    const kept = [...active, ...rest].sort((a, b) => b.createdAt - a.createdAt)
+    const kept = [...active, ...rest]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((r) => {
+        if (r.status !== 'delivered' && r.status !== 'cancelled') return r
+        const trimPrompt = r.prompt.length > 2048 ? `${r.prompt.slice(0, 2048)}…` : r.prompt
+        const trimSummary =
+          typeof r.summary === 'string' && r.summary.length > 2048
+            ? `${r.summary.slice(0, 2048)}…`
+            : r.summary
+        if (trimPrompt === r.prompt && trimSummary === r.summary) return r
+        return { ...r, prompt: trimPrompt, summary: trimSummary }
+      })
     const payload: RequestsEnvelope = { version: 1, requests: kept }
-    await writeFileAtomic(this.requestsFile, `${JSON.stringify(payload, null, 2)}\n`)
+    await writeFileAtomic(this.requestsFile, `${JSON.stringify(payload)}\n`)
   }
 
   /** Loads in-flight @Bot handoffs persisted across host restarts. */

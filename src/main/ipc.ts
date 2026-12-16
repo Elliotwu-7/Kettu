@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, join, posix, win32 } from 'node:path'
 import {
   app,
   BrowserWindow,
@@ -13,6 +13,8 @@ import {
   type WebContents,
 } from 'electron'
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
+import type { Platform } from '@shared/platform'
+import { normalizeWindowsUrlPathname } from '@shared/windows-path'
 import { addressKey, parseDirectAddress } from '@shared/remote/address'
 import { DEVICE_ID } from '@shared/remote/device'
 import {
@@ -188,6 +190,7 @@ import { signInGitee, signOutGitee } from './gitee-auth'
 import { exportUsageFile } from './usage-export'
 import { exportBotFile, saveBotWorkspaceFile } from './bot-export'
 import type { ThemeStore } from './themes'
+import type { BetaVerificationService } from './beta-verification'
 import type { Updater } from './updater'
 import {
   isComputerOverlay,
@@ -249,6 +252,7 @@ export interface IpcDeps {
   /** The computer's model, read once per run. */
   computerModel(): Promise<string>
   updater: Updater
+  betaVerification: BetaVerificationService
   quit: QuitFlow
   reports: Reports
   storage: AdminStorage
@@ -709,13 +713,22 @@ function originDecision(value: unknown): BrowserOriginDecision {
 }
 
 /** A path to reveal in the file manager: untrusted input from the renderer. */
-function absolutePath(value: unknown): string {
+export function absolutePath(
+  value: unknown,
+  platform: Platform = process.platform as Platform,
+): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > SHOW_ITEM_MAX_CHARS) {
     throw new Error(`A path must be a string of 1 to ${SHOW_ITEM_MAX_CHARS} characters`)
   }
   if (value.includes('\0')) throw new Error('A path must not contain a NUL character')
-  if (!isAbsolute(value)) throw new Error('A path must be absolute')
-  return value
+  const normalized = platform === 'win32' ? normalizeWindowsUrlPathname(value) : value
+  if (normalized.length === 0 || normalized.length > SHOW_ITEM_MAX_CHARS) {
+    throw new Error(`A path must be a string of 1 to ${SHOW_ITEM_MAX_CHARS} characters`)
+  }
+  if (normalized.includes('\0')) throw new Error('A path must not contain a NUL character')
+  const checkAbsolute = platform === 'win32' ? win32.isAbsolute : posix.isAbsolute
+  if (!checkAbsolute(normalized)) throw new Error('A path must be absolute')
+  return normalized
 }
 
 /** A project's path as the window names it: this computer's, absolute, or another host's. */
@@ -741,7 +754,7 @@ function attachmentPaths(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > ATTACHMENT_LIMIT) {
     throw new Error(`Attachments take a list of at most ${ATTACHMENT_LIMIT} paths`)
   }
-  return value.map(absolutePath)
+  return value.map((item) => absolutePath(item))
 }
 
 // A few open files per project, so more than this many is not what the renderer sends.
@@ -830,6 +843,34 @@ export async function openSessionBrowserLink(
   return 'builtin'
 }
 
+/**
+ * Opens a managed server's verified SSH config file via `openLocalFile()`.
+ * Falls back to revealing the already-verified file only if the OS has no default app
+ * bound to extensionless config files; security rejections never trigger `showItemInFolder`.
+ */
+export async function openSshConfigFile(
+  sshVault: Pick<SshVault, 'configFileFor'>,
+  serverId?: string,
+  deps?: {
+    openFile?: typeof openLocalFile
+    openPath?: (file: string) => Promise<string>
+    showItemInFolder?: (file: string) => void
+  },
+): Promise<void> {
+  const target = await sshVault.configFileFor(serverId)
+  const openFile = deps?.openFile ?? openLocalFile
+  const openPath = deps?.openPath ?? ((file: string) => shell.openPath(file))
+  const showItemInFolder =
+    deps?.showItemInFolder ?? ((file: string) => shell.showItemInFolder(file))
+  await openFile(target, {
+    openPath: async (resolved) => {
+      const failure = await openPath(resolved)
+      if (failure) showItemInFolder(resolved)
+      return ''
+    },
+  })
+}
+
 export function registerIpcHandlers({
   settings,
   account,
@@ -870,6 +911,7 @@ export function registerIpcHandlers({
   hostsStatus,
   computerModel,
   updater,
+  betaVerification,
   quit,
   reports,
   storage,
@@ -1270,6 +1312,14 @@ export function registerIpcHandlers({
   handle('update:release-notes-highlight', 2, (_, version, options) =>
     updater.releaseNotesHighlight(version, releaseHighlightOptions(options)),
   )
+  handle('update:beta-status', 1, (_, revalidate) => {
+    if (revalidate !== undefined && typeof revalidate !== 'boolean') {
+      throw new Error('revalidate must be a boolean')
+    }
+    return betaVerification.getStatus(revalidate === true)
+  })
+  handle('update:beta-vote', 1, (_, input) => betaVerification.vote(input))
+  handle('update:dismiss-beta-prompt', 0, () => betaVerification.dismissPrompt())
 
   handle('agent-host:restart', 0, () => {
     agentHost.restart()
@@ -1355,7 +1405,8 @@ export function registerIpcHandlers({
     if (typeof input !== 'object' || input === null || Array.isArray(input)) {
       throw new TypeError('input must be an object')
     }
-    return sshVault.upsertServer(input as SshServerUpsertInput)
+    const raw = input as SshServerUpsertInput
+    return sshVault.upsertServer(raw.configFile === null ? raw : { ...raw, configFile: undefined })
   })
   handle('ssh-vault:bulk-update-servers', 2, (_, ids, patch) => {
     if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) {
@@ -1402,9 +1453,7 @@ export function registerIpcHandlers({
     if (serverId !== undefined && typeof serverId !== 'string') {
       throw new TypeError('serverId must be a string')
     }
-    const target = sshVault.configFileFor(serverId)
-    const err = await shell.openPath(target)
-    if (err) shell.showItemInFolder(target)
+    await openSshConfigFile(sshVault, serverId)
   })
   handle('ssh-vault:choose-key-file', 1, async ({ window }, currentPath) => {
     if (currentPath !== undefined && typeof currentPath !== 'string') {

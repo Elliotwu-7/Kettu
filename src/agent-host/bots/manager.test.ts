@@ -6,6 +6,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AgentOptions, AgentStatus } from '@shared/agent-host'
+import type { AgentId } from '@shared/agents'
 import { botChatOfSession, botChats, botRequestChatSession } from '@shared/bots'
 import { botChannelKey } from '@shared/plugin-bot-channels'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
@@ -659,5 +661,625 @@ describe('SessionManager.isUserBotMainTurn', () => {
     for (const origin of ['user', 'bot_work', 'routine', 'task', 'subagent']) {
       expect(check({ userTurn: true, channelTurn: false, origin })).toBe(false)
     }
+  })
+})
+
+describe('BotManager.update agent switching model/effort preservation', () => {
+  let tmpDir: string
+  let h: ReturnType<typeof createHarness>
+
+  function makeAgentStatus(id: AgentId, name: string): AgentStatus {
+    return {
+      id,
+      name,
+      harnessId: id.includes('~') ? id.slice(0, id.indexOf('~')) : id,
+      installed: true,
+      registered: true,
+      disabled: false,
+      capabilities: { mcpHttp: true },
+    } as unknown as AgentStatus
+  }
+
+  function makeOptions(
+    agentId: AgentId,
+    models: string[],
+    levels: Record<string, string[]>,
+    noLevels?: string[],
+  ): AgentOptions {
+    const firstModel = models[0] ?? 'default'
+    const firstLevels = levels[firstModel]
+    return {
+      agentId,
+      config: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: firstModel,
+          choices: models.map((value) => ({ value, name: value })),
+        },
+        ...(firstLevels
+          ? [
+              {
+                id: 'thought_level',
+                name: 'Effort',
+                category: 'thought_level' as const,
+                type: 'select' as const,
+                value: firstLevels[0]!,
+                choices: firstLevels.map((value) => ({ value, name: value })),
+              },
+            ]
+          : []),
+      ],
+      levels: Object.fromEntries(
+        Object.entries(levels).map(([model, values]) => [
+          model,
+          {
+            id: 'thought_level',
+            name: 'Effort',
+            category: 'thought_level' as const,
+            type: 'select' as const,
+            value: values[0]!,
+            choices: values.map((value) => ({ value, name: value })),
+          },
+        ]),
+      ),
+      ...(noLevels ? { noLevels } : {}),
+      remembered: {},
+      observedAt: 1,
+    }
+  }
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-switch-test-'))
+    h = createHarness(tmpDir)
+  })
+
+  afterEach(async () => {
+    await h.disposeAll()
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it('preserves compatible model and effort on same-harness account switch and clears on explicit null or cross-harness switch', async () => {
+    const optionsByAgent = new Map<AgentId, AgentOptions>([
+      [
+        'antigravity~account-a',
+        makeOptions('antigravity~account-a', ['gemini-4-neon', 'legacy-only'], {
+          'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+          'legacy-only': ['low', 'high'],
+        }),
+      ],
+      [
+        'antigravity~account-b',
+        makeOptions(
+          'antigravity~account-b',
+          ['gemini-4-neon', 'flash-lite'],
+          {
+            'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+          },
+          ['flash-lite'],
+        ),
+      ],
+      [
+        'antigravity~account-c',
+        makeOptions('antigravity~account-c', ['gemini-4-neon'], {
+          'gemini-4-neon': ['low', 'medium', 'high'],
+        }),
+      ],
+      [
+        'codex',
+        makeOptions('codex', ['gpt-5.4'], {
+          'gpt-5.4': ['low', 'medium', 'high', 'xhigh'],
+        }),
+      ],
+    ])
+    const providerBindings = new Map<AgentId, string[]>([
+      ['antigravity~account-a', ['proxy-1']],
+      ['antigravity~account-b', ['proxy-1']],
+      ['antigravity~account-c', []],
+    ])
+    const manager = h.makeManager({
+      agents: () => [
+        makeAgentStatus('antigravity', 'Antigravity'),
+        makeAgentStatus('antigravity~account-a', 'Antigravity A'),
+        makeAgentStatus('antigravity~account-b', 'Antigravity B'),
+        makeAgentStatus('antigravity~account-c', 'Antigravity C'),
+        makeAgentStatus('antigravity~uncached', 'Antigravity Uncached'),
+        makeAgentStatus('codex', 'Codex'),
+      ],
+      agentOptions: (agentId) => optionsByAgent.get(agentId) ?? null,
+      hasProviderBinding: (agentId, providerId) =>
+        (providerBindings.get(agentId) ?? []).includes(providerId),
+    })
+
+    const bot = await manager.create({
+      name: 'Quota Bot',
+      handle: 'quota',
+      agentId: 'antigravity~account-a',
+      model: 'gemini-4-neon',
+      effort: 'xhigh',
+    })
+
+    // 1. Same-harness switch with compatible model + effort preserves both.
+    const switchedSame = await manager.update(bot.id, { agentId: 'antigravity~account-b' })
+    expect(switchedSame.agentId).toBe('antigravity~account-b')
+    expect(switchedSame.model).toBe('gemini-4-neon')
+    expect(switchedSame.effort).toBe('xhigh')
+
+    // 2. Same-harness switch to an account without cached options yet preserves both.
+    const switchedUncached = await manager.update(bot.id, { agentId: 'antigravity~uncached' })
+    expect(switchedUncached.agentId).toBe('antigravity~uncached')
+    expect(switchedUncached.model).toBe('gemini-4-neon')
+    expect(switchedUncached.effort).toBe('xhigh')
+
+    // 3. Same-harness switch when model is compatible but effort is unsupported preserves model and clears effort.
+    const switchedLowerEffort = await manager.update(bot.id, { agentId: 'antigravity~account-c' })
+    expect(switchedLowerEffort.agentId).toBe('antigravity~account-c')
+    expect(switchedLowerEffort.model).toBe('gemini-4-neon')
+    expect(switchedLowerEffort.effort).toBeNull()
+
+    // 4. Same-harness switch when model itself is unsupported on target clears both model and effort.
+    await manager.update(bot.id, {
+      agentId: 'antigravity~account-a',
+      model: 'legacy-only',
+      effort: 'high',
+    })
+    const switchedUnsupportedModel = await manager.update(bot.id, {
+      agentId: 'antigravity~account-b',
+    })
+    expect(switchedUnsupportedModel.agentId).toBe('antigravity~account-b')
+    expect(switchedUnsupportedModel.model).toBeNull()
+    expect(switchedUnsupportedModel.effort).toBeNull()
+
+    // 5. Same-harness switch when target marks the model in noLevels keeps model and clears effort.
+    await manager.update(bot.id, {
+      agentId: 'antigravity~account-a',
+      model: 'flash-lite',
+      effort: 'high',
+    })
+    const switchedNoLevels = await manager.update(bot.id, { agentId: 'antigravity~account-b' })
+    expect(switchedNoLevels.model).toBe('flash-lite')
+    expect(switchedNoLevels.effort).toBeNull()
+
+    // 6. Explicit null still clears model/effort on same-harness switch.
+    await manager.update(bot.id, {
+      agentId: 'antigravity~account-a',
+      model: 'gemini-4-neon',
+      effort: 'xhigh',
+    })
+    const clearedEffort = await manager.update(bot.id, {
+      agentId: 'antigravity~account-b',
+      effort: null,
+    })
+    expect(clearedEffort.model).toBe('gemini-4-neon')
+    expect(clearedEffort.effort).toBeNull()
+
+    const clearedModel = await manager.update(bot.id, {
+      agentId: 'antigravity~account-a',
+      model: null,
+      effort: 'high',
+    })
+    expect(clearedModel.model).toBeNull()
+    expect(clearedModel.effort).toBe('high')
+
+    // 7. Custom provider model follows target account provider binding on same-harness switch.
+    await manager.update(bot.id, {
+      agentId: 'antigravity~account-a',
+      model: 'kettu-provider:proxy-1/custom-m',
+      effort: 'high',
+    })
+    const providerKept = await manager.update(bot.id, { agentId: 'antigravity~account-b' })
+    expect(providerKept.model).toBe('kettu-provider:proxy-1/custom-m')
+    expect(providerKept.effort).toBe('high')
+    const providerDropped = await manager.update(bot.id, { agentId: 'antigravity~account-c' })
+    expect(providerDropped.model).toBeNull()
+    expect(providerDropped.effort).toBeNull()
+
+    // 8. Cross-harness switch still clears omitted model and effort to null.
+    await manager.update(bot.id, {
+      agentId: 'antigravity~account-a',
+      model: 'gemini-4-neon',
+      effort: 'xhigh',
+    })
+    const switchedCrossHarness = await manager.update(bot.id, { agentId: 'codex' })
+    expect(switchedCrossHarness.agentId).toBe('codex')
+    expect(switchedCrossHarness.model).toBeNull()
+    expect(switchedCrossHarness.effort).toBeNull()
+
+    // 9. Cross-harness switch with explicit model/effort keeps explicit values.
+    const switchedCrossExplicit = await manager.update(bot.id, {
+      agentId: 'antigravity~account-b',
+      model: 'gemini-4-neon',
+      effort: 'high',
+    })
+    expect(switchedCrossExplicit.agentId).toBe('antigravity~account-b')
+    expect(switchedCrossExplicit.model).toBe('gemini-4-neon')
+    expect(switchedCrossExplicit.effort).toBe('high')
+  })
+})
+
+describe('BotManager circular dependency protection for retry_of + after (#6335)', () => {
+  let tmpDir = ''
+  let h: ReturnType<typeof createHarness>
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-cycle-'))
+    h = createHarness(tmpDir)
+  })
+
+  afterEach(async () => {
+    await h.disposeAll()
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  async function createBot(manager: BotManager) {
+    return manager.create({
+      name: 'Cycle Bot',
+      handle: 'cycle',
+      agentId: 'claude-code',
+      grants: [
+        {
+          kind: 'project',
+          hostId: null,
+          path: '/Users/dev/app',
+          name: 'app',
+          level: 'commands',
+        },
+        {
+          kind: 'project',
+          hostId: null,
+          path: '/Users/dev/api',
+          name: 'api',
+          level: 'commands',
+        },
+      ],
+    })
+  }
+
+  it('rejects direct self-dependencies, older superseded attempts, and transitive cycles across project and workspace dispatch without mutating state', async () => {
+    const manager = h.makeManager()
+    const bot = await createBot(manager)
+
+    for (const mode of ['project', 'workspace'] as const) {
+      const target =
+        mode === 'project'
+          ? { targetHostId: null, projectPath: '/Users/dev/app' }
+          : { targetHostId: null, projectPath: '', workspace: true as const }
+
+      const a0 = await manager.dispatch({
+        botId: bot.id,
+        title: `${mode}-A0`,
+        prompt: 'task A0',
+        ...target,
+      })
+      expect(a0.status).toBe('running')
+
+      // 1. Direct self-dependency { retryOf: A0, after: A0 }.
+      const countBeforeDirect = (await manager.workOf(bot.id)).length
+      await expect(
+        manager.dispatch({
+          botId: bot.id,
+          title: `${mode}-self`,
+          prompt: 'self cycle',
+          retryOf: a0.id,
+          after: a0.id,
+          ...target,
+        }),
+      ).rejects.toThrow(/Circular dependency/i)
+      const afterDirect = await manager.workOf(bot.id)
+      expect(afterDirect).toHaveLength(countBeforeDirect)
+      expect(afterDirect.find((r) => r.id === a0.id)?.supersededBy).toBeUndefined()
+
+      // 2. Older superseded attempts of the same logical task (A0 -> A1).
+      const a1 = await manager.dispatch({
+        botId: bot.id,
+        title: `${mode}-A1`,
+        prompt: 'task A1',
+        retryOf: a0.id,
+        ...target,
+      })
+      expect(['running', 'queued']).toContain(a1.status)
+      expect((await manager.workOf(bot.id)).find((r) => r.id === a0.id)?.supersededBy).toBe(a1.id)
+
+      const countBeforeSuperseded = (await manager.workOf(bot.id)).length
+      for (const pair of [
+        { retryOf: a1.id, after: a0.id },
+        { retryOf: a0.id, after: a1.id },
+        { retryOf: a0.id, after: a0.id },
+      ]) {
+        await expect(
+          manager.dispatch({
+            botId: bot.id,
+            title: `${mode}-superseded-cycle`,
+            prompt: 'cycle on superseded attempt',
+            ...pair,
+            ...target,
+          }),
+        ).rejects.toThrow(/Circular dependency/i)
+      }
+      const afterSuperseded = await manager.workOf(bot.id)
+      expect(afterSuperseded).toHaveLength(countBeforeSuperseded)
+      expect(afterSuperseded.find((r) => r.id === a0.id)?.supersededBy).toBe(a1.id)
+      expect(afterSuperseded.find((r) => r.id === a1.id)?.supersededBy).toBeUndefined()
+
+      // 3. 2-node and 3-node transitive cycles (including waiting on older attempt A0).
+      const b = await manager.dispatch({
+        botId: bot.id,
+        title: `${mode}-B`,
+        prompt: 'task B after A0',
+        after: a0.id,
+        ...target,
+      })
+      expect(b.status).toBe('queued')
+      expect(b.waitsFor).toBe(a1.id)
+
+      const c = await manager.dispatch({
+        botId: bot.id,
+        title: `${mode}-C`,
+        prompt: 'task C after B',
+        after: b.id,
+        ...target,
+      })
+      expect(c.status).toBe('queued')
+      expect(c.waitsFor).toBe(b.id)
+
+      const countBeforeTransitive = (await manager.workOf(bot.id)).length
+      // 2-node cycle: retryOf A1, after B.
+      await expect(
+        manager.dispatch({
+          botId: bot.id,
+          title: `${mode}-cycle-2`,
+          prompt: '2-node cycle',
+          retryOf: a1.id,
+          after: b.id,
+          ...target,
+        }),
+      ).rejects.toThrow(/Circular dependency/i)
+      // 3-node cycle through older attempt: retryOf A0, after C.
+      await expect(
+        manager.dispatch({
+          botId: bot.id,
+          title: `${mode}-cycle-3`,
+          prompt: '3-node cycle',
+          retryOf: a0.id,
+          after: c.id,
+          ...target,
+        }),
+      ).rejects.toThrow(/Circular dependency/i)
+
+      const afterTransitive = await manager.workOf(bot.id)
+      expect(afterTransitive).toHaveLength(countBeforeTransitive)
+      expect(afterTransitive.find((r) => r.id === a1.id)?.supersededBy).toBeUndefined()
+      expect(afterTransitive.find((r) => r.id === b.id)?.status).toBe('queued')
+      expect(afterTransitive.find((r) => r.id === b.id)?.waitsFor).toBe(a1.id)
+      expect(afterTransitive.find((r) => r.id === c.id)?.status).toBe('queued')
+      expect(afterTransitive.find((r) => r.id === c.id)?.waitsFor).toBe(b.id)
+    }
+  })
+
+  it('catches concurrent cross-dependent retry_of + after dispatches after async setup before committing', async () => {
+    const manager = h.makeManager()
+    const bot = await createBot(manager)
+
+    const a = await manager.dispatch({
+      botId: bot.id,
+      title: 'Concurrent A',
+      prompt: 'run A',
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+    })
+    const b = await manager.dispatch({
+      botId: bot.id,
+      title: 'Concurrent B',
+      prompt: 'run B',
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+    })
+
+    type InternalStorage = {
+      storage: { ensureWorkspace: (botId: string) => Promise<string> }
+    }
+    const storage = (manager as unknown as InternalStorage).storage
+    const origEnsureWorkspace = storage.ensureWorkspace.bind(storage)
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let calls = 0
+    const spy = vi.spyOn(storage, 'ensureWorkspace').mockImplementation(async (botId) => {
+      const idx = ++calls
+      if (idx === 1) await firstGate
+      return await origEnsureWorkspace(botId)
+    })
+
+    try {
+      // First dispatch pauses in ensureWorkspace; second dispatch commits B2 -> A first.
+      const p1 = manager.dispatch({
+        botId: bot.id,
+        title: 'Retry A after B',
+        prompt: 'retry A',
+        retryOf: a.id,
+        after: b.id,
+        targetHostId: null,
+        projectPath: '',
+        workspace: true,
+      })
+      const p2 = manager.dispatch({
+        botId: bot.id,
+        title: 'Retry B after A',
+        prompt: 'retry B',
+        retryOf: b.id,
+        after: a.id,
+        targetHostId: null,
+        projectPath: '',
+        workspace: true,
+      })
+
+      const b2 = await p2
+      expect(b2.status).toBe('queued')
+      expect(b2.waitsFor).toBe(a.id)
+
+      releaseFirst()
+      await expect(p1).rejects.toThrow(/Circular dependency/i)
+
+      const requests = await manager.workOf(bot.id)
+      expect(requests.find((r) => r.id === a.id)?.supersededBy).toBeUndefined()
+      expect(requests.find((r) => r.id === b.id)?.supersededBy).toBe(b2.id)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('preserves valid retry_of + after across independent tasks, waitsForWriter locks, and fails persisted cycles on drain', async () => {
+    const manager = h.makeManager({
+      projects: () => [
+        { path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1 },
+        { path: '/Users/dev/api', name: 'api', missing: false, lastOpenedAt: 2 },
+      ],
+    })
+    const bot = await createBot(manager)
+
+    // 1. Valid retry_of + after across independent tasks starts once awaited task delivers.
+    const taskA = await manager.dispatch({
+      botId: bot.id,
+      title: 'Independent A',
+      prompt: 'run A',
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+    })
+    const taskB = await manager.dispatch({
+      botId: bot.id,
+      title: 'Independent B',
+      prompt: 'run B',
+      targetHostId: null,
+      projectPath: '/Users/dev/api',
+    })
+    expect(taskA.status).toBe('running')
+    expect(taskB.status).toBe('running')
+    expect(taskB.sessionId).toBeTruthy()
+
+    // Deliver taskA first so the `/Users/dev/app` folder lock is free when retryA drains after taskB.
+    await manager.onLocalSessionUpdate({
+      sessionId: taskA.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now(),
+      lastTurnReason: 'end_turn',
+    })
+
+    const retryA = await manager.dispatch({
+      botId: bot.id,
+      title: 'Retry A after B',
+      prompt: 'retry A once B finishes',
+      retryOf: taskA.id,
+      after: taskB.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+    })
+    expect(retryA.status).toBe('queued')
+    expect(retryA.waitsFor).toBe(taskB.id)
+    expect((await manager.workOf(bot.id)).find((r) => r.id === taskA.id)?.supersededBy).toBe(
+      retryA.id,
+    )
+
+    // Deliver B -> retryA drains and starts automatically.
+    await manager.onLocalSessionUpdate({
+      sessionId: taskB.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now(),
+      lastTurnReason: 'end_turn',
+    })
+    await vi.waitFor(async () => {
+      const updated = (await manager.workOf(bot.id)).find((r) => r.id === retryA.id)
+      expect(updated?.status).toBe('running')
+      expect(updated?.sessionId).toBeTruthy()
+      expect(updated?.waitsFor).toBeUndefined()
+    })
+
+    // 2. Folder-lock waits (`waitsForWriter: true`) are not treated as logical `after` cycles.
+    type InternalManager = {
+      requests: Map<
+        string,
+        {
+          id: string
+          status: string
+          waitsFor?: string
+          waitsForWriter?: boolean
+          supersededBy?: string
+          error: string | null
+        }
+      >
+      drainQueue: (botId: string) => Promise<void>
+    }
+    const internal = manager as unknown as InternalManager
+
+    const writerA = await manager.dispatch({
+      botId: bot.id,
+      title: 'Writer A',
+      prompt: 'write folder',
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+    })
+    const writerWaiter = await manager.dispatch({
+      botId: bot.id,
+      title: 'Writer Waiter B',
+      prompt: 'wait on folder lock',
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+    })
+    const waiterRec = internal.requests.get(writerWaiter.id)!
+    waiterRec.status = 'queued'
+    waiterRec.waitsFor = writerA.id
+    waiterRec.waitsForWriter = true
+
+    const retryWriterA = await manager.dispatch({
+      botId: bot.id,
+      title: 'Retry Writer A after Waiter B',
+      prompt: 'valid retry after folder-lock waiter',
+      retryOf: writerA.id,
+      after: writerWaiter.id,
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+    })
+    expect(retryWriterA.status).toBe('queued')
+    expect(retryWriterA.waitsFor).toBe(writerWaiter.id)
+
+    // 3. Defensive cycle detection on queue drain fails already-persisted cyclic entries cleanly.
+    const x = await manager.dispatch({
+      botId: bot.id,
+      title: 'Persisted Cycle X',
+      prompt: 'x',
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+    })
+    const y = await manager.dispatch({
+      botId: bot.id,
+      title: 'Persisted Cycle Y',
+      prompt: 'y',
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+    })
+    const xRec = internal.requests.get(x.id)!
+    const yRec = internal.requests.get(y.id)!
+    xRec.status = 'queued'
+    xRec.waitsFor = y.id
+    delete xRec.waitsForWriter
+    yRec.status = 'queued'
+    yRec.waitsFor = x.id
+    delete yRec.waitsForWriter
+
+    await internal.drainQueue(bot.id)
+    expect(xRec.status).toBe('failed')
+    expect(xRec.error).toMatch(/Circular dependency/i)
+    expect(yRec.status).toBe('failed')
   })
 })

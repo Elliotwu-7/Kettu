@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentStatus } from '@shared/agent-host'
 import {
+  collectCancellableHarnessTargets,
   collectFleetProgramCommands,
   deriveFleetCardGroups,
   deriveFleetCombinedView,
@@ -974,6 +975,131 @@ describe('deriveFleetCombinedView & self restart holding', () => {
     expect(settledClients.shouldHoldSelfRestart).toBe(false)
     expect(settledClients.overallPhase).toBe('self_ready')
   })
+
+  it('excludes non-participating available/ready Kettu clients from totalScope and progressPercent when retrying a single failed harness (#6131)', () => {
+    const makeClientNode = (
+      id: string | null,
+      name: string,
+      state: 'available' | 'ready' | 'downloading',
+      inBatch = false,
+    ) =>
+      deriveFleetNode({
+        id,
+        name,
+        platform: id === null ? 'win32' : 'linux',
+        isSelf: id === null,
+        currentVersion: '0.1.74',
+        connection: id === null ? null : { state: 'online', relay: 'self' },
+        hasSsh: false,
+        hostInfo: null,
+        status: {
+          current: '0.1.74',
+          mode: 'install',
+          readOnly: false,
+          dismissed: null,
+          updatedFrom: null,
+          restartWhenIdle: null,
+          state:
+            state === 'available'
+              ? { kind: 'available', version: '0.1.75', mode: 'install' }
+              : state === 'ready'
+                ? { kind: 'ready', version: '0.1.75' }
+                : { kind: 'downloading', version: '0.1.75', percent: 50, manual: true },
+        },
+        sshUpdate: null,
+        restartSession: null,
+        completedFromVersion: null,
+        completedToVersion: null,
+        localError: null,
+        busySessions: 0,
+        fleetLatestVersion: '0.1.75',
+        inBatch,
+        batchSkipped: false,
+        now: 1_700_000_000_000,
+      })
+
+    const claudeKey = fleetHarnessKey('h1', 'claude-code')
+    const singleRetryHarness = deriveFleetHarnessSummary({
+      hosts: [
+        makeHostInput({
+          hostId: 'h1',
+          hostName: 'Linux Box',
+          online: true,
+          statuses: [
+            makeAgent('claude-code', {
+              harnessId: 'claude-code',
+              harnessName: 'Claude Code',
+              version: '2.0.0',
+              task: {
+                kind: 'update',
+                state: 'running',
+                command: 'npm install -g @anthropic-ai/claude-code@latest',
+                method: null,
+                progress: [],
+                error: null,
+              },
+            }),
+          ],
+        }),
+      ],
+      waiting: [],
+      queued: [],
+      installing: [claudeKey],
+      batch: [
+        {
+          key: claudeKey,
+          hostId: 'h1',
+          hostName: 'Linux Box',
+          agentId: 'claude-code',
+          harnessId: 'claude-code',
+          name: 'Claude Code',
+          from: '2.0.0',
+          to: '2.0.1',
+          command: null,
+          ended: null,
+        },
+      ],
+    })
+
+    // 0, 1, or 2 untouched `available` Kettu clients (and non-batch `ready` clients) must NOT
+    // inflate totalScope to 2/3 or dilute progressPercent below 50%.
+    for (const nodes of [
+      [],
+      [makeClientNode('h1', 'Linux Box', 'available')],
+      [
+        makeClientNode(null, 'Windows PC', 'available'),
+        makeClientNode('h1', 'Linux Box', 'available'),
+      ],
+      [makeClientNode(null, 'Windows PC', 'ready'), makeClientNode('h1', 'Linux Box', 'available')],
+    ]) {
+      const clients = deriveFleetSummary(nodes, { checkingAll: false, batchActive: false })
+      const view = deriveFleetCombinedView(clients, singleRetryHarness, {
+        dismissedKey: null,
+        batchActive: false,
+      })
+      expect(view.overallPhase).toBe('running')
+      expect(view.totalActive).toBe(1)
+      expect(view.totalScope).toBe(1)
+      expect(view.progressPercent).toBe(50)
+    }
+
+    // When Kettu clients ARE actively participating in a coordinated fleet batch alongside the
+    // harness, all participating items remain included in totalScope and weighted progress.
+    const activeBatchClients = deriveFleetSummary(
+      [
+        makeClientNode(null, 'Windows PC', 'downloading', true),
+        makeClientNode('h1', 'Linux Box', 'available', true),
+      ],
+      { checkingAll: false, batchActive: true },
+    )
+    const activeBatchView = deriveFleetCombinedView(activeBatchClients, singleRetryHarness, {
+      dismissedKey: null,
+      batchActive: true,
+    })
+    expect(activeBatchView.totalScope).toBe(3)
+    // downloading(50% -> weight 40) + inBatch available(0) + installing harness(50) = 90 / 3 = 30
+    expect(activeBatchView.progressPercent).toBe(30)
+  })
 })
 
 describe('deriveFleetCardGroups, popover sections, navigation target, and surface unmount', () => {
@@ -1229,5 +1355,199 @@ describe('deriveFleetCardGroups, popover sections, navigation target, and surfac
         dismissed: false,
       }),
     ).toBe(false)
+  })
+})
+
+describe('collectCancellableHarnessTargets', () => {
+  const runningUpdate = {
+    kind: 'update' as const,
+    state: 'running' as const,
+    command: 'npm install -g codex',
+    method: 'npm' as const,
+    progress: ['updating...'],
+    error: null,
+  }
+
+  const failedUpdate = {
+    kind: 'update' as const,
+    state: 'failed' as const,
+    command: 'npm install -g codex',
+    method: 'npm' as const,
+    progress: [],
+    error: 'failed',
+  }
+
+  const runningInstall = {
+    kind: 'install' as const,
+    state: 'running' as const,
+    command: 'npm install',
+    method: 'npm' as const,
+    progress: [],
+    error: null,
+  }
+
+  it('combines tracked installing keys with untracked running local and online remote updates while excluding offline hosts and non-running/non-update tasks', () => {
+    const targets = collectCancellableHarnessTargets({
+      installing: [
+        fleetHarnessKey(null, 'pi'),
+        fleetHarnessKey('host-a', 'gemini'),
+        fleetHarnessKey('host-offline', 'opencode'),
+        'malformed-key',
+      ],
+      hosts: [
+        {
+          hostId: null,
+          // Local host is always eligible even if online is passed as false.
+          online: false,
+          statuses: [
+            makeAgent('claude-code', { task: runningUpdate }),
+            makeAgent('codex', { task: failedUpdate }),
+            makeAgent('opencode', { task: runningInstall }),
+            makeAgent('gemini', { task: null }),
+          ],
+        },
+        {
+          hostId: 'host-a',
+          online: true,
+          statuses: [
+            makeAgent('codex', { task: runningUpdate }),
+            makeAgent('claude-code', { task: failedUpdate }),
+            makeAgent('pi', { task: runningInstall }),
+          ],
+        },
+        {
+          hostId: 'host-offline',
+          online: false,
+          statuses: [
+            makeAgent('claude-code', { task: runningUpdate }),
+            makeAgent('opencode', { task: runningUpdate }),
+          ],
+        },
+      ],
+    })
+
+    expect(targets).toEqual([
+      { hostId: null, agentId: 'pi' },
+      { hostId: 'host-a', agentId: 'gemini' },
+      { hostId: null, agentId: 'claude-code' },
+      { hostId: 'host-a', agentId: 'codex' },
+    ])
+  })
+
+  it('filters targets by hostId for undefined (all), null (local only), and specific remote host', () => {
+    const base = {
+      installing: [fleetHarnessKey(null, 'pi'), fleetHarnessKey('host-a', 'gemini')],
+      hosts: [
+        {
+          hostId: null,
+          online: true,
+          statuses: [makeAgent('claude-code', { task: runningUpdate })],
+        },
+        {
+          hostId: 'host-a',
+          online: true,
+          statuses: [makeAgent('codex', { task: runningUpdate })],
+        },
+        {
+          hostId: 'host-b',
+          online: true,
+          statuses: [makeAgent('opencode', { task: runningUpdate })],
+        },
+        {
+          hostId: 'host-offline',
+          online: false,
+          statuses: [makeAgent('claude-code', { task: runningUpdate })],
+        },
+      ],
+    }
+
+    expect(collectCancellableHarnessTargets(base)).toEqual([
+      { hostId: null, agentId: 'pi' },
+      { hostId: 'host-a', agentId: 'gemini' },
+      { hostId: null, agentId: 'claude-code' },
+      { hostId: 'host-a', agentId: 'codex' },
+      { hostId: 'host-b', agentId: 'opencode' },
+    ])
+
+    expect(collectCancellableHarnessTargets({ ...base, hostId: null })).toEqual([
+      { hostId: null, agentId: 'pi' },
+      { hostId: null, agentId: 'claude-code' },
+    ])
+
+    expect(collectCancellableHarnessTargets({ ...base, hostId: 'host-a' })).toEqual([
+      { hostId: 'host-a', agentId: 'gemini' },
+      { hostId: 'host-a', agentId: 'codex' },
+    ])
+
+    expect(collectCancellableHarnessTargets({ ...base, hostId: 'host-offline' })).toEqual([])
+  })
+
+  it('deduplicates per (hostId, harnessId), prefers default agents over added profiles, and keeps different hosts distinct', () => {
+    const targets = collectCancellableHarnessTargets({
+      installing: [
+        fleetHarnessKey(null, 'claude-code~work' as AgentId),
+        fleetHarnessKey('host-a', 'codex'),
+      ],
+      hosts: [
+        {
+          hostId: null,
+          online: true,
+          statuses: [
+            makeAgent('claude-code~personal' as AgentId, {
+              harnessId: 'claude-code',
+              isDefault: false,
+              task: runningUpdate,
+            }),
+            makeAgent('claude-code', {
+              harnessId: 'claude-code',
+              isDefault: true,
+              task: runningUpdate,
+            }),
+            makeAgent('codex~team' as AgentId, {
+              harnessId: 'codex',
+              isDefault: false,
+              task: runningUpdate,
+            }),
+            makeAgent('codex~lab' as AgentId, {
+              harnessId: 'codex',
+              isDefault: false,
+              task: runningUpdate,
+            }),
+          ],
+        },
+        {
+          hostId: 'host-a',
+          online: true,
+          statuses: [
+            makeAgent('codex~work' as AgentId, {
+              harnessId: 'codex',
+              isDefault: false,
+              task: runningUpdate,
+            }),
+            makeAgent('claude-code~work' as AgentId, {
+              harnessId: 'claude-code',
+              isDefault: false,
+              task: runningUpdate,
+            }),
+            makeAgent('claude-code', {
+              harnessId: 'claude-code',
+              isDefault: true,
+              task: runningUpdate,
+            }),
+          ],
+        },
+      ],
+    })
+
+    expect(targets).toEqual([
+      // Default agent replaces earlier non-default profile from installing.
+      { hostId: null, agentId: 'claude-code' },
+      // Default agent from installing stays preferred over later non-default profile.
+      { hostId: 'host-a', agentId: 'codex' },
+      // When no default agent is present, keeps first matching profile.
+      { hostId: null, agentId: 'codex~team' },
+      // Same harness on a different host stays separate and prefers its default agent.
+      { hostId: 'host-a', agentId: 'claude-code' },
+    ])
   })
 })

@@ -137,6 +137,7 @@ export function nearStartAction(
     shownFrom: number
     hasOlder: boolean
     restingAtBottom?: boolean
+    autoOlderCapReached?: boolean
   },
 ): 'none' | 'show-more' | 'load-older' {
   if (options.held || options.returnPending) return 'none'
@@ -145,6 +146,7 @@ export function nearStartAction(
   if (options.restingAtBottom) {
     const scrollHeight = viewport.scrollHeight ?? 0
     if (scrollHeight > viewport.clientHeight + 80) return 'none'
+    if (options.shownFrom <= 0 && options.autoOlderCapReached) return 'none'
   } else {
     const threshold = Math.min(viewport.clientHeight * 0.85, 720)
     if (viewport.scrollTop >= threshold) return 'none'

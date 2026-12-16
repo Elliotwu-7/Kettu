@@ -46,6 +46,12 @@ import {
   type BotWorkspaceList,
 } from '@shared/bots'
 import type { BotDeliveryAction } from '@shared/bot-delivery'
+import {
+  botEmptyPromptStashScopeKey,
+  planBotPromptStashReconciliation,
+  type BotPromptStashSnapshot,
+  type StashedPrompt,
+} from '@shared/prompt-stash'
 import { isPermissionScope } from '@shared/routines'
 import type { UserContent } from '@shared/thread'
 import {
@@ -60,6 +66,11 @@ import {
   hostOfBotKey,
   learnBotHost,
 } from '@renderer/lib/host'
+import {
+  migratePromptStashScope,
+  removeStashedPromptsByScope,
+  removeStashedPromptsForBot,
+} from './prompt-stash'
 import { useSessionsStore } from './sessions'
 
 /**
@@ -256,6 +267,47 @@ function dropBotEmptyStarts(
     next[key] = value
   }
   return changed ? { emptyStart: next, changed: true } : { emptyStart, changed: false }
+}
+
+function releaseStashedAttachments(entries: readonly StashedPrompt[]): void {
+  const attachments = entries.flatMap((entry) => entry.attachments)
+  if (attachments.length === 0) return
+  // Lazy-load composer attachments so importing `stores/bots` in Node unit tests does not pull in
+  // `@renderer/lib/platform`.
+  void import('@renderer/features/session/composer/attachments')
+    .then(({ releaseUnusedSavedAttachments }) => releaseUnusedSavedAttachments(attachments))
+    .catch(() => {})
+}
+
+function botPromptStashSnapshot(bot: BotView): BotPromptStashSnapshot {
+  return {
+    id: bot.id,
+    mainSessionId: bot.mainSessionId,
+    chats: botChats(bot),
+  }
+}
+
+function reconcileBotPromptStash(previous: BotView, next: BotView): void {
+  const plan = planBotPromptStashReconciliation(
+    botPromptStashSnapshot(previous),
+    botPromptStashSnapshot(next),
+  )
+  for (const { fromScope, toScope } of plan.migrations) {
+    const { evicted } = migratePromptStashScope(fromScope, toScope)
+    if (evicted.length > 0) releaseStashedAttachments(evicted)
+  }
+  for (const scope of plan.removeScopes) {
+    const { removed } = removeStashedPromptsByScope(scope)
+    if (removed.length > 0) releaseStashedAttachments(removed)
+  }
+}
+
+function cleanupDeletedBotPromptStash(botId: string, bot?: BotView): void {
+  const sessionIds = bot
+    ? [bot.mainSessionId, ...botChats(bot).map((chat) => chat.sessionId)]
+    : undefined
+  const { removed } = removeStashedPromptsForBot(botId, sessionIds)
+  if (removed.length > 0) releaseStashedAttachments(removed)
 }
 
 interface BotsStore {
@@ -860,6 +912,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
       .map((req) => scopeBotRequest(hostId, req))
       .filter((req) => ids.has(req.botId))
       .map((req) => seenFrom(hostId, req))
+    const prevById = get().byId
     const droppedIds: string[] = []
     set((state) => {
       const byId: Record<string, BotView> = {}
@@ -916,7 +969,14 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
             ...(emptyStartChanged ? { emptyStart } : {}),
           }
     })
-    for (const id of droppedIds) forgetBotHost(id, hostId)
+    for (const id of droppedIds) {
+      forgetBotHost(id, hostId)
+      cleanupDeletedBotPromptStash(id, prevById[id])
+    }
+    for (const bot of bots) {
+      const previous = prevById[bot.id]
+      if (previous) reconcileBotPromptStash(previous, bot)
+    }
     const nextChannels = scopeBotChannels(
       hostId,
       Array.isArray(list?.channels) ? list.channels : [],
@@ -1129,12 +1189,26 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
   },
 
   async archiveChat(botId, chatId) {
+    const prevBot = get().byId[botId]
+    const prevChat = prevBot ? botChats(prevBot).find((item) => item.id === chatId) : undefined
     const home = get().homes[botId] ?? botHost(botId)
     const bot = scopeBotView(home, await hostAt(home, 'bots.archiveChat', { botId, chatId }))
     get().receiveBot(bot, home)
+    const nextChats = botChats(bot)
+    if (prevChat && prevChat.sessionId === null && !nextChats.some((item) => item.id === chatId)) {
+      const hasOpenEmptyMain = nextChats.some(
+        (item) => !item.archived && item.kind === 'main' && item.sessionId === null,
+      )
+      if (prevChat.kind !== 'main' || !hasOpenEmptyMain) {
+        const { removed } = removeStashedPromptsByScope(
+          botEmptyPromptStashScopeKey(botId, prevChat),
+        )
+        if (removed.length > 0) releaseStashedAttachments(removed)
+      }
+    }
     if (get().chatShown[botId] === chatId) {
-      const open = botChats(bot).filter((item) => !item.archived)
-      get().showChat(botId, (open[0] ?? botChats(bot)[0])!.id)
+      const open = nextChats.filter((item) => !item.archived)
+      get().showChat(botId, (open[0] ?? nextChats[0])!.id)
     }
     return bot
   },
@@ -1148,12 +1222,36 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
   },
 
   async deleteChat(botId, chatId) {
+    const prevBot = get().byId[botId]
+    const prevChat = prevBot ? botChats(prevBot).find((item) => item.id === chatId) : undefined
     const home = get().homes[botId] ?? botHost(botId)
     const bot = scopeBotView(home, await hostAt(home, 'bots.deleteChat', { botId, chatId }))
     get().receiveBot(bot, home)
+    const nextChats = botChats(bot)
+    if (prevChat && !nextChats.some((item) => item.id === chatId)) {
+      if (prevChat.sessionId !== null) {
+        const stillReferenced =
+          bot.mainSessionId === prevChat.sessionId ||
+          nextChats.some((item) => item.sessionId === prevChat.sessionId)
+        if (!stillReferenced) {
+          const { removed } = removeStashedPromptsByScope(prevChat.sessionId)
+          if (removed.length > 0) releaseStashedAttachments(removed)
+        }
+      } else {
+        const hasOpenEmptyMain = nextChats.some(
+          (item) => !item.archived && item.kind === 'main' && item.sessionId === null,
+        )
+        if (prevChat.kind !== 'main' || !hasOpenEmptyMain) {
+          const { removed } = removeStashedPromptsByScope(
+            botEmptyPromptStashScopeKey(botId, prevChat),
+          )
+          if (removed.length > 0) releaseStashedAttachments(removed)
+        }
+      }
+    }
     if (get().chatShown[botId] === chatId) {
-      const open = botChats(bot).filter((item) => !item.archived)
-      get().showChat(botId, (open[0] ?? botChats(bot)[0])!.id)
+      const open = nextChats.filter((item) => !item.archived)
+      get().showChat(botId, (open[0] ?? nextChats[0])!.id)
     }
     return bot
   },
@@ -1616,18 +1714,24 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     if (embedded !== null && embedded !== hostId) return
     const bot = normalizeBotView(scopeBotView(hostId, rawBot))
     if (!learnBotHost(bot.id, hostId)) return
+    const previous = get().byId[bot.id]
     set((state) => {
+      const existing = state.byId[bot.id]
+      const sameBot = existing !== undefined && sameBotValue(existing, bot)
+      const sameHome = state.homes[bot.id] === hostId
       const clearPending = bot.mainSessionId !== null && bot.id in state.pendingMain
+      const pruned = pruneBotEmptyStarts(state.emptyStart, bot)
+      if (sameBot && sameHome && !clearPending && !pruned.changed) return state
       const pendingMain = clearPending ? { ...state.pendingMain } : state.pendingMain
       if (clearPending) delete pendingMain[bot.id]
-      const pruned = pruneBotEmptyStarts(state.emptyStart, bot)
       return {
-        byId: { ...state.byId, [bot.id]: bot },
-        homes: state.homes[bot.id] === hostId ? state.homes : { ...state.homes, [bot.id]: hostId },
+        ...(sameBot ? {} : { byId: { ...state.byId, [bot.id]: bot } }),
+        ...(sameHome ? {} : { homes: { ...state.homes, [bot.id]: hostId } }),
         ...(clearPending ? { pendingMain } : {}),
         ...(pruned.changed ? { emptyStart: pruned.emptyStart } : {}),
       }
     })
+    if (previous) reconcileBotPromptStash(previous, bot)
   },
 
   receiveRemoved(botId, hostId = null) {
@@ -1636,6 +1740,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     const scopedId = botKey(hostId, botId)
     // A host removes only its own.
     if (!ownsBotOnHost(scopedId, hostId, get().homes)) return
+    const removedBot = get().byId[scopedId]
     forgetBotHost(scopedId, hostId)
     set((state) => {
       const byId = { ...state.byId }
@@ -1660,6 +1765,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
         ...(dropped.changed ? { emptyStart: dropped.emptyStart } : {}),
       }
     })
+    cleanupDeletedBotPromptStash(scopedId, removedBot)
   },
 
   receiveRequest(rawRequest, hostId = botHost(rawRequest.botId)) {
@@ -1751,14 +1857,63 @@ export function botByHandle(
   return matches[0] ?? null
 }
 
+function sameBotValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!sameBotValue(a[i], b[i])) return false
+    }
+    return true
+  }
+  if (Array.isArray(b)) return false
+  const recA = a as Record<string, unknown>
+  const recB = b as Record<string, unknown>
+  let countA = 0
+  for (const key in recA) {
+    if (!Object.hasOwn(recA, key) || recA[key] === undefined) continue
+    countA++
+    if (!sameBotValue(recA[key], recB[key])) return false
+  }
+  let countB = 0
+  for (const key in recB) {
+    if (!Object.hasOwn(recB, key) || recB[key] === undefined) continue
+    countB++
+  }
+  return countA === countB
+}
+
+const EMPTY_BOT_REQUESTS: BotRequest[] = []
+const requestsByBotCache = new WeakMap<Record<string, BotRequest>, Map<string, BotRequest[]>>()
+
+function groupedRequestsByBot(requestsById: Record<string, BotRequest>): Map<string, BotRequest[]> {
+  let grouped = requestsByBotCache.get(requestsById)
+  if (grouped) return grouped
+  grouped = new Map<string, BotRequest[]>()
+  for (const key in requestsById) {
+    const req = requestsById[key]
+    if (!req) continue
+    let list = grouped.get(req.botId)
+    if (!list) {
+      list = []
+      grouped.set(req.botId, list)
+    }
+    list.push(req)
+  }
+  for (const list of grouped.values()) {
+    if (list.length > 1) list.sort((a, b) => b.createdAt - a.createdAt)
+  }
+  requestsByBotCache.set(requestsById, grouped)
+  return grouped
+}
+
 /** Lists requests belonging to one Bot, newest first. */
 export function requestsOfBot(
   requestsById: Record<string, BotRequest>,
   botId: string,
 ): BotRequest[] {
-  return Object.values(requestsById)
-    .filter((req) => req.botId === botId)
-    .sort((a, b) => b.createdAt - a.createdAt)
+  return groupedRequestsByBot(requestsById).get(botId) ?? EMPTY_BOT_REQUESTS
 }
 
 /** Whether a given Bot accepts traffic from an installed plugin Bot channel. */

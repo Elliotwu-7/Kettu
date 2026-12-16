@@ -11410,6 +11410,15 @@ export class AgentManager {
             optional: false,
             set: this.deps.envKeyIsSet?.(agentId, keySignIn.variable) ?? false,
           },
+          ...(keySignIn.variable === 'GEMINI_API_KEY'
+            ? [
+                {
+                  name: 'GOOGLE_GEMINI_BASE_URL',
+                  optional: true,
+                  set: this.deps.envKeyIsSet?.(agentId, 'GOOGLE_GEMINI_BASE_URL') ?? false,
+                },
+              ]
+            : []),
         ]
       }
     }

@@ -5,9 +5,10 @@
 // trimming giant full-file oldText/newText diffs (>32 KB) and oversized in-session tool rows (>4 KB),
 // then runs VACUUM to reclaim gigabytes of disk and reduce Kettu Helper RAM footprint.
 //
-// Usage (run while Kettu is quit):
-//   node tools/compact-kettu-state.mjs [--dry-run] [--state-dir "/path/to/Kettu/state"]
+// Usage:
+//   node tools/compact-kettu-state.mjs [--dry-run] [--restart] [--state-dir "/path/to/Kettu/state"]
 
+import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -25,6 +26,8 @@ const CONTEXT_LINES = 6
 
 const args = process.argv.slice(2)
 const dryRun = args.includes('--dry-run')
+const restart = args.includes('--restart')
+const force = args.includes('--force')
 const dirArgIdx = args.indexOf('--state-dir')
 const stateDir =
   dirArgIdx >= 0 && args[dirArgIdx + 1]
@@ -303,6 +306,47 @@ function compactBotsRequests(file) {
   )
 }
 
+function isKettuRunning() {
+  if (process.platform !== 'darwin') return false
+  try {
+    const out = execFileSync('pgrep', ['-f', '/Applications/Kettu.app/Contents/MacOS/Kettu'], {
+      encoding: 'utf8',
+    }).trim()
+    return out.length > 0
+  } catch {
+    return false
+  }
+}
+
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+
+if (!dryRun && process.platform === 'darwin') {
+  if (restart && isKettuRunning()) {
+    console.log('[compact] Requesting Kettu.app to quit cleanly...')
+    try {
+      execFileSync('osascript', ['-e', 'tell application "Kettu" to quit'])
+    } catch {
+      // ignore if already quitting
+    }
+    const deadline = Date.now() + 20_000
+    while (isKettuRunning() && Date.now() < deadline) {
+      sleepMs(400)
+    }
+    if (isKettuRunning()) {
+      console.error(
+        '[compact] Kettu is still running after 20s; please quit Kettu (Cmd+Q) and retry.',
+      )
+      process.exit(1)
+    }
+    sleepMs(800)
+  } else if (!force && isKettuRunning()) {
+    console.error(
+      '[compact] Kettu is currently running. Pass `--restart` to auto-quit & reopen Kettu, or quit Kettu (Cmd+Q) first.',
+    )
+    process.exit(1)
+  }
+}
+
 const threadsFile = path.join(stateDir, 'threads.db')
 if (existsSync(threadsFile)) compactThreadsDb(threadsFile)
 for (const entry of readdirSync(stateDir)) {
@@ -312,3 +356,8 @@ for (const entry of readdirSync(stateDir)) {
 }
 compactUsageDb(path.join(stateDir, 'usage.db'))
 compactBotsRequests(path.join(stateDir, 'bots-requests.json'))
+
+if (!dryRun && restart && process.platform === 'darwin' && existsSync('/Applications/Kettu.app')) {
+  console.log('[compact] Relaunching /Applications/Kettu.app...')
+  execFileSync('open', ['-a', '/Applications/Kettu.app'])
+}

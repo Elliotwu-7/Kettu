@@ -113,7 +113,7 @@ import {
   BotSpacePreview,
   BotSpaceSection,
 } from './bot-panel-views'
-import { refreshBotMemory } from './bot-memory-store'
+import { BOT_MEMORY_PREFETCH_TTL_MS, refreshBotMemory } from './bot-memory-store'
 import { refreshSpace, useSpaceStore } from './bot-space-store'
 import {
   useBotOpenChatSummaries,
@@ -298,7 +298,9 @@ export const BotProfileColumn = memo(function BotProfileColumn({
 
   useEffect(() => {
     // 仅预热轻量记忆列表；记忆提案由 BotWorkbench 统一拉取，工作区文件清单延迟至切入「文件」Tab 后按需扫描。
-    void refreshBotMemory(bot.id).catch(() => {})
+    void refreshBotMemory(bot.id, undefined, { ifStaleMs: BOT_MEMORY_PREFETCH_TTL_MS }).catch(
+      () => {},
+    )
   }, [bot.id])
 
   useEffect(() => {

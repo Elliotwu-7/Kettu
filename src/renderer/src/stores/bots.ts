@@ -863,6 +863,11 @@ export function normalizeBotView(raw: BotView): BotView {
 }
 
 let targetsSeq = 0
+const TARGETS_FRESH_MS = 25_000
+let targetsFetchedHome: string | null | undefined = undefined
+let targetsFetchedAt = 0
+let targetsInFlight: { seq: number; home: string | null; promise: Promise<BotHostTarget[]> } | null =
+  null
 
 export const useBotsStore = create<BotsStore>()((set, get) => ({
   byId: {},
@@ -986,21 +991,43 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
   },
 
   async refreshTargets(home = null) {
-    const seq = ++targetsSeq
-    try {
-      const res = await hostAt(home, 'bots.listTargets', undefined)
-      // Lazy-load `./hosts` so importing `stores/bots` in Node unit tests does not pull in
-      // `@renderer/lib/platform` (which reads `window.kettu.platform` at module load).
-      const { resolveHostLabel } = await import('./hosts')
-      const targets = res.targets.map((target) => ({
-        ...target,
-        name: resolveHostLabel(target.hostId, target.name, { homeHostId: home }),
-      }))
-      if (seq === targetsSeq) set({ targets, targetsHome: home })
-      return targets
-    } catch {
-      return get().targets
+    const state = get()
+    if (
+      targetsFetchedHome === home &&
+      state.targetsHome === home &&
+      state.targets.length > 0 &&
+      Date.now() - targetsFetchedAt < TARGETS_FRESH_MS
+    ) {
+      return state.targets
     }
+    if (targetsInFlight && targetsInFlight.home === home) {
+      return targetsInFlight.promise
+    }
+    const seq = ++targetsSeq
+    const promise = (async (): Promise<BotHostTarget[]> => {
+      try {
+        const res = await hostAt(home, 'bots.listTargets', undefined)
+        // Lazy-load `./hosts` so importing `stores/bots` in Node unit tests does not pull in
+        // `@renderer/lib/platform` (which reads `window.kettu.platform` at module load).
+        const { resolveHostLabel } = await import('./hosts')
+        const targets = res.targets.map((target) => ({
+          ...target,
+          name: resolveHostLabel(target.hostId, target.name, { homeHostId: home }),
+        }))
+        if (seq === targetsSeq) {
+          targetsFetchedHome = home
+          targetsFetchedAt = Date.now()
+          set({ targets, targetsHome: home })
+        }
+        return targets
+      } catch {
+        return get().targets
+      } finally {
+        if (targetsInFlight?.seq === seq) targetsInFlight = null
+      }
+    })()
+    targetsInFlight = { seq, home, promise }
+    return promise
   },
 
   syncTargetNames(home, names) {

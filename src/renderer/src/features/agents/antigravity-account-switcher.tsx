@@ -29,6 +29,43 @@ import { cn } from '@renderer/lib/utils'
 import { useAgentsStore } from '@renderer/stores/agents'
 import { openAgentSettings } from '@renderer/stores/view'
 
+const AGY_ACCOUNTS_TTL_MS = 30_000
+const agyAccountsCache = new Map<string, { data: AntigravityAccountsSnapshot; at: number }>()
+const agyAccountsInFlight = new Map<string, Promise<AntigravityAccountsSnapshot>>()
+
+function agyAccountsKey(hostId: string | null): string {
+  return hostId ?? ''
+}
+
+function peekAgyAccounts(hostId: string | null): AntigravityAccountsSnapshot | null {
+  return agyAccountsCache.get(agyAccountsKey(hostId))?.data ?? null
+}
+
+function loadAgyAccounts(
+  hostId: string | null,
+  force = false,
+): Promise<AntigravityAccountsSnapshot> {
+  const key = agyAccountsKey(hostId)
+  if (!force) {
+    const cached = agyAccountsCache.get(key)
+    if (cached && Date.now() - cached.at < AGY_ACCOUNTS_TTL_MS) {
+      return Promise.resolve(cached.data)
+    }
+    const existing = agyAccountsInFlight.get(key)
+    if (existing) return existing
+  }
+  const pending = hostAt(hostId, 'antigravity.accounts', {})
+    .then((data) => {
+      agyAccountsCache.set(key, { data, at: Date.now() })
+      return data
+    })
+    .finally(() => {
+      if (agyAccountsInFlight.get(key) === pending) agyAccountsInFlight.delete(key)
+    })
+  agyAccountsInFlight.set(key, pending)
+  return pending
+}
+
 function quotaTone(percent: number): string {
   if (percent <= 15) return 'text-danger'
   if (percent <= 40) return 'text-attention'
@@ -135,7 +172,9 @@ export function AntigravityAccountSwitcher({
 }) {
   const { t } = useTranslation('session')
   const [open, setOpen] = useState(false)
-  const [snapshot, setSnapshot] = useState<AntigravityAccountsSnapshot | null>(null)
+  const [snapshot, setSnapshot] = useState<AntigravityAccountsSnapshot | null>(() =>
+    peekAgyAccounts(hostId),
+  )
   const [loading, setLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [switching, setSwitching] = useState(false)
@@ -146,7 +185,7 @@ export function AntigravityAccountSwitcher({
     if (!isAntigravity) return
     setLoading(true)
     try {
-      const data = await hostAt(hostId, 'antigravity.accounts', {})
+      const data = await loadAgyAccounts(hostId, true)
       setSnapshot(data)
     } catch {
       // Non-blocking: switcher stays usable even if quota fetch fails.
@@ -158,7 +197,7 @@ export function AntigravityAccountSwitcher({
   useEffect(() => {
     if (!isAntigravity) return
     let cancelled = false
-    hostAt(hostId, 'antigravity.accounts', {})
+    loadAgyAccounts(hostId, false)
       .then((data) => {
         if (!cancelled) setSnapshot(data)
       })
@@ -397,7 +436,9 @@ export function AntigravityAccountsCard({
   onSetDefault?: (agentId: AgentId) => void
 }) {
   const { t } = useTranslation(['settings', 'session'])
-  const [snapshot, setSnapshot] = useState<AntigravityAccountsSnapshot | null>(null)
+  const [snapshot, setSnapshot] = useState<AntigravityAccountsSnapshot | null>(() =>
+    peekAgyAccounts(hostId),
+  )
   const [loading, setLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [addingAccount, setAddingAccount] = useState(false)
@@ -408,7 +449,7 @@ export function AntigravityAccountsCard({
   const fetchAccounts = useCallback(async () => {
     setLoading(true)
     try {
-      const data = await hostAt(hostId, 'antigravity.accounts', {})
+      const data = await loadAgyAccounts(hostId, true)
       setSnapshot(data)
     } catch {
       // Ignore transient errors in settings panel.
@@ -419,7 +460,7 @@ export function AntigravityAccountsCard({
 
   useEffect(() => {
     let cancelled = false
-    hostAt(hostId, 'antigravity.accounts', {})
+    loadAgyAccounts(hostId, false)
       .then((data) => {
         if (!cancelled) setSnapshot(data)
       })

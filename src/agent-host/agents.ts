@@ -2295,6 +2295,9 @@ export class AgentManager {
         if (keyVar && this.deps.envKeyIsSet?.(slot.id, keyVar) === true) {
           keep.add(keyVar)
         }
+        if (this.deps.envKeyIsSet?.(slot.id, 'GOOGLE_GEMINI_BASE_URL') === true) {
+          keep.add('GOOGLE_GEMINI_BASE_URL')
+        }
         return sanitizeAgyIsolatedEnv(withAdded, this.deps.platform, keep)
       }
       return stripAgyFileTokenEnv(launchEnv, this.deps.platform)
@@ -11483,6 +11486,11 @@ export class AgentManager {
               name: 'GEMINI_API_KEY',
               optional: false,
               set: this.deps.envKeyIsSet?.(agentId, 'GEMINI_API_KEY') ?? false,
+            },
+            {
+              name: 'GOOGLE_GEMINI_BASE_URL',
+              optional: true,
+              set: this.deps.envKeyIsSet?.(agentId, 'GOOGLE_GEMINI_BASE_URL') ?? false,
             },
           ],
         },

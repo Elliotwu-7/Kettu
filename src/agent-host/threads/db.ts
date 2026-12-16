@@ -836,7 +836,7 @@ function prepareAll(db: DatabaseSync) {
     ),
     reverseKinds: sql('SELECT pos, kind, json FROM entries WHERE session_id = ? ORDER BY pos DESC'),
     ofKind: sql(
-      'SELECT pos, json FROM entries WHERE session_id = ? AND kind = ? ORDER BY pos DESC',
+      'SELECT pos, json FROM entries INDEXED BY entries_by_kind WHERE session_id = ? AND kind = ? ORDER BY pos DESC',
     ),
     turnStarts: sql(
       "SELECT pos, json FROM entries WHERE session_id = ? AND kind IN ('user', 'takeover') ORDER BY pos",
@@ -854,7 +854,7 @@ function prepareAll(db: DatabaseSync) {
       'SELECT pos, kind, turn FROM entries WHERE session_id = ? AND pos < ? ORDER BY pos DESC LIMIT 1',
     ),
     latestPlan: sql(
-      "SELECT pos, json FROM entries WHERE session_id = ? AND kind = 'plan' ORDER BY pos DESC LIMIT 1",
+      "SELECT pos, json FROM entries INDEXED BY entries_by_kind WHERE session_id = ? AND kind = 'plan' ORDER BY pos DESC LIMIT 1",
     ),
     byId: sql('SELECT pos FROM entries WHERE session_id = ? AND entry_id = ?'),
     entryById: sql('SELECT pos, json FROM entries WHERE session_id = ? AND entry_id = ?'),
@@ -879,7 +879,7 @@ function prepareAll(db: DatabaseSync) {
             json_extract(part.value, '$.ref.name')), ', ')
           FROM json_each(e.json, '$.content') AS part
           WHERE json_extract(part.value, '$.type') = 'ref') AS names
-      FROM entries e LEFT JOIN outline_titles t ON t.session_id = e.session_id AND t.pos = e.pos
+      FROM entries e INDEXED BY entries_by_kind LEFT JOIN outline_titles t ON t.session_id = e.session_id AND t.pos = e.pos
       WHERE e.session_id = ? AND e.kind = 'user'
         AND json_extract(e.json, '$.from') IS NULL
         AND json_extract(e.json, '$.approval') IS NULL
@@ -897,7 +897,7 @@ function prepareAll(db: DatabaseSync) {
     artifactWrites: sql(`
       SELECT json_extract(json, '$.artifactId') AS id, json_extract(json, '$.title') AS title,
         json_extract(json, '$.action') AS action
-      FROM entries WHERE session_id = ? AND kind = 'artifact' ORDER BY pos DESC`),
+      FROM entries INDEXED BY entries_by_kind WHERE session_id = ? AND kind = 'artifact' ORDER BY pos DESC`),
     linkingReplies: sql(`
       SELECT
         CASE
@@ -931,7 +931,7 @@ function prepareAll(db: DatabaseSync) {
         )
       ORDER BY pos DESC`),
     lastTurnMs: sql(`
-      SELECT json_extract(json, '$.durationMs') AS ms FROM entries
+      SELECT json_extract(json, '$.durationMs') AS ms FROM entries INDEXED BY entries_by_kind
       WHERE session_id = ? AND kind = 'turn_end' ORDER BY pos DESC LIMIT 1`),
     // 提取会话所有带 `usage` 的 `turn_end` 标量费用字段，供 `usages()` 在缺少协议费用时兜底汇总。
     turnUsageCosts: sql(`

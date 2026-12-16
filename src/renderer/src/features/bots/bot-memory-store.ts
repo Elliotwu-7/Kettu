@@ -35,6 +35,8 @@ export const useBotMemoryStore = create<{
 
 const inFlight = new Map<string, Promise<MemoryEntry[]>>()
 const overviewInFlight = new Map<string, Promise<BotMemoryHostOverview>>()
+const lastMemoryFetchAt = new Map<string, number>()
+const PREFETCH_FRESH_MS = 30_000
 
 const hostKey = (home: string | null): string => home ?? ''
 
@@ -66,7 +68,15 @@ export function refreshBotMemoryOverview(home: string | null): Promise<BotMemory
 export function refreshBotMemory(
   botId: string,
   fetchList?: (scope: MemoryScope) => Promise<MemoryEntry[]>,
+  options?: { ifStaleMs?: number },
 ): Promise<MemoryEntry[]> {
+  if (options?.ifStaleMs !== undefined && !fetchList) {
+    const cached = useBotMemoryStore.getState().entries[botId]
+    const fetchedAt = lastMemoryFetchAt.get(botId) ?? 0
+    if (cached !== undefined && Date.now() - fetchedAt < options.ifStaleMs) {
+      return Promise.resolve(cached)
+    }
+  }
   const existing = inFlight.get(botId)
   if (existing) return existing
   const scope: MemoryScope = { layer: 'bot', botId }
@@ -76,6 +86,7 @@ export function refreshBotMemory(
       : host('memory.query', { scope, offset: 0, limit: EXTERNAL_MEMORY_PAGE_SIZE })
   )
     .then((page) => {
+      lastMemoryFetchAt.set(botId, Date.now())
       useBotMemoryStore.setState((s) => ({
         entries: { ...s.entries, [botId]: page.items },
         meta: {
@@ -91,6 +102,8 @@ export function refreshBotMemory(
   inFlight.set(botId, promise)
   return promise
 }
+
+export const BOT_MEMORY_PREFETCH_TTL_MS = PREFETCH_FRESH_MS
 
 /** Loads the next page for `botId` and appends unique entries into the SWR store. */
 export async function loadMoreBotMemory(botId: string): Promise<MemoryListResult> {

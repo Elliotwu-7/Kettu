@@ -1537,7 +1537,7 @@ function AgentEnvKeyRow({
       >
         <ControlError error={error} />
         <SetInput
-          type="password"
+          type={variable.name.endsWith('_URL') ? 'text' : 'password'}
           value={value}
           autoComplete="off"
           spellCheck={false}

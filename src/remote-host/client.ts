@@ -2435,13 +2435,22 @@ class HostLink {
   }
 }
 
+const TRANSIENT_P2P_IFACE_RE = /^(?:awdl|llw|anpi)\d*$/i
+const LINK_LOCAL_V6_RE = /^fe[89ab][0-9a-f]:/i
+
 /** The addresses of this computer's interfaces, which change with the network it is on. */
 function networkPrint(): string {
   try {
     return Object.entries(networkInterfaces())
+      .filter(([name]) => !TRANSIENT_P2P_IFACE_RE.test(name))
       .flatMap(([name, entries]) =>
         (entries ?? [])
-          .filter((entry) => !entry.internal)
+          .filter(
+            (entry) =>
+              !entry.internal &&
+              !entry.address.startsWith('169.254.') &&
+              !LINK_LOCAL_V6_RE.test(entry.address),
+          )
           .map((entry) => `${name} ${entry.address}`),
       )
       .sort()

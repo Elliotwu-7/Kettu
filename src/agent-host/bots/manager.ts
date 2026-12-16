@@ -1520,6 +1520,7 @@ export class BotManager {
   /** Cached remote host targets from the latest query. */
   private remoteTargetsCache: BotHostTarget[] = []
   private remoteTargetsCacheAt = 0
+  private remoteTargetsInFlight: Promise<BotRemoteAnswer> | null = null
   /** 按 Bot ID 缓存记忆条数及并发单飞请求，避免每次 `toView()` / `bots.list` 同步扫盘读取 `.md` 文件。 */
   private readonly memoryCountCache = new Map<string, number>()
   private readonly memoryCountInFlight = new Map<string, Promise<number>>()
@@ -6601,7 +6602,13 @@ export class BotManager {
     ) {
       return { targets: [selfTarget, ...this.remoteTargetsCache], remoteOk: true }
     }
-    const remoteCall = this.callRemote({ kind: 'list_targets' })
+    let remoteCall = this.remoteTargetsInFlight
+    if (!remoteCall) {
+      remoteCall = this.callRemote({ kind: 'list_targets' }).finally(() => {
+        if (this.remoteTargetsInFlight === remoteCall) this.remoteTargetsInFlight = null
+      })
+      this.remoteTargetsInFlight = remoteCall
+    }
     let remoteRes: BotRemoteAnswer | null
     if (options?.remoteTimeoutMs && options.remoteTimeoutMs > 0) {
       let timer: ReturnType<typeof setTimeout> | null = null
@@ -6614,6 +6621,7 @@ export class BotManager {
       ])
       if (timer) clearTimeout(timer)
       if (remoteRes === null) {
+        if (this.remoteTargetsInFlight === remoteCall) this.remoteTargetsInFlight = null
         // Let the slow remote probe settle in the background and refresh the cache if it succeeds.
         void remoteCall
           .then((late) => {
@@ -14409,6 +14417,7 @@ export class BotManager {
         )
       }
       this.remoteTargetsCacheAt = 0
+      this.remoteTargetsInFlight = null
       this.hostNameChanged()
       return
     }
@@ -14419,6 +14428,7 @@ export class BotManager {
           : t,
       )
       this.remoteTargetsCacheAt = 0
+      this.remoteTargetsInFlight = null
       await this.settleCutWork(event.hostId)
       await this.startWaitingFor(event.hostId)
       return

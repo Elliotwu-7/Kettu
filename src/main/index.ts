@@ -8,6 +8,7 @@ import {
   globalShortcut,
   MessageChannelMain,
   nativeTheme,
+  net,
   powerMonitor,
   powerSaveBlocker,
   protocol,
@@ -789,7 +790,13 @@ async function start(): Promise<void> {
   const siteIcons = SiteIcons.open(userDataPath, {
     fetch: async (url, init) => {
       await browserProxy.ready()
-      return browserSession.fetch(url, init) as unknown as Promise<Response>
+      if (init.redirect !== 'manual') {
+        return browserSession.fetch(url, init) as unknown as Promise<Response>
+      }
+      // Electron's session.fetch rejects with "Redirect was cancelled" when redirect is 'manual';
+      // net.request exposes the redirect target via its 'redirect' event so SiteIcons can check
+      // every 3xx hop against its SSRF guard.
+      return fetchManualRedirect(browserSession, url, init.signal ?? undefined)
     },
     changed: (event) => broadcast('browser:site-icon', event),
   })
@@ -3576,6 +3583,107 @@ async function start(): Promise<void> {
     if (process.platform === 'win32' && quitFlow.staysInBackground && !quitFlow.quitting) {
       windowsSessionEnd?.ensureHiddenWatcher()
     }
+  })
+}
+
+/**
+ * Performs a single HTTP(S) hop through `browserSession` without following 3xx redirects,
+ * returning a standard `Response` with the `Location` header preserved so `SiteIcons.fetchIcon`
+ * can validate each redirect target against its SSRF guard.
+ */
+function fetchManualRedirect(
+  browserSession: Electron.Session,
+  url: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const req = net.request({
+      url,
+      session: browserSession,
+      redirect: 'manual',
+      useSessionCookies: false,
+    })
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      req.abort()
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    const detachAbort = (): void => {
+      signal?.removeEventListener('abort', onAbort)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    req.on('redirect', (statusCode, _method, redirectUrl) => {
+      if (settled) return
+      settled = true
+      detachAbort()
+      req.abort()
+      resolve(new Response(null, { status: statusCode, headers: { location: redirectUrl } }))
+    })
+
+    req.on('response', (res) => {
+      if (settled) return
+      settled = true
+      const headers = new Headers()
+      for (const [key, value] of Object.entries(res.headers)) {
+        if (Array.isArray(value)) headers.set(key, value.join(', '))
+        else if (typeof value === 'string') headers.set(key, value)
+      }
+      const status = res.statusCode ?? 200
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          let closed = false
+          const finish = (): void => {
+            if (closed) return
+            closed = true
+            detachAbort()
+            controller.close()
+          }
+          const fail = (err: unknown): void => {
+            if (closed) return
+            closed = true
+            detachAbort()
+            controller.error(err)
+          }
+          const abortStream = (): void => {
+            req.abort()
+            fail(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+          }
+          signal?.addEventListener('abort', abortStream, { once: true })
+          res.on('data', (chunk: Buffer) => {
+            if (!closed) controller.enqueue(new Uint8Array(chunk))
+          })
+          res.on('end', () => {
+            signal?.removeEventListener('abort', abortStream)
+            finish()
+          })
+          res.on('error', (err) => {
+            signal?.removeEventListener('abort', abortStream)
+            fail(err)
+          })
+        },
+        cancel() {
+          detachAbort()
+          req.abort()
+        },
+      })
+      resolve(new Response(body, { status, headers }))
+    })
+
+    req.on('error', (error) => {
+      if (settled) return
+      settled = true
+      detachAbort()
+      reject(error)
+    })
+
+    req.end()
   })
 }
 

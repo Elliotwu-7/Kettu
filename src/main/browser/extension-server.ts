@@ -34,6 +34,14 @@ export interface ExtensionTabRecord {
   favIconUrl?: string
   groupId: number
   inKettuGroup: boolean
+  /** Optional CDP targetId reported by newer browser extensions. */
+  targetId?: string
+}
+
+export interface ExtensionOverlayConflict {
+  tabId: number
+  targetId?: string
+  conflictingHostId: string
 }
 
 export interface ExtensionDesktopStatePayload {
@@ -54,6 +62,8 @@ export interface ExtensionDesktopStatePayload {
   pendingShare?: boolean
   /** 最近一次扩展端操作的执行结果与错误提示（供弹窗展示，旧版扩展可忽略）。 */
   actionFeedback?: ExternalActionFeedback | null
+  /** Forward-compatible update hint for outdated unpacked offline builds; null otherwise. */
+  extensionUpdate?: { latestVersion: string; releaseUrl: string } | null
 }
 
 export interface ExtensionHello {
@@ -67,7 +77,14 @@ export interface ExtensionHello {
 }
 
 export type ExtensionUserAction =
-  'shareTab' | 'revokeTab' | 'takeOver' | 'handBack' | 'detachTab' | 'focusKettu' | 'renameProfile'
+  | 'shareTab'
+  | 'revokeTab'
+  | 'takeOver'
+  | 'handBack'
+  | 'detachTab'
+  | 'focusKettu'
+  | 'renameProfile'
+  | 'openExtensionUpdate'
 
 export interface ExtensionServerEvents {
   onConnect?(conn: ExtensionConnection): void
@@ -85,8 +102,9 @@ export interface ExtensionServerEvents {
   onUserAction?(
     conn: ExtensionConnection,
     action: ExtensionUserAction,
-    data: { tabId?: number; profileName?: string },
+    data: { tabId?: number; targetId?: string; profileName?: string },
   ): void
+  onOverlayConflict?(conn: ExtensionConnection, conflict: ExtensionOverlayConflict): void
   initialState?(conn: ExtensionConnection): ExtensionDesktopStatePayload
   log?(level: 'info' | 'warn', message: string, data?: Record<string, unknown>): void
 }
@@ -209,6 +227,13 @@ export class ExtensionConnection {
     this.pingWaiters.clear()
     if (!this.socket.destroyed) this.socket.destroy()
   }
+}
+
+export function normalizeReportedTargetId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.startsWith('ext:')) return undefined
+  return trimmed
 }
 
 export interface ExtensionServerOptions {
@@ -734,7 +759,14 @@ export class ExtensionServer {
         return
       case 'tabUpdated':
         if (rec.tab && typeof rec.tab === 'object') {
-          this.events.onTabUpdated?.(conn, rec.tab as ExtensionTabRecord)
+          const rawTab = rec.tab as ExtensionTabRecord & { targetId?: unknown }
+          const normalizedTargetId = normalizeReportedTargetId(rawTab.targetId)
+          const tab: ExtensionTabRecord = {
+            ...rawTab,
+            ...(normalizedTargetId ? { targetId: normalizedTargetId } : { targetId: undefined }),
+          }
+          if (!normalizedTargetId) delete tab.targetId
+          this.events.onTabUpdated?.(conn, tab)
         }
         return
       case 'tabRemoved':
@@ -747,6 +779,20 @@ export class ExtensionServer {
           this.events.onUserInteract?.(conn, rec.tabId)
         }
         return
+      case 'overlayConflict':
+        if (
+          typeof rec.tabId === 'number' &&
+          typeof rec.conflictingHostId === 'string' &&
+          rec.conflictingHostId.trim()
+        ) {
+          const targetId = normalizeReportedTargetId(rec.targetId)
+          this.events.onOverlayConflict?.(conn, {
+            tabId: rec.tabId,
+            ...(targetId ? { targetId } : {}),
+            conflictingHostId: rec.conflictingHostId.trim(),
+          })
+        }
+        return
       case 'userAction': {
         const action = rec.action
         if (
@@ -756,7 +802,8 @@ export class ExtensionServer {
           action === 'handBack' ||
           action === 'detachTab' ||
           action === 'focusKettu' ||
-          action === 'renameProfile'
+          action === 'renameProfile' ||
+          action === 'openExtensionUpdate'
         ) {
           if (
             action === 'renameProfile' &&
@@ -765,8 +812,10 @@ export class ExtensionServer {
           ) {
             conn.profileName = rec.profileName.trim()
           }
+          const targetId = normalizeReportedTargetId(rec.targetId)
           this.events.onUserAction?.(conn, action, {
             tabId: typeof rec.tabId === 'number' ? rec.tabId : undefined,
+            ...(targetId ? { targetId } : {}),
             profileName: typeof rec.profileName === 'string' ? rec.profileName : undefined,
           })
         }

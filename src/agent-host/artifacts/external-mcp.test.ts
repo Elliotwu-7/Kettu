@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { EXTERNAL_MCP_STARTER } from '@shared/external-mcp'
+import { KETTU_BUILTIN_GROUPS } from '@shared/kettu-builtin'
 import { MemoryTools, type MemoryToolsDeps } from '../memory/tools'
 import { ArtifactTools, type ArtifactToolsDeps } from './tools'
 import {
@@ -626,5 +627,219 @@ describe('ArtifactTools 与 MemoryTools 外部模式边界校验', () => {
     })
     expect(projectRes.isError).toBeFalsy()
     expect(saveMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('对外 MCP 工具列表与 initialize instructions 同步遵循内置 MCP 能力组与单工具裁剪 (#6109)', async () => {
+    const disabledGroups = KETTU_BUILTIN_GROUPS.filter((g) => g !== 'browser')
+    const service = await createService({
+      builtinFilter: () => ({ disabledGroups, disabledTools: ['browser_navigate'] }),
+      disabledBuiltinSkills: () => ['kettu-browser'],
+    })
+    const token = 'kettu_mcp_filter_test_token_01234567890123'
+    const res = await service.configureExternal(
+      { enabled: true, httpEnabled: true, port: 0 },
+      token,
+    )
+    expect(res.error).toBeNull()
+
+    const client = new Client({ name: 'ext-filter-test', version: '1.0.0' })
+    const transport = new StreamableHTTPClientTransport(new URL(service.externalHttpUrl!), {
+      requestInit: {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Kettu-Project': '/repo',
+        },
+      },
+    })
+    await client.connect(transport)
+    try {
+      const { tools } = await client.listTools()
+      const names = new Set(tools.map((tool) => tool.name))
+      expect(names.has('browser_snapshot')).toBe(true)
+      expect(names.has('browser_navigate')).toBe(false)
+      expect(names.has('terminal_run')).toBe(false)
+      expect(names.has('start_session')).toBe(false)
+      expect(names.has('create_artifact')).toBe(false)
+      expect(names.has('read_kettu_guide')).toBe(false)
+
+      const instructions = client.getInstructions() ?? ''
+      expect(instructions).toContain('browser')
+      expect(instructions).not.toContain('terminals')
+      expect(instructions).not.toContain('artifacts')
+      expect(instructions).not.toContain('project memory')
+      expect(instructions).not.toContain('start_session')
+      expect(instructions).not.toContain('read_kettu_guide')
+    } finally {
+      await client.close().catch(() => {})
+    }
+  })
+})
+
+describe('external MCP connection cleanup on stateless requests and handshake errors', () => {
+  it('calls onDisconnect and clears externalContexts after a stateless HTTP POST', async () => {
+    const disconnected: string[] = []
+    const service = await createService({
+      external: {
+        resolveContext: (dir) => ({ project: dir ?? '/repo', folder: dir ?? '/repo' }),
+        onDisconnect: (connId) => {
+          disconnected.push(connId)
+        },
+      },
+    })
+    const token = 'kettu_mcp_stateless_cleanup_token_0123456789'
+    const configured = await service.configureExternal(
+      { enabled: true, httpEnabled: true, port: 0 },
+      token,
+    )
+    expect(configured.error).toBeNull()
+
+    const response = await fetch(service.externalHttpUrl!, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'X-Kettu-Project': '/repo',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    expect(response.status).toBe(200)
+    await response.text()
+
+    const internals = service as unknown as {
+      externalContexts: Map<string, unknown>
+    }
+    expect(disconnected).toHaveLength(1)
+    expect(disconnected[0]).toMatch(/^external:conn:/)
+    expect(internals.externalContexts.size).toBe(0)
+  })
+
+  it('cleans up externalContexts and triggers onDisconnect when HTTP initialize handshake throws', async () => {
+    const disconnected: string[] = []
+    const service = await createService({
+      external: {
+        resolveContext: (dir) => ({ project: dir ?? '/repo', folder: dir ?? '/repo' }),
+        onDisconnect: (connId) => {
+          disconnected.push(connId)
+        },
+      },
+    })
+    const token = 'kettu_mcp_http_fail_token_012345678901234'
+    const configured = await service.configureExternal(
+      { enabled: true, httpEnabled: true, port: 0 },
+      token,
+    )
+    expect(configured.error).toBeNull()
+
+    const spy = vi
+      .spyOn(
+        service as unknown as {
+          externalMcpServer: () => { connect: () => Promise<void>; close: () => Promise<void> }
+        },
+        'externalMcpServer',
+      )
+      .mockReturnValue({
+        connect: async () => {
+          throw new Error('simulated initialize connect failure')
+        },
+        close: async () => {},
+      })
+    try {
+      const response = await fetch(service.externalHttpUrl!, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'X-Kettu-Project': '/repo',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'fail-test', version: '1.0.0' },
+          },
+        }),
+      })
+      expect(response.status).toBe(500)
+      await response.text()
+    } finally {
+      spy.mockRestore()
+    }
+
+    const internals = service as unknown as {
+      externalContexts: Map<string, unknown>
+      externalHttpSessions: Map<string, unknown>
+    }
+    expect(disconnected).toHaveLength(1)
+    expect(internals.externalContexts.size).toBe(0)
+    expect(internals.externalHttpSessions.size).toBe(0)
+  })
+
+  it('cleans up externalContexts and externalBridges when bridge handshake throws', async () => {
+    const disconnected: string[] = []
+    const service = await createService({
+      terminal: { key: () => 'term-key', caller: () => null },
+      external: {
+        resolveContext: (dir) => ({ project: dir ?? '/repo', folder: dir ?? '/repo' }),
+        onDisconnect: (connId) => {
+          disconnected.push(connId)
+        },
+      },
+    })
+    const configured = await service.configureExternal(
+      { enabled: true, httpEnabled: false, port: 0 },
+      'kettu_mcp_bridge_fail_token_0123456789012',
+    )
+    expect(configured.error).toBeNull()
+
+    const spy = vi
+      .spyOn(
+        service as unknown as {
+          externalMcpServer: () => { connect: () => Promise<void>; close: () => Promise<void> }
+        },
+        'externalMcpServer',
+      )
+      .mockReturnValue({
+        connect: async () => {
+          throw new Error('simulated bridge connect failure')
+        },
+        close: async () => {},
+      })
+    try {
+      const port = service.listeningPort!
+      const closed = new Promise<void>((resolve) => {
+        const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+          socket.write(
+            [
+              'GET /bridge/kettu HTTP/1.1',
+              `Host: 127.0.0.1:${port}`,
+              'Connection: Upgrade',
+              'Upgrade: kettu-mcp',
+              'Authorization: Bearer term-key',
+              'Kettu-Cwd: %2Frepo',
+              '',
+              '',
+            ].join('\r\n'),
+          )
+        })
+        socket.once('close', () => resolve())
+        socket.once('error', () => resolve())
+      })
+      await closed
+    } finally {
+      spy.mockRestore()
+    }
+
+    const internals = service as unknown as {
+      externalContexts: Map<string, unknown>
+      externalBridges: Map<string, unknown>
+    }
+    expect(disconnected).toHaveLength(1)
+    expect(internals.externalContexts.size).toBe(0)
+    expect(internals.externalBridges.size).toBe(0)
   })
 })

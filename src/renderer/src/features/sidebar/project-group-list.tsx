@@ -35,6 +35,7 @@ import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { Project, ProjectGroup } from '@shared/agent-host'
 import type { HostSidebarEntry } from '@shared/project-sort'
+import { SORTABLE_DROP_SLOP_Y_PX } from '@shared/sidebar-sortable'
 import {
   aggregateProjectGroupStatus,
   MAX_PROJECT_GROUP_NAME,
@@ -425,6 +426,31 @@ export const GroupedProjectList = memo(function GroupedProjectList({
         return plan
           ? { kind: 'project-slot', targetPath, position, draggedPath: source.path, plan }
           : null
+      }
+
+      // 3b. Natural vertical overshoot below the last ungrouped project row.
+      const ungroupedProjectEls = projectEls.filter((el) => !el.dataset.pgProjectGroup)
+      const lastUngroupedEl = ungroupedProjectEls.at(-1)
+      if (lastUngroupedEl) {
+        const lastRect = lastUngroupedEl.getBoundingClientRect()
+        if (point.y > lastRect.bottom && point.y <= lastRect.bottom + SORTABLE_DROP_SLOP_Y_PX) {
+          const targetPath = lastUngroupedEl.dataset.pgProjectPath!
+          const plan = resolveProjectDropPlan({
+            projects: shown,
+            groups,
+            draggedPath: source.path,
+            target: { kind: 'project-slot', targetPath, targetGroupId: null, position: 'after' },
+          })
+          return plan
+            ? {
+                kind: 'project-slot',
+                targetPath,
+                position: 'after',
+                draggedPath: source.path,
+                plan,
+              }
+            : null
+        }
       }
 
       // 4. Ungrouped drop zone when dragging a grouped project out to top-level.
@@ -998,6 +1024,7 @@ const ProjectGroupSection = memo(function ProjectGroupSection({
               onChange={(event) => setDraftName(event.target.value)}
               onBlur={() => commitRename(false)}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return
                 if (event.key === 'Enter') {
                   event.preventDefault()
                   commitRename(true)

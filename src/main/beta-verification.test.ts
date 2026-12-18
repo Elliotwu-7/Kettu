@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  BETA_VOTING_CLOSED_ERROR_CODE,
   isBetaPromptEligible,
   type BetaVerificationSnapshot,
   type BetaVerificationStatus,
@@ -339,6 +340,227 @@ describe('BetaVerificationService', () => {
       reason: 'Editor loses focus',
     })
     expect(blockedFallback.status?.myVote?.verdict).toBe('block')
+    await store.flush()
+  })
+
+  it('revalidates stale cache before popping up the voting card at minActiveMinutes and on TTL expiry (#6505)', async () => {
+    const { store } = await makeTempStore()
+    store.update({ versionActiveMinutes: { version: '0.1.78', minutes: 9 } })
+    let now = 1_000_000
+    let serverStatus: BetaVerificationStatus = makeStatus({ minActiveMinutes: 10 })
+    const fetchStatus = vi.fn(async () => serverStatus)
+    const changes: BetaVerificationSnapshot[] = []
+
+    const service = new BetaVerificationService({
+      appState: store,
+      currentVersion: () => '0.1.78',
+      isSignedIn: () => true,
+      isCloudEnabled: () => true,
+      fetchStatus,
+      submitVote: async () => serverStatus,
+      onChanged: (snap) => changes.push(snap),
+      now: () => now,
+      cacheTtlMs: 600_000,
+      promptRevalidateAgeMs: 60_000,
+    })
+
+    await service.getStatus(true)
+    expect(fetchStatus).toHaveBeenCalledTimes(1)
+    changes.length = 0
+
+    // Server closes beta voting while client cache ages past promptRevalidateAgeMs.
+    serverStatus = makeStatus({ isActiveBeta: false, gateStatus: 'full', minActiveMinutes: 10 })
+    now += 120_000
+
+    // Reaching minActiveMinutes must revalidate first and never emit a stale eligible prompt.
+    const immediate = service.recordActiveMinute()
+    expect(isBetaPromptEligible(immediate)).toBe(false)
+    await vi.waitFor(() => {
+      expect(fetchStatus).toHaveBeenCalledTimes(2)
+    })
+    expect(changes.every((snap) => !isBetaPromptEligible(snap))).toBe(true)
+    expect(service.snapshot().status?.gateStatus).toBe('full')
+    expect(isBetaPromptEligible(service.snapshot())).toBe(false)
+
+    // When cache expires after OS suspend, resume() also triggers revalidation.
+    serverStatus = makeStatus({ isActiveBeta: true, gateStatus: 'testing', minActiveMinutes: 10 })
+    await service.getStatus(true)
+    expect(fetchStatus).toHaveBeenCalledTimes(3)
+    serverStatus = makeStatus({ isActiveBeta: false, gateStatus: 'rolling_out' })
+    now += 600_000
+    service.resume()
+    await vi.waitFor(() => {
+      expect(fetchStatus).toHaveBeenCalledTimes(4)
+    })
+    expect(service.snapshot().status?.gateStatus).toBe('rolling_out')
+    await store.flush()
+  })
+
+  it('refreshes status and throws beta_voting_closed when vote submission is rejected after beta close (#6505)', async () => {
+    const { store } = await makeTempStore()
+    store.update({ versionActiveMinutes: { version: '0.1.78', minutes: 16 } })
+    let serverStatus: BetaVerificationStatus = makeStatus({
+      isActiveBeta: true,
+      gateStatus: 'testing',
+    })
+    const fetchStatus = vi.fn(async () => serverStatus)
+    const changes: BetaVerificationSnapshot[] = []
+
+    const service = new BetaVerificationService({
+      appState: store,
+      currentVersion: () => '0.1.78',
+      isSignedIn: () => true,
+      isCloudEnabled: () => true,
+      fetchStatus,
+      submitVote: async () => {
+        serverStatus = makeStatus({ isActiveBeta: false, gateStatus: 'full' })
+        throw new AccountServiceError(
+          'voting_closed',
+          'Voting is closed because this Beta version is settled or no longer in testing.',
+          409,
+        )
+      },
+      onChanged: (snap) => changes.push(snap),
+    })
+
+    await service.getStatus(true)
+    expect(isBetaPromptEligible(service.snapshot())).toBe(true)
+    changes.length = 0
+
+    await expect(service.vote({ verdict: 'approve' })).rejects.toThrow(
+      BETA_VOTING_CLOSED_ERROR_CODE,
+    )
+    expect(fetchStatus).toHaveBeenCalledTimes(2)
+    expect(changes.at(-1)?.status?.isActiveBeta).toBe(false)
+    expect(changes.at(-1)?.status?.gateStatus).toBe('full')
+    expect(isBetaPromptEligible(service.snapshot())).toBe(false)
+
+    // Non-closed 400 error while voting is still open preserves the original error.
+    const openServer = makeStatus({
+      isActiveBeta: true,
+      gateStatus: 'testing',
+      minActiveMinutes: 30,
+    })
+    const openService = new BetaVerificationService({
+      appState: store,
+      currentVersion: () => '0.1.78',
+      isSignedIn: () => true,
+      isCloudEnabled: () => true,
+      fetchStatus: async () => openServer,
+      submitVote: async () => {
+        throw new AccountServiceError(
+          'insufficient_active_minutes',
+          'Use longer before voting',
+          400,
+        )
+      },
+    })
+    await expect(openService.vote({ verdict: 'approve' })).rejects.toThrow(
+      'Use longer before voting',
+    )
+    await store.flush()
+  })
+
+  it('supports snoozing the prompt by 30 active minutes and revalidates before the second prompt (#6838)', async () => {
+    const { store } = await makeTempStore()
+    store.update({ versionActiveMinutes: { version: '0.1.82', minutes: 10 } })
+    let now = 1_000_000
+    const serverStatus = makeStatus({ version: '0.1.82', minActiveMinutes: 10 })
+    const fetchStatus = vi.fn(async () => serverStatus)
+
+    const service = new BetaVerificationService({
+      appState: store,
+      currentVersion: () => '0.1.82',
+      isSignedIn: () => true,
+      isCloudEnabled: () => true,
+      fetchStatus,
+      submitVote: async () => serverStatus,
+      now: () => now,
+      cacheTtlMs: 600_000,
+      promptRevalidateAgeMs: 60_000,
+    })
+
+    await service.getStatus(true)
+    expect(isBetaPromptEligible(service.snapshot())).toBe(true)
+
+    const snoozed = service.snoozePrompt()
+    expect(snoozed.snoozedUntilMinutes).toBe(40)
+    expect(store.get().betaPromptSnooze).toEqual({ version: '0.1.82', untilMinutes: 40 })
+    expect(isBetaPromptEligible(snoozed)).toBe(false)
+
+    // Still ineligible at 39 active minutes.
+    store.update({ versionActiveMinutes: { version: '0.1.82', minutes: 38 } })
+    expect(isBetaPromptEligible(service.recordActiveMinute())).toBe(false)
+    expect(service.snapshot().activeMinutes).toBe(39)
+
+    // Crossing minute 40 with a stale cache triggers server revalidation before re-surfacing.
+    now += 120_000
+    const crossing = service.recordActiveMinute()
+    expect(crossing.activeMinutes).toBe(40)
+    expect(isBetaPromptEligible(crossing)).toBe(false)
+    await vi.waitFor(() => {
+      expect(fetchStatus).toHaveBeenCalledTimes(2)
+    })
+    expect(isBetaPromptEligible(service.snapshot())).toBe(true)
+    await store.flush()
+  })
+
+  it('retries failed startup or threshold revalidation fetches and re-checks untracked beta releases (#6838)', async () => {
+    const { store } = await makeTempStore()
+    store.update({ versionActiveMinutes: { version: '0.1.83', minutes: 9 } })
+    let now = 1_000_000
+    let betaChannel = true
+    let mode: 'fail' | 'untracked' | 'open' = 'fail'
+    const fetchStatus = vi.fn(async () => {
+      if (mode === 'fail') throw new AccountNetworkError('temporary network failure')
+      if (mode === 'untracked') {
+        return makeStatus({ version: '0.1.83', isActiveBeta: false, gateStatus: null })
+      }
+      return makeStatus({ version: '0.1.83', isActiveBeta: true, gateStatus: 'testing' })
+    })
+
+    const service = new BetaVerificationService({
+      appState: store,
+      currentVersion: () => '0.1.83',
+      isSignedIn: () => true,
+      isCloudEnabled: () => true,
+      isBetaChannel: () => betaChannel,
+      fetchStatus,
+      submitVote: async () => makeStatus({ version: '0.1.83' }),
+      now: () => now,
+      cacheTtlMs: 600_000,
+      retryDelayMs: 120_000,
+    })
+
+    // Initial fetch fails with transient network error.
+    const failed = await service.getStatus(true)
+    expect(failed.status).toBeNull()
+    expect(failed.error).toContain('temporary network failure')
+
+    // After retryDelayMs, recordActiveMinute automatically retries and caches untracked status.
+    mode = 'untracked'
+    now += 120_000
+    service.recordActiveMinute()
+    await vi.waitFor(() => {
+      expect(fetchStatus).toHaveBeenCalledTimes(2)
+    })
+    expect(service.snapshot().status?.gateStatus).toBeNull()
+
+    // After cacheTtlMs on the beta channel, untracked version is re-checked and discovers active beta.
+    mode = 'open'
+    now += 600_000
+    service.recordActiveMinute()
+    await vi.waitFor(() => {
+      expect(fetchStatus).toHaveBeenCalledTimes(3)
+    })
+    expect(isBetaPromptEligible(service.snapshot())).toBe(true)
+
+    // When channel is switched to beta with no open status cached, onChannelChanged refreshes.
+    betaChannel = true
+    service.onAccountOrCloudChanged()
+    await vi.waitFor(() => {
+      expect(fetchStatus).toHaveBeenCalledTimes(4)
+    })
     await store.flush()
   })
 })

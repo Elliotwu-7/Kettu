@@ -45,6 +45,7 @@ import {
   type BotWorkspaceFileContent,
   type BotWorkspaceList,
 } from '@shared/bots'
+import { sortBotsByPriority } from '@shared/bot-sidebar-dedupe'
 import type { BotDeliveryAction } from '@shared/bot-delivery'
 import {
   botEmptyPromptStashScopeKey,
@@ -340,7 +341,7 @@ interface BotsStore {
   /** Reads the Bots of the host named, null being this computer. */
   load(hostId?: string | null): Promise<void>
   /** Reads the computers a Bot can work on, as the home host named sees them. */
-  refreshTargets(home?: string | null): Promise<BotHostTarget[]>
+  refreshTargets(home?: string | null, options?: { force?: boolean }): Promise<BotHostTarget[]>
   /** Updates cached target display names in place when the matching home host's names change. */
   syncTargetNames(home: string | null, names: ReadonlyMap<string | null, string>): void
   checkFolder(
@@ -863,11 +864,6 @@ export function normalizeBotView(raw: BotView): BotView {
 }
 
 let targetsSeq = 0
-const TARGETS_FRESH_MS = 25_000
-let targetsFetchedHome: string | null | undefined = undefined
-let targetsFetchedAt = 0
-let targetsInFlight: { seq: number; home: string | null; promise: Promise<BotHostTarget[]> } | null =
-  null
 
 export const useBotsStore = create<BotsStore>()((set, get) => ({
   byId: {},
@@ -990,44 +986,26 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     else set((state) => ({ remoteChannels: { ...state.remoteChannels, [hostId]: nextChannels } }))
   },
 
-  async refreshTargets(home = null) {
-    const state = get()
-    if (
-      targetsFetchedHome === home &&
-      state.targetsHome === home &&
-      state.targets.length > 0 &&
-      Date.now() - targetsFetchedAt < TARGETS_FRESH_MS
-    ) {
-      return state.targets
-    }
-    if (targetsInFlight && targetsInFlight.home === home) {
-      return targetsInFlight.promise
-    }
+  async refreshTargets(home = null, options) {
     const seq = ++targetsSeq
-    const promise = (async (): Promise<BotHostTarget[]> => {
-      try {
-        const res = await hostAt(home, 'bots.listTargets', undefined)
-        // Lazy-load `./hosts` so importing `stores/bots` in Node unit tests does not pull in
-        // `@renderer/lib/platform` (which reads `window.kettu.platform` at module load).
-        const { resolveHostLabel } = await import('./hosts')
-        const targets = res.targets.map((target) => ({
-          ...target,
-          name: resolveHostLabel(target.hostId, target.name, { homeHostId: home }),
-        }))
-        if (seq === targetsSeq) {
-          targetsFetchedHome = home
-          targetsFetchedAt = Date.now()
-          set({ targets, targetsHome: home })
-        }
-        return targets
-      } catch {
-        return get().targets
-      } finally {
-        if (targetsInFlight?.seq === seq) targetsInFlight = null
-      }
-    })()
-    targetsInFlight = { seq, home, promise }
-    return promise
+    try {
+      const res = await hostAt(
+        home,
+        'bots.listTargets',
+        options?.force ? { force: true } : undefined,
+      )
+      // Lazy-load `./hosts` so importing `stores/bots` in Node unit tests does not pull in
+      // `@renderer/lib/platform` (which reads `window.kettu.platform` at module load).
+      const { resolveHostLabel } = await import('./hosts')
+      const targets = res.targets.map((target) => ({
+        ...target,
+        name: resolveHostLabel(target.hostId, target.name, { homeHostId: home }),
+      }))
+      if (seq === targetsSeq) set({ targets, targetsHome: home })
+      return targets
+    } catch {
+      return get().targets
+    }
   },
 
   syncTargetNames(home, names) {
@@ -1635,6 +1613,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
 
   async uploadAvatar(botId, mimeType, dataBase64, crop) {
     const home = get().homes[botId] ?? botHost(botId)
+    if (home !== null && !hasBotOnHost(botId, home)) learnBotHost(botId, home)
     const bot = scopeBotView(
       home,
       await hostAt(home, 'bots.uploadAvatar', { botId, mimeType, dataBase64, crop }),
@@ -1850,14 +1829,9 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
   },
 }))
 
-/** Returns Bots sorted by priority: needs_you > running > idle > paused, then name. */
+/** Returns Bots sorted by priority: needs_you > running > idle > paused, then recency. */
 export function sortedBots(byId: Record<string, BotView>): BotView[] {
-  const rank = { needs_you: 0, running: 1, idle: 2, paused: 3 } as const
-  return Object.values(byId).sort((a, b) => {
-    const r = rank[a.status] - rank[b.status]
-    if (r !== 0) return r
-    return (b.lastActivityAt ?? b.createdAt) - (a.lastActivityAt ?? a.createdAt)
-  })
+  return sortBotsByPriority(Object.values(byId))
 }
 
 /**
@@ -1990,7 +1964,8 @@ export function botsHostClosed(hostId: string): void {
   useBotsStore.setState((state) => {
     const gone = new Set(Object.keys(state.homes).filter((id) => state.homes[id] === hostId))
     const hasChannels = hostId in state.remoteChannels
-    if (gone.size === 0 && !hasChannels) return state
+    const hasSynced = hostId in state.syncedAt
+    if (gone.size === 0 && !hasChannels && !hasSynced) return state
     const byId = { ...state.byId }
     const homes = { ...state.homes }
     const pendingMain = { ...state.pendingMain }
@@ -2013,6 +1988,8 @@ export function botsHostClosed(hostId: string): void {
     )
     const remoteChannels = hasChannels ? { ...state.remoteChannels } : state.remoteChannels
     if (hasChannels) delete remoteChannels[hostId]
+    const syncedAt = hasSynced ? { ...state.syncedAt } : state.syncedAt
+    if (hasSynced) delete syncedAt[hostId]
     return {
       byId,
       homes,
@@ -2020,6 +1997,7 @@ export function botsHostClosed(hostId: string): void {
       memoryProposals,
       requestsById,
       ...(hasChannels ? { remoteChannels } : {}),
+      ...(hasSynced ? { syncedAt } : {}),
       ...(emptyStartChanged ? { emptyStart } : {}),
     }
   })

@@ -258,6 +258,7 @@ import {
 import { FORM_FIELDS, FORM_KEY_CHARS } from './elicitation'
 import { invalidParams } from './errors'
 import { t } from './i18n'
+import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
 import { bundleToken } from './marketplace/bundles'
 import { TASK_ID } from './workflow/model'
 import { isCompletablePath } from './path-completion'
@@ -1213,6 +1214,9 @@ function workflowSave(value: unknown): HostParams<'workflows.save'> {
 
 function workflowPlan(value: unknown, platform: Platform): HostParams<'workflows.plan'> {
   const o = fields(value)
+  const rawPlanId = optionalString(o, 'planId', 128)
+  const planId = rawPlanId?.trim()
+  if (rawPlanId !== undefined && !planId) throw invalidParams('planId must not be empty')
   const prompt = string(o, 'prompt', TASK_TEXT_CHARS).trim()
   if (!prompt) throw invalidParams('prompt must not be empty')
   const currentYaml = optionalString(o, 'currentYaml', WORKFLOW_FILE_BYTES)
@@ -1240,6 +1244,7 @@ function workflowPlan(value: unknown, platform: Platform): HostParams<'workflows
     }
   }
   return {
+    ...(planId === undefined ? {} : { planId }),
     prompt,
     ...(currentYaml === undefined ? {} : { currentYaml }),
     ...(history === undefined ? {} : { history }),
@@ -1585,6 +1590,7 @@ function routineDraft(value: unknown, platform: Platform): RoutineDraft {
     }
   }
   const allowSubsessions = optionalFlag(o, 'allowSubsessions')
+  const inheritBotAgent = optionalFlag(o, 'inheritBotAgent')
   const readRoots = o.readRoots === undefined ? undefined : routineReadRoots(o.readRoots, platform)
   return {
     name,
@@ -1597,6 +1603,7 @@ function routineDraft(value: unknown, platform: Platform): RoutineDraft {
       : {
           botId: o.botId === null || o.botId === '' ? null : string(o, 'botId', ID_CHARS),
         }),
+    ...(inheritBotAgent === undefined ? {} : { inheritBotAgent }),
     options: routineOptions(o.options),
     trigger: routineTrigger(o.trigger),
     scope: routineScope(o.scope),
@@ -1621,6 +1628,7 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
     'projectPath',
     'readRoots',
     'botId',
+    'inheritBotAgent',
     'options',
     'trigger',
     'scope',
@@ -1651,6 +1659,9 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
   if (o.readRoots !== undefined) changes.readRoots = routineReadRoots(o.readRoots, platform)
   if (o.botId !== undefined) {
     changes.botId = o.botId === null || o.botId === '' ? null : string(o, 'botId', ID_CHARS)
+  }
+  if (o.inheritBotAgent !== undefined) {
+    changes.inheritBotAgent = flag(o, 'inheritBotAgent')
   }
   if (o.options !== undefined) changes.options = routineOptions(o.options)
   if (o.trigger !== undefined) changes.trigger = routineTrigger(o.trigger)
@@ -1691,9 +1702,9 @@ function webhookId(o: Fields): string {
 }
 
 /** Highest grant level an external entry (webhook or channel) may reach. */
-function externalMaxLevel(value: unknown): Exclude<BotGrantLevel, 'full'> {
-  if (value !== 'read' && value !== 'write' && value !== 'commands') {
-    throw invalidParams('maxLevel must be read, write or commands')
+function externalMaxLevel(value: unknown): BotGrantLevel {
+  if (!isBotGrantLevel(value)) {
+    throw invalidParams('maxLevel must be read, write, commands or full')
   }
   return value
 }
@@ -3739,6 +3750,66 @@ export function createValidators(platform: Platform): Validators {
         ...(draftId !== undefined ? { draftId } : {}),
       }
     },
+    'market.inspectGithub': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS)
+      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
+      return { url }
+    },
+    'market.inspectLocal': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
+    'market.installGithubTheme': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS)
+      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
+      if (o.use !== undefined && typeof o.use !== 'boolean') {
+        throw invalidParams('use must be a boolean')
+      }
+      return { url, ...(o.use !== undefined ? { use: o.use } : {}) }
+    },
+    'market.installLocalTheme': (params) => {
+      const o = fields(params)
+      if (o.use !== undefined && typeof o.use !== 'boolean') {
+        throw invalidParams('use must be a boolean')
+      }
+      return {
+        path: absolutePath(o, 'path', platform),
+        ...(o.use !== undefined ? { use: o.use } : {}),
+      }
+    },
+    'market.localThemes': none,
+    'market.checkGithubPublish': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS)
+      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
+      let subpath: string | undefined
+      if (o.subpath !== undefined) {
+        if (typeof o.subpath !== 'string' || o.subpath.length > 512) {
+          throw invalidParams('subpath must be a string of at most 512 characters')
+        }
+        if (
+          o.subpath.includes('\0') ||
+          o.subpath.includes('\\') ||
+          o.subpath.startsWith('/') ||
+          o.subpath.split('/').some((part) => part === '..')
+        ) {
+          throw invalidParams('subpath contains an unsafe path segment')
+        }
+        subpath = o.subpath
+      }
+      return { url, ...(subpath !== undefined ? { subpath } : {}) }
+    },
+    'market.checkZipPublish': (params) => {
+      const o = fields(params)
+      const fileName = string(o, 'fileName', 256)
+      if (fileName.includes('\0') || fileName.includes('/') || fileName.includes('\\')) {
+        throw invalidParams('fileName must be a plain file name')
+      }
+      const dataBase64 = string(o, 'dataBase64', sentBytes(THEME_PACKAGE_MAX_BYTES))
+      return { fileName, dataBase64 }
+    },
+    'market.discardPublishStaging': (params) => ({
+      path: absolutePath(fields(params), 'path', platform),
+    }),
     'market.convertFolder': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
     'market.convertListing': (params) => ({ id: listingId(fields(params)) }),
     'market.publishFolder': (params) => {
@@ -4202,6 +4273,7 @@ export function createValidators(platform: Platform): Validators {
           ...(o.bot.botName !== undefined ? { botName: o.bot.botName } : {}),
           ...(o.bot.botHandle !== undefined ? { botHandle: o.bot.botHandle } : {}),
           ...(o.bot.sourceKind !== undefined ? { sourceKind: o.bot.sourceKind } : {}),
+          ...(o.bot.visibility !== undefined ? { visibility: o.bot.visibility } : {}),
         }
       }
       let from: FromSession | undefined
@@ -4289,6 +4361,23 @@ export function createValidators(platform: Platform): Validators {
         sessionId: sessionId(o),
         before: position(o, 'before'),
         ...(o.from === undefined ? {} : { from: position(o, 'from') }),
+      }
+    },
+    'sessions.pageWindow': (params) => {
+      const o = fields(params)
+      const before = position(o, 'before')
+      const from = o.from === undefined ? undefined : position(o, 'from')
+      const entryId = o.entryId === undefined ? undefined : string(o, 'entryId', ACP_ID_CHARS)
+      if (from === undefined && entryId === undefined) {
+        throw invalidParams('from or entryId is required')
+      }
+      const alignTurn = optionalFlag(o, 'alignTurn')
+      return {
+        sessionId: sessionId(o),
+        before,
+        ...(from === undefined ? {} : { from }),
+        ...(entryId === undefined ? {} : { entryId }),
+        ...(alignTurn === undefined ? {} : { alignTurn }),
       }
     },
     'sessions.entry': (params) => {
@@ -5356,7 +5445,12 @@ export function createValidators(platform: Platform): Validators {
       if (params === undefined || params === null) return undefined
       const o = fields(params)
       const botId = optionalString(o, 'botId', ID_CHARS)
-      return botId === undefined ? undefined : { botId }
+      const force = optionalFlag(o, 'force')
+      if (botId === undefined && force === undefined) return undefined
+      return {
+        ...(botId !== undefined ? { botId } : {}),
+        ...(force !== undefined ? { force } : {}),
+      }
     },
     'bots.checkFolder': (params) => {
       const o = fields(params)
@@ -5667,6 +5761,13 @@ export function createValidators(platform: Platform): Validators {
       return { kind }
     },
     'plugins.templates': none,
+    'plugins.logs': installedPlugin,
+    'plugins.clearLogs': installedPlugin,
+    'plugins.pendingProjectAdds': none,
+    'plugins.answerProjectAdd': (params) => {
+      const o = fields(params)
+      return { requestId: string(o, 'requestId', ID_CHARS), allow: flag(o, 'allow') }
+    },
     'commands.list': none,
     'roles.list': none,
     'roles.listEditable': none,
@@ -5677,6 +5778,11 @@ export function createValidators(platform: Platform): Validators {
     'workflows.add': workflowAddSource,
     'workflows.save': workflowSave,
     'workflows.plan': (params) => workflowPlan(params, platform),
+    'workflows.cancelPlan': (params) => {
+      const planId = string(fields(params), 'planId', 128).trim()
+      if (!planId) throw invalidParams('planId must not be empty')
+      return { planId }
+    },
     'workflows.update': (params) => ({ workflowId: workflowId(fields(params)) }),
     'workflows.approve': (params) => {
       const o = fields(params)
@@ -6395,6 +6501,13 @@ export function createValidators(platform: Platform): Validators {
         path: relativePath(o, 'path', platform),
       }
     },
+    'files.stat': (params) => {
+      const o = fields(params)
+      return {
+        projectPath: absolutePath(o, 'projectPath', platform),
+        path: relativePath(o, 'path', platform),
+      }
+    },
     'files.read': (params) => {
       const o = fields(params)
       const asText = optionalFlag(o, 'asText')
@@ -7079,8 +7192,21 @@ export function createValidators(platform: Platform): Validators {
         }
         registerProject = o.registerProject
       }
+      let unregisterProject: boolean | undefined
+      if (o.unregisterProject !== undefined) {
+        if (typeof o.unregisterProject !== 'boolean') {
+          throw invalidParams('unregisterProject must be a boolean')
+        }
+        unregisterProject = o.unregisterProject
+      }
+      if (registerProject === true && unregisterProject === true) {
+        throw invalidParams('registerProject and unregisterProject cannot both be true')
+      }
       if (registerProject === true && decision !== 'allow_permanent') {
         throw invalidParams('registerProject requires decision allow_permanent')
+      }
+      if (unregisterProject === true && decision !== 'allow_permanent') {
+        throw invalidParams('unregisterProject requires decision allow_permanent')
       }
       if (
         decision !== 'decline' &&
@@ -7099,6 +7225,7 @@ export function createValidators(platform: Platform): Validators {
         ...(o.level === undefined ? {} : { level: grantLevel(o.level) }),
         ...(selectedHostIds === undefined ? {} : { selectedHostIds }),
         ...(registerProject === undefined ? {} : { registerProject }),
+        ...(unregisterProject === undefined ? {} : { unregisterProject }),
       }
     },
     'sessions.undoMemory': (params) => {
@@ -7257,6 +7384,7 @@ export function createValidators(platform: Platform): Validators {
       return { project: absolutePath(o, 'project', platform), id: memoryId(o) }
     },
     'memory.setEnabled': (params) => ({ enabled: flag(fields(params), 'enabled') }),
+    'memory.setBotEnabled': (params) => ({ enabled: flag(fields(params), 'enabled') }),
     'memory.setProviders': (params) => memoryProviders(params),
     'memory.backendStatus': (params) => ({ backendId: memoryBackendId(fields(params)) }),
     'memory.importScan': none,

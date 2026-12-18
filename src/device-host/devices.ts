@@ -58,8 +58,18 @@ import { FrameFanout } from './stream'
 /** A device nobody watches keeps capturing this long, for a pane that comes straight back. */
 const IDLE_CAPTURE_MS = 30_000
 const LIST_EVERY_MS = 5_000
+const PROVIDER_BACKOFF_INITIAL_MS = 10_000
+const PROVIDER_BACKOFF_MAX_MS = 5 * 60_000
 const RUNNER_PROBE_RETRY_MS = 8_000
 const RUNNER_PROBE_UNKNOWN_RETRY_MS = 15_000
+
+type DiscoveryProvider = 'simulators' | 'physicalIos' | 'android' | 'harmony'
+
+interface ProviderBackoffState {
+  failures: number
+  nextAttemptAt: number
+  lastError: string | null
+}
 
 /** Why a command failed, without the `Error: ` an error object's string starts with. */
 function reasonOf(error: unknown): string {
@@ -109,6 +119,7 @@ export interface DeviceManagerDeps {
   endAgentSessions?: (sessionIds: string[]) => Promise<void>
   /** Closes remaining agent-device sessions and stops the background daemon on dispose. */
   disposeAgent?: () => Promise<void>
+  now?: () => number
   log(message: string): void
 }
 
@@ -120,6 +131,7 @@ interface DeviceTurn {
 
 export class DeviceManager {
   private tools: Tools | null = null
+  private toolsLoading: Promise<Tools> | null = null
   private found = new Map<DeviceId, FoundDevice>()
   private readonly leases = new Map<DeviceId, string>()
   /** Monotonic per-device lease/lifecycle generation to invalidate stale close/shutdown paths. */
@@ -151,6 +163,13 @@ export class DeviceManager {
   private poll: ReturnType<typeof setInterval> | null = null
   private lastList = ''
   private saving: Promise<void> = Promise.resolve()
+  /** Per-provider failure backoff and error-log deduplication state for discovery polling. */
+  private readonly providerStates: Record<DiscoveryProvider, ProviderBackoffState> = {
+    simulators: { failures: 0, nextAttemptAt: 0, lastError: null },
+    physicalIos: { failures: 0, nextAttemptAt: 0, lastError: null },
+    android: { failures: 0, nextAttemptAt: 0, lastError: null },
+    harmony: { failures: 0, nextAttemptAt: 0, lastError: null },
+  }
   /** Apple development team ID found for signing physical iOS runners; null when missing. */
   private iosSigningTeam: string | null = null
   /** Per-device physical iOS runner verification state. */
@@ -241,24 +260,32 @@ export class DeviceManager {
 
   /** Lists again, at most once at a time, and tells every client when anything changed. */
   list(): Promise<DeviceInfo[]> {
-    if (!this.listing) {
-      this.listing = this.restored
-        .then(() => this.refresh())
-        .finally(() => {
-          this.listing = null
-        })
-    }
-    return this.listing
+    return this.runList(false)
   }
 
   /** Keeps listing while some client is connected, so plugged-in phones show up. */
   setPolling(on: boolean): void {
     if (on && !this.poll) {
-      this.poll = setInterval(() => void this.list().catch(() => undefined), LIST_EVERY_MS)
+      this.poll = setInterval(() => void this.runList(true).catch(() => undefined), LIST_EVERY_MS)
     } else if (!on && this.poll) {
       clearInterval(this.poll)
       this.poll = null
     }
+  }
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now()
+  }
+
+  private runList(fromPoll: boolean): Promise<DeviceInfo[]> {
+    if (!this.listing) {
+      this.listing = this.restored
+        .then(() => this.refresh(fromPoll))
+        .finally(() => {
+          this.listing = null
+        })
+    }
+    return this.listing
   }
 
   info(id: DeviceId): DeviceInfo | null {
@@ -958,24 +985,77 @@ export class DeviceManager {
     return this.loadTools()
   }
 
-  private async loadTools(): Promise<Tools> {
-    if (!this.tools) this.tools = await findTools(await this.deps.env(), this.deps.platform)
-    return this.tools
+  private loadTools(): Promise<Tools> {
+    if (this.tools) return Promise.resolve(this.tools)
+    if (!this.toolsLoading) {
+      this.toolsLoading = (async () => {
+        const tools = await findTools(await this.deps.env(), this.deps.platform)
+        this.tools = tools
+        return tools
+      })().finally(() => {
+        this.toolsLoading = null
+      })
+    }
+    return this.toolsLoading
   }
 
-  private async refresh(): Promise<DeviceInfo[]> {
+  private async pollProvider(
+    provider: DiscoveryProvider,
+    what: string,
+    fromPoll: boolean,
+    discover: () => Promise<FoundDevice[]>,
+  ): Promise<FoundDevice[]> {
+    const state = this.providerStates[provider]
+    if (fromPoll && state.failures > 0 && this.now() < state.nextAttemptAt) {
+      return []
+    }
+    try {
+      const devices = await discover()
+      if (state.failures > 0) {
+        const count = state.failures
+        state.failures = 0
+        state.nextAttemptAt = 0
+        state.lastError = null
+        this.deps.log(`Listed ${what} again after ${count} ${count === 1 ? 'failure' : 'failures'}`)
+      }
+      return devices
+    } catch (error) {
+      state.failures += 1
+      const delay = Math.min(
+        PROVIDER_BACKOFF_MAX_MS,
+        PROVIDER_BACKOFF_INITIAL_MS * 2 ** (state.failures - 1),
+      )
+      state.nextAttemptAt = this.now() + delay
+      const detail = String(error)
+      if (state.lastError !== detail) {
+        state.lastError = detail
+        this.deps.log(`Cannot list ${what}: ${detail}`)
+      }
+      return []
+    }
+  }
+
+  private async refresh(fromPoll: boolean): Promise<DeviceInfo[]> {
     const tools = await this.loadTools()
     const env = await this.deps.env()
-    const warn = (what: string) => (error: unknown) => {
-      this.deps.log(`Cannot list ${what}: ${String(error)}`)
-      return [] as FoundDevice[]
-    }
     const lists = await Promise.all([
-      tools.xcrun ? listSimulators(tools.xcrun, env).catch(warn('simulators')) : [],
-      tools.xcrun ? listPhysicalIos(tools.xcrun, env).catch(warn('iOS devices')) : [],
-      tools.adb || tools.emulator ? listAndroid(tools, env).catch(warn('Android devices')) : [],
+      tools.xcrun
+        ? this.pollProvider('simulators', 'simulators', fromPoll, () =>
+            listSimulators(tools.xcrun!, env),
+          )
+        : [],
+      tools.xcrun
+        ? this.pollProvider('physicalIos', 'iOS devices', fromPoll, () =>
+            listPhysicalIos(tools.xcrun!, env),
+          )
+        : [],
+      tools.adb || tools.emulator
+        ? this.pollProvider('android', 'Android devices', fromPoll, () => listAndroid(tools, env))
+        : [],
       tools.hdc || tools.harmonyEmulator
-        ? listHarmony(tools, env, this.harmonyPorts).catch(warn('HarmonyOS devices'))
+        ? this.pollProvider('harmony', 'HarmonyOS devices', fromPoll, () =>
+            listHarmony(tools, env, this.harmonyPorts),
+          )
         : [],
     ])
     const physicalIos = lists[1]
@@ -1269,8 +1349,21 @@ export class DeviceManager {
           if (this.live.get(id) === live) this.live.delete(id)
         },
       })
-      .catch((error: unknown) => {
+      .catch(async (error: unknown) => {
         if (this.live.get(id) === live) this.live.delete(id)
+        if (live.idle) {
+          clearTimeout(live.idle)
+          live.idle = null
+        }
+        if (live.wanted) {
+          clearTimeout(live.wanted)
+          live.wanted = null
+        }
+        await driver
+          .stop()
+          .catch((stopError: unknown) =>
+            this.deps.log(`Cannot stop a failed stream: ${String(stopError)}`),
+          )
         const message = error instanceof Error ? error.message : String(error)
         for (const port of this.portsOf(id)) {
           this.deps.emit(port, {

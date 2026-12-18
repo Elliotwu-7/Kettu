@@ -4,9 +4,12 @@ import type { Platform } from '@shared/platform'
 import {
   classifyReplyProjectRef,
   insideProjectRoot,
+  lookupReplyPathCheck,
   parseReplyFileRef,
   safeDecodePercent,
+  shouldVerifyReplyLink,
   type ParsedReplyFileRef,
+  type ReplyPathCheck,
   type ReplyProjectIndex,
 } from '@shared/reply-file-link'
 import { hostOfPath } from '@renderer/lib/host-paths'
@@ -14,11 +17,13 @@ import { SessionIdContext } from '@renderer/features/session/media/grants'
 import {
   agentFolderKey,
   ensureAgentFolder,
+  ensureFiles,
   ensureLinkChecked,
   useFilesStore,
   type FolderRead,
   type ProjectFiles,
 } from '@renderer/stores/files'
+import { hostPlatformById, useHostPlatformsStore } from '@renderer/stores/host-platforms'
 import { useSessionsStore } from '@renderer/stores/sessions'
 
 /** The project of the thread being shown, for telling which references in it name its files. */
@@ -53,9 +58,14 @@ const ROOTED_DRIVE = /^\/[a-z]:[\\/]/i
 const ABSOLUTE = /^(?:\/|[a-z]:[\\/])/i
 const TILDE_HOME = /^~[\\/]/
 
+function localHostPlatform(): Platform | undefined {
+  return typeof window === 'undefined' ? undefined : window.kettu?.hostPlatform?.()
+}
+
 function platformForRoot(root: string): Platform | undefined {
-  if (hostOfPath(root) !== null || typeof window === 'undefined') return undefined
-  return window.kettu?.hostPlatform?.()
+  const hostId = hostOfPath(root)
+  if (hostId !== null) return hostPlatformById(useHostPlatformsStore.getState(), hostId)
+  return localHostPlatform()
 }
 
 /** The path a `file:` URI names on this computer; null for another host's or a malformed one. */
@@ -73,8 +83,13 @@ function fileUriPath(uri: string): string | null {
  * anything else, such as a URL. `link`: the text is a link's target, which may hold spaces,
  * query strings, or sheet/section fragments; other text with whitespace is no path.
  */
-export function parseFileRef(text: string, projectPath: string, link = false): ParsedRef | null {
-  return parseReplyFileRef(text, projectPath, link, platformForRoot(projectPath))
+export function parseFileRef(
+  text: string,
+  projectPath: string,
+  link = false,
+  platform?: Platform,
+): ParsedRef | null {
+  return parseReplyFileRef(text, projectPath, link, platform ?? platformForRoot(projectPath))
 }
 
 /** A project file the Files pane shows rendered, whose Markdown images load from the project. */
@@ -140,6 +155,8 @@ export function classifyProjectRef(
     | undefined,
   folderReads: Readonly<Record<string, FolderRead>> | undefined,
   link: boolean,
+  platform?: Platform,
+  pathChecks?: Readonly<Record<string, ReplyPathCheck>>,
 ): 'file' | 'folder' | null {
   return (
     classifyReplyProjectRef(
@@ -147,6 +164,9 @@ export function classifyProjectRef(
       files,
       folderReads,
       link,
+      true,
+      platform,
+      pathChecks,
     )?.kind ?? null
   )
 }
@@ -154,6 +174,7 @@ export function classifyProjectRef(
 interface ParsedCandidate {
   root: string
   ref: ParsedRef
+  platform: Platform | undefined
 }
 
 /**
@@ -168,6 +189,8 @@ export function useFileRef(
 ): (FileRef & { projectPath: string }) | null {
   const projectPath = useContext(ProjectPathContext)
   const workspaceFolders = useContext(WorkspaceFoldersContext)
+  const primaryHostId = projectPath ? hostOfPath(projectPath) : null
+  const primaryRemotePlatform = useHostPlatformsStore((s) => hostPlatformById(s, primaryHostId))
 
   const roots =
     workspaceFolders && workspaceFolders.length > 0
@@ -181,8 +204,15 @@ export function useFileRef(
   const candidates: ParsedCandidate[] = []
   if (text && roots.length > 0) {
     for (const root of roots) {
-      const ref = parseFileRef(text, root, link)
-      if (ref) candidates.push({ root, ref })
+      const rootHostId = hostOfPath(root)
+      const platform =
+        rootHostId === null
+          ? localHostPlatform()
+          : rootHostId === primaryHostId
+            ? primaryRemotePlatform
+            : hostPlatformById(useHostPlatformsStore.getState(), rootHostId)
+      const ref = parseReplyFileRef(text, root, link, platform)
+      if (ref) candidates.push({ root, ref, platform })
     }
   }
 
@@ -197,25 +227,68 @@ export function useFileRef(
         s.folderReads[candidate.root],
         link,
         allowUnindexed,
+        candidate.platform,
+        s.linkChecks[candidate.root],
       )
       if (result !== null) return `${i}\0${result.kind}\0${result.path}`
     }
     return null
   })
 
-  // When a local Markdown link is not in the cached index yet (for example a file just generated
-  // during a turn while the Files pane is closed), trigger one bounded refresh so it upgrades.
-  const unresolvedKey =
-    matched === null && link
-      ? candidates.map((candidate) => `${candidate.root}\x01${candidate.ref.path}`).join('\0')
-      : ''
-  useEffect(() => {
-    if (!unresolvedKey) return
-    for (const entry of unresolvedKey.split('\0')) {
-      const sep = entry.indexOf('\x01')
-      if (sep > 0) ensureLinkChecked(entry.slice(0, sep), entry.slice(sep + 1))
+  // When an inline code candidate misses only because its project index has never loaded yet (such
+  // as in Overview or Task views outside SessionView), trigger one initial index load.
+  const unindexedInlineRoots = useFilesStore((s): string => {
+    if (matched !== null || link || candidates.length === 0) return ''
+    let out = ''
+    for (const candidate of candidates) {
+      if (!s.byProject[candidate.root]) {
+        out = out ? `${out}\0${candidate.root}` : candidate.root
+      }
     }
-  }, [unresolvedKey])
+    return out
+  })
+
+  useEffect(() => {
+    if (!unindexedInlineRoots) return
+    for (const root of unindexedInlineRoots.split('\0')) {
+      if (root) ensureFiles(root)
+    }
+  }, [unindexedInlineRoots])
+
+  // When a local Markdown link is not in the cached index yet (for example a file just generated
+  // during a turn while the Files pane is closed or before `files.list` refreshes), verify its
+  // existence on demand within project boundaries so real targets upgrade without false positives.
+  const pendingLinkChecks = useFilesStore((s): string => {
+    if (matched !== null || !link || candidates.length === 0) return ''
+    let out = ''
+    for (const candidate of candidates) {
+      if (!shouldVerifyReplyLink(candidate.ref)) continue
+      if (
+        lookupReplyPathCheck(s.linkChecks[candidate.root], candidate.ref.path, candidate.platform)
+      ) {
+        continue
+      }
+      const entry = `${candidate.root}\x01${candidate.ref.path}\x01${candidate.platform ?? ''}`
+      out = out ? `${out}\0${entry}` : entry
+    }
+    return out
+  })
+  useEffect(() => {
+    if (!pendingLinkChecks) return
+    for (const entry of pendingLinkChecks.split('\0')) {
+      const firstSep = entry.indexOf('\x01')
+      const secondSep = entry.indexOf('\x01', firstSep + 1)
+      if (firstSep <= 0 || secondSep <= firstSep + 1) continue
+      const root = entry.slice(0, firstSep)
+      const path = entry.slice(firstSep + 1, secondSep)
+      const rawPlatform = entry.slice(secondSep + 1)
+      const platform =
+        rawPlatform === 'darwin' || rawPlatform === 'win32' || rawPlatform === 'linux'
+          ? rawPlatform
+          : undefined
+      ensureLinkChecked(root, path, platform)
+    }
+  }, [pendingLinkChecks])
 
   if (!projectPath || matched === null) return null
   const firstSep = matched.indexOf('\0')
@@ -253,13 +326,13 @@ export interface AgentFileRef {
  * A reference's absolute path when it lies in `folder`, the session agent's own, else null. Only
  * an absolute path, in-folder `~/` path, or a `file:` URI names one; the host checks where it really is.
  */
-export function agentFileRef(text: string, folder: string): FileRef | null {
+export function agentFileRef(text: string, folder: string, platform?: Platform): FileRef | null {
   const value = text.trim()
   const uri = FILE_URI.test(value)
   if (!uri && !ABSOLUTE.test(value) && !TILDE_HOME.test(value)) return null
   // With `/` on every host, which Windows takes too, so the name is the part after the last one.
   const root = folder.replace(/\\/g, '/').replace(/\/+$/, '')
-  const ref = parseFileRef(uri ? value : value.replace(/\\/g, '/'), root, true)
+  const ref = parseFileRef(uri ? value : value.replace(/\\/g, '/'), root, true, platform)
   return (
     ref && {
       path: `${root}/${ref.path}`,
@@ -274,6 +347,8 @@ export function agentFileRef(text: string, folder: string): FileRef | null {
 export function useAgentFileRef(text: string | null): AgentFileRef | null {
   const projectPath = useContext(ProjectPathContext)
   const sessionId = useContext(SessionIdContext)
+  const hostId = projectPath ? hostOfPath(projectPath) : null
+  const remotePlatform = useHostPlatformsStore((s) => hostPlatformById(s, hostId))
   const agentId = useSessionsStore((s) => (sessionId ? s.byId[sessionId]?.agentId : null) ?? null)
   const trimmed = text?.trim() ?? ''
   const named =
@@ -284,6 +359,7 @@ export function useAgentFileRef(text: string | null): AgentFileRef | null {
     if (key && folder === undefined) ensureAgentFolder(sessionId!, agentId!)
   }, [key, folder, sessionId, agentId])
   if (!folder || !text || !projectPath || !sessionId || !agentId) return null
-  const ref = agentFileRef(text, folder)
+  const platform = hostId === null ? localHostPlatform() : remotePlatform
+  const ref = agentFileRef(text, folder, platform)
   return ref && { ...ref, projectPath, sessionId, agentId }
 }

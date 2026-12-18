@@ -242,7 +242,19 @@
     "ssh_list_ports": "List remote SSH ports",
     "ssh_forward_port": "Forward remote SSH port",
     "ssh_stop_forward": "Manage SSH port forwards",
-    "register_project": "Register folder as project"
+    "list_bots": "List Bots",
+    "get_bot": "Inspect Bot",
+    "create_bot": "Create Bot",
+    "update_bot": "Update Bot",
+    "delete_bot": "Delete Bot",
+    "request_bot_target_access": "Request Bot access",
+    "read_bot_work": "Read Bot work",
+    "answer_work_request": "Answer work request",
+    "escalate_work_request": "Escalate work request",
+    "handoff_to_bot": "Hand off to Bot",
+    "open_bot_chat": "Open Bot chat",
+    "register_project": "Register folder as project",
+    "unregister_project": "Unregister sidebar project"
   },
   "agyTool": {
     "invoke_subagent": "Start sub-agent",
@@ -613,7 +625,7 @@
     "remoteHint": "Open Remote Desktop to watch or take over {{host}}’s screen directly.",
     "openRemoteDesktop": "Open Remote Desktop",
     "remoteConnecting": "Connecting live view of {{host}}…",
-    "remoteRelayBlocked": "Live video cannot stream over official community relays. Connect over LAN/VPN, P2P, or your own relay to watch {{host}} live.",
+    "remoteRelayBlocked": "Live video cannot stream over the Sponsor Relay Pool. Connect over LAN/VPN, P2P, the Quality Relay Pool, or your own relay to watch {{host}} live.",
     "remoteWatchNote": "Watching {{host}} live. Click Take over to interact directly.",
     "remoteInteractiveNote": "You are controlling {{host}} directly. Click Hand back when finished.",
     "remoteDisplayLabel": "Display {{index}}"
@@ -1572,6 +1584,7 @@
       "worktreeHint": "A task works in a worktree and on a branch of its own.",
       "worktreeNote": "A task works in its own worktree, on a new branch cut from <base>{{base}}</base>. Kettu names it when you send.",
       "textOnly": "A task takes text only: remove the attachments to send it.",
+      "attachmentsDisabled": "Workflow launch takes text only and does not accept file or image attachments.",
       "stepAgents": "Choose an enabled agent to run workflow steps.",
       "previewFoot": "Auto steps pick models automatically from your prompt complexity and plan limits",
       "previewFootAuto": "Auto steps pick models automatically from your prompt complexity and plan limits",
@@ -1815,7 +1828,10 @@
   },
   "thread": {
     "label": "Thread",
+    "loadOlder": "Load earlier messages",
     "olderFailed": "Couldn't load earlier messages",
+    "loadMore": "Load more messages",
+    "gapFailed": "Couldn't load more messages",
     "tokens_one": "{{tokens}} token",
     "tokens_other": "{{tokens}} tokens",
     "phase": {
@@ -1834,7 +1850,14 @@
       "approval": "Waiting for your approval",
       "question": "Waiting for your answer",
       "waiting_background": "Waiting on background tasks",
+      "waiting_model": "Waiting for model response",
       "working": "Working"
+    },
+    "modelWait": {
+      "retrying": "Waiting for model response · retry {{attempt}}",
+      "retryingOf": "Waiting for model response · retry {{attempt}}/{{max}}",
+      "waitedPrefix": "idle ",
+      "lastError": "Last error: {{error}}"
     },
     "resume": "Resume",
     "continuePrompt": "Continue",
@@ -1902,7 +1925,8 @@
       "filterCount": "{{matched}}/{{total}}",
       "noMatch": "No messages match “{{query}}”",
       "running": "Running",
-      "loading": "Loading"
+      "loading": "Loading",
+      "jumpFailed": "Couldn't jump to message"
     },
     "jump": {
       "label": "Jump to latest",
@@ -2969,7 +2993,7 @@
     "whoComputer": "{{agent}} wants to change Kettu’s settings on this computer",
     "whoOther": "{{agent}} wants to change Kettu’s settings on {{computer}}",
     "rows": "What changes",
-    "alwaysAsks": "This widens what agents, devices or the network can do, so Full access asks too.",
+    "alwaysAsks": "This widens what agents, devices or the network can do, so non-Full-access sessions ask first.",
     "view": "View in Settings",
     "keep": "Don’t change",
     "change": "Change",
@@ -3009,6 +3033,9 @@
     "whoOther_run": "{{agent}} wants to run a routine on {{computer}} now",
     "rows": "The routine’s settings",
     "name": "Name",
+    "bot": "Bot",
+    "noBot": "None (standalone)",
+    "botWorkspace": "{{bot}}’s workspace",
     "state": "State",
     "on": "On",
     "off": "Off",
@@ -3271,7 +3298,7 @@
       "title": "{{agent}} requests SSH access",
       "subtitle_one": "{{count}} server on {{host}}",
       "subtitle_other": "{{count}} servers on {{host}}",
-      "prodNotice": "Includes production servers. Every production command will still ask for approval, even in Full Access mode.",
+      "prodNotice": "Includes production servers. Production commands require approval outside Full access mode.",
       "durationLabel": "Lease duration",
       "deny": "Deny",
       "allowReadOnly": "Allow read-only",
@@ -3369,6 +3396,8 @@
     "actionFailed": "That didn't go through"
   },
   "channelReply": {
+    "title": "Send reply to “{{place}}”",
+    "sendAs": "As {{name}}",
     "waiting": "Reply waiting for you to send · <b>{{place}}</b>",
     "took": "Took {{time}}",
     "audience": "Everyone in the group can see it · Sent as “{{name}}”",

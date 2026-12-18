@@ -48,6 +48,7 @@ import {
   terminalSettings,
   validateSettingsPatch,
   withAddedAgent,
+  withAgentBinary,
   withAgentColor,
   withoutAgent,
   withOwnRelay,
@@ -491,6 +492,25 @@ describe('upstream English title localization setting (#3630)', () => {
     const olderPart = hostSettingsPart(DEFAULT_SETTINGS)
     delete olderPart.general.localizeUpstreamTitles
     expect(withHostSettings(next, olderPart).general.localizeUpstreamTitles).toBe(true)
+  })
+
+  it('preserves stored localizeUpstreamTitles value when toggling sessionTitles off and back on (#6630)', async () => {
+    const store = await SettingsStore.load(dir)
+    await store.update({ general: { sessionTitles: true, localizeUpstreamTitles: true } })
+    await store.update({ general: { sessionTitles: false } })
+    expect(store.get().general.sessionTitles).toBe(false)
+    expect(store.get().general.localizeUpstreamTitles).toBe(true)
+
+    await store.update({ general: { sessionTitles: true } })
+    expect(store.get().general.sessionTitles).toBe(true)
+    expect(store.get().general.localizeUpstreamTitles).toBe(true)
+
+    await store.update({ general: { localizeUpstreamTitles: false } })
+    await store.update({ general: { sessionTitles: false } })
+    expect(store.get().general.localizeUpstreamTitles).toBe(false)
+
+    await store.update({ general: { sessionTitles: true } })
+    expect(store.get().general.localizeUpstreamTitles).toBe(false)
   })
 })
 
@@ -2305,6 +2325,44 @@ describe('multi-computer sidebar pin placement', () => {
 
     for (const bad of ['top', 1, null, []]) {
       expect(() => validateSettingsPatch({ appearance: { sidebarPins: bad } })).toThrow()
+    }
+  })
+})
+
+describe('sidebar project sort preference', () => {
+  it('defaults to manual and keeps a stored choice on load', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+    await save({ version: 1, appearance: { projectSort: 'activity' } })
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('activity')
+    await save({ version: 1, appearance: { projectSort: 'manual' } })
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+    for (const bad of ['recent', true, null, {}]) {
+      await save({ version: 1, appearance: { projectSort: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+    }
+  })
+
+  it('validates, merges, persists and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ appearance: { projectSort: 'activity' } })
+    expect(patch).toEqual({ appearance: { projectSort: 'activity' } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.appearance.projectSort).toBe('activity')
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.projectSort).toBe(
+      'activity',
+    )
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('activity')
+
+    store.update(validateSettingsPatch({ appearance: { projectSort: 'manual' } }))
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+
+    for (const bad of ['recent', 1, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { projectSort: bad } })).toThrow()
     }
   })
 })
@@ -5243,6 +5301,37 @@ describe('Settings › Remote Access Remote Desktop shortcut catalog & locale pa
     expect(zhHostsLocale.devices.mainRelayRestricted.length).toBeGreaterThan(0)
   })
 
+  it('uses Quality Relay Pool and Sponsor Relay Pool copy consistently in en and zh-CN (#6501)', () => {
+    expect(enSettingsLocale.remote.relay.combo.officialName).toBe('Quality Relay Pool')
+    expect(enSettingsLocale.remote.relay.combo.officialShort).toBe('Quality Pool')
+    expect(enSettingsLocale.remote.relay.combo.communityName).toBe('Sponsor Relay Pool')
+    expect(enSettingsLocale.remote.relay.combo.communityShort).toBe('Sponsor Pool')
+    expect(enSettingsLocale.hosts.via.officialRelay).toBe('Quality Relay Pool')
+    expect(enSettingsLocale.hosts.via.communityRelay).toBe('Sponsor Relay Pool')
+    expect(enSettingsLocale.hosts.page.channelOfficialPro).toBe('Quality Relay Pool')
+    expect(enSettingsLocale.hosts.page.channelCommunity).toBe('Sponsor Relay Pool')
+    expect(enSettingsLocale.remote.relay.combo.officialProNote).not.toMatch(/\bPro\b/)
+    expect(enSettingsLocale.remote.relay.combo.lockedPro).not.toMatch(/\bPro\b/)
+    expect(enSettingsLocale.remote.relay.combo.upgradePro).not.toMatch(/\bPro\b/)
+
+    expect(zhSettingsLocale.remote.relay.combo.officialName).toBe('优质中继池')
+    expect(zhSettingsLocale.remote.relay.combo.officialShort).toBe('优质池')
+    expect(zhSettingsLocale.remote.relay.combo.communityName).toBe('赞助中继池')
+    expect(zhSettingsLocale.remote.relay.combo.communityShort).toBe('赞助池')
+    expect(zhSettingsLocale.hosts.via.officialRelay).toBe('优质中继池')
+    expect(zhSettingsLocale.hosts.via.communityRelay).toBe('赞助中继池')
+    expect(zhSettingsLocale.hosts.page.channelOfficialPro).toBe('优质中继池')
+    expect(zhSettingsLocale.hosts.page.channelCommunity).toBe('赞助中继池')
+    expect(zhSettingsLocale.remote.relay.combo.officialProNote).not.toContain('Pro')
+    expect(zhSettingsLocale.remote.relay.combo.lockedPro).not.toContain('Pro')
+    expect(zhSettingsLocale.remote.relay.combo.upgradePro).not.toContain('Pro')
+
+    expect(enHostsLocale.remoteDesktop.officialRelayRestricted).toContain('Sponsor Relay Pool')
+    expect(enHostsLocale.remoteDesktop.officialRelayRestricted).toContain('Quality Relay Pool')
+    expect(zhHostsLocale.remoteDesktop.officialRelayRestricted).toContain('赞助中继池')
+    expect(zhHostsLocale.remoteDesktop.officialRelayRestricted).toContain('优质中继池')
+  })
+
   it('forwards terminal.shellPath to hostSettings and notifies agent-host on terminal changes (#5867)', async () => {
     const store = await SettingsStore.load(dir)
     expect(hostSettings(store.get(), 'en').terminalShellPath).toBeNull()
@@ -5350,6 +5439,33 @@ describe('notifications.botWork setting (#5503)', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('scopes bots settings and autoArchiveFinishedBotWork to the remote host (#6429)', () => {
+    const patch = {
+      bots: { maxConcurrent: 4, allowAgentHandoff: false },
+      general: { autoArchiveFinishedBotWork: true },
+    }
+    expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
+
+    const remote = mergeSettings(DEFAULT_SETTINGS, patch)
+    const part = hostSettingsPart(remote)
+    expect(part.bots).toEqual({ maxConcurrent: 4, allowAgentHandoff: false })
+    expect(part.general.autoArchiveFinishedBotWork).toBe(true)
+
+    const merged = withHostSettings(DEFAULT_SETTINGS, part)
+    expect(merged.bots).toEqual({ maxConcurrent: 4, allowAgentHandoff: false })
+    expect(merged.general.autoArchiveFinishedBotWork).toBe(true)
+
+    // Older hosts omitting part.bots or autoArchiveFinishedBotWork fall back to defaults instead of leaking local settings.
+    const olderPart = hostSettingsPart(DEFAULT_SETTINGS)
+    delete olderPart.bots
+    delete olderPart.general.autoArchiveFinishedBotWork
+    const fromOlder = withHostSettings(remote, olderPart)
+    expect(fromOlder.bots).toEqual(DEFAULT_SETTINGS.bots)
+    expect(fromOlder.general.autoArchiveFinishedBotWork).toBe(
+      DEFAULT_SETTINGS.general.autoArchiveFinishedBotWork,
+    )
+  })
 })
 
 describe('mergeSettings structural sharing and changedSections detection', () => {
@@ -5437,5 +5553,50 @@ describe('updates.channel setting', () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('withAgentBinary restoring uninstalled harnesses (#6538)', () => {
+  it('clears uninstalled and restores enabled when picking a custom binary after uninstall', async () => {
+    const store = await SettingsStore.load(dir)
+    store.update({
+      agents: {
+        cline: { enabled: false, uninstalled: true, autoUpdate: false },
+      },
+    })
+
+    const restored = store.setAgentBinary('cline', '/usr/local/bin/cline')
+    expect(restored.agents.cline).toEqual({
+      binaryPath: '/usr/local/bin/cline',
+      enabled: true,
+      autoUpdate: false,
+    })
+    expect(restored.agents.cline?.uninstalled).toBeUndefined()
+    await store.flush()
+
+    const reloaded = await SettingsStore.load(dir)
+    expect(reloaded.get().agents.cline).toEqual({
+      binaryPath: '/usr/local/bin/cline',
+      enabled: true,
+      autoUpdate: false,
+    })
+  })
+
+  it('does not force-enable a harness that was explicitly disabled without being uninstalled', () => {
+    const disabled = mergeSettings(DEFAULT_SETTINGS, {
+      agents: { cline: { enabled: false } },
+    })
+
+    const next = withAgentBinary(disabled, 'cline', '/usr/local/bin/cline')
+    expect(next.agents.cline).toEqual({
+      enabled: false,
+      binaryPath: '/usr/local/bin/cline',
+    })
+
+    // Fresh harness entry without uninstalled flag also preserves undefined enabled.
+    const fresh = withAgentBinary(DEFAULT_SETTINGS, 'cline', '/usr/local/bin/cline')
+    expect(fresh.agents.cline).toEqual({
+      binaryPath: '/usr/local/bin/cline',
+    })
   })
 })

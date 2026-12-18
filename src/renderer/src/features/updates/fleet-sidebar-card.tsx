@@ -15,6 +15,7 @@ import {
 import { Progress as ProgressPrimitive } from '@base-ui/react/progress'
 import { Cancel01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { deriveBrowserExtensionUpdateOffer } from '@shared/browser-extension-updates'
 import {
   deriveFleetPopoverSections,
   shouldMountFleetSidebarSurface,
@@ -57,7 +58,15 @@ import {
   useFleetUpdatesStore,
   type FleetSidebarState,
 } from '@renderer/stores/fleet-updates'
-import { openReleaseNotes, useUpdatesStore } from '@renderer/stores/updates'
+import {
+  dismissBrowserExtensionUpdate,
+  openBrowserExtensionUpdateDialog,
+} from '@renderer/stores/browser-extension-updates'
+import {
+  openReleaseNotes,
+  registerUpdateListSurface,
+  useUpdatesStore,
+} from '@renderer/stores/updates'
 import { deriveFleetViewModel, type FleetTaskItem, type FleetViewModel } from './fleet-view-model'
 import {
   retryFleetHarnessUpdate,
@@ -66,7 +75,7 @@ import {
 } from './harness-updates'
 import { CARD_BUTTON } from './update-actions'
 import { BetaMiniPill } from './beta-verification-well'
-import { UpdateMark } from './update-parts'
+import { BrowserExtensionMark, UpdateMark } from './update-parts'
 
 const BESIDE_SIDEBAR = 18
 const DONE_AUTO_HIDE_MS = 3500
@@ -85,18 +94,24 @@ export function FleetSidebarCard({ fleet }: { fleet: FleetSidebarState }) {
   const { t } = useTranslation('updates')
   const [open, setOpen] = useState(false)
   const cardRef = useRef<HTMLDivElement>(null)
-  const listAsked = useUpdatesStore((s) => s.listAsked)
-  const asked = useRef(listAsked)
   const hadTasksRef = useRef(false)
   const now = useClock((at) => Math.floor(at / MINUTE)) * MINUTE
 
-  useEffect(() => {
-    if (listAsked === asked.current) return
-    asked.current = listAsked
-    setOpen(true)
-  }, [listAsked])
-
   const view = deriveFleetViewModel(fleet, { now, t })
+
+  const shouldMount = shouldMountFleetSidebarSurface({
+    shouldShowSidebar: fleet.combined.shouldShowSidebar,
+    viewState: view.state,
+    taskCount: view.tasks.length,
+    programCount: view.programs.length,
+    totalUpdated: fleet.combined.totalUpdated,
+    dismissed: false,
+  })
+
+  useEffect(() => {
+    if (!shouldMount) return
+    return registerUpdateListSurface(() => setOpen(true))
+  }, [shouldMount])
 
   // Once all pending attention tasks clear out, close the popover and settle the batch so the
   // ProtectedSurface wrapper unmounts cleanly instead of lingering with reserved footer height.
@@ -119,15 +134,6 @@ export function FleetSidebarCard({ fleet }: { fleet: FleetSidebarState }) {
     return () => clearTimeout(timer)
   }, [view.state, open])
 
-  const shouldMount = shouldMountFleetSidebarSurface({
-    shouldShowSidebar: fleet.combined.shouldShowSidebar,
-    viewState: view.state,
-    taskCount: view.tasks.length,
-    programCount: view.programs.length,
-    totalUpdated: fleet.combined.totalUpdated,
-    dismissed: false,
-  })
-
   if (!shouldMount) return null
 
   const dismissCard = (resetOnly = false): void => {
@@ -135,6 +141,11 @@ export function FleetSidebarCard({ fleet }: { fleet: FleetSidebarState }) {
     if (resetOnly) {
       resetFleetCompleted()
       return
+    }
+    const extOffer = deriveBrowserExtensionUpdateOffer(fleet.browserExtension)
+    const dismissedExtensionVersion = extOffer && !extOffer.skipped ? extOffer.version : null
+    if (dismissedExtensionVersion) {
+      void dismissBrowserExtensionUpdate(dismissedExtensionVersion)
     }
     const snapshot = dismissFleetTasks(fleet.combined.activeDismissIds, {
       dismissKey: fleet.combined.dismissKey,
@@ -147,7 +158,12 @@ export function FleetSidebarCard({ fleet }: { fleet: FleetSidebarState }) {
       },
       {
         label: t('review.undo'),
-        onClick: () => restoreFleetDismissed(snapshot),
+        onClick: () => {
+          restoreFleetDismissed(snapshot)
+          if (dismissedExtensionVersion) {
+            void dismissBrowserExtensionUpdate(null)
+          }
+        },
       },
       { id: 'fleet-update-dismissed', duration: DISMISS_TOAST_MS },
     )
@@ -628,19 +644,55 @@ function FleetReviewPopover({
           )}
         >
           {sections.programs.map((program) => (
-            <li key={program.id} className="flex items-center gap-2.5 px-3 py-2.25 text-control">
-              <UpdateMark agentId={program.agentId} size={18} />
+            <li
+              key={program.id}
+              className="group/row flex items-center gap-2.5 px-3 py-2.25 text-control"
+            >
+              {program.id === 'browser-extension' ? (
+                <BrowserExtensionMark size={18} />
+              ) : (
+                <UpdateMark agentId={program.agentId} size={18} />
+              )}
               <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
                 <span className="truncate font-medium text-primary">{program.name}</span>
-                {program.version && (
+                {(program.versionsText ?? program.version) && (
                   <span className="shrink-0 font-mono text-caption text-tertiary tabular">
-                    {program.version}
+                    {program.versionsText ?? program.version}
                   </span>
                 )}
               </div>
-              <span className="max-w-36 shrink-0 truncate text-small text-tertiary">
-                {program.hosts.join(t('fleet.hostSeparator'))}
-              </span>
+              {program.id === 'browser-extension' ? (
+                <div className="flex shrink-0 items-center gap-1">
+                  {program.version && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => void dismissBrowserExtensionUpdate(program.version)}
+                      className={cn(
+                        CARD_BUTTON,
+                        'opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 no-hover:opacity-100',
+                      )}
+                    >
+                      {t('review.skip')}
+                    </Button>
+                  )}
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => {
+                      onClose()
+                      openBrowserExtensionUpdateDialog(program.extensionTarget)
+                    }}
+                    className={CARD_BUTTON}
+                  >
+                    {t('app.update')}
+                  </Button>
+                </div>
+              ) : (
+                <span className="max-w-36 shrink-0 truncate text-small text-tertiary">
+                  {program.hosts.join(t('fleet.hostSeparator'))}
+                </span>
+              )}
             </li>
           ))}
         </ul>

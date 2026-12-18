@@ -3,40 +3,27 @@
 
 import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
 import { countHostWorkingSessions } from '@shared/bots'
-import type {
-  HostBridgeAnswer,
-  HostBridgeCall,
-  HostBridgeTarget,
-  HostTargetAgent,
-  RemoteAgentCatalog,
-  RemoteHistoryTurn,
-  RemoteSessionInspect,
-  RemoteToolDelivery,
-  RemoteToolMarkReadResult,
-  RemoteToolStopResult,
-  RemoteToolUnarchiveResult,
+import {
+  resolveToolAgentStatus,
+  type HostBridgeAnswer,
+  type HostBridgeCall,
+  type HostBridgeTarget,
+  type HostTargetAgent,
+  type RemoteAgentCatalog,
+  type RemoteHistoryTurn,
+  type RemoteSessionInspect,
+  type RemoteToolDelivery,
+  type RemoteToolMarkReadResult,
+  type RemoteToolStopResult,
+  type RemoteToolUnarchiveResult,
 } from '@shared/host-dispatch'
-import { isPortError } from '@shared/port-rpc'
+import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
 import type { SessionSnapshot } from '@shared/thread'
 
 /** 将 AgentStatus 映射为统一跨机目标视图里的可用状态。 */
 function bridgeAgentStatus(status: AgentStatus): HostTargetAgent['status'] | null {
-  if (status.registered === false || status.disabled || status.hidden) return null
-  switch (status.state) {
-    case 'not-installed':
-    case 'node-missing':
-    case 'node-outdated':
-      return 'not_installed'
-    case 'installing':
-      return 'installing'
-    case 'failed':
-      return 'failed'
-  }
-  if (status.uninstalled || (status.package && !status.package.installed && !status.cli)) {
-    return 'not_installed'
-  }
-  return status.signIn === 'required' ? 'needs_sign_in' : 'ready'
+  return resolveToolAgentStatus(status)
 }
 
 /** 判断远程调用错误是否属于旧版目标机尚未实现的新 RPC 方法。 */
@@ -47,13 +34,21 @@ function isUnsupportedMethodError(error: unknown): boolean {
       return true
     }
   }
-  const message = error instanceof Error ? error.message : String(error)
+  const message = formatPortErrorMessage(error)
   return /unknown method|method not found|not implemented|no handler/i.test(message)
 }
 
-/** 判断远程错误是否表示目标主机离线或连接断开。 */
+/** Whether a remote call error indicates the peer host is offline or disconnected. */
 function isOfflineError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
+  if (
+    isPortError(error) &&
+    (error.code === 'host_offline' ||
+      error.code === 'host_restarted' ||
+      error.code === 'unavailable')
+  ) {
+    return true
+  }
+  const message = formatPortErrorMessage(error)
   return /offline|closed|disconnect|unavailable|not open/i.test(message)
 }
 
@@ -356,7 +351,7 @@ export async function handleHostBridgeCall(params: {
       return {
         ok: false,
         code: 'failed',
-        message: error instanceof Error ? error.message : String(error),
+        message: formatPortErrorMessage(error),
       }
     }
   }
@@ -371,7 +366,7 @@ export async function handleHostBridgeCall(params: {
       return {
         ok: false,
         code: 'failed',
-        message: error instanceof Error ? error.message : String(error),
+        message: formatPortErrorMessage(error),
       }
     }
   }
@@ -480,7 +475,7 @@ export async function handleHostBridgeCall(params: {
         }
       }
       case 'send_session': {
-        if (call.from?.bot) {
+        if (call.from?.bot && !call.ownBotWork) {
           // An older host would take the message at the session's own mode, past the Bot's level.
           try {
             const delivery = (await callHost(call.hostId, 'sessions.botSend', {
@@ -765,13 +760,27 @@ export async function handleHostBridgeCall(params: {
       }
     }
   } catch (error) {
+    const message = formatPortErrorMessage(error)
+    const remoteMeta = isPortError(error)
+      ? {
+          remoteCode: error.code,
+          ...(error.data !== undefined ? { data: error.data } : {}),
+        }
+      : {}
     if (isPortError(error) && error.code === 'not_found') {
-      return { ok: false, code: 'not_found', message: error.message }
+      return { ok: false, code: 'not_found', message, ...remoteMeta }
     }
     if (isPortError(error) && (error.code === 'conflict' || error.code === 'busy')) {
-      return { ok: false, code: 'conflict', message: error.message }
+      return { ok: false, code: 'conflict', message, ...remoteMeta }
     }
-    const message = error instanceof Error ? error.message : String(error)
-    return { ok: false, code: isOfflineError(error) ? 'offline' : 'failed', message }
+    if (isPortError(error) && error.code === 'invalid_params') {
+      return { ok: false, code: 'invalid', message, ...remoteMeta }
+    }
+    return {
+      ok: false,
+      code: isOfflineError(error) ? 'offline' : 'failed',
+      message,
+      ...remoteMeta,
+    }
   }
 }

@@ -22,6 +22,7 @@ import {
 } from '@shared/external-mcp'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
 import { BROWSER_ENGINE_MODES, BROWSER_IDLE_DETACH_MODES } from '@shared/browser'
+import { PROJECT_SORT_MODES } from '@shared/project-sort'
 import {
   isNotificationSoundPreset,
   isNotificationSoundScenario,
@@ -727,6 +728,7 @@ const SECTION_FIELDS = {
     sidebarAutoFollow: isBoolean,
     closeSidePanelWithLastTab: isBoolean,
     sidebarPins: oneOf(...SIDEBAR_PINS_MODES),
+    projectSort: oneOf(...PROJECT_SORT_MODES),
     thisComputerName: oneOf(...THIS_COMPUTER_NAMES),
     sidebarOrder: isSidebarOrder,
     sidebarHidden: isSidebarPages,
@@ -2778,7 +2780,12 @@ export function withAgentBinary(
   binaryPath: string,
 ): SettingsFile {
   const next = structuredClone(current)
-  next.agents[harnessId] = { ...next.agents[harnessId], binaryPath }
+  const entry = { ...next.agents[harnessId], binaryPath }
+  if (entry.uninstalled) {
+    delete entry.uninstalled
+    entry.enabled = true
+  }
+  next.agents[harnessId] = entry
   return next
 }
 

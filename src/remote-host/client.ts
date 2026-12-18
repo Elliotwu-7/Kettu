@@ -5,7 +5,7 @@
 // acknowledges what it receives, resumes with the welcome's token, keeps main's port, and sends
 // again the requests the host did not read.
 
-import { networkInterfaces } from 'node:os'
+import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
 import type { DaemonDelegationMode } from '@shared/account-api'
 import type { BrowserForward } from '@shared/browser'
 import type { DelegateDaemonAnswer } from '@shared/host-control'
@@ -464,10 +464,14 @@ export interface HostClientOptions {
   now?: () => number
   /** When a quiet host is pinged and given up, DEVICE_KEEPALIVE unless a test shortens it. */
   keepalive?: KeepaliveTimings
+  /** How long a dropped resumable session stays held before closing; RESUME_MS unless a test shortens it. */
+  resumeMs?: number
   /** A host's ranked relay regions changed: it said its regions, or this computer timed its own. */
   regionsChanged?(hostId: string): void
   /** How often the network interfaces are read for a change; null reads them never. */
   networkCheckMs?: number | null
+  /** Optional network interface reader override, for deterministic tests. */
+  networkInterfaces?: () => NodeJS.Dict<NetworkInterfaceInfo[]>
   /** Delay before comparing alternate paths after a relay or address update. */
   compareAfterMs?: number
   /** Anti-flap cooldown (ms) before failing back to a recovered higher-priority relay tier; defaults to 60s. */
@@ -1789,7 +1793,7 @@ class HostLink {
 
   private welcomed(session: HostSession, welcome: Welcome, askedResume: boolean): void {
     const { hosts, now } = this.client.options
-    const resumed = askedResume && welcome.resumed !== undefined
+    const resumed = askedResume && this.resumeToken !== null && welcome.resumed !== undefined
     if (this.keptTimer) clearTimeout(this.keptTimer)
     this.keptTimer = null
     // A new session: main's port for the last one goes, and with it what was in flight.
@@ -1940,12 +1944,14 @@ class HostLink {
         }
       }
     }, wait)
+    this.daemonAttachTimer.unref?.()
   }
 
   /** 对存量已配对的未登录 daemon 静默执行 existing 模式补登，失败按退避重试且不断连。 */
   private async backfillDaemon(session: HostSession, welcome: Welcome): Promise<void> {
     if (this.closed || this.daemonAttaching || this.session !== session || !session.open) return
     this.daemonAttaching = true
+    let shouldReschedule = false
     try {
       const outcome = await this.client.attachDaemonWith(
         (method, params, timeoutMs) => this.call(method, params, timeoutMs),
@@ -1994,9 +2000,10 @@ class HostLink {
         ]!
       this.daemonAttachFailures++
       this.daemonAttachNextAt = (this.client.options.now ?? Date.now)() + delay
-      this.scheduleDaemonAttach(session, welcome)
+      shouldReschedule = true
     } finally {
       this.daemonAttaching = false
+      if (shouldReschedule) this.scheduleDaemonAttach(session, welcome)
     }
   }
 
@@ -2187,11 +2194,12 @@ class HostLink {
     if (kept) {
       // Counted from the first drop, which a promotion or a move after it does not put off.
       if (!this.keptTimer) {
-        this.keptUntil = Date.now() + RESUME_MS
+        const resumeMs = this.client.options.resumeMs ?? RESUME_MS
+        this.keptUntil = Date.now() + resumeMs
         this.keptTimer = setTimeout(() => {
           this.keptTimer = null
           this.expireKept()
-        }, RESUME_MS)
+        }, resumeMs)
       }
       // The connection a move left, or the standby, takes the session over at once.
       const aside = this.aside?.open ? this.aside : this.standby?.standby ? this.standby : null
@@ -2374,10 +2382,18 @@ class HostLink {
     this.client.options.hostPortClosed?.(this.id)
   }
 
-  /** Gives up the session the host kept once it would keep it no longer, between tries. */
+  /** Gives up the session the host kept once it would keep it no longer. */
   private expireKept(): void {
-    if (this.resumeToken === null || this.session || this.trying) return
-    if (Date.now() >= this.keptUntil) this.lose()
+    if (this.resumeToken === null || this.session) return
+    if (Date.now() < this.keptUntil) return
+    const wasTrying = this.trying !== null
+    this.lose()
+    if (wasTrying) {
+      // Drop the stale-resume dial so the host cannot resume a session whose state we discarded,
+      // then reconnect fresh without a resume token.
+      this.cancel()
+      void this.connect()
+    }
   }
 
   private failed(relay?: RelayProblem): void {
@@ -2435,22 +2451,31 @@ class HostLink {
   }
 }
 
-const TRANSIENT_P2P_IFACE_RE = /^(?:awdl|llw|anpi)\d*$/i
-const LINK_LOCAL_V6_RE = /^fe[89ab][0-9a-f]:/i
+/** Transient macOS peer-to-peer and internal virtual interfaces that do not carry host routes. */
+const IGNORED_NETWORK_INTERFACE = /^(?:awdl|llw|anpi)/i
 
-/** The addresses of this computer's interfaces, which change with the network it is on. */
-function networkPrint(): string {
+/** True when `address` is non-routable link-local (IPv6 `fe80::/10` or IPv4 `169.254.0.0/16`). */
+function isLinkLocalAddress(address: string): boolean {
+  return (
+    /^fe[89ab][0-9a-f]:/i.test(address) ||
+    address.startsWith('169.254.') ||
+    /^::ffff:169\.254\./i.test(address)
+  )
+}
+
+/**
+ * The routable addresses of this computer's interfaces, which change with the network it is on.
+ * Excludes loopback/internal entries, link-local addresses (`fe80::/10`, `169.254.0.0/16`), and
+ * volatile macOS peer-to-peer / internal interfaces (`awdl*`, `llw*`, `anpi*`) while preserving
+ * routable VPN addresses on `utun*` interfaces.
+ */
+export function networkPrint(interfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>): string {
   try {
-    return Object.entries(networkInterfaces())
-      .filter(([name]) => !TRANSIENT_P2P_IFACE_RE.test(name))
+    return Object.entries(interfaces ?? networkInterfaces())
+      .filter(([name]) => !IGNORED_NETWORK_INTERFACE.test(name))
       .flatMap(([name, entries]) =>
         (entries ?? [])
-          .filter(
-            (entry) =>
-              !entry.internal &&
-              !entry.address.startsWith('169.254.') &&
-              !LINK_LOCAL_V6_RE.test(entry.address),
-          )
+          .filter((entry) => !entry.internal && !isLinkLocalAddress(entry.address))
           .map((entry) => `${name} ${entry.address}`),
       )
       .sort()
@@ -4776,6 +4801,14 @@ export class HostClient {
     return false
   }
 
+  private readNetworkPrint(): string {
+    try {
+      return networkPrint((this.options.networkInterfaces ?? networkInterfaces)())
+    } catch {
+      return ''
+    }
+  }
+
   /** Starts a connection to each known host, and watches the network for a change. */
   start(): void {
     for (const host of this.options.hosts.list()) this.linkFor(host.id).start()
@@ -4786,9 +4819,9 @@ export class HostClient {
     const every =
       this.options.networkCheckMs === undefined ? NETWORK_CHECK_MS : this.options.networkCheckMs
     if (every === null || this.networkTimer) return
-    this.network = networkPrint()
+    this.network = this.readNetworkPrint()
     this.networkTimer = setInterval(() => {
-      const network = networkPrint()
+      const network = this.readNetworkPrint()
       if (network === this.network) return
       this.network = network
       this.options.log('info', 'The network changed; comparing the paths to hosts again')
@@ -5663,7 +5696,7 @@ export class HostClient {
    * paths to those that are compared again.
    */
   resume(): void {
-    this.network = networkPrint()
+    this.network = this.readNetworkPrint()
     for (const link of this.links.values()) link.wake()
   }
 

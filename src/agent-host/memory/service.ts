@@ -58,7 +58,13 @@ import {
   sha256,
   type BuiltinLayer,
 } from './builtin-driver'
-import { claudeMemoryDir, readClaudeMemory, type ClaudeMemory } from './claude-import'
+import {
+  ClaudeMemoryCache,
+  claudeMemoryDir,
+  mapBounded,
+  readClaudeMemory,
+  type ClaudeMemory,
+} from './claude-import'
 import type {
   MemoryBackendDriver,
   MemoryDriverScope,
@@ -67,7 +73,14 @@ import type {
 } from './driver'
 import { formatEntry, newId, normalizeBody, oneLine } from './entry-file'
 import { MemoryError } from './errors'
-import { defangMemoryText, INDEX_BYTES, indexText, type LayerContextInput } from './index-text'
+import {
+  botOnlyIndexText,
+  defangMemoryText,
+  INDEX_BYTES,
+  indexText,
+  type LayerContextInput,
+  type MemoryToolAccess,
+} from './index-text'
 import { PluginMemoryDriver } from './plugin-driver'
 import { secretKind } from './secrets'
 
@@ -111,6 +124,8 @@ const UNDO_DAYS = 30
 const DAY_MS = 24 * 60 * 60 * 1000
 /** Short-lived cache TTL for `overview()` (invalidated immediately on any write or provider change). */
 const OVERVIEW_CACHE_MS = 15_000
+/** Max concurrent directory/project filesystem operations during `importScan()`. */
+const IMPORT_SCAN_CONCURRENCY = 8
 /** `<time in base 36>-<8 hex>`, so undo record filenames sort chronologically. */
 const UNDO_ID = /^[0-9a-z]{9}-[0-9a-f]{8}$/
 const PLATFORM = process.platform as Platform
@@ -200,6 +215,7 @@ function providersEqual(a: MemoryProvidersConfig, b: MemoryProvidersConfig): boo
 
 export class MemoryService {
   private on = true
+  private botOn = true
   private providers: MemoryProvidersConfig = { defaultBackend: BUILTIN_MEMORY_BACKEND_ID }
   private readonly builtin: BuiltinMarkdownDriver
   private readonly listeners = new Set<(scope?: MemoryScope) => void>()
@@ -208,7 +224,11 @@ export class MemoryService {
   /** Short-lived cache of `overview()` to avoid rescanning all project folders repeatedly. */
   private overviewCache: { at: number; key: string; value: MemoryOverview } | null = null
   private overviewInFlight: { key: string; promise: Promise<MemoryOverview> } | null = null
+  private importScanInFlight: { key: string; promise: Promise<MemoryImportScan> } | null = null
   private overviewVersion = 0
+  /** Stat-validated cache for external Claude Code memory folders and deduplicated warnings. */
+  private readonly claudeCache = new ClaudeMemoryCache()
+  private readonly refusedImportWarnings = new Map<string, string>()
 
   constructor(private readonly deps: MemoryServiceDeps) {
     this.builtin = new BuiltinMarkdownDriver({
@@ -258,11 +278,16 @@ export class MemoryService {
     return path.join(this.deps.root, 'settings.json')
   }
 
-  private async persistSettings(): Promise<void> {
-    const cleanProviders = cloneProvidersConfig(this.providers)
+  private async persistSettings(next?: {
+    enabled?: boolean
+    botEnabled?: boolean
+    providers?: MemoryProvidersConfig
+  }): Promise<void> {
+    const cleanProviders = cloneProvidersConfig(next?.providers ?? this.providers)
     const payload = {
       version: SETTINGS_VERSION,
-      enabled: this.on,
+      enabled: next?.enabled ?? this.on,
+      botEnabled: next?.botEnabled ?? this.botOn,
       defaultBackend: cleanProviders.defaultBackend,
       ...(cleanProviders.layerOverrides ? { layerOverrides: cleanProviders.layerOverrides } : {}),
     }
@@ -282,6 +307,17 @@ export class MemoryService {
         throw new Error('enabled is not a boolean')
       }
       this.on = data.enabled
+      if (typeof data.botEnabled === 'boolean') {
+        this.botOn = data.botEnabled
+      } else {
+        if (data.botEnabled !== undefined) {
+          this.deps.log(
+            'warn',
+            `Invalid memory botEnabled "${String(data.botEnabled)}", defaulting to enabled (${String(data.enabled)})`,
+          )
+        }
+        this.botOn = data.enabled
+      }
       if (
         data.version === 2 ||
         data.defaultBackend !== undefined ||
@@ -332,10 +368,28 @@ export class MemoryService {
     return this.on
   }
 
+  /** Whether Bot memory (`layer: "bot"`) is enabled independently of global/project memory. */
+  get botEnabled(): boolean {
+    return this.botOn
+  }
+
+  /** Whether `layer` is currently enabled for session injection and MCP memory tools. */
+  isLayerEnabled(layer: MemoryLayer): boolean {
+    return layer === 'bot' ? this.botOn : this.on
+  }
+
   setEnabled(on: boolean): Promise<void> {
     return this.exclusive(async () => {
+      await this.persistSettings({ enabled: on })
       this.on = on
-      await this.persistSettings()
+      this.changed()
+    })
+  }
+
+  setBotEnabled(on: boolean): Promise<void> {
+    return this.exclusive(async () => {
+      await this.persistSettings({ botEnabled: on })
+      this.botOn = on
       this.changed()
     })
   }
@@ -383,8 +437,8 @@ export class MemoryService {
         Object.keys(overrides).length > 0
           ? { defaultBackend: input.defaultBackend, layerOverrides: overrides }
           : { defaultBackend: input.defaultBackend }
+      await this.persistSettings({ providers: next })
       this.providers = next
-      await this.persistSettings()
       this.deps.log('info', `Memory routing updated: default=${next.defaultBackend}`)
       this.changed()
       return cloneProvidersConfig(this.providers)
@@ -396,8 +450,8 @@ export class MemoryService {
     return this.exclusive(async () => {
       const normalized = normalizeMemoryProvidersConfig(input)
       if (providersEqual(this.providers, normalized)) return
+      await this.persistSettings({ providers: normalized })
       this.providers = normalized
-      await this.persistSettings()
       this.changed()
     })
   }
@@ -429,11 +483,12 @@ export class MemoryService {
       }
 
       if (!modified) return false
-      this.providers =
+      const next: MemoryProvidersConfig =
         Object.keys(nextOverrides).length > 0
           ? { defaultBackend: nextDefault, layerOverrides: nextOverrides }
           : { defaultBackend: nextDefault }
-      await this.persistSettings()
+      await this.persistSettings({ providers: next })
+      this.providers = next
       this.deps.log(
         'info',
         `Memory routing reset layers from uninstalled plugin ${pluginId} back to builtin`,
@@ -830,7 +885,7 @@ export class MemoryService {
       .join('\n')
     const locale = this.deps.locale?.() ?? 'en'
     const backends = JSON.stringify(this.deps.plugins?.memoryBackends(locale) ?? [])
-    return `${this.on ? '1' : '0'}\u0001${JSON.stringify(this.providers)}\u0001${backends}\u0001${projects}\u0001${agents}`
+    return `${this.on ? '1' : '0'}:${this.botOn ? '1' : '0'}\u0001${JSON.stringify(this.providers)}\u0001${backends}\u0001${projects}\u0001${agents}`
   }
 
   async overview(): Promise<MemoryOverview> {
@@ -857,19 +912,20 @@ export class MemoryService {
       }
 
       const projectRoute = this.resolveLayerRoute('project')
-      const projects: MemoryProject[] = await Promise.all(
-        this.deps.projects().map(async (project): Promise<MemoryProject> => {
-          if (projectRoute.backendId === BUILTIN_MEMORY_BACKEND_ID) {
-            return {
-              path: project.path,
-              name: project.name,
-              count: (await this.builtin.ids(this.builtin.projectLayer(project))).length,
+      const readProjects = (): Promise<MemoryProject[]> =>
+        Promise.all(
+          this.deps.projects().map(async (project): Promise<MemoryProject> => {
+            if (projectRoute.backendId === BUILTIN_MEMORY_BACKEND_ID) {
+              return {
+                path: project.path,
+                name: project.name,
+                count: (await this.builtin.ids(this.builtin.projectLayer(project))).length,
+              }
             }
-          }
-          // Avoid N fan-out HTTP calls to external backends when rendering overview.
-          return { path: project.path, name: project.name, count: 0, countUnknown: true }
-        }),
-      )
+            // Avoid N fan-out HTTP calls to external backends when rendering overview.
+            return { path: project.path, name: project.name, count: 0, countUnknown: true }
+          }),
+        )
 
       const globalRoute = this.resolveLayerRoute('global')
       const readGlobal = async (): Promise<MemoryEntry[]> => {
@@ -891,10 +947,15 @@ export class MemoryService {
         }
       }
 
-      const [global, scan] = await Promise.all([readGlobal(), this.importScan()])
+      const [projects, global, scan] = await Promise.all([
+        readProjects(),
+        readGlobal(),
+        this.importScan(),
+      ])
       const importable = scan.sources.reduce((sum, source) => sum + source.entries.length, 0)
       const value: MemoryOverview = {
         enabled: this.on,
+        botEnabled: this.botOn,
         global,
         projects,
         importable,
@@ -1482,7 +1543,11 @@ export class MemoryService {
    * Never throws on external backend timeout or error (fails open per layer so session startup is
    * never blocked).
    */
-  async index(project: string | null, tools: boolean, botMemory = false): Promise<string> {
+  async index(
+    project: string | null,
+    tools: boolean | MemoryToolAccess,
+    botMemory = false,
+  ): Promise<string> {
     const globalPromise = this.fetchLayerContext({ layer: 'global' }, INDEX_BYTES)
     if (project === null) {
       const global = await globalPromise
@@ -1518,6 +1583,13 @@ export class MemoryService {
     if (!known) return true
     if (!this.isBuiltinLayer('project')) return false
     return (await this.builtin.readLayer(this.builtin.projectLayer(known))).length === 0
+  }
+
+  /** Tool guidance block for Bot sessions when global/project memory is off and Bot memory is on. */
+  botOnlyIndex(tools: boolean | MemoryToolAccess): string {
+    const route = this.resolveLayerRoute('bot')
+    const capabilities = route.capabilities ?? BUILTIN_MEMORY_CAPABILITIES
+    return botOnlyIndexText({ tools, capabilities })
   }
 
   /** Builds the Layer 3 Bot memory index injected into the Bot's conversation; fails open on error. */
@@ -1570,61 +1642,127 @@ export class MemoryService {
     return sha256(`${agentId}\u0000${pathKey(project, PLATFORM)}\u0000${file}`).slice(0, 32)
   }
 
-  /** The title and body of what the project's and global builtin memory hold, to skip copies. */
-  private async heldContent(project: { path: string; name: string }): Promise<Set<string>> {
-    const [own, global] = await Promise.all([
-      this.builtin.readLayer(this.builtin.projectLayer(project)),
-      this.builtin.readLayer(this.builtin.globalLayer()),
-    ])
-    return new Set([...own, ...global].map(contentKey))
-  }
-
-  /** The entry as an import writes it, or null with a log line when it would be refused. */
-  private importable(memory: ClaudeMemory): MemoryDraft | null {
+  /** The entry as an import writes it, or null with a deduplicated warning when it would be refused. */
+  private importable(folder: string, memory: ClaudeMemory): MemoryDraft | null {
+    const warningKey = `${folder}\u0000${memory.file}`
     try {
-      return this.clean(memory.draft)
+      const cleaned = this.clean(memory.draft)
+      this.refusedImportWarnings.delete(warningKey)
+      return cleaned
     } catch (error) {
-      this.deps.log('warn', `Memory import passes over ${memory.file}: ${(error as Error).message}`)
+      const message = (error as Error).message
+      const signature = `${memory.modifiedAt}:${message}`
+      if (this.refusedImportWarnings.get(warningKey) !== signature) {
+        this.refusedImportWarnings.set(warningKey, signature)
+        this.deps.log('warn', `Memory import passes over ${memory.file}: ${message}`)
+      }
       return null
     }
   }
 
   async importScan(): Promise<MemoryImportScan> {
     const projects = this.deps.projects()
-    const sources: MemoryImportSource[] = []
-    const held = new Map<string, Set<string>>()
-    const read = new Set<string>()
-    for (const agent of this.deps.claudeAgents()) {
-      for (const project of projects) {
-        const folder = claudeMemoryDir(agent.configDir, project.path)
-        const real = await realpath(folder).catch(() => folder)
-        if (read.has(real)) continue
-        read.add(real)
-        const memories = await readClaudeMemory(folder, this.deps.log)
-        if (memories.length === 0) continue
-        if (!held.has(project.path)) held.set(project.path, await this.heldContent(project))
-        const there = held.get(project.path)!
-        const entries = memories.flatMap((memory) => {
-          const draft = this.importable(memory)
-          if (!draft || there.has(contentKey(draft))) return []
-          return [
-            {
-              key: this.importKey(agent.agentId, project.path, memory.file),
-              title: draft.title,
-              description: draft.description,
-              aboutUser: memory.aboutUser,
-            },
-          ]
-        })
-        if (entries.length === 0) continue
-        sources.push({
-          agentId: agent.agentId,
-          agentName: agent.name,
-          project: project.path,
-          projectName: project.name,
-          entries,
-        })
+    const agents = this.deps.claudeAgents()
+    const key = [
+      String(this.overviewVersion),
+      projects.map((project) => `${project.path}\0${project.name}`).join('\n'),
+      agents.map((agent) => `${agent.agentId}\0${agent.configDir}`).join('\n'),
+    ].join('\u0001')
+    if (this.importScanInFlight && this.importScanInFlight.key === key) {
+      return this.importScanInFlight.promise
+    }
+    const promise = this.runImportScan(agents, projects).finally(() => {
+      if (this.importScanInFlight?.promise === promise) this.importScanInFlight = null
+    })
+    this.importScanInFlight = { key, promise }
+    return promise
+  }
+
+  private async runImportScan(
+    agents: { agentId: AgentId; name: string; configDir: string }[],
+    projects: { path: string; name: string }[],
+  ): Promise<MemoryImportScan> {
+    const pairs = agents.flatMap((agent) =>
+      projects.map((project) => ({
+        agent,
+        project,
+        folder: claudeMemoryDir(agent.configDir, project.path),
+      })),
+    )
+    if (pairs.length === 0) return { sources: [] }
+
+    // Probe candidate memory folders with bounded concurrency and drop missing folders early.
+    const probed = await mapBounded(pairs, IMPORT_SCAN_CONCURRENCY, async (pair) => {
+      try {
+        const real = await realpath(pair.folder)
+        return { ...pair, real }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          this.claudeCache.delete(pair.folder)
+          return null
+        }
+        return { ...pair, real: pair.folder }
       }
+    })
+
+    // Deduplicate symlinked/shared folders in deterministic (agent, project) order.
+    const seenReal = new Set<string>()
+    const targets: NonNullable<(typeof probed)[number]>[] = []
+    for (const entry of probed) {
+      if (!entry || seenReal.has(entry.real)) continue
+      seenReal.add(entry.real)
+      targets.push(entry)
+    }
+    if (targets.length === 0) return { sources: [] }
+
+    const scanned = await mapBounded(targets, IMPORT_SCAN_CONCURRENCY, async (target) => ({
+      target,
+      memories: await readClaudeMemory(target.folder, this.deps.log, this.claudeCache),
+    }))
+    const nonEmpty = scanned.filter((item) => item.memories.length > 0)
+    if (nonEmpty.length === 0) return { sources: [] }
+
+    // Read global builtin memory once and each referenced project layer once with bounded concurrency.
+    const uniqueProjects = new Map<string, { path: string; name: string }>()
+    for (const item of nonEmpty) {
+      uniqueProjects.set(item.target.project.path, item.target.project)
+    }
+    const [globalEntries, projectHeldEntries] = await Promise.all([
+      this.builtin.readLayer(this.builtin.globalLayer()),
+      mapBounded([...uniqueProjects.values()], IMPORT_SCAN_CONCURRENCY, async (project) => {
+        const own = await this.builtin.readLayer(this.builtin.projectLayer(project))
+        return [project.path, new Set(own.map(contentKey))] as const
+      }),
+    ])
+    const globalHeld = new Set(globalEntries.map(contentKey))
+    const projectHeld = new Map<string, Set<string>>(projectHeldEntries)
+
+    const sources: MemoryImportSource[] = []
+    for (const { target, memories } of nonEmpty) {
+      const ownHeld = projectHeld.get(target.project.path)
+      const entries = memories.flatMap((memory) => {
+        const draft = this.importable(target.folder, memory)
+        if (!draft) return []
+        const content = contentKey(draft)
+        if (globalHeld.has(content) || ownHeld?.has(content)) return []
+        return [
+          {
+            key: this.importKey(target.agent.agentId, target.project.path, memory.file),
+            title: draft.title,
+            description: draft.description,
+            aboutUser: memory.aboutUser,
+          },
+        ]
+      })
+      if (entries.length === 0) continue
+      sources.push({
+        agentId: target.agent.agentId,
+        agentName: target.agent.name,
+        project: target.project.path,
+        projectName: target.project.name,
+        entries,
+      })
     }
     return { sources }
   }
@@ -1663,12 +1801,10 @@ export class MemoryService {
           own = await this.importPlan(layer)
           plans.set(layer.dir, own)
         }
-        const memories = await readClaudeMemory(
-          claudeMemoryDir(agent.configDir, known.path),
-          this.deps.log,
-        )
+        const folder = claudeMemoryDir(agent.configDir, known.path)
+        const memories = await readClaudeMemory(folder, this.deps.log, this.claudeCache)
         for (const memory of memories) {
-          const draft = this.importable(memory)
+          const draft = this.importable(folder, memory)
           if (!draft) continue
           const content = contentKey(draft)
           if (own.held.has(content) || globalPlan.held.has(content)) {

@@ -25,8 +25,11 @@ import {
   type McpServer as AcpV2McpServer,
   type Stream,
 } from '@agentclientprotocol/sdk/experimental/v2/unstable'
+import { isFullAccessMode } from '@shared/agents'
+import { clampConfigThoughtLevel } from '@shared/effort'
 import {
   harnessOf,
+  parseAgyInlineWarning,
   type AgentId,
   type BackgroundTaskView,
   type ConfigOption,
@@ -40,6 +43,7 @@ import {
   type AgentConnection,
   type AgentInit,
   type CollectedTurn,
+  type CollectOptions,
   type ForkPoint,
   type ListedSession,
   type McpServer,
@@ -48,7 +52,9 @@ import {
   type PermissionAnswer,
   type PromptBlock,
   type PromptResult,
+  ForkSubagentUnsupportedError,
   RewindPointMissingError,
+  RewindUnsupportedError,
   type RewindPoint,
   type RewoundSession,
   type SessionOptions,
@@ -67,8 +73,16 @@ import type { AgentTransport } from '../../driver'
 import { getEnv } from '../../find-command'
 import { t } from '../../i18n'
 import { normalizeLocalPath } from '../../paths'
+import type { ProcessId } from '../../process-tree'
 import { base64Size, fileBaseName } from '../../replayed-content'
-import { addTokenTotals, findToolEntryId, isStopReason, mergeConfig } from '../../session-updates'
+import {
+  addEntry,
+  addTokenTotals,
+  findToolEntryId,
+  isStopReason,
+  mergeConfig,
+  type MapperOutput,
+} from '../../session-updates'
 import { AcpMetrics } from '../acp-metrics'
 import type { Platform } from '@shared/platform'
 import { HELD_MODE, mergePreservedConfig, offersFullAccess, SESSION_FLAG_META } from '../agy-access'
@@ -93,8 +107,17 @@ import {
   AGY_FORK_MIN_VERSION,
   acpDeclaresForkAtMessage,
   isAgyForkInvalidPointError,
+  isAgyForkSubagentUnsupportedError,
   isAgyForkUnsupportedError,
 } from '../agy-fork'
+import {
+  agyInlineMediaBudgetErrorText,
+  formatAgyInlineMediaBudgetError,
+  isAgyInlineMediaBudgetError,
+  rewriteAgyMediaBudgetNotice,
+} from '../agy-media-budget'
+import { agyStore, agyStoreFile } from '../agy-subagents'
+import { AgyStreamRetryWatcher, type ModelRetryEffect } from '../agy-stream-retry'
 import { addModels } from '../agy-steering'
 import {
   AGY_APP_DATA_DIR_FLAG,
@@ -106,11 +129,18 @@ import {
   SESSION_ARGS_META,
 } from '../agy-store'
 import {
+  codebuddyModelSelection,
+  isCodebuddyModelDependentOption,
+  type CodebuddyInitialModel,
+  type CodebuddyModelSyncResult,
+} from '../codebuddy-tools'
+import {
   CURSOR_PARAMETERIZED_MODEL_PICKER_META,
   encodeCursorConfigValue,
   normalizeCursorConfig,
   type CursorBooleanSelectEncoding,
 } from '../cursor-config'
+import { runWithCursorWorkspaceTrust } from '../cursor-trust'
 import { forkPointMeta, forksAtMessage } from '../fork-point'
 import {
   describeHiddenDeniedTool,
@@ -118,8 +148,10 @@ import {
   resolveHiddenPermission,
 } from '../hidden-permission'
 import {
+  CODEBUDDY_NO_PERSIST_FLAG,
   DELETE_AGAIN_MS,
   hiddenRemoval,
+  offersSessionFlag,
   promptsHidden,
   sessionMeta,
   type Removal,
@@ -139,7 +171,14 @@ import {
   describeAgyForm,
   OpenAsks,
 } from '../agy-questions'
-import { OMP_ELICITATION } from '../omp-elicitation'
+import { OMP_AUTO_MODE } from '../omp-access'
+import {
+  OMP_ELICITATION,
+  askOmpInCard,
+  describeOmpForm,
+  parseOmpPlanApproval,
+  promptOmpPlanApproval,
+} from '../omp-elicitation'
 import { ownTitles } from '../own-titles'
 import { formatRpcErrorMessage } from '../rpc-error'
 import { DELEGATED_SIGN_IN, delegatedSignInStart, requestUrlElicitation } from '../sign-in'
@@ -203,10 +242,21 @@ export function v2ClientCapabilities(agentId?: AgentId): Record<string, unknown>
 type IdleOutcome =
   { kind: 'ok'; result: PromptResult } | { kind: 'error'; error: AgentRequestError }
 
+interface DeferredIdle {
+  update: IdleStateUpdate & { state: 'idle' }
+  receivedAt: number
+}
+
+interface PendingPrompt {
+  cancelled: boolean
+  settled: boolean
+  cancel(): void
+  reject(error: unknown): void
+}
+
 interface ActivePrompt {
   accepted: boolean
-  sawActive: boolean
-  deferredIdle: IdleOutcome | null
+  deferredIdle: DeferredIdle | null
   resolve(result: PromptResult): void
   reject(error: unknown): void
 }
@@ -218,6 +268,7 @@ interface ReplayState {
 
 interface SessionRunState {
   state: 'idle' | 'running' | 'requires_action' | 'unknown'
+  pendingPrompt: PendingPrompt | null
   activePrompt: ActivePrompt | null
   agentTurnActive: boolean
   agentTurnStartedAt: number | null
@@ -238,6 +289,7 @@ interface SessionRunState {
 function newRunState(): SessionRunState {
   return {
     state: 'idle',
+    pendingPrompt: null,
     activePrompt: null,
     agentTurnActive: false,
     agentTurnStartedAt: null,
@@ -417,6 +469,24 @@ function v2ElapsedMs(start: number, end: number): number {
   return Math.max(0, Math.round(end - start))
 }
 
+function toV2ElicitationResponse(answer: {
+  action: string
+  content?: unknown
+}):
+  | { action: 'accept'; content?: Record<string, string | number | boolean | string[]> }
+  | { action: 'decline' }
+  | { action: 'cancel' } {
+  if (answer.action === 'accept') {
+    const content =
+      typeof answer.content === 'object' && answer.content !== null
+        ? (answer.content as Record<string, string | number | boolean | string[]>)
+        : undefined
+    return { action: 'accept' as const, ...(content ? { content } : {}) }
+  }
+  if (answer.action === 'decline') return { action: 'decline' as const }
+  return { action: 'cancel' as const }
+}
+
 interface V2HiddenCollector {
   onUpdate: (update: SessionUpdate) => void
   hadDenial: boolean
@@ -451,13 +521,27 @@ export class AcpV2Connection implements AgentConnection {
   private readonly agyConfigs = new Map<string, ConfigOption[]>()
   /** Antigravity sessions whose backing `agy acp` subprocess reported an empty/poisoned model table. */
   private readonly agyPoisonedSessions = new Set<string>()
+  /** Per-session subprocess identity injected by session-router (`sh.kettu/session-process`). */
+  private readonly sessionProcesses = new Map<string, ProcessId>()
+  /** Watches active agy prompts' acp-server logs for upstream stream timeout/retry events. */
+  private agyStreamRetry: AgyStreamRetryWatcher | null = null
+  /** CodeBuddy sessions whose reported initial model has not yet been sent back explicitly. */
+  private readonly codebuddyUnsyncedModels = new Map<string, CodebuddyInitialModel>()
+  /** CodeBuddy sessions whose runtime model has already been explicitly synced in this attachment. */
+  private readonly codebuddySyncedModels = new Set<string>()
+  /** Deduplicates concurrent pre-prompt or pre-option CodeBuddy initial model sync requests. */
+  private readonly codebuddySyncInFlight = new Map<string, Promise<CodebuddyModelSyncResult>>()
   private readonly openAsks = new OpenAsks()
+  private ompElicitationSeq = 0
   private version: string | null = null
   private canCloseSession = false
   private fullAccess = false
+  private readonly fullAccessSessions = new Set<string>()
+  private codebuddyNoPersist = false
   private agyAppDataDirRouting = false
   readonly offersFullAccess?: () => boolean
   /** Mounted only on Antigravity connections: rewinds via native per-turn `session/fork`. */
+  readonly canForkRewind?: (sessionId: string, cwd: string) => Promise<boolean>
   readonly rewindSession?: (
     sessionId: string,
     cwd: string,
@@ -477,6 +561,15 @@ export class AcpV2Connection implements AgentConnection {
     return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'antigravity'
   }
 
+  /** 判断当前 ACP v2 连接是否属于 OMP（含多账号实例）。 */
+  private get omp(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'omp'
+  }
+
+  private get codebuddy(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'codebuddy'
+  }
+
   private constructor(
     private readonly transport: { stream: Stream; close(): void },
     private readonly hooks: AcpHooks,
@@ -484,6 +577,7 @@ export class AcpV2Connection implements AgentConnection {
   ) {
     if (this.agy) {
       this.offersFullAccess = () => this.fullAccess
+      this.canForkRewind = (sessionId) => this.canAgyForkRewind(sessionId)
       this.rewindSession = (sessionId, cwd, point) => this.rewindAgySession(sessionId, cwd, point)
       const platform = hooks.platform ?? (process.platform as Platform)
       const directCli = agyDirectCli(hooks.spec)
@@ -499,6 +593,15 @@ export class AcpV2Connection implements AgentConnection {
                 ...(hooks.home ? { home: hooks.home } : {}),
               })
             : null
+      this.agyStreamRetry = new AgyStreamRetryWatcher({
+        home: () => this.agyHomeDir(),
+        platform,
+        processOf: (sessionId) => this.sessionProcessRoot(sessionId),
+        appDataDirOf: (sessionId) => this.agyAppDataDirs.get(this.rootOf(sessionId)),
+        hasConcurrentSession: (sessionId, pid) => this.hasConcurrentAgySession(sessionId, pid),
+        emit: (sessionId, effect) => this.deliverModelRetry(sessionId, effect),
+        pollMs: hooks.agyStreamRetryPollMs,
+      })
     }
     const app = client({ name: 'Kettu' })
       .onNotification(methods.client.session.update, (ctx) => {
@@ -557,6 +660,33 @@ export class AcpV2Connection implements AgentConnection {
           terminals: this.terminals,
           echoedUserMessages: run.echoedUserMessages,
         })
+        if (this.isSessionFullAccess(ctx.params.sessionId, target)) {
+          const allowOption =
+            mapped.options.find((option) => option.kind === 'allow_once') ??
+            mapped.options.find((option) => option.kind === 'allow_always')
+          if (allowOption) {
+            // Respect PLUG-7: permission plugins may still deny before auto-allowing.
+            if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
+              const denied = await target.checkPermissionPlugin(
+                {
+                  toolCallId: mapped.toolCallId,
+                  toolEntryId: mapped.entryId,
+                  output: mapped.output,
+                  options: mapped.options,
+                  ...(mapped.reason ? { reason: mapped.reason } : {}),
+                },
+                ctx.signal,
+              )
+              if (denied !== null) {
+                const picked = optionAnswer(denied)
+                return picked === 'cancelled'
+                  ? { outcome: { outcome: 'cancelled' as const } }
+                  : { outcome: { outcome: 'selected' as const, optionId: picked.optionId } }
+              }
+            }
+            return { outcome: { outcome: 'selected' as const, optionId: allowOption.id } }
+          }
+        }
         let answer: PermissionAnswer
         try {
           answer = await target.requestPermission(
@@ -585,17 +715,7 @@ export class AcpV2Connection implements AgentConnection {
               hooks.log('info', message, { sessionId }),
             ),
           )
-          if (answer) {
-            if (answer.action === 'accept') {
-              const content =
-                typeof answer.content === 'object' && answer.content !== null
-                  ? (answer.content as Record<string, string | number | boolean | string[]>)
-                  : undefined
-              return { action: 'accept' as const, ...(content ? { content } : {}) }
-            }
-            if (answer.action === 'decline') return { action: 'decline' as const }
-            return { action: 'cancel' as const }
-          }
+          if (answer) return toV2ElicitationResponse(answer)
           if (ctx.params.mode === 'form') {
             const info = describeAgyForm(ctx.params)
             const detail = `unrecognized agy form elicitation (toolCallId=${info.toolCallId ?? 'none'}, keys=${info.keys.join(',') || 'none'})`
@@ -609,6 +729,22 @@ export class AcpV2Connection implements AgentConnection {
               throw RequestError.invalidParams(undefined, detail)
             }
             return { action: 'decline' as const }
+          }
+        }
+        if (this.omp && asked && typeof sessionId === 'string') {
+          const ompResponse = await this.handleOmpElicitation(
+            sessionId,
+            ctx.params,
+            asked,
+            ctx.signal,
+          )
+          if (ompResponse) return toV2ElicitationResponse(ompResponse)
+          if (ctx.params.mode === 'form') {
+            const info = describeOmpForm(ctx.params)
+            const detail = `unrecognized omp form elicitation (keys=${info.keys.join(',') || 'none'})`
+            hooks.ignored(sessionId, detail)
+            hooks.log('warn', detail, { sessionId, keys: info.keys })
+            throw RequestError.invalidParams(undefined, detail)
           }
         }
         const page = requestUrlElicitation(ctx.params)
@@ -655,7 +791,10 @@ export class AcpV2Connection implements AgentConnection {
     this.acpMetrics = new AcpMetrics({
       target: (id) => this.targets.get(id),
     })
-    void this.connection.closed.then(() => this.rejectAllActivePrompts())
+    void this.connection.closed.then(() => {
+      this.agyStreamRetry?.stop()
+      this.rejectAllActivePrompts()
+    })
   }
 
   static connect(
@@ -674,6 +813,37 @@ export class AcpV2Connection implements AgentConnection {
     return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'cursor'
   }
 
+  private async handleOmpElicitation(
+    sessionId: string,
+    params: unknown,
+    target: SessionTarget,
+    signal: AbortSignal,
+  ) {
+    const planPrompt = parseOmpPlanApproval(params)
+    if (planPrompt) {
+      const outcome = await promptOmpPlanApproval(planPrompt, {
+        toolCallId: `omp-plan-${++this.ompElicitationSeq}`,
+        planMarkdown: null,
+        preferredMode: OMP_AUTO_MODE,
+        target,
+        signal,
+      })
+      if (outcome.approvedMode === null && outcome.note) {
+        const note = outcome.note
+        queueMicrotask(() => {
+          void this.steer(sessionId, [{ type: 'text', text: note }]).catch(() => {})
+        })
+      }
+      return outcome.response
+    }
+    return await askOmpInCard(params, {
+      toolCallId: `omp-elicit-${++this.ompElicitationSeq}`,
+      target,
+      signal,
+      agentName: this.hooks.name,
+    })
+  }
+
   private mapConfig(options: Parameters<typeof mapV2Config>[0]): ConfigOption[] {
     const mapped = mapV2Config(options)
     if (this.cursor) return normalizeCursorConfig(mapped, this.cursorBooleanSelects)
@@ -687,11 +857,20 @@ export class AcpV2Connection implements AgentConnection {
     target: SessionTarget,
     run: SessionRunState,
   ) {
+    if (
+      this.codebuddy &&
+      SessionUpdate.isConfigOptionUpdate(update) &&
+      !this.codebuddySyncedModels.has(sessionId)
+    ) {
+      const selection = codebuddyModelSelection(this.mapConfig(update.configOptions))
+      if (selection) this.codebuddyUnsyncedModels.set(sessionId, selection)
+    }
     if ((this.cursor || this.agy) && SessionUpdate.isConfigOptionUpdate(update)) {
-      const next = mergeConfig(
+      const merged = mergeConfig(
         target.context().thread.session.config,
         this.mapConfig(update.configOptions),
       )
+      const next = this.agy ? clampConfigThoughtLevel(merged).config : merged
       if (this.agy) this.agyConfigs.set(sessionId, next)
       return {
         patches: [
@@ -710,7 +889,39 @@ export class AcpV2Connection implements AgentConnection {
       baseContext.platform !== undefined || this.hooks.platform === undefined
         ? baseContext
         : { ...baseContext, platform: this.hooks.platform }
-    return mapV2SessionUpdate(update, context, {
+    let effectiveUpdate: SessionUpdate = update
+    if (this.agy) {
+      if (SessionUpdate.isAgentMessageChunk(update) && ContentBlock.isText(update.content)) {
+        const inlineWarning = parseAgyInlineWarning(update.content.text)
+        if (inlineWarning !== null && isAgyInlineMediaBudgetError(inlineWarning)) {
+          const out: MapperOutput = { patches: [], effects: [] }
+          addEntry(context, out, {
+            kind: 'notice',
+            id: context.nextId(),
+            severity: 'error',
+            title: formatAgyInlineMediaBudgetError({
+              agent: this.hooks.name,
+              version: this.version,
+              rawMessage: inlineWarning,
+            }),
+          })
+          return out
+        }
+      } else if (SessionUpdate.isNotice(update) && update.severity === 'error') {
+        const rewritten = rewriteAgyMediaBudgetNotice(update, {
+          agent: this.hooks.name,
+          version: this.version,
+        })
+        if (rewritten !== null) {
+          effectiveUpdate = {
+            ...update,
+            title: rewritten.title,
+            description: rewritten.description,
+          }
+        }
+      }
+    }
+    return mapV2SessionUpdate(effectiveUpdate, context, {
       sessionId,
       terminals: this.terminals,
       echoedUserMessages: run.echoedUserMessages,
@@ -757,6 +968,11 @@ export class AcpV2Connection implements AgentConnection {
   private rejectAllActivePrompts(): void {
     const closedError = new AgentRequestError('closed', 'The agent connection closed')
     for (const [sessionId, run] of this.runs) {
+      const pending = run.pendingPrompt
+      if (pending) {
+        run.pendingPrompt = null
+        pending.reject(closedError)
+      }
       const active = run.activePrompt
       if (active) {
         run.activePrompt = null
@@ -853,12 +1069,19 @@ export class AcpV2Connection implements AgentConnection {
           SessionUpdate.isAgentThoughtChunk(update)
         ) {
           this.acpMetrics.onOutput(sessionId)
+          this.agyStreamRetry?.onActivity(sessionId)
         } else if (SessionUpdate.isToolCallUpdate(update)) {
           const done =
             update.status === 'completed' ||
             update.status === 'failed' ||
             update.status === 'cancelled'
           this.acpMetrics.onToolState(sessionId, update.toolCallId, done)
+          this.agyStreamRetry?.onActivity(sessionId)
+        } else if (
+          SessionUpdate.isCompactionUpdate(update) ||
+          SessionUpdate.isCompactionSummaryChunk(update)
+        ) {
+          this.agyStreamRetry?.onActivity(sessionId)
         }
       }
       return
@@ -910,7 +1133,7 @@ export class AcpV2Connection implements AgentConnection {
 
     if (nextState === 'running' || nextState === 'requires_action') {
       if (run.activePrompt) {
-        run.activePrompt.sawActive = true
+        run.activePrompt.deferredIdle = null
       } else if (!run.agentTurnActive && !this.collectors.has(sessionId)) {
         run.agentTurnActive = true
         run.agentTurnStartedAt = Date.now()
@@ -928,19 +1151,21 @@ export class AcpV2Connection implements AgentConnection {
     const becameIdle = prevState !== 'idle' || run.activePrompt !== null || run.agentTurnActive
     if (!becameIdle) return
 
-    const outcome = this.idleOutcome(sessionId, update)
     const active = run.activePrompt
     if (active) {
       if (active.accepted) {
         run.activePrompt = null
-        this.settleActive(active, outcome)
-      } else if (active.sawActive) {
-        active.deferredIdle = outcome
+        this.settleActive(active, this.idleOutcome(sessionId, update))
+      } else {
+        // Buffer any idle update arriving before `session/prompt` responds, even when no
+        // intermediate `running` state update preceded it.
+        active.deferredIdle = { update, receivedAt: performance.now() }
       }
       return
     }
 
     if (run.agentTurnActive) {
+      const outcome = this.idleOutcome(sessionId, update)
       const startedAt = run.agentTurnStartedAt ?? Date.now()
       run.agentTurnActive = false
       run.agentTurnStartedAt = null
@@ -967,10 +1192,14 @@ export class AcpV2Connection implements AgentConnection {
     }
   }
 
-  private idleOutcome(sessionId: string, update: IdleStateUpdate & { state: 'idle' }): IdleOutcome {
+  private idleOutcome(
+    sessionId: string,
+    update: IdleStateUpdate & { state: 'idle' },
+    receivedAt = performance.now(),
+  ): IdleOutcome {
     const activeCancel = this.cancelTraces.get(sessionId)
     if (activeCancel && activeCancel.responseAt === null) {
-      activeCancel.responseAt = performance.now()
+      activeCancel.responseAt = receivedAt
     }
     const called = this.gooseCalls.get(sessionId)?.tokens ?? null
     this.gooseCalls.delete(sessionId)
@@ -1091,6 +1320,11 @@ export class AcpV2Connection implements AgentConnection {
     this.pending.delete(sessionId)
     this.cancelTraces.delete(sessionId)
     this.acpMetrics.forget(sessionId)
+    this.agyStreamRetry?.forget(sessionId)
+    this.sessionProcesses.delete(sessionId)
+    this.codebuddyUnsyncedModels.delete(sessionId)
+    this.codebuddySyncedModels.delete(sessionId)
+    this.codebuddySyncInFlight.delete(sessionId)
     this.unregistered.add(sessionId)
     if (this.unregistered.size > CLOSED_SESSIONS) {
       this.unregistered.delete(this.unregistered.values().next().value!)
@@ -1126,6 +1360,11 @@ export class AcpV2Connection implements AgentConnection {
     this.cursorBooleanSelects.clear()
     this.agyConfigs.clear()
     this.agyPoisonedSessions.clear()
+    this.sessionProcesses.clear()
+    this.agyStreamRetry?.stop()
+    this.codebuddyUnsyncedModels.clear()
+    this.codebuddySyncedModels.clear()
+    this.codebuddySyncInFlight.clear()
     this.acpMetrics.stop()
     this.terminals.clearAll()
     this.connection.close()
@@ -1141,8 +1380,79 @@ export class AcpV2Connection implements AgentConnection {
     }
   }
 
+  private withCursorWorkspaceTrust<T>(
+    cwd: string,
+    options: SessionOptions,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    return runWithCursorWorkspaceTrust(
+      {
+        isCursor: this.cursor,
+        cwd,
+        hidden: options.hidden,
+        env: this.hooks.env,
+        home: this.hooks.home,
+        platform: this.hooks.platform,
+        log: (level, message) => this.hooks.log(level, message),
+      },
+      run,
+    )
+  }
+
   private async toAsyncError(error: unknown, sinceMs: number): Promise<AgentRequestError> {
     return this.verifyAgyAuthError(this.toError(error), sinceMs)
+  }
+
+  private recordSessionProcess(sessionId: string, meta: unknown): void {
+    if (typeof meta !== 'object' || meta === null) return
+    const raw = (meta as Record<string, unknown>)['sh.kettu/session-process']
+    if (typeof raw !== 'object' || raw === null) return
+    const { pid, startedAt } = raw as { pid?: unknown; startedAt?: unknown }
+    if (
+      typeof pid === 'number' &&
+      Number.isInteger(pid) &&
+      pid > 0 &&
+      typeof startedAt === 'number' &&
+      Number.isFinite(startedAt) &&
+      startedAt > 0
+    ) {
+      this.sessionProcesses.set(sessionId, { pid, startedAt })
+    }
+  }
+
+  private sessionProcessRoot(sessionId: string): ProcessId | undefined {
+    return (
+      this.sessionProcesses.get(sessionId) ??
+      this.sessionProcesses.get(this.rootOf(sessionId)) ??
+      this.hooks.process
+    )
+  }
+
+  private agyHomeDir(): string | null {
+    const platform = this.hooks.platform ?? (process.platform as Platform)
+    return (
+      this.hooks.home ??
+      (this.hooks.env
+        ? (getEnv(this.hooks.env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform) ?? null)
+        : null)
+    )
+  }
+
+  private hasConcurrentAgySession(sessionId: string, pid: number): boolean {
+    for (const [otherId, otherRun] of this.runs) {
+      if (otherId === sessionId) continue
+      if (otherRun.activePrompt || otherRun.state === 'running') {
+        if (this.sessionProcessRoot(otherId)?.pid === pid) return true
+      }
+    }
+    return false
+  }
+
+  private deliverModelRetry(sessionId: string, effect: ModelRetryEffect): void {
+    if (this.isClosed) return
+    const target = this.targets.get(sessionId)
+    if (!target || target.context().replaying) return
+    target.apply({ patches: [], effects: [effect] })
   }
 
   private async verifyAgyAuthError(
@@ -1165,6 +1475,7 @@ export class AcpV2Connection implements AgentConnection {
       (this.hooks.env !== undefined && getEnv(this.hooks.env, AGY_FILE_TOKEN_ENV, platform) === '1')
     const pids: number[] = []
     if (this.hooks.process?.pid) pids.push(this.hooks.process.pid)
+    for (const proc of this.sessionProcesses.values()) pids.push(proc.pid)
     const transient = await detectAgyRecentAcpTransientNetworkError({
       home,
       platform,
@@ -1203,6 +1514,13 @@ export class AcpV2Connection implements AgentConnection {
           code,
           data,
         )
+      }
+      const mediaBudgetError = agyInlineMediaBudgetErrorText(errorLike, {
+        agent: this.hooks.name,
+        version: this.version,
+      })
+      if (mediaBudgetError !== null) {
+        return new AgentRequestError('agent_error', mediaBudgetError, code, data)
       }
       const transientError = agyTransientNetworkText(errorLike)
       if (transientError !== null) {
@@ -1306,8 +1624,15 @@ export class AcpV2Connection implements AgentConnection {
     this.version = result.version
     this.canCloseSession = result.capabilities.closeSession
     this.fullAccess = this.agy && offersFullAccess(result.version, init._meta)
+    this.codebuddyNoPersist =
+      this.codebuddy && offersSessionFlag(init._meta, CODEBUDDY_NO_PERSIST_FLAG)
     this.agyAppDataDirRouting = this.agy && offersSessionArg(init._meta, AGY_APP_DATA_DIR_FLAG)
-    this.removal = hiddenRemoval(this.hooks.agentId, result.capabilities, result.version)
+    this.removal = hiddenRemoval(
+      this.hooks.agentId,
+      result.capabilities,
+      result.version,
+      init._meta,
+    )
     return result
   }
 
@@ -1325,6 +1650,49 @@ export class AcpV2Connection implements AgentConnection {
           minVersion: AGY_FORK_MIN_VERSION,
         })
     return new AgentRequestError('agent_error', message)
+  }
+
+  private agyForkSubagentUnsupportedError(error: unknown): ForkSubagentUnsupportedError {
+    const agent = this.hooks.name ?? t('agent.theAgent')
+    const candidate = error as { code?: unknown; data?: unknown } | null | undefined
+    const code = typeof candidate?.code === 'number' ? candidate.code : null
+    return new ForkSubagentUnsupportedError(
+      t('session.cannotForkAgySubagent', { agent }),
+      code,
+      candidate?.data,
+    )
+  }
+
+  private agyRewindSubagentUnsupportedError(error: unknown): RewindUnsupportedError {
+    const agent = this.hooks.name ?? t('agent.theAgent')
+    const candidate = error as { code?: unknown; data?: unknown } | null | undefined
+    const code = typeof candidate?.code === 'number' ? candidate.code : null
+    return new RewindUnsupportedError(
+      t('rewind.agySubagentUnsupported', { agent }),
+      'subagent',
+      code,
+      candidate?.data,
+    )
+  }
+
+  private async canAgyForkRewind(sessionId: string): Promise<boolean> {
+    for (const parentId of this.subagentParents.values()) {
+      if (parentId === sessionId) return false
+    }
+    const dir =
+      this.agyAppDataDirs.get(sessionId) ??
+      (this.hooks.agyAppDataDir
+        ? await this.hooks.agyAppDataDir(sessionId).catch(() => null)
+        : null)
+    const store =
+      this.hooks.agyStore ??
+      agyStore(agyStoreFile(this.hooks.home, dir ?? DEFAULT_AGY_APP_DATA_DIR))
+    try {
+      const rows = await store([sessionId])
+      return rows.length === 0
+    } catch {
+      return true
+    }
   }
 
   /** 解析并缓存 Antigravity 会话所属的 `--app-data-dir`，必要时附带到路由器 `_meta`。 */
@@ -1437,7 +1805,10 @@ export class AcpV2Connection implements AgentConnection {
   }
 
   /** 在向 Antigravity 发送 `session/prompt` 前核验模型参数，避免透传空/占位 `plan model`。 */
-  private async ensureAgyModelBeforePrompt(sessionId: string): Promise<void> {
+  private async ensureAgyModelBeforePrompt(
+    sessionId: string,
+    isAborted?: () => boolean,
+  ): Promise<void> {
     if (!this.agy) return
     const current = this.knownAgyConfig(sessionId)
     const modelOption = agyModelOptionOf(current)
@@ -1446,6 +1817,7 @@ export class AcpV2Connection implements AgentConnection {
     if (fallback !== null) {
       try {
         const updated = await this.setConfigOption(sessionId, modelOption.id, fallback)
+        if (this.isClosed || !this.runs.has(sessionId)) return
         const merged = mergePreservedConfig(current, updated)
         this.agyConfigs.set(sessionId, merged)
         const afterModel = agyModelOptionOf(merged)
@@ -1457,18 +1829,145 @@ export class AcpV2Connection implements AgentConnection {
           })
           return
         }
+        if (isAborted?.()) return
       } catch (error) {
+        if (isAborted?.() || this.isClosed) return
         this.hooks.log(
           'warn',
           `agy session ${sessionId} pre-prompt fallback model ${fallback} failed: ${(error as Error).message}`,
         )
       }
     }
+    if (isAborted?.() || this.isClosed) return
     this.agyPoisonedSessions.add(sessionId)
     throw new AgentRequestError(
       'agent_error',
       t('antigravity.model.notSpecified', { agent: this.hooks.name ?? 'Google Antigravity' }),
     )
+  }
+
+  private noteCodebuddyUnsyncedModel(
+    sessionId: string,
+    config: readonly ConfigOption[],
+    options: SessionOptions,
+  ): void {
+    if (!this.codebuddy) return
+    if (options.hidden === 'options' || options.hidden === 'limits') {
+      this.codebuddyUnsyncedModels.delete(sessionId)
+      this.codebuddySyncedModels.add(sessionId)
+      return
+    }
+    this.codebuddySyncedModels.delete(sessionId)
+    const selection = codebuddyModelSelection(config)
+    if (selection) this.codebuddyUnsyncedModels.set(sessionId, selection)
+    else this.codebuddyUnsyncedModels.delete(sessionId)
+  }
+
+  private markCodebuddyModelSynced(sessionId: string): void {
+    this.codebuddySyncedModels.add(sessionId)
+    this.codebuddyUnsyncedModels.delete(sessionId)
+  }
+
+  private async syncCodebuddyModel(sessionId: string): Promise<CodebuddyModelSyncResult> {
+    if (!this.codebuddy || this.isClosed) return { status: 'synced', config: null }
+    const existing = this.codebuddySyncInFlight.get(sessionId)
+    if (existing) return existing
+    const pending = this.codebuddyUnsyncedModels.get(sessionId)
+    if (!pending) return { status: 'synced', config: null }
+    const run = (async (): Promise<CodebuddyModelSyncResult> => {
+      try {
+        const response = await this.call(() =>
+          this.connection.agent.request(methods.agent.session.setConfigOption, {
+            sessionId,
+            configId: pending.optionId,
+            type: 'id' as const,
+            value: pending.value,
+          }),
+        )
+        this.markCodebuddyModelSynced(sessionId)
+        return { status: 'synced', config: this.mapConfig(response.configOptions) }
+      } catch (error) {
+        if (this.isClosed || (error instanceof AgentRequestError && error.kind === 'closed')) {
+          return { status: 'synced', config: null }
+        }
+        if (error instanceof AgentRequestError && error.code === -32601) {
+          this.markCodebuddyModelSynced(sessionId)
+          this.hooks.log(
+            'warn',
+            `CodeBuddy session ${sessionId} does not support syncing initial model ${pending.value}: ${error.message}`,
+          )
+          return { status: 'unsupported' }
+        }
+        this.hooks.log(
+          'warn',
+          `CodeBuddy session ${sessionId} failed to sync initial model ${pending.value}: ${(error as Error).message}`,
+        )
+        return { status: 'failed', model: pending.value, error }
+      }
+    })().finally(() => {
+      if (this.codebuddySyncInFlight.get(sessionId) === run) {
+        this.codebuddySyncInFlight.delete(sessionId)
+      }
+    })
+    this.codebuddySyncInFlight.set(sessionId, run)
+    return run
+  }
+
+  private codebuddySyncError(model: string, error: unknown): AgentRequestError {
+    if (
+      error instanceof AgentRequestError &&
+      (error.kind === 'closed' || error.kind === 'auth_required')
+    ) {
+      return error
+    }
+    const detail = error instanceof Error ? error.message : String(error)
+    return new AgentRequestError(
+      'agent_error',
+      t('codebuddy.model.syncFailed', {
+        agent: this.hooks.name ?? 'Codebuddy Code',
+        model,
+        error: detail,
+      }),
+      error instanceof AgentRequestError ? error.code : null,
+      error instanceof AgentRequestError ? error.data : undefined,
+    )
+  }
+
+  private async ensureCodebuddyModelBeforePrompt(
+    sessionId: string,
+    isAborted?: () => boolean,
+  ): Promise<void> {
+    if (!this.codebuddy || !this.codebuddyUnsyncedModels.has(sessionId)) return
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (isAborted?.() || this.isClosed || !this.runs.has(sessionId)) return
+      if (!this.codebuddyUnsyncedModels.has(sessionId)) return
+      const outcome = await this.syncCodebuddyModel(sessionId)
+      if (isAborted?.() || this.isClosed || !this.runs.has(sessionId)) return
+      if (outcome.status === 'unsupported') return
+      if (outcome.status === 'synced') {
+        const updated = outcome.config
+        if (!updated || updated.length === 0) return
+        const target = this.targets.get(sessionId)
+        if (!target) return
+        const current = target.context().thread.session.config
+        const merged = mergeConfig(current, updated)
+        if (JSON.stringify(current) !== JSON.stringify(merged)) {
+          target.apply({
+            patches: [{ op: 'session.update', changes: { config: merged } }],
+            effects: [],
+          })
+        }
+        return
+      }
+      if (!this.codebuddyUnsyncedModels.has(sessionId)) return
+      if (
+        attempt === 0 &&
+        !(outcome.error instanceof AgentRequestError && outcome.error.kind === 'auth_required')
+      ) {
+        continue
+      }
+      throw this.codebuddySyncError(outcome.model, outcome.error)
+    }
   }
 
   private extraDirectories(
@@ -1498,24 +1997,31 @@ export class AcpV2Connection implements AgentConnection {
   }
 
   async newSession(cwd: string, options: SessionOptions = {}): Promise<OpenedSession> {
-    const meta = sessionMeta(this.hooks.agentId, options)
+    const baseMeta = sessionMeta(this.hooks.agentId, options)
+    const meta =
+      this.codebuddyNoPersist && options.hidden !== undefined
+        ? { ...baseMeta, [SESSION_FLAG_META]: true }
+        : baseMeta
     const servers = v2McpServers(options.mcpServers, this.mcpSupport)
-    const response = await this.call(() =>
-      this.connection.agent.request(methods.agent.session.new, {
-        cwd,
-        ...this.extraDirectories(options),
-        ...(servers.length > 0 ? { mcpServers: servers } : {}),
-        ...(this.supportsSystemPrompt && options.systemPromptAppend
-          ? {
-              systemPrompt: {
-                mode: 'append' as const,
-                content: [{ type: 'text' as const, text: options.systemPromptAppend }],
-              },
-            }
-          : {}),
-        ...(meta ? { _meta: meta } : {}),
-      }),
+    const response = await this.withCursorWorkspaceTrust(cwd, options, () =>
+      this.call(() =>
+        this.connection.agent.request(methods.agent.session.new, {
+          cwd,
+          ...this.extraDirectories(options),
+          ...(servers.length > 0 ? { mcpServers: servers } : {}),
+          ...(this.supportsSystemPrompt && options.systemPromptAppend
+            ? {
+                systemPrompt: {
+                  mode: 'append' as const,
+                  content: [{ type: 'text' as const, text: options.systemPromptAppend }],
+                },
+              }
+            : {}),
+          ...(meta ? { _meta: meta } : {}),
+        }),
+      ),
     )
+    this.recordSessionProcess(response.sessionId, response._meta)
     if (options.hidden) {
       this.hiddenCwds.set(response.sessionId, cwd)
       if (!this.hiddenSessions) this.unprompted.add(response.sessionId)
@@ -1531,7 +2037,11 @@ export class AcpV2Connection implements AgentConnection {
         requireModelOption: !options.hidden,
       },
     )
-    if (!options.hidden) this.rememberAgyMode(response.sessionId, config)
+    if (!options.hidden) {
+      this.rememberAgyMode(response.sessionId, config)
+      this.syncFullAccessState(response.sessionId, config, options.fullAccess === true)
+    }
+    this.noteCodebuddyUnsyncedModel(response.sessionId, config, options)
     return {
       sessionId: response.sessionId,
       config,
@@ -1555,15 +2065,17 @@ export class AcpV2Connection implements AgentConnection {
     run.replay = { expected: true, sawComplete: false }
     let response
     try {
-      response = await this.call(() =>
-        this.connection.agent.request(methods.agent.session.resume, {
-          sessionId,
-          cwd,
-          ...this.extraDirectories(options),
-          ...(servers.length > 0 ? { mcpServers: servers } : {}),
-          replayFrom: { type: 'start' },
-          ...(meta ? { _meta: meta } : {}),
-        }),
+      response = await this.withCursorWorkspaceTrust(cwd, options, () =>
+        this.call(() =>
+          this.connection.agent.request(methods.agent.session.resume, {
+            sessionId,
+            cwd,
+            ...this.extraDirectories(options),
+            ...(servers.length > 0 ? { mcpServers: servers } : {}),
+            replayFrom: { type: 'start' },
+            ...(meta ? { _meta: meta } : {}),
+          }),
+        ),
       )
     } finally {
       const replay = run.replay
@@ -1572,13 +2084,18 @@ export class AcpV2Connection implements AgentConnection {
         this.hooks.log('warn', `ACP v2 replay for ${sessionId} ended without replay_complete`)
       }
     }
+    this.recordSessionProcess(sessionId, response._meta)
     this.applySetupCommands(sessionId, mapV2Commands(response.availableCommands))
     const config = await this.ensureAgyModelForSession(
       sessionId,
       this.mapConfig(response.configOptions),
       { applyRemote: options.hidden !== 'options' && options.hidden !== 'limits' },
     )
-    if (!options.hidden) this.rememberAgyMode(sessionId, config)
+    if (!options.hidden) {
+      this.rememberAgyMode(sessionId, config)
+      this.syncFullAccessState(sessionId, config, options.fullAccess === true)
+    }
+    this.noteCodebuddyUnsyncedModel(sessionId, config, options)
     return { config }
   }
 
@@ -1592,15 +2109,18 @@ export class AcpV2Connection implements AgentConnection {
     const hasMeta = Object.keys(meta).length > 0
     const servers = v2McpServers(options.mcpServers, this.mcpSupport)
     this.clearChildrenOf(sessionId)
-    const response = await this.call(() =>
-      this.connection.agent.request(methods.agent.session.resume, {
-        sessionId,
-        cwd,
-        ...this.extraDirectories(options),
-        ...(servers.length > 0 ? { mcpServers: servers } : {}),
-        ...(hasMeta ? { _meta: meta } : {}),
-      }),
+    const response = await this.withCursorWorkspaceTrust(cwd, options, () =>
+      this.call(() =>
+        this.connection.agent.request(methods.agent.session.resume, {
+          sessionId,
+          cwd,
+          ...this.extraDirectories(options),
+          ...(servers.length > 0 ? { mcpServers: servers } : {}),
+          ...(hasMeta ? { _meta: meta } : {}),
+        }),
+      ),
     )
+    this.recordSessionProcess(sessionId, response._meta)
     this.applySetupCommands(sessionId, mapV2Commands(response.availableCommands))
     const previousModel = this.agy
       ? agyModelOptionOf(this.knownAgyConfig(sessionId))?.value
@@ -1613,7 +2133,11 @@ export class AcpV2Connection implements AgentConnection {
         preferredModel: previousModel,
       },
     )
-    if (!options.hidden) this.rememberAgyMode(sessionId, config)
+    if (!options.hidden) {
+      this.rememberAgyMode(sessionId, config)
+      this.syncFullAccessState(sessionId, config, options.fullAccess === true)
+    }
+    this.noteCodebuddyUnsyncedModel(sessionId, config, options)
     return { config }
   }
 
@@ -1646,22 +2170,24 @@ export class AcpV2Connection implements AgentConnection {
     const servers = v2McpServers(options.mcpServers, this.mcpSupport)
     const open = (flagged: boolean) => {
       const sent = flagged ? { ...(forkMeta ?? {}), [SESSION_FLAG_META]: true } : forkMeta
-      return this.call(() =>
-        this.connection.agent.request(methods.agent.session.fork, {
-          sessionId,
-          cwd,
-          ...this.extraDirectories(options),
-          ...(servers.length > 0 ? { mcpServers: servers } : {}),
-          ...(this.supportsSystemPrompt && options.systemPromptAppend && !options.hidden
-            ? {
-                systemPrompt: {
-                  mode: 'append' as const,
-                  content: [{ type: 'text' as const, text: options.systemPromptAppend }],
-                },
-              }
-            : {}),
-          ...(sent ? { _meta: sent } : {}),
-        }),
+      return this.withCursorWorkspaceTrust(cwd, options, () =>
+        this.call(() =>
+          this.connection.agent.request(methods.agent.session.fork, {
+            sessionId,
+            cwd,
+            ...this.extraDirectories(options),
+            ...(servers.length > 0 ? { mcpServers: servers } : {}),
+            ...(this.supportsSystemPrompt && options.systemPromptAppend && !options.hidden
+              ? {
+                  systemPrompt: {
+                    mode: 'append' as const,
+                    content: [{ type: 'text' as const, text: options.systemPromptAppend }],
+                  },
+                }
+              : {}),
+            ...(sent ? { _meta: sent } : {}),
+          }),
+        ),
       )
     }
     const full = this.agy && this.fullAccess && options.fullAccess === true && !options.hidden
@@ -1669,6 +2195,14 @@ export class AcpV2Connection implements AgentConnection {
     try {
       response = await open(full)
     } catch (error) {
+      if (this.agy && isAgyForkSubagentUnsupportedError(error)) {
+        if (options.hidden) {
+          throw new SideQuestionUnsupported(
+            'Antigravity does not support forking conversations that have invoked subagents',
+          )
+        }
+        throw this.agyForkSubagentUnsupportedError(error)
+      }
       if (this.agy && isAgyForkUnsupportedError(error)) {
         throw this.agyForkUnsupportedError()
       }
@@ -1681,12 +2215,21 @@ export class AcpV2Connection implements AgentConnection {
       try {
         response = await open(false)
       } catch (retryError) {
+        if (this.agy && isAgyForkSubagentUnsupportedError(retryError)) {
+          if (options.hidden) {
+            throw new SideQuestionUnsupported(
+              'Antigravity does not support forking conversations that have invoked subagents',
+            )
+          }
+          throw this.agyForkSubagentUnsupportedError(retryError)
+        }
         if (this.agy && isAgyForkUnsupportedError(retryError)) {
           throw this.agyForkUnsupportedError()
         }
         throw retryError
       }
     }
+    this.recordSessionProcess(response.sessionId, response._meta)
     if (options.hidden) this.hiddenCwds.set(response.sessionId, cwd)
     if (this.agy) {
       if (options.hidden) {
@@ -1718,7 +2261,11 @@ export class AcpV2Connection implements AgentConnection {
         config = [...config, { ...sourceMode, value: HELD_MODE, pending: undefined }]
       }
     }
-    if (!options.hidden) this.rememberAgyMode(response.sessionId, config)
+    if (!options.hidden) {
+      this.rememberAgyMode(response.sessionId, config)
+      this.syncFullAccessState(response.sessionId, config, options.fullAccess === true)
+    }
+    this.noteCodebuddyUnsyncedModel(response.sessionId, config, options)
     return {
       sessionId: response.sessionId,
       config,
@@ -1741,6 +2288,12 @@ export class AcpV2Connection implements AgentConnection {
     try {
       forked = await this.forkSession(sessionId, cwd, {}, target)
     } catch (error) {
+      if (
+        error instanceof ForkSubagentUnsupportedError ||
+        isAgyForkSubagentUnsupportedError(error)
+      ) {
+        throw this.agyRewindSubagentUnsupportedError(error)
+      }
       if (isAgyForkInvalidPointError(error)) {
         throw new RewindPointMissingError(t('rewind.noPoint'))
       }
@@ -1783,6 +2336,11 @@ export class AcpV2Connection implements AgentConnection {
 
   private forgetSession(sessionId: string): void {
     const run = this.runs.get(sessionId)
+    if (run?.pendingPrompt) {
+      const pending = run.pendingPrompt
+      run.pendingPrompt = null
+      pending.cancel()
+    }
     if (run?.activePrompt) {
       const active = run.activePrompt
       run.activePrompt = null
@@ -1792,13 +2350,19 @@ export class AcpV2Connection implements AgentConnection {
     this.pending.delete(sessionId)
     this.hiddenCwds.delete(sessionId)
     this.acpMetrics.forget(sessionId)
+    this.agyStreamRetry?.forget(sessionId)
+    this.sessionProcesses.delete(sessionId)
     this.unprompted.delete(sessionId)
     this.agyHidden.delete(sessionId)
+    this.fullAccessSessions.delete(sessionId)
     this.agyDirtyHidden.delete(sessionId)
     this.agyAppDataDirs.delete(sessionId)
     this.agyModes.delete(sessionId)
     this.agyConfigs.delete(sessionId)
     this.agyPoisonedSessions.delete(sessionId)
+    this.codebuddyUnsyncedModels.delete(sessionId)
+    this.codebuddySyncedModels.delete(sessionId)
+    this.codebuddySyncInFlight.delete(sessionId)
     this.terminals.clearSession(sessionId)
     this.clearChildrenOf(sessionId)
     this.gooseCalls.delete(sessionId)
@@ -1873,6 +2437,37 @@ export class AcpV2Connection implements AgentConnection {
     return { sessions: merged.sessions, nextCursor: merged.nextCursor }
   }
 
+  private beginPendingPrompt(run: SessionRunState): {
+    pending: PendingPrompt
+    settled: Promise<'cancelled'>
+  } {
+    let resolveCancelled!: () => void
+    let rejectClosed!: (error: unknown) => void
+    const settled = new Promise<'cancelled'>((resolve, reject) => {
+      resolveCancelled = () => resolve('cancelled')
+      rejectClosed = reject
+    })
+    // Avoid unhandled rejections if connection close settles after preparation finishes.
+    settled.catch(() => {})
+    const pending: PendingPrompt = {
+      cancelled: false,
+      settled: false,
+      cancel: () => {
+        if (pending.settled) return
+        pending.settled = true
+        pending.cancelled = true
+        resolveCancelled()
+      },
+      reject: (error) => {
+        if (pending.settled) return
+        pending.settled = true
+        rejectClosed(error)
+      },
+    }
+    run.pendingPrompt = pending
+    return { pending, settled }
+  }
+
   async prompt(
     sessionId: string,
     prompt: readonly PromptBlock[],
@@ -1884,11 +2479,37 @@ export class AcpV2Connection implements AgentConnection {
     if (this.agy && this.agyHidden.has(sessionId)) {
       this.agyDirtyHidden.add(sessionId)
     }
-    await this.ensureAgyModelBeforePrompt(sessionId)
     const run = this.runOf(sessionId)
+    if (this.agy || (this.codebuddy && this.codebuddyUnsyncedModels.has(sessionId))) {
+      const { pending, settled } = this.beginPendingPrompt(run)
+      try {
+        const prep = (
+          this.agy
+            ? this.ensureAgyModelBeforePrompt(sessionId, () => pending.settled)
+            : this.ensureCodebuddyModelBeforePrompt(sessionId, () => pending.settled)
+        ).then(() => 'ready' as const)
+        // Avoid unhandled rejections if cancellation settles before an in-flight fallback fails.
+        prep.catch(() => {})
+        const outcome = await Promise.race([prep, settled])
+        if (outcome !== 'ready' || pending.cancelled) {
+          if (run.pendingPrompt === pending) run.pendingPrompt = null
+          return { stopReason: 'cancelled', tokens: null, models: [] }
+        }
+      } catch (error) {
+        if (run.pendingPrompt === pending) run.pendingPrompt = null
+        if (pending.cancelled) {
+          return { stopReason: 'cancelled', tokens: null, models: [] }
+        }
+        throw error
+      }
+      // Hand off synchronously to `run.activePrompt` with no await gap so `cancel()` always
+      // sees either `pendingPrompt` or `activePrompt`.
+      if (run.pendingPrompt === pending) run.pendingPrompt = null
+    }
     this.cancelTraces.delete(sessionId)
     this.gooseCalls.delete(sessionId)
     this.acpMetrics.onPromptStart(sessionId)
+    this.agyStreamRetry?.onPromptStart(sessionId)
 
     // If an agent-initiated foreground turn is already active, join it cleanly.
     if (run.agentTurnActive) {
@@ -1907,10 +2528,11 @@ export class AcpV2Connection implements AgentConnection {
       resolveTurn = resolve
       rejectTurn = reject
     })
+    // Avoid unhandled rejections if connection close settles `turnDone` while `session/prompt` fails.
+    turnDone.catch(() => {})
 
     const active: ActivePrompt = {
       accepted: false,
-      sawActive: run.state === 'running' || run.state === 'requires_action',
       deferredIdle: null,
       resolve: resolveTurn,
       reject: rejectTurn,
@@ -1929,13 +2551,19 @@ export class AcpV2Connection implements AgentConnection {
       sent?.(response.messageId)
       active.accepted = true
       if (active.deferredIdle) {
-        const outcome = active.deferredIdle
+        const deferred = active.deferredIdle
         active.deferredIdle = null
-        if (run.activePrompt === active) run.activePrompt = null
-        this.settleActive(active, outcome)
+        if (run.activePrompt === active) {
+          run.activePrompt = null
+          this.settleActive(
+            active,
+            this.idleOutcome(sessionId, deferred.update, deferred.receivedAt),
+          )
+        }
       }
     } catch (error) {
       if (run.activePrompt === active) run.activePrompt = null
+      this.agyStreamRetry?.onPromptEnd(sessionId)
       if (this.agy && isAgyPoisonedModelError(error)) {
         this.agyPoisonedSessions.add(sessionId)
       }
@@ -1953,16 +2581,23 @@ export class AcpV2Connection implements AgentConnection {
       }
       this.logCancelTiming(sessionId, { stopReason: null, failed: true })
       throw resolved
+    } finally {
+      this.agyStreamRetry?.onPromptEnd(sessionId)
     }
   }
 
-  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
-    return (await this.collectWithUsage(sessionId, prompt)).texts
+  async collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]> {
+    return (await this.collectWithUsage(sessionId, prompt, options)).texts
   }
 
   async collectWithUsage(
     sessionId: string,
     prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
   ): Promise<CollectedTurn> {
     const startedAt = performance.now()
     const order: string[] = []
@@ -1972,6 +2607,13 @@ export class AcpV2Connection implements AgentConnection {
     this.acpMetrics.forget(sessionId)
     const collector: V2HiddenCollector = {
       onUpdate: (update) => {
+        if (
+          SessionUpdate.isAgentMessageChunk(update) ||
+          SessionUpdate.isAgentThoughtChunk(update) ||
+          SessionUpdate.isAgentMessage(update)
+        ) {
+          options?.onActivity?.()
+        }
         if (SessionUpdate.isAgentMessageChunk(update) && ContentBlock.isText(update.content)) {
           if (!byId.has(update.messageId)) {
             order.push(update.messageId)
@@ -2090,6 +2732,13 @@ export class AcpV2Connection implements AgentConnection {
   async cancel(sessionId: string): Promise<void> {
     const collector = this.collectors.get(sessionId)
     if (collector) collector.cancelled = true
+    const run = this.runs.get(sessionId)
+    if (run?.pendingPrompt) {
+      run.pendingPrompt.cancel()
+      if (!run.agentTurnActive && run.state !== 'running' && run.state !== 'requires_action') {
+        return
+      }
+    }
     const trace: AcpV2CancelTrace = {
       startedAt: performance.now(),
       notifiedAt: null,
@@ -2181,15 +2830,30 @@ export class AcpV2Connection implements AgentConnection {
     optionId: string,
     value: string | boolean,
   ): Promise<ConfigOption[]> {
-    if (
-      this.agy &&
-      isAgyModelOptionId(optionId, this.knownAgyConfig(sessionId)) &&
-      !isValidAgyModelId(value)
-    ) {
+    const isAgyModelSwitch =
+      this.agy && isAgyModelOptionId(optionId, this.knownAgyConfig(sessionId))
+    if (isAgyModelSwitch && !isValidAgyModelId(value)) {
       throw new AgentRequestError(
         'agent_error',
         t('antigravity.model.invalid', { model: String(value) }),
       )
+    }
+    const knownConfig = this.targets.get(sessionId)?.context().thread.session.config ?? []
+    const isCodebuddyModelSwitch =
+      this.codebuddy &&
+      typeof value === 'string' &&
+      (optionId === 'model' ||
+        this.codebuddyUnsyncedModels.get(sessionId)?.optionId === optionId ||
+        knownConfig.some((option) => option.id === optionId && option.category === 'model'))
+    if (isCodebuddyModelSwitch) {
+      const syncing = this.codebuddySyncInFlight.get(sessionId)
+      if (syncing) await syncing.catch(() => {})
+    } else if (
+      this.codebuddy &&
+      this.codebuddyUnsyncedModels.has(sessionId) &&
+      isCodebuddyModelDependentOption(optionId, knownConfig)
+    ) {
+      await this.syncCodebuddyModel(sessionId)
     }
     const wireValue = this.cursor
       ? encodeCursorConfigValue(optionId, value, this.cursorBooleanSelects)
@@ -2205,25 +2869,77 @@ export class AcpV2Connection implements AgentConnection {
         ),
       )
     } catch (error) {
-      if (
-        this.agy &&
-        isAgyModelOptionId(optionId, this.knownAgyConfig(sessionId)) &&
-        isAgyPoisonedModelError(error)
-      ) {
+      if (isAgyModelSwitch && isAgyPoisonedModelError(error)) {
         this.agyPoisonedSessions.add(sessionId)
       }
       throw error
     }
-    const mapped = this.mapConfig(response.configOptions)
+    if (isCodebuddyModelSwitch) {
+      this.markCodebuddyModelSynced(sessionId)
+    }
+    let mapped = this.mapConfig(response.configOptions)
     if (this.agy) {
-      const merged = mergePreservedConfig(this.agyConfigs.get(sessionId) ?? [], mapped)
+      if (isAgyModelSwitch) {
+        const { config: clampedConfig, clamped } = clampConfigThoughtLevel(mapped)
+        if (clamped) {
+          try {
+            const effortRes = await this.call(() =>
+              this.connection.agent.request(methods.agent.session.setConfigOption, {
+                sessionId,
+                configId: clamped.id,
+                type: 'id' as const,
+                value: clamped.value,
+              }),
+            )
+            mapped = clampConfigThoughtLevel(this.mapConfig(effortRes.configOptions)).config
+          } catch {
+            mapped = clampedConfig
+          }
+        }
+      }
+      const prevCached = this.agyConfigs.get(sessionId) ?? []
+      const baseCached = isAgyModelSwitch
+        ? prevCached.filter((option) => option.category !== 'thought_level')
+        : prevCached
+      const merged = mergePreservedConfig(baseCached, mapped)
       this.agyConfigs.set(sessionId, merged)
       const modelOption = agyModelOptionOf(merged)
       if (modelOption && isValidAgyModelId(modelOption.value)) {
         this.agyPoisonedSessions.delete(sessionId)
       }
     }
+    this.syncFullAccessState(
+      sessionId,
+      mapped,
+      typeof value === 'string' && isFullAccessMode(value),
+    )
     return mapped
+  }
+
+  private syncFullAccessState(
+    sessionId: string,
+    config: readonly ConfigOption[],
+    explicitFullAccess: boolean,
+  ): void {
+    const modeOption = config.find(
+      (option) => option.category === 'mode' && option.type === 'select',
+    )
+    if (modeOption && typeof modeOption.value === 'string') {
+      if (isFullAccessMode(modeOption.value)) this.fullAccessSessions.add(sessionId)
+      else this.fullAccessSessions.delete(sessionId)
+      return
+    }
+    if (explicitFullAccess) this.fullAccessSessions.add(sessionId)
+  }
+
+  private isSessionFullAccess(sessionId: string, target: SessionTarget): boolean {
+    const rootId = this.rootOf(sessionId)
+    if (this.fullAccessSessions.has(sessionId) || this.fullAccessSessions.has(rootId)) return true
+    const config = target.context().thread.session.config
+    const modeOption = config.find(
+      (option) => option.category === 'mode' && option.type === 'select',
+    )
+    return typeof modeOption?.value === 'string' && isFullAccessMode(modeOption.value)
   }
 
   isAgySessionPoisoned(sessionId: string): boolean {

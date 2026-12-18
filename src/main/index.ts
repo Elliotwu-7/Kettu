@@ -23,6 +23,7 @@ import { ATTENTION_SETTING } from '@shared/attention'
 import { electronApp, optimizer } from '@electron-toolkit/utils'
 import { ARTIFACT_ID, parseArtifactRef } from '@shared/artifacts'
 import { BROWSER_PARTITION, isDraftBrowserSession, sessionBrowserTabsOf } from '@shared/browser'
+import { inferExtensionDownloadTarget } from '@shared/browser-extension-updates'
 import { browserHostFile } from '@shared/browser-host'
 import { IDLE_CONTROL } from '@shared/control'
 import { guardKettuFetch } from '@shared/kettu-hosts'
@@ -32,6 +33,7 @@ import {
   ARTIFACT_RECORDS,
   type DiagnosticsStatus,
   type HostAttention,
+  type HostUpdatesUnavailableReason,
 } from '@shared/remote/host-admin'
 import { restartWaitsFor, type UpdateStatus } from '@shared/updates'
 import { deviceId } from '@shared/remote/device'
@@ -108,10 +110,11 @@ import { handleHostBridgeCall } from './host-bridge'
 import { RemoteBrowser } from './browser/remote'
 import { BrowserTabsReporter } from './browser/tabs-reporter'
 import { BrowserViews } from './browser/views'
+import { BrowserExtensionUpdater } from './browser/extension-updates'
 import { ExternalBrowserManager } from './browser/external'
 import { BrowserTools } from './browser/tools'
 import { BrowserOriginStore } from './browser/origins'
-import { SiteIcons } from './browser/site-icons'
+import { createNetIconFetch, SiteIcons } from './browser/site-icons'
 import { startSignIns } from './browser/signins'
 import {
   asksForDebug,
@@ -494,6 +497,11 @@ async function start(): Promise<void> {
   // Release notes fetched from GitHub Releases, honoring the app's proxy without cookies or HTTP cache.
   const releaseNotesSession = session.fromPartition('kettu-release-notes', { cache: false })
   let releaseNotesProxy = releaseNotesSession.setProxy(sessionProxy(settings.get().proxy))
+  // Offline browser extension update checks and verified zip downloads, honoring proxy without cookies.
+  const extensionUpdatesSession = session.fromPartition('kettu-extension-updates', {
+    cache: false,
+  })
+  let extensionUpdatesProxy = extensionUpdatesSession.setProxy(sessionProxy(settings.get().proxy))
   // Dedicated session pinned to OS system proxy mode so agent-host and plugins can query
   // Chromium's native Windows/macOS/Linux proxy stack (including PAC and bypass rules).
   const systemProxySession = session.fromPartition('kettu-system-proxy', { cache: false })
@@ -589,7 +597,11 @@ async function start(): Promise<void> {
       initialTweaks: themeTweaks,
       sourcesFile: themeSourcesFile,
       pluginFile: pluginThemesFile,
-      market: { call: callMarket, cloudEnabled: cloudOn },
+      market: {
+        call: callMarket,
+        cloudEnabled: cloudOn,
+        signedIn: () => accountRef?.status().state === 'signed-in',
+      },
       select: (id) => settings.update({ appearance: { colorTheme: id } }),
       changed: (state, chosen) => {
         if (!themes.isSafeMode() && state.chosen !== trackedThemeId) {
@@ -788,16 +800,11 @@ async function start(): Promise<void> {
   })
   void browserProxy.sync(settings.get().proxy, settings.get().browser.proxy)
   const siteIcons = SiteIcons.open(userDataPath, {
-    fetch: async (url, init) => {
-      await browserProxy.ready()
-      if (init.redirect !== 'manual') {
-        return browserSession.fetch(url, init) as unknown as Promise<Response>
-      }
-      // Electron's session.fetch rejects with "Redirect was cancelled" when redirect is 'manual';
-      // net.request exposes the redirect target via its 'redirect' event so SiteIcons can check
-      // every 3xx hop against its SSRF guard.
-      return fetchManualRedirect(browserSession, url, init.signal ?? undefined)
-    },
+    fetch: createNetIconFetch({
+      request: (options) => net.request(options),
+      session: browserSession,
+      beforeRequest: () => browserProxy.ready(),
+    }),
     changed: (event) => broadcast('browser:site-icon', event),
   })
   const signIns = await startSignIns(userDataPath, browserSession.cookies, (sites) =>
@@ -811,11 +818,10 @@ async function start(): Promise<void> {
   const hostRef: { current: AgentHost | null } = { current: null }
   const hostSessionsRef: { current: HostSessions | null } = { current: null }
   let remoteBrowserRef: RemoteBrowser | null = null
+  const browserSessionHostOf = (sessionId: string): string | null =>
+    remoteBrowserRef?.hostOf(sessionId) ?? hostSessionsRef.current?.hostOfSession(sessionId) ?? null
   const browserTabsReporter = new BrowserTabsReporter({
-    hostOf: (sessionId) =>
-      remoteBrowserRef?.hostOf(sessionId) ??
-      hostSessionsRef.current?.hostOfSession(sessionId) ??
-      null,
+    hostOf: browserSessionHostOf,
     reportLocal: (sessionId, tabs) => hostRef.current?.browserTabs(sessionId, tabs),
     syncLocal: (sessions) => hostRef.current?.syncBrowserTabs(sessions),
     reportRemote: (hostId, sessionId, tabs) =>
@@ -876,6 +882,7 @@ async function start(): Promise<void> {
     createDevToolsWindow: (title) => createDevToolsWindow(title),
   })
   browserViewsRef.current = browserViews
+  let browserExtensionUpdater: BrowserExtensionUpdater | null = null
   const externalBrowser = new ExternalBrowserManager({
     env: {
       platform: process.platform,
@@ -895,6 +902,7 @@ async function start(): Promise<void> {
     isInjecting: (tabId) => browserTools?.isInjecting(tabId) ?? false,
     gateControl: (sessionId) => browserTools?.gateControl(sessionId) ?? Promise.resolve(),
     checkOrigin: (sessionId, url) => browserViews.checkOrigin(sessionId, url),
+    needsOriginApproval: (sessionId, url) => browserViews.needsOriginApproval(sessionId, url),
     watchTarget: (tabId, target) => browserTools?.watch(tabId, target),
     reattachedTarget: (tabId, target) => browserTools?.reattached(tabId, target),
     forgetTarget: (tabId) => browserTools?.forgetTab(tabId),
@@ -911,6 +919,16 @@ async function start(): Promise<void> {
         win.focus()
       }
     },
+    extensionUpdateFor: (conn) => browserExtensionUpdater?.extensionUpdateFor(conn) ?? null,
+    onExtensionConnectionsChanged: (reason) => {
+      browserExtensionUpdater?.handleConnectionsChanged(reason)
+    },
+    onOpenExtensionUpdate: (conn) => {
+      showMainWindow()
+      if (process.platform === 'darwin') app.focus({ steal: true })
+      const target = inferExtensionDownloadTarget(conn.browserId, conn.browserName)
+      broadcast('browser:open-extension-update-dialog', { target })
+    },
     onSessionState: (state) => {
       if (state.engine === 'builtin') {
         browserViews.reattachVisibleWindow(state.sessionId)
@@ -919,6 +937,30 @@ async function start(): Promise<void> {
     },
     onExternalNotice: (notice) => broadcast('browser:external-notice', notice),
     log: (level, message) => log[level](`external-browser: ${message}`),
+  })
+  let lastNotifiedExtensionLatestVersion: string | null = null
+  browserExtensionUpdater = new BrowserExtensionUpdater({
+    appVersion: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    fetch: async (url, init) => {
+      await extensionUpdatesProxy
+      return extensionUpdatesSession.fetch(url, init) as unknown as Promise<Response>
+    },
+    settings: () => settings.get(),
+    appState,
+    listInstances: () => externalBrowser.listExtensionInstances(),
+    downloadsDir: () => app.getPath('downloads'),
+    revealPath: (filePath) => shell.showItemInFolder(filePath),
+    onChanged: (status) => {
+      broadcast('browser:extension-update-changed', status)
+      const latestVersion = status.latest?.version ?? null
+      if (latestVersion !== lastNotifiedExtensionLatestVersion) {
+        lastNotifiedExtensionLatestVersion = latestVersion
+        externalBrowser.notifyExtensionUpdateChanged()
+      }
+    },
+    log: (level, message) => log[level](`browser-extension-updates: ${message}`),
   })
   void externalBrowser.startExtensionHost()
   browserTools = new BrowserTools({
@@ -1243,8 +1285,11 @@ async function start(): Promise<void> {
         enabled: nativePlugins.isEnabled(REMOTE_DESKTOP_PLUGIN_ID),
         binaryPath,
         version: record?.installedVersion ?? undefined,
+        permissions: record?.manifest.permissions,
       }
     },
+    hasPermission: (permission) =>
+      nativePlugins.hasPermission(REMOTE_DESKTOP_PLUGIN_ID, permission),
     getComputerHold: () => computerHold,
     pauseComputerUse: (sessionId) => {
       agentHost.computerControl(sessionId, 'take-over')
@@ -1395,6 +1440,10 @@ async function start(): Promise<void> {
     onSshProbeResults: (results) => void sshVault.applyProbeResults(results),
     onBattery: () => (process.platform === 'win32' ? powerMonitor.isOnBatteryPower() : null),
     browserTabs: () => browserTabsReporter.takeLocalSnapshot(),
+    browserBoundSessions: () =>
+      externalBrowser
+        .boundSessionIds()
+        .filter((id) => !isDraftBrowserSession(id) && browserSessionHostOf(id) === null),
     onMarketOAuth: (serverId, state) => void marketKeys.setOAuth(serverId, state),
     openBrowser: (url) => shell.openExternal(url),
     installMcp: (entries) => installDiscoveredMcp(settings, marketKeys, entries, log),
@@ -1853,6 +1902,7 @@ async function start(): Promise<void> {
     self: {
       name: hostName(),
       systemName: hostname(),
+      ...(remoteHost.deviceId ? { deviceId: remoteHost.deviceId } : {}),
       platform: process.platform,
       version: app.getVersion(),
       model: computerModel,
@@ -2875,6 +2925,7 @@ async function start(): Promise<void> {
     currentVersion: () => app.getVersion(),
     isSignedIn: signedIn,
     isCloudEnabled: cloudOn,
+    isBetaChannel: () => settings.get().updates.channel === 'beta',
     fetchStatus: (version) => account.betaStatus(version),
     submitVote: (input) => account.betaVote(input),
     submitDiagnosticReport: async (description) => {
@@ -2946,36 +2997,47 @@ async function start(): Promise<void> {
     platform: process.platform,
     remote: remoteHost,
     remoteStatus,
-    info: async () => ({
-      ...(await appInfo()),
-      sharing: true,
-      updates: updater.getStatus().state.kind !== 'off',
-      remoteUpdateFlow: updater.getStatus().state.kind !== 'off',
-      remoteSwitch: true,
-      remotePair: false,
-      webRemoteAdmin: false,
-      remoteReset: true,
-      ownRelay: true,
-      dualRelay: true,
-      multiRelay: true,
-      relayMeasure: true,
-      thumbnails: true,
-      partThumbnails: true,
-      pinnedModels: true,
-      drives: true,
-      mkdir: true,
-      folderAttachments: true,
-      fileAttachments: true,
-      computerUse: true,
-      remoteDesktop: remoteDesktopSupported,
-      diagnostics: true,
-      artifactRecords: [...ARTIFACT_RECORDS],
-      sshVault: true,
-      avatars: true,
-      remoteDataControl: true,
-      configSync: true,
-      storage: true,
-    }),
+    info: async () => {
+      const updaterState = updater.getStatus().state
+      const canUpdate = updaterState.kind !== 'off'
+      const updatesUnavailableReason: HostUpdatesUnavailableReason | undefined =
+        updaterState.kind === 'off'
+          ? updaterState.reason === 'development'
+            ? 'development'
+            : 'package_manager'
+          : undefined
+      return {
+        ...(await appInfo()),
+        sharing: true,
+        updates: canUpdate,
+        ...(updatesUnavailableReason ? { updatesUnavailableReason } : {}),
+        remoteUpdateFlow: canUpdate,
+        remoteSwitch: true,
+        remotePair: false,
+        webRemoteAdmin: false,
+        remoteReset: true,
+        ownRelay: true,
+        dualRelay: true,
+        multiRelay: true,
+        relayMeasure: true,
+        thumbnails: true,
+        partThumbnails: true,
+        pinnedModels: true,
+        drives: true,
+        mkdir: true,
+        folderAttachments: true,
+        fileAttachments: true,
+        computerUse: true,
+        remoteDesktop: remoteDesktopSupported,
+        diagnostics: true,
+        artifactRecords: [...ARTIFACT_RECORDS],
+        sshVault: true,
+        avatars: true,
+        remoteDataControl: true,
+        configSync: true,
+        storage: true,
+      }
+    },
     restart: (which) => (which === 'agent' ? agentHost.restart() : terminalHost.restart()),
     sharing,
     updates: updater,
@@ -3208,6 +3270,7 @@ async function start(): Promise<void> {
       void applySessionProxy(sharingSession)
       avatarsProxy = applySessionProxy(avatarsSession)
       releaseNotesProxy = applySessionProxy(releaseNotesSession)
+      extensionUpdatesProxy = applySessionProxy(extensionUpdatesSession)
       accountProxy = applySessionProxy(accountSession)
       // 代理切换后清空旧失败/miss 缓存并中止挂起请求，待新代理生效后立即重试账号头像、登录态刷新与中继凭证。
       avatars.resetRetryState()
@@ -3231,6 +3294,12 @@ async function start(): Promise<void> {
       }
     }
     updater.settingsChanged(next, changed)
+    if (changed.has('updates')) {
+      betaVerification.onChannelChanged()
+    }
+    if (changed.has('updates') || changed.has('cloud')) {
+      browserExtensionUpdater.settingsChanged()
+    }
   })
 
   registerIpcHandlers({
@@ -3259,6 +3328,12 @@ async function start(): Promise<void> {
     genUiFrames,
     browserViews,
     externalBrowser,
+    onLocalBrowserBound: (sessionId) => {
+      if (!isDraftBrowserSession(sessionId) && browserSessionHostOf(sessionId) === null) {
+        hostRef.current?.browserBound([sessionId])
+      }
+    },
+    browserExtensionUpdater,
     siteIcons,
     mediaGrants,
     sharing,
@@ -3340,6 +3415,7 @@ async function start(): Promise<void> {
     stopWindowVisibilityWatch = null
     idleSleepBlocker.dispose()
     windowsSessionEnd?.stop()
+    browserExtensionUpdater.stop()
     void externalBrowser.shutdown()
     browserViews.closeAll()
   })
@@ -3556,6 +3632,20 @@ async function start(): Promise<void> {
     }
     setImmediate(() => syncAppIconShortcuts())
   }
+  let deferredServicesStarted = false
+  let deferredServicesTimer: ReturnType<typeof setTimeout> | null = null
+  const startDeferredServices = (): void => {
+    if (deferredServicesStarted) return
+    deferredServicesStarted = true
+    if (deferredServicesTimer !== null) {
+      clearTimeout(deferredServicesTimer)
+      deferredServicesTimer = null
+    }
+    updater.start()
+    browserExtensionUpdater.start()
+    betaVerification.start()
+    scheduleShortcutSync()
+  }
   if (start === 'hidden') {
     hiddenShortcutSyncTimer = setTimeout(() => {
       hiddenShortcutSyncTimer = null
@@ -3563,10 +3653,19 @@ async function start(): Promise<void> {
     }, 5_000)
     hiddenShortcutSyncTimer.unref?.()
   }
+  // Background launches and macOS auto-restarts while locked or headless may not emit `show`
+  // right away; start background update and beta-verification timers after a brief fallback so
+  // active usage tracking and update checks never stall indefinitely.
+  deferredServicesTimer = setTimeout(() => {
+    deferredServicesTimer = null
+    startDeferredServices()
+  }, 10_000)
+  deferredServicesTimer.unref?.()
+  if (window.isVisible()) {
+    startDeferredServices()
+  }
   window.once('show', () => {
-    updater.start()
-    betaVerification.start()
-    scheduleShortcutSync()
+    startDeferredServices()
     void nativePluginsReady.finally(() => island.firstWindowShown())
   })
   ready = true
@@ -3583,107 +3682,6 @@ async function start(): Promise<void> {
     if (process.platform === 'win32' && quitFlow.staysInBackground && !quitFlow.quitting) {
       windowsSessionEnd?.ensureHiddenWatcher()
     }
-  })
-}
-
-/**
- * Performs a single HTTP(S) hop through `browserSession` without following 3xx redirects,
- * returning a standard `Response` with the `Location` header preserved so `SiteIcons.fetchIcon`
- * can validate each redirect target against its SSRF guard.
- */
-function fetchManualRedirect(
-  browserSession: Electron.Session,
-  url: string,
-  signal?: AbortSignal,
-): Promise<Response> {
-  return new Promise<Response>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
-      return
-    }
-    const req = net.request({
-      url,
-      session: browserSession,
-      redirect: 'manual',
-      useSessionCookies: false,
-    })
-    let settled = false
-    const onAbort = (): void => {
-      if (settled) return
-      settled = true
-      req.abort()
-      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
-    }
-    const detachAbort = (): void => {
-      signal?.removeEventListener('abort', onAbort)
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-
-    req.on('redirect', (statusCode, _method, redirectUrl) => {
-      if (settled) return
-      settled = true
-      detachAbort()
-      req.abort()
-      resolve(new Response(null, { status: statusCode, headers: { location: redirectUrl } }))
-    })
-
-    req.on('response', (res) => {
-      if (settled) return
-      settled = true
-      const headers = new Headers()
-      for (const [key, value] of Object.entries(res.headers)) {
-        if (Array.isArray(value)) headers.set(key, value.join(', '))
-        else if (typeof value === 'string') headers.set(key, value)
-      }
-      const status = res.statusCode ?? 200
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          let closed = false
-          const finish = (): void => {
-            if (closed) return
-            closed = true
-            detachAbort()
-            controller.close()
-          }
-          const fail = (err: unknown): void => {
-            if (closed) return
-            closed = true
-            detachAbort()
-            controller.error(err)
-          }
-          const abortStream = (): void => {
-            req.abort()
-            fail(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
-          }
-          signal?.addEventListener('abort', abortStream, { once: true })
-          res.on('data', (chunk: Buffer) => {
-            if (!closed) controller.enqueue(new Uint8Array(chunk))
-          })
-          res.on('end', () => {
-            signal?.removeEventListener('abort', abortStream)
-            finish()
-          })
-          res.on('error', (err) => {
-            signal?.removeEventListener('abort', abortStream)
-            fail(err)
-          })
-        },
-        cancel() {
-          detachAbort()
-          req.abort()
-        },
-      })
-      resolve(new Response(body, { status, headers }))
-    })
-
-    req.on('error', (error) => {
-      if (settled) return
-      settled = true
-      detachAbort()
-      reject(error)
-    })
-
-    req.end()
   })
 }
 

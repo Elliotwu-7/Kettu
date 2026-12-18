@@ -61,6 +61,7 @@ import {
   type SubagentState,
 } from '../../session-updates'
 import { CARRIED_DATA_LIMIT, cachedInInput, normalizeUsageCost } from '../mapper'
+import { parseAcpRetryUpdate } from '../agy-stream-retry'
 import type { V2TerminalTracker } from './terminals'
 
 class Output implements MapperOutput {
@@ -1185,7 +1186,7 @@ export function mapV2SessionUpdate(
         ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }
         : previous?.cache
     // ACP v2 中 `cost` 具备三态语义：省略沿用旧值、null 显式清空、无效空货币码忽略并保留旧值。
-    const cost = normalizeUsageCost(update.cost, previous?.cost)
+    const cost = normalizeUsageCost(update.cost, previous?.cost, ctx.thread.session.agentId)
     out.patches.push({
       op: 'session.update',
       changes: {
@@ -1258,6 +1259,12 @@ export function mapV2SessionUpdate(
   }
   if (acp.SessionUpdate.isStateUpdate(update) || acp.SessionUpdate.isReplayComplete(update)) {
     // Handled by `AcpV2Connection`'s session lifecycle state machine.
+    return out
+  }
+
+  const retry = parseAcpRetryUpdate(update, ctx.now)
+  if (retry) {
+    out.effects.push(retry)
     return out
   }
 

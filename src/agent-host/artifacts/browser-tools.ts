@@ -6,6 +6,8 @@ import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type {
   BrowserCallAnswer,
   BrowserCallRequest,
+  BrowserCallResult,
+  BrowserScreenshotMimeType,
   BrowserToolErrorCode,
   BrowserToolName,
   BrowserUploadApprovalRequest,
@@ -14,6 +16,7 @@ import {
   BROWSER_TAB_ACTIONS,
   BROWSER_TOOL_NAMES,
   isBrowserForwardPort,
+  isBrowserScreenshotMimeType,
   loopbackForward,
   MAX_COMPANION_FORWARDS,
   MAX_PAGE_SIDE,
@@ -33,6 +36,7 @@ import {
   isControlStep,
   type SurfaceAccessAnswer,
 } from '@shared/control'
+import { imageType } from '../media'
 import type { Caller } from './tools'
 
 /** A navigation and everything that waits on one. */
@@ -64,8 +68,10 @@ export type BrowserToolDeps = {
 
 /** What lets the agent use a tab the user opened in the session's browser. */
 export interface BrowserAccessDeps {
-  /** Full access uses a tab of the user's without asking. */
+  /** Full access uses a tab of the user's without asking (also true for relaxed surface access). */
   fullAccess(sessionId: string): boolean
+  /** True only when the session is explicitly in Full access mode (bypasses upload cards too). */
+  isFullAccess?(sessionId: string): boolean
   /** Asks the user in the thread whether the agent may use their tab. */
   ask(sessionId: string, tab: { id: string; title: string }): Promise<SurfaceAccessAnswer>
   /** 在会话流中发起交互审批卡，确认是否允许首次跨 Profile 切换至指定外部浏览器目标。 */
@@ -595,7 +601,7 @@ export const BROWSER_TOOLS: Tool[] = [
     name: 'browser_take_screenshot',
     title: 'Screenshot',
     description:
-      'Takes a PNG screenshot of the page, of the whole page scrolled out, or of an element ' +
+      'Takes a screenshot of the page, of the whole page scrolled out, or of an element ' +
       'from the snapshot. The longer side is at most 2000 px.',
     inputSchema: object({
       ref: { ...REF, description: 'The element to capture; the viewport by default.' },
@@ -1366,6 +1372,10 @@ export class BrowserTools {
     upload: BrowserUploadApprovalRequest,
   ): Promise<SurfaceAccessAnswer | 'waiting'> {
     const access = this.deps.access
+    if (access?.isFullAccess?.(sessionId)) {
+      access.used(sessionId, upload.site)
+      return 'allow'
+    }
     if (!access?.askUpload) return 'deny'
     const key = `upload\n${sessionId}\n${upload.url}\n${upload.files.map((file) => file.path).join('\0')}`
     if (this.granted.delete(key)) return 'allow'
@@ -1532,16 +1542,31 @@ export class BrowserTools {
     return Promise.race([forwarded, timeout]).finally(clear)
   }
 
-  private result(
-    tool: BrowserToolName,
-    result: { text: string; value: Record<string, unknown>; image?: string },
-  ): CallToolResult {
+  private result(tool: BrowserToolName, result: BrowserCallResult): CallToolResult {
     const content: CallToolResult['content'] = [
       { type: 'text', text: formatBrowserResultText(tool, result.text, result.value) },
     ]
     if (tool === 'browser_take_screenshot' && result.image) {
-      content.push({ type: 'image', data: result.image, mimeType: 'image/png' })
+      content.push({
+        type: 'image',
+        data: result.image,
+        mimeType: screenshotMimeType(result.image, result.imageMimeType),
+      })
     }
     return { content, structuredContent: result.value }
   }
+}
+
+/**
+ * Resolves the screenshot MIME type from magic bytes first so older hosts omitting `imageMimeType`
+ * or mismatched declarations never emit a wrong MIME header, falling back to `declared` or PNG.
+ */
+function screenshotMimeType(
+  data: string,
+  declared?: BrowserScreenshotMimeType,
+): BrowserScreenshotMimeType {
+  // 24 base64 chars decode to 18 bytes, covering PNG (8 B) and JPEG (3 B) magic signatures.
+  const sniffed = imageType(Buffer.from(data.trimStart().slice(0, 24), 'base64'))
+  if (sniffed === 'image/jpeg' || sniffed === 'image/png') return sniffed
+  return isBrowserScreenshotMimeType(declared) ? declared : 'image/png'
 }

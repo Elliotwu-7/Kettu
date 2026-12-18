@@ -351,6 +351,7 @@ describe('main host-bridge', () => {
       ok: false,
       code: 'conflict',
       message: 'waiting for permission',
+      remoteCode: 'conflict',
     })
 
     // 旧版主机：仅对 unread 调用 sessions.markUnread(false)，已读幂等，待审批/错误/bot_main 均被安全拦截。
@@ -606,6 +607,7 @@ describe('main host-bridge', () => {
       for (const reject of lateRejectors) reject(new Error('late timeout rejection'))
       await Promise.resolve()
     } finally {
+      vi.clearAllTimers()
       vi.useRealTimers()
     }
   })
@@ -650,6 +652,7 @@ describe('main host-bridge', () => {
         load: null,
       })
     } finally {
+      vi.clearAllTimers()
       vi.useRealTimers()
     }
   })
@@ -805,5 +808,262 @@ describe('main host-bridge', () => {
     })
     expect(noHook.ok).toBe(false)
     if (!noHook.ok) expect(noHook.code).toBe('failed')
+  })
+
+  it('preserves plain PortError details without [object Object] and forwards scratch projectPath: null (#6529)', async () => {
+    const hosts: HostStatus[] = [
+      makeHost({ id: 'win-box', name: 'Office Windows', platform: 'win32' }),
+    ]
+    const openHostIds = new Set(['win-box'])
+    const receivedParams: unknown[] = []
+
+    // 1. Scratch session creation (projectPath: null) forwards cleanly.
+    const okCall = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost: async (_hostId, method, payload) => {
+        if (method === 'sessions.create') {
+          receivedParams.push(payload)
+          return {
+            id: 'win-scratch-1',
+            agentId: 'codex',
+            projectPath: 'C:\\Users\\dev\\AppData\\Roaming\\Kettu\\scratch\\s1',
+            scratch: true,
+            status: 'starting',
+          }
+        }
+        return null
+      },
+      call: {
+        kind: 'create_session',
+        hostId: 'win-box',
+        params: {
+          agentId: 'codex',
+          projectPath: null,
+          prompt: [{ type: 'text', text: 'Check Windows environment' }],
+          options: { mode: 'read-only' },
+          permissionMode: 'ask',
+          from: { sessionId: 's0', title: 'Origin', hostId: 'mac-1', hostName: 'Mac' },
+          remoteStartedBy: { hostId: 'mac-1', hostName: 'Mac', sessionId: 's0' },
+        },
+      },
+    })
+    expect(okCall.ok).toBe(true)
+    expect(receivedParams).toEqual([
+      expect.objectContaining({
+        agentId: 'codex',
+        projectPath: null,
+        options: { mode: 'read-only' },
+        permissionMode: 'ask',
+      }),
+    ])
+
+    // 2. Plain PortError objects (as rejected by HostSessions.call / DaemonHostPool.call)
+    // preserve their real message, code, and data instead of serializing as "[object Object]".
+    const cases: Array<{
+      thrown: unknown
+      expected: Record<string, unknown>
+    }> = [
+      {
+        thrown: {
+          code: 'agent_error',
+          message: 'Codex app-server exited with code 1',
+          data: { detail: 'spawn ENOENT' },
+        },
+        expected: {
+          ok: false,
+          code: 'failed',
+          message: 'Codex app-server exited with code 1',
+          remoteCode: 'agent_error',
+          data: { detail: 'spawn ENOENT' },
+        },
+      },
+      {
+        thrown: {
+          code: 'invalid_params',
+          message: 'projectPath must be null or an absolute path',
+        },
+        expected: {
+          ok: false,
+          code: 'invalid',
+          message: 'projectPath must be null or an absolute path',
+          remoteCode: 'invalid_params',
+        },
+      },
+      {
+        thrown: {
+          code: 'host_restarted',
+          message: 'The connection to the host ended',
+        },
+        expected: {
+          ok: false,
+          code: 'offline',
+          message: 'The connection to the host ended',
+          remoteCode: 'host_restarted',
+        },
+      },
+      {
+        thrown: {
+          code: 'restricted',
+          message: 'Mode exceeds remote policy ceiling',
+        },
+        expected: {
+          ok: false,
+          code: 'failed',
+          message: 'Mode exceeds remote policy ceiling',
+          remoteCode: 'restricted',
+        },
+      },
+      {
+        thrown: { error: { reason: 'Nested transport error' } },
+        expected: {
+          ok: false,
+          code: 'failed',
+          message: 'Nested transport error',
+        },
+      },
+    ]
+
+    for (const item of cases) {
+      const answer = await handleHostBridgeCall({
+        hosts,
+        openHostIds,
+        callHost: async () => {
+          throw item.thrown
+        },
+        call: {
+          kind: 'create_session',
+          hostId: 'win-box',
+          params: {
+            agentId: 'codex',
+            projectPath: null,
+            prompt: [{ type: 'text', text: 'Check' }],
+          },
+        },
+      })
+      expect(answer).toEqual(item.expected)
+      if (!answer.ok) expect(answer.message).not.toContain('[object Object]')
+    }
+  })
+
+  it('routes ownBotWork send_session through sessions.toolSend while keeping sessions.botSend for user sessions', async () => {
+    const hosts: HostStatus[] = [
+      {
+        id: 'devbox',
+        name: 'DevBox',
+        platform: 'linux',
+        connection: { state: 'online', features: [] },
+      } as unknown as HostStatus,
+    ]
+    const openHostIds = new Set(['devbox'])
+    const calls: Array<{ method: string; payload: unknown }> = []
+    const callHost = vi.fn(async (_hostId: string, method: string, payload: unknown) => {
+      calls.push({ method, payload })
+      return { delivered: 'sent' }
+    })
+    const from = {
+      sessionId: 'bot-main',
+      title: 'Issue #6594',
+      hostId: 'home-host',
+      hostName: 'Home Mac',
+      bot: {
+        id: 'bot-1',
+        name: 'Dev Bot',
+        avatar: { kind: 'preset' as const, preset: 'fox' as const, palette: 'fox' as const },
+        level: 'commands' as const,
+      },
+    }
+
+    const ownRes = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'send_session',
+        hostId: 'devbox',
+        sessionId: 'remote-work-1',
+        text: 'Follow up',
+        from,
+        ownBotWork: true,
+      },
+    })
+    expect(ownRes).toEqual({ ok: true, data: { delivered: 'sent' } })
+    expect(calls[0]).toEqual({
+      method: 'sessions.toolSend',
+      payload: { sessionId: 'remote-work-1', text: 'Follow up', from },
+    })
+
+    const userRes = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'send_session',
+        hostId: 'devbox',
+        sessionId: 'remote-user-1',
+        text: 'Check status',
+        from,
+      },
+    })
+    expect(userRes).toEqual({ ok: true, data: { delivered: 'sent' } })
+    expect(calls[1]).toEqual({
+      method: 'sessions.botSend',
+      payload: { sessionId: 'remote-user-1', text: 'Check status', from },
+    })
+  })
+
+  it('aligns remote Pi readiness with officialDisabled and hasUsableProvider flags (#6793)', async () => {
+    const hosts = [makeHost({ id: 'win-box', name: 'Win Desktop', platform: 'win32' })]
+    const openHostIds = new Set(['win-box'])
+    const callHost = vi.fn(async (_hostId: string, method: string) => {
+      if (method === 'projects.list') return []
+      if (method === 'sessions.list') return []
+      if (method === 'agents.list') {
+        return [
+          {
+            id: 'pi',
+            name: 'Pi',
+            harnessId: 'pi',
+            harnessName: 'Pi',
+            state: 'available',
+            signIn: 'required',
+            officialDisabled: true,
+            hasUsableProvider: true,
+          },
+          {
+            id: 'codex',
+            name: 'Codex',
+            harnessId: 'codex',
+            harnessName: 'Codex',
+            state: 'available',
+            signIn: 'signed-in',
+            officialDisabled: true,
+          },
+        ]
+      }
+      throw new Error('unknown method')
+    })
+
+    const targets = await listBridgeTargets({ hosts, openHostIds, callHost })
+    expect(targets[0]!.agents).toEqual([
+      expect.objectContaining({ id: 'pi', ready: true, status: 'ready' }),
+      expect.objectContaining({ id: 'codex', ready: false, status: 'needs_sign_in' }),
+    ])
+
+    const legacyCatalog = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: { kind: 'list_agents', hostId: 'win-box' },
+    })
+    expect(legacyCatalog.ok).toBe(true)
+    if (legacyCatalog.ok) {
+      expect(legacyCatalog.data).toMatchObject({
+        agents: [
+          expect.objectContaining({ id: 'pi', status: 'ready' }),
+          expect.objectContaining({ id: 'codex', status: 'needs_sign_in' }),
+        ],
+      })
+    }
   })
 })

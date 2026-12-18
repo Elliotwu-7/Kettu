@@ -24,6 +24,7 @@ import { formatTooManyReposMessage, TASK_FOLDER_CONCURRENCY } from './task-folde
 
 export const SETUP_TIMEOUT_MS = 10 * 60_000
 const MAX_LOG = 256 * 1024
+export const MAX_SETUP_LOG_ENTRIES = 64
 const TAIL_LINES = 12
 
 export type PrepareState =
@@ -248,6 +249,14 @@ export class WorktreeManager {
     this.running.get(pathKey(path, this.deps.platform))?.abort.abort()
   }
 
+  /** Stops any running preparation for `path` and waits for it to settle cleanly. */
+  async stopAndWait(path: string): Promise<void> {
+    const running = this.running.get(pathKey(path, this.deps.platform))
+    if (!running) return
+    running.abort.abort()
+    await running.done.catch(() => undefined)
+  }
+
   isPreparing(path: string): boolean {
     return this.running.has(pathKey(path, this.deps.platform))
   }
@@ -279,8 +288,12 @@ export class WorktreeManager {
     record: WorktreeRecord,
     options: { branch: WorktreeBranchRemoval; expected: WorktreeInspection },
   ): Promise<RemoveWorktreeResult> {
-    this.stop(record.path)
-    return this.deps.git.remove(projectPath, record, options)
+    await this.stopAndWait(record.path)
+    const result = await this.deps.git.remove(projectPath, record, options)
+    if (!result.kept || result.kept.length === 0) {
+      this.clearSetupLog(pathKey(record.path, this.deps.platform))
+    }
+    return result
   }
 
   /**
@@ -398,14 +411,18 @@ export class WorktreeManager {
       onState({ state: 'ready' })
       return { state: 'ready' }
     }
+    this.clearSetupLog(key)
     this.logs.set(key, '')
     this.written.set(key, 0)
+    this.trimSetupLogs()
     let env: NodeJS.ProcessEnv
     try {
       env = withLongPaths(await this.deps.env(), this.deps.platform)
     } catch (error) {
+      if (signal.aborted) return stopped()
       return fail({ stage: 'setup', exitCode: null, message: messageOf(error) })
     }
+    if (signal.aborted) return stopped()
     const repoPaths =
       record.repositories && record.repositories.length > 0
         ? record.repositories.map((entry) => entry.path)
@@ -439,6 +456,20 @@ export class WorktreeManager {
       exitCode: run.exitCode,
       message: lastLines(run.tail || this.setupLog(record.path).log),
     })
+  }
+
+  private clearSetupLog(key: string): void {
+    this.logs.delete(key)
+    this.written.delete(key)
+  }
+
+  private trimSetupLogs(): void {
+    if (this.logs.size <= MAX_SETUP_LOG_ENTRIES) return
+    for (const key of this.logs.keys()) {
+      if (this.logs.size <= MAX_SETUP_LOG_ENTRIES) break
+      if (this.running.has(key)) continue
+      this.clearSetupLog(key)
+    }
   }
 }
 

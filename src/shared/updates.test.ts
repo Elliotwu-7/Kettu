@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
+  BETA_VOTING_CLOSED_ERROR_CODE,
   betaApprovalPercent,
   deriveAboutUpdatesSummary,
   isBetaPromptEligible,
+  isBetaVotingClosedError,
+  isBetaVotingOpen,
   shouldDismissUpdatedNoticeOnReleaseNotesClose,
   shouldShowUpdatesHeroActions,
+  transitionReleaseNotesOpen,
+  transitionUpdateDialogOpen,
+  type BetaGateStatus,
   type BetaVerificationSnapshot,
   type UpdateStatus,
 } from './updates'
@@ -67,6 +73,41 @@ describe('shouldDismissUpdatedNoticeOnReleaseNotesClose (#5788)', () => {
         null,
       ),
     ).toBe(false)
+  })
+})
+
+describe('update prompt and release notes modal exclusivity (#6724)', () => {
+  const target = { version: '0.1.83', context: 'pending' as const }
+
+  it('closes any open update prompt when opening release notes so dialogs never stack', () => {
+    expect(transitionReleaseNotesOpen(target)).toEqual({
+      dialogOpen: false,
+      releaseNotesTarget: target,
+    })
+  })
+
+  it('closes any open release notes modal when opening the update prompt for restart confirmation', () => {
+    expect(
+      transitionUpdateDialogOpen({ dialogOpen: false, releaseNotesTarget: target }, true),
+    ).toEqual({
+      dialogOpen: true,
+      releaseNotesTarget: null,
+    })
+  })
+
+  it('preserves unrelated release notes state when explicitly closing the update prompt', () => {
+    expect(
+      transitionUpdateDialogOpen({ dialogOpen: true, releaseNotesTarget: null }, false),
+    ).toEqual({
+      dialogOpen: false,
+      releaseNotesTarget: null,
+    })
+    expect(
+      transitionUpdateDialogOpen({ dialogOpen: false, releaseNotesTarget: target }, false),
+    ).toEqual({
+      dialogOpen: false,
+      releaseNotesTarget: target,
+    })
   })
 })
 
@@ -142,6 +183,13 @@ describe('beta verification helpers', () => {
     expect(isBetaPromptEligible({ ...base, signedIn: false })).toBe(false)
     expect(isBetaPromptEligible({ ...base, dismissedPrompt: true })).toBe(false)
     expect(isBetaPromptEligible({ ...base, activeMinutes: 9 })).toBe(false)
+    expect(isBetaPromptEligible({ ...base, activeMinutes: 10, snoozedUntilMinutes: 40 })).toBe(
+      false,
+    )
+    expect(isBetaPromptEligible({ ...base, activeMinutes: 39, snoozedUntilMinutes: 40 })).toBe(
+      false,
+    )
+    expect(isBetaPromptEligible({ ...base, activeMinutes: 40, snoozedUntilMinutes: 40 })).toBe(true)
     expect(
       isBetaPromptEligible({
         ...base,
@@ -163,6 +211,46 @@ describe('beta verification helpers', () => {
             settledPoints: null,
           },
         },
+      }),
+    ).toBe(false)
+
+    // Non-testing gate statuses disqualify voting and prompt eligibility even if isActiveBeta stays true (#6505).
+    for (const closedGate of [
+      'blocked',
+      'abandoned',
+      'rolling_out',
+      'paused',
+      'full',
+      'rolled_back',
+      null,
+    ] as (BetaGateStatus | null)[]) {
+      const closedStatus = { ...base.status!, gateStatus: closedGate }
+      expect(isBetaVotingOpen(closedStatus)).toBe(false)
+      expect(isBetaPromptEligible({ ...base, status: closedStatus })).toBe(false)
+    }
+    expect(isBetaVotingOpen(base.status)).toBe(true)
+  })
+
+  it('classifies beta voting-closed errors by code, HTTP status, or server wording (#6505)', () => {
+    expect(isBetaVotingClosedError(new Error(BETA_VOTING_CLOSED_ERROR_CODE))).toBe(true)
+    expect(
+      isBetaVotingClosedError(
+        new Error('Voting is closed because this Beta version is settled or no longer in testing.'),
+      ),
+    ).toBe(true)
+    expect(isBetaVotingClosedError({ code: 'voting_closed', status: 400, message: 'closed' })).toBe(
+      true,
+    )
+    expect(isBetaVotingClosedError({ code: 'conflict', status: 409, message: 'settled' })).toBe(
+      true,
+    )
+    expect(isBetaVotingClosedError({ code: 'gone', status: 410, message: 'gone' })).toBe(true)
+    expect(isBetaVotingClosedError(new Error('Network request failed'))).toBe(false)
+    expect(
+      isBetaVotingClosedError({
+        code: 'insufficient_active_minutes',
+        status: 400,
+        message: 'Use the app longer before voting',
       }),
     ).toBe(false)
   })

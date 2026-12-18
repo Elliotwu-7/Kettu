@@ -1,17 +1,21 @@
 // New Bot: a page in the main area, as New session is. Identity, role and resources; entries
 // and webhooks are added in its settings once the Bot exists.
 
-import { useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import {
   ArrowDown01Icon,
-  ComputerIcon,
   Edit02Icon,
   FolderOpenIcon,
-  LaptopIcon,
   MagicWand01Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { useShallow } from 'zustand/react/shallow'
+import {
+  INITIAL_BOT_CREATE_FLOW_STATE,
+  createBotAvatarRetryRunner,
+  runBotCreateFlow,
+  type BotAvatarUploadPayload,
+  type BotCreateFlowState,
+} from '@shared/bot-create-flow'
 import {
   BOT_EXAMPLES,
   BOT_HANDLE_RE,
@@ -30,17 +34,22 @@ import {
 } from '@shared/bots'
 import { Dropdown, Icon, Popover } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
-import { toast } from '@renderer/components/ui/toast'
+import { DropdownMenu, DropdownMenuTrigger } from '@renderer/components/ui/dropdown-menu'
+import { progressToast, showToast, toast } from '@renderer/components/ui/toast'
+import { useHostInfo } from '@renderer/features/session/composer/host-info'
+import { resolveHostDefaultAgent } from '@renderer/features/session/new-session/default-agent'
+import { HostMenuContent } from '@renderer/features/session/new-session/host-menu'
+import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { GroupNote } from '@renderer/features/settings/rows'
 import { TopBar } from '@renderer/features/shell/top-bar'
-import { resolveHostDefaultAgent } from '@renderer/features/session/new-session/default-agent'
 import { back } from '@renderer/app/history'
 import { DEFAULT_BOT_AVATAR, resolveExampleIdentity } from '@renderer/lib/bot-ui-state'
-import { errorMessage, hostAt } from '@renderer/lib/host'
+import { errorMessage, hasBotOnHost, hostAt, learnBotHost } from '@renderer/lib/host'
+import { i18n } from '@renderer/lib/i18n'
 import { useAgentsStore } from '@renderer/stores/agents'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useHostDefaultAgent } from '@renderer/stores/host-scope'
-import { isAway, otherHosts, useHostsStore, useResolvedHostLabel } from '@renderer/stores/hosts'
+import { useOtherHosts } from '@renderer/stores/hosts'
 import {
   openBot,
   openBotEditor,
@@ -70,6 +79,67 @@ function exampleLevel(id: BotExampleId | null | undefined): BotGrantLevel {
   return level === 'read' ? 'read' : level === 'edit' ? 'write' : 'commands'
 }
 
+/**
+ * Keeps avatar upload recovery detached from NewBotPage so opening the newly created Bot
+ * immediately prevents duplicate creation while letting the user retry the upload or dismiss
+ * the notice to keep the default avatar.
+ */
+function notifyAvatarUploadFailure(
+  initialState: BotCreateFlowState,
+  pendingAvatar: BotAvatarUploadPayload,
+  home: string | null,
+  answerProposal: ((botId: string) => Promise<unknown>) | undefined,
+  initialError: unknown,
+): void {
+  const bot = initialState.createdBot
+  if (!bot) return
+
+  const runner = createBotAvatarRetryRunner(initialState, pendingAvatar, {
+    answerProposal,
+    uploadAvatar: (botId, payload) => {
+      if (home !== null && !hasBotOnHost(botId, home)) learnBotHost(botId, home)
+      return useBotsStore.getState().uploadAvatar(botId, payload.mimeType, payload.dataBase64)
+    },
+  })
+
+  const showFailure = (error: unknown, isRetry: boolean) => {
+    showToast(
+      i18n.t(isRetry ? 'bots:create.avatarRetryFailed' : 'bots:create.avatarUploadFailed', {
+        name: bot.name,
+      }),
+      {
+        label: i18n.t('bots:create.retryAvatar'),
+        onClick: () => {
+          void retry()
+        },
+      },
+      {
+        tone: 'warning',
+        description: errorMessage(error),
+        duration: Infinity,
+      },
+    )
+  }
+
+  const retry = async () => {
+    if (!runner.canRetry()) return
+    const progress = progressToast(i18n.t('bots:create.retryingAvatar', { name: bot.name }))
+    const result = await runner.retry()
+    if (result.kind === 'ignored') {
+      progress.close()
+      return
+    }
+    if (result.kind === 'succeeded') {
+      progress.done(i18n.t('bots:create.avatarRetryDone', { name: bot.name }))
+      return
+    }
+    progress.close()
+    showFailure(result.error, true)
+  }
+
+  showFailure(initialError, false)
+}
+
 export default function NewBotPage({
   example,
   prefill = null,
@@ -87,10 +157,8 @@ export default function NewBotPage({
   const targets = useBotTargets(home)
   const servers = useSshServers(home)
   const agents = useBotAgentChoices(home)
-  const selfName = useHostsStore((s) => s.status?.self.name?.trim() || null)
-  const others = useHostsStore(
-    useShallow((s) => otherHosts(s).filter((h) => !isAway(h.connection))),
-  )
+  const pairedHosts = useOtherHosts()
+  const chosenHome = useHostInfo(home)
 
   const start = example ? BOT_EXAMPLES.find((e) => e.id === example) : undefined
   const [name, setName] = useState(
@@ -115,6 +183,8 @@ export default function NewBotPage({
   const [newLevel, setNewLevel] = useState<BotGrantLevel>(() => exampleLevel(start?.id))
   const [avatarOpen, setAvatarOpen] = useState(false)
   const [saving, setSaving] = useState(false)
+  const savingRef = useRef(false)
+  const createFlowRef = useRef<BotCreateFlowState>(INITIAL_BOT_CREATE_FLOW_STATE)
   // New session's default agent on the home host, on its own model, until the user picks another.
   const hostDefault = useHostDefaultAgent(home)
   const defaultAgent = useAgentsStore((s) => resolveHostDefaultAgent(home, s, hostDefault))
@@ -127,14 +197,7 @@ export default function NewBotPage({
 
   const shownHandle = (handle.trim() || slugifyBotHandle(name)).toLowerCase()
   const handleOk = BOT_HANDLE_RE.test(shownHandle)
-  const homeName = useResolvedHostLabel(
-    null,
-    targets.find((h) => h.hostId === null)?.name ??
-      (home === null
-        ? (selfName ?? t('thisComputer'))
-        : (others.find((h) => h.id === home)?.name ?? '')),
-    home,
-  )
+  const homeName = chosenHome.name || t('thisComputer')
   const displayName = name.trim() || t('create.namePlaceholder')
   const places = grants.flatMap((grant, index) =>
     isBotPlaceGrant(grant) ? [{ grant, index }] : [],
@@ -200,48 +263,60 @@ export default function NewBotPage({
   }
 
   const create = async () => {
-    if (problem || saving || !choice) return
+    if (problem || saving || savingRef.current || !choice) return
+    savingRef.current = true
     setSaving(true)
+    const pendingAvatar: BotAvatarUploadPayload | null = upload
+      ? { mimeType: upload.mimeType, dataBase64: upload.dataBase64 }
+      : null
+    const proposal = prefill?.proposal && prefill.proposal.hostId === home ? prefill.proposal : null
+    const answerProposal = proposal
+      ? (botId: string) =>
+          hostAt(proposal.hostId, 'bots.answerChange', {
+            sessionId: proposal.sessionId,
+            entryId: proposal.entryId,
+            decision: 'confirm',
+            createdBotId: botId,
+          })
+      : undefined
     try {
-      let bot = await createBot(
-        {
-          name: name.trim(),
-          handle: shownHandle,
-          description: summaryOf(role),
-          // An uploaded image is sent once the Bot exists; it starts on the default preset.
-          avatar: avatar.kind === 'image' ? DEFAULT_AVATAR : avatar,
-          agentId: choice.agentId,
-          model: choice.model,
-          effort: choice.effort,
-          grants,
-          limits,
-          roleMarkdown: role,
-          ...(syncMode === 'replica' ? { syncMode } : {}),
-          ...(prefill?.createdBy ? { createdBy: prefill.createdBy } : {}),
-        },
-        home,
-      )
-      if (upload) bot = await uploadAvatar(bot.id, upload.mimeType, upload.dataBase64)
-      if (prefill?.proposal && prefill.proposal.hostId === home) {
-        await hostAt(prefill.proposal.hostId, 'bots.answerChange', {
-          sessionId: prefill.proposal.sessionId,
-          entryId: prefill.proposal.entryId,
-          decision: 'confirm',
-          createdBotId: bot.id,
-        }).catch(() => undefined)
+      const outcome = await runBotCreateFlow(createFlowRef.current, pendingAvatar, {
+        createBot: () =>
+          createBot(
+            {
+              name: name.trim(),
+              handle: shownHandle,
+              description: summaryOf(role),
+              // An uploaded image is sent once the Bot exists; it starts on the default preset.
+              avatar: avatar.kind === 'image' ? DEFAULT_AVATAR : avatar,
+              agentId: choice.agentId,
+              model: choice.model,
+              effort: choice.effort,
+              grants,
+              limits,
+              roleMarkdown: role,
+              ...(syncMode === 'replica' ? { syncMode } : {}),
+              ...(prefill?.createdBy ? { createdBy: prefill.createdBy } : {}),
+            },
+            home,
+          ),
+        answerProposal,
+        uploadAvatar: (botId, payload) => uploadAvatar(botId, payload.mimeType, payload.dataBase64),
+      })
+      createFlowRef.current = outcome.state
+      if (outcome.kind === 'create_failed') {
+        toast(errorMessage(outcome.error), undefined, { tone: 'warning' })
+        return
       }
-      openBot(bot.id)
-    } catch (error) {
-      toast(errorMessage(error), undefined, { tone: 'warning' })
+      openBot(outcome.bot.id, { replace: true })
+      if (outcome.kind === 'avatar_failed' && pendingAvatar) {
+        notifyAvatarUploadFailure(outcome.state, pendingAvatar, home, answerProposal, outcome.error)
+      }
     } finally {
+      savingRef.current = false
       setSaving(false)
     }
   }
-
-  const homes: { id: string | null; name: string; platform?: string }[] = [
-    { id: null, name: home === null ? homeName : (selfName ?? t('thisComputer')) },
-    ...others.map((h) => ({ id: h.id, name: h.name, platform: h.platform })),
-  ]
 
   return (
     <div className="kbn-page">
@@ -249,7 +324,7 @@ export default function NewBotPage({
       <TopBar>{null}</TopBar>
       <div className="kbn-scroll">
         <form
-          className="kbn kettu-sd"
+          className="ui-as kettu-settings ui-sg ui-ss kbn"
           onSubmit={(e) => {
             e.preventDefault()
             void create()
@@ -333,34 +408,37 @@ export default function NewBotPage({
                 <span className="kbn-ident__dot" aria-hidden>
                   ·
                 </span>
-                <Dropdown
-                  items={homes.map((h) => ({
-                    label: h.name,
-                    icon: h.id === null ? LaptopIcon : ComputerIcon,
-                    checked: h.id === home,
-                    onSelect: () => {
-                      if (h.id !== home) openBotEditor(null, { replace: true, hostId: h.id })
-                    },
-                  }))}
-                  title={t('create.chooseHome')}
-                  trigger={({ open, toggle }) => (
-                    <button
-                      type="button"
-                      className="kbn-ident__home"
-                      aria-haspopup="menu"
-                      aria-expanded={open}
-                      onClick={toggle}
+                {pairedHosts.length === 0 && home === null ? (
+                  <span className="kbs-home">
+                    <HostIcon platform={chosenHome.platform} className="size-3.5" />
+                    {t('create.livesOn', { host: homeName })}
+                  </span>
+                ) : (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={<button type="button" className="kbn-ident__home" />}
                     >
-                      <Icon icon={home === null ? LaptopIcon : ComputerIcon} size={14} />
+                      <HostIcon platform={chosenHome.platform} className="size-3.5" />
                       {t('create.livesOn', { host: homeName })}
                       <Icon icon={ArrowDown01Icon} size={12} />
-                    </button>
-                  )}
-                />
+                    </DropdownMenuTrigger>
+                    <HostMenuContent
+                      hostId={home}
+                      title={t('create.chooseHome')}
+                      side="bottom"
+                      align="start"
+                      sideOffset={6}
+                      onChoose={(next) => {
+                        if (next !== home) openBotEditor(null, { replace: true, hostId: next })
+                      }}
+                    />
+                  </DropdownMenu>
+                )}
                 <span className="kbn-ident__dot" aria-hidden>
                   ·
                 </span>
                 <Dropdown
+                  className="kbn-sync-menu"
                   items={[
                     {
                       label: t('syncMode.singleHost'),

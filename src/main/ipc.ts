@@ -69,11 +69,18 @@ import {
   type PanePageSizeMode,
   type SessionBrowserEngine,
 } from '@shared/browser'
+import {
+  isBrowserExtensionDownloadTarget,
+  normalizeExtensionVersion,
+  type BrowserExtensionDownloadTarget,
+} from '@shared/browser-extension-updates'
 import { isAgentId } from '@shared/agents'
 import { isControlOutcome, type ControlAgent } from '@shared/control'
 import {
   isNotificationSoundPreset,
+  isNotificationSoundScenario,
   type NotificationSoundPreset,
+  type NotificationSoundScenario,
 } from '@shared/notification-sounds'
 import { isAgentColor } from '@shared/settings'
 import { isComputerPermissionKind } from '@shared/computer-use'
@@ -191,6 +198,7 @@ import { exportUsageFile } from './usage-export'
 import { exportBotFile, saveBotWorkspaceFile } from './bot-export'
 import type { ThemeStore } from './themes'
 import type { BetaVerificationService } from './beta-verification'
+import type { BrowserExtensionUpdater } from './browser/extension-updates'
 import type { Updater } from './updater'
 import {
   isComputerOverlay,
@@ -224,6 +232,8 @@ export interface IpcDeps {
   genUiFrames: GenUiFrames
   browserViews: BrowserViews
   externalBrowser: ExternalBrowserManager
+  onLocalBrowserBound?(sessionId: string): void
+  browserExtensionUpdater: BrowserExtensionUpdater
   siteIcons: SiteIcons
   mediaGrants: MediaGrants
   sharing: Sharing
@@ -759,6 +769,8 @@ function attachmentPaths(value: unknown): string[] {
 
 // A few open files per project, so more than this many is not what the renderer sends.
 const UNSAVED_MAX_FILES = 1_000
+const UNSAVED_MAX_GUARDS = 100
+const UNSAVED_GUARD_NAME_MAX_CHARS = 500
 
 /** The renderer's files with unsaved edits, or null when they are not that shape. */
 function unsavedFiles(value: unknown): UnsavedFile[] | null {
@@ -772,6 +784,17 @@ function unsavedFiles(value: unknown): UnsavedFile[] | null {
     files.push({ projectPath, path })
   }
   return files
+}
+
+/** The renderer's dirty unsaved-guard editor names, or null when malformed. */
+export function unsavedGuardNames(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > UNSAVED_MAX_GUARDS) return null
+  const names: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string' || item.length > UNSAVED_GUARD_NAME_MAX_CHARS) return null
+    names.push(item)
+  }
+  return names
 }
 
 async function chooseProgram(window: BrowserWindow | null, title: string): Promise<string | null> {
@@ -813,6 +836,17 @@ export function launchToInteractive(): number | null {
 export function notificationSoundPresetArg(value: unknown): NotificationSoundPreset {
   if (!isNotificationSoundPreset(value)) {
     throw new Error(`Unknown notification sound preset "${String(value)}"`)
+  }
+  return value
+}
+
+/** Optional notification scenario sent with sound previews so theme overrides can be resolved. */
+export function optionalNotificationSoundScenarioArg(
+  value: unknown,
+): NotificationSoundScenario | undefined {
+  if (value === null || value === undefined) return undefined
+  if (!isNotificationSoundScenario(value)) {
+    throw new Error(`Unknown notification sound scenario "${String(value)}"`)
   }
   return value
 }
@@ -891,6 +925,8 @@ export function registerIpcHandlers({
   genUiFrames,
   browserViews,
   externalBrowser,
+  onLocalBrowserBound,
+  browserExtensionUpdater,
   siteIcons,
   mediaGrants,
   sharing,
@@ -1142,6 +1178,35 @@ export function registerIpcHandlers({
     return result.canceled ? null : (result.filePaths[0] ?? null)
   })
 
+  handle('dialog:choose-extension-file', 0, async ({ window }) => {
+    const options: Electron.OpenDialogOptions = {
+      title: t('dialogs.chooseExtensionFile'),
+      filters: [
+        {
+          name: 'Extensions (.zip, .json, .yaml, .mcpb)',
+          extensions: ['zip', 'json', 'yaml', 'yml', 'mcpb'],
+        },
+      ],
+      properties: ['openFile', 'dontAddToRecent'],
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+
+  handle('dialog:choose-publish-zip', 0, async ({ window }) => {
+    const options: Electron.OpenDialogOptions = {
+      title: t('dialogs.choosePublishZip'),
+      filters: [{ name: 'Archive (.zip)', extensions: ['zip'] }],
+      properties: ['openFile', 'dontAddToRecent'],
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+
   handle('dialog:choose-shell', 0, async ({ window }) => {
     const path = await chooseProgram(window, t('dialogs.chooseShell'))
     if (path) settings.setShellPath(path)
@@ -1267,9 +1332,12 @@ export function registerIpcHandlers({
   const editors = new Editors({ file: join(app.getPath('userData'), 'editors.json') })
   handle('editors:list', 0, () => editors.list())
   handle('editors:open', 2, (_, editorId, target) => editors.open(editorId, target))
+  handle('editors:open-default', 1, ({ window }, target) => editors.openDefault(window, target))
   handle('editors:choose', 1, ({ window }, target) => editors.choose(window, target))
 
-  handle('media:copy-image', 1, (_, source) => copyImage(source, mediaGrants, hostMedia))
+  handle('media:copy-image', 2, (_, source, options) =>
+    copyImage(source, mediaGrants, hostMedia, options),
+  )
   handle('media:save-as', 1, ({ window }, source) =>
     saveMediaAs(window, source, mediaGrants, hostMedia),
   )
@@ -1282,8 +1350,11 @@ export function registerIpcHandlers({
   })
 
   handle('notifications:test', 0, () => notifyTest(settings.get()))
-  handle('notifications:preview-sound', 1, (_, sound) =>
-    previewNotificationSound(notificationSoundPresetArg(sound)),
+  handle('notifications:preview-sound', 2, (_, sound, scenario) =>
+    previewNotificationSound(
+      notificationSoundPresetArg(sound),
+      optionalNotificationSoundScenarioArg(scenario),
+    ),
   )
   handle('island:status', 0, () => island.state())
   handle('island:retry', 0, () => island.retry())
@@ -1320,6 +1391,7 @@ export function registerIpcHandlers({
   })
   handle('update:beta-vote', 1, (_, input) => betaVerification.vote(input))
   handle('update:dismiss-beta-prompt', 0, () => betaVerification.dismissPrompt())
+  handle('update:snooze-beta-prompt', 0, () => betaVerification.snoozePrompt())
 
   handle('agent-host:restart', 0, () => {
     agentHost.restart()
@@ -1608,16 +1680,74 @@ export function registerIpcHandlers({
   handle('remote:inbox-choose-dir', 0, ({ window }) => chooseInboxDir(window))
   handle('remote:inbox-open-dir', 0, () => openInboxDir())
   handle('remote:list-host-ports', 0, () => remoteHost.listListeningPorts())
+  const remotePathBasename = (remotePath: string): string => {
+    const trimmed = remotePath.trim().replace(/[\\/]+$/, '')
+    const last = trimmed.split(/[\\/]/).pop() ?? ''
+    return last === '.' || last === '..' ? '' : last
+  }
+  const startRemoteArchiveDownload = async (
+    window: BrowserWindow | null,
+    params: { hostId: string; paths: string[]; projectPath?: string; archiveName?: string },
+  ): Promise<{ transferId: string } | null> => {
+    if (window?.isDestroyed()) return null
+    const suggestedBase = params.archiveName ? remotePathBasename(params.archiveName) : ''
+    const firstBase = remotePathBasename(params.paths[0] ?? '')
+    const projectBase = params.projectPath ? remotePathBasename(params.projectPath) : ''
+    const rawName = suggestedBase
+      ? suggestedBase
+      : params.paths.length === 1
+        ? `${firstBase || projectBase || 'archive'}.zip`
+        : 'kettu-archive.zip'
+    const defaultName = rawName.toLowerCase().endsWith('.zip') ? rawName : `${rawName}.zip`
+    const saveOpts: Electron.SaveDialogOptions = {
+      defaultPath: join(app.getPath('downloads'), defaultName),
+      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
+    }
+    const picked = window
+      ? await dialog.showSaveDialog(window, saveOpts)
+      : await dialog.showSaveDialog(saveOpts)
+    if (picked.canceled || !picked.filePath) return null
+    const transferId = `dl-${randomUUID()}`
+    const ok = remoteHost.startFileTransfer({
+      transferId,
+      hostId: params.hostId,
+      op: {
+        kind: 'pull-archive',
+        paths: params.paths,
+        ...(params.projectPath ? { projectPath: params.projectPath } : {}),
+        archiveName: basename(picked.filePath),
+        destPath: picked.filePath,
+        name: basename(picked.filePath),
+      },
+    })
+    if (!ok) throw new Error('Remote host is not running')
+    return { transferId }
+  }
   handle('remote:download-file', 1, async ({ window }, raw) => {
     if (typeof raw !== 'object' || raw === null) throw new Error('Invalid download params')
     const { hostId, path: remotePath, projectPath, suggestedName } = raw as Record<string, unknown>
     if (typeof hostId !== 'string' || !hostId || typeof remotePath !== 'string' || !remotePath) {
       throw new Error('hostId and path are required')
     }
-    const defaultName =
-      typeof suggestedName === 'string' && suggestedName.trim()
-        ? suggestedName.trim()
-        : basename(remotePath.replace(/[\\/]+$/, '')) || 'download'
+    const normalizedProjectPath =
+      typeof projectPath === 'string' && projectPath ? projectPath : undefined
+    const cleanSuggested =
+      typeof suggestedName === 'string' ? remotePathBasename(suggestedName) : ''
+    const targetKind = await remoteHost.probeFileTransferTarget({
+      hostId,
+      path: remotePath,
+      ...(normalizedProjectPath ? { projectPath: normalizedProjectPath } : {}),
+    })
+    if (window?.isDestroyed()) return null
+    if (targetKind === 'directory') {
+      return startRemoteArchiveDownload(window, {
+        hostId,
+        paths: [remotePath],
+        ...(normalizedProjectPath ? { projectPath: normalizedProjectPath } : {}),
+        ...(cleanSuggested ? { archiveName: cleanSuggested } : {}),
+      })
+    }
+    const defaultName = cleanSuggested || remotePathBasename(remotePath) || 'download'
     const saveOpts: Electron.SaveDialogOptions = {
       defaultPath: join(app.getPath('downloads'), defaultName),
     }
@@ -1632,7 +1762,7 @@ export function registerIpcHandlers({
       op: {
         kind: 'pull-file',
         path: remotePath,
-        ...(typeof projectPath === 'string' && projectPath ? { projectPath } : {}),
+        ...(normalizedProjectPath ? { projectPath: normalizedProjectPath } : {}),
         destPath: picked.filePath,
         name: basename(picked.filePath),
       },
@@ -1652,36 +1782,12 @@ export function registerIpcHandlers({
     ) {
       throw new Error('hostId and non-empty paths are required')
     }
-    const rawName =
-      typeof archiveName === 'string' && archiveName.trim()
-        ? archiveName.trim()
-        : paths.length === 1
-          ? `${basename((paths[0] as string).replace(/[\\/]+$/, '')) || 'archive'}.zip`
-          : 'kettu-archive.zip'
-    const defaultName = rawName.toLowerCase().endsWith('.zip') ? rawName : `${rawName}.zip`
-    const saveOpts: Electron.SaveDialogOptions = {
-      defaultPath: join(app.getPath('downloads'), defaultName),
-      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
-    }
-    const picked = window
-      ? await dialog.showSaveDialog(window, saveOpts)
-      : await dialog.showSaveDialog(saveOpts)
-    if (picked.canceled || !picked.filePath) return null
-    const transferId = `dl-${randomUUID()}`
-    const ok = remoteHost.startFileTransfer({
-      transferId,
+    return startRemoteArchiveDownload(window, {
       hostId,
-      op: {
-        kind: 'pull-archive',
-        paths: paths as string[],
-        ...(typeof projectPath === 'string' && projectPath ? { projectPath } : {}),
-        archiveName: basename(picked.filePath),
-        destPath: picked.filePath,
-        name: basename(picked.filePath),
-      },
+      paths: paths as string[],
+      ...(typeof projectPath === 'string' && projectPath ? { projectPath } : {}),
+      ...(typeof archiveName === 'string' && archiveName.trim() ? { archiveName } : {}),
     })
-    if (!ok) throw new Error('Remote host is not running')
-    return { transferId }
   })
   handle('remote:upload-file', 1, async ({ window }, raw) => {
     if (typeof raw !== 'object' || raw === null) throw new Error('Invalid upload params')
@@ -1919,9 +2025,12 @@ export function registerIpcHandlers({
     if (browserViews.paneControl(page)) browserViews.navigate(page, address)
   })
   // Opening a link from the thread selects a matching tab or opens a tab without disturbing the agent's.
-  handle('browser:open-link', 2, (_, id, url) =>
-    openSessionBrowserLink(id, url, { browserViews, externalBrowser }),
-  )
+  handle('browser:open-link', 2, async (_, id, url) => {
+    const page = sessionId(id)
+    const outcome = await openSessionBrowserLink(page, url, { browserViews, externalBrowser })
+    if (outcome === 'external' || outcome === 'builtin') onLocalBrowserBound?.(page)
+    return outcome
+  })
   handle('browser:back', 1, (_, id) => {
     if (browserViews.paneControl(sessionId(id))) browserViews.back(sessionId(id))
   })
@@ -1970,6 +2079,8 @@ export function registerIpcHandlers({
   )
   handle('browser:freeze', 1, (_, id) => browserViews.freeze(sessionId(id)))
   handle('browser:thaw', 1, (_, id) => browserViews.thaw(sessionId(id)))
+  handle('browser:freeze-devtools', 1, (_, id) => browserViews.freezeDevTools(sessionId(id)))
+  handle('browser:thaw-devtools', 1, (_, id) => browserViews.thawDevTools(sessionId(id)))
   handle('browser:capture', 1, (_, id) => browserViews.capture(sessionId(id)))
   handle('browser:take-over', 1, (_, id) =>
     browserViews.controlRequest(sessionId(id), { type: 'take-over' }),
@@ -1990,6 +2101,7 @@ export function registerIpcHandlers({
     const resolvedProject = projectPath === null ? null : projectPathArg(projectPath)
     const movedBuiltIn = browserViews.transferSession(source, target, resolvedProject)
     const movedExternal = externalBrowser.transferSession(source, target)
+    if (movedBuiltIn || movedExternal) onLocalBrowserBound?.(target)
     return movedBuiltIn || movedExternal
   })
   handle('browser:answer-ask', 2, (_, id, outcome) => {
@@ -2045,6 +2157,7 @@ export function registerIpcHandlers({
     if (state.engine === 'builtin') {
       browserViews.reattachVisibleWindow(page)
     }
+    onLocalBrowserBound?.(page)
     return state
   })
   handle('browser:set-session-extension-instance', 2, (_, id, instanceId) => {
@@ -2052,15 +2165,21 @@ export function registerIpcHandlers({
     if (browserViews.isReadOnly(page)) {
       throw new Error('Isolated Bot sessions must use Kettu built-in browser')
     }
-    return externalBrowser.setSessionExtensionInstance(page, externalInstanceId(instanceId))
+    const state = externalBrowser.setSessionExtensionInstance(page, externalInstanceId(instanceId))
+    onLocalBrowserBound?.(page)
+    return state
   })
   handle('browser:external-chrome-tabs', 1, (_, id) =>
     externalBrowser.listUserChromeTabs(sessionId(id)),
   )
-  handle('browser:external-share-tab', 2, (_, id, targetId) => {
+  handle('browser:external-share-tab', 2, async (_, id, targetId) => {
     const page = sessionId(id)
     if (browserViews.isReadOnly(page)) return externalBrowser.sessionState(page)
-    return externalBrowser.shareTab(page, externalTargetId(targetId), { makeActive: true })
+    const state = await externalBrowser.shareTab(page, externalTargetId(targetId), {
+      makeActive: true,
+    })
+    onLocalBrowserBound?.(page)
+    return state
   })
   handle('browser:external-revoke-tab', 2, (_, id, targetId) => {
     const page = sessionId(id)
@@ -2082,6 +2201,30 @@ export function registerIpcHandlers({
   handle('browser:external-ping-instance', 1, (_, instanceId) =>
     externalBrowser.pingExtensionInstance(externalInstanceId(instanceId)),
   )
+  handle('browser:extension-update-status', 0, () => browserExtensionUpdater.getStatus())
+  handle('browser:check-extension-updates', 0, () =>
+    browserExtensionUpdater.check({ manual: true }),
+  )
+  handle('browser:download-extension-update', 1, (_, target) => {
+    let parsedTarget: BrowserExtensionDownloadTarget | undefined
+    if (target !== null && target !== undefined) {
+      if (!isBrowserExtensionDownloadTarget(target)) {
+        throw new Error('"browser:download-extension-update" takes "chrome", "edge" or null')
+      }
+      parsedTarget = target
+    }
+    return browserExtensionUpdater.downloadUpdate(parsedTarget)
+  })
+  handle('browser:reveal-extension-download', 0, () => browserExtensionUpdater.revealDownload())
+  handle('browser:dismiss-extension-update', 1, (_, version) => {
+    if (version !== null && typeof version !== 'string') {
+      throw new Error('"browser:dismiss-extension-update" takes a version string or null')
+    }
+    if (version !== null && normalizeExtensionVersion(version) === null) {
+      throw new Error('"browser:dismiss-extension-update" takes a valid semver version or null')
+    }
+    return browserExtensionUpdater.dismiss(version)
+  })
 
   on('agent-host:connect', (event) => agentHost.connect(event.sender))
   on('terminal-host:connect', (event) => terminalHost.connect(event.sender))
@@ -2116,6 +2259,12 @@ export function registerIpcHandlers({
     const valid = unsavedFiles(files)
     if (valid) quit.setUnsaved(event.sender, valid)
     else log.warn('Rejected "app:set-unsaved" with malformed files')
+  })
+
+  on('app:set-unsaved-guards', (event, names) => {
+    const valid = unsavedGuardNames(names)
+    if (valid) quit.setUnsavedGuards(event.sender, valid)
+    else log.warn('Rejected "app:set-unsaved-guards" with malformed names')
   })
 
   on('app:page-visibility', (event, hidden) => {

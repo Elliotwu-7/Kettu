@@ -7,6 +7,7 @@
 import type { QuickJSContext, QuickJSHandle, QuickJSRuntime } from 'quickjs-emscripten-core'
 import type { LogLevel } from '@shared/log/process-log'
 import {
+  PLUGIN_ACTION_TIMEOUT_MS,
   PLUGIN_ANSWER_TIMEOUT_MS,
   PLUGIN_BEFORE_SEND_DEADLINE_MS,
   PLUGIN_CALL_DEADLINE_MS,
@@ -20,6 +21,7 @@ import {
   type PluginCrashReason,
   type PluginDeadline,
   type PluginHookReply,
+  type PluginLogSource,
 } from '@shared/plugin-host'
 import type { Engine } from './engine'
 
@@ -27,6 +29,7 @@ export interface EnvironmentLimits {
   callMs: number
   beforeSendMs: number
   answerMs: number
+  actionMs: number
   memoryBytes: number
   stackBytes: number
   messageChars: number
@@ -37,6 +40,7 @@ export const DEFAULT_LIMITS: EnvironmentLimits = {
   callMs: PLUGIN_CALL_DEADLINE_MS,
   beforeSendMs: PLUGIN_BEFORE_SEND_DEADLINE_MS,
   answerMs: PLUGIN_ANSWER_TIMEOUT_MS,
+  actionMs: PLUGIN_ACTION_TIMEOUT_MS,
   memoryBytes: PLUGIN_MEMORY_LIMIT_BYTES,
   stackBytes: PLUGIN_STACK_LIMIT_BYTES,
   messageChars: PLUGIN_MESSAGE_LIMIT_CHARS,
@@ -47,7 +51,7 @@ export interface EnvironmentOptions {
   engine: Engine
   /** Answers a host function the script calls; a rejection reaches the script as an error. */
   callHost(name: string, args: unknown[]): unknown
-  log(level: LogLevel, text: string): void
+  log(level: LogLevel, text: string, source?: PluginLogSource): void
   /** The script passed a limit; the environment is already disposed. */
   onCrash(reason: PluginCrashReason): void
   limits?: Partial<EnvironmentLimits>
@@ -314,32 +318,27 @@ export class PluginEnvironment {
 
   /** Calls a function the script exported, with the answer it returns or resolves to. */
   call(name: string, args: unknown[], deadline: PluginDeadline): Promise<unknown> {
-    return this.request('call', name, args, deadline === 'before-send')
+    return this.request('call', name, args, deadline)
   }
 
   /**
    * Asks the listeners the script registered for an event, within the hook deadline unless
-   * `deadline` is `call`: what each returned or resolved to, in the order they were added. A
-   * listener that throws is left out of the answers and its message is kept beside them.
+   * `deadline` is `call` or `action`: what each returned or resolved to, in the order they were
+   * added. A listener that throws is left out of the answers and its message is kept beside them.
    */
   hook(
     name: string,
     payload: unknown,
     deadline: PluginDeadline = 'before-send',
   ): Promise<PluginHookReply> {
-    return this.request(
-      'hook',
-      name,
-      payload ?? null,
-      deadline === 'before-send',
-    ) as Promise<PluginHookReply>
+    return this.request('hook', name, payload ?? null, deadline) as Promise<PluginHookReply>
   }
 
   private request(
     kind: 'call' | 'hook',
     name: string,
     value: unknown,
-    quick: boolean,
+    deadline: PluginDeadline,
   ): Promise<unknown> {
     if (this.disposed) return Promise.reject(failure('crashed', 'The plugin has stopped'))
     // `sync.*` 同步后端钩子需支持传输最大 2 MiB 的密文 Base64 载荷，其他调用保持默认 1 MiB 限制。
@@ -353,12 +352,17 @@ export class PluginEnvironment {
     } catch (error) {
       return Promise.reject(error as Error)
     }
-    const answerMs = quick ? this.limits.beforeSendMs : this.limits.answerMs
+    const quick = deadline === 'before-send'
+    const answerMs = quick
+      ? this.limits.beforeSendMs
+      : deadline === 'action'
+        ? this.limits.actionMs
+        : this.limits.answerMs
     return new Promise((resolve, reject) => {
       const id = this.nextCall++
       const timer = setTimeout(() => {
         this.calls.delete(id)
-        this.options.log('warn', `"${name}" did not answer within ${answerMs} ms`)
+        this.options.log('warn', `"${name}" did not answer within ${answerMs} ms`, 'host')
         reject(failure('timeout', `The plugin did not answer within ${answerMs} ms`))
       }, answerMs)
       this.calls.set(id, { resolve, reject, timer, maxChars })
@@ -393,7 +397,11 @@ export class PluginEnvironment {
         part.dispose()
       } catch (error) {
         // The engine's instance is dropped with it either way.
-        this.options.log('debug', `Could not release the engine cleanly: ${errorText(error)}`)
+        this.options.log(
+          'debug',
+          `Could not release the engine cleanly: ${errorText(error)}`,
+          'host',
+        )
       }
     }
   }
@@ -507,7 +515,7 @@ export class PluginEnvironment {
       this.hostCalls--
       if (this.disposed) return
       const failed = this.dispatch(this.limits.callMs, ['result', id, ok ? 1 : 0, text])
-      if (failed !== null) this.options.log('error', failed)
+      if (failed !== null) this.options.log('error', failed, 'host')
     }
     Promise.resolve()
       .then(() => this.options.callHost(name, args))
@@ -543,7 +551,7 @@ export class PluginEnvironment {
       setTimeout(() => {
         this.timers.delete(id)
         const failed = this.dispatch(this.limits.callMs, ['timer', id])
-        if (failed !== null) this.options.log('error', failed)
+        if (failed !== null) this.options.log('error', failed, 'host')
       }, delay),
     )
   }
@@ -557,6 +565,7 @@ export class PluginEnvironment {
     this.options.log(
       LOG_LEVELS.includes(level) ? (level as LogLevel) : 'info',
       text.length > PLUGIN_LOG_LINE_CHARS ? `${text.slice(0, PLUGIN_LOG_LINE_CHARS)}...` : text,
+      'plugin',
     )
   }
 }

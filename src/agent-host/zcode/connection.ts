@@ -14,6 +14,7 @@ import {
   AgentRequestError,
   type AgentConnection,
   type AgentInit,
+  type CollectOptions,
   type ListedSession,
   type OpenedSession,
   type PromptBlock,
@@ -181,6 +182,7 @@ export class ZCodeConnection implements AgentConnection {
   readonly unpromptedSessions = true
   private resolveClosed!: () => void
   private _isClosed = false
+  private cli: string
   private readonly platform: Platform
   private readonly home: string
   private readonly cacheFile: string | null
@@ -188,6 +190,7 @@ export class ZCodeConnection implements AgentConnection {
   private readonly targets = new Map<string, SessionTarget>()
 
   constructor(private readonly context: HostedContext) {
+    this.cli = context.spec.command
     this.platform = context.platform ?? (process.platform as Platform)
     this.home =
       context.home ??
@@ -222,9 +225,8 @@ export class ZCodeConnection implements AgentConnection {
   }
 
   private async resolveProgram(): Promise<{ command: string; baseArgs: readonly string[] }> {
-    const command = this.context.currentCli
-      ? await this.context.currentCli(this.context.spec.command)
-      : this.context.spec.command
+    const command = this.context.currentCli ? await this.context.currentCli(this.cli) : this.cli
+    this.cli = command
     // 若 spec.command 是 node / Electron runner（例如运行 zcode.cjs / zcode.mjs），保留其入口参数。
     return { command, baseArgs: this.context.spec.args }
   }
@@ -457,22 +459,66 @@ export class ZCodeConnection implements AgentConnection {
     if (!session) {
       throw new AgentRequestError('agent_error', `Unknown ZCode session: ${sessionId}`)
     }
-    const materialized = await materializePrompt(prompt)
-    if (!materialized.text) {
-      await materialized.cleanup()
-      return { stopReason: 'end_turn', tokens: null, models: [] }
+    if (session.activeTurn) {
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
     }
 
     const abort = new AbortController()
     session.activeTurn = abort
+    const ABORTED = Symbol('aborted')
+    const aborted = new Promise<typeof ABORTED>((resolve) => {
+      if (abort.signal.aborted) {
+        resolve(ABORTED)
+        return
+      }
+      abort.signal.addEventListener('abort', () => resolve(ABORTED), { once: true })
+    })
+    const raceAbort = async <T>(work: Promise<T>): Promise<T | typeof ABORTED> => {
+      // Avoid unhandled rejections if cancellation settles before prep work fails.
+      work.catch(() => {})
+      return Promise.race([work, aborted])
+    }
+    let materialized: Awaited<ReturnType<typeof materializePrompt>> | null = null
 
     try {
-      await ensureZCodeIsolatedSecret({
-        env: this.context.env,
-        home: this.home,
-        platform: this.platform,
-      })
-      const { command, baseArgs } = await this.resolveProgram()
+      const matPromise = materializePrompt(prompt)
+      const matResult = await raceAbort(matPromise)
+      if (matResult === ABORTED || abort.signal.aborted) {
+        void matPromise.then(
+          (m) => m.cleanup(),
+          () => {},
+        )
+        this.assertOpen()
+        return { stopReason: 'cancelled', tokens: null, models: [] }
+      }
+      materialized = matResult
+      if (!materialized.text) {
+        return { stopReason: 'end_turn', tokens: null, models: [] }
+      }
+
+      const secretResult = await raceAbort(
+        ensureZCodeIsolatedSecret({
+          env: this.context.env,
+          home: this.home,
+          platform: this.platform,
+        }),
+      )
+      if (secretResult === ABORTED || abort.signal.aborted) {
+        this.assertOpen()
+        return { stopReason: 'cancelled', tokens: null, models: [] }
+      }
+
+      const programResult = await raceAbort(this.resolveProgram())
+      if (programResult === ABORTED || abort.signal.aborted) {
+        this.assertOpen()
+        return { stopReason: 'cancelled', tokens: null, models: [] }
+      }
+      this.assertOpen()
+      if (abort.signal.aborted) {
+        return { stopReason: 'cancelled', tokens: null, models: [] }
+      }
+
+      const { command, baseArgs } = programResult
       const env = this.launchEnv()
       const args = [
         ...baseArgs,
@@ -589,13 +635,22 @@ export class ZCodeConnection implements AgentConnection {
         tokens,
         models: tokens && modelId ? [{ model: modelId, tokens }] : [],
       }
+    } catch (error) {
+      if (abort.signal.aborted && !this._isClosed) {
+        return { stopReason: 'cancelled', tokens: null, models: [] }
+      }
+      throw error
     } finally {
       if (session.activeTurn === abort) session.activeTurn = null
-      await materialized.cleanup()
+      await materialized?.cleanup()
     }
   }
 
-  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
+  async collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]> {
     this.assertOpen()
     const session = this.sessions.get(sessionId)
     if (!session) return []
@@ -628,6 +683,7 @@ export class ZCodeConnection implements AgentConnection {
         child.stdin?.end()
         child.stdout?.on('data', (chunk: Buffer | string) => {
           stdout += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+          options?.onActivity?.()
         })
         child.stderr?.on('data', (chunk: Buffer | string) => {
           stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8')

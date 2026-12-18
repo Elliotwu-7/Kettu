@@ -7,13 +7,19 @@ import { useContext, useEffect, useState } from 'react'
 import { ArrowRight01Icon, ComputerTerminal01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
+import { deriveBrowserExtensionUpdateOffer } from '@shared/browser-extension-updates'
 import {
   deriveFleetCardGroups,
   FLEET_UPDATE_ROW,
   fleetNodeRowId,
   type FleetHarnessItem,
 } from '@shared/fleet-harness-updates'
-import { FLEET_RESTART_INCOMPLETE_ERROR, type FleetNodeSnapshot } from '@shared/fleet-updates'
+import {
+  containerManualUpdateCommand,
+  isActionableManualSkipReason,
+  isManualDaemonSkipReason,
+  type FleetNodeSnapshot,
+} from '@shared/fleet-updates'
 import { shouldShowUpdatesHeroActions } from '@shared/updates'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { CommandLine } from '@renderer/components/command-line'
@@ -21,6 +27,7 @@ import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
 import {
   deriveFleetViewModel,
+  fleetErrorCause,
   type FleetTaskItem,
 } from '@renderer/features/updates/fleet-view-model'
 import {
@@ -63,6 +70,11 @@ import {
   useFleetUpdatesStore,
 } from '@renderer/stores/fleet-updates'
 import {
+  checkBrowserExtensionUpdates,
+  openBrowserExtensionUpdateDialog,
+  useBrowserExtensionUpdatesStore,
+} from '@renderer/stores/browser-extension-updates'
+import {
   checkForUpdates,
   openReleaseNotes,
   refreshBetaStatus,
@@ -75,7 +87,7 @@ import { openMarketplace, openSettings } from '@renderer/stores/view'
 import { useLocalMarketplaceSummary } from '@renderer/features/marketplace/hooks'
 import { useNativePluginsStore } from '@renderer/features/marketplace/native-plugin-hooks'
 import { NoUpdates, UpdateRow } from './about-section'
-import { Pill, SetButton } from './controls'
+import { ControlError, Pill, SetButton } from './controls'
 import { openHostSettingsItem } from './host-sections'
 import { FlashContext } from './model'
 import { DeviceTile, HostIcon } from './remote-parts'
@@ -98,13 +110,14 @@ function nodeVersionTransition(node: FleetNodeSnapshot): string {
 }
 
 function nodeTone(node: FleetNodeSnapshot): 'bad' | 'warn' | 'new' | null {
-  if (node.phase === 'failed') return 'bad'
+  if (node.phase === 'failed' || (node.phase === 'awaiting_confirmation' && Boolean(node.error))) {
+    return 'bad'
+  }
   if (
     node.phase === 'awaiting_confirmation' ||
     node.phase === 'awaiting_host' ||
     (node.phase === 'restarting' && node.restartTimedOut) ||
-    node.skipReason === 'old_daemon' ||
-    node.skipReason === 'link_only'
+    isActionableManualSkipReason(node.skipReason)
   ) {
     return 'warn'
   }
@@ -132,6 +145,7 @@ function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
     case 'waiting_idle':
       return t('fleet.nodeWaitingIdle')
     case 'awaiting_confirmation':
+      if (node.error) return fleetErrorCause(node.error, t)
       return node.unsavedFiles > 0
         ? t('fleet.taskUnsavedSub')
         : node.backgroundTerminals > 0
@@ -161,14 +175,12 @@ function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
         ? t('fleet.nodeUpdatedFrom', { from: node.updatedFrom, to: node.currentVersion })
         : t('fleet.nodeUpdated', { version: node.currentVersion })
     case 'failed':
-      if (node.error === 'update_foreground') return t('fleet.failedCauseForeground')
-      if (node.error === FLEET_RESTART_INCOMPLETE_ERROR) {
-        return t('fleet.failedCauseRestartIncomplete')
-      }
-      return node.error || t('fleet.failedCauseGeneric')
+      return fleetErrorCause(node.error, t)
     case 'unknown':
       return t('fleet.nodeUnknown')
     case 'skipped':
+      if (node.skipReason === 'container') return t('fleet.nodeContainer')
+      if (node.skipReason === 'foreground') return t('fleet.nodeForeground')
       if (node.skipReason === 'old_daemon') return t('fleet.nodeOldDaemon')
       if (node.skipReason === 'link_only') return t('fleet.nodeLinkOnly')
       if (node.skipReason === 'development') return t('fleet.nodeDev')
@@ -212,6 +224,8 @@ export function UpdatesHero() {
   const hasRemoteHosts = !isWeb && fleet.summary.nodes.some((n) => !n.isSelf)
   const view = deriveFleetViewModel(fleet, { now, t: tUpdates })
   const localChecking = localStatus?.state.kind === 'checking'
+  const extUpdateStatus = useBrowserExtensionUpdatesStore((s) => s.status)
+  const extChecking = !isWeb && extUpdateStatus?.checking === true
   const marketChecking = useMarketplaceStore((s) => s.checkingUpdates)
   const [checkingLocal, setCheckingLocal] = useState(false)
   const showActions = shouldShowUpdatesHeroActions({
@@ -225,9 +239,11 @@ export function UpdatesHero() {
       void checkAllFleetUpdates()
     } else {
       setCheckingLocal(true)
-      void checkForUpdates()
-        .catch(() => {})
-        .finally(() => setCheckingLocal(false))
+      const tasks: Promise<unknown>[] = [checkForUpdates().catch(() => {})]
+      if (!isWeb && useBrowserExtensionUpdatesStore.getState().status?.hasOfflineExtension) {
+        tasks.push(checkBrowserExtensionUpdates().catch(() => {}))
+      }
+      void Promise.allSettled(tasks).finally(() => setCheckingLocal(false))
     }
     const hasSkills = useSettingsStore.getState().settings.marketplace.skills.length > 0
     void useMarketplaceStore.getState().checkAllUpdates({
@@ -247,7 +263,9 @@ export function UpdatesHero() {
             variant="secondary"
             size="md"
             loading={
-              (hasRemoteHosts ? view.checking : localChecking || checkingLocal) || marketChecking
+              (hasRemoteHosts ? view.checking : localChecking || checkingLocal) ||
+              extChecking ||
+              marketChecking
             }
             onClick={handleCheckAll}
           >
@@ -284,18 +302,24 @@ function InlineTaskDrawer({
   onCollapse: () => void
 }) {
   const { t } = useTranslation(['updates', 'common'])
+  const { t: tUpdates } = useTranslation('updates')
   const { action } = task
 
   if (action.kind === 'manual-command-dialog') {
     const { node, variant } = action
     const host = node.isSelf ? t('updates:fleet.thisComputer') : node.name
-    const command = task.manualCommand ?? node.manualCommand ?? 'kettu update'
+    const command =
+      task.manualCommand ??
+      node.manualCommand ??
+      (variant === 'container' ? containerManualUpdateCommand(node.targetVersion) : 'kettu update')
     return (
       <div className="k-fleet-drawer">
         <p className="k-fleet-drawer__text">
-          {variant === 'foreground'
-            ? t('updates:fleet.dialogForegroundBody', { host })
-            : t('updates:fleet.dialogOldDaemonBody', { host })}
+          {variant === 'container'
+            ? t('updates:fleet.dialogContainerBody', { host })
+            : variant === 'foreground'
+              ? t('updates:fleet.dialogForegroundBody', { host })
+              : t('updates:fleet.dialogOldDaemonBody', { host })}
         </p>
         <CommandLine command={command} wrap />
       </div>
@@ -323,7 +347,9 @@ function InlineTaskDrawer({
   const hasUnsaved = node.unsavedFiles > 0
   const hasBackground = node.backgroundTerminals > 0
   const hasTerminals = node.busyTerminals > 0 || node.terminalDetails.length > 0
-  const busy = Boolean(node.id && pendingActions[node.id])
+  const pendingAction = node.id ? pendingActions[node.id] : undefined
+  const busy = Boolean(pendingAction)
+  const confirmError = node.error ? fleetErrorCause(node.error, tUpdates) : null
   const remainingTerminals = Math.max(0, node.busyTerminals - node.terminalDetails.length)
 
   const body = hasUnsaved
@@ -336,10 +362,16 @@ function InlineTaskDrawer({
         ? t('updates:fleet.dialogBusyTerminalsBody')
         : t('updates:fleet.dialogBusyBody')
 
-  const handleConfirm = (choice: 'now' | 'whenIdle'): void => {
+  const handleConfirm = async (choice: 'now' | 'whenIdle'): Promise<void> => {
     if (!node.id || !conf) return
-    void confirmFleetNode(node.id, conf.requestId, choice)
-    onCollapse()
+    const settled = await confirmFleetNode(node.id, conf.requestId, choice)
+    if (settled) onCollapse()
+  }
+
+  const handleSkip = async (): Promise<void> => {
+    if (!node.id) return
+    const skipped = await skipFleetNode(node.id)
+    if (skipped) onCollapse()
   }
 
   return (
@@ -390,16 +422,15 @@ function InlineTaskDrawer({
           )}
         </ul>
       )}
+      {confirmError && <ControlError error={confirmError} wrap />}
       <div className="k-fleet-drawer__actions">
         {node.id && (
           <SetButton
             variant="ghost"
             size="sm"
-            disabled={busy}
-            onClick={() => {
-              void skipFleetNode(node.id!)
-              onCollapse()
-            }}
+            loading={pendingAction === 'confirm:cancel'}
+            disabled={busy && pendingAction !== 'confirm:cancel'}
+            onClick={() => void handleSkip()}
           >
             {t('updates:fleet.skipHost')}
           </SetButton>
@@ -408,8 +439,9 @@ function InlineTaskDrawer({
           <SetButton
             variant="secondary"
             size="sm"
-            disabled={busy}
-            onClick={() => handleConfirm('whenIdle')}
+            loading={pendingAction === 'confirm:whenIdle'}
+            disabled={busy && pendingAction !== 'confirm:whenIdle'}
+            onClick={() => void handleConfirm('whenIdle')}
           >
             {t('updates:fleet.restartWhenIdle')}
           </SetButton>
@@ -418,8 +450,9 @@ function InlineTaskDrawer({
           <SetButton
             variant={hasUnsaved || hasBackground ? 'destructive' : 'primary'}
             size="sm"
-            disabled={busy}
-            onClick={() => handleConfirm('now')}
+            loading={pendingAction === 'confirm:now'}
+            disabled={busy && pendingAction !== 'confirm:now'}
+            onClick={() => void handleConfirm('now')}
           >
             {hasUnsaved
               ? t('updates:fleet.restartWithoutSaving')
@@ -438,6 +471,104 @@ function isExpandableTask(task: FleetTaskItem): boolean {
     task.action.kind === 'confirm-dialog' ||
     task.action.kind === 'manual-command-dialog' ||
     task.action.kind === 'link-only-dialog'
+  )
+}
+
+/** Quiet summary row for connected offline Kettu browser extensions; hidden for built-in-only users. */
+function BrowserExtensionUpdatesGroup() {
+  const { t } = useTranslation('updates')
+  const status = useBrowserExtensionUpdatesStore((s) => s.status)
+  if (isWeb || !status?.hasOfflineExtension) return null
+  const offer = deriveBrowserExtensionUpdateOffer(status)
+
+  if (offer) {
+    const first = offer.instances[0]
+    const sub =
+      offer.instances.length === 1 && first
+        ? t('browserExtension.newVersionSub', {
+            browser: `${first.browserName} · ${first.profileName}`,
+          })
+        : t('browserExtension.newVersionSubMany', {
+            browsers: offer.browsers.join(t('fleet.hostSeparator')),
+            count: offer.instances.length,
+          })
+    return (
+      <section className="k-group" aria-label={t('browserExtension.groupTitle')}>
+        <GroupLabel
+          group={{
+            id: 'browser-extension-updates',
+            label: t('browserExtension.groupTitle'),
+          }}
+        />
+        <div className="ui-sg-card k-fleet-card">
+          <div className="k-row">
+            <div className="ui-sg-row">
+              <div className="ui-sg-label">
+                <b className="k-row-title">
+                  <span className="k-dot" data-tone="new" aria-hidden="true" />
+                  <span>{t('browserExtension.newVersionAvailable')}</span>
+                  <span className="k-fleet-ver">{offer.versionsText}</span>
+                </b>
+                <small>{sub}</small>
+              </div>
+              <div className="ui-sg-control k-fleet-actions">
+                <SetButton variant="ghost" size="sm" onClick={() => openSettings('browser')}>
+                  {t('browserExtension.browserSettings')}
+                </SetButton>
+                <SetButton
+                  variant="primary"
+                  size="sm"
+                  onClick={() => openBrowserExtensionUpdateDialog(offer.primaryTarget)}
+                >
+                  {t('browserExtension.updateToVersion', { version: offer.version })}
+                </SetButton>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    )
+  }
+
+  return (
+    <section className="k-group" aria-label={t('browserExtension.groupTitle')}>
+      <GroupLabel
+        group={{
+          id: 'browser-extension-updates',
+          label: t('browserExtension.groupTitle'),
+        }}
+      />
+      <div className="ui-sg-card k-fleet-card">
+        <div className="k-row">
+          <div className="ui-sg-row">
+            <div className="ui-sg-label">
+              <b className="k-row-title">
+                <span className="k-ok">
+                  <Icon icon={Tick02Icon} size={14} />
+                </span>
+                <span>{t('browserExtension.upToDate')}</span>
+                {status.latest && <span className="k-fleet-ver">v{status.latest.version}</span>}
+              </b>
+              <small>
+                {status.checkedAt !== null
+                  ? t('browserExtension.upToDateSub')
+                  : t('browserExtension.upToDateUncheckedSub')}
+              </small>
+            </div>
+            <div className="ui-sg-control">
+              <SetButton
+                variant="secondary"
+                size="sm"
+                iconRight={<Icon icon={ArrowRight01Icon} size={13} />}
+                onClick={() => openSettings('browser')}
+              >
+                {t('browserExtension.browserSettings')}
+              </SetButton>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   )
 }
 
@@ -561,7 +692,7 @@ export function UpdatesOverview() {
         if (matchedNode) {
           const key = nodeKeyOf(matchedNode)
           const isCmd =
-            matchedNode.skipReason === 'old_daemon' ||
+            isManualDaemonSkipReason(matchedNode.skipReason) ||
             (matchedNode.phase === 'failed' && matchedNode.error === 'update_foreground')
           if (isCmd && !expandedNodes[key]) {
             setExpandedNodes((prev) => ({ ...prev, [key]: true }))
@@ -590,6 +721,7 @@ export function UpdatesOverview() {
             </div>
           </div>
         </div>
+        <BrowserExtensionUpdatesGroup />
         <MarketplaceExtensionsGroup />
       </div>
     )
@@ -720,7 +852,8 @@ export function UpdatesOverview() {
                       <SetButton
                         variant={task.primary ? 'primary' : 'secondary'}
                         size="sm"
-                        disabled={busy}
+                        loading={busy && !expanded}
+                        disabled={busy && expanded}
                         aria-expanded={expandable ? expanded : undefined}
                         onClick={() => runTask(task)}
                       >
@@ -784,10 +917,15 @@ export function UpdatesOverview() {
             const busy = Boolean(pendingActions[key])
             const hostLabel = node.isSelf ? node.name || t('updates:fleet.thisComputer') : node.name
             const tone = nodeTone(node)
-            const isOldDaemon = node.skipReason === 'old_daemon'
+            const isManualDaemon = isManualDaemonSkipReason(node.skipReason)
             const isForeground = node.phase === 'failed' && node.error === 'update_foreground'
             const inlineCommand =
-              isOldDaemon || isForeground ? (node.manualCommand ?? 'kettu update') : null
+              isManualDaemon || isForeground
+                ? (node.manualCommand ??
+                  (node.skipReason === 'container'
+                    ? containerManualUpdateCommand(node.targetVersion)
+                    : 'kettu update'))
+                : null
             const commandOpen = Boolean(inlineCommand && expandedNodes[key])
             const confirmTask =
               node.phase === 'awaiting_confirmation'
@@ -939,15 +1077,28 @@ export function UpdatesOverview() {
                         ) : (
                           <TurnDots phase="working" className="size-3" />
                         ))}
-                      {node.phase === 'awaiting_confirmation' && confirmTask && (
-                        <SetButton
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => toggleTask(confirmTask.id)}
-                        >
-                          {t('updates:fleet.resolve')}
-                        </SetButton>
-                      )}
+                      {node.phase === 'awaiting_confirmation' &&
+                        (confirmTask ? (
+                          <SetButton
+                            variant="secondary"
+                            size="sm"
+                            loading={busy}
+                            onClick={() => toggleTask(confirmTask.id)}
+                          >
+                            {t('updates:fleet.resolve')}
+                          </SetButton>
+                        ) : (
+                          node.id && (
+                            <SetButton
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => void syncRemoteHostUpdates(node.id!)}
+                            >
+                              {t('updates:fleet.checkStatus')}
+                            </SetButton>
+                          )
+                        ))}
                       {node.phase === 'awaiting_host' && node.id && (
                         <SetButton
                           variant="secondary"
@@ -1218,7 +1369,8 @@ export function UpdatesOverview() {
         </div>
       </section>
 
-      {/* 4. Marketplace extensions summary cross-link */}
+      {/* 4. Offline browser extension & Marketplace extensions summary */}
+      <BrowserExtensionUpdatesGroup />
       <MarketplaceExtensionsGroup />
     </div>
   )

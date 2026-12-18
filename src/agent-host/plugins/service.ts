@@ -24,6 +24,7 @@ import {
   toolTrigger,
   type InstalledKettuPlugin,
   type PluginContents,
+  type PluginHeldServer,
   type PluginPlan,
   type PluginResource,
   type PluginSettingValue,
@@ -78,8 +79,8 @@ import {
 } from '../marketplace/tarball'
 import { renameWithRetry, type JsonFile, type LogFn } from '../storage'
 import type { InstalledScript } from '../plugin-runtime/installed'
-import { refusal } from './manifest'
-import { serverSpec } from './mcp'
+import { packagePath, refusal } from './manifest'
+import { serverSpec, type PortableServer } from './mcp'
 import {
   MANIFEST_FILE,
   PACKAGE_LIMITS,
@@ -88,7 +89,14 @@ import {
   type PackageFile,
   type PluginPackage,
 } from './package'
-import { emptyPluginsFile, type PluginRecord, type PluginsFile } from './store'
+import {
+  emptyPluginsFile,
+  parsePendingRemoval,
+  sanitizePendingRemovals,
+  type PluginAccessDigests,
+  type PluginRecord,
+  type PluginsFile,
+} from './store'
 
 const TAR_LIMITS: TarLimits = {
   downloadBytes: 64 * 1024 * 1024,
@@ -102,6 +110,8 @@ const FIRST_CHECK_MS = 60_000
 export const UPDATE_CHECK_MS = 6 * 60 * 60_000
 const PARTIAL = '.partial-'
 const RM_DIR = { recursive: true, force: true, maxRetries: 4, retryDelay: 50 } as const
+const PENDING_REMOVAL_RETRY_MS = 5_000
+const PENDING_REMOVAL_MAX_ATTEMPTS = 6
 /** 触发 S6 安全门禁识别的原生二进制文件扩展名集合。 */
 const NATIVE_BINARY_EXTENSIONS = new Set([
   '.exe',
@@ -217,6 +227,8 @@ export interface PluginsDeps {
   fetch?: typeof fetch
   now?: () => number
   platform?: Platform
+  /** Removes a plugin directory recursively; defaults to `fs/promises` `rm` with retries. */
+  removeDir?(dir: string): Promise<void>
 }
 
 /** A channel of a plugin that is on, with the notice kinds the user sends to it. */
@@ -288,14 +300,168 @@ function taken(
   })
 }
 
-/** What a newer version asks for that the one in place does not. */
+function sha256Hex(value: string | Buffer): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(',')}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(',')}}`
+}
+
+/** Package-relative paths referenced by a stdio server's arguments (`./...` or `${PLUGIN_ROOT}/...`). */
+function serverReferencedPaths(server: Extract<PortableServer, { type: 'stdio' }>): string[] {
+  const paths = new Set<string>()
+  const add = (candidate: string): void => {
+    const resolved = packagePath(candidate)
+    if (resolved !== null) paths.add(resolved)
+  }
+  for (const arg of server.args) {
+    if (arg.startsWith('./')) {
+      add(arg)
+    } else if (arg.startsWith('${PLUGIN_ROOT}/')) {
+      add(`./${arg.slice('${PLUGIN_ROOT}/'.length)}`)
+    }
+  }
+  return [...paths].sort()
+}
+
+/**
+ * Computes canonical SHA-256 digests of every MCP server definition (including `env`, `headers`,
+ * `command`, `args`, `cwd`, `url`, and bundled executable/script file contents) and any Tier 3
+ * `native` declaration or native binary files in the package.
+ */
+export function computePackageAccessDigests(pkg: PluginPackage): PluginAccessDigests {
+  const fileHashes = new Map<string, string>()
+  const hashFile = (relPath: string): string | null => {
+    const cached = fileHashes.get(relPath)
+    if (cached !== undefined) return cached
+    const file = pkg.files.find((entry) => entry.path === relPath)
+    if (!file) return null
+    const digest = sha256Hex(file.data)
+    fileHashes.set(relPath, digest)
+    return digest
+  }
+
+  const servers: Record<string, string> = {}
+  for (const srv of pkg.servers) {
+    const payload =
+      srv.type === 'stdio'
+        ? {
+            type: srv.type,
+            command: srv.command,
+            bundled: srv.bundled,
+            bundledHash: srv.bundled ? hashFile(srv.command) : null,
+            args: srv.args,
+            argFiles: serverReferencedPaths(srv)
+              .map((relPath) => [relPath, hashFile(relPath)] as const)
+              .filter(([, digest]) => digest !== null),
+            env: [...srv.env].sort(([a], [b]) => a.localeCompare(b)),
+            cwd: srv.cwd,
+          }
+        : {
+            type: srv.type,
+            url: srv.url,
+            headers: [...srv.headers].sort(([a], [b]) =>
+              a.toLowerCase().localeCompare(b.toLowerCase()),
+            ),
+          }
+    servers[srv.name] = sha256Hex(stableJson(payload))
+  }
+
+  const nativeJsonFiles = ['native.json', 'sh.kettu/native.json']
+    .map((relPath) => [relPath, hashFile(relPath)] as const)
+    .filter(([, digest]) => digest !== null)
+  const nativeBinaries = pkg.files
+    .filter((entry) => isNativeBinaryPackagePath(entry.path))
+    .map((entry) => [entry.path, hashFile(entry.path)] as const)
+    .sort(([a], [b]) => a.localeCompare(b))
+  const manifestNative = pkg.manifest.kettu?.native ?? null
+  const hasNative = pkg.contents.native === true || nativeBinaries.length > 0
+  const native = hasNative
+    ? sha256Hex(
+        stableJson({
+          manifestNative,
+          nativeJsonFiles,
+          nativeBinaries,
+        }),
+      )
+    : null
+
+  return { servers, native }
+}
+
+export interface AddedAccess {
+  script: boolean
+  permissions: string[]
+  servers: PluginHeldServer[]
+  native: boolean
+  nativeDigest?: string
+}
+
+/** What a newer version asks for or changes in privileged capabilities compared to the installed one. */
 export function addedAccess(
-  before: Pick<PluginContents, 'script' | 'permissions'>,
-  after: Pick<PluginContents, 'script' | 'permissions'>,
-): { script: boolean; permissions: string[] } {
+  before: Pick<PluginContents, 'script' | 'permissions'> &
+    Partial<Pick<PluginContents, 'servers' | 'native'>>,
+  after: Pick<PluginContents, 'script' | 'permissions'> &
+    Partial<Pick<PluginContents, 'servers' | 'native'>>,
+  digests?: {
+    before?: PluginAccessDigests | null
+    after?: PluginAccessDigests | null
+  },
+): AddedAccess {
+  const beforeServers = new Map((before.servers ?? []).map((srv) => [srv.name, srv]))
+  const beforeServerDigests = digests?.before?.servers
+  const afterServerDigests = digests?.after?.servers
+  const servers: PluginHeldServer[] = []
+  for (const srv of after.servers ?? []) {
+    const prev = beforeServers.get(srv.name)
+    const afterDigest = afterServerDigests?.[srv.name]
+    const beforeDigest = beforeServerDigests?.[srv.name]
+    if (!prev) {
+      servers.push({
+        name: srv.name,
+        type: srv.type,
+        runs: srv.runs,
+        change: 'added',
+        ...(afterDigest ? { digest: afterDigest } : {}),
+      })
+      continue
+    }
+    const changed =
+      prev.type !== srv.type ||
+      prev.runs !== srv.runs ||
+      (afterDigest !== undefined && beforeDigest !== afterDigest)
+    if (changed) {
+      servers.push({
+        name: srv.name,
+        type: srv.type,
+        runs: srv.runs,
+        change: 'changed',
+        ...(afterDigest ? { digest: afterDigest } : {}),
+      })
+    }
+  }
+
+  const afterNativeDigest = digests?.after?.native ?? undefined
+  const beforeNativeDigest = digests?.before?.native ?? undefined
+  const beforeHasNative = before.native === true || beforeNativeDigest !== undefined
+  const afterHasNative = after.native === true || afterNativeDigest !== undefined
+  const native =
+    afterHasNative &&
+    (!beforeHasNative ||
+      (afterNativeDigest !== undefined && beforeNativeDigest !== afterNativeDigest))
+
   return {
     script: before.script === null && after.script !== null,
     permissions: after.permissions.filter((item) => !before.permissions.includes(item)),
+    servers,
+    native,
+    ...(native && afterNativeDigest ? { nativeDigest: afterNativeDigest } : {}),
   }
 }
 
@@ -325,6 +491,9 @@ export class PluginsService {
   /** Changes run one at a time. */
   private queue: Promise<unknown> = Promise.resolve()
   private timers: ReturnType<typeof setTimeout>[] = []
+  private pendingRemovalTimer: ReturnType<typeof setTimeout> | null = null
+  private pendingRemovalAttempts = 0
+  private stopped = false
   private readonly now: () => number
   private readonly platform: Platform
 
@@ -355,7 +524,9 @@ export class PluginsService {
 
   /** Checks for updates a minute after the host starts, then every six hours. */
   start(): void {
+    this.stopped = false
     const check = (): void => {
+      void this.cleanupPendingRemovals()
       void this.checkUpdates().catch((error: unknown) => {
         this.deps.log('warn', `Could not check the plugins for updates: ${logText(error)}`)
       })
@@ -365,11 +536,17 @@ export class PluginsService {
     first.unref()
     every.unref()
     this.timers = [first, every]
+    void this.cleanupPendingRemovals()
   }
 
   stop(): void {
+    this.stopped = true
     for (const timer of this.timers) clearTimeout(timer)
     this.timers = []
+    if (this.pendingRemovalTimer) {
+      clearTimeout(this.pendingRemovalTimer)
+      this.pendingRemovalTimer = null
+    }
   }
 
   flush(): Promise<void> {
@@ -391,6 +568,17 @@ export class PluginsService {
   /** A plugin's title for the thread's lines; null when it is not installed. */
   titleOf(id: string): string | null {
     return this.data?.plugins[id]?.contents.title ?? null
+  }
+
+  /** Display metadata for an installed, enabled plugin; null when missing or disabled. */
+  infoOf(id: string, locale = 'en'): { name: string; title: string; icon: string | null } | null {
+    const record = this.data?.plugins[id]
+    if (!record || !record.enabled) return null
+    return {
+      name: record.contents.name,
+      title: pluginText(record.contents.titles, record.contents.title, locale),
+      icon: record.contents.icon,
+    }
   }
 
   /** Whether a plugin is installed and on; its workflows cannot start a task while it is off. */
@@ -881,19 +1069,153 @@ export class PluginsService {
     return this.queued(() => this.uninstallLocked(id))
   }
 
-  /** 在串行队列锁内执行插件卸载，供 `uninstall` 与云同步删除复用，避免队列重入死锁。 */
+  /** Runs uninstall under the serial queue lock for both direct uninstall and sync removal. */
   private async uninstallLocked(id: string): Promise<void> {
     const record = await this.record(id)
+    const file = await this.load()
     await this.deps.editSettings({
       skills: { remove: record.kept.skills },
       servers: { remove: record.kept.servers },
     })
     await this.deps.workflows.remove(id)
-    await rm(this.folderOf(id), RM_DIR)
-    const file = await this.load()
+    // Remove the persisted record and stop/clean up the runtime before touching the folder on
+    // disk so a file lock (such as EBUSY/EPERM on Windows) never leaves the plugin half-uninstalled.
     delete file.plugins[id]
     this.save()
     await this.deps.removed?.(id)
+    await this.removePluginFolderLocked(id, file)
+  }
+
+  /** Retries removing plugin or stale version folders whose deletion failed earlier. */
+  cleanupPendingRemovals(): Promise<void> {
+    return this.queued(async () => {
+      const file = await this.load()
+      const pending = file.pendingRemovals
+      if (!pending || pending.length === 0) {
+        this.pendingRemovalAttempts = 0
+        return
+      }
+      const remaining: string[] = []
+      for (const entry of pending) {
+        const target = parsePendingRemoval(entry)
+        if (!target) continue
+        if (target.kind === 'plugin') {
+          if (file.plugins[target.id]) continue
+          try {
+            await this.removeDir(this.folderOf(target.id))
+          } catch (error) {
+            this.deps.log(
+              'warn',
+              `Retry removing folder for uninstalled plugin ${target.id} failed: ${logText(error)}`,
+            )
+            remaining.push(entry)
+          }
+          continue
+        }
+        const record = file.plugins[target.id]
+        if (record && (record.dir === target.dir || record.previous?.dir === target.dir)) {
+          continue
+        }
+        try {
+          await this.removeDir(this.packageDir({ id: target.id, dir: target.dir }))
+        } catch (error) {
+          this.deps.log(
+            'warn',
+            `Retry removing old version folder ${target.dir} for plugin ${target.id} failed: ${logText(error)}`,
+          )
+          remaining.push(entry)
+        }
+      }
+      this.setPendingRemovals(file, remaining)
+      if (remaining.length === 0) {
+        this.clearPendingRemovalTimer()
+      } else {
+        this.schedulePendingRemovalRetry()
+      }
+    })
+  }
+
+  private removeDir(dir: string): Promise<void> {
+    return this.deps.removeDir ? this.deps.removeDir(dir) : rm(dir, RM_DIR)
+  }
+
+  private clearPendingRemovalTimer(): void {
+    this.pendingRemovalAttempts = 0
+    if (this.pendingRemovalTimer) {
+      clearTimeout(this.pendingRemovalTimer)
+      this.pendingRemovalTimer = null
+    }
+  }
+
+  private setPendingRemovals(file: PluginsFile, entries: readonly string[]): boolean {
+    const next = sanitizePendingRemovals(entries, file.plugins)
+    const prev = file.pendingRemovals ?? []
+    if (next.length === prev.length && next.every((item, index) => item === prev[index])) {
+      return false
+    }
+    if (next.length === 0) {
+      delete file.pendingRemovals
+      this.clearPendingRemovalTimer()
+    } else {
+      file.pendingRemovals = next
+    }
+    this.deps.file.save(file)
+    return true
+  }
+
+  private async removePluginFolderLocked(id: string, file: PluginsFile): Promise<void> {
+    try {
+      await this.removeDir(this.folderOf(id))
+      const matchesPlugin = (item: string): boolean => item === id || item.startsWith(`${id}/`)
+      if (file.pendingRemovals?.some(matchesPlugin)) {
+        this.setPendingRemovals(
+          file,
+          file.pendingRemovals.filter((item) => !matchesPlugin(item)),
+        )
+      }
+    } catch (error) {
+      this.deps.log(
+        'warn',
+        `Could not remove folder for uninstalled plugin ${id}; will retry later: ${logText(error)}`,
+      )
+      this.setPendingRemovals(file, [...(file.pendingRemovals ?? []), id])
+      this.pendingRemovalAttempts = 0
+      this.schedulePendingRemovalRetry()
+    }
+  }
+
+  private async removePackageDirLocked(id: string, dir: string, file: PluginsFile): Promise<void> {
+    const entry = `${id}/${dir}`
+    try {
+      await this.removeDir(this.packageDir({ id, dir }))
+      if (file.pendingRemovals?.includes(entry)) {
+        this.setPendingRemovals(
+          file,
+          file.pendingRemovals.filter((item) => item !== entry),
+        )
+      }
+    } catch (error) {
+      this.deps.log(
+        'warn',
+        `Could not remove old version folder ${dir} for plugin ${id}; will retry later: ${logText(error)}`,
+      )
+      this.setPendingRemovals(file, [...(file.pendingRemovals ?? []), entry])
+      this.pendingRemovalAttempts = 0
+      this.schedulePendingRemovalRetry()
+    }
+  }
+
+  private schedulePendingRemovalRetry(): void {
+    if (this.stopped || this.pendingRemovalTimer) return
+    if (this.pendingRemovalAttempts >= PENDING_REMOVAL_MAX_ATTEMPTS) return
+    const delay = Math.min(PENDING_REMOVAL_RETRY_MS * 2 ** this.pendingRemovalAttempts, 60_000)
+    this.pendingRemovalAttempts++
+    this.pendingRemovalTimer = setTimeout(() => {
+      this.pendingRemovalTimer = null
+      if (this.stopped) return
+      void this.cleanupPendingRemovals()
+    }, delay)
+    this.pendingRemovalTimer.unref?.()
   }
 
   /**
@@ -1008,6 +1330,7 @@ export class PluginsService {
       // 纵深防线：核对实际下载包的能力未超出 S6 审批清单，防范远端包能力膨胀绕过门禁
       const actualHasScript = fetched.pkg.contents.script !== null
       const actualHasNative =
+        fetched.pkg.contents.native === true ||
         fetched.pkg.contents.servers.some((server) => server.type === 'stdio') ||
         fetched.pkg.files.some((entry) => isNativeBinaryPackagePath(entry.path))
       const approvedPerms = new Set(item.permissions ?? [])
@@ -1189,6 +1512,7 @@ export class PluginsService {
   /** Goes back to the version before the last update, which no check then installs again. */
   rollBack(id: string): Promise<InstalledKettuPlugin> {
     return this.queued(async () => {
+      const file = await this.load()
       const record = await this.record(id)
       const { previous } = record
       if (!previous) throw new HostError('conflict', t('plugins.noPrevious'))
@@ -1203,9 +1527,23 @@ export class PluginsService {
       record.availableUpdate = null
       this.touch(record)
       this.save()
-      await rm(this.packageDir({ id, dir: left.dir }), RM_DIR)
+      await this.removePackageDirLocked(id, left.dir, file)
       return this.installed(record)
     })
+  }
+
+  /** Resolves the installed package's access digests, reading from disk for legacy persisted records. */
+  private async baselineAccessDigests(record: PluginRecord): Promise<PluginAccessDigests | null> {
+    if (record.accessDigests) return record.accessDigests
+    try {
+      const files = await readPackageFolder(this.packageDir(record))
+      const pkg = readPackage(files, this.deps.appVersion)
+      const digests = computePackageAccessDigests(pkg)
+      record.accessDigests = digests
+      return digests
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -1221,19 +1559,47 @@ export class PluginsService {
       return
     }
     if (!agreed && fetched.revision === record.declined) return
-    const added = addedAccess(record.contents, fetched.pkg.contents)
+    const beforeDigests = await this.baselineAccessDigests(record)
+    const afterDigests = computePackageAccessDigests(fetched.pkg)
+    const added = addedAccess(record.contents, fetched.pkg.contents, {
+      before: beforeDigests,
+      after: afterDigests,
+    })
     const shown = record.held
-    const waits = added.script || added.permissions.length > 0
+    const waits =
+      added.script || added.permissions.length > 0 || added.servers.length > 0 || added.native
+    const serverApproved = (srv: PluginHeldServer): boolean => {
+      const prev = (shown?.servers ?? []).find((item) => item.name === srv.name)
+      return (
+        prev !== undefined &&
+        prev.type === srv.type &&
+        prev.runs === srv.runs &&
+        prev.change === srv.change &&
+        prev.digest !== undefined &&
+        prev.digest === srv.digest
+      )
+    }
+    const nativeApproved =
+      !added.native ||
+      (shown?.native === true &&
+        shown.nativeDigest !== undefined &&
+        shown.nativeDigest === added.nativeDigest)
     const unapproved =
       shown === null ||
       (added.script && !shown.script) ||
-      added.permissions.some((item) => !shown.permissions.includes(item))
+      added.permissions.some((item) => !shown.permissions.includes(item)) ||
+      added.servers.some((srv) => !serverApproved(srv)) ||
+      !nativeApproved
     if (waits && (!agreed || unapproved)) {
       record.held = {
         version: fetched.pkg.contents.version,
         revision: fetched.revision ?? '',
-        ...added,
+        script: added.script,
+        permissions: added.permissions,
         declared: [...fetched.pkg.contents.permissions],
+        ...(added.servers.length > 0 ? { servers: added.servers } : {}),
+        ...(added.native ? { native: true } : {}),
+        ...(added.native && added.nativeDigest ? { nativeDigest: added.nativeDigest } : {}),
         foundAt: shown?.revision === fetched.revision ? shown.foundAt : this.now(),
       }
       record.availableUpdate = null
@@ -1291,9 +1657,23 @@ export class PluginsService {
     keep: boolean,
   ): Promise<PluginRecord> {
     const was = before ? await this.snapshot(before) : null
+    const file = await this.load()
+    if (!before && file.pendingRemovals?.includes(id)) {
+      try {
+        await this.removeDir(this.folderOf(id))
+        this.setPendingRemovals(
+          file,
+          file.pendingRemovals.filter((item) => item !== id),
+        )
+      } catch (error) {
+        this.deps.log(
+          'warn',
+          `Could not clear previous folder before reinstalling plugin ${id}: ${logText(error)}`,
+        )
+      }
+    }
     const dir = `v-${randomBytes(6).toString('hex')}`
     await this.writePackage(this.packageDir({ id, dir }), fetched.pkg.files)
-    const file = await this.load()
     const record: PluginRecord = before ?? {
       id,
       source,
@@ -1322,7 +1702,14 @@ export class PluginsService {
       await this.apply(record, fetched.pkg, dir)
     } catch (error) {
       await this.undo(record, was)
-      await rm(this.packageDir({ id, dir }), RM_DIR)
+      try {
+        await this.removeDir(this.packageDir({ id, dir }))
+      } catch (cleanupError) {
+        this.deps.log(
+          'warn',
+          `Could not remove failed version folder ${dir} for plugin ${id}: ${logText(cleanupError)}`,
+        )
+      }
       throw error
     }
     const old = was
@@ -1338,10 +1725,19 @@ export class PluginsService {
     if (before) this.touch(record)
     else record.updatedAt = this.now()
     file.plugins[id] = record
+    if (file.pendingRemovals) {
+      const nextPending = sanitizePendingRemovals(file.pendingRemovals, file.plugins)
+      if (nextPending.length === 0) {
+        delete file.pendingRemovals
+        this.clearPendingRemovalTimer()
+      } else {
+        file.pendingRemovals = nextPending
+      }
+    }
     this.save()
     for (const gone of [stale, record.previous ? undefined : old?.dir]) {
       if (gone && gone !== dir) {
-        await rm(this.packageDir({ id, dir: gone }), RM_DIR)
+        await this.removePackageDirLocked(id, gone, file)
       }
     }
     return record
@@ -1513,6 +1909,7 @@ export class PluginsService {
     record.kept.workflows = workflows
     record.dir = dir
     record.contents = contents
+    record.accessDigests = computePackageAccessDigests(pkg)
     if (restore) {
       record.channelKinds = Object.fromEntries(
         Object.entries(restore.channelKinds).map(([channel, kinds]) => [channel, [...kinds]]),
@@ -1592,7 +1989,14 @@ export class PluginsService {
       }
       await renameWithRetry(partial, dir)
     } catch (error) {
-      await rm(partial, RM_DIR)
+      try {
+        await this.removeDir(partial)
+      } catch (cleanupError) {
+        this.deps.log(
+          'warn',
+          `Could not remove partial plugin folder ${path.basename(partial)}: ${logText(cleanupError)}`,
+        )
+      }
       throw error
     }
   }

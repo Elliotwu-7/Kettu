@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentOptions, AgentStatus, PlanLimit, SessionSummary } from '@shared/agent-host'
 import type { LimitView } from '@shared/plan-limits'
 import type { HostAttention } from '@shared/remote/host-admin'
-import { limitNoticeText } from '../agent-host/limit-notices'
+import { LimitNotices, limitNoticeText } from '../agent-host/limit-notices'
 import { setLocale } from './i18n'
 import { IslandBridge, type HelperProcess } from './island/bridge'
 import { buildNotices } from './island/notices'
@@ -229,6 +229,66 @@ describe('Dynamic Island limit notices for Antigravity model pools', () => {
     expect(buildNotices(null, [makeHost([healthy])], NOW, 'used').notices).toEqual([])
   })
 
+  it('ignores stale official plan limits when officialDisabled is true (#6702)', () => {
+    const disabledOfficial = makeAgent({
+      id: 'codex',
+      harnessId: 'codex',
+      name: 'Codex',
+      officialDisabled: true,
+      account: { kind: 'account', label: 'ChatGPT Plus', email: 'dev@example.com' },
+      limits: [
+        makeLimit({
+          window: 'seven_day',
+          label: 'Weekly',
+          usedPercent: 95,
+          resetsAt: NOW + 2 * DAY,
+          state: 'warning',
+        }),
+      ],
+    })
+
+    expect(buildNotices(null, [makeHost([disabledOfficial])], NOW, 'used').notices).toEqual([])
+    const tracker = new LimitNotices()
+    expect(tracker.observe(disabledOfficial, NOW)).toEqual([])
+  })
+
+  it('suppresses LimitNotices reached/reset alerts while extraUsage covers an exhausted window and resumes once revoked (#6812)', () => {
+    const tracker = new LimitNotices()
+    const baseAgent = (limit: PlanLimit) =>
+      makeAgent({
+        id: 'codex',
+        harnessId: 'codex',
+        name: 'Codex',
+        account: { kind: 'account', label: 'ChatGPT Pro 200', email: 'pro@example.com' },
+        limits: [limit],
+      })
+
+    const reachedUncovered = makeLimit({
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 100,
+      resetsAt: NOW + 4 * DAY,
+      state: 'reached',
+    })
+    const coveredByCredits = makeLimit({
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 100,
+      resetsAt: NOW + 4 * DAY,
+      state: 'reached',
+      extraUsage: true,
+    })
+
+    // First sight is quiet.
+    expect(tracker.observe(baseAgent(reachedUncovered), NOW)).toEqual([])
+    // Switching to credit overage must NOT emit a false "reset" or "reached" notification.
+    expect(tracker.observe(baseAgent(coveredByCredits), NOW + 1_000)).toEqual([])
+    // Once credits run out or overage is turned off, a fresh "reached" notification fires.
+    const revoked = tracker.observe(baseAgent(reachedUncovered), NOW + 2_000)
+    expect(revoked).toHaveLength(1)
+    expect(revoked[0]?.level).toBe('reached')
+  })
+
   it('reports Used up when Gemini primary itself is exhausted', () => {
     setLocale('zh-CN')
     const geminiExhausted = makeAgent({
@@ -363,6 +423,7 @@ describe('Dynamic Island limit notices for Antigravity model pools', () => {
 class FakeHelper implements HelperProcess {
   readonly sent: MainToIsland[] = []
   private out: ((chunk: Uint8Array) => void) | null = null
+  private err: ((text: string) => void) | null = null
   private exit: ((code: number | null, signal: string | null) => void) | null = null
 
   write(line: string): void {
@@ -378,7 +439,12 @@ class FakeHelper implements HelperProcess {
   onStdout(listener: (chunk: Uint8Array) => void): void {
     this.out = listener
   }
-  onStderr(): void {}
+  onStderr(listener: (text: string) => void): void {
+    this.err = listener
+  }
+  emitStderr(text: string): void {
+    this.err?.(text)
+  }
   onExit(listener: (code: number | null, signal: string | null) => void): void {
     this.exit = listener
   }
@@ -534,6 +600,72 @@ describe('Dynamic Island quota alerts in remaining mode', () => {
       title: '5-hour limit 94% used',
       percent: 94,
     })
+
+    await bridge.stopAndWait()
+  })
+
+  it('demotes routine helper stderr status lines to debug while keeping lifecycle, warnings, and errors visible (#6507)', async () => {
+    const helper = new FakeHelper()
+    const logs = {
+      debug: [] as string[],
+      info: [] as string[],
+      warn: [] as string[],
+      error: [] as string[],
+    }
+
+    const bridge = new IslandBridge({
+      enabled: () => true,
+      allowed: () => true,
+      windowFocused: () => false,
+      colorMode: () => 'dark',
+      version: '0.1.78',
+      locale: () => 'en',
+      strings: () => ({}),
+      spawn: async () => helper,
+      connectLocal: () => ({
+        request: async () => [] as never,
+        close: () => {},
+      }),
+      callRemote: async () => [],
+      openRemotes: () => [],
+      open: () => {},
+      updateStatus: () => null,
+      noticeAction: () => {},
+      status: () => {},
+      log: {
+        debug: (message) => logs.debug.push(message),
+        info: (message) => logs.info.push(message),
+        warn: (message) => logs.warn.push(message),
+        error: (message) => logs.error.push(message),
+      },
+      now: () => NOW,
+    })
+
+    bridge.firstWindowShown()
+    await Promise.resolve()
+    await Promise.resolve()
+    helper.sayReady()
+
+    helper.emitStderr(
+      [
+        'view 157: 20 rows, 0 requests, running 9, waiting 0, failed 0',
+        'view 158: 20 rows, 0 requests, running 9, waiting 0, failed 0',
+        'change 159: 1 row updated',
+        'Ready for Kettu 0.1.78',
+        'Warning: could not read notch bounds',
+        'Fatal error: unexpected nil in IslandWindow',
+      ].join('\n'),
+    )
+
+    expect(logs.debug).toEqual([
+      'helper: view 157: 20 rows, 0 requests, running 9, waiting 0, failed 0',
+      'helper: view 158: 20 rows, 0 requests, running 9, waiting 0, failed 0',
+      'helper: change 159: 1 row updated',
+    ])
+    expect(logs.info).toContain('helper: Ready for Kettu 0.1.78')
+    expect(logs.info.some((line) => line.includes('helper: view '))).toBe(false)
+    expect(logs.warn).toContain('helper: Warning: could not read notch bounds')
+    expect(logs.error).toContain('helper: Fatal error: unexpected nil in IslandWindow')
 
     await bridge.stopAndWait()
   })

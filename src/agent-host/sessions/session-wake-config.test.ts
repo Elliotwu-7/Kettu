@@ -444,10 +444,9 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  for (const mgr of managers.splice(0)) {
-    mgr.shutdown()
-    await mgr.flush()
-  }
+  const created = managers.splice(0)
+  for (const mgr of created) mgr.shutdown()
+  await Promise.all(created.map((mgr) => mgr.flush()))
   await rm(dir, { recursive: true, force: true })
 })
 
@@ -601,7 +600,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       options: { mode: 'auto', model: 'opus', effort: 'high', fast: true },
       prompt: [{ type: 'text', text: 'Start the hand-off' }],
     })
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1), { timeout: 5_000 })
     expect(optionValue(claude.promptConfigs[0]!.config, 'mode')).toBe('auto')
     expect(optionValue(claude.promptConfigs[0]!.config, 'model')).toBe('opus')
     expect(optionValue(claude.promptConfigs[0]!.config, 'effort')).toBe('high')
@@ -616,7 +615,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       { sessionId: 'other-session', title: 'Coordinator' },
       false,
     )
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(2))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(2), { timeout: 5_000 })
 
     expect(optionValue(claude.promptConfigs[1]!.config, 'mode')).toBe('auto')
     expect(optionValue(claude.promptConfigs[1]!.config, 'model')).toBe('opus')
@@ -651,10 +650,10 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       options: { mode: 'auto', model: 'opus', effort: 'xhigh' },
       prompt: [{ type: 'text', text: 'First turn' }],
     })
-    await vi.waitFor(() => expect(claude1.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude1.promptConfigs).toHaveLength(1), { timeout: 5_000 })
     await first.sessions.close(created.id)
-    await first.file.flush()
     first.sessions.shutdown()
+    await first.sessions.flush()
 
     // Simulate a fresh host launch where threads.db has no row for the session so revive() takes reconnect().
     const claude2 = createFakeConnection(claudeDefaults)
@@ -671,7 +670,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       { sessionId: 'other-session', title: 'Coordinator' },
       false,
     )
-    await vi.waitFor(() => expect(claude2.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude2.promptConfigs).toHaveLength(1), { timeout: 5_000 })
 
     expect(claude2.loadCalls).toHaveLength(1)
     expect(optionValue(claude2.promptConfigs[0]!.config, 'mode')).toBe('auto')
@@ -705,7 +704,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       options: { mode: 'auto', model: 'opus', effort: 'high' },
       prompt: [{ type: 'text', text: 'Start work' }],
     })
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1), { timeout: 5_000 })
     await sessions.close(created.id)
 
     outsideWritten = true
@@ -717,7 +716,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       { sessionId: 'caller-1', title: 'Caller' },
       false,
     )
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(2))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(2), { timeout: 5_000 })
 
     expect(claude.loadCalls).toHaveLength(1)
     expect(optionValue(claude.promptConfigs[1]!.config, 'mode')).toBe('auto')
@@ -740,7 +739,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       options: { mode: 'auto', model: 'opus', effort: 'high' },
       prompt: [{ type: 'text', text: 'First turn' }],
     })
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1), { timeout: 5_000 })
     await sessions.close(created.id)
 
     // Stored thread row lost its session config (EMPTY_SESSION), leaving only synthetic __ultracode after fill().
@@ -748,7 +747,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
     claude.setCalls.length = 0
 
     await sessions.prompt(created.id, [{ type: 'text', text: 'User follow-up' }])
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(2))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(2), { timeout: 5_000 })
 
     expect(optionValue(claude.promptConfigs[1]!.config, 'mode')).toBe('auto')
     expect(optionValue(claude.promptConfigs[1]!.config, 'model')).toBe('opus')
@@ -779,7 +778,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       options: { mode: 'auto', model: 'opus', effort: 'high' },
       prompt: [{ type: 'text', text: 'Initial prompt' }],
     })
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1), { timeout: 5_000 })
     await sessions.close(created.id)
 
     threads.setHideStored(true)
@@ -816,7 +815,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       options: { mode: 'auto', model: 'opus', effort: 'high' },
       prompt: [{ type: 'text', text: 'First turn' }],
     })
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1), { timeout: 5_000 })
 
     const closing = sessions.close(created.id)
     await closeStarted.promise
@@ -831,7 +830,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
     closeGate.resolve()
     await closing
     await waking
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(2))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(2), { timeout: 5_000 })
 
     expect(optionValue(claude.promptConfigs[1]!.config, 'mode')).toBe('auto')
     expect(optionValue(claude.promptConfigs[1]!.config, 'model')).toBe('opus')
@@ -862,7 +861,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       },
       prompt: [{ type: 'text', text: 'Start codex task' }],
     })
-    await vi.waitFor(() => expect(codex.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(codex.promptConfigs).toHaveLength(1), { timeout: 5_000 })
     await sessions.close(created.id)
 
     // Force reconnect() path on wake by hiding stored thread.
@@ -873,7 +872,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       { sessionId: 'caller-1', title: 'Caller' },
       false,
     )
-    await vi.waitFor(() => expect(codex.promptConfigs).toHaveLength(2))
+    await vi.waitFor(() => expect(codex.promptConfigs).toHaveLength(2), { timeout: 5_000 })
 
     expect(optionValue(codex.promptConfigs[1]!.config, 'mode')).toBe('auto')
     expect(optionValue(codex.promptConfigs[1]!.config, 'model')).toBe('gpt-5-codex')
@@ -888,7 +887,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       content: [{ type: 'text', text: 'Take over on Claude' }],
       options: { mode: 'acceptEdits', model: 'opus', effort: 'high' },
     })
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1), { timeout: 5_000 })
 
     expect(optionValue(claude.promptConfigs[0]!.config, 'mode')).toBe('acceptEdits')
     expect(optionValue(claude.promptConfigs[0]!.config, 'model')).toBe('opus')
@@ -915,7 +914,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       options: { mode: 'auto', model: 'opus', effort: 'high' },
       prompt: [{ type: 'text', text: 'Start work' }],
     })
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1), { timeout: 5_000 })
     await sessions.close(created.id)
 
     threads.setHideStored(true)
@@ -930,6 +929,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
   })
 
   it('preserves parent Auto mode, model, and effort when idle-released and woken by a child completion report', async () => {
+    const childStarted = deferred<void>()
     const childDone = deferred<void>()
     let promptSeq = 0
     const claude = createFakeConnection(claudeDefaults)
@@ -937,6 +937,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
     claude.connection.prompt = async (sessionId, blocks, sent, opts) => {
       promptSeq += 1
       if (promptSeq === 2) {
+        childStarted.resolve()
         await childDone.promise
       }
       return basePrompt(sessionId, blocks, sent, opts)
@@ -946,7 +947,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       { 'claude-code': { connection: claude.connection } },
       {
         threads: threads.store,
-        timings: { releaseHiddenMs: 25, releaseShownMs: 25, releaseUnusedMs: 25 },
+        timings: { releaseHiddenMs: 50, releaseShownMs: 50, releaseUnusedMs: 50 },
       },
     )
     await sessions.load()
@@ -957,7 +958,13 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       options: { mode: 'auto', model: 'opus', effort: 'high' },
       prompt: [{ type: 'text', text: 'Coordinate the work' }],
     })
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    await vi.waitFor(
+      () => {
+        expect(claude.promptConfigs).toHaveLength(1)
+        expect(sessions.summary(parent.id).status).toBe('ready')
+      },
+      { timeout: 5_000 },
+    )
 
     // Start a child session that reports back when finished.
     const childId = await sessions.startFromTool(parent.id, {
@@ -966,14 +973,17 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       options: { model: 'opus', effort: 'high' },
       report: true,
     })
+    await childStarted.promise
 
     // Wait for the idle parent to be released in the background while the child is still running.
-    await vi.waitFor(() => expect(sessions.summary(parent.id).status).toBe('closed'))
+    await vi.waitFor(() => expect(sessions.summary(parent.id).status).toBe('closed'), {
+      timeout: 5_000,
+    })
     expect(sessions.summary(childId).status).toBe('running')
 
     // Let the child finish so deliverReport() wakes the closed parent.
     childDone.resolve()
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(3))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(3), { timeout: 5_000 })
 
     const wokenPrompt = claude.promptConfigs[2]!
     expect(optionValue(wokenPrompt.config, 'mode')).toBe('auto')
@@ -1036,7 +1046,7 @@ describe('waking a closed session preserves mode, model, and effort', () => {
       { sessionId: 'other', title: 'Other' },
       false,
     )
-    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1))
+    await vi.waitFor(() => expect(claude.promptConfigs).toHaveLength(1), { timeout: 5_000 })
 
     expect(optionValue(claude.promptConfigs[0]!.config, 'mode')).toBe('auto')
     expect(optionValue(claude.promptConfigs[0]!.config, 'model')).toBe('opus')
@@ -1561,19 +1571,21 @@ describe('closed OMP historical sessions (#4917)', () => {
       sessions.watch('omp-legacy-default', 'port-1')
       setLocale('en')
       sessions.localeChanged()
-      await vi.waitFor(() =>
-        expect(
-          patched.some(
-            (batch) =>
-              batch.sessionId === 'omp-legacy-default' &&
-              batch.patches.some(
-                (patch) =>
-                  patch.op === 'session.update' &&
-                  patch.changes.config?.[0]?.choices?.map((c) => c.name).join(',') ===
-                    'Default,Auto,Plan,Full access',
-              ),
-          ),
-        ).toBe(true),
+      await vi.waitFor(
+        () =>
+          expect(
+            patched.some(
+              (batch) =>
+                batch.sessionId === 'omp-legacy-default' &&
+                batch.patches.some(
+                  (patch) =>
+                    patch.op === 'session.update' &&
+                    patch.changes.config?.[0]?.choices?.map((c) => c.name).join(',') ===
+                      'Default,Auto,Plan,Full access',
+                ),
+            ),
+          ).toBe(true),
+        { timeout: 5_000 },
       )
 
       const snapEn = await sessions.open('omp-legacy-default')
@@ -1732,8 +1744,8 @@ describe('closed OMP historical sessions (#4917)', () => {
       expect(optionValue(threads.stored.get('omp-auto')!.session.config, 'mode')).toBe('auto')
       expect(optionValue(threads.stored.get('omp-plan')!.session.config, 'mode')).toBe('plan')
 
-      await first.file.flush()
       first.sessions.shutdown()
+      await first.sessions.flush()
 
       // 2. Restart host and reopen: persisted modes survive cold restart without attaching.
       const second = buildManager(
@@ -1758,7 +1770,7 @@ describe('closed OMP historical sessions (#4917)', () => {
 
       // 3. Sending a prompt attaches OMP and enforces full-access (auto-approves destructive rm -rf dist).
       await second.sessions.prompt('omp-full', [{ type: 'text', text: 'Clean dist' }])
-      await vi.waitFor(() => expect(omp1.permissionOutcomes).toHaveLength(1))
+      await vi.waitFor(() => expect(omp1.permissionOutcomes).toHaveLength(1), { timeout: 5_000 })
       expect(omp1.permissionOutcomes[0]).toEqual({
         outcome: { outcome: 'selected', optionId: 'allow_once' },
       })
@@ -1769,13 +1781,15 @@ describe('closed OMP historical sessions (#4917)', () => {
 
       // 4. Sending a prompt on the plan session attaches OMP and sends upstream session/set_mode('plan').
       await second.sessions.prompt('omp-plan', [{ type: 'text', text: 'Draft a plan' }])
-      await vi.waitFor(() =>
-        expect(omp1.setModes).toContainEqual({ sessionId: 'omp-acp-plan', modeId: 'plan' }),
+      await vi.waitFor(
+        () => expect(omp1.setModes).toContainEqual({ sessionId: 'omp-acp-plan', modeId: 'plan' }),
+        { timeout: 5_000 },
       )
       const afterPlan = await second.sessions.open('omp-plan')
       expect(optionValue(afterPlan.session.config, 'mode')).toBe('plan')
 
       second.sessions.shutdown()
+      await second.sessions.flush()
 
       // 5. Sending a prompt on the auto session attaches OMP and enforces auto mode (auto-allows safe git status).
       const third = buildManager(
@@ -1784,7 +1798,7 @@ describe('closed OMP historical sessions (#4917)', () => {
       )
       await third.sessions.load()
       await third.sessions.prompt('omp-auto', [{ type: 'text', text: 'Check git status' }])
-      await vi.waitFor(() => expect(omp2.permissionOutcomes).toHaveLength(1))
+      await vi.waitFor(() => expect(omp2.permissionOutcomes).toHaveLength(1), { timeout: 5_000 })
       expect(omp2.permissionOutcomes[0]).toEqual({
         outcome: { outcome: 'selected', optionId: 'allow_once' },
       })

@@ -1,12 +1,13 @@
 // Settings › Roles host section: manage custom roles (`marketplace/roles/*.md`) and copy plugin roles.
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Add01Icon,
   Copy01Icon,
   Delete02Icon,
   Folder01Icon,
   PencilEdit02Icon,
+  RefreshIcon,
   UserStar01Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
@@ -30,10 +31,10 @@ import { agentName } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { loadKettuRoles } from '@renderer/stores/kettu-roles'
 import { openSettingsItem, useViewStore } from '@renderer/stores/view'
-import { CONFIRM, ControlError, SetButton } from '../controls'
+import { CONFIRM, ControlError, IconAction, Pill, SetButton } from '../controls'
 import type { GroupDef, RowDef, SectionDef } from '../model'
 import { PlaceAction } from '../places'
-import { PendingCard } from '../rows'
+import { EmptyRow, ItemLine, Notice, PageHeader, PendingCard, RowLine, Thing } from '../rows'
 import { RoleEditorPage } from './role-editor'
 import {
   ROLE_EDITOR_ITEM_NEW,
@@ -58,17 +59,55 @@ function renderRoleMetaPills(
   const configParts = [agentLabel || agent, model, effort].filter(Boolean)
   return (
     <div className="kro-row__meta">
-      <span className={configParts.length > 0 ? 'kro-pill' : 'kro-pill kro-pill--muted'}>
-        {configParts.length > 0 ? configParts.join(' · ') : labels.followCurrent}
-      </span>
+      <Pill>{configParts.length > 0 ? configParts.join(' · ') : labels.followCurrent}</Pill>
       {role.needs.skills.length > 0 && (
-        <span className="kro-pill">{labels.needsSkills(role.needs.skills.join(', '))}</span>
+        <Pill>{labels.needsSkills(role.needs.skills.join(', '))}</Pill>
       )}
-      {role.needs.mcp.length > 0 && (
-        <span className="kro-pill">{labels.needsMcp(role.needs.mcp.join(', '))}</span>
-      )}
+      {role.needs.mcp.length > 0 && <Pill>{labels.needsMcp(role.needs.mcp.join(', '))}</Pill>}
     </div>
   )
+}
+
+export type RolesHostState =
+  | {
+      hostId: string | null
+      status: 'ready'
+      roles: EditableKettuRole[]
+      rolesDir: string | null
+      error: null
+    }
+  | {
+      hostId: string | null
+      status: 'error'
+      roles: []
+      rolesDir: null
+      error: string
+    }
+
+export interface RolesViewState {
+  status: 'loading' | 'ready' | 'error'
+  roles: EditableKettuRole[]
+  rolesDir: string | null
+  error: string | null
+}
+
+/** Resolves the roles view for `hostId`, discarding any state belonging to another host. */
+export function resolveRolesViewState(
+  state: RolesHostState | null,
+  hostId: string | null,
+  active: boolean,
+): RolesViewState {
+  if (state !== null && state.hostId === hostId) {
+    return state.status === 'ready'
+      ? { status: 'ready', roles: state.roles, rolesDir: state.rolesDir, error: null }
+      : { status: 'error', roles: [], rolesDir: null, error: state.error }
+  }
+  return {
+    status: active ? 'loading' : 'ready',
+    roles: [],
+    rolesDir: null,
+    error: null,
+  }
 }
 
 export function useRolesSection(): SectionDef {
@@ -77,62 +116,117 @@ export function useRolesSection(): SectionDef {
   const scope = useHostScope()
   const { hostId, request } = scope
   const active = useViewStore((s) => s.settings.open && s.settings.section === 'roles')
-  const [roles, setRoles] = useState<EditableKettuRole[]>([])
-  const [rolesDir, setRolesDir] = useState<string | null>(null)
-  const [loadedHost, setLoadedHost] = useState<string | null | undefined>(undefined)
-  const [error, setError] = useState<string | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<EditableKettuRole | null>(null)
+  const [hostState, setHostState] = useState<RolesHostState | null>(null)
+  const [actionError, setActionError] = useState<{
+    hostId: string | null
+    message: string
+  } | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<{
+    hostId: string | null
+    role: EditableKettuRole
+  } | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const loadSeqRef = useRef(0)
+  const hostIdRef = useRef(hostId)
 
-  const refresh = useCallback(async () => {
-    try {
-      const result = await request('roles.listEditable', undefined)
-      setRoles(result.roles)
-      setRolesDir(result.rolesDir)
-      setError(null)
-      setLoadedHost(hostId)
-    } catch (err: unknown) {
-      setError(errorMessage(err))
-      setLoadedHost(hostId)
-    }
-  }, [hostId, request])
+  const view = resolveRolesViewState(hostState, hostId, active)
+  const { roles, rolesDir } = view
+  const loading = view.status === 'loading'
+  const unavailable = view.status === 'error'
+  const loadError = view.error
+  const error = actionError?.hostId === hostId ? actionError.message : null
+  const activeDeleteTarget =
+    view.status === 'ready' && deleteTarget?.hostId === hostId ? deleteTarget.role : null
+
+  const refresh = useCallback(
+    async (clearError = false) => {
+      const seq = ++loadSeqRef.current
+      if (clearError) {
+        setHostState((prev) => (prev?.hostId === hostId && prev.status === 'error' ? null : prev))
+      }
+      try {
+        const result = await request('roles.listEditable', undefined)
+        if (loadSeqRef.current !== seq || hostIdRef.current !== hostId) return
+        setHostState({
+          hostId,
+          status: 'ready',
+          roles: result.roles,
+          rolesDir: result.rolesDir,
+          error: null,
+        })
+        setActionError(null)
+        setDeleteTarget((prev) => (prev?.hostId === hostId ? prev : null))
+      } catch (err: unknown) {
+        if (loadSeqRef.current !== seq || hostIdRef.current !== hostId) return
+        setHostState({
+          hostId,
+          status: 'error',
+          roles: [],
+          rolesDir: null,
+          error: errorMessage(err),
+        })
+        setActionError(null)
+        setDeleteTarget(null)
+      }
+    },
+    [hostId, request],
+  )
 
   useEffect(() => {
+    hostIdRef.current = hostId
+    const seq = ++loadSeqRef.current
     if (!active) return
     let alive = true
     void request('roles.listEditable', undefined)
       .then((result) => {
-        if (!alive) return
-        setRoles(result.roles)
-        setRolesDir(result.rolesDir)
-        setError(null)
-        setLoadedHost(hostId)
+        if (!alive || loadSeqRef.current !== seq || hostIdRef.current !== hostId) return
+        setHostState({
+          hostId,
+          status: 'ready',
+          roles: result.roles,
+          rolesDir: result.rolesDir,
+          error: null,
+        })
+        setActionError(null)
+        setDeleteTarget((prev) => (prev?.hostId === hostId ? prev : null))
       })
       .catch((err: unknown) => {
-        if (!alive) return
-        setError(errorMessage(err))
-        setLoadedHost(hostId)
+        if (!alive || loadSeqRef.current !== seq || hostIdRef.current !== hostId) return
+        setHostState({
+          hostId,
+          status: 'error',
+          roles: [],
+          rolesDir: null,
+          error: errorMessage(err),
+        })
+        setActionError(null)
+        setDeleteTarget(null)
       })
     return () => {
       alive = false
+      loadSeqRef.current += 1
     }
   }, [active, hostId, request])
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget || deleting) return
+    if (!activeDeleteTarget || deleting) return
+    const target = activeDeleteTarget
+    const targetHostId = hostId
     setDeleting(true)
-    setError(null)
+    setActionError(null)
     try {
-      await request('roles.delete', { slug: deleteTarget.slug })
+      await request('roles.delete', { slug: target.slug })
+      if (hostIdRef.current !== targetHostId) return
       setDeleteTarget(null)
       await refresh()
       await Promise.allSettled([
-        loadKettuRoles(hostId),
+        loadKettuRoles(targetHostId),
         scope.useMarketplaceStore.getState().loadCommandsAndRoles(),
       ])
-      toast(t('roles.toast.deleted'))
+      if (hostIdRef.current === targetHostId) toast(t('roles.toast.deleted'))
     } catch (err: unknown) {
-      setError(errorMessage(err))
+      if (hostIdRef.current !== targetHostId) return
+      setActionError({ hostId: targetHostId, message: errorMessage(err) })
       setDeleteTarget(null)
     } finally {
       setDeleting(false)
@@ -148,30 +242,30 @@ export function useRolesSection(): SectionDef {
   const pluginRoles = roles.filter((r) => r.origin.kind === 'plugin')
 
   const hero = (
-    <header className="kro-head">
-      <div className="kro-head__row">
-        <h1 className="ui-as-page-title">{t('sections.roles')}</h1>
-        <span className="kro-head__end">
-          {!isWeb && hostId === null && rolesDir && (
-            <SetButton
-              variant="secondary"
-              icon={<Icon icon={Folder01Icon} size={14} />}
-              onClick={() => void scope.api.showItem(rolesDir)}
-            >
-              {t('roles.actions.openFolder')}
-            </SetButton>
-          )}
+    <div className="kro-head">
+      <PageHeader id="settings-roles" title={t('sections.roles')}>
+        {t('pages.roles', onHost)}
+      </PageHeader>
+      <div className="kro-head__actions">
+        {!isWeb && hostId === null && rolesDir && (
           <SetButton
-            variant="primary"
-            icon={<Icon icon={Add01Icon} size={14} />}
-            onClick={() => openSettingsItem('roles', ROLE_EDITOR_ITEM_NEW)}
+            variant="secondary"
+            icon={<Icon icon={Folder01Icon} size={14} />}
+            onClick={() => void scope.api.showItem(rolesDir)}
           >
-            {t('roles.actions.new')}
+            {t('roles.actions.openFolder')}
           </SetButton>
-        </span>
+        )}
+        <SetButton
+          variant="primary"
+          disabled={loading || unavailable}
+          icon={<Icon icon={Add01Icon} size={14} />}
+          onClick={() => openSettingsItem('roles', ROLE_EDITOR_ITEM_NEW)}
+        >
+          {t('roles.actions.new')}
+        </SetButton>
       </div>
-      <p className="kro-head__sub">{t('pages.roles', onHost)}</p>
-    </header>
+    </div>
   )
 
   const base: Pick<SectionDef, 'id' | 'title' | 'description' | 'icon' | 'hero' | 'itemPage'> = {
@@ -180,12 +274,14 @@ export function useRolesSection(): SectionDef {
     description: t('pages.roles', onHost),
     icon: UserStar01Icon,
     hero,
-    itemPage: (item: string) => <RoleEditorPage item={item} roles={roles} onChanged={refresh} />,
+    itemPage: (item: string) => (
+      <RoleEditorPage key={hostId ?? 'local'} item={item} roles={roles} onChanged={refresh} />
+    ),
   }
 
   const confirmDialog = (
     <AlertDialog
-      open={deleteTarget !== null}
+      open={activeDeleteTarget !== null}
       onOpenChange={(open) => {
         if (!open) setDeleteTarget(null)
       }}
@@ -193,7 +289,7 @@ export function useRolesSection(): SectionDef {
       <AlertDialogContent className={CONFIRM}>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            {t('roles.deleteConfirm.title', { title: deleteTarget?.title ?? '' })}
+            {t('roles.deleteConfirm.title', { title: activeDeleteTarget?.title ?? '' })}
           </AlertDialogTitle>
           <AlertDialogDescription>{t('roles.deleteConfirm.description')}</AlertDialogDescription>
         </AlertDialogHeader>
@@ -211,7 +307,7 @@ export function useRolesSection(): SectionDef {
     </AlertDialog>
   )
 
-  if (active && loadedHost !== hostId) {
+  if (loading || unavailable) {
     return {
       ...base,
       rows: [
@@ -219,7 +315,23 @@ export function useRolesSection(): SectionDef {
       ],
       footer: (
         <>
-          <PendingCard label={t('sections.roles')} />
+          {loading ? (
+            <PendingCard label={t('sections.roles')} />
+          ) : (
+            <Notice
+              variant="error"
+              className="k-pending"
+              title={loadError}
+              action={
+                <SetButton
+                  icon={<Icon icon={RefreshIcon} size={14} />}
+                  onClick={() => void refresh(true)}
+                >
+                  {t('common:actions.retry')}
+                </SetButton>
+              }
+            />
+          )}
           {confirmDialog}
         </>
       ),
@@ -248,57 +360,58 @@ export function useRolesSection(): SectionDef {
       render: () =>
         userRoles.length === 0 ? (
           <div className="kro-empty">
-            <p className="kro-empty__text">{t('roles.custom.empty')}</p>
+            <EmptyRow title={t('roles.custom.empty')} />
             <div className="kro-empty__templates">
               <span className="kro-empty__tpl-label">{t('roles.custom.templates')}</span>
               {ROLE_STARTER_TEMPLATES.map((tpl) => (
-                <button
+                <SetButton
                   key={tpl.key}
-                  type="button"
-                  className="kro-tpl-btn"
+                  variant="secondary"
+                  size="md"
+                  icon={<Icon icon={Add01Icon} size={14} />}
                   onClick={() => openSettingsItem('roles', roleTemplateItem(tpl.key))}
                 >
-                  <Icon icon={Add01Icon} size={12} />
-                  <span>{t(tpl.titleKey)}</span>
-                </button>
+                  {t(tpl.titleKey)}
+                </SetButton>
               ))}
             </div>
           </div>
         ) : (
           <div className="kro-list">
             {userRoles.map((role) => (
-              <div key={role.ref} className="kro-row" data-item-row={roleEditItem(role.slug)}>
-                <div className="kro-row__main">
-                  <span className="kro-row__icon" aria-hidden="true">
-                    <Icon icon={UserStar01Icon} size={16} />
-                  </span>
-                  <div className="kro-row__body">
-                    <div className="kro-row__title-line">
-                      <span className="kro-row__title">{role.title}</span>
-                      <code className="kro-row__slug">{role.slug}</code>
-                    </div>
-                    {role.description && <p className="kro-row__desc">{role.description}</p>}
-                    {renderRoleMetaPills(role, hostId, metaLabels)}
-                  </div>
-                </div>
-                <div className="kro-row__actions">
+              <div key={role.ref} className="k-row" data-item-row={roleEditItem(role.slug)}>
+                <RowLine
+                  text={
+                    <Thing
+                      mark={<Icon icon={UserStar01Icon} size={16} />}
+                      name={
+                        <>
+                          <span className="k-name">{role.title}</span>
+                          <code className="k-code">{role.slug}</code>
+                        </>
+                      }
+                    >
+                      {role.description && <ItemLine wrap>{role.description}</ItemLine>}
+                      {renderRoleMetaPills(role, hostId, metaLabels)}
+                    </Thing>
+                  }
+                >
                   <SetButton
                     variant="secondary"
-                    size="sm"
-                    icon={<Icon icon={PencilEdit02Icon} size={13} />}
+                    size="md"
+                    icon={<Icon icon={PencilEdit02Icon} size={14} />}
                     onClick={() => openSettingsItem('roles', roleEditItem(role.slug))}
                   >
                     {t('roles.actions.edit')}
                   </SetButton>
                   {!isWeb && hostId === null && role.file && <PlaceAction path={role.file} icon />}
-                  <SetButton
-                    variant="ghost"
-                    size="sm"
-                    aria-label={t('roles.actions.deleteAria', { title: role.title })}
-                    icon={<Icon icon={Delete02Icon} size={14} />}
-                    onClick={() => setDeleteTarget(role)}
+                  <IconAction
+                    label={t('roles.actions.deleteAria', { title: role.title })}
+                    icon={Delete02Icon}
+                    danger
+                    onClick={() => setDeleteTarget({ hostId, role })}
                   />
-                </div>
+                </RowLine>
               </div>
             ))}
           </div>
@@ -311,37 +424,37 @@ export function useRolesSection(): SectionDef {
       layout: 'custom',
       render: () =>
         pluginRoles.length === 0 ? (
-          <div className="kro-quiet-empty">{t('roles.plugins.empty')}</div>
+          <EmptyRow title={t('roles.plugins.empty')} />
         ) : (
           <div className="kro-list">
             {pluginRoles.map((role) => (
-              <div key={role.ref} className="kro-row" data-item-row={roleCopyItem(role.ref)}>
-                <div className="kro-row__main">
-                  <span className="kro-row__icon kro-row__icon--plugin" aria-hidden="true">
-                    <Icon icon={UserStar01Icon} size={16} />
-                  </span>
-                  <div className="kro-row__body">
-                    <div className="kro-row__title-line">
-                      <span className="kro-row__title">{role.title}</span>
-                      {role.origin.kind === 'plugin' && (
-                        <span className="kro-row__origin">{role.origin.title}</span>
-                      )}
-                      <code className="kro-row__slug">{role.ref}</code>
-                    </div>
-                    {role.description && <p className="kro-row__desc">{role.description}</p>}
-                    {renderRoleMetaPills(role, hostId, metaLabels)}
-                  </div>
-                </div>
-                <div className="kro-row__actions">
+              <div key={role.ref} className="k-row" data-item-row={roleCopyItem(role.ref)}>
+                <RowLine
+                  text={
+                    <Thing
+                      mark={<Icon icon={UserStar01Icon} size={16} />}
+                      name={
+                        <>
+                          <span className="k-name">{role.title}</span>
+                          {role.origin.kind === 'plugin' && <Pill>{role.origin.title}</Pill>}
+                          <code className="k-code">{role.ref}</code>
+                        </>
+                      }
+                    >
+                      {role.description && <ItemLine wrap>{role.description}</ItemLine>}
+                      {renderRoleMetaPills(role, hostId, metaLabels)}
+                    </Thing>
+                  }
+                >
                   <SetButton
                     variant="secondary"
-                    size="sm"
-                    icon={<Icon icon={Copy01Icon} size={13} />}
+                    size="md"
+                    icon={<Icon icon={Copy01Icon} size={14} />}
                     onClick={() => openSettingsItem('roles', roleCopyItem(role.ref))}
                   >
                     {t('roles.actions.copyAsCustom')}
                   </SetButton>
-                </div>
+                </RowLine>
               </div>
             ))}
           </div>

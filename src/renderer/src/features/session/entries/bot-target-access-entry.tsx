@@ -11,9 +11,11 @@ import {
   ComputerIcon,
   Folder01Icon,
   FolderAddIcon,
+  FolderRemoveIcon,
   Tick02Icon,
   TickDouble02Icon,
 } from '@hugeicons/core-free-icons'
+import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import { botTargetAccessMigrationLevel, grantLevelRank } from '@shared/bot-grants'
@@ -39,7 +41,6 @@ import { useResolvedHostLabel } from '@renderer/stores/hosts'
 import { useEntry, useEntryAnimation } from '../use-thread'
 import { revealWaiting } from './helpers'
 import { useAnswering } from './use-answering'
-import './bot-cards.css'
 
 export const BotTargetAccessEntry = memo(function BotTargetAccessEntry({
   sessionId,
@@ -104,7 +105,9 @@ function BotTargetAccessCard({
   ])
   // Without a named project, the user picks the whole computer or some of its projects.
   const [whole, setWhole] = useState(false)
-  const [selectedPaths, setSelectedPaths] = useState<string[]>([])
+  const [selectedPaths, setSelectedPaths] = useState<string[]>(() =>
+    entry.unregisterProjectOnly ? entry.availableProjects.map((proj) => proj.path) : [],
+  )
   const fleet = entry.fleet ?? null
   const [selectedHosts, setSelectedHosts] = useState<string[]>(() =>
     fleet ? fleet.candidates.filter((c) => c.defaultSelected).map((c) => c.hostKey) : [],
@@ -142,10 +145,12 @@ function BotTargetAccessCard({
 
   const busy = answering !== null || away
   const registerOnly = entry.registerProjectOnly === true
+  const unregisterOnly = entry.unregisterProjectOnly === true
   const existingFolderLevel = entry.existingFolderGrantLevel
   const isFolderMigration =
     !fleet &&
     !registerOnly &&
+    !unregisterOnly &&
     !entry.requestedFolder &&
     requested !== null &&
     existingFolderLevel !== undefined
@@ -153,7 +158,10 @@ function BotTargetAccessCard({
   const canPromoteProject =
     entry.requestedFolder === true && entry.hostId === null && requested !== null
 
-  const submit = async (decision: BotTargetAccessDecision, registerProject = false) => {
+  const submit = async (
+    decision: BotTargetAccessDecision,
+    options?: { registerProject?: boolean; unregisterProject?: boolean },
+  ) => {
     if (busy) return
     if (fleet) {
       if (decision !== 'decline' && selectedHosts.length === 0) {
@@ -172,9 +180,19 @@ function BotTargetAccessCard({
       if (sent && focused) emitAppEvent({ kind: 'focus-composer' })
       return
     }
+    const registerProject = options?.registerProject === true
+    const unregisterProject = options?.unregisterProject === true
     const projectMode: BotHostProjectMode =
-      !requested && whole ? 'all_projects' : 'selected_projects'
-    const projectPaths = requested ? [requested.path] : whole ? [] : selectedPaths
+      !unregisterOnly && !requested && whole ? 'all_projects' : 'selected_projects'
+    const projectPaths = unregisterOnly
+      ? requested
+        ? [requested.path]
+        : selectedPaths
+      : requested
+        ? [requested.path]
+        : whole
+          ? []
+          : selectedPaths
     if (decision !== 'decline' && projectMode === 'selected_projects' && !projectPaths.length) {
       setHint(true)
       return
@@ -190,7 +208,7 @@ function BotTargetAccessCard({
           : {
               projectMode,
               projectPaths,
-              level,
+              ...(unregisterProject ? { unregisterProject: true } : { level }),
               ...(registerProject ? { registerProject: true } : {}),
             }),
       }),
@@ -207,8 +225,22 @@ function BotTargetAccessCard({
   const effectiveLevelWord = t(
     `bots:grants.levels.${isFolderMigration ? migration.targetLevel : level}`,
   )
+  const targetLabel = unregisterOnly
+    ? requested
+      ? place
+      : `${t('bots:targetAccess.unregisterCount', {
+          selected: selectedPaths.length,
+          total: entry.availableProjects.length,
+        })} · ${hostName}`
+    : levels.length > 1
+      ? place
+      : `${place} · ${effectiveLevelWord}`
   const action = fleet
     ? t('bots:targetAccess.wantsFleet')
+    : unregisterOnly
+      ? entry.availableProjects.length > 1
+        ? t('bots:targetAccess.wantsUnregisterProjects', { count: entry.availableProjects.length })
+        : t('bots:targetAccess.wantsUnregisterProject')
     : registerOnly
       ? t('bots:targetAccess.wantsRegisterProject')
       : isFolderMigration
@@ -235,17 +267,19 @@ function BotTargetAccessCard({
             ) : undefined,
           }}
           action={action}
-          target={levels.length > 1 ? place : `${place} · ${effectiveLevelWord}`}
+          target={targetLabel}
           toolIcon={
             <Icon
               icon={
-                registerOnly
-                  ? FolderAddIcon
-                  : requested
-                    ? entry.requestedFolder
-                      ? Folder01Icon
-                      : CodeFolderIcon
-                    : ComputerIcon
+                unregisterOnly
+                  ? FolderRemoveIcon
+                  : registerOnly
+                    ? FolderAddIcon
+                    : requested
+                      ? entry.requestedFolder
+                        ? Folder01Icon
+                        : CodeFolderIcon
+                      : ComputerIcon
               }
               size={12}
             />
@@ -260,8 +294,12 @@ function BotTargetAccessCard({
               void submit('decline')
               return
             }
+            if (unregisterOnly) {
+              void submit('allow_permanent', { unregisterProject: true })
+              return
+            }
             if (registerOnly) {
-              void submit('allow_permanent', true)
+              void submit('allow_permanent', { registerProject: true })
               return
             }
             if (isFolderMigration) {
@@ -273,7 +311,7 @@ function BotTargetAccessCard({
           revocable={false}
           disabled={busy}
           trailingActions={
-            registerOnly ? undefined : isFolderMigration ? (
+            registerOnly || unregisterOnly ? undefined : isFolderMigration ? (
               <button
                 type="button"
                 className="ui-prc__btn ks-permission__always"
@@ -301,7 +339,7 @@ function BotTargetAccessCard({
                     type="button"
                     className="ui-prc__btn ks-permission__always"
                     disabled={busy}
-                    onClick={() => void submit('allow_permanent', true)}
+                    onClick={() => void submit('allow_permanent', { registerProject: true })}
                   >
                     <Icon icon={FolderAddIcon} size={14} />
                     {t('bots:targetAccess.addAsProjectAndAllow')}
@@ -319,9 +357,17 @@ function BotTargetAccessCard({
                 components={{ b: <b dir="auto" /> }}
               />
             ),
-            risk: () => t('bots:targetAccess.needsGrant'),
+            risk: () =>
+              unregisterOnly
+                ? t('bots:targetAccess.needsConfirm')
+                : t('bots:targetAccess.needsGrant'),
             allow: () =>
-              registerOnly ? (
+              unregisterOnly ? (
+                <>
+                  <Icon icon={FolderRemoveIcon} size={14} />
+                  {t('bots:targetAccess.removeFromSidebar')}
+                </>
+              ) : registerOnly ? (
                 <>
                   <Icon icon={FolderAddIcon} size={14} />
                   {t('bots:targetAccess.addAsProjectAndAllow')}
@@ -345,8 +391,30 @@ function BotTargetAccessCard({
             ),
           }}
         >
-          {(levels.length > 1 || !requested || fleet !== null || isFolderMigration) && (
+          {(unregisterOnly || levels.length > 1 || !requested || fleet !== null || isFolderMigration) && (
             <div className="ks-bot-access__body">
+              {unregisterOnly && (
+                <p className="ks-bot-access__note">{t('bots:targetAccess.unregisterSafeNote')}</p>
+              )}
+              {unregisterOnly && !requested && (
+                <div className="ks-bot-access__picks">
+                  {entry.availableProjects.map((proj) => {
+                    const key = normalizeBotProjectPath(proj.path, entry.platform)
+                    return (
+                      <label key={proj.path} className="ks-bot-access__pick" title={proj.path}>
+                        <Checkbox
+                          checked={selectedKeys.has(key)}
+                          disabled={busy}
+                          onCheckedChange={() => toggleProject(proj.path)}
+                        />
+                        <Icon icon={Folder01Icon} size={14} />
+                        <span>{proj.name}</span>
+                        <small className="min-w-0 truncate">{proj.path}</small>
+                      </label>
+                    )
+                  })}
+                </div>
+              )}
               {isFolderMigration && existingFolderLevel && (
                 <p className="ks-bot-access__note">
                   {migration.raisesLevel
@@ -390,7 +458,7 @@ function BotTargetAccessCard({
                   })}
                 </div>
               )}
-              {!fleet && !requested && (
+              {!fleet && !unregisterOnly && !requested && (
                 <div className="ks-bot-access__picks">
                   <label className="ks-bot-access__pick">
                     <Checkbox
@@ -424,7 +492,7 @@ function BotTargetAccessCard({
                     })}
                 </div>
               )}
-              {levels.length > 1 && (
+              {!unregisterOnly && levels.length > 1 && (
                 <div className="ks-bot-access__level">
                   <span>{t('bots:targetAccess.levelOf')}</span>
                   <Dropdown
@@ -453,7 +521,13 @@ function BotTargetAccessCard({
               )}
               {hint && (
                 <p className="ks-bot-access__hint">
-                  {fleet ? t('bots:targetAccess.fleetPickHint') : t('bots:targetAccess.pickHint')}
+                  {fleet
+                    ? t('bots:targetAccess.fleetPickHint')
+                    : t(
+                        unregisterOnly
+                          ? 'bots:targetAccess.pickUnregisterHint'
+                          : 'bots:targetAccess.pickHint',
+                      )}
                 </p>
               )}
             </div>
@@ -500,22 +574,28 @@ function BotTargetAccessLine({ entry, className }: { entry: Entry; className?: s
         : rawLevel
     const level = t(`grants.levels.${displayLevel}`)
     return (
-      <div
-        data-entry-id={entry.id}
-        className={cn('ks-botevent', className)}
-        data-tone={outcome.decision === 'allow_permanent' ? 'ok' : undefined}
-      >
-        <Icon icon={Tick02Icon} size={14} />
+      <div data-entry-id={entry.id} className={cn('ks-settings-line', className)}>
+        <HugeiconsIcon
+          icon={Tick02Icon}
+          strokeWidth={1.9}
+          aria-hidden
+          className={cn(
+            'size-3.5 shrink-0',
+            outcome.decision === 'allow_permanent' && 'ks-settings-line__done',
+          )}
+        />
         <span className="min-w-0 truncate">
           <Trans
             t={t}
             i18nKey={
               outcome.decision === 'allow_permanent'
-                ? outcome.promotedProject
-                  ? 'targetAccess.promotedLine'
-                  : entry.existingFolderGrantLevel
-                    ? 'targetAccess.migratedLine'
-                    : 'targetAccess.addedLine'
+                ? outcome.unregisteredProjects
+                  ? 'targetAccess.unregisteredLine'
+                  : outcome.promotedProject
+                    ? 'targetAccess.promotedLine'
+                    : entry.existingFolderGrantLevel
+                      ? 'targetAccess.migratedLine'
+                      : 'targetAccess.addedLine'
                 : 'targetAccess.onceLine'
             }
             values={{ name: names, level }}
@@ -526,15 +606,25 @@ function BotTargetAccessLine({ entry, className }: { entry: Entry; className?: s
     )
   }
 
-  const text =
-    outcome.decision === 'decline'
+  const text = entry.unregisterProjectOnly
+    ? outcome.decision === 'decline'
+      ? t('targetAccess.notDoneUnregisterDeclined', { host: hostName })
+      : outcome.decision === 'expired'
+        ? t('targetAccess.notDoneUnregisterExpired', { host: hostName })
+        : t('targetAccess.notDoneUnregisterEnded', { host: hostName })
+    : outcome.decision === 'decline'
       ? t('targetAccess.notDoneDeclined', { host: hostName })
       : outcome.decision === 'expired'
         ? t('targetAccess.notDoneExpired', { host: hostName })
         : t('targetAccess.notDoneEnded', { host: hostName })
   return (
-    <div data-entry-id={entry.id} className={cn('ks-botevent', className)}>
-      <Icon icon={CancelCircleIcon} size={14} />
+    <div data-entry-id={entry.id} className={cn('ks-settings-line', className)}>
+      <HugeiconsIcon
+        icon={CancelCircleIcon}
+        strokeWidth={1.9}
+        aria-hidden
+        className="size-3.5 shrink-0"
+      />
       <span className="min-w-0 truncate">{text}</span>
     </div>
   )

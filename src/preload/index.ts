@@ -10,6 +10,7 @@ import {
   type RemoteDesktopBinaryViewerHandle,
   type RemoteDesktopBinaryViewerOpenParams,
   type RemoteDesktopEvent,
+  type RemoteDesktopViewerError,
   type RemoteDesktopViewerInbound,
   type RemoteDesktopViewerOutbound,
   type RemoteDesktopViewerToHostControl,
@@ -44,6 +45,7 @@ const otherHosts = new HostsClient({
       if (port) listener(port)
     })
   },
+  limitMs: hostRequestLimit,
 })
 
 const terminals = new PortClient<TerminalEvent>({
@@ -79,6 +81,7 @@ const pendingRdViewerSessions = new Map<
   {
     closed: boolean
     attach: (port: ClientPort) => void
+    fail: (error: RemoteDesktopViewerError) => void
   }
 >()
 
@@ -86,7 +89,12 @@ ipcRenderer.on('remote-desktop:viewer-port', (event, sessionId: number) => {
   const [port] = event.ports as unknown as ClientPort[]
   const entry = pendingRdViewerSessions.get(sessionId)
   pendingRdViewerSessions.delete(sessionId)
-  if (!port) return
+  if (!port) {
+    if (entry && !entry.closed) {
+      entry.fail({ code: 'unavailable', message: 'Remote host service is not running' })
+    }
+    return
+  }
   if (!entry || entry.closed) {
     port.close()
     return
@@ -128,11 +136,16 @@ function openRemoteDesktopBinaryViewer(
       }
       nextPort.start()
       for (const msg of queuedOutbound.splice(0)) {
+        if (closed) break
         nextPort.postMessage({
           type: 'control',
           message: msg,
         } satisfies RemoteDesktopViewerOutbound)
       }
+    },
+    fail: (error: RemoteDesktopViewerError): void => {
+      if (closed) return
+      deliver({ type: 'error', error })
     },
   }
 
@@ -266,6 +279,8 @@ const onHostPairing = subscribe('hosts:pairing')
 const onBrowserState = subscribe('browser:state')
 const onBrowserExternalState = subscribe('browser:external-state')
 const onBrowserExternalNotice = subscribe('browser:external-notice')
+const onBrowserExtensionUpdateChanged = subscribe('browser:extension-update-changed')
+const onBrowserOpenExtensionUpdateDialog = subscribe('browser:open-extension-update-dialog')
 const onBrowserOpened = subscribe('browser:opened')
 const onBrowserAnnotated = subscribe('browser:annotated')
 const onBrowserFindResult = subscribe('browser:find-result')
@@ -330,6 +345,7 @@ const api: KettuApi = {
     onAttention,
     reportInteractive: () => send('perf:interactive'),
     setUnsaved: (files) => send('app:set-unsaved', files),
+    setUnsavedGuards: (names) => send('app:set-unsaved-guards', names),
     setPageVisibility: (hidden) => send('app:page-visibility', Boolean(hidden)),
     syncColorMode: (mode) => send('window:color-mode', mode),
     closeWindow: () => send('app:close-window'),
@@ -569,6 +585,8 @@ const api: KettuApi = {
     chooseAgentBinary: (harnessId) => invoke('dialog:choose-agent-binary', harnessId),
     chooseAgentFolder: () => invoke('dialog:choose-agent-folder'),
     chooseMcpbFile: () => invoke('dialog:choose-mcpb-file'),
+    chooseExtensionFile: () => invoke('dialog:choose-extension-file'),
+    choosePublishZip: () => invoke('dialog:choose-publish-zip'),
     chooseShell: () => invoke('dialog:choose-shell'),
     exportConversation: (title, markdown) => invoke('dialog:export-conversation', title, markdown),
     exportUsage: (name, format, content) => invoke('dialog:export-usage', name, format, content),
@@ -614,17 +632,19 @@ const api: KettuApi = {
   editors: {
     list: () => invoke('editors:list'),
     open: (editorId, path) => invoke('editors:open', editorId, path),
+    openDefault: (path) => invoke('editors:open-default', path),
     choose: (path) => invoke('editors:choose', path),
   },
   media: {
-    copyImage: (source) => invoke('media:copy-image', source),
+    copyImage: (source, options) => invoke('media:copy-image', source, options ?? null),
     saveAs: (source) => invoke('media:save-as', source),
     reveal: (url) => invoke('media:reveal', url),
     openExternal: (url) => invoke('media:open-external', url),
   },
   notifications: {
     test: () => invoke('notifications:test'),
-    previewSound: (sound) => invoke('notifications:preview-sound', sound),
+    previewSound: (sound, scenario) =>
+      invoke('notifications:preview-sound', sound, scenario ?? null),
   },
   island: {
     status: () => invoke('island:status'),
@@ -680,6 +700,8 @@ const api: KettuApi = {
     clearConsoleErrors: (id) => invoke('browser:clear-console-errors', id),
     freeze: (id) => invoke('browser:freeze', id),
     thaw: (id) => invoke('browser:thaw', id),
+    freezeDevTools: (id) => invoke('browser:freeze-devtools', id),
+    thawDevTools: (id) => invoke('browser:thaw-devtools', id),
     capture: (id) => invoke('browser:capture', id),
     takeOver: (id) => invoke('browser:take-over', id),
     handBack: (id) => invoke('browser:hand-back', id),
@@ -721,6 +743,14 @@ const api: KettuApi = {
     setActiveSession: (active) => send('browser:active-session', active),
     onExternalState: onBrowserExternalState,
     onExternalNotice: onBrowserExternalNotice,
+    extensionUpdateStatus: () => invoke('browser:extension-update-status'),
+    checkExtensionUpdates: () => invoke('browser:check-extension-updates'),
+    downloadExtensionUpdate: (target) =>
+      invoke('browser:download-extension-update', target ?? null),
+    revealExtensionDownload: () => invoke('browser:reveal-extension-download'),
+    dismissExtensionUpdate: (version) => invoke('browser:dismiss-extension-update', version),
+    onExtensionUpdateChanged: onBrowserExtensionUpdateChanged,
+    onOpenExtensionUpdateDialog: onBrowserOpenExtensionUpdateDialog,
   },
   signIns: {
     sources: () => invoke('sign-ins:sources'),
@@ -764,6 +794,7 @@ const api: KettuApi = {
     betaStatus: (revalidate) => invoke('update:beta-status', revalidate),
     betaVote: (input) => invoke('update:beta-vote', input),
     dismissBetaPrompt: () => invoke('update:dismiss-beta-prompt'),
+    snoozeBetaPrompt: () => invoke('update:snooze-beta-prompt'),
     onChanged: onUpdateChanged,
     onBetaChanged,
   },

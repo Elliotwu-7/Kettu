@@ -83,6 +83,9 @@ describe('createWorktreeGit', () => {
     expect(second.branch).toBe('kettu/fix-the-login-button-3')
     expect((await create('taken remote')).branch).toBe('kettu/taken-remote-2')
     expect((await create('修复登录')).branch).toBe('kettu/session-abcdef')
+    expect((await create('D:\\workspace\\sample-repo')).branch).toBe('kettu/session-abcdef-2')
+    expect((await create('/Users/dev/sample-repo')).branch).toBe('kettu/session-abcdef-3')
+    expect((await create('Fix db-gov timeout')).branch).toBe('kettu/fix-db-gov-timeout')
     expect((await create('x', { branch: 'mine/feature' })).branch).toBe('mine/feature')
   })
 
@@ -729,6 +732,26 @@ describe('createWorktreeGit', () => {
       )
       const broken = await worktrees.resolveLinkedWorktree(brokenDir)
       expect(broken.kind).toBe('invalid')
+
+      // Broken linked worktree of a submodule (`.../.git/modules/vendor/worktrees/...`) must be invalid.
+      const brokenSubWt = path.join(dir, 'app-worktrees', 'broken-sub-wt')
+      await mkdir(brokenSubWt, { recursive: true })
+      await writeFile(
+        path.join(brokenSubWt, '.git'),
+        `gitdir: ${path.join(project, '.git', 'modules', 'vendor', 'worktrees', 'does-not-exist')}\n`,
+      )
+      expect((await worktrees.resolveLinkedWorktree(brokenSubWt)).kind).toBe('invalid')
+
+      // Broken submodule inside a linked worktree (`.../.git/worktrees/wt/modules/vendor`) is not a linked worktree.
+      const brokenSubInWt = path.join(dir, 'app-worktrees', 'broken-sub-in-wt')
+      await mkdir(brokenSubInWt, { recursive: true })
+      await writeFile(
+        path.join(brokenSubInWt, '.git'),
+        `gitdir: ${path.join(project, '.git', 'worktrees', 'wt-1', 'modules', 'does-not-exist')}\n`,
+      )
+      expect(await worktrees.resolveLinkedWorktree(brokenSubInWt)).toEqual({
+        kind: 'not_linked_worktree',
+      })
 
       // 被手动移动脱离主仓 `git worktree list` 登记的目录。
       const origWt = path.join(dir, 'orig-wt')

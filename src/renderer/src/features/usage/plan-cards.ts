@@ -202,7 +202,7 @@ export function usageCards(
   const agentsByAccount = new Map<string, { hostId: string | null; agent: AgentStatus }[]>()
   for (const { hostId, agents } of hosts) {
     for (const agent of agents) {
-      if (agent.disabled || agent.registered === false) continue
+      if (agent.disabled || agent.registered === false || agent.officialDisabled === true) continue
       const account = accountKey(agent)
       if (account === null) continue
       const list = agentsByAccount.get(account)
@@ -213,6 +213,7 @@ export function usageCards(
   for (const { hostId, agents } of hosts) {
     const usedHere = used[hostId ?? ''] ?? []
     for (const agent of agents) {
+      if (agent.officialDisabled === true) continue
       const place = { hostId, agentId: agent.id, agentName: agent.name }
       // A provider with only a balance, such as DeepSeek's, shows it in Settings, not as a card.
       const providers = (agent.providers ?? []).filter(
@@ -291,7 +292,7 @@ export function usageCards(
         state:
           read === 'failed'
             ? 'failed'
-            : rings.length > 0
+            : rings.length > 0 || balances.length > 0
               ? 'ready'
               : read === 'reading'
                 ? 'reading'
@@ -484,11 +485,8 @@ export function planCardResetPlan(rings: readonly CardRing[], now: number): Plan
     .sort((a, b) => a.ring.limit.resetsAt! - b.ring.limit.resetsAt!)
 
   if (upcoming.length === 0) {
-    const allUnlimited = windows.every(
-      (slot) =>
-        slot.ring.limit.window === 'unlimited' || slot.ring.limit.window.endsWith('_unlimited'),
-    )
-    return { windows, footerReset: allUnlimited ? { kind: 'none' } : { kind: 'not-started' } }
+    const allUntimed = windows.every((slot) => windowLength(slot.ring.limit.window) === null)
+    return { windows, footerReset: allUntimed ? { kind: 'none' } : { kind: 'not-started' } }
   }
 
   const earliest = upcoming[0]!

@@ -205,6 +205,102 @@ describe('the thread database', () => {
     db.close()
   })
 
+  it('caps page(..., reach) at PAGE_LIMIT so jumping across thousands of entries never skips pagination', () => {
+    const db = open()
+    // 180 turns * 8 entries = 1440 entries.
+    const all = turns(180, 5)
+    db.write('s1', { head, entries: all })
+
+    const latest = db.page('s1', null)!
+    expect(latest.older).not.toBeNull()
+
+    // Requesting reach = 0 from latest.older must stay bounded by PAGE_LIMIT and preserve cursor continuity.
+    const chunk = db.page('s1', latest.older, 0)!
+    expect(chunk.entries).toHaveLength(PAGE_LIMIT)
+    expect(chunk.from).toBe(latest.older! - PAGE_LIMIT)
+    expect(chunk.older).toBe(latest.older! - PAGE_LIMIT)
+    expect(chunk.entries.at(-1)!.id).toBe(all[latest.older! - 1]!.entry.id)
+
+    // Walking backward with reach = 0 covers every entry before latest.older without loss.
+    const seen: ThreadEntry[] = [...chunk.entries]
+    let cursor = chunk.older
+    while (cursor !== null) {
+      const next = db.page('s1', cursor, 0)!
+      expect(next.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+      seen.unshift(...next.entries)
+      cursor = next.older
+    }
+    expect(ids(seen)).toEqual(ids(all.slice(0, latest.older!).map((p) => p.entry)))
+    db.close()
+  })
+
+  it('pageWindow loads a bounded window around early, mid-thread, giant-turn, and entryId targets and advances gaps cleanly', () => {
+    const db = open()
+    // 180 turns * 8 entries = 1440 entries.
+    const all = turns(180, 5)
+    db.write('s1', { head, entries: all })
+    const latest = db.page('s1', null)!
+    const bound = latest.older!
+
+    // 1. Jumping to pos 0 loads a bounded prefix around turn 0 with older=null and newer pointing to the gap.
+    const atStart = db.pageWindow('s1', bound, { from: 0, alignTurn: true })!
+    expect(atStart.entries[0]!.id).toBe('u0')
+    expect(atStart.entries.length).toBeGreaterThanOrEqual(PAGE_ENTRIES)
+    expect(atStart.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+    expect(atStart.older).toBeNull()
+    expect(atStart.newer).toBe(atStart.entries.length)
+
+    // 2. Advancing forward through the gap with alignTurn=false covers the entire intervening span in order.
+    const collected: ThreadEntry[] = [...atStart.entries]
+    let newer = atStart.newer
+    while (newer !== null) {
+      const step = db.pageWindow('s1', bound, { from: newer, alignTurn: false })!
+      expect(step.entries.length).toBeGreaterThan(0)
+      expect(step.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+      collected.push(...step.entries)
+      newer = step.newer
+    }
+    expect(ids(collected)).toEqual(ids(all.slice(0, bound).map((p) => p.entry)))
+
+    // 3. Jumping by entryId to an entry mid-turn aligns to its turn start and returns both older and newer cursors.
+    const midWindow = db.pageWindow('s1', bound, { entryId: 'a50', alignTurn: true })!
+    expect(midWindow.entries[0]!.id).toBe('u50')
+    expect(midWindow.entries.some((e) => e.id === 'a50')).toBe(true)
+    expect(midWindow.older).toBe(50 * 8)
+    expect(midWindow.newer).not.toBeNull()
+
+    // 4. Target deep inside a giant turn (> PAGE_LIMIT) clamps turn start so the target stays inside the window.
+    const giant = turns(1, PAGE_LIMIT + 300)
+    db.write('s-giant', { head, entries: giant })
+    const deepPos = PAGE_LIMIT + 150
+    const deepId = giant[deepPos]!.entry.id
+    const giantWin = db.pageWindow('s-giant', giant.length, { from: deepPos, alignTurn: true })!
+    expect(giantWin.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+    expect(giantWin.entries.some((e) => e.id === deepId)).toBe(true)
+    expect(giantWin.older).not.toBeNull()
+    expect(giantWin.newer).not.toBeNull()
+
+    // 5. Missing entryId or out-of-range position returns an empty window without failing.
+    const missing = db.pageWindow('s1', bound, { entryId: 'no-such-entry', alignTurn: true })!
+    expect(missing.entries).toEqual([])
+    expect(missing.newer).toBeNull()
+
+    // 6. Sparse positions (gaps in pos numbering) still skip directly to existing rows.
+    const sparse = [
+      { pos: 0, entry: user('su0') },
+      { pos: 1, entry: agent('sa0') },
+      { pos: 500, entry: user('su1') },
+      { pos: 501, entry: agent('sa1') },
+    ]
+    db.write('s-sparse', { head, entries: sparse })
+    const sparseWin = db.pageWindow('s-sparse', 502, { from: 0, alignTurn: true })!
+    expect(ids(sparseWin.entries)).toEqual(['su0', 'sa0', 'su1', 'sa1'])
+    expect(sparseWin.older).toBeNull()
+    expect(sparseWin.newer).toBeNull()
+
+    db.close()
+  })
+
   it('starts turns at prompts of their own and after a turn ends', () => {
     const db = open()
     const notice: ThreadEntry = { kind: 'notice', id: 'n', severity: 'info', title: 'n' }
@@ -326,14 +422,17 @@ describe('the thread database', () => {
 
   it('persists output speed and completed lastRequest across reopen and migrates older DB rows', () => {
     const speed: OutputSpeed = {
+      basis: 'overall',
       last: { tokens: 240, ms: 2_000, approx: false, firstTokenMs: 350 },
       recent: [
-        { rate: 95.5, approx: true },
-        { rate: 120, approx: false },
+        { rate: 95.5, approx: false, tokens: 191 },
+        { rate: 120, approx: false, tokens: 240 },
       ],
       turn: { since: 10_000, tokens: 240, ms: 2_000, requests: 1, approx: 0 },
-      session: { tokens: 431, ms: 4_000, requests: 2, approx: 1 },
+      session: { tokens: 431, ms: 4_000, requests: 2, approx: 0 },
     }
+    // Speed kept before readings were timed from sending: its averages mean something else.
+    const earlierSpeed: OutputSpeed = { ...speed, basis: undefined }
     const completed: LastRequest = {
       at: 10_200,
       input: 1_200,
@@ -389,6 +488,11 @@ describe('the thread database', () => {
       } as unknown as StoredSession,
       entries: [],
     })
+    db.write('earlier', {
+      head,
+      session: { ...EMPTY_SESSION, title: 'Earlier', speed: earlierSpeed },
+      entries: [],
+    })
     db.close()
 
     const again = open(file)
@@ -396,6 +500,7 @@ describe('the thread database', () => {
     expect(restored.speed).toEqual(speed)
     expect(restored.lastRequest).toEqual(completed)
     expect(again.page('damaged', null)!.session).toEqual({ ...EMPTY_SESSION, title: 'Damaged' })
+    expect(again.page('earlier', null)!.session).toEqual({ ...EMPTY_SESSION, title: 'Earlier' })
     expect(logs.filter((entry) => entry.level !== 'info')).toEqual([])
     again.close()
 
@@ -1043,6 +1148,98 @@ describe('the thread database', () => {
       replace: true,
     })
     expect(db.blob('s1', hash)?.data).toEqual(data)
+
+    // Full replace that omits `session` still keeps blobs named by the prior stored sideChat.
+    db.write('s1', {
+      head,
+      entries: turns(1, 0),
+      replace: true,
+    })
+    expect(db.blob('s1', hash)?.data).toEqual(data)
+    db.close()
+  })
+
+  it('keeps side-chat image blobs when clearing set-aside entries that shared the same blob', () => {
+    const db = open()
+    const sharedData = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+    const sharedHash = 'c'.repeat(64)
+    const asideOnlyData = new Uint8Array([1, 2, 3, 4])
+    const asideOnlyHash = 'd'.repeat(64)
+    const sideSession = {
+      ...EMPTY_SESSION,
+      sideChat: {
+        answerAgent: null,
+        entries: [
+          {
+            id: 'sc-shared',
+            question: 'Check shared image',
+            quote: null,
+            images: [
+              {
+                id: 'img-shared',
+                name: 'shared.png',
+                mimeType: 'image/png',
+                size: sharedData.byteLength,
+                thumb: null,
+                blob: sharedHash,
+              },
+            ],
+            agentId: 'codex' as const,
+            route: 'codex' as const,
+            status: 'answered' as const,
+            answer: 'Looks good.',
+            steps: [],
+            saw: null,
+            error: null,
+            askedAt: 1_000,
+            answeredAt: 2_000,
+          },
+        ],
+      },
+    }
+    const attachmentEntry = (id: string, hash: string, size: number): ThreadEntry => ({
+      kind: 'user',
+      id,
+      content: [
+        { type: 'text', text: 'Look' },
+        {
+          type: 'ref',
+          ref: {
+            kind: 'attachment',
+            attachment: {
+              id: `att-${id}`,
+              type: 'image',
+              name: 'shot.png',
+              uri: null,
+              mimeType: 'image/png',
+              size,
+              sent: 'image',
+              thumb: null,
+              blob: hash,
+            },
+          },
+        },
+      ],
+    })
+    const kept = turns(1, 0)
+    const aside: PositionedEntry[] = [
+      { pos: 3, entry: attachmentEntry('u-shared', sharedHash, sharedData.byteLength) },
+      { pos: 4, entry: attachmentEntry('u-only', asideOnlyHash, asideOnlyData.byteLength) },
+    ]
+    db.write('s1', {
+      head,
+      session: sideSession,
+      entries: [...kept, ...aside],
+      blobs: [
+        { hash: sharedHash, mime: 'image/png', data: sharedData },
+        { hash: asideOnlyHash, mime: 'image/png', data: asideOnlyData },
+      ],
+    })
+    db.write('s1', { head, entries: [], cut: 3, setAside: aside })
+    db.write('s1', { head, entries: [{ pos: 5, entry: user('u2') }], setAside: [] })
+
+    expect(db.blob('s1', sharedHash)?.data).toEqual(sharedData)
+    expect(db.blob('s1', asideOnlyHash)).toBeNull()
     db.close()
   })
 
@@ -2848,6 +3045,70 @@ describe("the thread database's token counts", () => {
       currency: 'USD',
       source: 'estimated',
     })
+
+    // 8. 历史 OpenCode 持久化零占位（amount: 0）允许回退到单轮估算，无定价时剥离为 null；非 OpenCode 实报零值与 OpenCode 正数实报均保留。
+    const openCodeHead = { agentId: 'opencode' as const, acpSessionId: 'ses-oc' }
+    const zeroCostSession: StoredSession = {
+      ...tokensOnly,
+      usage: { ...tokensOnly.usage!, cost: { amount: 0, currency: 'USD' } },
+    }
+    db.write('s-oc-zero-estimated', {
+      head: openCodeHead,
+      session: zeroCostSession,
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: makeTurnEnd('e0', 12.34) },
+      ],
+    })
+    db.write('s-oc-zero-unpriced', {
+      head: openCodeHead,
+      session: zeroCostSession,
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: makeTurnEnd('e0', null) },
+      ],
+    })
+    db.write('s-oc-positive', {
+      head: openCodeHead,
+      session: {
+        ...tokensOnly,
+        usage: { ...tokensOnly.usage!, cost: { amount: 0.66, currency: 'USD' } },
+      },
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: makeTurnEnd('e0', 1.5) },
+      ],
+    })
+    db.write('s-claude-zero', {
+      head,
+      session: zeroCostSession,
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: makeTurnEnd('e0', 1.5) },
+      ],
+    })
+    const zeroResult = db.usages([
+      's-oc-zero-estimated',
+      's-oc-zero-unpriced',
+      's-oc-positive',
+      's-claude-zero',
+    ])
+    expect(zeroResult['s-oc-zero-estimated']?.cost).toEqual({
+      amount: 12.34,
+      currency: 'USD',
+      source: 'estimated',
+    })
+    expect(zeroResult['s-oc-zero-unpriced']?.cost).toBeNull()
+    expect(zeroResult['s-oc-positive']?.cost).toEqual({
+      amount: 0.66,
+      currency: 'USD',
+      source: 'reported',
+    })
+    expect(zeroResult['s-claude-zero']?.cost).toEqual({
+      amount: 0,
+      currency: 'USD',
+      source: 'reported',
+    })
     db.close()
   })
 
@@ -3139,6 +3400,66 @@ describe("the thread database's token counts", () => {
     expect(rawReply.startsWith('KTGZ:')).toBe(true)
     expect(rawStreamingReply.startsWith('{')).toBe(true)
     expect(rawStreamingThought.startsWith('{')).toBe(true)
+  })
+
+  it('compresses 4–16 KB settled tool/thought/agent entries at the 4 KB threshold while skipping <4 KB and incompressible rows (#6539)', () => {
+    const file = tempFile()
+    const db = open(file)
+    // ~6 KB payloads (between 4 KB and 16 KB) for settled tool, thought, and agent.
+    const mediumLog = 'MEDIUM_TOOL_OUTPUT_LINE_0123456789abcdef\n'.repeat(160)
+    const mediumTool: ThreadEntry = {
+      ...(tool('tool-6k') as Extract<ThreadEntry, { kind: 'tool' }>),
+      title: 'Inspect output',
+      toolKind: 'execute',
+      content: [{ type: 'markdown', markdown: mediumLog }],
+    }
+    const mediumThought: ThreadEntry = {
+      kind: 'thought',
+      id: 'thought-6k',
+      markdown: 'Medium reasoning trace step.\n'.repeat(220),
+      streaming: false,
+    }
+    const mediumAgent: ThreadEntry = {
+      kind: 'agent',
+      id: 'agent-6k',
+      markdown: 'Medium structured summary line.\n'.repeat(200),
+      attachments: [],
+      streaming: false,
+    }
+    // < 4 KB tool stays plaintext.
+    const smallTool: ThreadEntry = {
+      ...(tool('tool-2k') as Extract<ThreadEntry, { kind: 'tool' }>),
+      content: [{ type: 'markdown', markdown: 'SMALL_LINE\n'.repeat(150) }],
+    }
+    // High-entropy > 4 KB payload fails the <85% compression ratio guard and stays plaintext.
+    let seed = 0x12345678
+    const bytes = new Uint8Array(4_500)
+    for (let i = 0; i < bytes.length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      bytes[i] = seed >>> 24
+    }
+    const incompressibleTool: ThreadEntry = {
+      ...(tool('tool-random-6k') as Extract<ThreadEntry, { kind: 'tool' }>),
+      content: [{ type: 'markdown', markdown: Buffer.from(bytes).toString('base64') }],
+    }
+
+    const entries = [mediumTool, mediumThought, mediumAgent, smallTool, incompressibleTool]
+    db.write('s-4k', {
+      head,
+      entries: entries.map((entry, pos) => ({ pos, entry })),
+    })
+    expect(db.page('s-4k', null)?.entries).toEqual(entries)
+    db.close()
+
+    const raw = new DatabaseSync(file)
+    const rawOf = (id: string): string =>
+      String(raw.prepare('SELECT json FROM entries WHERE entry_id = ?').get(id)!.json)
+    expect(rawOf('tool-6k').startsWith('KTGZ:')).toBe(true)
+    expect(rawOf('thought-6k').startsWith('KTGZ:')).toBe(true)
+    expect(rawOf('agent-6k').startsWith('KTGZ:')).toBe(true)
+    expect(rawOf('tool-2k').startsWith('{')).toBe(true)
+    expect(rawOf('tool-random-6k').startsWith('{')).toBe(true)
+    raw.close()
   })
 
   it('compresses entries mentioning literal "blob" text while keeping actual stored blob refs uncompressed and serving KTGZ outputs/mentions', () => {
@@ -3691,5 +4012,110 @@ describe('schema v17 maintenance_state migration', () => {
     const check = new DatabaseSync(file)
     expect(check.prepare('PRAGMA user_version').get()!.user_version).toBe(SCHEMA_VERSION)
     check.close()
+  })
+})
+
+describe('entries_by_kind query plans', () => {
+  it('uses entries_by_kind without PRIMARY KEY scans or temp B-trees across all kind-filtered statements', () => {
+    const file = tempFile()
+    const db = open(file)
+    const entries: PositionedEntry[] = [
+      { pos: 0, entry: user('u0') },
+      ...Array.from({ length: 40 }, (_, i) => ({ pos: i + 1, entry: tool(`t${i}`) })),
+      {
+        pos: 41,
+        entry: {
+          kind: 'artifact',
+          id: 'art-entry-1',
+          artifactId: 'art_1',
+          title: 'Report',
+          version: 1,
+          action: 'create',
+          writes: 1,
+          after: null,
+        },
+      },
+      {
+        pos: 42,
+        entry: {
+          kind: 'plan',
+          id: 'plan-1',
+          items: [{ content: 'ship it', status: 'in_progress', priority: 'high' }],
+        },
+      },
+      { pos: 43, entry: agent('see https://github.com/KettuAI/Kettu/pull/1') },
+      { pos: 44, entry: turnEnd('end0') },
+      {
+        pos: 45,
+        entry: {
+          kind: 'takeover',
+          id: 'tk-1',
+          agentId: 'codex',
+          turns: 1,
+          omitted: 0,
+          carried: '',
+          after: null,
+        },
+      },
+      { pos: 46, entry: user('u1') },
+      { pos: 47, entry: agent('second reply') },
+      { pos: 48, entry: turnEnd('end1') },
+    ]
+    db.write('s1', { head, entries })
+    db.write('s2', { head, entries: turns(3, 5) })
+
+    const indexedStatements = [
+      'ofKind',
+      'latestPlan',
+      'userMessages',
+      'artifactWrites',
+      'lastTurnMs',
+      'turnStarts',
+      'linkingReplies',
+      'lastReply',
+      'turnUsageCosts',
+      'largeToolEntries',
+      'uncompressedEntries',
+    ] as const
+
+    const assertPlans = (conn: ThreadDb, label: string) => {
+      for (const name of indexedStatements) {
+        const plan = conn.explainQueryPlan(name)
+        expect(plan.length, `${label}:${name} plan`).toBeGreaterThan(0)
+        expect(
+          plan.some((line) =>
+            /USING INDEX entries_by_kind \(session_id=\? AND kind=\?(?: AND pos>\?)?\)/.test(line),
+          ),
+          `${label}:${name} should use entries_by_kind, got: ${plan.join(' | ')}`,
+        ).toBe(true)
+        expect(
+          plan.some((line) => /\b(?:entries|e)\s+USING PRIMARY KEY/.test(line)),
+          `${label}:${name} must not scan entries via PRIMARY KEY, got: ${plan.join(' | ')}`,
+        ).toBe(false)
+        expect(
+          plan.some((line) => /USE TEMP B-TREE FOR ORDER BY/.test(line)),
+          `${label}:${name} must not sort via temp B-tree, got: ${plan.join(' | ')}`,
+        ).toBe(false)
+      }
+    }
+
+    assertPlans(db, 'writer')
+
+    // Functional sanity check on reader and writer for the updated queries.
+    const reader = ThreadDb.openReader(file, () => {})
+    assertPlans(reader, 'reader')
+
+    expect(reader.outline('s1')?.entries.map((item) => item.entryId)).toEqual(['u0', 'u1'])
+    const storedOutputs = reader.outputs('s1')
+    expect(storedOutputs?.outputs.artifacts).toEqual([{ id: 'art_1', title: 'Report' }])
+    expect(storedOutputs?.outputs.turnMs).toBe(1)
+    expect(storedOutputs?.outputs.plan?.[0]?.content).toBe('ship it')
+    expect(reader.byKind('s1', 'artifact')?.entries.map((e) => e.pos)).toEqual([41])
+    const history = reader.history('s1', null, 1)
+    expect(history).toMatchObject({ total: 2, first: 2, agentId: 'codex' })
+    expect(history?.entries.map((e) => e.pos)).toEqual([46, 47, 48])
+
+    reader.close()
+    db.close()
   })
 })

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+import { filterValidAgentStatuses, hasValidAgentId } from '@shared/agents'
 import { PortRequestError } from '@shared/port-rpc'
+import { sortedBotsForHost } from '@shared/bot-sidebar-dedupe'
 import type { BotChannelView, BotRequest, BotView } from '@shared/bots'
 import {
   agentInboxHost,
@@ -32,6 +34,20 @@ import {
   toHost,
 } from './host'
 import { onHost } from './host-paths'
+import {
+  agentName,
+  agentsOn,
+  forgetHostAgents,
+  hostAgentChanged,
+  planReadingsOf,
+  setHostAgents,
+  useAgentsStore,
+} from '@renderer/stores/agents'
+import { withOfficialDisabledAgents } from '@renderer/stores/agent-providers'
+import { accountAgents, limitWays, newestLimits, resetsOf } from '@renderer/lib/plan-readings'
+import { usageCards } from '@renderer/features/usage/plan-cards'
+import { dueReads, limitsView } from '@renderer/features/tray/model'
+import type { AgentStatus } from '@shared/agent-host'
 import {
   botByHandle,
   botsHostClosed,
@@ -921,6 +937,7 @@ describe('remote Bot memory and workspace routing', () => {
       expect(routeOf('files.watch', { projectPath: target })).toBe(HOST_B)
       expect(routeOf('files.unwatch', { projectPath: target })).toBe(HOST_B)
       expect(routeOf('files.listFolder', { projectPath: target, path: 'drafts' })).toBe(HOST_B)
+      expect(routeOf('files.stat', { projectPath: target, path: 'docs/报告.md' })).toBe(HOST_B)
       expect(routeOf('files.read', { projectPath: target, path: 'notes.md' })).toBe(HOST_B)
       expect(
         routeOf('files.write', {
@@ -1764,6 +1781,16 @@ describe('synced Bots sharing botId across hosts', () => {
       expect(state.homes[remoteKeyB]).toBe(HOST_B)
       expect(botsOn(state.byId, state.homes, null).map((b) => b.name)).toEqual(['Local Dev'])
       expect(botsOn(state.byId, state.homes, HOST_B).map((b) => b.name)).toEqual(['Remote Dev'])
+      expect(
+        sortedBotsForHost({ byId: state.byId, homes: state.homes, hostId: HOST_B }).map(
+          (b) => b.name,
+        ),
+      ).toEqual(['Remote Dev'])
+      expect(
+        sortedBotsForHost({ byId: state.byId, homes: state.homes, hostId: null }).map(
+          (b) => b.name,
+        ),
+      ).toEqual(['Local Dev'])
       expect(requestsOfBot(state.requestsById, sharedId).map((r) => r.id)).toEqual(['req-local-1'])
       expect(requestsOfBot(state.requestsById, remoteKeyB).map((r) => r.id)).toEqual([
         'req-remote-1',
@@ -1871,6 +1898,7 @@ describe('synced Bots sharing botId across hosts', () => {
       expect(state.byId[remoteKeyB]).toBeUndefined()
       expect(state.byId[sharedId]?.name).toBe('Local Dev')
       expect(state.remoteChannels[HOST_B]).toBeUndefined()
+      expect(state.syncedAt[HOST_B]).toBeUndefined()
     } finally {
       followBotHosts(() => true)
       forgetBotHost(sharedId, null)
@@ -2100,6 +2128,21 @@ describe('fromHost and fromHostEvent fast qualification paths', () => {
         structured: { worktree: { path: string } }
       }
       expect(pageTool.structured.worktree.path).toBe(onHost(HOST_A, '/wt/tool-page'))
+
+      const pageWindow = fromHost(HOST_A, 'sessions.pageWindow', {
+        entries: makeEntries('win'),
+        older: null,
+        newer: 200,
+      }) as { entries: Array<Record<string, unknown>> }
+      const winUser = pageWindow.entries.find((e) => e.kind === 'user') as {
+        from: { handoff: { botId: string } }
+      }
+      expect(winUser.from.handoff.botId).toBe(botKey(HOST_A, 'bot-ho-win'))
+      expect(routeOf('artifacts.get', { id: 'art-fast-win' })).toBe(HOST_A)
+      const winTool = pageWindow.entries.find((e) => e.kind === 'tool') as {
+        structured: { worktree: { path: string } }
+      }
+      expect(winTool.structured.worktree.path).toBe(onHost(HOST_A, '/wt/tool-win'))
     } finally {
       forgetHostSessions(HOST_A)
     }
@@ -2188,5 +2231,502 @@ describe('fromHost and fromHostEvent fast qualification paths', () => {
     } finally {
       forgetHostSessions(HOST_A)
     }
+  })
+
+  it('filters malformed or empty agent IDs from remote agents.list while keeping unknown harnesses', () => {
+    try {
+      const filtered = fromHost(HOST_A, 'agents.list', [
+        null,
+        { id: '', harnessId: 'codex', name: 'Empty' },
+        { id: '   ', harnessId: 'codex', name: 'Whitespace' },
+        { harnessId: 'codex', name: 'Missing' },
+        { id: 42, harnessId: 'codex', name: 'Numeric' },
+        { id: 'codex', harnessId: 'codex', name: 'Codex' },
+        { id: 'future-agent~work', harnessId: 'future-agent', name: 'Future Work' },
+      ]) as { id: string; name: string }[]
+
+      expect(filtered.map((item) => item.id)).toEqual(['codex', 'future-agent~work'])
+      expect(filterValidAgentStatuses(null)).toEqual([])
+      expect(hasValidAgentId({ id: 'future-agent' })).toBe(true)
+      expect(hasValidAgentId({ id: '' })).toBe(false)
+
+      setHostAgents(HOST_A, [
+        { id: '', name: 'Bad' } as never,
+        { id: 'future-agent~work', harnessId: 'future-agent', name: 'Future Work' } as never,
+      ])
+      hostAgentChanged(HOST_A, { id: '   ', name: 'Whitespace' } as never)
+      hostAgentChanged(HOST_A, { id: 'future-agent', harnessId: 'future-agent' } as never)
+
+      const remote = agentsOn(useAgentsStore.getState(), HOST_A)
+      expect(remote.order).toEqual(['future-agent', 'future-agent~work'])
+      expect(agentName('future-agent~work' as never, HOST_A)).toBe('Future Work')
+      expect(agentName('future-agent' as never, HOST_A)).toBe('future-agent')
+      expect(agentName('constructor' as never, HOST_A)).toBe('constructor')
+    } finally {
+      forgetHostAgents(HOST_A)
+    }
+  })
+
+  it('qualifies entry.from.bot.id across all local/remote directions in snapshots, pages, patches, and queues', () => {
+    const SELF_ID_ON_REMOTE = '11111111-1111-1111-1111-111111111111'
+    followRemoteHosts((id) => id === HOST_A || id === HOST_B)
+    try {
+      // 1. Local Bot -> Local work session: stays bare local Bot ID.
+      const localSnap = fromLocalHost('sessions.open', {
+        session: {
+          id: 'work-local-local',
+          agentId: 'codex',
+          projectPath: '/repo/local',
+          origin: 'bot_work',
+          bot: { botId: 'bot-1', role: 'work', homeHostId: null },
+          queue: [
+            {
+              id: 'q-ll',
+              from: {
+                sessionId: 'chat-ll',
+                title: 'Local Chat',
+                bot: { id: 'bot-1', name: 'Local Bot', level: 'commands' },
+              },
+            },
+          ],
+        },
+        entries: [
+          {
+            kind: 'user',
+            id: 'e-ll',
+            from: {
+              sessionId: 'chat-ll',
+              title: 'Local Chat',
+              bot: { id: 'bot-1', name: 'Local Bot', level: 'commands' },
+            },
+          },
+        ],
+      }) as {
+        session: { bot: { botId: string }; queue: { from: { bot: { id: string } } }[] }
+        entries: { from: { bot: { id: string } } }[]
+      }
+      expect(localSnap.session.bot.botId).toBe('bot-1')
+      expect(localSnap.session.queue[0]!.from.bot.id).toBe('bot-1')
+      expect(localSnap.entries[0]!.from.bot.id).toBe('bot-1')
+
+      // 2. Remote Bot on HOST_A -> Same-host work session on HOST_A: qualified to HOST_A.
+      const remoteSameSnap = fromHost(HOST_A, 'sessions.open', {
+        session: {
+          id: 'work-a-a',
+          agentId: 'codex',
+          projectPath: '/repo/a',
+          origin: 'bot_work',
+          bot: { botId: 'bot-1', role: 'work', homeHostId: null },
+          queue: [
+            {
+              id: 'q-aa',
+              from: {
+                sessionId: 'chat-aa',
+                title: 'Remote Chat',
+                bot: { id: 'bot-1', name: 'Remote Bot', level: 'commands' },
+              },
+            },
+          ],
+        },
+        entries: [
+          {
+            kind: 'user',
+            id: 'e-aa',
+            from: {
+              sessionId: 'chat-aa',
+              title: 'Remote Chat',
+              bot: { id: 'bot-1', name: 'Remote Bot', level: 'commands' },
+            },
+          },
+        ],
+      }) as {
+        session: { bot: { botId: string }; queue: { from: { bot: { id: string } } }[] }
+        entries: { from: { bot: { id: string } } }[]
+      }
+      expect(remoteSameSnap.session.bot.botId).toBe(botKey(HOST_A, 'bot-1'))
+      expect(remoteSameSnap.session.queue[0]!.from.bot.id).toBe(botKey(HOST_A, 'bot-1'))
+      expect(remoteSameSnap.entries[0]!.from.bot.id).toBe(botKey(HOST_A, 'bot-1'))
+
+      const remoteSamePage = fromHost(
+        HOST_A,
+        'sessions.page',
+        {
+          entries: [
+            {
+              kind: 'user',
+              id: 'e-aa-old',
+              from: {
+                sessionId: 'chat-aa',
+                title: 'Older Remote',
+                bot: { id: 'bot-1', name: 'Remote Bot', level: 'commands' },
+              },
+            },
+          ],
+        },
+        'work-a-a',
+      ) as { entries: { from: { bot: { id: string } } }[] }
+      expect(remoteSamePage.entries[0]!.from.bot.id).toBe(botKey(HOST_A, 'bot-1'))
+
+      const remoteSamePatch = fromHostEvent(HOST_A, {
+        type: 'session.patches',
+        batch: {
+          sessionId: 'work-a-a',
+          seq: 2,
+          patches: [
+            {
+              op: 'entry.add',
+              entry: {
+                kind: 'user',
+                id: 'e-aa-live',
+                content: [{ type: 'text', text: 'hi' }],
+                from: {
+                  sessionId: 'chat-aa',
+                  title: 'Remote Chat',
+                  bot: { id: 'bot-1', name: 'Remote Bot', level: 'commands' },
+                },
+              } as never,
+            },
+            {
+              op: 'entry.update',
+              id: 'e-aa-live',
+              changes: {
+                from: {
+                  sessionId: 'chat-aa',
+                  title: 'Remote Chat',
+                  bot: { id: 'bot-1', name: 'Remote Bot', level: 'commands' },
+                },
+              } as never,
+            },
+          ],
+        },
+      })
+      if (remoteSamePatch.type !== 'session.patches') throw new Error('Expected session.patches')
+      const aaAdded = remoteSamePatch.batch.patches[0] as unknown as {
+        entry: { from: { bot: { id: string } } }
+      }
+      const aaUpdated = remoteSamePatch.batch.patches[1] as unknown as {
+        changes: { from: { bot: { id: string } } }
+      }
+      expect(aaAdded.entry.from.bot.id).toBe(botKey(HOST_A, 'bot-1'))
+      expect(aaUpdated.changes.from.bot.id).toBe(botKey(HOST_A, 'bot-1'))
+
+      // 3. Remote Bot on HOST_B -> Local cross-host work session (both with and without legacy from.hostId).
+      const remoteToLocalSnap = fromLocalHost('sessions.snapshot', {
+        session: {
+          id: 'work-b-local',
+          agentId: 'codex',
+          projectPath: '/repo/local',
+          origin: 'bot_work',
+          bot: { botId: 'bot-1', role: 'work', homeHostId: HOST_B },
+          queue: [
+            {
+              id: 'q-bl',
+              from: {
+                sessionId: 'chat-b',
+                title: 'From B',
+                bot: { id: 'bot-1', name: 'Host B Bot', level: 'commands' },
+              },
+            },
+          ],
+        },
+        entries: [
+          {
+            kind: 'user',
+            id: 'e-bl-new',
+            from: {
+              sessionId: 'chat-b',
+              title: 'From B',
+              hostId: HOST_B,
+              hostName: 'Host B',
+              bot: { id: 'bot-1', name: 'Host B Bot', level: 'commands' },
+            },
+          },
+          {
+            kind: 'user',
+            id: 'e-bl-legacy',
+            from: {
+              sessionId: '',
+              title: 'Host B Bot',
+              bot: { id: 'bot-1', name: 'Host B Bot', level: 'commands' },
+            },
+          },
+        ],
+      }) as {
+        session: { bot: { botId: string }; queue: { from: { bot: { id: string } } }[] }
+        entries: { from: { bot: { id: string } } }[]
+      }
+      expect(remoteToLocalSnap.session.bot.botId).toBe(botKey(HOST_B, 'bot-1'))
+      expect(remoteToLocalSnap.session.queue[0]!.from.bot.id).toBe(botKey(HOST_B, 'bot-1'))
+      expect(remoteToLocalSnap.entries[0]!.from.bot.id).toBe(botKey(HOST_B, 'bot-1'))
+      expect(remoteToLocalSnap.entries[1]!.from.bot.id).toBe(botKey(HOST_B, 'bot-1'))
+
+      const remoteToLocalPage = fromLocalHost(
+        'sessions.page',
+        {
+          entries: [
+            {
+              kind: 'user',
+              id: 'e-bl-page',
+              from: {
+                sessionId: '',
+                title: 'Host B Bot',
+                bot: { id: 'bot-1', name: 'Host B Bot', level: 'commands' },
+              },
+            },
+          ],
+        },
+        'work-b-local',
+      ) as { entries: { from: { bot: { id: string } } }[] }
+      expect(remoteToLocalPage.entries[0]!.from.bot.id).toBe(botKey(HOST_B, 'bot-1'))
+
+      const remoteToLocalPatch = fromLocalHostEvent({
+        type: 'session.patches',
+        batch: {
+          sessionId: 'work-b-local',
+          seq: 3,
+          patches: [
+            {
+              op: 'entry.add',
+              entry: {
+                kind: 'user',
+                id: 'e-bl-live',
+                content: [{ type: 'text', text: 'follow up' }],
+                from: {
+                  sessionId: 'chat-b',
+                  title: 'From B',
+                  bot: { id: 'bot-1', name: 'Host B Bot', level: 'commands' },
+                },
+              } as never,
+            },
+          ],
+        },
+      })
+      if (remoteToLocalPatch.type !== 'session.patches') throw new Error('Expected session.patches')
+      const blAdded = remoteToLocalPatch.batch.patches[0] as unknown as {
+        entry: { from: { bot: { id: string } } }
+      }
+      expect(blAdded.entry.from.bot.id).toBe(botKey(HOST_B, 'bot-1'))
+
+      // 4. Local Bot -> Remote cross-host work session on HOST_A (homeHostId is self ID unknown in remote hosts):
+      // resolves back to bare local Bot ID for new entries, legacy entries, pages, patches, and queues.
+      const localToRemoteSnap = fromHost(HOST_A, 'sessions.open', {
+        session: {
+          id: 'work-local-a',
+          agentId: 'codex',
+          projectPath: '/repo/a',
+          origin: 'bot_work',
+          bot: { botId: 'bot-1', role: 'work', homeHostId: SELF_ID_ON_REMOTE },
+          queue: [
+            {
+              id: 'q-la',
+              from: {
+                sessionId: 'chat-local',
+                title: 'Local Chat',
+                bot: { id: 'bot-1', name: 'Local Bot', level: 'commands' },
+              },
+            },
+          ],
+        },
+        entries: [
+          {
+            kind: 'user',
+            id: 'e-la-new',
+            from: {
+              sessionId: 'chat-local',
+              title: 'Local Chat',
+              hostId: SELF_ID_ON_REMOTE,
+              hostName: 'My Mac',
+              bot: { id: 'bot-1', name: 'Local Bot', level: 'commands' },
+            },
+          },
+          {
+            kind: 'user',
+            id: 'e-la-legacy',
+            from: {
+              sessionId: '',
+              title: 'Local Bot',
+              bot: { id: 'bot-1', name: 'Local Bot', level: 'commands' },
+            },
+          },
+        ],
+      }) as {
+        session: { bot: { botId: string }; queue: { from: { bot: { id: string } } }[] }
+        entries: { from: { bot: { id: string } } }[]
+      }
+      expect(localToRemoteSnap.session.bot.botId).toBe('bot-1')
+      expect(localToRemoteSnap.session.queue[0]!.from.bot.id).toBe('bot-1')
+      expect(localToRemoteSnap.entries[0]!.from.bot.id).toBe('bot-1')
+      expect(localToRemoteSnap.entries[1]!.from.bot.id).toBe('bot-1')
+
+      const localToRemotePage = fromHost(
+        HOST_A,
+        'sessions.page',
+        {
+          entries: [
+            {
+              kind: 'user',
+              id: 'e-la-page',
+              from: {
+                sessionId: '',
+                title: 'Local Bot',
+                bot: { id: 'bot-1', name: 'Local Bot', level: 'commands' },
+              },
+            },
+          ],
+        },
+        'work-local-a',
+      ) as { entries: { from: { bot: { id: string } } }[] }
+      expect(localToRemotePage.entries[0]!.from.bot.id).toBe('bot-1')
+
+      const localToRemotePatch = fromHostEvent(HOST_A, {
+        type: 'session.patches',
+        batch: {
+          sessionId: 'work-local-a',
+          seq: 4,
+          patches: [
+            {
+              op: 'entry.update',
+              id: 'e-la-legacy',
+              changes: {
+                from: {
+                  sessionId: '',
+                  title: 'Local Bot',
+                  bot: { id: 'bot-1', name: 'Local Bot', level: 'commands' },
+                },
+              } as never,
+            },
+          ],
+        },
+      })
+      if (localToRemotePatch.type !== 'session.patches') throw new Error('Expected session.patches')
+      const laUpdated = localToRemotePatch.batch.patches[0] as unknown as {
+        changes: { from: { bot: { id: string } } }
+      }
+      expect(laUpdated.changes.from.bot.id).toBe('bot-1')
+    } finally {
+      forgetHostSessions(HOST_A)
+      forgetHostSessions(HOST_B)
+      followRemoteHosts(() => true)
+    }
+  })
+})
+
+describe('plan-limit views respect officialDisabled (#6702)', () => {
+  it('hides stale official plan limits across Usage cards, tray views, readings, and older-host overlays', () => {
+    const now = Date.UTC(2026, 11, 17, 12, 0, 0)
+    const staleLimit = {
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 95,
+      resetsAt: now + 3 * 60 * 60_000,
+      state: 'warning' as const,
+      observedAt: now - 14 * 60 * 60_000,
+    }
+    const baseAgent = (overrides: Partial<AgentStatus> = {}): AgentStatus =>
+      ({
+        id: 'codex',
+        name: 'Codex',
+        harnessId: 'codex',
+        harnessName: 'Codex',
+        isDefault: true,
+        hidden: false,
+        disabled: false,
+        registered: true,
+        apiKey: null,
+        state: 'ready',
+        version: '1.0.0',
+        package: null,
+        signIn: 'signed-in',
+        authMethods: [],
+        canLogout: true,
+        account: { kind: 'account', label: 'ChatGPT Plus', email: 'dev@example.com' },
+        limits: [staleLimit],
+        resets: { count: 1, each: null, observedAt: now - 1_000 },
+        detail: null,
+        installUrl: null,
+        progress: [],
+        launchCommand: 'codex',
+        binaryOverride: null,
+        binaryCommand: null,
+        update: null,
+        updateCheckedAt: null,
+        updateSkipped: false,
+        task: null,
+        installMethods: [],
+        cli: null,
+        configDir: null,
+        kettuServer: { runs: true, active: true },
+        capabilities: {
+          loadSession: true,
+          listSessions: true,
+          resumeSession: true,
+          closeSession: true,
+          deleteSession: true,
+          forkSession: false,
+          forkAtMessage: false,
+          steering: false,
+          reports: true,
+          context: false,
+          liveContext: false,
+          account: true,
+          mcpHttp: null,
+          prompt: null,
+        },
+        ...overrides,
+      }) as AgentStatus
+
+    const disabledCodex = baseAgent({ officialDisabled: true })
+    const activeSibling = baseAgent({
+      id: 'codex~work',
+      name: 'Codex Work',
+      officialDisabled: undefined,
+      limits: [{ ...staleLimit, usedPercent: 30, state: 'ok', observedAt: now - 60_000 }],
+    })
+
+    // 1. Even with an active sibling on the same email, disabledCodex gets no limits/resets and is excluded from cards/tray/ways.
+    const readings = planReadingsOf({
+      byId: { codex: disabledCodex, 'codex~work': activeSibling },
+      hosts: {},
+    })
+    expect(newestLimits(readings, disabledCodex)).toEqual([])
+    expect(newestLimits(readings, activeSibling).map((l) => l.usedPercent)).toEqual([30])
+    expect(resetsOf(disabledCodex, null)).toBeNull()
+    expect(accountAgents([{ hostId: null, agents: [disabledCodex] }], readings)).toEqual([])
+    expect(limitWays([{ hostId: null, agents: [disabledCodex] }], () => true).size).toBe(0)
+
+    const { cards, unreported, limitsOff } = usageCards(
+      [{ hostId: null, agents: [disabledCodex] }],
+      readings,
+      { '': ['codex'] },
+      {},
+      now,
+    )
+    expect(cards).toEqual([])
+    expect(unreported).toEqual([])
+    expect(limitsOff).toEqual([])
+
+    const trayView = limitsView([disabledCodex], [], now)
+    expect(trayView.cells).toEqual([])
+    expect(dueReads([disabledCodex], [], now).size).toBe(0)
+
+    // 2. Older remote host statuses lacking `officialDisabled` are still stripped once provider config is loaded.
+    const legacyRemoteCodex = baseAgent({ officialDisabled: undefined })
+    const providersByHost = {
+      [HOST_A]: {
+        providers: [],
+        configs: { codex: { bindings: [], officialDisabled: true } },
+        loaded: true,
+        loading: false,
+      },
+    }
+    const overlaid = withOfficialDisabledAgents([legacyRemoteCodex], providersByHost, HOST_A)
+    expect(overlaid[0]?.officialDisabled).toBe(true)
+    expect(overlaid[0]?.limits).toEqual([])
+    expect(
+      planReadingsOf(
+        { byId: {}, hosts: { [HOST_A]: { byId: { codex: legacyRemoteCodex }, order: ['codex'] } } },
+        providersByHost,
+      ).size,
+    ).toBe(0)
   })
 })

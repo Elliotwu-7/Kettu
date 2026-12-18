@@ -8,11 +8,13 @@ import type {
   ContentRef,
   EntryChanges,
   PlanItem,
+  SessionUsageCost,
   TokenTotals,
   ToolContent,
   ToolEntry,
   UserContent,
 } from '@shared/thread'
+import { isPlaceholderSessionCost } from '@shared/turn-usage'
 import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
 import { callsOnlyRowless, listsOnlyRowless } from '../acp/kettu-calls'
 import { replayedBlock } from '../acp/mapper'
@@ -29,6 +31,7 @@ import {
   messageEntryId,
   repeatsFirstMessage,
   titleWithoutAhead,
+  sanitizeModelRetryError,
   toLf,
   toolEffects,
   toolEntryId,
@@ -449,6 +452,13 @@ export class SessionMapper {
           severity: 'warning',
           title: t('opencode.notice.retry', { attempt: attempt ?? 1 }),
           ...(error?.message ? { description: error.message } : {}),
+        })
+        const cleaned = error?.message ? sanitizeModelRetryError(error.message) : ''
+        out.effects.push({
+          kind: 'modelRetry',
+          attempt: attempt ?? 1,
+          ...(cleaned ? { error: cleaned } : {}),
+          observedAt: ctx.now,
         })
         break
       }
@@ -896,12 +906,19 @@ export class SessionMapper {
     }
   }
 
-  private costOf(previous: { amount: number; currency: string } | null) {
-    return this.cost === null ? previous : { amount: this.cost, currency: 'USD' }
+  private costOf(previous: SessionUsageCost | null): SessionUsageCost | null {
+    if (this.cost !== null) return { amount: this.cost, currency: 'USD' }
+    if (previous && isPlaceholderSessionCost(previous, 'opencode')) return null
+    return previous
   }
 
   private spent(ctx: MapperContext, out: MapperOutput, cost: number | undefined): void {
-    if (typeof cost !== 'number' || !Number.isFinite(cost) || cost === this.cost) return
+    // OpenCode always sends `cost: 0` when a provider/model is unpriced or runs on a subscription;
+    // only a positive amount is a confirmed reported cost, leaving zero null so Kettu can fall back
+    // to built-in price-list estimates or display unavailable rather than a misleading $0.00.
+    if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0 || cost === this.cost) {
+      return
+    }
     this.cost = cost
     const usage = ctx.thread.session.usage
     if (!usage) return

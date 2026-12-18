@@ -5,13 +5,19 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
-import type { AgentAccount, AgentStatus } from '@shared/agent-host'
+import type { AgentAccount, AgentStatus, PlanLimit, ProviderBalance } from '@shared/agent-host'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { AgentId, ConfigOption } from '@shared/thread'
 import { AgentOptionsStore, hasModelOption, type AgentOptionsFile } from './agent-options'
-import { AgentManager } from './agents'
+import { agentError, AgentManager } from './agents'
 import type { ExitInfo, SpawnedAgent } from './agent-process'
-import type { AgentConnection, AgentInit, ConnectionHooks, SessionOptions } from './connection'
+import {
+  AgentRequestError,
+  type AgentConnection,
+  type AgentInit,
+  type ConnectionHooks,
+  type SessionOptions,
+} from './connection'
 import type { Env } from './find-command'
 import { formatCommand } from './quote'
 import { TextRing } from './ring'
@@ -19,6 +25,7 @@ import { setLocale } from './i18n'
 import { ANTIGRAVITY } from './agents/antigravity'
 import { CLAUDE_CODE } from './agents/claude-code'
 import { CLINE } from './agents/cline'
+import { CODEBUDDY } from './agents/codebuddy'
 import { CODEX } from './agents/codex'
 import { CURSOR } from './agents/cursor'
 import { DEVIN } from './agents/devin'
@@ -29,10 +36,18 @@ import { OMP } from './agents/omp'
 import { OPENCODE } from './agents/opencode'
 import { PI } from './agents/pi'
 import { ZCODE } from './agents/zcode'
-import { buildCatalog, type AgentDefinition, type Detection } from './catalog'
+import {
+  buildCatalog,
+  detectAgent,
+  type AgentDefinition,
+  type DetectContext,
+  type Detection,
+} from './catalog'
+import { preferredProtocol } from './drivers'
+import { hostSettings, mergeSettings, withAgentBinary } from '../main/settings-schema'
 import { BUNDLED } from './harness-versions'
 import { Diagnostics } from './diagnostics'
-import type { CliVersion } from './installed-cli'
+import { CliVersions, type CliVersion } from './installed-cli'
 import { EnvironmentService } from './shell-env'
 import type { AgentsFile, JsonFile } from './storage'
 import { tempFolder } from './testing/temp'
@@ -85,8 +100,10 @@ function availableBinaryDetection(program: string, args: string[] = ['acp']): De
 async function createManager(options: {
   catalog: readonly AgentDefinition[]
   settings: () => HostSettings
-  detect: (def: AgentDefinition) => Promise<Detection>
+  detect: (def: AgentDefinition, ctx: DetectContext) => Promise<Detection>
   probeCli?: (program: string) => Promise<CliVersion>
+  isOfficialDisabled?: (agentId: AgentId) => boolean
+  hasUsableBoundProvider?: (agentId: AgentId) => boolean
 }) {
   const root = await tempFolder('kettu-agents-remembered-')
   const program = path.join(root, process.platform === 'win32' ? 'agent.cmd' : 'agent')
@@ -123,12 +140,16 @@ async function createManager(options: {
     settings: options.settings,
     reportsDir: path.join(root, 'reports'),
     adaptersDir: root,
-    detect: async (def) => options.detect(def),
+    detect: async (def, ctx) => options.detect(def, ctx),
     probeCli: options.probeCli ? async (prog) => options.probeCli!(prog) : undefined,
     remember: (file) => rememberedSnapshots.push(file),
     status: (status) => emitted.push(status),
     processes: () => {},
     authCommands: () => {},
+    ...(options.isOfficialDisabled ? { isOfficialDisabled: options.isOfficialDisabled } : {}),
+    ...(options.hasUsableBoundProvider
+      ? { hasUsableBoundProvider: options.hasUsableBoundProvider }
+      : {}),
   })
   return { agents, program, emitted, rememberedSnapshots }
 }
@@ -3779,6 +3800,2205 @@ describe('Pre-init Claude Code terminal authMethods fallback (#6100)', () => {
       agents.sessionActivityChanged('antigravity')
       await vi.waitFor(() => expect(hiddenSessionOpens).toBe(1))
       expect(optionsStore.get('antigravity')?.config[0]?.value).toBe('gemini-4-neon')
+    } finally {
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('Hosted CLI binaryPath switch without restarting running sessions (#6514)', () => {
+  it('switches Claude Code, Pi, and ZCode currentCli when binaryPath changes while the old executable stays on disk (#6514)', async () => {
+    const root = await tempFolder('kettu-binary-path-switch-')
+    const makeBin = async (name: string) => {
+      const file = path.join(root, name)
+      await writeFile(file, '#!/bin/sh\nexit 0\n', 'utf8')
+      await chmod(file, 0o755)
+      return file
+    }
+    const claudeA = await makeBin('claude-a')
+    const claudeB = await makeBin('claude-b')
+    const sdkV1 = await makeBin('sdk-v1.mjs')
+    const sdkV2 = await makeBin('sdk-v2.mjs')
+    const piA = await makeBin('pi-a')
+    const piB = await makeBin('pi-b')
+    const zcodeA = await makeBin('zcode-a')
+    const zcodeB = await makeBin('zcode-b')
+
+    let currentSettings = makeSettings({
+      agents: {
+        'claude-code': { enabled: true, binaryPath: claudeA },
+        pi: { enabled: true, binaryPath: piA },
+        zcode: { enabled: true, binaryPath: zcodeA },
+      },
+    })
+    let claudeSdkPath = sdkV1
+    let zcodeUseScriptRunner = false
+    const capturedCurrentCli = new Map<string, (started: string) => Promise<string>>()
+
+    const makeHostedDriver = (id: string) => ({
+      kind: 'hosted' as const,
+      connect: (ctx: { currentCli?: (started: string) => Promise<string> }) => {
+        if (ctx.currentCli) capturedCurrentCli.set(id, ctx.currentCli)
+        return {
+          closed: new Promise<void>(() => {}),
+          initialize: async (): Promise<AgentInit> => ({
+            name: id,
+            version: '1.0.0',
+            capabilities: {
+              loadSession: false,
+              listSessions: false,
+              resumeSession: false,
+              closeSession: false,
+              deleteSession: false,
+              forkSession: false,
+              forkAtMessage: false,
+              ownTitles: null,
+              logout: false,
+              steering: false,
+              mcpHttp: false,
+              mcpSse: false,
+              mcpStdio: false,
+              prompt: { image: false, audio: false, embeddedContext: false },
+            },
+            authMethods: [],
+            raw: null,
+          }),
+          close: () => {},
+          isClosed: false,
+        } as unknown as AgentConnection
+      },
+    })
+
+    const agents = new AgentManager({
+      catalog: [CLAUDE_CODE, PI, ZCODE],
+      platform: 'darwin',
+      nodeRuntime: { command: process.execPath, env: {} },
+      appVersion: '1.0.0',
+      env: new EnvironmentService({
+        platform: 'darwin',
+        nodeRuntime: { command: process.execPath, env: {} },
+        baseEnv: { HOME: root, PATH: '/usr/local/bin:/usr/bin' },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({
+          nodeVersion: '22.0.0',
+          npmPath: '/usr/bin/npm',
+          nodePath: process.execPath,
+        }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          throw new Error('hosted harnesses should not use process launcher')
+        },
+      },
+      drivers: {
+        'claude-sdk': makeHostedDriver('claude-code'),
+        'pi-rpc': makeHostedDriver('pi'),
+        'zcode-cli': makeHostedDriver('zcode'),
+      },
+      settings: () => currentSettings,
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      detect: async (def, ctx): Promise<Detection> => {
+        const chosen = ctx.binaryOverride
+        if (def.id === 'claude-code') {
+          const cliPath = chosen ?? claudeA
+          if (!(await ctx.isExecutable(cliPath))) {
+            return {
+              state: 'not-installed',
+              detail: `Cannot run ${cliPath}`,
+              reason: { kind: 'cannot-run', why: 'unusable' },
+            }
+          }
+          return {
+            state: 'available',
+            spec: {
+              command: claudeSdkPath,
+              args: [],
+              env: { CLAUDE_CODE_EXECUTABLE: cliPath },
+              shell: false,
+              display: { command: claudeSdkPath, args: [], env: {} },
+              cli: cliPath,
+            },
+            adapter: null,
+            cli: { path: cliPath, version: '2.1.300', variable: null, problem: null },
+          }
+        }
+        if (def.id === 'pi') {
+          const bin = chosen ?? piA
+          return {
+            state: 'available',
+            spec: {
+              command: bin,
+              args: ['--mode', 'rpc'],
+              env: {},
+              shell: false,
+              display: { command: bin, args: ['--mode', 'rpc'], env: {} },
+            },
+            adapter: null,
+            cli: { path: bin, version: '1.8.0', variable: null, problem: null },
+          }
+        }
+        if (def.id === 'zcode') {
+          if (zcodeUseScriptRunner) {
+            return {
+              state: 'available',
+              spec: {
+                command: process.execPath,
+                args: ['/opt/zcode/zcode.cjs'],
+                env: { ELECTRON_RUN_AS_NODE: '1' },
+                shell: false,
+                display: { command: process.execPath, args: ['/opt/zcode/zcode.cjs'], env: {} },
+              },
+              adapter: null,
+              cli: {
+                path: '/opt/zcode/zcode.cjs',
+                version: '1.0.0',
+                variable: null,
+                problem: null,
+              },
+            }
+          }
+          const bin = chosen ?? zcodeA
+          return {
+            state: 'available',
+            spec: {
+              command: bin,
+              args: [],
+              env: {},
+              shell: false,
+              display: { command: bin, args: [], env: {} },
+            },
+            adapter: null,
+            cli: { path: bin, version: '1.0.0', variable: null, problem: null },
+          }
+        }
+        throw new Error(`Unexpected harness ${def.id}`)
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    try {
+      await agents.detectAll()
+      await agents.ensureReady('claude-code')
+      await agents.ensureReady('pi')
+      await agents.ensureReady('zcode')
+
+      const claudeCurrent = capturedCurrentCli.get('claude-code')!
+      const piCurrent = capturedCurrentCli.get('pi')!
+      const zcodeCurrent = capturedCurrentCli.get('zcode')!
+      expect(await claudeCurrent(claudeA)).toBe(claudeA)
+      expect(await piCurrent(piA)).toBe(piA)
+      expect(await zcodeCurrent(zcodeA)).toBe(zcodeA)
+
+      // Switch binaryPath A -> B for all 3 harnesses while A remains executable on disk.
+      const prev1 = currentSettings
+      currentSettings = makeSettings({
+        agents: {
+          'claude-code': { enabled: true, binaryPath: claudeB },
+          pi: { enabled: true, binaryPath: piB },
+          zcode: { enabled: true, binaryPath: zcodeB },
+        },
+      })
+      await agents.settingsChanged(prev1, currentSettings)
+
+      expect(await claudeCurrent(claudeA)).toBe(claudeB)
+      expect(await piCurrent(piA)).toBe(piB)
+      expect(await zcodeCurrent(zcodeA)).toBe(zcodeB)
+
+      // Clearing binaryPath switches back to auto-detected A even while B remains executable.
+      const prev2 = currentSettings
+      currentSettings = makeSettings({
+        agents: {
+          'claude-code': { enabled: true },
+          pi: { enabled: true },
+          zcode: { enabled: true },
+        },
+      })
+      await agents.settingsChanged(prev2, currentSettings)
+      expect(await claudeCurrent(claudeB)).toBe(claudeA)
+      expect(await piCurrent(piB)).toBe(piA)
+      expect(await zcodeCurrent(zcodeB)).toBe(zcodeA)
+
+      // A background SDK update that leaves Claude's CLI path unchanged still allows starting A.
+      claudeSdkPath = sdkV2
+      const prev3 = currentSettings
+      currentSettings = makeSettings({
+        locale: 'en',
+        agents: {
+          'claude-code': { enabled: true },
+          pi: { enabled: true },
+          zcode: { enabled: true },
+        },
+      })
+      await agents.settingsChanged(prev3, currentSettings)
+      expect(await claudeCurrent(claudeA)).toBe(claudeA)
+
+      // Changing Claude's binaryPath to a non-existent path rejects instead of silently reusing A.
+      claudeSdkPath = sdkV1
+      const prev4 = currentSettings
+      const missingPath = path.join(root, 'missing-claude')
+      currentSettings = makeSettings({
+        locale: 'en',
+        agents: {
+          'claude-code': { enabled: true, binaryPath: missingPath },
+          pi: { enabled: true },
+          zcode: { enabled: true },
+        },
+      })
+      await agents.settingsChanged(prev4, currentSettings)
+      await expect(claudeCurrent(claudeA)).rejects.toThrow(/Cannot run/)
+
+      // Switching ZCode from standalone binary to script runner (args/env changed) asks for restart.
+      zcodeUseScriptRunner = true
+      const prev5 = currentSettings
+      currentSettings = makeSettings({
+        locale: 'en',
+        agents: {
+          'claude-code': { enabled: true },
+          pi: { enabled: true },
+          zcode: { enabled: true, binaryPath: '/opt/zcode/zcode.cjs' },
+        },
+      })
+      await agents.settingsChanged(prev5, currentSettings)
+      await expect(zcodeCurrent(zcodeA)).rejects.toThrow(/restart/i)
+    } finally {
+      await agents.stopAll()
+    }
+  })
+
+  it('re-detects and re-registers an uninstalled harness once a custom binary is chosen (#6538)', async () => {
+    const baseFile = mergeSettings(DEFAULT_SETTINGS, {
+      agents: { cline: { enabled: false, uninstalled: true, autoUpdate: false } },
+    })
+    let currentSettings = hostSettings(baseFile, 'en')
+    const seenOverrides: Array<string | null> = []
+
+    const { agents, program } = await createManager({
+      catalog: [CLINE],
+      settings: () => currentSettings,
+      detect: async (_def, ctx) => {
+        seenOverrides.push(ctx.binaryOverride ?? null)
+        return {
+          ...availableBinaryDetection(ctx.binaryOverride ?? program),
+          cli: {
+            path: ctx.binaryOverride ?? program,
+            version: '3.0.76',
+            variable: null,
+            problem: null,
+          },
+        }
+      },
+    })
+
+    try {
+      await agents.detectAll()
+      expect(seenOverrides).toEqual([])
+      expect(agents.status('cline')).toMatchObject({
+        state: 'not-installed',
+        uninstalled: true,
+        registered: false,
+      })
+
+      const prev = currentSettings
+      currentSettings = hostSettings(withAgentBinary(baseFile, 'cline', program), 'en')
+      await agents.settingsChanged(prev, currentSettings)
+
+      expect(seenOverrides).toEqual([program])
+      expect(agents.status('cline')).toMatchObject({
+        state: 'available',
+        uninstalled: false,
+        registered: true,
+      })
+    } finally {
+      await agents.stopAll()
+    }
+  })
+
+  it('discovers a global cline CLI on PATH while keeping cline-sdk preferred for Kettu installs (#6538)', async () => {
+    const dir = await tempFolder('kettu-cline-detect-')
+    const binDir = path.join(dir, 'bin')
+    const globalCline = path.join(binDir, 'cline')
+    await mkdir(binDir, { recursive: true })
+    await writeFile(globalCline, '#!/bin/sh\necho 3.0.76\n')
+    await chmod(globalCline, 0o755)
+
+    const detectedGlobal = await detectAgent(CLINE, {
+      platform: 'darwin',
+      env: { PATH: binDir },
+      nodeRuntime: { command: process.execPath, env: {} },
+      binaryOverride: null,
+      node: { nodePath: process.execPath, nodeVersion: '22.14.0', npmPath: '/usr/bin/npm' },
+      adaptersDir: path.join(dir, 'harnesses'),
+      versions: { wanted: '3.0.74' },
+      isExecutable: async (file) => file === globalCline,
+      isDesktopApp: async () => false,
+      probeCli: async () => ({ version: '3.0.76' }),
+    })
+
+    expect(detectedGlobal.state).toBe('available')
+    if (detectedGlobal.state === 'available') {
+      expect(detectedGlobal.spec?.command).toBe(globalCline)
+      expect(detectedGlobal.spec?.args).toEqual(['--acp'])
+      expect(detectedGlobal.cli?.version).toBe('3.0.76')
+    }
+
+    // Without a global cline on PATH, Kettu's managed package install still resolves normally and
+    // retains CLINE.preferred ('cline-sdk').
+    const managedDir = path.join(dir, 'harnesses', 'cline', '3.0.74')
+    const managedEntry = path.join(managedDir, 'node_modules', 'cline', 'bin', 'cline')
+
+    const detectedManaged = await detectAgent(CLINE, {
+      platform: 'darwin',
+      env: { PATH: '' },
+      nodeRuntime: { command: process.execPath, env: {} },
+      binaryOverride: null,
+      node: { nodePath: process.execPath, nodeVersion: '22.14.0', npmPath: '/usr/bin/npm' },
+      adaptersDir: path.join(dir, 'harnesses'),
+      versions: { wanted: '3.0.74' },
+      installed: async () => [
+        { version: '3.0.74', dir: managedDir, entry: managedEntry, installedAt: 1 },
+      ],
+      isExecutable: async () => false,
+      isDesktopApp: async () => false,
+      probeCli: async () => ({ error: 'not found' }),
+    })
+
+    expect(detectedManaged.state).toBe('available')
+    if (detectedManaged.state === 'available') {
+      expect(detectedManaged.adapter?.current?.version).toBe('3.0.74')
+      expect(detectedManaged.spec?.args).toContain(managedEntry)
+      expect(preferredProtocol(CLINE, detectedManaged.spec?.version ?? null, null, null)).toBe(
+        'cline-sdk',
+      )
+    }
+  })
+})
+
+describe('Claude Code custom launcher detection and update guard (#6311)', () => {
+  it('recognizes real runtime version for a custom launcher and never suggests <launcher> install or update', async () => {
+    if (process.platform === 'win32') return
+    const rawRoot = await tempFolder('kettu-claude-custom-launcher-')
+    const root = await realpath(rawRoot)
+    const home = path.join(root, 'home')
+    const binDir = path.join(home, '.local', 'bin')
+    const launcherPath = path.join(binDir, 'custom-launcher')
+    await mkdir(binDir, { recursive: true })
+    await writeFile(launcherPath, '#!/bin/sh\necho 1.9.0\n', 'utf8')
+    await chmod(launcherPath, 0o755)
+
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home)
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+    const nodeRuntime = { command: process.execPath, env: {} }
+    let realClaudeVersion = '2.1.348'
+    const ranUpdates: Array<{ program: string; args: readonly string[] }> = []
+
+    const cliVersions = new CliVersions({
+      platform,
+      isDesktopApp: async () => false,
+      run: async (options) => {
+        const output = new TextRing(4096)
+        if (options.args[0] === '--version') {
+          const stdout = '1.9.0\n'
+          output.push(stdout)
+          return { code: 0, signal: null, timedOut: false, aborted: false, output, stdout }
+        }
+        const stdout = `${JSON.stringify({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: 'kettu-version-probe',
+            response: { claude_code_version: realClaudeVersion },
+          },
+        })}\n`
+        output.push(stdout)
+        options.onStdout?.(stdout)
+        return { code: 0, signal: null, timedOut: false, aborted: false, output, stdout }
+      },
+    })
+
+    const agents = new AgentManager({
+      catalog: [CLAUDE_CODE],
+      platform,
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env: new EnvironmentService({
+        platform,
+        nodeRuntime,
+        baseEnv: { PATH: '', HOME: home },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({
+          nodeVersion: '22.19.0',
+          npmPath: '/usr/local/bin/npm',
+          nodePath: process.execPath,
+        }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          throw new Error('should not launch real agent')
+        },
+      },
+      settings: () =>
+        makeSettings({
+          agents: { 'claude-code': { enabled: true, binaryPath: launcherPath } },
+        }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      cliVersions,
+      isDesktopApp: async () => false,
+      fetchLatest: async () => ({ adapterVersion: '0.3.314', cliVersion: null }),
+      fetchProgramLatest: async () => '2.1.349',
+      runProgram: async (run) => {
+        ranUpdates.push({ program: run.program, args: run.args })
+        return {
+          code: 0,
+          signal: null,
+          output: new TextRing(4096),
+          stdout: '',
+          timedOut: false,
+          aborted: false,
+        }
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    try {
+      await agents.list()
+      const readyStatus = agents.status('claude-code')
+      expect(readyStatus.state).toBe('available')
+      expect(readyStatus.cli?.installed).toEqual({
+        path: launcherPath,
+        version: '2.1.348',
+        variable: null,
+        problem: null,
+      })
+      expect(readyStatus.cli?.method).toBeNull()
+      expect(readyStatus.cli?.update).toBeNull()
+
+      // Even when a newer remote Claude Code version is found, never suggest `<launcher> install`.
+      await agents.checkUpdates()
+      const afterCheck = agents.status('claude-code')
+      expect(afterCheck.cli?.update).toBeNull()
+      await expect(agents.updateCli('claude-code')).rejects.toThrow()
+      expect(ranUpdates).toEqual([])
+
+      // When the underlying Claude Code behind the launcher is actually outdated (< 2.1.50),
+      // block it as too-old using the real runtime version and still never offer `<launcher> install`.
+      realClaudeVersion = '2.1.40'
+      await agents.check('claude-code')
+      const outdatedStatus = agents.status('claude-code')
+      expect(outdatedStatus.state).toBe('not-installed')
+      expect(outdatedStatus.reason).toEqual({
+        kind: 'too-old',
+        minimum: '2.1.50',
+        installed: '2.1.40',
+      })
+      expect(outdatedStatus.cli?.installed).toEqual({
+        path: launcherPath,
+        version: '2.1.40',
+        variable: null,
+        problem: { kind: 'too-old', minimum: '2.1.50' },
+      })
+      expect(outdatedStatus.cli?.update).toBeNull()
+      await expect(agents.updateCli('claude-code')).rejects.toThrow()
+      expect(ranUpdates).toEqual([])
+    } finally {
+      homedirSpy.mockRestore()
+      await agents.stopAll()
+    }
+  })
+
+  it('keeps too-old blocking and self-update command for an official Claude Code binary at a custom path', async () => {
+    if (process.platform === 'win32') return
+    const rawRoot = await tempFolder('kettu-claude-official-custom-')
+    const root = await realpath(rawRoot)
+    const home = path.join(root, 'home')
+    const customBin = path.join(root, 'opt', 'claude')
+    await mkdir(path.dirname(customBin), { recursive: true })
+    await mkdir(home, { recursive: true })
+    await writeFile(customBin, '#!/bin/sh\necho "2.1.40 (Claude Code)"\n', 'utf8')
+    await chmod(customBin, 0o755)
+
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home)
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+    const nodeRuntime = { command: process.execPath, env: {} }
+
+    const cliVersions = new CliVersions({
+      platform,
+      isDesktopApp: async () => false,
+      run: async () => {
+        const stdout = '2.1.40 (Claude Code)\n'
+        const output = new TextRing(4096)
+        output.push(stdout)
+        return { code: 0, signal: null, timedOut: false, aborted: false, output, stdout }
+      },
+    })
+
+    const agents = new AgentManager({
+      catalog: [CLAUDE_CODE],
+      platform,
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env: new EnvironmentService({
+        platform,
+        nodeRuntime,
+        baseEnv: { PATH: '', HOME: home },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({
+          nodeVersion: '22.19.0',
+          npmPath: '/usr/local/bin/npm',
+          nodePath: process.execPath,
+        }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          throw new Error('should not launch real agent')
+        },
+      },
+      settings: () =>
+        makeSettings({
+          agents: { 'claude-code': { enabled: true, binaryPath: customBin } },
+        }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      cliVersions,
+      isDesktopApp: async () => false,
+      fetchLatest: async () => ({ adapterVersion: '0.3.314', cliVersion: null }),
+      fetchProgramLatest: async () => '2.1.349',
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    try {
+      await agents.list()
+      const status = agents.status('claude-code')
+      expect(status.state).toBe('not-installed')
+      expect(status.reason).toEqual({
+        kind: 'too-old',
+        minimum: '2.1.50',
+        installed: '2.1.40',
+      })
+      await vi.waitFor(() => {
+        expect(agents.status('claude-code').cli?.update).toEqual({
+          version: '2.1.50',
+          command: `${customBin} update`,
+        })
+      })
+    } finally {
+      homedirSpy.mockRestore()
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('Windows Codex npm update lifecycle & WindowsApps app-managed detection (#6413)', () => {
+  function makeWinCodexEnv(home: string, npmPath: string | null) {
+    const nodeRuntime = { command: 'C:\\Program Files\\nodejs\\node.exe', env: {} }
+    return {
+      nodeRuntime,
+      env: new EnvironmentService({
+        platform: 'win32',
+        nodeRuntime,
+        baseEnv: { PATH: '', USERPROFILE: home },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({
+          nodeVersion: '22.19.0',
+          npmPath,
+          nodePath: nodeRuntime.command,
+        }),
+      }),
+    }
+  }
+
+  function makeFakeCodexDriver() {
+    return {
+      'codex-app-server': {
+        kind: 'process' as const,
+        connect: () =>
+          ({
+            initialize: async (): Promise<AgentInit> => ({
+              name: 'codex',
+              version: '0.177.0',
+              authMethods: [],
+              raw: {},
+              capabilities: {
+                loadSession: true,
+                listSessions: true,
+                resumeSession: true,
+                closeSession: false,
+                deleteSession: false,
+                forkSession: false,
+                forkAtMessage: false,
+                ownTitles: null,
+                logout: false,
+                steering: false,
+                mcpHttp: false,
+                mcpSse: false,
+                mcpStdio: false,
+                prompt: { image: false, audio: false, embeddedContext: false },
+              },
+            }),
+            close: () => {},
+          }) as unknown as AgentConnection,
+      },
+    }
+  }
+
+  it('marks WindowsApps MSIX Codex as externally managed and never runs codex.exe update', async () => {
+    const root = await tempFolder('kettu-win-codex-msix-')
+    const winAppsCodex =
+      'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe'
+    const home = 'C:\\Users\\alice'
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home)
+    const { nodeRuntime, env } = makeWinCodexEnv(home, 'C:\\Program Files\\nodejs\\npm.cmd')
+    const ranPrograms: Array<{ program: string; args: readonly string[] }> = []
+
+    const agents = new AgentManager({
+      catalog: [CODEX],
+      platform: 'win32',
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          throw new Error('should not launch real agent')
+        },
+      },
+      settings: () =>
+        makeSettings({
+          agents: { codex: { enabled: true, binaryPath: winAppsCodex } },
+        }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      detect: async () => ({
+        ...availableBinaryDetection(winAppsCodex, ['app-server']),
+        cli: { path: winAppsCodex, version: '0.178.0', variable: null, problem: null },
+      }),
+      fetchLatest: async () => ({ adapterVersion: '0.179.0', cliVersion: null }),
+      fetchProgramLatest: async () => '0.179.0',
+      runProgram: async (run) => {
+        ranPrograms.push({ program: run.program, args: run.args })
+        return {
+          code: 0,
+          signal: null,
+          output: new TextRing(1024),
+          stdout: '',
+          timedOut: false,
+          aborted: false,
+        }
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    try {
+      await agents.list()
+      agents.restoreUpdates({
+        version: 1,
+        agents: {
+          codex: {
+            latest: null,
+            cli: '0.179.0',
+            checkedAt: Date.now(),
+            attemptedAt: Date.now(),
+          },
+        },
+      })
+      await agents.checkUpdates()
+
+      const status = agents.status('codex')
+      expect(status.cli?.method).toBeNull()
+      expect(status.cli?.checkable).toBe(false)
+      expect(status.cli?.update).toBeNull()
+      expect(status.cli?.newerVersion).toBeNull()
+      await expect(agents.updateCli('codex')).rejects.toThrow()
+      expect(ranPrograms).toEqual([])
+    } finally {
+      homedirSpy.mockRestore()
+      await agents.stopAll()
+    }
+  })
+
+  it('stops an idle running Windows Codex process before npm update and classifies hoisted npm installs', async () => {
+    const root = await tempFolder('kettu-win-codex-npm-stop-')
+    const home = 'C:\\Users\\alice'
+    const npmPrefix = 'C:\\Users\\alice\\AppData\\Roaming\\npm'
+    const npmPath = 'C:\\Program Files\\nodejs\\npm.cmd'
+    const hoistedCodexExe = `${npmPrefix}\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe`
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home)
+    const { nodeRuntime, env } = makeWinCodexEnv(home, npmPath)
+    const events: string[] = []
+    let currentVersion = '0.177.0'
+    let liveCount = 1
+    let processStopped = false
+
+    const agents = new AgentManager({
+      catalog: [CODEX],
+      platform: 'win32',
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          let resolveExit!: (info: ExitInfo) => void
+          const exited = new Promise<ExitInfo>((resolve) => {
+            resolveExit = resolve
+          })
+          return {
+            pid: 4242,
+            startedAt: Date.now(),
+            exited,
+            get hasExited() {
+              return processStopped
+            },
+            stop: async () => {
+              processStopped = true
+              events.push('stop-codex')
+              const info: ExitInfo = { code: 0, signal: null }
+              resolveExit(info)
+              return info
+            },
+            kill: async () => {
+              processStopped = true
+              resolveExit({ code: 0, signal: 'SIGKILL' })
+            },
+            transport: {
+              kind: 'stdio',
+              stdin: new PassThrough(),
+              stdout: new PassThrough(),
+            },
+            child: {} as SpawnedAgent['child'],
+          }
+        },
+      },
+      drivers: makeFakeCodexDriver(),
+      settings: () => makeSettings({ agents: { codex: { enabled: true } } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      detect: async () => ({
+        ...availableBinaryDetection(hoistedCodexExe, ['app-server']),
+        cli: { path: hoistedCodexExe, version: currentVersion, variable: null, problem: null },
+      }),
+      fetchLatest: async () => ({ adapterVersion: '0.178.0', cliVersion: null }),
+      runProgram: async (run) => {
+        events.push(`run:${run.program}:${run.args.join(' ')}`)
+        expect(processStopped).toBe(true)
+        currentVersion = '0.178.0'
+        return {
+          code: 0,
+          signal: null,
+          output: new TextRing(1024),
+          stdout: 'updated\n',
+          timedOut: false,
+          aborted: false,
+        }
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+    agents.hooks = {
+      liveSessions: () => liveCount,
+      busySessions: () => 0,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: async () => {
+        events.push('release-idle-sessions')
+        liveCount = 0
+      },
+      optionsKnown: () => false,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    try {
+      await agents.list()
+      expect(agents.status('codex').cli?.method).toBe('npm')
+      await agents.checkUpdates()
+      await vi.waitFor(() => {
+        expect(agents.status('codex').cli?.update).toEqual({
+          version: '0.178.0',
+          command: `npm install -g --prefix ${npmPrefix} '@openai/codex@latest'`,
+        })
+      })
+
+      await agents.ensureReady('codex')
+      expect(processStopped).toBe(false)
+
+      await agents.updateCli('codex')
+      expect(events[0]).toBe('release-idle-sessions')
+      expect(events[1]).toBe('stop-codex')
+      expect(events[2]).toContain(npmPath)
+      expect(events[2]).toContain('@openai/codex@latest')
+      expect(agents.status('codex').cli?.update).toBeNull()
+    } finally {
+      homedirSpy.mockRestore()
+      await agents.stopAll()
+    }
+  })
+
+  it('refuses Windows CLI update while an active busy session holds codex.exe and fails loudly if npm breaks the binary', async () => {
+    const root = await tempFolder('kettu-win-codex-busy-')
+    const home = 'C:\\Users\\alice'
+    const npmPrefix = 'C:\\Users\\alice\\AppData\\Roaming\\npm'
+    const npmPath = 'C:\\Program Files\\nodejs\\npm.cmd'
+    const codexCmd = `${npmPrefix}\\codex.cmd`
+    const codexExe = `${npmPrefix}\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe`
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(home)
+    const { nodeRuntime, env } = makeWinCodexEnv(home, npmPath)
+    let busyCount = 1
+    let processStopped = false
+    let brokenAfterUpdate = false
+    let runCalls = 0
+
+    const agents = new AgentManager({
+      catalog: [CODEX],
+      platform: 'win32',
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          let resolveExit!: (info: ExitInfo) => void
+          const exited = new Promise<ExitInfo>((resolve) => {
+            resolveExit = resolve
+          })
+          return {
+            pid: 4243,
+            startedAt: Date.now(),
+            exited,
+            get hasExited() {
+              return processStopped
+            },
+            stop: async () => {
+              processStopped = true
+              const info: ExitInfo = { code: 0, signal: null }
+              resolveExit(info)
+              return info
+            },
+            kill: async () => {
+              processStopped = true
+              resolveExit({ code: 0, signal: 'SIGKILL' })
+            },
+            transport: {
+              kind: 'stdio',
+              stdin: new PassThrough(),
+              stdout: new PassThrough(),
+            },
+            child: {} as SpawnedAgent['child'],
+          }
+        },
+      },
+      drivers: makeFakeCodexDriver(),
+      settings: () => makeSettings({ agents: { codex: { enabled: true } } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      detect: async () =>
+        brokenAfterUpdate
+          ? {
+              state: 'not-installed',
+              detail: `Codex found ${codexCmd}, a Windows script shim`,
+              reason: { kind: 'cannot-run', why: 'windows-shim' },
+              cli: {
+                path: codexCmd,
+                version: null,
+                variable: null,
+                problem: { kind: 'unsupported', reason: 'windows-shim' },
+              },
+            }
+          : {
+              ...availableBinaryDetection(codexExe, ['app-server']),
+              cli: { path: codexExe, version: '0.177.0', variable: null, problem: null },
+            },
+      fetchLatest: async () => ({ adapterVersion: '0.178.0', cliVersion: null }),
+      runProgram: async () => {
+        runCalls += 1
+        // Simulate npm exiting 0 after silently failing to restore optional @openai/codex-win32-x64.
+        brokenAfterUpdate = true
+        return {
+          code: 0,
+          signal: null,
+          output: new TextRing(1024),
+          stdout: '',
+          timedOut: false,
+          aborted: false,
+        }
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+    agents.hooks = {
+      liveSessions: () => busyCount,
+      busySessions: () => busyCount,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: async () => {},
+      optionsKnown: () => false,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    try {
+      await agents.list()
+      await agents.checkUpdates()
+      await vi.waitFor(() => {
+        expect(agents.status('codex').cli?.update?.version).toBe('0.178.0')
+      })
+      await agents.ensureReady('codex')
+
+      // Busy session holds codex.exe -> update is refused before touching disk.
+      await expect(agents.updateCli('codex')).rejects.toThrow()
+      expect(runCalls).toBe(0)
+      expect(processStopped).toBe(false)
+
+      // Once idle, update stops codex.exe first; if npm still leaves a broken shim behind,
+      // updateCli fails loudly instead of silently reporting success.
+      busyCount = 0
+      await expect(agents.updateCli('codex')).rejects.toThrow(/Windows script shim/)
+      expect(processStopped).toBe(true)
+      expect(runCalls).toBe(1)
+      expect(agents.status('codex').task?.state).toBe('failed')
+    } finally {
+      homedirSpy.mockRestore()
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('CodeBuddy model probing and caching (#6241)', () => {
+  it('wires --no-session-persistence through the session router for global and installed CodeBuddy (#6241)', async () => {
+    const dir = await tempFolder('kettu-codebuddy-detect-')
+    const binDir = path.join(dir, 'homebrew', 'bin')
+    await mkdir(binDir, { recursive: true })
+    const binaryFile = path.join(binDir, 'codebuddy')
+    await writeFile(binaryFile, '#!/bin/sh\necho 2.191.1\n', 'utf8')
+    await chmod(binaryFile, 0o755)
+
+    const routerPath = '/kettu/session-router.js'
+    const platform = process.platform === 'win32' ? 'win32' : process.platform
+    const baseCtx: DetectContext = {
+      platform,
+      env: { PATH: binDir },
+      nodeRuntime: { command: process.execPath, env: {} },
+      binaryOverride: null,
+      node: { nodeVersion: '22.19.0', npmPath: '/usr/local/bin/npm', nodePath: process.execPath },
+      adaptersDir: dir,
+      versions: { wanted: '2.189.0', minimum: '2.189.0' },
+      sessionRouterPath: routerPath,
+      isExecutable: async (file) => file === binaryFile,
+      isDesktopApp: async () => false,
+      probeCli: async () => ({ version: '2.191.1' }),
+    }
+
+    const globalDetected = await detectAgent(CODEBUDDY, baseCtx)
+    expect(globalDetected.state).toBe('available')
+    if (globalDetected.state === 'available') {
+      expect(globalDetected.cli?.version).toBe('2.191.1')
+      expect(globalDetected.spec?.args).toEqual([
+        routerPath,
+        '--session-flag=--no-session-persistence',
+        binaryFile,
+        '--acp',
+      ])
+    }
+
+    const installedDetected = await detectAgent(CODEBUDDY, {
+      ...baseCtx,
+      env: { PATH: '' },
+      installed: async () => [
+        {
+          version: '2.191.1',
+          dir: path.join(dir, 'pkg'),
+          entry: path.join(dir, 'pkg', 'cli.js'),
+          installedAt: 1,
+        },
+      ],
+    })
+    expect(installedDetected.state).toBe('available')
+    if (installedDetected.state === 'available') {
+      expect(installedDetected.spec?.args).toEqual([
+        routerPath,
+        '--session-flag=--no-session-persistence',
+        process.execPath,
+        path.join(dir, 'pkg', 'cli.js'),
+        '--acp',
+      ])
+    }
+  })
+
+  it('probes, caches, and refreshes CodeBuddy v2.191.1 ACP models on first read, sign-in, and binary upgrade (#6241)', async () => {
+    const dir = await tempFolder('kettu-codebuddy-probe-')
+    const binDir = path.join(dir, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const binaryFile = path.join(binDir, 'codebuddy')
+    await writeFile(binaryFile, '#!/bin/sh\necho 2.191.1\n', 'utf8')
+    await chmod(binaryFile, 0o755)
+
+    let currentVersion = '2.191.1'
+    let serverChoices = [
+      { value: 'default-model', name: 'Auto' },
+      { value: 'fast-model', name: 'Fast' },
+    ]
+    let currentUser: Record<string, unknown> | null = {
+      userId: 'u-1',
+      userName: 'dev@example.com',
+      userNickname: 'Dev',
+    }
+    let hiddenProbes = 0
+    let removedHidden = 0
+    let savedOptions: AgentOptionsFile = { version: 1, agents: {} }
+    const optionsFile = {
+      file: path.join(dir, 'agent-options.json'),
+      load: async () => savedOptions,
+      save: (next: AgentOptionsFile) => {
+        savedOptions = next
+      },
+      flush: async () => {},
+    } as unknown as JsonFile<AgentOptionsFile>
+    const optionsStore = new AgentOptionsStore({
+      file: optionsFile,
+      changed: () => {},
+    })
+    await optionsStore.load()
+
+    const platform = process.platform === 'win32' ? 'win32' : process.platform
+    const env = new EnvironmentService({
+      platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      baseEnv: { PATH: binDir, HOME: dir },
+      resolve: async ({ baseEnv }) => ({
+        env: baseEnv,
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({
+        nodeVersion: '22.19.0',
+        npmPath: '/usr/local/bin/npm',
+        nodePath: process.execPath,
+      }),
+    })
+
+    const agents = new AgentManager({
+      catalog: [CODEBUDDY],
+      platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      appVersion: '0.1.80',
+      env,
+      diagnostics: new Diagnostics(),
+      sessionRouterPath: '/kettu/session-router.js',
+      launcher: {
+        launch: () => {
+          const exited = new Promise<ExitInfo>(() => {})
+          return {
+            pid: 4242,
+            startedAt: Date.now(),
+            transport: {
+              stream: new PassThrough() as unknown as never,
+              close: () => {},
+            },
+            exited,
+            hasExited: false,
+            stop: async () => ({ code: 0, signal: null }),
+            kill: async () => {},
+          } as unknown as SpawnedAgent
+        },
+      },
+      drivers: {
+        acp: {
+          kind: 'process',
+          connect: () =>
+            ({
+              closed: new Promise<void>(() => {}),
+              isClosed: false,
+              unpromptedSessions: true,
+              initialize: async (): Promise<AgentInit> => ({
+                protocolVersion: 1,
+                name: null,
+                version: null,
+                capabilities: {
+                  loadSession: true,
+                  listSessions: false,
+                  listAllSessions: false,
+                  resumeSession: false,
+                  closeSession: true,
+                  deleteSession: false,
+                  forkSession: false,
+                  forkAtMessage: false,
+                  ownTitles: null,
+                  logout: false,
+                  authStatus: false,
+                  steering: false,
+                  additionalDirectories: false,
+                  mcpHttp: true,
+                  mcpSse: true,
+                  mcpStdio: true,
+                  prompt: { image: true, audio: false, embeddedContext: true },
+                },
+                authMethods: [
+                  {
+                    id: 'external',
+                    name: 'Login with Google/Github',
+                    type: 'agent',
+                    args: [],
+                    env: {},
+                  },
+                ],
+                raw: {},
+              }),
+              authenticate: async () => {
+                currentUser = {
+                  userId: 'u-2',
+                  userName: 'pro@example.com',
+                  userNickname: 'Pro',
+                }
+              },
+              logout: async () => {},
+              close: () => {},
+              request: async <T>(method: string): Promise<T> => {
+                if (method === '_codebuddy.ai/getUserInfo') {
+                  return (currentUser ? { userInfo: currentUser } : {}) as T
+                }
+                throw new Error(`unexpected ${method}`)
+              },
+              newSession: async (_cwd: string, opts?: SessionOptions) => {
+                if (opts?.hidden === 'options') hiddenProbes++
+                return {
+                  sessionId: `cb-hidden-${hiddenProbes}`,
+                  config: [
+                    {
+                      id: 'mode',
+                      name: 'Permission Mode',
+                      category: 'mode' as const,
+                      type: 'select' as const,
+                      value: 'default',
+                      choices: [{ value: 'default', name: 'Always Ask' }],
+                    },
+                    {
+                      id: 'model',
+                      name: 'Model',
+                      category: 'model' as const,
+                      type: 'select' as const,
+                      value: serverChoices[0]!.value,
+                      choices: [...serverChoices],
+                    },
+                  ],
+                }
+              },
+              closeSession: async () => {},
+              removeHidden: async () => {
+                removedHidden++
+              },
+            }) as unknown as AgentConnection,
+        },
+      },
+      settings: () => makeSettings({ agents: { codebuddy: { enabled: true } } }),
+      reportsDir: path.join(dir, 'reports'),
+      adaptersDir: dir,
+      isDesktopApp: async () => false,
+      probeCli: async () => ({ version: currentVersion }),
+      timings: { idleMs: 60_000, optionsStaleMs: 6 * 60 * 60_000 },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => 0,
+      activeSessions: () => 0,
+      busySessions: () => 0,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: () => {},
+      optionsKnown: (id) => optionsStore.known(id),
+      optionsMeta: (id) => {
+        const entry = optionsStore.get(id)
+        if (!entry) return null
+        return {
+          observedAt: entry.observedAt,
+          configFingerprint: optionsStore.configFingerprint(id),
+          hasModelOption: hasModelOption(entry.config),
+          config: entry.config,
+        }
+      },
+      optionsFingerprintSeen: (id, fp) => optionsStore.setConfigFingerprint(id, fp),
+      optionsSeen: (id, config) => {
+        optionsStore.started(id, config)
+      },
+      configChanged: () => {},
+    }
+
+    try {
+      // 1. Freshly installed/signed-in CodeBuddy probes & caches models on readFirstOptions.
+      await agents.readFirstOptions('codebuddy')
+      expect(agents.status('codebuddy').state).toBe('ready')
+      expect(agents.status('codebuddy').signIn).toBe('signed-in')
+      expect(hiddenProbes).toBe(1)
+      expect(removedHidden).toBe(1)
+      expect(
+        optionsStore
+          .get('codebuddy')
+          ?.config.find((o) => o.category === 'model')
+          ?.choices?.map((c) => c.value),
+      ).toEqual(['default-model', 'fast-model'])
+      expect(optionsStore.configFingerprint('codebuddy')).toContain('runtime:2.191.1|bin:')
+      expect(await agents.hasStaleConfigOptions('codebuddy')).toBe(false)
+
+      // 2. Upgrading the global CodeBuddy binary invalidates the cache and refreshes models.
+      currentVersion = '2.191.2'
+      serverChoices = [...serverChoices, { value: 'kimi-k2.8-preview', name: 'Kimi-K2.8-Preview' }]
+      await writeFile(binaryFile, '#!/bin/sh\necho 2.191.2\n# upgraded\n', 'utf8')
+      await agents.check('codebuddy')
+      expect(await agents.hasStaleConfigOptions('codebuddy')).toBe(true)
+      await agents.readOptions('codebuddy')
+      expect(hiddenProbes).toBe(2)
+      expect(removedHidden).toBe(2)
+      expect(
+        optionsStore
+          .get('codebuddy')
+          ?.config.find((o) => o.category === 'model')
+          ?.choices?.map((c) => c.value),
+      ).toContain('kimi-k2.8-preview')
+      expect(await agents.hasStaleConfigOptions('codebuddy')).toBe(false)
+
+      // 3. Completing authenticate() schedules a fresh model probe automatically.
+      serverChoices = [...serverChoices, { value: 'deep-model', name: 'Deep' }]
+      agents.authRequired('codebuddy')
+      await agents.authenticate('codebuddy', 'external', {
+        device: false,
+        openLink: () => {},
+      })
+      await vi.waitFor(() => {
+        expect(hiddenProbes).toBe(3)
+        expect(
+          optionsStore
+            .get('codebuddy')
+            ?.config.find((o) => o.category === 'model')
+            ?.choices?.map((c) => c.value),
+        ).toContain('deep-model')
+      })
+
+      // 4. Terminal sign-in refreshAccount(..., { afterSignIn: true }) also probes updated models.
+      serverChoices = [...serverChoices, { value: 'primary-model', name: 'Primary' }]
+      await agents.refreshAccount('codebuddy', { force: true, afterSignIn: true })
+      await vi.waitFor(() => {
+        expect(hiddenProbes).toBe(4)
+        expect(
+          optionsStore
+            .get('codebuddy')
+            ?.config.find((o) => o.category === 'model')
+            ?.choices?.map((c) => c.value),
+        ).toContain('primary-model')
+      })
+    } finally {
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('agentError quota/rate-limit downgrade (#6675)', () => {
+  it('downgrades auth_required errors carrying HTTP 403 quota_exceeded or rate_limit JSON to agent_error', () => {
+    const quota = agentError(
+      new AgentRequestError(
+        'auth_required',
+        'API Error: 403 https://gateway.example: {"error":{"code":"group_daily_quota_exceeded","type":"quota_exceeded"}} (HTTP 403)',
+      ),
+    )
+    expect(quota.code).toBe('agent_error')
+
+    const rateLimitData = agentError(
+      new AgentRequestError('auth_required', 'HTTP 403 Forbidden', undefined, {
+        error: { type: 'rate_limit_error', code: 'rate_limit_exceeded' },
+      }),
+    )
+    expect(rateLimitData.code).toBe('agent_error')
+
+    const genuineAuth = agentError(
+      new AgentRequestError('auth_required', 'Failed to authenticate. API Error: 401'),
+    )
+    expect(genuineAuth.code).toBe('auth_required')
+  })
+})
+
+describe('Devin cold-start model discovery (#6684)', () => {
+  it('probes and caches cold-start Devin models on Windows .cmd shims and handles signed-out or unsupported CLIs (#6684)', async () => {
+    const dir = await tempFolder('kettu-devin-cold-start-')
+    const npmDir = path.join(dir, 'AppData', 'Roaming', 'npm')
+    await mkdir(npmDir, { recursive: true })
+    const devinCmd = path.join(npmDir, 'devin.cmd')
+    await writeFile(
+      devinCmd,
+      '@echo off\r\nnode "%~dp0\\node_modules\\devin\\bin\\devin.js" %*\r\n',
+      'utf8',
+    )
+
+    let currentVersion = '3000.17.21'
+    let serverChoices = [
+      { value: 'swe-2-1-max', name: 'SWE-2.1 Max' },
+      { value: 'gpt-6-3-astra-medium', name: 'GPT-6.3 Astra' },
+    ]
+    let unprompted = true
+    let launches = 0
+    let hiddenProbes = 0
+    let removedHidden = 0
+    let releaseFirstProbe: (() => void) | null = null
+
+    const createHarness = async (options?: {
+      blockFirstProbe?: boolean
+      initialChoices?: Array<{ value: string; name: string }>
+      unprompted?: boolean
+      cliVersion?: string | null
+    }) => {
+      serverChoices = options?.initialChoices ?? [
+        { value: 'swe-2-1-max', name: 'SWE-2.1 Max' },
+        { value: 'gpt-6-3-astra-medium', name: 'GPT-6.3 Astra' },
+      ]
+      unprompted = options?.unprompted ?? true
+      launches = 0
+      hiddenProbes = 0
+      removedHidden = 0
+      releaseFirstProbe = null
+
+      let savedOptions: AgentOptionsFile = { version: 1, agents: {} }
+      const optionsFile = {
+        file: path.join(dir, `agent-options-${Math.random().toString(36).slice(2)}.json`),
+        load: async () => savedOptions,
+        save: (next: AgentOptionsFile) => {
+          savedOptions = structuredClone(next)
+        },
+        flush: async () => {},
+      } as unknown as JsonFile<AgentOptionsFile>
+      const optionsStore = new AgentOptionsStore({
+        file: optionsFile,
+        changed: () => {},
+      })
+      await optionsStore.load()
+
+      const env = new EnvironmentService({
+        platform: 'win32',
+        nodeRuntime: { command: process.execPath, env: {} },
+        baseEnv: { PATH: npmDir, APPDATA: path.join(dir, 'AppData', 'Roaming'), USERPROFILE: dir },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({ nodeVersion: null, npmPath: null, nodePath: null }),
+      })
+
+      const agents = new AgentManager({
+        catalog: [DEVIN],
+        platform: 'win32',
+        nodeRuntime: { command: process.execPath, env: {} },
+        appVersion: '0.1.82',
+        env,
+        diagnostics: new Diagnostics(),
+        detect: async () => ({
+          state: 'available',
+          spec: {
+            command: devinCmd,
+            args: ['acp'],
+            env: {},
+            shell: true,
+            display: { command: devinCmd, args: ['acp'], env: {} },
+          },
+          adapter: null,
+          ...(options?.cliVersion !== null
+            ? {
+                cli: {
+                  path: devinCmd,
+                  version: options?.cliVersion ?? currentVersion,
+                  variable: null,
+                  problem: null,
+                },
+              }
+            : {}),
+        }),
+        launcher: {
+          launch: (): SpawnedAgent => {
+            launches++
+            let resolveExited!: (info: ExitInfo) => void
+            let exitedFlag = false
+            const exited = new Promise<ExitInfo>((resolve) => {
+              resolveExited = resolve
+            })
+            const finish = (): void => {
+              if (exitedFlag) return
+              exitedFlag = true
+              resolveExited({ code: 0, signal: null })
+            }
+            return {
+              transport: {
+                kind: 'stdio',
+                stdin: new PassThrough(),
+                stdout: new PassThrough(),
+              },
+              child: {} as SpawnedAgent['child'],
+              pid: 9400 + launches,
+              startedAt: Date.now(),
+              exited,
+              get hasExited() {
+                return exitedFlag
+              },
+              stop: async () => {
+                finish()
+                return exited
+              },
+              kill: async () => finish(),
+            }
+          },
+        },
+        drivers: {
+          acp: {
+            kind: 'process',
+            connect: () =>
+              ({
+                unpromptedSessions: unprompted,
+                hiddenSessions: false,
+                initialize: async (): Promise<AgentInit> => ({
+                  protocolVersion: 1,
+                  name: 'Devin Agent',
+                  version: currentVersion,
+                  capabilities: {
+                    loadSession: true,
+                    listSessions: true,
+                    listAllSessions: true,
+                    resumeSession: false,
+                    closeSession: true,
+                    deleteSession: unprompted,
+                    forkSession: false,
+                    forkAtMessage: false,
+                    ownTitles: null,
+                    logout: false,
+                    authStatus: false,
+                    steering: false,
+                    additionalDirectories: true,
+                    mcpHttp: true,
+                    mcpSse: true,
+                    mcpStdio: true,
+                    prompt: { image: true, audio: false, embeddedContext: true },
+                  },
+                  authMethods: [
+                    {
+                      id: 'devin-browser',
+                      name: 'Log in with browser',
+                      type: 'agent',
+                      args: [],
+                      env: {},
+                    },
+                  ],
+                  raw: {},
+                }),
+                authenticate: async () => {
+                  serverChoices = [
+                    { value: 'swe-2-1-max', name: 'SWE-2.1 Max' },
+                    { value: 'gpt-6-3-astra-medium', name: 'GPT-6.3 Astra' },
+                  ]
+                },
+                newSession: async (_cwd: string, opts?: SessionOptions) => {
+                  if (opts?.hidden === 'options') hiddenProbes++
+                  if (options?.blockFirstProbe && hiddenProbes === 1) {
+                    await new Promise<void>((resolve) => {
+                      releaseFirstProbe = resolve
+                    })
+                  }
+                  return {
+                    sessionId: `devin-cold-${hiddenProbes}`,
+                    config: [
+                      {
+                        id: 'mode',
+                        name: 'Session Mode',
+                        category: 'mode' as const,
+                        type: 'select' as const,
+                        value: 'accept-edits',
+                        choices: [{ value: 'accept-edits', name: 'Code' }],
+                      },
+                      {
+                        id: 'model',
+                        name: 'Model',
+                        category: 'model' as const,
+                        type: 'select' as const,
+                        value: serverChoices[0]?.value ?? '',
+                        choices: [...serverChoices],
+                      },
+                    ],
+                  }
+                },
+                loadSession: async () => ({ config: [] }),
+                listSessions: async () => ({ sessions: [], nextCursor: null }),
+                prompt: async () => ({ stopReason: 'end_turn', tokens: null, models: [] }),
+                cancel: async () => {},
+                setConfigOption: async () => [],
+                closeSession: async () => {},
+                deleteSession: async () => {},
+                removeHidden: async () => {
+                  removedHidden++
+                },
+                register: () => () => {},
+                close: () => {},
+                isClosed: false,
+              }) as unknown as AgentConnection,
+          },
+        },
+        settings: () => makeSettings({ agents: { devin: { enabled: true } } }),
+        reportsDir: path.join(dir, 'reports'),
+        adaptersDir: dir,
+        probeCli: async () => ({ version: currentVersion }),
+        timings: { idleMs: 60_000, optionsStaleMs: 6 * 60 * 60_000, optionsStaleRetryMs: 60_000 },
+        status: () => {},
+        processes: () => {},
+        authCommands: () => {},
+      })
+
+      agents.hooks = {
+        liveSessions: () => 0,
+        activeSessions: () => 0,
+        busySessions: () => 0,
+        agentExited: () => {},
+        signedIn: () => {},
+        accountChanged: () => {},
+        optionsKnown: (id) => optionsStore.known(id),
+        optionsMeta: (id) => {
+          const entry = optionsStore.get(id)
+          if (!entry) return null
+          return {
+            observedAt: entry.observedAt,
+            configFingerprint: optionsStore.configFingerprint(id),
+            hasModelOption: hasModelOption(entry.config),
+            config: entry.config,
+          }
+        },
+        optionsFingerprintSeen: (id, fp) => {
+          optionsStore.setConfigFingerprint(id, fp)
+        },
+        optionsSeen: (id, config) => {
+          optionsStore.started(id, config)
+        },
+        configChanged: () => {},
+      }
+
+      return { agents, optionsStore }
+    }
+
+    // 1. Cold start on Windows devin.cmd: never cached yet, coalesces concurrent readOptions + readFirstOptions.
+    const cold = await createHarness({ blockFirstProbe: true })
+    try {
+      await cold.agents.detectAll()
+      expect(cold.optionsStore.get('devin')).toBeNull()
+      expect(await cold.agents.hasStaleConfigOptions('devin')).toBe(true)
+
+      const bgRead = cold.agents.readOptions('devin')
+      await vi.waitFor(() => {
+        expect(releaseFirstProbe).not.toBeNull()
+      })
+      const firstRead = cold.agents.readFirstOptions('devin')
+      releaseFirstProbe!()
+      await Promise.all([bgRead, firstRead])
+
+      expect(launches).toBe(1)
+      expect(hiddenProbes).toBe(1)
+      expect(removedHidden).toBe(1)
+      expect(
+        cold.optionsStore
+          .get('devin')
+          ?.config.find((o) => o.category === 'model')
+          ?.choices?.map((c) => c.value),
+      ).toEqual(['swe-2-1-max', 'gpt-6-3-astra-medium'])
+      expect(cold.optionsStore.configFingerprint('devin')).toContain('runtime:3000.17.21|bin:')
+      expect(cold.optionsStore.configFingerprint('devin')).toContain('devin.cmd')
+      expect(await cold.agents.hasStaleConfigOptions('devin')).toBe(false)
+
+      // Once cached and stopped, readOptions() does not respawn Devin while fresh.
+      await cold.agents.stop('devin')
+      await cold.agents.readOptions('devin')
+      expect(launches).toBe(1)
+    } finally {
+      await cold.agents.stopAll()
+    }
+
+    // 2. Signed-out cold start returns empty choices: keeps cache clean, throttles retries, and recovers on sign-in.
+    const signedOut = await createHarness({ initialChoices: [] })
+    try {
+      await signedOut.agents.detectAll()
+      expect(await signedOut.agents.hasStaleConfigOptions('devin')).toBe(true)
+
+      await signedOut.agents.readOptions('devin')
+      expect(launches).toBe(1)
+      expect(hiddenProbes).toBe(1)
+      expect(removedHidden).toBe(1)
+      expect(signedOut.optionsStore.get('devin')).toBeNull()
+      expect(signedOut.optionsStore.configFingerprint('devin')).toBeNull()
+      expect(signedOut.agents.status('devin').signIn).toBe('unknown')
+
+      // Throttled while still signed out.
+      expect(await signedOut.agents.hasStaleConfigOptions('devin')).toBe(false)
+      await signedOut.agents.stop('devin')
+      await signedOut.agents.readOptions('devin')
+      expect(launches).toBe(1)
+
+      // Completing browser authenticate() clears throttle and probes & caches the real model catalog.
+      await signedOut.agents.authenticate('devin', 'devin-browser', {
+        device: false,
+        openLink: () => {},
+      })
+      await vi.waitFor(() => {
+        expect(hiddenProbes).toBe(2)
+        expect(
+          signedOut.optionsStore
+            .get('devin')
+            ?.config.find((o) => o.category === 'model')
+            ?.choices?.map((c) => c.value),
+        ).toEqual(['swe-2-1-max', 'gpt-6-3-astra-medium'])
+      })
+      expect(await signedOut.agents.hasStaleConfigOptions('devin')).toBe(false)
+    } finally {
+      await signedOut.agents.stopAll()
+    }
+
+    // 2b. Terminal login followed by refreshAccount(..., { force: true, afterSignIn: true }) clears throttle and caches models.
+    const terminalLogin = await createHarness({ initialChoices: [] })
+    try {
+      await terminalLogin.agents.detectAll()
+      await terminalLogin.agents.readOptions('devin')
+      expect(terminalLogin.optionsStore.get('devin')).toBeNull()
+      expect(await terminalLogin.agents.hasStaleConfigOptions('devin')).toBe(false)
+
+      await terminalLogin.agents.stop('devin')
+      serverChoices = [{ value: 'swe-2-1-pro', name: 'SWE-2.1 Pro' }]
+      await terminalLogin.agents.refreshAccount('devin', { force: true, afterSignIn: true })
+      await vi.waitFor(() => {
+        expect(
+          terminalLogin.optionsStore
+            .get('devin')
+            ?.config.find((o) => o.category === 'model')
+            ?.choices?.map((c) => c.value),
+        ).toEqual(['swe-2-1-pro'])
+      })
+      expect(await terminalLogin.agents.hasStaleConfigOptions('devin')).toBe(false)
+    } finally {
+      await terminalLogin.agents.stopAll()
+    }
+
+    // 3. Older Devin CLI without sessionCapabilities.delete does not repeatedly respawn on cold start.
+    currentVersion = '3000.13.4'
+    const unsupported = await createHarness({ unprompted: false, cliVersion: null })
+    try {
+      await unsupported.agents.detectAll()
+      expect(await unsupported.agents.hasStaleConfigOptions('devin')).toBe(true)
+
+      await unsupported.agents.readOptions('devin')
+      expect(launches).toBe(1)
+      expect(hiddenProbes).toBe(0)
+      expect(await unsupported.agents.hasStaleConfigOptions('devin')).toBe(false)
+
+      await unsupported.agents.stop('devin')
+      expect(await unsupported.agents.hasStaleConfigOptions('devin')).toBe(false)
+      await unsupported.agents.readOptions('devin')
+      expect(launches).toBe(1)
+    } finally {
+      await unsupported.agents.stopAll()
+    }
+  })
+})
+
+describe('AgentManager officialDisabled limit clearing (#6702)', () => {
+  it('clears cached limits, errors, resets, and persisted agents.json when official source is disabled', async () => {
+    let officialDisabled = false
+    const detect = vi.fn(async (): Promise<Detection> => ({
+      state: 'not-installed',
+      detail: 'missing',
+      reason: { kind: 'not-installed' },
+    }))
+    const { agents, emitted, rememberedSnapshots } = await createManager({
+      catalog: [CODEX],
+      settings: () => makeSettings(),
+      detect,
+      isOfficialDisabled: (agentId) => agentId === 'codex' && officialDisabled,
+    })
+
+    const staleLimit = {
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 95,
+      resetsAt: 1_770_600_000_000,
+      state: 'warning' as const,
+      observedAt: 1_770_000_000_000,
+    }
+    agents.restore({
+      version: 1,
+      agents: {
+        codex: {
+          account: { kind: 'account', label: 'ChatGPT Plus', email: 'user@example.com' },
+          limits: [staleLimit],
+        },
+      },
+    })
+
+    // Seed internal limitsError, resets, and balances as well to verify complete cleanup.
+    const slot = (
+      agents as unknown as {
+        slots: Map<
+          AgentId,
+          {
+            limitsReadAt: number
+            limitsError: string | null
+            limitsErrorAction: { kind: 'verify-account'; url: string } | null
+            resets: { count: number; each: null; observedAt: number } | null
+            resetsError: 'failed' | null
+            resetsReadAt: number
+            balances: { label: string; amount: number; currency: string }[]
+          }
+        >
+      }
+    ).slots.get('codex')!
+    slot.limitsReadAt = 1_770_000_000_000
+    slot.limitsError = 'rate limit poll failed'
+    slot.limitsErrorAction = { kind: 'verify-account', url: 'https://example.com/verify' }
+    slot.resets = { count: 2, each: null, observedAt: 1_770_000_000_000 }
+    slot.resetsError = 'failed'
+    slot.resetsReadAt = 1_770_000_000_000
+    slot.balances = [{ label: 'Credits', amount: 12, currency: 'USD' }]
+
+    expect(agents.status('codex').limits).toEqual([staleLimit])
+    expect(agents.limitsOf('codex')).toEqual([staleLimit])
+    expect(agents.cachedUsageLimits('codex')).toHaveLength(1)
+
+    emitted.length = 0
+    rememberedSnapshots.length = 0
+
+    // Disabling the official source clears cached official limits in memory and persisted state.
+    officialDisabled = true
+    agents.officialDisabledChanged('codex', true)
+
+    const disabledStatus = agents.status('codex')
+    expect(disabledStatus.officialDisabled).toBe(true)
+    expect(disabledStatus.limits).toEqual([])
+    expect(disabledStatus.limitsError).toBeUndefined()
+    expect(disabledStatus.limitsErrorAction).toBeUndefined()
+    expect(disabledStatus.resets).toBeUndefined()
+    expect(disabledStatus.resetsError).toBeUndefined()
+    expect(disabledStatus.balances).toBeUndefined()
+    expect(disabledStatus.account).toEqual({
+      kind: 'account',
+      label: 'ChatGPT Plus',
+      email: 'user@example.com',
+    })
+
+    expect(slot.limitsReadAt).toBe(0)
+    expect(slot.limitsError).toBeNull()
+    expect(slot.limitsErrorAction).toBeNull()
+    expect(slot.resets).toBeNull()
+    expect(slot.resetsError).toBeNull()
+    expect(slot.resetsReadAt).toBe(0)
+    expect(slot.balances).toEqual([])
+
+    expect(agents.limitsOf('codex')).toEqual([])
+    expect(agents.cachedUsageLimits()).toEqual([])
+    expect(agents.cachedUsageLimits('codex')).toEqual([])
+    expect(emitted.at(-1)).toMatchObject({
+      id: 'codex',
+      officialDisabled: true,
+      limits: [],
+    })
+    expect(rememberedSnapshots.at(-1)?.agents.codex?.limits).toEqual([])
+
+    // Live limit updates and forced/background refreshes stay ignored while officialDisabled is true.
+    agents.setLimit('codex', staleLimit)
+    agents.allowLimits('codex')
+    agents.setExtraUsage('codex', true)
+    await agents.refreshLimits('codex')
+    await agents.refreshLimits('codex', { force: true })
+    expect(detect).not.toHaveBeenCalled()
+    expect(agents.status('codex').limits).toEqual([])
+    expect(agents.limitsOf('codex')).toEqual([])
+
+    // Re-enabling official source clears the flag on status and allows fresh limit recording.
+    emitted.length = 0
+    officialDisabled = false
+    agents.officialDisabledChanged('codex', false)
+    expect(agents.status('codex').officialDisabled).toBeUndefined()
+    expect(emitted.at(-1)?.officialDisabled).toBeUndefined()
+
+    agents.setLimit('codex', { ...staleLimit, usedPercent: 12 })
+    expect(agents.status('codex').limits.map((l) => l.usedPercent)).toEqual([12])
+  })
+
+  it('prunes stale persisted official limits on restore when officialDisabled is already enabled', async () => {
+    const { agents, rememberedSnapshots } = await createManager({
+      catalog: [CODEX],
+      settings: () => makeSettings(),
+      detect: async () => ({
+        state: 'not-installed',
+        detail: 'missing',
+        reason: { kind: 'not-installed' },
+      }),
+      isOfficialDisabled: (agentId) => agentId === 'codex',
+    })
+
+    agents.restore({
+      version: 1,
+      agents: {
+        codex: {
+          account: { kind: 'account', label: 'ChatGPT Plus', email: 'user@example.com' },
+          limits: [
+            {
+              window: 'seven_day',
+              label: 'Weekly',
+              usedPercent: 95,
+              resetsAt: 1_770_600_000_000,
+              state: 'warning',
+              observedAt: 1_770_000_000_000,
+            },
+          ],
+        },
+      },
+    })
+
+    expect(agents.status('codex')).toMatchObject({
+      officialDisabled: true,
+      limits: [],
+      account: { kind: 'account', label: 'ChatGPT Plus', email: 'user@example.com' },
+    })
+    expect(agents.limitsOf('codex')).toEqual([])
+    expect(agents.cachedUsageLimits()).toEqual([])
+    expect(rememberedSnapshots.at(-1)?.agents.codex?.limits).toEqual([])
+  })
+
+  it('tracks hasUsableProvider on AgentStatus and refreshes status on provider changes (#6793)', async () => {
+    let officialDisabled = true
+    let usableBound = false
+    const { agents, emitted } = await createManager({
+      catalog: [PI],
+      settings: () => makeSettings(),
+      detect: async () => ({
+        state: 'not-installed',
+        detail: 'missing',
+        reason: { kind: 'not-installed' },
+      }),
+      isOfficialDisabled: (agentId) => agentId === 'pi' && officialDisabled,
+      hasUsableBoundProvider: (agentId) => agentId === 'pi' && usableBound,
+    })
+
+    expect(agents.status('pi').officialDisabled).toBe(true)
+    expect(agents.status('pi').hasUsableProvider).toBeUndefined()
+    expect(await agents.hasStaleConfigOptions('pi')).toBe(false)
+
+    emitted.length = 0
+    usableBound = true
+    agents.refreshProviderStates()
+    expect(agents.status('pi').hasUsableProvider).toBe(true)
+    expect(emitted.at(-1)?.hasUsableProvider).toBe(true)
+
+    emitted.length = 0
+    usableBound = false
+    agents.refreshProviderStates('pi')
+    expect(agents.status('pi').hasUsableProvider).toBeUndefined()
+    expect(emitted.at(-1)?.hasUsableProvider).toBeUndefined()
+    officialDisabled = false
+    agents.officialDisabledChanged('pi', false)
+    expect(agents.status('pi').officialDisabled).toBeUndefined()
+  })
+
+  it('tracks Codex credit-overage extraUsage across successful turns, rolling updates, and limit rejections (#6812)', async () => {
+    const { agents } = await createManager({
+      catalog: [CODEX],
+      settings: () => makeSettings(),
+      detect: async () => ({
+        state: 'not-installed',
+        detail: 'missing',
+        reason: { kind: 'not-installed' },
+      }),
+    })
+
+    const baseNow = 1_800_000_000_000
+    const nextWeek = baseNow + 5 * 24 * 60 * 60 * 1000
+    const slot = (
+      agents as unknown as {
+        slots: Map<
+          string,
+          {
+            account: AgentAccount | null
+            balances: ProviderBalance[]
+            codexCreditsState: 'unknown' | 'available' | 'unavailable'
+            codexCreditsObservedAt: number
+          }
+        >
+      }
+    ).slots.get('codex')!
+    slot.account = { kind: 'account', label: 'ChatGPT Pro 200', email: 'pro@example.com' }
+    slot.balances = [{ label: 'Balance', amount: 120, currency: 'credits' }]
+    slot.codexCreditsState = 'available'
+    slot.codexCreditsObservedAt = baseNow
+
+    const weeklyLimit: PlanLimit = {
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 100,
+      resetsAt: nextWeek,
+      state: 'reached',
+      observedAt: baseNow,
+    }
+    const sparkLimit: PlanLimit = {
+      window: 'gpt_5_3_codex_spark_seven_day',
+      label: 'Weekly · GPT-5.3-Codex-Spark',
+      usedPercent: 100,
+      resetsAt: nextWeek,
+      state: 'reached',
+      observedAt: baseNow,
+    }
+    agents.setLimit('codex', weeklyLimit)
+    agents.setLimit('codex', sparkLimit)
+    expect(agents.status('codex').limits.every((l) => !l.extraUsage)).toBe(true)
+
+    // 1. Successful official turn on gpt-5.4 covers the matching weekly pool without touching unrelated spark pool.
+    const modelOption: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gpt-5.4',
+      choices: [
+        { value: 'gpt-5.4', name: 'GPT-5.4' },
+        { value: 'gpt-5.3-codex-spark', name: 'GPT-5.3-Codex-Spark' },
+      ],
+    }
+    agents.noteCodexTurnSucceeded('codex', {
+      model: modelOption,
+      turnStartedAt: baseNow + 1_000,
+      now: baseNow + 5_000,
+    })
+    const afterTurn = agents.status('codex').limits
+    expect(afterTurn.find((l) => l.window === 'seven_day')).toMatchObject({
+      state: 'reached',
+      extraUsage: true,
+      observedAt: baseNow + 5_000,
+    })
+    expect(
+      afterTurn.find((l) => l.window === 'gpt_5_3_codex_spark_seven_day')?.extraUsage,
+    ).toBeUndefined()
+
+    // 2. Subsequent rolling account/rateLimits/updated for the same exhausted period preserves extraUsage.
+    agents.setLimit('codex', {
+      ...weeklyLimit,
+      observedAt: baseNow + 10_000,
+    })
+    expect(agents.status('codex').limits.find((l) => l.window === 'seven_day')?.extraUsage).toBe(
+      true,
+    )
+
+    // 3. Backend rejecting a turn revokes extraUsage and bumps observedAt.
+    agents.noteCodexLimitRejected('codex', baseNow + 15_000)
+    const afterReject = agents.status('codex').limits.find((l) => l.window === 'seven_day')
+    expect(afterReject?.extraUsage).toBeUndefined()
+    expect(afterReject?.observedAt).toBe(baseNow + 15_000)
+
+    // 4. If credits became freshly unavailable during the turn itself, turn completion must NOT re-enable extraUsage.
+    slot.balances = []
+    slot.codexCreditsState = 'unavailable'
+    slot.codexCreditsObservedAt = baseNow + 21_000
+    agents.noteCodexTurnSucceeded('codex', {
+      model: modelOption,
+      turnStartedAt: baseNow + 20_000,
+      now: baseNow + 25_000,
+    })
+    expect(
+      agents.status('codex').limits.find((l) => l.window === 'seven_day')?.extraUsage,
+    ).toBeUndefined()
+
+    // 5. Once weekly window recovers (<100%), extraUsage does not carry over.
+    slot.codexCreditsState = 'available'
+    agents.noteCodexTurnSucceeded('codex', {
+      model: modelOption,
+      turnStartedAt: baseNow + 26_000,
+      now: baseNow + 28_000,
+    })
+    expect(agents.status('codex').limits.find((l) => l.window === 'seven_day')?.extraUsage).toBe(
+      true,
+    )
+    agents.setLimit('codex', {
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 3,
+      resetsAt: nextWeek + 7 * 24 * 60 * 60 * 1000,
+      state: 'ok',
+      observedAt: baseNow + 30_000,
+    })
+    const recovered = agents.status('codex').limits.find((l) => l.window === 'seven_day')
+    expect(recovered).toMatchObject({ usedPercent: 3, state: 'ok' })
+    expect(recovered?.extraUsage).toBeUndefined()
+  })
+
+  it('detects Homebrew claude-code@latest cask for version check, update, and uninstall (#6829)', async () => {
+    if (process.platform === 'win32') return
+    const rawRoot = await tempFolder('kettu-claude-brew-latest-')
+    const root = await realpath(rawRoot)
+    const home = path.join(root, 'home')
+    const binDir = path.join(root, 'homebrew', 'bin')
+    const caskBin = path.join(
+      root,
+      'homebrew',
+      'Caskroom',
+      'claude-code@latest',
+      '2.1.350',
+      'claude',
+    )
+    const symlinkBin = path.join(binDir, 'claude')
+    const brewBin = path.join(binDir, 'brew')
+    await mkdir(path.dirname(caskBin), { recursive: true })
+    await mkdir(binDir, { recursive: true })
+    await mkdir(home, { recursive: true })
+    await writeFile(caskBin, '#!/bin/sh\necho "2.1.350 (Claude Code)"\n', 'utf8')
+    await chmod(caskBin, 0o755)
+    await symlink(caskBin, symlinkBin)
+    await writeFile(brewBin, '#!/bin/sh\nexit 0\n', 'utf8')
+    await chmod(brewBin, 0o755)
+
+    const nodeRuntime = { command: process.execPath, env: {} }
+    let installedVersion = '2.1.350'
+    const brewCalls: { program: string; args: readonly string[] }[] = []
+
+    const cliVersions = new CliVersions({
+      platform: 'darwin',
+      isDesktopApp: async () => false,
+      run: async () => ({
+        code: 0,
+        signal: null,
+        output: new TextRing(1024),
+        stdout: `${installedVersion} (Claude Code)\n`,
+        timedOut: false,
+        aborted: false,
+      }),
+    })
+
+    const agents = new AgentManager({
+      catalog: [CLAUDE_CODE],
+      platform: 'darwin',
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env: new EnvironmentService({
+        platform: 'darwin',
+        nodeRuntime,
+        baseEnv: { PATH: binDir, HOME: home },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({
+          nodeVersion: '22.19.0',
+          npmPath: '/usr/local/bin/npm',
+          nodePath: process.execPath,
+        }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          throw new Error('should not launch real agent')
+        },
+      },
+      settings: () => makeSettings({ agents: { 'claude-code': { enabled: true } } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      cliVersions,
+      isDesktopApp: async () => false,
+      fetchLatest: async () => ({ adapterVersion: '0.3.314', cliVersion: null }),
+      runProgram: async (run) => {
+        brewCalls.push({ program: run.program, args: run.args })
+        if (run.args[0] === 'info') {
+          return {
+            code: 0,
+            signal: null,
+            output: new TextRing(4096),
+            stdout: JSON.stringify({
+              casks: [{ token: 'claude-code@latest', version: '2.1.351' }],
+            }),
+            timedOut: false,
+            aborted: false,
+          }
+        }
+        if (run.args[0] === 'upgrade') {
+          installedVersion = '2.1.351'
+        }
+        return {
+          code: 0,
+          signal: null,
+          output: new TextRing(4096),
+          stdout: '',
+          timedOut: false,
+          aborted: false,
+        }
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    try {
+      await agents.list()
+      const initial = agents.status('claude-code')
+      expect(initial.cli?.method).toBe('brew')
+      expect(initial.uninstallCommand).toBe('brew uninstall --cask claude-code@latest')
+
+      await agents.checkUpdates()
+      expect(brewCalls).toContainEqual({
+        program: brewBin,
+        args: ['info', '--json=v2', '--cask', 'claude-code@latest'],
+      })
+
+      // Allow refreshCliCommand microtask to resolve the update command.
+      await vi.waitFor(() => {
+        expect(agents.status('claude-code').cli?.update).toEqual({
+          version: '2.1.351',
+          command: 'brew upgrade --cask claude-code@latest',
+        })
+      })
+
+      await agents.updateCli('claude-code')
+      expect(brewCalls).toContainEqual({
+        program: brewBin,
+        args: ['upgrade', '--cask', 'claude-code@latest'],
+      })
     } finally {
       await agents.stopAll()
     }

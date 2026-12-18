@@ -52,6 +52,7 @@ import {
   normalizeBotWebhookDeliveries,
   normalizeBotWebhooks,
   BOT_PAUSED_CALLS_KEPT,
+  BOT_TERMINAL_STATUSES,
   type BotPausedCall,
   type BotSshGrantLevel,
   type BotWebhookDelivery,
@@ -473,6 +474,56 @@ export interface SweepTempOptions {
 }
 
 const MAX_STORED_REQUESTS = 500
+/** Preview caps applied only when persisting settled/non-retryable terminal records to disk. */
+export const STORED_TERMINAL_PROMPT_CHARS = 1024
+export const STORED_TERMINAL_SUMMARY_CHARS = 1024
+export const STORED_TERMINAL_ERROR_CHARS = 1024
+export const STORED_TERMINAL_ASKED_CHARS = 512
+
+function clipStoredText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  return `${text.slice(0, maxChars - 1)}…`
+}
+
+/**
+ * Compacts terminal records before serializing `bots-requests.json` without mutating in-memory
+ * objects. Active, queued, waiting, pinned, and retryable records (`failed`, `expired`, and
+ * unarchived `cancelled` without `supersededBy`) preserve their full `prompt` so retry/resume
+ * never loses user prompt content.
+ */
+function compactRequestForStorage(request: BotRequest, pinned: boolean): BotRequest {
+  if (pinned || !BOT_TERMINAL_STATUSES.has(request.status)) return request
+  const nonRetryable =
+    request.status === 'delivered' ||
+    Boolean(request.supersededBy) ||
+    (request.status === 'cancelled' && request.archivedAt !== null)
+  const prompt = nonRetryable
+    ? clipStoredText(request.prompt, STORED_TERMINAL_PROMPT_CHARS)
+    : request.prompt
+  const summary =
+    request.summary !== null ? clipStoredText(request.summary, STORED_TERMINAL_SUMMARY_CHARS) : null
+  const error =
+    request.error !== null ? clipStoredText(request.error, STORED_TERMINAL_ERROR_CHARS) : null
+  const asked =
+    nonRetryable && typeof request.source.asked === 'string'
+      ? clipStoredText(request.source.asked, STORED_TERMINAL_ASKED_CHARS)
+      : request.source.asked
+  if (
+    prompt === request.prompt &&
+    summary === request.summary &&
+    error === request.error &&
+    asked === request.source.asked
+  ) {
+    return request
+  }
+  return {
+    ...request,
+    prompt,
+    summary,
+    error,
+    source: asked === request.source.asked ? request.source : { ...request.source, asked },
+  }
+}
 /** How deep the workspace size walk goes, against runaway nesting or link loops. */
 const MAX_WORKSPACE_WALK_DEPTH = 32
 /** 工作区体积单次扫描允许检查的最大文件系统条目数（目录 + 文件），避免巨型目录拖垮 agent-host。 */
@@ -1301,7 +1352,7 @@ function parseRequest(raw: unknown): BotRequest | null {
       : {}),
     ...(typeof o.role === 'string' && o.role.length > 0 ? { role: o.role } : {}),
     ...(isBotWorkVisibility(o.visibility) ? { visibility: o.visibility } : {}),
-    worktree: o.worktree === true,
+    worktree: o.worktree === true && o.inPlace !== true,
     ...(Array.isArray(o.repositories) &&
     o.repositories.length > 0 &&
     o.repositories.every((item) => typeof item === 'string' && item.trim() !== '')
@@ -2337,16 +2388,7 @@ export class BotStorage {
       .slice(0, Math.max(0, MAX_STORED_REQUESTS - active.length))
     const kept = [...active, ...rest]
       .sort((a, b) => b.createdAt - a.createdAt)
-      .map((r) => {
-        if (r.status !== 'delivered' && r.status !== 'cancelled') return r
-        const trimPrompt = r.prompt.length > 2048 ? `${r.prompt.slice(0, 2048)}…` : r.prompt
-        const trimSummary =
-          typeof r.summary === 'string' && r.summary.length > 2048
-            ? `${r.summary.slice(0, 2048)}…`
-            : r.summary
-        if (trimPrompt === r.prompt && trimSummary === r.summary) return r
-        return { ...r, prompt: trimPrompt, summary: trimSummary }
-      })
+      .map((r) => compactRequestForStorage(r, pinnedIds?.has(r.id) === true))
     const payload: RequestsEnvelope = { version: 1, requests: kept }
     await writeFileAtomic(this.requestsFile, `${JSON.stringify(payload)}\n`)
   }
@@ -2394,7 +2436,7 @@ export class BotStorage {
       .sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt))
       .slice(0, MAX_HANDOFF_HISTORY)
     const payload: HandoffsEnvelope = { version: 1, handoffs: ordered, history: ended }
-    await writeFileAtomic(this.handoffsFile, `${JSON.stringify(payload, null, 2)}\n`)
+    await writeFileAtomic(this.handoffsFile, `${JSON.stringify(payload)}\n`)
   }
 
   /** Loads what the coordinator held between turns before the host stopped. */

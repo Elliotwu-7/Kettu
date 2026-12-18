@@ -10,10 +10,14 @@ export const PLUGIN_CALL_DEADLINE_MS = 2000
 export const PLUGIN_BEFORE_SEND_DEADLINE_MS = 500
 /** How long a call may wait for the plugin's answer, across everything the plugin awaits. */
 export const PLUGIN_ANSWER_TIMEOUT_MS = 30_000
+/** How long interactive plugin view/Search actions may wait (e.g. while awaiting user confirmation). */
+export const PLUGIN_ACTION_TIMEOUT_MS = 115_000
 /** How long `network.download` waits for the response when its `timeoutMs` is left out. */
 export const PLUGIN_DOWNLOAD_TIMEOUT_MS = 60_000
 /** 流式文件投递 `remote.inbox.send` 的宿主等待超时（120 秒）。 */
 export const PLUGIN_INBOX_SEND_WAIT_MS = 120_000
+/** Host-side wait cap for `projects.add` (exceeds the 90s confirmation card timeout so expiry settles cleanly). */
+export const PLUGIN_PROJECT_ADD_WAIT_MS = 100_000
 const PLUGIN_NETWORK_WAIT_MAX_MS = 65_000
 export const PLUGIN_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024
 // Below the stack the engine's own WebAssembly instance has, which a deeper script would overflow.
@@ -26,6 +30,8 @@ export const PLUGIN_SCRIPT_LIMIT_BYTES = 8 * 1024 * 1024
 /** Timers and unanswered host calls one plugin may hold at a time. */
 export const PLUGIN_PENDING_LIMIT = 256
 export const PLUGIN_LOG_LINE_CHARS = 8 * 1024
+/** Maximum number of runtime log entries kept in memory per plugin. */
+export const PLUGIN_LOG_BUFFER_LIMIT = 200
 /** This many crashes within the window disable a plugin until it is enabled again. */
 export const PLUGIN_CRASH_LIMIT = 3
 export const PLUGIN_CRASH_WINDOW_MS = 60_000
@@ -62,7 +68,7 @@ export function isPluginScript(value: unknown): value is PluginScript {
   )
 }
 
-export type PluginDeadline = 'call' | 'before-send'
+export type PluginDeadline = 'call' | 'before-send' | 'action'
 
 /**
  * What the listeners of a hook gave: what each one returned or resolved to, and the message of
@@ -99,6 +105,18 @@ export class PluginRequestError extends Error {
     this.name = 'PluginRequestError'
     this.code = error.code
   }
+}
+
+export type PluginLogLevel = 'debug' | 'info' | 'warn' | 'error'
+
+export type PluginLogSource = 'plugin' | 'host'
+
+export interface PluginLogEntry {
+  id: number
+  at: number
+  level: PluginLogLevel
+  text: string
+  source?: PluginLogSource
 }
 
 export type PluginCrashReason = 'deadline' | 'memory'
@@ -150,6 +168,15 @@ export type PluginHostToAgent =
   | { type: 'status'; plugins: PluginStatus[] }
   // A plugin calls a host function the plugin host does not answer itself.
   | { type: 'function-call'; callId: number; pluginId: string; name: string; args: unknown[] }
+  // A runtime log line from a plugin script or plugin host lifecycle event.
+  | {
+      type: 'log'
+      pluginId: string
+      level: PluginLogLevel
+      text: string
+      at: number
+      source?: PluginLogSource
+    }
 
 export type MainToPluginHost =
   | {
@@ -175,6 +202,7 @@ export type PluginHostToMain =
  */
 export function pluginCallWaitMs(name: string, args: readonly unknown[]): number {
   if (name === 'remote.inbox.send') return PLUGIN_INBOX_SEND_WAIT_MS
+  if (name === 'projects.add') return PLUGIN_PROJECT_ADD_WAIT_MS
   if (name !== 'network.fetch' && name !== 'network.download') return PLUGIN_ANSWER_TIMEOUT_MS
   const init = args[1]
   const asked =

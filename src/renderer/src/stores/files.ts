@@ -2,10 +2,21 @@ import { create } from 'zustand'
 import type { EditorState, Text } from '@codemirror/state'
 import type { EditorView } from '@codemirror/view'
 import type { AgentId } from '@shared/agents'
-import { isDirectoryReadError, type FileContent, type FolderList } from '@shared/files'
+import {
+  isDirectoryReadError,
+  type FileContent,
+  type FolderList,
+  type ProjectPathStat,
+} from '@shared/files'
 import type { FileDiff } from '@shared/git'
 import { mediaUrlVersion, sameMediaGrant } from '@shared/media'
-import { buildNfcPathMap } from '@shared/reply-file-link'
+import type { Platform } from '@shared/platform'
+import {
+  buildNfcPathMap,
+  classifyReplyProjectRef,
+  lookupReplyPathCheck,
+  type ReplyPathCheck,
+} from '@shared/reply-file-link'
 import { errorCode, errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { sessionFolder } from '@renderer/lib/session-folder'
@@ -38,6 +49,7 @@ import {
   openSingleTab,
   paneProjectPath,
   panelOf,
+  selectFileTab,
   shownDoc,
   shownFileTab,
   shownPanel,
@@ -150,6 +162,21 @@ export interface PendingClose {
   path: string
 }
 
+/** A file tab that `closeFileTabsBatch` could not close cleanly. */
+export interface BatchCloseBlockedTab {
+  path: string
+  reason: 'conflict' | 'save-failed'
+  error: string | null
+}
+
+/** Outcome of closing a batch of file tabs in a panel. */
+export interface BatchCloseResult {
+  closed: string[]
+  blocked: BatchCloseBlockedTab[]
+  focused: string | null
+  prompted: string | null
+}
+
 interface FilesStore {
   byProject: Record<string, ProjectFiles>
   /** By project, the files its sessions' file tabs show, with what was read of each. */
@@ -160,6 +187,8 @@ interface FilesStore {
   svgSource: boolean
   /** The tab that asks first because it has unsaved edits. */
   pending: PendingClose | null
+  /** Additional dirty tabs queued behind `pending` during a batch close. */
+  pendingQueue: PendingClose[]
   /** By `diffKey`, what the diff tabs of a project's sessions have read. */
   diffs: Record<string, DiffView>
   /** By `agentFolderKey`, the folder a session's agent keeps its own files in, null for none. */
@@ -167,6 +196,11 @@ interface FilesStore {
   clipboard: FileClipboard | null
   /** By project, then by folder, what was read of the ignored folders opened in its trees. */
   folderReads: Record<string, Record<string, FolderRead>>
+  /**
+   * By project, then by normalized project-relative path, on-demand disk verification results
+   * for reply Markdown links that missed the cached file index.
+   */
+  linkChecks: Record<string, Record<string, ReplyPathCheck>>
   /** 按侧边栏面板记录的最近一次目录定位请求，供文件面板挂载或更新后消费。 */
   revealedFolder: Record<string, FolderRevealRequest>
   /** The tree leaves out what git ignores, on this device. */
@@ -181,10 +215,12 @@ export const useFilesStore = create<FilesStore>()(() => ({
   markdownSource: false,
   svgSource: false,
   pending: null,
+  pendingQueue: [],
   diffs: {},
   agentFolders: {},
   clipboard: null,
   folderReads: {},
+  linkChecks: {},
   revealedFolder: {},
   hideIgnored: readJson<unknown>(HIDE_IGNORED_KEY, false) === true,
 }))
@@ -381,8 +417,10 @@ export function loadFiles(projectPath: string, options: { queue?: boolean } = {}
       },
     )
     .catch((error: unknown) => {
-      // A failed refresh keeps the list it had.
+      // A failed refresh keeps the list it had, reusing the snapshot when the error is unchanged.
       const before = useFilesStore.getState().byProject[projectPath]
+      const nextError = errorMessage(error)
+      if (before && before.error === nextError) return before
       return {
         paths: before?.paths ?? [],
         folders: before?.folders ?? [],
@@ -395,17 +433,21 @@ export function loadFiles(projectPath: string, options: { queue?: boolean } = {}
         ...(before?.normalizedIgnored && { normalizedIgnored: before.normalizedIgnored }),
         ...(before?.normalizedFolders && { normalizedFolders: before.normalizedFolders }),
         truncated: before?.truncated ?? false,
-        error: errorMessage(error),
+        error: nextError,
       }
     })
     .then((files) => {
-      if (useFilesStore.getState().byProject[projectPath] !== files) {
+      const prev = useFilesStore.getState().byProject[projectPath]
+      if (prev !== files) {
         const limit = isWebClient() ? MAX_CACHED_PROJECTS_WEB : MAX_CACHED_PROJECTS_DESKTOP
         useFilesStore.setState((s) => {
           const byProject = { ...s.byProject }
           if (projectPath in byProject) delete byProject[projectPath]
           byProject[projectPath] = files
           let folderReads = s.folderReads
+          let linkChecks = files.error
+            ? s.linkChecks
+            : pruneProjectLinkChecks(s.linkChecks, projectPath, files, prev !== undefined)
           const keys = Object.keys(byProject)
           for (let i = 0; keys.length - i > limit; i++) {
             const oldest = keys[i]!
@@ -418,12 +460,24 @@ export function loadFiles(projectPath: string, options: { queue?: boolean } = {}
             }
             delete byProject[oldest]
             staleLists.delete(oldest)
+            clearPendingLinkCheck(oldest)
+            lastLinkCheckAt.delete(oldest)
+            clearLinkProbeTracking(oldest)
             if (oldest in folderReads) {
               if (folderReads === s.folderReads) folderReads = { ...s.folderReads }
               delete folderReads[oldest]
             }
+            if (oldest in linkChecks) {
+              if (linkChecks === s.linkChecks) linkChecks = { ...s.linkChecks }
+              delete linkChecks[oldest]
+            }
           }
-          return { byProject, folderReads }
+          return { byProject, folderReads, linkChecks }
+        })
+      } else if (!files.error) {
+        useFilesStore.setState((s) => {
+          const linkChecks = pruneProjectLinkChecks(s.linkChecks, projectPath, files, false)
+          return linkChecks === s.linkChecks ? s : { linkChecks }
         })
       }
       return files.error ? undefined : readFoldersAgain(projectPath, files.ignoredFolders)
@@ -515,15 +569,17 @@ async function readFoldersAgain(projectPath: string, ignoredFolders: string[]): 
   })
 }
 
-/** Lists the project's files unless they are already known. */
+/** Lists the project's files unless they are already known without an error. */
 export function ensureFiles(projectPath: string): void {
-  if (!useFilesStore.getState().byProject[projectPath]) void loadFiles(projectPath)
+  const current = useFilesStore.getState().byProject[projectPath]
+  if (!current || current.error !== null) void loadFiles(projectPath)
 }
 
-/** Lists the project's files unless they are known and nothing changed on disk since. */
+/** Lists the project's files unless they are known, healthy, and nothing changed on disk since. */
 export function ensureFreshFiles(projectPath: string): void {
+  const current = useFilesStore.getState().byProject[projectPath]
   const stale = staleLists.has(projectPath)
-  if (!useFilesStore.getState().byProject[projectPath] || stale) {
+  if (!current || current.error !== null || stale) {
     void loadFiles(projectPath, stale ? { queue: true } : undefined)
   }
 }
@@ -535,7 +591,8 @@ export function ensureFreshFiles(projectPath: string): void {
 export function keepFilesFresh(projectPath: string): () => void {
   const count = activeSessions.get(projectPath) ?? 0
   activeSessions.set(projectPath, count + 1)
-  if (!useFilesStore.getState().byProject[projectPath]) void loadFiles(projectPath)
+  const current = useFilesStore.getState().byProject[projectPath]
+  if (!current || current.error !== null) void loadFiles(projectPath)
   else if (staleLists.has(projectPath)) refreshFiles(projectPath)
   return () => {
     const next = (activeSessions.get(projectPath) ?? 1) - 1
@@ -545,38 +602,426 @@ export function keepFilesFresh(projectPath: string): () => void {
 }
 
 const LINK_CHECK_COOLDOWN_MS = 1_500
+const MAX_LINK_CHECKS_PER_PROJECT = 256
+const ERROR_RETRY_KEY = '\0error'
 const checkedLinkMisses = new WeakMap<ProjectFiles, Set<string>>()
 const lastLinkCheckAt = new Map<string, number>()
+const pendingLinkChecks = new Map<string, Set<string>>()
+const linkCheckTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const inFlightLinkProbes = new Map<string, Promise<void>>()
+const inFlightListFolderProbes = new Map<string, Promise<FolderList>>()
+const linkCheckGens = new Map<string, number>()
+const unsupportedStatHosts = new Set<string | null>()
 
-/**
- * Triggers a bounded refresh when an unresolved local Markdown link in a reply is not yet in
- * `byProject[projectPath]` (for example a workbook created mid-turn before `filesChanged` fires).
- * Tracks checked misses per `ProjectFiles` snapshot so truly missing links never loop.
- */
-export function ensureLinkChecked(projectPath: string, relativePath: string): void {
-  if (!projectPath || !relativePath) return
+function clearPendingLinkCheck(projectPath: string): void {
+  const timer = linkCheckTimers.get(projectPath)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    linkCheckTimers.delete(projectPath)
+  }
+  pendingLinkChecks.delete(projectPath)
+}
+
+function clearLinkProbeTracking(projectPath: string): void {
+  linkCheckGens.delete(projectPath)
+  for (const key of inFlightLinkProbes.keys()) {
+    if (key.startsWith(`${projectPath}\0`)) inFlightLinkProbes.delete(key)
+  }
+  for (const key of inFlightListFolderProbes.keys()) {
+    if (key.startsWith(`${projectPath}\0`)) inFlightListFolderProbes.delete(key)
+  }
+}
+
+function bumpLinkCheckGen(projectPath: string): number {
+  const next = (linkCheckGens.get(projectPath) ?? 0) + 1
+  linkCheckGens.set(projectPath, next)
+  for (const key of inFlightLinkProbes.keys()) {
+    if (key.startsWith(`${projectPath}\0`)) inFlightLinkProbes.delete(key)
+  }
+  for (const key of inFlightListFolderProbes.keys()) {
+    if (key.startsWith(`${projectPath}\0`)) inFlightListFolderProbes.delete(key)
+  }
+  return next
+}
+
+function sameLinkCheck(a: ReplyPathCheck | undefined, b: ReplyPathCheck): boolean {
+  if (!a || a.status !== b.status) return false
+  if (a.status !== 'exists' || b.status !== 'exists') return true
+  return a.kind === b.kind && a.path === b.path
+}
+
+function setLinkCheck(
+  projectPath: string,
+  relativePath: string,
+  check: ReplyPathCheck | null,
+): void {
+  useFilesStore.setState((s) => {
+    const current = s.linkChecks[projectPath]
+    if (check === null) {
+      if (!current || !(relativePath in current)) return s
+      const nextProject = { ...current }
+      delete nextProject[relativePath]
+      const nextAll = { ...s.linkChecks }
+      if (Object.keys(nextProject).length === 0) delete nextAll[projectPath]
+      else nextAll[projectPath] = nextProject
+      return { linkChecks: nextAll }
+    }
+    if (sameLinkCheck(current?.[relativePath], check)) return s
+    const nextProject = { ...current }
+    if (relativePath in nextProject) delete nextProject[relativePath]
+    nextProject[relativePath] = check
+    const keys = Object.keys(nextProject)
+    for (let i = 0; keys.length - i > MAX_LINK_CHECKS_PER_PROJECT; i++) {
+      const oldest = keys[i]!
+      if (oldest === relativePath) continue
+      delete nextProject[oldest]
+    }
+    return { linkChecks: { ...s.linkChecks, [projectPath]: nextProject } }
+  })
+}
+
+function isIndexedInFiles(files: ProjectFiles, path: string): boolean {
+  return files.known.has(path) || files.knownFolders.has(path) || files.ignored.includes(path)
+}
+
+function pruneProjectLinkChecks(
+  all: Record<string, Record<string, ReplyPathCheck>>,
+  projectPath: string,
+  files: ProjectFiles,
+  clearMissing: boolean,
+): Record<string, Record<string, ReplyPathCheck>> {
+  const current = all[projectPath]
+  if (!current) return all
+  let changed = false
+  const nextProject: Record<string, ReplyPathCheck> = {}
+  for (const [path, check] of Object.entries(current)) {
+    const covered =
+      isIndexedInFiles(files, path) ||
+      (check.status === 'exists' && check.path !== path && isIndexedInFiles(files, check.path))
+    if (covered || check.status === 'failed' || (clearMissing && check.status === 'missing')) {
+      changed = true
+      continue
+    }
+    nextProject[path] = check
+  }
+  if (!changed) return all
+  const nextAll = { ...all }
+  if (Object.keys(nextProject).length === 0) delete nextAll[projectPath]
+  else nextAll[projectPath] = nextProject
+  return nextAll
+}
+
+function isProjectPathStat(value: unknown): value is ProjectPathStat {
+  if (typeof value !== 'object' || value === null) return false
+  const candidate = value as { kind?: unknown; path?: unknown }
+  return (
+    (candidate.kind === 'file' || candidate.kind === 'folder') &&
+    typeof candidate.path === 'string' &&
+    candidate.path.length > 0
+  )
+}
+
+function parentFolderOfPath(relativePath: string): string {
+  const slash = relativePath.lastIndexOf('/')
+  return slash < 0 ? '' : relativePath.slice(0, slash)
+}
+
+async function recheckExistingLinks(
+  projectPath: string,
+  paths: readonly string[],
+  gen: number,
+): Promise<void> {
+  const hostId = hostOfPath(projectPath)
+  if (unsupportedStatHosts.has(hostId)) return
+  for (const relativePath of paths) {
+    if ((linkCheckGens.get(projectPath) ?? 0) !== gen) return
+    const files = useFilesStore.getState().byProject[projectPath]
+    if (files && !files.error && isIndexedInFiles(files, relativePath)) continue
+    try {
+      const result = await host('files.stat', { projectPath, path: relativePath })
+      if ((linkCheckGens.get(projectPath) ?? 0) !== gen) return
+      if (isProjectPathStat(result)) {
+        setLinkCheck(projectPath, relativePath, {
+          status: 'exists',
+          kind: result.kind,
+          path: result.path,
+        })
+      } else if (result === null) {
+        setLinkCheck(projectPath, relativePath, { status: 'missing' })
+      }
+    } catch (error) {
+      if ((linkCheckGens.get(projectPath) ?? 0) !== gen) return
+      const code = errorCode(error)
+      if (code === 'invalid_params') {
+        setLinkCheck(projectPath, relativePath, { status: 'missing' })
+      } else if (code === 'unknown_method') {
+        unsupportedStatHosts.add(hostId)
+        return
+      }
+    }
+  }
+}
+
+function invalidateLinkChecks(
+  projectPath: string,
+  options: { keepExisting?: boolean; recheckExisting?: boolean } = {},
+): void {
+  const gen = bumpLinkCheckGen(projectPath)
+  const current = useFilesStore.getState().linkChecks[projectPath]
+  if (!current) return
+  const keepExisting = options.keepExisting === true
+  const existingToRecheck: string[] = []
+  let changed = false
+  const nextProject: Record<string, ReplyPathCheck> = {}
+  for (const [path, check] of Object.entries(current)) {
+    if (keepExisting && check.status === 'exists') {
+      nextProject[path] = check
+      if (options.recheckExisting) existingToRecheck.push(path)
+    } else {
+      changed = true
+    }
+  }
+  if (changed) {
+    useFilesStore.setState((s) => {
+      const latest = s.linkChecks[projectPath]
+      if (latest !== current) return s
+      const nextAll = { ...s.linkChecks }
+      if (Object.keys(nextProject).length === 0) delete nextAll[projectPath]
+      else nextAll[projectPath] = nextProject
+      return { linkChecks: nextAll }
+    })
+  }
+  if (existingToRecheck.length > 0) {
+    void recheckExistingLinks(projectPath, existingToRecheck, gen)
+  }
+}
+
+function scheduleLinkListRefresh(projectPath: string, relativePath: string): void {
   const current = useFilesStore.getState().byProject[projectPath]
   if (!current) {
-    ensureFiles(projectPath)
+    void loadFiles(projectPath, { queue: true })
     return
   }
-  if (current.error !== null) return
+  const missKey = current.error !== null ? ERROR_RETRY_KEY : relativePath
   let misses = checkedLinkMisses.get(current)
-  if (misses?.has(relativePath)) return
+  if (misses?.has(missKey)) return
+  const now = Date.now()
+  const elapsed = now - (lastLinkCheckAt.get(projectPath) ?? 0)
+  if (!staleLists.has(projectPath) && elapsed < LINK_CHECK_COOLDOWN_MS) {
+    let pending = pendingLinkChecks.get(projectPath)
+    if (!pending) {
+      pending = new Set()
+      pendingLinkChecks.set(projectPath, pending)
+    }
+    pending.add(relativePath)
+    if (!linkCheckTimers.has(projectPath)) {
+      linkCheckTimers.set(
+        projectPath,
+        setTimeout(
+          () => {
+            linkCheckTimers.delete(projectPath)
+            const queued = pendingLinkChecks.get(projectPath)
+            pendingLinkChecks.delete(projectPath)
+            if (!queued || queued.size === 0) return
+            const latest = useFilesStore.getState().byProject[projectPath]
+            if (!latest) {
+              void loadFiles(projectPath, { queue: true })
+              return
+            }
+            const latestMisses = checkedLinkMisses.get(latest)
+            if (latest.error !== null && latestMisses?.has(ERROR_RETRY_KEY)) return
+            let needsRefresh = false
+            for (const path of queued) {
+              if (latestMisses?.has(path)) continue
+              if (latest.error === null && isIndexedInFiles(latest, path)) {
+                continue
+              }
+              needsRefresh = true
+              break
+            }
+            if (!needsRefresh) return
+            const recorded = latestMisses ?? new Set<string>()
+            if (!latestMisses) checkedLinkMisses.set(latest, recorded)
+            if (latest.error !== null) recorded.add(ERROR_RETRY_KEY)
+            else for (const path of queued) recorded.add(path)
+            lastLinkCheckAt.set(projectPath, Date.now())
+            void loadFiles(projectPath, { queue: true })
+          },
+          Math.max(0, LINK_CHECK_COOLDOWN_MS - elapsed),
+        ),
+      )
+    }
+    return
+  }
   if (!misses) {
     misses = new Set()
     checkedLinkMisses.set(current, misses)
   }
-  misses.add(relativePath)
-  const now = Date.now()
-  if (
-    !staleLists.has(projectPath) &&
-    now - (lastLinkCheckAt.get(projectPath) ?? 0) < LINK_CHECK_COOLDOWN_MS
-  ) {
-    return
+  misses.add(missKey)
+  const queued = pendingLinkChecks.get(projectPath)
+  if (queued) {
+    if (current.error === null) {
+      for (const path of queued) misses.add(path)
+    }
+    clearPendingLinkCheck(projectPath)
   }
   lastLinkCheckAt.set(projectPath, now)
   void loadFiles(projectPath, { queue: true })
+}
+
+async function probeViaListFolder(
+  projectPath: string,
+  relativePath: string,
+  gen: number,
+  platform?: Platform,
+): Promise<boolean> {
+  const parent = parentFolderOfPath(relativePath)
+  if (!parent) return false
+  const folderKey = `${projectPath}\0${gen}\0${parent}`
+  let request = inFlightListFolderProbes.get(folderKey)
+  if (!request) {
+    request = host('files.listFolder', { projectPath, path: parent }).finally(() => {
+      if (inFlightListFolderProbes.get(folderKey) === request) {
+        inFlightListFolderProbes.delete(folderKey)
+      }
+    })
+    inFlightListFolderProbes.set(folderKey, request)
+  }
+  try {
+    const list = await request
+    if ((linkCheckGens.get(projectPath) ?? 0) !== gen) return true
+    if (!list || !Array.isArray(list.files) || !Array.isArray(list.folders)) return false
+    const matched = classifyReplyProjectRef(
+      {
+        path: relativePath,
+        line: null,
+        absolute: false,
+        explicitRelative: false,
+        trailingSlash: false,
+      },
+      undefined,
+      { [parent]: { status: 'read', files: list.files, folders: list.folders } },
+      true,
+      false,
+      platform,
+    )
+    if (matched) {
+      setLinkCheck(projectPath, relativePath, {
+        status: 'exists',
+        kind: matched.kind,
+        path: matched.path,
+      })
+      scheduleLinkListRefresh(projectPath, relativePath)
+      return true
+    }
+    if (!list.truncated) {
+      setLinkCheck(projectPath, relativePath, { status: 'missing' })
+      if (!useFilesStore.getState().byProject[projectPath]) ensureFiles(projectPath)
+      return true
+    }
+    return false
+  } catch (error) {
+    if ((linkCheckGens.get(projectPath) ?? 0) !== gen) return true
+    const code = errorCode(error)
+    if (code === 'not_found' || code === 'invalid_params') {
+      setLinkCheck(projectPath, relativePath, { status: 'missing' })
+      if (!useFilesStore.getState().byProject[projectPath]) ensureFiles(projectPath)
+      return true
+    }
+    return false
+  }
+}
+
+async function probeLinkTarget(
+  projectPath: string,
+  relativePath: string,
+  platform?: Platform,
+): Promise<void> {
+  const hostId = hostOfPath(projectPath)
+  const probeKey = `${projectPath}\0${relativePath}`
+  const gen = linkCheckGens.get(projectPath) ?? 0
+  setLinkCheck(projectPath, relativePath, { status: 'checking' })
+  const run = (async () => {
+    if (unsupportedStatHosts.has(hostId)) {
+      const resolved = await probeViaListFolder(projectPath, relativePath, gen, platform)
+      if (!resolved && (linkCheckGens.get(projectPath) ?? 0) === gen) {
+        setLinkCheck(projectPath, relativePath, { status: 'failed' })
+        scheduleLinkListRefresh(projectPath, relativePath)
+      }
+      return
+    }
+    try {
+      const result = await host('files.stat', { projectPath, path: relativePath })
+      if ((linkCheckGens.get(projectPath) ?? 0) !== gen) return
+      if (isProjectPathStat(result)) {
+        setLinkCheck(projectPath, relativePath, {
+          status: 'exists',
+          kind: result.kind,
+          path: result.path,
+        })
+        scheduleLinkListRefresh(projectPath, relativePath)
+        return
+      }
+      if (result === null) {
+        setLinkCheck(projectPath, relativePath, { status: 'missing' })
+        if (!useFilesStore.getState().byProject[projectPath]) ensureFiles(projectPath)
+        return
+      }
+      setLinkCheck(projectPath, relativePath, { status: 'failed' })
+      scheduleLinkListRefresh(projectPath, relativePath)
+    } catch (error) {
+      if ((linkCheckGens.get(projectPath) ?? 0) !== gen) return
+      const code = errorCode(error)
+      if (code === 'invalid_params') {
+        setLinkCheck(projectPath, relativePath, { status: 'missing' })
+        if (!useFilesStore.getState().byProject[projectPath]) ensureFiles(projectPath)
+        return
+      }
+      if (code === 'unknown_method') {
+        unsupportedStatHosts.add(hostId)
+        const resolved = await probeViaListFolder(projectPath, relativePath, gen, platform)
+        if (!resolved && (linkCheckGens.get(projectPath) ?? 0) === gen) {
+          setLinkCheck(projectPath, relativePath, { status: 'failed' })
+          scheduleLinkListRefresh(projectPath, relativePath)
+        }
+        return
+      }
+      setLinkCheck(projectPath, relativePath, { status: 'failed' })
+      scheduleLinkListRefresh(projectPath, relativePath)
+    }
+  })().finally(() => {
+    if (inFlightLinkProbes.get(probeKey) === run) {
+      inFlightLinkProbes.delete(probeKey)
+    }
+  })
+  inFlightLinkProbes.set(probeKey, run)
+  return run
+}
+
+/**
+ * Verifies an unresolved local Markdown link target on demand within the project root (falling
+ * back to parent folder listing on older remote hosts and bounded index refreshes) so newly
+ * created or unindexed project files become clickable without misclassifying missing paths.
+ */
+export function ensureLinkChecked(
+  projectPath: string,
+  relativePath: string,
+  platform?: Platform,
+): void {
+  if (!projectPath || !relativePath) return
+  const probeKey = `${projectPath}\0${relativePath}`
+  const existing = lookupReplyPathCheck(
+    useFilesStore.getState().linkChecks[projectPath],
+    relativePath,
+    platform,
+  )
+  if (!existing && !inFlightLinkProbes.has(probeKey)) {
+    void probeLinkTarget(projectPath, relativePath, platform)
+    return
+  }
+  if (existing?.status === 'failed') {
+    scheduleLinkListRefresh(projectPath, relativePath)
+  }
 }
 
 // A view that goes and comes back at once, as on switching sessions, keeps the host's watch, and
@@ -608,7 +1053,8 @@ export function watchFiles(projectPath: string): () => void {
     }
     unwatching.delete(projectPath)
   }
-  if (!useFilesStore.getState().byProject[projectPath]) void loadFiles(projectPath)
+  const current = useFilesStore.getState().byProject[projectPath]
+  if (!current || current.error !== null) void loadFiles(projectPath)
   else if (startedHostWatch || staleLists.has(projectPath)) refreshFiles(projectPath)
   return () => {
     const count = (watchers.get(projectPath) ?? 1) - 1
@@ -633,6 +1079,7 @@ export function watchFiles(projectPath: string): () => void {
  * while disconnected.
  */
 export function rewatchFiles(hostId: string | null = null): void {
+  unsupportedStatHosts.delete(hostId)
   invalidateAllMedia()
   invalidateFilePreviewCache()
   const refreshed = new Set<string>()
@@ -640,12 +1087,30 @@ export function rewatchFiles(hostId: string | null = null): void {
     if (hostOfPath(projectPath) === hostId) {
       watchOnHost(projectPath)
       refreshFiles(projectPath)
+      if (!useFilesStore.getState().byProject[projectPath] && !inFlight.has(projectPath)) {
+        void loadFiles(projectPath)
+      }
       refreshed.add(projectPath)
     }
   }
   for (const projectPath of activeSessions.keys()) {
     if (!refreshed.has(projectPath) && hostOfPath(projectPath) === hostId) {
       refreshFiles(projectPath)
+      if (!useFilesStore.getState().byProject[projectPath] && !inFlight.has(projectPath)) {
+        void loadFiles(projectPath)
+      }
+      refreshed.add(projectPath)
+    }
+  }
+  for (const projectPath of Object.keys(useFilesStore.getState().byProject)) {
+    if (!refreshed.has(projectPath) && hostOfPath(projectPath) === hostId) {
+      staleLists.add(projectPath)
+      invalidateLinkChecks(projectPath)
+    }
+  }
+  for (const projectPath of Object.keys(useFilesStore.getState().linkChecks)) {
+    if (!refreshed.has(projectPath) && hostOfPath(projectPath) === hostId) {
+      invalidateLinkChecks(projectPath)
     }
   }
 }
@@ -728,10 +1193,17 @@ function panelIn(projectPath: string, fromPanel = false): string | null {
   const view = focusedPane(state.layout).view
   const panel = panelOf(view, state.projectPath, projects)
   if (!panel) return null
-  return paneProjectPath(view, state.projectPath, projects) === projectPath ||
+  if (
+    paneProjectPath(view, state.projectPath, projects) === projectPath ||
     panelProjects.get(panel) === projectPath
-    ? panel
-    : null
+  ) {
+    return panel
+  }
+  if (view.kind === 'session') {
+    const summary = useSessionsStore.getState().byId[view.sessionId]
+    if (summary && sessionFolder(summary) === projectPath) return panel
+  }
+  return null
 }
 
 const filesOf = (projectPath: string): OpenFile[] =>
@@ -786,15 +1258,155 @@ export function closeFileDoc(panel: string, projectPath: string, tab: DocTab): v
   release(panel, projectPath, tab)
 }
 
+function hasFileTabInPanel(panel: string, path: string): boolean {
+  return (
+    useViewStore
+      .getState()
+      .sideDocs[panel]?.some((tab) => tab.kind === 'file' && tab.id === path) ?? false
+  )
+}
+
+function samePendingClose(a: PendingClose, b: PendingClose): boolean {
+  return a.projectPath === b.projectPath && a.panel === b.panel && a.path === b.path
+}
+
+function canPromptClose(item: PendingClose): boolean {
+  return (
+    hasFileTabInPanel(item.panel, item.path) &&
+    Boolean(findFile(item.projectPath, item.path)?.dirty) &&
+    !heldElsewhere(item.projectPath, `file:${item.path}`, item.panel)
+  )
+}
+
+function closeOneFileTab(panel: string, projectPath: string, path: string): boolean {
+  const closed = closeFileTabInView(panel, `file:${path}`)
+  if (!closed) return false
+  release(panel, projectPath, closed)
+  return true
+}
+
 /** Closes an open file tab inside the panel's unified Files workspace. */
 export function closeFileTab(panel: string, projectPath: string, path: string): void {
-  const closed = closeFileTabInView(panel, `file:${path}`)
-  if (closed) release(panel, projectPath, closed)
+  closeOneFileTab(panel, projectPath, path)
 }
 
 /** Closes several file tabs inside the panel's unified Files workspace. */
 export function closeFileTabs(panel: string, projectPath: string, paths: readonly string[]): void {
   for (const path of paths) closeFileTab(panel, projectPath, path)
+}
+
+/**
+ * Closes a batch of file tabs in `panel` (e.g. Close Others / Close to the Right): closes clean
+ * and elsewhere-held tabs immediately, auto-saves non-conflicted dirty tabs before closing them,
+ * and focuses + queues confirmation for any conflicted or save-failed tabs that remain dirty.
+ */
+export async function closeFileTabsBatch(
+  panel: string,
+  projectPath: string,
+  paths: readonly string[],
+): Promise<BatchCloseResult> {
+  const uniquePaths = [...new Set(paths)]
+  if (uniquePaths.length === 0) {
+    return { closed: [], blocked: [], focused: null, prompted: null }
+  }
+
+  const immediate: string[] = []
+  const pendingSave: string[] = []
+  const conflicted: string[] = []
+
+  for (const path of uniquePaths) {
+    if (!hasFileTabInPanel(panel, path)) continue
+    const open = findFile(projectPath, path)
+    if (!open || open.agent || (!open.dirty && !open.saving)) {
+      immediate.push(path)
+      continue
+    }
+    if (open.dirty && open.changedOnDisk && !open.saving) {
+      if (heldElsewhere(projectPath, `file:${path}`, panel)) immediate.push(path)
+      else conflicted.push(path)
+      continue
+    }
+    pendingSave.push(path)
+  }
+
+  const closed: string[] = []
+  for (const path of immediate) {
+    if (closeOneFileTab(panel, projectPath, path)) closed.push(path)
+  }
+
+  const blockedByPath = new Map<string, BatchCloseBlockedTab>()
+
+  if (pendingSave.length > 0) {
+    await Promise.all(
+      pendingSave.map(async (path) => {
+        const saved = await autoSaveFile(projectPath, path)
+        if (!hasFileTabInPanel(panel, path)) return
+        if (saved) {
+          if (closeOneFileTab(panel, projectPath, path)) closed.push(path)
+          return
+        }
+        const latest = findFile(projectPath, path)
+        if (!latest?.dirty || heldElsewhere(projectPath, `file:${path}`, panel)) {
+          if (closeOneFileTab(panel, projectPath, path)) closed.push(path)
+          return
+        }
+        blockedByPath.set(path, {
+          path,
+          reason: latest.changedOnDisk ? 'conflict' : 'save-failed',
+          error: latest.saveError,
+        })
+      }),
+    )
+  }
+
+  for (const path of conflicted) {
+    if (!hasFileTabInPanel(panel, path)) continue
+    const latest = findFile(projectPath, path)
+    if (!latest?.dirty) continue
+    if (heldElsewhere(projectPath, `file:${path}`, panel)) {
+      if (closeOneFileTab(panel, projectPath, path)) closed.push(path)
+      continue
+    }
+    blockedByPath.set(path, {
+      path,
+      reason: latest.changedOnDisk ? 'conflict' : 'save-failed',
+      error: latest.saveError,
+    })
+  }
+
+  const blocked: BatchCloseBlockedTab[] = []
+  for (const path of uniquePaths) {
+    const item = blockedByPath.get(path)
+    if (item) blocked.push(item)
+  }
+
+  if (blocked.length === 0) {
+    return { closed, blocked, focused: null, prompted: null }
+  }
+
+  const entries: PendingClose[] = blocked.map((item) => ({
+    projectPath,
+    panel,
+    path: item.path,
+  }))
+  const current = useFilesStore.getState()
+  if (current.pending) {
+    const existing = [current.pending, ...current.pendingQueue]
+    const additions = entries.filter(
+      (entry) => !existing.some((other) => samePendingClose(other, entry)),
+    )
+    if (additions.length > 0) {
+      pendingGen += 1
+      useFilesStore.setState({ pendingQueue: [...current.pendingQueue, ...additions] })
+    }
+    return { closed, blocked, focused: null, prompted: null }
+  }
+
+  const [first, ...rest] = entries
+  pendingGen += 1
+  useFilesStore.setState({ pending: first!, pendingQueue: rest })
+  selectFileTab(panel, `file:${first!.path}`)
+  return { closed, blocked, focused: first!.path, prompted: first!.path }
 }
 
 /**
@@ -939,9 +1551,18 @@ export function followMoves(projectPath: string, moves: readonly { from: string;
       return { ...file, path, content: file.content && { ...file.content, path } }
     }),
   )
-  const pending = useFilesStore.getState().pending
-  if (pending?.projectPath === projectPath) {
-    useFilesStore.setState({ pending: { ...pending, path: moved(pending.path) } })
+  const { pending, pendingQueue } = useFilesStore.getState()
+  const nextPending =
+    pending?.projectPath === projectPath ? { ...pending, path: moved(pending.path) } : pending
+  const nextQueue = pendingQueue.map((item) =>
+    item.projectPath === projectPath ? { ...item, path: moved(item.path) } : item,
+  )
+  const queueChanged = nextQueue.some((item, index) => item.path !== pendingQueue[index]!.path)
+  if (nextPending !== pending || queueChanged) {
+    useFilesStore.setState({
+      pending: nextPending,
+      ...(queueChanged && { pendingQueue: nextQueue }),
+    })
   }
 }
 
@@ -974,7 +1595,21 @@ export function closeRemoved(projectPath: string, paths: readonly string[]): voi
     projectPath,
     files.filter((file) => file.agent || !gone(file.path)),
   )
+  const { pending, pendingQueue } = useFilesStore.getState()
+  const removePending = pending?.projectPath === projectPath && gone(pending.path)
+  const nextQueue = removePending
+    ? []
+    : pendingQueue.filter((item) => item.projectPath !== projectPath || !gone(item.path))
+  if (removePending || nextQueue.length !== pendingQueue.length) {
+    pendingGen += 1
+    useFilesStore.setState({
+      ...(removePending && { pending: null }),
+      pendingQueue: nextQueue,
+    })
+  }
 }
+
+let pendingGen = 0
 
 /**
  * Whether closing the panel's tab of the file asks first: it has unsaved edits that no other
@@ -983,7 +1618,8 @@ export function closeRemoved(projectPath: string, paths: readonly string[]): voi
 export function asksBeforeClose(panel: string, projectPath: string, path: string): boolean {
   if (!findFile(projectPath, path)?.dirty) return false
   if (heldElsewhere(projectPath, `file:${path}`, panel)) return false
-  useFilesStore.setState({ pending: { projectPath, panel, path } })
+  pendingGen += 1
+  useFilesStore.setState({ pending: { projectPath, panel, path }, pendingQueue: [] })
   return true
 }
 
@@ -991,10 +1627,29 @@ export function asksBeforeClose(panel: string, projectPath: string, path: string
 export async function answerPending(
   answer: 'cancel' | 'discard' | 'save',
 ): Promise<PendingClose | null> {
-  const change = useFilesStore.getState().pending
-  useFilesStore.setState({ pending: null })
+  const { pending: change, pendingQueue } = useFilesStore.getState()
+  const gen = ++pendingGen
+  useFilesStore.setState({ pending: null, pendingQueue: [] })
   if (!change || answer === 'cancel') return null
-  if (answer === 'save' && !(await saveFile(change.projectPath, change.path))) return null
+  if (answer === 'save' && !(await saveFile(change.projectPath, change.path))) {
+    if (pendingGen === gen && hasFileTabInPanel(change.panel, change.path)) {
+      selectFileTab(change.panel, `file:${change.path}`)
+    }
+    return null
+  }
+  if (pendingGen === gen && pendingQueue.length > 0) {
+    const nextIndex = pendingQueue.findIndex(
+      (item) => !samePendingClose(item, change) && canPromptClose(item),
+    )
+    if (nextIndex >= 0) {
+      const next = pendingQueue[nextIndex]!
+      useFilesStore.setState({
+        pending: next,
+        pendingQueue: pendingQueue.slice(nextIndex + 1),
+      })
+      selectFileTab(next.panel, `file:${next.path}`)
+    }
+  }
   return change
 }
 
@@ -1070,15 +1725,25 @@ async function readOpenFile(projectPath: string, path: string, renew = false): P
       // The choice of an SVG's picture or source changed meanwhile, and its own read follows.
       if (!now.agent && readsSource(targetPath) !== asText) return {}
       const buffer = getBuffer(projectPath, path)
-      if (!shouldRenew && sameMedia(now.content, content)) return { error: null }
+      if (!shouldRenew && sameMedia(now.content, content)) return { error: null, missing: false }
       // An SVG's picture has no text to set the edits against; they wait for its source.
       if (!now.dirty || !buffer || content.kind === 'media') {
-        return { content, error: null }
+        return {
+          content,
+          error: null,
+          missing: false,
+          ...(content.kind !== 'media' && { changedOnDisk: false, diskVersion: null }),
+        }
       }
       // Back from the picture, the source shows, and the bar says if it changed.
-      const shown = now.content?.kind === 'media' ? { content, error: null } : { error: null }
+      const shown =
+        now.content?.kind === 'media'
+          ? { content, error: null, missing: false }
+          : { error: null, missing: false }
       const version = content.kind === 'text' ? content.version : null
-      if (version === buffer.version || (version !== null && version === now.kept)) return shown
+      if (version === buffer.version || (version !== null && version === now.kept)) {
+        return { ...shown, changedOnDisk: false, diskVersion: null }
+      }
       return { ...shown, changedOnDisk: true, diskVersion: version, error: null }
     })
   } catch (error) {
@@ -1155,6 +1820,8 @@ function saveOnce(projectPath: string, path: string): Promise<boolean> {
         saving: false,
         // Typing during the save left more to save.
         dirty: !buffer.state.doc.eq(doc),
+        error: null,
+        missing: false,
         changedOnDisk: false,
         diskVersion: null,
         kept: null,
@@ -1276,6 +1943,7 @@ export async function saveAll(): Promise<boolean> {
 
 /** Lists the files and reads what the shown tab has again, after a change on disk or on focus. */
 export function refreshFiles(projectPath: string): void {
+  invalidateLinkChecks(projectPath, { keepExisting: true, recheckExisting: true })
   const view = useViewStore.getState()
   const shown = new Map<string, { owner: string; tab: DocTab }>()
   for (const panel of panelsOf(projectPath)) {
@@ -1391,6 +2059,7 @@ function refreshSoon(projectPath: string, delay: number): void {
     if (useFilesStore.getState().byProject[projectPath] || inFlight.has(projectPath)) {
       staleLists.add(projectPath)
     }
+    invalidateLinkChecks(projectPath, { keepExisting: true, recheckExisting: true })
     return
   }
   clearTimeout(timers.get(projectPath))

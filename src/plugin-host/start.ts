@@ -14,6 +14,7 @@ import {
   type PluginError,
   type PluginHostToAgent,
   type PluginHostToMain,
+  type PluginLogSource,
 } from '@shared/plugin-host'
 import type { ControlChannel, PortChannel } from '@shared/port-channel'
 import type { LogLevel } from '@shared/log/process-log'
@@ -93,7 +94,11 @@ function servePort(
             message.pluginId,
             message.name,
             message.args,
-            message.deadline === 'before-send' ? 'before-send' : 'call',
+            message.deadline === 'before-send'
+              ? 'before-send'
+              : message.deadline === 'action'
+                ? 'action'
+                : 'call',
           )
         case 'event':
           if (!isPluginId(message.pluginId) || typeof message.name !== 'string') {
@@ -108,7 +113,11 @@ function servePort(
             message.pluginId,
             message.name,
             message.payload,
-            message.deadline === 'call' ? 'call' : 'before-send',
+            message.deadline === 'call'
+              ? 'call'
+              : message.deadline === 'action'
+                ? 'action'
+                : 'before-send',
           )
         case 'deactivate':
           if (!isPluginId(message.pluginId)) return invalid('The plugin is not valid')
@@ -151,6 +160,23 @@ export function createPluginService(options: PluginServiceOptions): PluginServic
     }
   }
 
+  const emitLog = (
+    pluginId: string,
+    level: LogLevel,
+    text: string,
+    source?: PluginLogSource,
+  ): void => {
+    options.log(pluginId, level, text)
+    port?.send({
+      type: 'log',
+      pluginId,
+      level,
+      text,
+      at: Date.now(),
+      ...(source ? { source } : {}),
+    })
+  }
+
   const manager = new PluginManager({
     engine: options.engine,
     functions: HOST_FUNCTIONS,
@@ -162,6 +188,8 @@ export function createPluginService(options: PluginServiceOptions): PluginServic
         const timeoutMs = pluginCallWaitMs(name, args)
         const timer = setTimeout(() => {
           forwarded.delete(callId)
+          const msg = `Host call "${name}" timed out after ${timeoutMs}ms`
+          emitLog(pluginId, 'error', msg, 'host')
           reject(new Error(`"${name}" did not answer`))
         }, timeoutMs)
         forwarded.set(callId, { resolve, reject, timer })
@@ -169,7 +197,7 @@ export function createPluginService(options: PluginServiceOptions): PluginServic
       })
     },
     readScript: options.readScript,
-    log: options.log,
+    log: emitLog,
     onStatus: (plugins) => port?.send({ type: 'status', plugins }),
     ...(options.limits ? { limits: options.limits } : {}),
   })

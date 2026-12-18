@@ -1,5 +1,123 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MediaGrant, MediaOpenResult } from '@shared/media'
+import type { ThreadEntry, ToolEntry } from '@shared/thread'
+
+interface HookEffectSlot {
+  deps: readonly unknown[] | undefined
+  create: () => void | (() => void)
+  cleanup?: (() => void) | void
+}
+
+interface HookInstance {
+  cursor: number
+  states: unknown[]
+  effects: (HookEffectSlot | undefined)[]
+  pendingEffects: number[]
+  mounted: boolean
+  renderFn: () => unknown
+  lastResult: unknown
+}
+
+let activeHook: HookInstance | null = null
+
+function hookDepsChanged(
+  prev: readonly unknown[] | undefined,
+  next: readonly unknown[] | undefined,
+): boolean {
+  if (!prev || !next || prev.length !== next.length) return true
+  for (let i = 0; i < prev.length; i++) if (!Object.is(prev[i], next[i])) return true
+  return false
+}
+
+function flushHookEffects(inst: HookInstance): void {
+  const queue = inst.pendingEffects.splice(0)
+  for (const idx of queue) {
+    const slot = inst.effects[idx]
+    if (!slot) continue
+    if (typeof slot.cleanup === 'function') slot.cleanup()
+    slot.cleanup = slot.create()
+  }
+}
+
+function runHookRender<T>(inst: HookInstance): T {
+  inst.cursor = 0
+  const prev = activeHook
+  activeHook = inst
+  try {
+    inst.lastResult = inst.renderFn()
+  } finally {
+    activeHook = prev
+  }
+  flushHookEffects(inst)
+  return inst.lastResult as T
+}
+
+function mountHook<T>(renderFn: () => T) {
+  const inst: HookInstance = {
+    cursor: 0,
+    states: [],
+    effects: [],
+    pendingEffects: [],
+    mounted: true,
+    renderFn,
+    lastResult: undefined,
+  }
+  runHookRender<T>(inst)
+  return {
+    get current(): T {
+      return inst.lastResult as T
+    },
+    rerender(nextRender?: () => T): T {
+      if (nextRender) inst.renderFn = nextRender
+      return runHookRender<T>(inst)
+    },
+    unmount(): void {
+      inst.mounted = false
+      for (const slot of inst.effects) {
+        if (typeof slot?.cleanup === 'function') slot.cleanup()
+      }
+      inst.effects.length = 0
+    },
+  }
+}
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: <T>(initial: T | (() => T)) => {
+      const inst = activeHook
+      if (!inst) return actual.useState(initial)
+      const idx = inst.cursor++
+      if (!(idx in inst.states)) {
+        inst.states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial
+      }
+      const setState = (next: T | ((prev: T) => T)): void => {
+        if (!inst.mounted) return
+        const prev = inst.states[idx] as T
+        const value = typeof next === 'function' ? (next as (prev: T) => T)(prev) : next
+        if (!Object.is(prev, value)) {
+          inst.states[idx] = value
+          runHookRender(inst)
+        }
+      }
+      return [inst.states[idx] as T, setState] as const
+    },
+    useEffect: (create: () => void | (() => void), deps?: readonly unknown[]) => {
+      const inst = activeHook
+      if (!inst) {
+        actual.useEffect(create, deps)
+        return
+      }
+      const idx = inst.cursor++
+      const prev = inst.effects[idx]
+      if (!prev || hookDepsChanged(prev.deps, deps)) {
+        inst.effects[idx] = { deps, create, cleanup: prev?.cleanup }
+        inst.pendingEffects.push(idx)
+      }
+    },
+  }
+})
 
 const hostMock = vi.fn()
 
@@ -8,14 +126,41 @@ vi.mock('@renderer/lib/host', () => ({
   errorMessage: (error: unknown) => (error instanceof Error ? error.message : String(error)),
 }))
 
+vi.mock('@renderer/lib/platform', () => ({
+  isMac: true,
+  isWindows: false,
+  isLinux: false,
+  isMod: () => false,
+  isWeb: false,
+  platform: 'darwin',
+  hostPlatform: () => 'darwin',
+  hasBand: false,
+  formatShortcut: (shortcut: string) => shortcut,
+}))
+
 import {
   clearMediaGrantCache,
+  forgetSessionMedia,
+  invalidateAllMedia,
   invalidateMediaForProject,
   invalidateMediaForSession,
   openMedia,
   peekMedia,
   subscribeMedia,
 } from '@renderer/features/session/media/grants'
+import {
+  entryPictures,
+  MAX_THUMB_CANDIDATES,
+  MAX_THUMBS,
+  rememberGoneThumb,
+  selectRowThumbs,
+  splitStepPictures,
+  type RowPicture,
+} from '@renderer/features/session/entries/row-pictures'
+import {
+  runSnapshotCacheKey,
+  selectCachedRunSnapshot,
+} from '@renderer/features/session/entries/run-group-model'
 import {
   createMediaFileState,
   reduceMediaFileState,
@@ -24,6 +169,11 @@ import {
   createStableVideoSource,
   reconcileStableVideoSource,
 } from '@renderer/features/session/media/local-video-source'
+import {
+  acquireStoredImage,
+  resetStoredImageCacheForTest,
+  useStoredImage,
+} from '@renderer/features/session/media/stored-image'
 
 function makeAudioGrant(token: string, version = '3000:1:1:bad'): MediaGrant {
   return {
@@ -522,5 +672,455 @@ describe('media grants cache', () => {
         size: 3,
       }),
     ).toBe(carried)
+  })
+
+  it('preserves settled negative results across unsubscribe/remount until invalidated (#6502)', async () => {
+    let calls = 0
+    hostMock.mockImplementation(async (method: string) => {
+      if (method !== 'media.open') return undefined
+      calls++
+      return { kind: 'not_found' } satisfies MediaOpenResult
+    })
+
+    const unsub = subscribeMedia('/p', '/tmp/shot-1.png', 's-gone', () => {})
+    expect(await openMedia('/p', '/tmp/shot-1.png', 's-gone')).toEqual({ kind: 'not_found' })
+    expect(calls).toBe(1)
+
+    // Unmounting the last subscriber must keep the settled negative cache entry.
+    unsub()
+    expect(peekMedia('/p', '/tmp/shot-1.png', 's-gone')).toEqual({ kind: 'not_found' })
+    expect(await openMedia('/p', '/tmp/shot-1.png', 's-gone')).toEqual({ kind: 'not_found' })
+    expect(calls).toBe(1)
+
+    // Invalidating the session clears the negative cache so future opens re-check disk.
+    invalidateMediaForSession('s-gone')
+    expect(peekMedia('/p', '/tmp/shot-1.png', 's-gone')).toBeNull()
+    expect(await openMedia('/p', '/tmp/shot-1.png', 's-gone')).toEqual({ kind: 'not_found' })
+    expect(calls).toBe(2)
+
+    // Transport failures (never settled lastResult) are still evicted on unsubscribe.
+    hostMock.mockRejectedValueOnce(new Error('offline'))
+    const unsubErr = subscribeMedia('/p', '/tmp/offline.png', 's-gone', () => {})
+    await expect(openMedia('/p', '/tmp/offline.png', 's-gone')).rejects.toThrow('offline')
+    unsubErr()
+    expect(peekMedia('/p', '/tmp/offline.png', 's-gone')).toBeNull()
+  })
+
+  it('bounds row thumbnail fallback probing and remembers gone keys across remounts (#6502)', () => {
+    const pictures: RowPicture[] = Array.from({ length: 50 }, (_, index) => ({
+      kind: 'file',
+      key: `tool-${index}:file:/tmp/shot-${index}.png`,
+      entryId: `tool-${index}`,
+      path: `/tmp/shot-${index}.png`,
+    }))
+
+    // Initial render shows the last MAX_THUMBS pictures and counts the remaining 47.
+    const initial = selectRowThumbs(pictures, 's-thumbs', '/proj')
+    expect(initial.shown.map((p) => p.entryId)).toEqual(['tool-47', 'tool-48', 'tool-49'])
+    expect(initial.more).toBe(47)
+
+    // Marking the last 2 gone shifts within the trailing candidate window while keeping exact `more`.
+    rememberGoneThumb('s-thumbs', '/proj', pictures[48]!.key)
+    rememberGoneThumb('s-thumbs', '/proj', pictures[49]!.key)
+    const afterTwoGone = selectRowThumbs(pictures, 's-thumbs', '/proj')
+    expect(afterTwoGone.shown.map((p) => p.entryId)).toEqual(['tool-45', 'tool-46', 'tool-47'])
+    expect(afterTwoGone.more).toBe(45)
+
+    // Probing all MAX_THUMB_CANDIDATES trailing files terminates without cascading through the earlier 38.
+    let probed = 2
+    let step = afterTwoGone
+    while (step.shown.length > 0) {
+      for (const pic of step.shown) {
+        rememberGoneThumb('s-thumbs', '/proj', pic.key)
+        probed++
+      }
+      step = selectRowThumbs(pictures, 's-thumbs', '/proj')
+    }
+    expect(probed).toBe(MAX_THUMB_CANDIDATES)
+    expect(step.shown).toEqual([])
+    expect(step.more).toBe(0)
+
+    // Simulated remount with empty component-local state still remembers all gone keys (0 probes).
+    const afterRemount = selectRowThumbs(pictures, 's-thumbs', '/proj', new Set())
+    expect(afterRemount.shown).toEqual([])
+    expect(afterRemount.more).toBe(0)
+
+    // Invalidating another session leaves s-thumbs intact; invalidating s-thumbs or project resets it.
+    invalidateMediaForSession('other-session')
+    expect(selectRowThumbs(pictures, 's-thumbs', '/proj').shown).toEqual([])
+
+    invalidateMediaForProject('/proj')
+    const afterInvalidate = selectRowThumbs(pictures, 's-thumbs', '/proj')
+    expect(afterInvalidate.shown).toHaveLength(MAX_THUMBS)
+    expect(afterInvalidate.more).toBe(47)
+
+    rememberGoneThumb('s-thumbs', '/proj', pictures[49]!.key)
+    invalidateAllMedia()
+    expect(selectRowThumbs(pictures, 's-thumbs', '/proj').shown.at(-1)?.entryId).toBe('tool-49')
+  })
+
+  it('caches entryPictures per ToolEntry reference and caches RunSnapshot across remounts (#6502)', () => {
+    const tool: ToolEntry = {
+      kind: 'tool',
+      id: 't-1',
+      title: 'Run shell',
+      toolKind: 'execute',
+      status: 'completed',
+      content: [],
+      locations: [{ path: '/tmp/out-1.png' }],
+      permission: null,
+      permissionResult: null,
+    }
+
+    const firstPics = entryPictures(tool, '/proj-a')
+    expect(firstPics).toHaveLength(1)
+    expect(entryPictures(tool, '/proj-a')).toBe(firstPics)
+    expect(entryPictures(tool, '/proj-b')).not.toBe(firstPics)
+
+    const byId: Record<string, ThreadEntry> = { 't-1': tool }
+    const entryIds = ['t-1']
+    const key = runSnapshotCacheKey('s-snap', '/proj-a', false, entryIds)
+
+    const firstSelection = selectCachedRunSnapshot({
+      key,
+      sessionId: 's-snap',
+      projectPath: '/proj-a',
+      entryIds,
+      latest: false,
+      byId,
+    })
+
+    // Simulated unmount + remount (`localPrev` undefined) with identical `byId` hits the O(1) cache.
+    const remountSelection = selectCachedRunSnapshot({
+      key,
+      sessionId: 's-snap',
+      projectPath: '/proj-a',
+      entryIds: ['t-1'],
+      latest: false,
+      byId,
+      localPrev: undefined,
+    })
+    expect(remountSelection).toBe(firstSelection)
+    expect(remountSelection.snapshot).toBe(firstSelection.snapshot)
+
+    // Unrelated update to `byId` keeps the same snapshot reference and refreshes cached `byId`.
+    const updatedById: Record<string, ThreadEntry> = { ...byId }
+    const unchangedSelection = selectCachedRunSnapshot({
+      key,
+      sessionId: 's-snap',
+      projectPath: '/proj-a',
+      entryIds: ['t-1'],
+      latest: false,
+      byId: updatedById,
+      localPrev: undefined,
+    })
+    expect(unchangedSelection.snapshot).toBe(firstSelection.snapshot)
+
+    // Forgetting the session drops its cached run snapshot.
+    forgetSessionMedia('s-snap')
+    const afterForget = selectCachedRunSnapshot({
+      key,
+      sessionId: 's-snap',
+      projectPath: '/proj-a',
+      entryIds: ['t-1'],
+      latest: false,
+      byId: updatedById,
+      localPrev: undefined,
+    })
+    expect(afterForget).not.toBe(unchangedSelection)
+  })
+
+  it('uses a compact structural runSnapshotCacheKey without collisions and scans splitStepPictures backwards (#6358)', () => {
+    // 5,000 IDs must not allocate a ~50 KB joined string key.
+    const hugeIds = Array.from({ length: 5_000 }, (_, i) => `tool-entry-${i}`)
+    const hugeKey = runSnapshotCacheKey('s-huge', '/proj-a', false, hugeIds)
+    expect(hugeKey.length).toBeLessThan(256)
+
+    // Two runs sharing (length, first, mid, last) but differing at index 1 must NOT collide.
+    const makeTool = (id: string, title: string, path?: string): ToolEntry => ({
+      kind: 'tool',
+      id,
+      title,
+      toolKind: title === 'generate image' ? 'other' : 'execute',
+      status: 'completed',
+      content: [],
+      locations: path ? [{ path }] : [],
+      permission: null,
+      permissionResult: null,
+    })
+    const byId: Record<string, ThreadEntry> = {
+      't-0': makeTool('t-0', 'Step 0'),
+      't-a': makeTool('t-a', 'Step A'),
+      't-b': makeTool('t-b', 'Step B'),
+      't-2': makeTool('t-2', 'Step 2'),
+      't-3': makeTool('t-3', 'Step 3'),
+      't-4': makeTool('t-4', 'Step 4'),
+    }
+    const idsA = ['t-0', 't-a', 't-2', 't-3', 't-4']
+    const idsB = ['t-0', 't-b', 't-2', 't-3', 't-4']
+    const keyA = runSnapshotCacheKey('s-col', '/proj-a', false, idsA)
+    const keyB = runSnapshotCacheKey('s-col', '/proj-a', false, idsB)
+    expect(keyA).toBe(keyB)
+
+    const selA = selectCachedRunSnapshot({
+      key: keyA,
+      sessionId: 's-col',
+      projectPath: '/proj-a',
+      entryIds: idsA,
+      latest: false,
+      byId,
+    })
+    const selB = selectCachedRunSnapshot({
+      key: keyB,
+      sessionId: 's-col',
+      projectPath: '/proj-a',
+      entryIds: idsB,
+      latest: false,
+      byId,
+    })
+    expect(selA.snapshot.items[1]?.id).toBe('t-a')
+    expect(selB.snapshot.items[1]?.id).toBe('t-b')
+    expect(selB).not.toBe(selA)
+
+    // splitStepPictures scans backwards, stops extracting ordinary tool media after
+    // MAX_THUMB_CANDIDATES trailing pictures, preserves thread order, and still surfaces
+    // earlier completed image-generation outputs.
+    let earlierLocationsRead = 0
+    const earlyOrdinary: ToolEntry = {
+      kind: 'tool',
+      id: 'early-ordinary',
+      title: 'Run shell',
+      toolKind: 'execute',
+      status: 'completed',
+      content: [{ type: 'markdown', markdown: 'ok' }],
+      get locations() {
+        earlierLocationsRead++
+        return [{ path: '/tmp/early.png' }]
+      },
+      permission: null,
+      permissionResult: null,
+    }
+    const earlyGenerated = makeTool('early-gen', 'generate image', '/tmp/generated-0.png')
+    const trailingOrdinary = Array.from({ length: MAX_THUMB_CANDIDATES + 5 }, (_, i) =>
+      makeTool(`ord-${i}`, 'Screenshot', `/tmp/shot-${i}.png`),
+    )
+    const lateGenerated = makeTool('late-gen', 'generate image', '/tmp/generated-1.png')
+
+    const { pictures, generated } = splitStepPictures(
+      [earlyOrdinary, earlyGenerated, ...trailingOrdinary, lateGenerated],
+      '/proj-a',
+    )
+
+    expect(earlierLocationsRead).toBe(0)
+    expect(pictures).toHaveLength(MAX_THUMB_CANDIDATES)
+    expect(pictures[0]?.entryId).toBe('ord-5')
+    expect(pictures.at(-1)?.entryId).toBe(`ord-${MAX_THUMB_CANDIDATES + 4}`)
+    expect(generated.map((pic) => pic.entryId)).toEqual(['early-gen', 'late-gen'])
+  })
+})
+
+describe('stored image object URL cache', () => {
+  afterEach(() => {
+    resetStoredImageCacheForTest()
+    hostMock.mockReset()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('keeps a retried image URL alive when another view unmounts after the initial read failed (#6666)', async () => {
+    vi.useFakeTimers()
+    let seq = 0
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:stored-${++seq}`)
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+
+    let calls = 0
+    hostMock.mockImplementation((method: string) => {
+      if (method !== 'sessions.blob') return Promise.resolve(undefined)
+      calls++
+      if (calls === 1) return Promise.reject(new Error('temporary read failure'))
+      return Promise.resolve({ mimeType: 'image/png', bytes: new Uint8Array([1, 2, 3, 4]) })
+    })
+
+    let attemptA = 0
+    const viewA = mountHook(() => useStoredImage('s-retry', 'hash-retry', true, attemptA))
+    const viewB = mountHook(() => useStoredImage('s-retry', 'hash-retry', true, 0))
+    expect(calls).toBe(1)
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(viewA.current).toEqual({ state: 'failed', message: 'temporary read failure' })
+    expect(viewB.current).toEqual({ state: 'failed', message: 'temporary read failure' })
+
+    // View A retries and succeeds while View B still holds the failed acquisition.
+    attemptA = 1
+    viewA.rerender()
+    expect(calls).toBe(2)
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(viewA.current).toEqual({ state: 'ready', url: 'blob:stored-1' })
+
+    // Unmounting View B must not decrement the retried entry's reference count or revoke its URL.
+    viewB.unmount()
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(revokeSpy).not.toHaveBeenCalled()
+
+    // Only after View A releases and the idle keep window elapses may the URL be revoked.
+    viewA.unmount()
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(revokeSpy).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(revokeSpy).toHaveBeenCalledTimes(1)
+    expect(revokeSpy).toHaveBeenCalledWith('blob:stored-1')
+  })
+
+  it('keeps lease release idempotent so repeated releases never drop another active consumer', async () => {
+    vi.useFakeTimers()
+    let seq = 0
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:idem-${++seq}`)
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    hostMock.mockResolvedValue({ mimeType: 'image/png', bytes: new Uint8Array([1, 2, 3]) })
+
+    const leaseA = acquireStoredImage('s-idem', 'hash-idem')
+    const leaseB = acquireStoredImage('s-idem', 'hash-idem')
+    expect(await leaseA.url).toBe('blob:idem-1')
+    expect(await leaseB.url).toBe('blob:idem-1')
+
+    // Releasing leaseA multiple times must decrement the reference count only once.
+    leaseA.release()
+    leaseA.release()
+    leaseA.release()
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(revokeSpy).not.toHaveBeenCalled()
+
+    leaseB.release()
+    leaseB.release()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(revokeSpy).toHaveBeenCalledTimes(1)
+    expect(revokeSpy).toHaveBeenCalledWith('blob:idem-1')
+  })
+
+  it('ignores stale in-flight reads after eviction so idle byte accounting and replacement entries stay intact', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('window', { kettu: { client: 'web' } })
+    let seq = 0
+    const createSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockImplementation(() => `blob:stale-${++seq}`)
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+
+    let resolveStale!: (value: { mimeType: string; bytes: Uint8Array }) => void
+    const staleRead = new Promise<{ mimeType: string; bytes: Uint8Array }>((resolve) => {
+      resolveStale = resolve
+    })
+    const twentyMiB = new Uint8Array(20 * 1024 * 1024)
+    const tenMiB = new Uint8Array(10 * 1024 * 1024)
+
+    let calls = 0
+    hostMock.mockImplementation((method: string, params: { hash: string }) => {
+      if (method !== 'sessions.blob') return Promise.resolve(undefined)
+      calls++
+      if (calls === 1) return staleRead
+      if (params.hash === 'hash-race') {
+        return Promise.resolve({ mimeType: 'image/png', bytes: twentyMiB })
+      }
+      return Promise.resolve({ mimeType: 'image/png', bytes: tenMiB })
+    })
+
+    // First read becomes idle and is dropped after the 15s web keep window while still in flight.
+    const staleLease = acquireStoredImage('s-race', 'hash-race')
+    staleLease.release()
+    await vi.advanceTimersByTimeAsync(15_000)
+
+    // A replacement entry for the same hash resolves and sits idle at 20 MiB (under 32 MiB cap).
+    const freshLease = acquireStoredImage('s-race', 'hash-race')
+    expect(await freshLease.url).toBe('blob:stale-1')
+    freshLease.release()
+    expect(revokeSpy).not.toHaveBeenCalled()
+
+    // Resolving the stale first read with 20 MiB must not create an object URL, inflate idleBytes,
+    // or trigger LRU eviction of the replacement entry.
+    resolveStale({ mimeType: 'image/png', bytes: twentyMiB })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(revokeSpy).not.toHaveBeenCalled()
+
+    // Adding a 10 MiB idle entry brings total idle bytes to 30 MiB (still under the 32 MiB cap).
+    const otherLease = acquireStoredImage('s-race', 'hash-other')
+    expect(await otherLease.url).toBe('blob:stale-2')
+    otherLease.release()
+    expect(revokeSpy).not.toHaveBeenCalled()
+
+    // Adding another 10 MiB pushes total idle bytes to 40 MiB and evicts only the oldest entry.
+    const pushLease = acquireStoredImage('s-race', 'hash-push')
+    expect(await pushLease.url).toBe('blob:stale-3')
+    pushLease.release()
+    expect(revokeSpy).toHaveBeenCalledTimes(1)
+    expect(revokeSpy).toHaveBeenCalledWith('blob:stale-1')
+  })
+
+  it('clears the idle timer when a released in-flight read rejects and drops oversized idle reads cleanly', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('window', { kettu: { client: 'web' } })
+    let seq = 0
+    const createSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockImplementation(() => `blob:edge-${++seq}`)
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+
+    let rejectFirst!: (reason: unknown) => void
+    const firstRead = new Promise<{ mimeType: string; bytes: Uint8Array }>((_, reject) => {
+      rejectFirst = reject
+    })
+    let resolveHuge!: (value: { mimeType: string; bytes: Uint8Array }) => void
+    const hugeRead = new Promise<{ mimeType: string; bytes: Uint8Array }>((resolve) => {
+      resolveHuge = resolve
+    })
+
+    let failHashCalls = 0
+    hostMock.mockImplementation((method: string, params: { hash: string }) => {
+      if (method !== 'sessions.blob') return Promise.resolve(undefined)
+      if (params.hash === 'hash-fail-idle') {
+        failHashCalls++
+        if (failHashCalls === 1) return firstRead
+        return Promise.resolve({ mimeType: 'image/png', bytes: new Uint8Array([9, 8, 7]) })
+      }
+      return hugeRead
+    })
+
+    // Released in-flight read rejects at t=5s, clearing its original t=15s idle timer.
+    const failedLease = acquireStoredImage('s-edge', 'hash-fail-idle')
+    failedLease.url.catch(() => {})
+    failedLease.release()
+    await vi.advanceTimersByTimeAsync(5_000)
+    rejectFirst(new Error('network reset'))
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Replacement entry created at t=6s and released has its own timer expiring at t=21s.
+    await vi.advanceTimersByTimeAsync(1_000)
+    const recoveredLease = acquireStoredImage('s-edge', 'hash-fail-idle')
+    expect(await recoveredLease.url).toBe('blob:edge-1')
+    recoveredLease.release()
+
+    // Passing t=15s (the first entry's old timer deadline) must not touch the replacement entry.
+    await vi.advanceTimersByTimeAsync(14_999)
+    expect(revokeSpy).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(revokeSpy).toHaveBeenCalledTimes(1)
+    expect(revokeSpy).toHaveBeenCalledWith('blob:edge-1')
+
+    // An oversized blob (> 32 MiB web budget) resolving after release is evicted without leaking a URL.
+    const hugeLease = acquireStoredImage('s-edge', 'hash-huge')
+    hugeLease.release()
+    resolveHuge({ mimeType: 'image/png', bytes: new Uint8Array(33 * 1024 * 1024) })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(revokeSpy).toHaveBeenCalledTimes(1)
   })
 })

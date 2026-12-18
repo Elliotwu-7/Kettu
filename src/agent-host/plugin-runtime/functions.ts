@@ -5,6 +5,12 @@
 import { randomBytes } from 'node:crypto'
 import type { Locale } from '@shared/locale'
 import { PLUGIN_API_VERSIONS } from '@shared/plugins'
+import {
+  cryptoHmacSha256,
+  cryptoSha256,
+  encodingBase64Decode,
+  encodingBase64Encode,
+} from '../../plugin-host/host-functions'
 import type { PluginApiCall } from './call'
 import { relayCall, type PluginChannels } from './channels'
 import type { PluginFiles } from './files'
@@ -17,6 +23,7 @@ import {
   type HttpTransport,
 } from './network'
 import { ownCalls, type PluginOwnDeps } from './own-api'
+import { projectCalls, type PluginProjectsDeps } from './projects-api'
 import { remoteCalls, type PluginRemoteDeps } from './remote-api'
 import { sessionCalls, type PluginSessionsDeps } from './sessions-api'
 import { usageCalls, type PluginUsageDeps } from './usage-api'
@@ -81,6 +88,8 @@ export interface PluginApiDeps {
   remote?: PluginRemoteDeps
   /** Read-only cached per-account subscription quota snapshots (`usage.limits.list`). */
   usage?: PluginUsageDeps
+  /** User-confirmed local folder project registration (`projects.add`). */
+  projects?: PluginProjectsDeps
 }
 
 export function createPluginApi(deps: PluginApiDeps): Readonly<Record<string, PluginApiCall>> {
@@ -134,6 +143,10 @@ export function createPluginApi(deps: PluginApiDeps): Readonly<Record<string, Pl
     'app.locale': { permission: null, run: () => deps.locale() },
     'app.colorMode': { permission: null, run: () => deps.colorMode() },
     'random.bytes': { permission: null, run: (_, args) => randomHex(args) },
+    'crypto.sha256': { permission: null, run: (_, [input]) => cryptoSha256(input) },
+    'crypto.hmacSha256': { permission: null, run: (_, [input]) => cryptoHmacSha256(input) },
+    'encoding.base64Encode': { permission: null, run: (_, [input]) => encodingBase64Encode(input) },
+    'encoding.base64Decode': { permission: null, run: (_, [input]) => encodingBase64Decode(input) },
     'network.fetch': networkFetch(deps.transport ?? httpsTransport, {
       customOrigins: deps.customOrigins,
       customTransport: deps.customTransport,
@@ -153,5 +166,6 @@ export function createPluginApi(deps: PluginApiDeps): Readonly<Record<string, Pl
     ...connectorCalls,
     ...remoteCalls(deps.remote, deps.files),
     ...usageCalls(deps.usage),
+    ...projectCalls(deps.projects),
   })
 }

@@ -51,10 +51,12 @@ const {
   isValidBrowserSessionId,
   mayUse,
   notificationSoundPresetArg,
+  optionalNotificationSoundScenarioArg,
   openSessionBrowserLink,
   openSshConfigFile,
   registerTrayIpc,
   registerWindowReloadIpc,
+  unsavedGuardNames,
   whenSettled,
 } = await import('./ipc')
 const { isRevoked, watchSubframes } = await import('./subframes')
@@ -376,6 +378,7 @@ describe('mayUse', () => {
     for (const channel of [
       'settings:update',
       'shell:open-file',
+      'editors:open-default',
       'terminal-host:connect',
       'host-sessions:connect',
       'hosts:status',
@@ -591,14 +594,18 @@ describe('browser find and DevTools IPC validation', () => {
     windows.set(contents, dtWindow)
     expect(mayUse(eventFrom(contents), 'settings:get')).toBe(false)
     expect(mayUse(eventFrom(contents), 'browser:set-devtools')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'browser:freeze-devtools')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'browser:thaw-devtools')).toBe(false)
     expect(mayUse(eventFrom(contents), 'window:color-mode')).toBe(false)
     expect(mayUse(eventFrom(contents), 'app:quit-shortcut')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'app:set-unsaved-guards')).toBe(false)
   })
 
   it('window:color-mode 与 app:quit-shortcut 仅允许主窗口发送，拒绝托盘面板与覆盖层页面', () => {
     const mainContents = new FakeContents()
     expect(mayUse(eventFrom(mainContents), 'window:color-mode')).toBe(true)
     expect(mayUse(eventFrom(mainContents), 'app:quit-shortcut')).toBe(true)
+    expect(mayUse(eventFrom(mainContents), 'app:set-unsaved-guards')).toBe(true)
 
     const panelContents = new FakeContents()
     const panelWindow = {}
@@ -606,11 +613,36 @@ describe('browser find and DevTools IPC validation', () => {
     markPanel(panelWindow as unknown as Electron.BrowserWindow)
     expect(mayUse(eventFrom(panelContents), 'window:color-mode')).toBe(false)
     expect(mayUse(eventFrom(panelContents), 'app:quit-shortcut')).toBe(false)
+    expect(mayUse(eventFrom(panelContents), 'app:set-unsaved-guards')).toBe(false)
 
     const overlayContents = new FakeContents()
     markOverlay(overlayContents as unknown as WebContents)
     expect(mayUse(eventFrom(overlayContents), 'window:color-mode')).toBe(false)
     expect(mayUse(eventFrom(overlayContents), 'app:quit-shortcut')).toBe(false)
+    expect(mayUse(eventFrom(overlayContents), 'app:set-unsaved-guards')).toBe(false)
+  })
+
+  it('validates unsavedGuardNames payloads and rejects malformed or oversized arrays', () => {
+    expect(unsavedGuardNames([])).toEqual([])
+    expect(unsavedGuardNames(['Code Reviewer', 'Release notes'])).toEqual([
+      'Code Reviewer',
+      'Release notes',
+    ])
+    expect(unsavedGuardNames(['a'.repeat(500)])).toEqual(['a'.repeat(500)])
+
+    for (const bad of [
+      undefined,
+      null,
+      'Code Reviewer',
+      {},
+      [123],
+      [null],
+      ['ok', 42],
+      ['a'.repeat(501)],
+      Array.from({ length: 101 }, (_, i) => `item-${i}`),
+    ]) {
+      expect(unsavedGuardNames(bad)).toBeNull()
+    }
   })
 })
 
@@ -621,6 +653,19 @@ describe('notificationSoundPresetArg', () => {
     }
     for (const bad of [undefined, null, '', 'Glass', '../glass.wav', 'beep', 42, {}]) {
       expect(() => notificationSoundPresetArg(bad)).toThrow()
+    }
+  })
+})
+
+describe('optionalNotificationSoundScenarioArg', () => {
+  it('accepts null/undefined and valid scenarios, rejecting arbitrary values', () => {
+    expect(optionalNotificationSoundScenarioArg(null)).toBeUndefined()
+    expect(optionalNotificationSoundScenarioArg(undefined)).toBeUndefined()
+    for (const scenario of ['approval', 'turnEnded', 'bot', 'subtask', 'error'] as const) {
+      expect(optionalNotificationSoundScenarioArg(scenario)).toBe(scenario)
+    }
+    for (const bad of ['', 'Approval', '../approval', 'other', 42, {}]) {
+      expect(() => optionalNotificationSoundScenarioArg(bad)).toThrow()
     }
   })
 })

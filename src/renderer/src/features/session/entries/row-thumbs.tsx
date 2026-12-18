@@ -1,49 +1,35 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Skeleton } from '@renderer/components/ui/skeleton'
+import { ProjectPathContext } from '@renderer/features/files/file-refs'
 import { cn } from '@renderer/lib/utils'
 import { CarriedImage } from '../media/carried-image'
 import { FRAME, FrameRing } from '../media/frame'
 import { EntryIdContext, SessionIdContext } from '../media/grants'
 import { imageSurface } from '../media/surface'
 import { useMediaFile } from '../media/use-media-file'
-import type { RowPicture } from './row-pictures'
-
-/** How many thumbnails a row shows; the rest are counted. */
-const MAX_THUMBS = 3
-/** Cap trailing fallback probes on giant folded runs so missing temp files never cascade hundreds of `media.open` IPCs. */
-const MAX_THUMB_CANDIDATES = 12
-const MAX_REMEMBERED_GONE_PICTURES = 2048
+import { goneThumbKey, rememberGoneThumb, selectRowThumbs, type RowPicture } from './row-pictures'
 
 const THUMB = 'h-6.5 w-9.5 shrink-0'
 const NO_PICTURES: ReadonlySet<string> = new Set()
-const rememberedGonePictures = new Set<string>()
-
-function rememberGonePicture(key: string): void {
-  rememberedGonePictures.delete(key)
-  rememberedGonePictures.add(key)
-  if (rememberedGonePictures.size > MAX_REMEMBERED_GONE_PICTURES) {
-    const oldest = rememberedGonePictures.values().next().value
-    if (oldest !== undefined) rememberedGonePictures.delete(oldest)
-  }
-}
 
 /** The pictures a row shows: the last few of those that can be shown, and how many are left out. */
-function useRowThumbs(pictures: readonly RowPicture[]) {
+function useRowThumbs(
+  sessionId: string,
+  projectPath: string | null,
+  pictures: readonly RowPicture[],
+) {
   // A named file that turns out not to be an image, or not to exist, leaves no thumbnail.
   const [gone, setGone] = useState(NO_PICTURES)
-  const markGone = useCallback((key: string) => {
-    rememberGonePicture(key)
-    setGone((now) => (now.has(key) ? now : new Set(now).add(key)))
-  }, [])
-  const tail =
-    pictures.length > MAX_THUMB_CANDIDATES ? pictures.slice(-MAX_THUMB_CANDIDATES) : pictures
-  const omittedHead = pictures.length - tail.length
-  const usable = tail.filter(
-    (picture) => !gone.has(picture.key) && !rememberedGonePictures.has(picture.key),
+  const markGone = useCallback(
+    (key: string, persist: boolean) => {
+      const scoped = goneThumbKey(sessionId, projectPath, key)
+      if (persist) rememberGoneThumb(sessionId, projectPath, key)
+      setGone((now) => (now.has(scoped) ? now : new Set(now).add(scoped)))
+    },
+    [sessionId, projectPath],
   )
-  const shown = usable.slice(-MAX_THUMBS)
-  const more = shown.length > 0 ? omittedHead + (usable.length - shown.length) : 0
+  const { shown, more } = selectRowThumbs(pictures, sessionId, projectPath, gone)
   return { shown, more, markGone }
 }
 
@@ -59,7 +45,8 @@ export function RowThumbs({
   sessionId: string
   pictures: readonly RowPicture[]
 }) {
-  const { shown, more, markGone } = useRowThumbs(pictures)
+  const projectPath = useContext(ProjectPathContext)
+  const { shown, more, markGone } = useRowThumbs(sessionId, projectPath, pictures)
   if (shown.length === 0) return null
   return <ThumbList sessionId={sessionId} shown={shown} more={more} onGone={markGone} />
 }
@@ -73,7 +60,7 @@ function ThumbList({
   sessionId: string
   shown: RowPicture[]
   more: number
-  onGone: (key: string) => void
+  onGone: (key: string, persist: boolean) => void
 }) {
   const { t } = useTranslation('session')
   return (
@@ -112,7 +99,7 @@ function FileThumb({
   onGone,
 }: {
   picture: Extract<RowPicture, { kind: 'file' }>
-  onGone: (key: string) => void
+  onGone: (key: string, persist: boolean) => void
 }) {
   const { t } = useTranslation('session')
   const near = useRef<HTMLSpanElement>(null)
@@ -122,10 +109,11 @@ function FileThumb({
   const asking = shown.kind === 'asking' && media.enabled
   const image = shown.kind === 'granted' && !shown.grant.tooLarge && shown.grant.kind === 'image'
   const gone = !asking && !image
+  const persistGone = gone && media.enabled && shown.kind !== 'failed'
 
   useEffect(() => {
-    if (gone) onGone(picture.key)
-  }, [gone, onGone, picture.key])
+    if (gone) onGone(picture.key, persistGone)
+  }, [gone, persistGone, onGone, picture.key])
 
   if (gone) return null
   if (shown.kind !== 'granted') {

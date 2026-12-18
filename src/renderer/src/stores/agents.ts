@@ -8,6 +8,7 @@ import type {
   AgentTask,
   EnvironmentInfo,
 } from '@shared/agent-host'
+import { filterValidAgentStatuses, hasValidAgentId } from '@shared/agents'
 import {
   awaitsPackage,
   hasProgram,
@@ -24,6 +25,11 @@ import {
 } from '@shared/thread'
 import { errorMessage, host, hostAt, type HostRequest } from '@renderer/lib/host'
 import { newestReadings, type PlanReading } from '@renderer/lib/plan-readings'
+import {
+  useAgentProvidersStore,
+  withOfficialDisabledAgents,
+  type HostProviderState,
+} from '@renderer/stores/agent-providers'
 import { useSettingsStore } from '@renderer/stores/settings'
 
 /** One host's agents, in the order the menus list them. */
@@ -105,8 +111,9 @@ export function createAgentsStore(
     updated: {},
     taskErrors: {},
     setAll(statuses) {
-      set({ ...listOf(statuses), loaded: true })
-      options?.onStatuses?.(statuses)
+      const valid = filterValidAgentStatuses<AgentStatus>(statuses)
+      set({ ...listOf(valid), loaded: true })
+      options?.onStatuses?.(valid)
     },
     remove(agentId) {
       set((state) => ({
@@ -115,6 +122,7 @@ export function createAgentsStore(
       }))
     },
     setOne(status) {
+      if (!hasValidAgentId<AgentStatus>(status)) return
       set((state) => ({
         byId: { ...state.byId, [status.id]: status },
         // An agent added since takes its place beside its harness's other agents.
@@ -220,9 +228,10 @@ export function createAgentsStore(
 export const useAgentsStore = createAgentsStore(host)
 
 function listOf(statuses: AgentStatus[]): HostAgents {
+  const valid = filterValidAgentStatuses<AgentStatus>(statuses)
   return {
-    byId: Object.fromEntries(statuses.map((s) => [s.id, s])),
-    order: sortAgentIds(statuses.map((s) => s.id)),
+    byId: Object.fromEntries(valid.map((s) => [s.id, s])),
+    order: sortAgentIds(valid.map((s) => s.id)),
   }
 }
 
@@ -239,25 +248,35 @@ export function listedAgents(agents: HostAgents): AgentStatus[] {
 function readingsOf(
   byId: HostAgents['byId'],
   hosts: AgentsStore['hosts'],
+  providersByHost: Record<string, HostProviderState>,
 ): Map<string, PlanReading> {
-  const all = (agents: HostAgents['byId']) =>
-    Object.values(agents).filter((a): a is AgentStatus => !!a)
+  const all = (agents: HostAgents['byId'], hostId: string | null) =>
+    withOfficialDisabledAgents(
+      Object.values(agents).filter((a): a is AgentStatus => !!a),
+      providersByHost,
+      hostId,
+    )
   return newestReadings([
-    { hostId: null, agents: all(byId) },
-    ...Object.entries(hosts).map(([hostId, agents]) => ({ hostId, agents: all(agents.byId) })),
+    { hostId: null, agents: all(byId, null) },
+    ...Object.entries(hosts).map(([hostId, agents]) => ({
+      hostId,
+      agents: all(agents.byId, hostId),
+    })),
   ])
 }
 
 /** The newest plan limits read of each account on any host this window knows. */
 export function planReadingsOf(
   state: Pick<AgentsStore, 'byId' | 'hosts'>,
+  providersByHost: Record<string, HostProviderState> = useAgentProvidersStore.getState().byHost,
 ): Map<string, PlanReading> {
-  return readingsOf(state.byId, state.hosts)
+  return readingsOf(state.byId, state.hosts, providersByHost)
 }
 
 export function usePlanReadings(): ReadonlyMap<string, PlanReading> {
   const { byId, hosts } = useAgentsStore(useShallow((s) => ({ byId: s.byId, hosts: s.hosts })))
-  return useMemo(() => readingsOf(byId, hosts), [byId, hosts])
+  const providersByHost = useAgentProvidersStore((s) => s.byHost)
+  return useMemo(() => readingsOf(byId, hosts, providersByHost), [byId, hosts, providersByHost])
 }
 
 /** The agents of the host named, null being this computer; none while another's are unread. */
@@ -347,6 +366,7 @@ export function markHostAgentUpdated(hostId: string, agentId: AgentId): void {
 }
 
 export function hostAgentChanged(hostId: string, status: AgentStatus): void {
+  if (!hasValidAgentId<AgentStatus>(status)) return
   useAgentsStore.setState((state) => {
     const prevAgents = state.hosts[hostId] ?? NO_AGENTS
     const nextAgents: HostAgents = {
@@ -537,11 +557,16 @@ async function taskRequest(
 
 /** The agent's name on the host named; a removed agent's sessions name its harness. */
 export function agentName(agentId: AgentId, hostId: string | null = null): string {
+  const byId = agentsOn(useAgentsStore.getState(), hostId).byId
+  const listed = Object.hasOwn(byId, agentId) ? byId[agentId]?.name : undefined
+  const harness = harnessOf(agentId)
+  const known = Object.hasOwn(AGENT_NAMES, harness) ? AGENT_NAMES[harness] : undefined
   return (
-    agentsOn(useAgentsStore.getState(), hostId).byId[agentId]?.name ??
+    listed ??
     // 本机智能体的自定义名称保存在 settings 中，状态尚未加载完成前可先行回退。
     (hostId === null ? configuredAgentName(agentId) : undefined) ??
-    AGENT_NAMES[harnessOf(agentId)]
+    known ??
+    agentId
   )
 }
 
@@ -601,6 +626,8 @@ export const AGENT_NAMES: Record<HarnessId, string> = {
   'fast-agent': 'fast-agent',
   minion: 'Minion Code',
   zcode: 'ZCode',
+  kiro: 'Kiro CLI',
+  trae: 'TRAE CLI',
   'fake-agent': 'Fake agent',
 }
 

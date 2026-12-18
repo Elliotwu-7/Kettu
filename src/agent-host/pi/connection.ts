@@ -18,6 +18,7 @@ import type { Platform } from '@shared/platform'
 import type {
   ConfigOption,
   PermissionOption,
+  SessionUsage,
   StopReason,
   TokenTotals,
   ToolEntry,
@@ -29,6 +30,7 @@ import {
   type AgentConnection,
   type AgentInit,
   type CollectedTurn,
+  type CollectOptions,
   type ConnectionHooks,
   type ForkPoint,
   type ListedSession,
@@ -170,6 +172,7 @@ import {
   subagentFallbackNoticeOutput,
   subagentModelPatch,
   subagentTitleRepairPatch,
+  summarizeSubagentUsage,
   type InspectReply,
   type SubagentDiffItem,
 } from './subagents'
@@ -427,6 +430,8 @@ interface Session {
   events: Promise<void>
   /** The text of each reply, for a session Kettu prompts for itself. */
   collected: string[] | null
+  /** Activity callback for an in-flight `collect` turn. */
+  collectActivity: (() => void) | null
 }
 
 type Deferred = (ctx: MapperContext) => MapperOutput | null
@@ -543,7 +548,7 @@ export class PiConnection implements AgentConnection {
   readonly closed: Promise<void>
   private resolveClosed!: () => void
   private done = false
-  private readonly cli: string
+  private cli: string
   private readonly version: string | null
   /** Kettu's extension, once `initialize` wrote it for a pi that takes MCP servers from one. */
   private extension: string | null = null
@@ -818,6 +823,7 @@ export class PiConnection implements AgentConnection {
       pendingInspectRefresh: new Set(),
       events: Promise.resolve(),
       collected: null,
+      collectActivity: null,
     }
     session.mapper = this.createSessionMapper(session)
     return session
@@ -1482,7 +1488,10 @@ export class PiConnection implements AgentConnection {
         offset: 0,
         forkResolved: false,
         skippedParentCount: 0,
-        mapper: new SessionMapper(cwd, undefined, { ignoreSessionInfo: true }),
+        mapper: new SessionMapper(cwd, undefined, {
+          ignoreSessionInfo: true,
+          fallbackModel: rec?.model ?? null,
+        }),
         watcher: null,
         debounce: null,
         reading: false,
@@ -1575,7 +1584,10 @@ export class PiConnection implements AgentConnection {
           scanned.parentEntryIds,
           resolved.isFork,
         )
-        const mapper = new SessionMapper(cwd, undefined, { ignoreSessionInfo: true })
+        const mapper = new SessionMapper(cwd, undefined, {
+          ignoreSessionInfo: true,
+          fallbackModel: prepared.model ?? registryRec?.model ?? scanned.model ?? null,
+        })
         let emittedConversation = false
         for (const entry of prepared.entries) {
           if (entry.type === 'session_info') continue
@@ -1625,11 +1637,56 @@ export class PiConnection implements AgentConnection {
     return { config: [], ...this.harness() }
   }
 
+  /**
+   * Lightweight offline usage reader for an unopened terminal Pi subagent: locates its local
+   * `.jsonl` session file, strips any forked parent prefix, and sums cumulative tokens and cost
+   * without constructing thread entries in memory.
+   */
+  async readSubagentUsage(sessionId: string, cwd: string | null): Promise<SessionUsage | null> {
+    if (this.done) return null
+    const parsed = parsePiSubagentSessionId(sessionId)
+    if (!parsed) return null
+    const parent = this.sessions.get(parsed.parentSessionId)
+    const effectiveCwd = cwd || parent?.cwd || null
+    const parentFile =
+      (await this.fileOf(parsed.parentSessionId, effectiveCwd)) ?? parent?.file ?? null
+    const registryRec = this.subagentRegistries.get(parsed.parentSessionId)?.get(sessionId)
+    const scanned = parentFile
+      ? await scanParentFileForSubagentMeta(parentFile, parsed.asyncId, parsed.childId)
+      : { parentEntryIds: new Set<string>() }
+    const folders = await this.piFolders()
+    const trustedRoots = [folders.sessions, ...(parentFile ? [path.dirname(parentFile)] : [])]
+    const resolved = await resolveSubagentSessionFile({
+      parentFile,
+      trustedRoots,
+      platform: this.platform,
+      knownSessionFile: registryRec?.sessionFile ?? scanned.sessionFile,
+      asyncId: parsed.asyncId,
+      childId: parsed.childId,
+      childRunId: registryRec?.childRunId ?? scanned.childRunId,
+      segments: parsed.segments,
+    })
+    if (!resolved) return null
+    const stored = await readPiSessionEntries(resolved.realFile).catch(() => null)
+    if (!stored) return null
+    const prepared = prepareSubagentBranchEntries(
+      stored.entries,
+      stored.leafId,
+      scanned.parentEntryIds,
+      resolved.isFork,
+    )
+    return summarizeSubagentUsage(
+      prepared.entries,
+      prepared.model ?? registryRec?.model ?? scanned.model ?? null,
+    )
+  }
+
   // The process.
 
   private async launch(session: Session, start: Start): Promise<Proc> {
     const { spec, env } = this.context
     const command = (await this.context.currentCli?.(this.cli)) ?? this.cli
+    this.cli = command
     const args = [...spec.args, '--no-themes']
     const extra: Record<string, string> = {}
     let permissionNonce: string | null = null
@@ -2300,13 +2357,18 @@ export class PiConnection implements AgentConnection {
     return turn.started || session.turn !== turn || state?.isStreaming === true
   }
 
-  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
-    return (await this.collectWithUsage(sessionId, prompt)).texts
+  async collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]> {
+    return (await this.collectWithUsage(sessionId, prompt, options)).texts
   }
 
   async collectWithUsage(
     sessionId: string,
     prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
   ): Promise<CollectedTurn> {
     const session = this.requireSession(sessionId)
     if (session.turn || session.busy || session.switching || session.pendingPrompt) {
@@ -2352,6 +2414,7 @@ export class PiConnection implements AgentConnection {
     const coldStartMs = hadWarmProc ? 0 : (proc.coldStartMs ?? 0)
     const texts: string[] = []
     session.collected = texts
+    session.collectActivity = options?.onActivity ?? null
     const { message, images } =
       typeof prompt === 'string' ? { message: prompt, images: [] } : promptMessage(prompt)
     if (session.pendingPrompt === pending) session.pendingPrompt = null
@@ -2360,6 +2423,7 @@ export class PiConnection implements AgentConnection {
       result = await this.run(session, proc, message, images)
     } finally {
       session.collected = null
+      session.collectActivity = null
     }
     const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
     const model =
@@ -2577,7 +2641,6 @@ export class PiConnection implements AgentConnection {
         await this.settled(session, proc, event.aborted === true)
         return
       case 'agent_end':
-      case 'turn_start':
       case 'turn_end':
         return
       case 'queue_update':
@@ -2602,8 +2665,10 @@ export class PiConnection implements AgentConnection {
         break
       case 'message_start':
         this.noteUserRef(session, proc, event.message)
+        if (event.message.role === 'assistant') session.collectActivity?.()
         break
       case 'message_update': {
+        session.collectActivity?.()
         const call = event.assistantMessageEvent.toolCall
         if (event.assistantMessageEvent.type === 'toolcall_end' && call) {
           this.noteBefore(session, proc, call.id, call.name, call.arguments)
@@ -2612,6 +2677,7 @@ export class PiConnection implements AgentConnection {
       }
       case 'message_end':
         this.noteUserRef(session, proc, event.message)
+        if (event.message.role === 'assistant') session.collectActivity?.()
         if (this.replied(session, proc, event.message)) return
         break
       case 'tool_execution_start':
@@ -3608,6 +3674,7 @@ export class PiConnection implements AgentConnection {
       skillRoots: session.options.skillRoots,
       localPlugins: session.options.localPlugins,
       piAgentDir: piAgentDir(merged, effectiveHome, this.platform),
+      autoAllow: new Set(piAutoAllowTools(session.options.mcpServers ?? [])),
       platform: this.platform,
       homeDir,
     }
@@ -4322,6 +4389,7 @@ export class PiConnection implements AgentConnection {
 
 /** Events the mapper takes no part of and nobody needs to hear about. */
 const QUIET: ReadonlySet<string> = new Set([
+  'turn_start',
   'message_start',
   'message_update',
   'message_end',

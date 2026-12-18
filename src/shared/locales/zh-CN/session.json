@@ -226,7 +226,19 @@
     "ssh_list_ports": "探测远程 SSH 端口",
     "ssh_forward_port": "转发远程 SSH 端口",
     "ssh_stop_forward": "管理 SSH 端口转发",
-    "register_project": "将文件夹添加为项目"
+    "list_bots": "列出 Bot",
+    "get_bot": "查看 Bot",
+    "create_bot": "新建 Bot",
+    "update_bot": "修改 Bot",
+    "delete_bot": "删除 Bot",
+    "request_bot_target_access": "请求 Bot 授权",
+    "read_bot_work": "查看 Bot 工作",
+    "answer_work_request": "回复工作请求",
+    "escalate_work_request": "上报工作请求",
+    "handoff_to_bot": "转交给 Bot",
+    "open_bot_chat": "打开 Bot 对话",
+    "register_project": "将文件夹添加为项目",
+    "unregister_project": "从侧边栏移除项目"
   },
   "agyTool": {
     "invoke_subagent": "启动子智能体",
@@ -595,7 +607,7 @@
     "remoteHint": "打开远程桌面即可实时观看或接管 {{host}} 的屏幕。",
     "openRemoteDesktop": "打开远程桌面",
     "remoteConnecting": "正在连接 {{host}} 的实时画面…",
-    "remoteRelayBlocked": "远程桌面视频流禁走官方免费中继；请通过局域网/VPN、P2P 或自建中继以实时旁观 {{host}}。",
+    "remoteRelayBlocked": "赞助中继池不承载远程桌面视频流；请通过局域网/VPN、P2P、优质中继池或自建中继以实时旁观 {{host}}。",
     "remoteWatchNote": "正在实时旁观 {{host}}；点击「接管」即可直接在画面中操作。",
     "remoteInteractiveNote": "你正在直接操控 {{host}}；完成后点击「交回」或「完成」即可继续。",
     "remoteDisplayLabel": "显示器 {{index}}"
@@ -1511,6 +1523,7 @@
       "worktreeHint": "需求在自己的工作树和分支上进行。",
       "worktreeNote": "需求在自己的工作树里进行，从 <base>{{base}}</base> 切出新分支，发出时由 Kettu 起名。",
       "textOnly": "需求只能是文字：去掉附件后再发出。",
+      "attachmentsDisabled": "工作流启动仅支持纯文本，暂不支持添加图片或文件附件。",
       "stepAgents": "请选择一个已启用的智能体来执行工作流步骤。",
       "previewFoot": "Auto 的步骤由智能体按需求复杂度与余量自动选模型",
       "previewFootAuto": "Auto 的步骤由智能体按需求复杂度与余量自动选模型",
@@ -1750,7 +1763,10 @@
   },
   "thread": {
     "label": "对话",
+    "loadOlder": "加载更早的消息",
     "olderFailed": "无法加载更早的消息",
+    "loadMore": "加载更多消息",
+    "gapFailed": "无法加载更多消息",
     "tokens_other": "{{tokens}} token",
     "phase": {
       "thinking": "正在思考",
@@ -1764,7 +1780,14 @@
       "approval": "等待你的授权",
       "question": "等待你的回答",
       "waiting_background": "等待后台任务",
+      "waiting_model": "等待模型响应",
       "working": "处理中"
+    },
+    "modelWait": {
+      "retrying": "等待模型响应 · 第 {{attempt}} 次重试",
+      "retryingOf": "等待模型响应 · 第 {{attempt}}/{{max}} 次重试",
+      "waitedPrefix": "已等待 ",
+      "lastError": "最近错误：{{error}}"
     },
     "resume": "继续",
     "continuePrompt": "继续",
@@ -1830,7 +1853,8 @@
       "filterCount": "{{matched}}/{{total}}",
       "noMatch": "没有消息包含“{{query}}”",
       "running": "运行中",
-      "loading": "加载中"
+      "loading": "加载中",
+      "jumpFailed": "无法跳转到该消息"
     },
     "jump": {
       "label": "跳到最新",
@@ -2852,7 +2876,7 @@
     "whoComputer": "{{agent}} 想修改这台电脑上 Kettu 的设置",
     "whoOther": "{{agent}} 想修改 {{computer}} 上 Kettu 的设置",
     "rows": "要修改的项",
-    "alwaysAsks": "这一项放宽权限，完全访问下也要你确认。",
+    "alwaysAsks": "这一项会放宽权限，非完全访问模式下需要你确认。",
     "view": "在设置中查看",
     "keep": "不改",
     "change": "修改",
@@ -2889,6 +2913,9 @@
     "whoOther_run": "{{agent}} 想立即运行 {{computer}} 上的一个定时任务",
     "rows": "定时任务的设置",
     "name": "名称",
+    "bot": "归属 Bot",
+    "noBot": "无（独立任务）",
+    "botWorkspace": "{{bot}} 的工作区",
     "state": "状态",
     "on": "开启",
     "off": "关闭",
@@ -3132,7 +3159,7 @@
       "cardLabel": "SSH 访问申请",
       "title": "{{agent}} 请求 SSH 访问",
       "subtitle_other": "{{host}} 上的 {{count}} 台服务器",
-      "prodNotice": "包含生产环境服务器。所有生产命令仍需逐条弹窗审批（即使处于 Full Access 模式）。",
+      "prodNotice": "包含生产环境服务器。非完全访问模式下，所有生产命令都需要逐条弹窗审批。",
       "durationLabel": "授权时长",
       "deny": "拒绝",
       "allowReadOnly": "仅允许只读",
@@ -3221,6 +3248,8 @@
     "actionFailed": "操作没有完成"
   },
   "channelReply": {
+    "title": "发送回复到「{{place}}」",
+    "sendAs": "以 {{name}} 身份",
     "waiting": "回帖等你发出 · <b>{{place}}</b>",
     "took": "做了 {{time}}",
     "audience": "群里的人都看得到 · 以「{{name}}」发",

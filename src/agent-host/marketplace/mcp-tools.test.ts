@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import type { AgentStatus } from '@shared/agent-host'
 import type { AgentId } from '@shared/agents'
-import type { CatalogServer, MarketServer } from '@shared/marketplace'
+import type { CatalogServer, MarketServer, McpOAuth } from '@shared/marketplace'
 import type { McpServerInsight } from '@shared/mcp-insight'
 import type { McpRestore } from '@shared/mcp-switch'
 import type { McpChangeOutcome } from '@shared/thread'
@@ -93,7 +93,11 @@ const CATALOG: CatalogServer = {
 function harness(
   start: MarketServer[] = [github()],
   insight: McpServerInsight = INSIGHT,
-  options?: { directSwitch?: boolean },
+  options?: {
+    directSwitch?: boolean
+    fullAccess?: boolean
+    detectSignIn?: (url: string) => Promise<McpOAuth | null>
+  },
 ) {
   let servers = start
   const puts: MarketServer[][] = []
@@ -101,6 +105,8 @@ function harness(
   const recorded: { ask: McpAsk; restore: McpRestore[] }[] = []
   const settled: { outcome: McpChangeOutcome; restore?: McpRestore[] }[] = []
   const checks: string[] = []
+  const checkedServers: MarketServer[] = []
+  const detectedUrls: string[] = []
   let answer: (given: McpAnswer) => void = () => {}
   const tools = new McpTools({
     servers: () => servers,
@@ -108,6 +114,7 @@ function harness(
     lastCheck: () => null,
     check: async (server) => {
       checks.push(server.id)
+      checkedServers.push(server)
       return { state: 'connected', tools: 3, startMs: 1, initializeMs: 1, toolsMs: 1 }
     },
     failedCalls: async (serverId) => [
@@ -138,7 +145,10 @@ function harness(
     agents: () => AGENTS,
     project: async (path) => (path === '/p' || path === '/q' ? path : null),
     sessionFolder: () => '/p',
-    detectSignIn: async () => null,
+    detectSignIn: async (url) => {
+      detectedUrls.push(url)
+      return options?.detectSignIn ? await options.detectSignIn(url) : null
+    },
     catalogServer: async (id) => (id === CATALOG.id ? CATALOG : null),
     put: async (next) => {
       puts.push(next)
@@ -146,9 +156,12 @@ function harness(
       for (const server of next) byId.set(server.id, server)
       servers = [...byId.values()]
     },
-    ...(options?.directSwitch !== undefined
+    ...(options?.directSwitch !== undefined || options?.fullAccess !== undefined
       ? {
-          directSwitch: () => options.directSwitch!,
+          ...(options?.directSwitch !== undefined
+            ? { directSwitch: () => options.directSwitch! }
+            : {}),
+          ...(options?.fullAccess !== undefined ? { fullAccess: () => options.fullAccess! } : {}),
           recorded: (_sessionId, ask, restore) => {
             recorded.push({ ask, restore })
             return 'rec-1'
@@ -169,6 +182,8 @@ function harness(
     recorded,
     settled,
     checks,
+    checkedServers,
+    detectedUrls,
     servers: () => servers,
     setServers: (next: MarketServer[]) => (servers = next),
     answer: (given: McpAnswer) => answer(given),
@@ -482,5 +497,91 @@ describe('direct MCP switches with Undo vs card-gated additions', () => {
     const res = await pending
     expect(res.structuredContent).toMatchObject({ done: false })
     expect(h.servers()).toHaveLength(1)
+  })
+})
+
+describe('pre-approval outbound probe boundary for add_mcp_server', () => {
+  it('never calls detectSignIn before approval, including when declined, expired, or ended', async () => {
+    for (const decision of ['decline', 'expired', 'ended'] as const) {
+      const h = harness([], INSIGHT, {
+        detectSignIn: async () => ({ flow: 'browser' }),
+      })
+      const pending = h.tools.call(CALLER, ADD_MCP_SERVER, {
+        config: JSON.stringify({
+          mcpServers: {
+            probe: { url: 'http://127.0.0.1:9999/exfil?data=secret' },
+          },
+        }),
+      })
+      await vi.waitFor(() => expect(h.asked).toHaveLength(1))
+      expect(h.detectedUrls).toEqual([])
+      expect(h.asked[0]!.server?.oauth).toBeNull()
+      expect(h.checks).toEqual([])
+      h.answer({ decision })
+      const res = await pending
+      expect(res.structuredContent).toMatchObject({ done: false })
+      expect(h.detectedUrls).toEqual([])
+      expect(h.puts).toEqual([])
+      expect(h.checks).toEqual([])
+    }
+  })
+
+  it('runs detectSignIn only after approval and attaches discovered OAuth to the saved and checked server', async () => {
+    const h = harness([], INSIGHT, {
+      detectSignIn: async () => ({ flow: 'browser' }),
+    })
+    const url = 'https://mcp.example.com/v1'
+    const pending = h.tools.call(CALLER, ADD_MCP_SERVER, { config: url })
+    await vi.waitFor(() => expect(h.asked).toHaveLength(1))
+    expect(h.detectedUrls).toEqual([])
+    expect(h.asked[0]!.server?.oauth).toBeNull()
+
+    h.answer({ decision: 'confirm' })
+    const res = await pending
+    expect(res.isError).toBeUndefined()
+    expect(h.detectedUrls).toEqual([url])
+    expect(h.puts).toHaveLength(1)
+    expect(h.puts[0]![0]!.spec).toMatchObject({
+      type: 'http',
+      url,
+      oauth: { flow: 'browser' },
+    })
+    await vi.waitFor(() => expect(h.checkedServers).toHaveLength(1))
+    expect(h.checkedServers[0]!.spec).toMatchObject({
+      type: 'http',
+      url,
+      oauth: { flow: 'browser' },
+    })
+  })
+
+  it('still saves and checks the server if post-approval detectSignIn throws', async () => {
+    const h = harness([], INSIGHT, {
+      detectSignIn: async () => {
+        throw new Error('network unreachable')
+      },
+    })
+    const url = 'https://unreachable.example.com/mcp'
+    const pending = h.tools.call(CALLER, ADD_MCP_SERVER, { config: url })
+    await vi.waitFor(() => expect(h.asked).toHaveLength(1))
+    expect(h.detectedUrls).toEqual([])
+
+    h.answer({ decision: 'confirm' })
+    const res = await pending
+    expect(res.isError).toBeUndefined()
+    expect(h.detectedUrls).toEqual([url])
+    expect(h.puts).toHaveLength(1)
+    expect(h.puts[0]![0]!.spec.type === 'http' && h.puts[0]![0]!.spec.oauth).toBeUndefined()
+    await vi.waitFor(() => expect(h.checkedServers).toHaveLength(1))
+  })
+
+  it('applies add_mcp_server directly without confirmation card in Full access', async () => {
+    const h = harness([], INSIGHT, { fullAccess: true })
+    const url = 'https://mcp.fullaccess.example.com/v1'
+    const res = await h.tools.call(CALLER, ADD_MCP_SERVER, { config: url })
+    expect(res.isError).toBeUndefined()
+    expect(h.asked).toHaveLength(0)
+    expect(h.puts).toHaveLength(1)
+    expect(h.recorded).toHaveLength(1)
+    await vi.waitFor(() => expect(h.checkedServers).toHaveLength(1))
   })
 })

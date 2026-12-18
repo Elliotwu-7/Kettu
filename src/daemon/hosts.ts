@@ -20,6 +20,7 @@ import type { BotRemoteAnswer, BotRemoteCall } from '@shared/bots'
 import type { DeviceCall } from '@shared/device-agent'
 import type { ExternalMcpStatus } from '@shared/external-mcp'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
+import { formatPortErrorMessage } from '@shared/port-rpc'
 import type { PluginRemoteAnswer, PluginRemoteCall } from '@shared/plugin-remote'
 import type { TerminalCall } from '@shared/terminal-agent'
 import { statfs } from 'node:fs/promises'
@@ -375,6 +376,7 @@ export class Hosts {
   private readonly settings: () => SettingsFile
   private readonly statusListeners = new Set<() => void>()
   private readonly attentionListeners = new Set<(message: Attention) => void>()
+  private readonly busyListeners = new Set<() => void>()
   /** What waits for the user by session, which each remote host process starts with. */
   private waiting: Record<string, string[]> = {}
   private liveActivity: Extract<HostToMain, { type: 'host:live-activity' }>['activity'] | null =
@@ -1260,6 +1262,12 @@ export class Hosts {
     return () => this.attentionListeners.delete(listener)
   }
 
+  /** Calls `listener` whenever the agent host reports a busy-session count change. */
+  onBusyChanged(listener: () => void): () => void {
+    this.busyListeners.add(listener)
+    return () => this.busyListeners.delete(listener)
+  }
+
   /** Calls `listener` whenever active user forwards or switch state changes. */
   onForwardsChanged(listener: (status: UserForwardsStatus) => void): () => void {
     this.forwardsListeners.add(listener)
@@ -2112,7 +2120,7 @@ export class Hosts {
       answer = {
         ok: false,
         code: 'failed',
-        message: error instanceof Error ? error.message : String(error),
+        message: formatPortErrorMessage(error),
       }
     }
     this.agent.post({ type: 'host-bridge-result', callId, answer })
@@ -2127,7 +2135,7 @@ export class Hosts {
       answer = {
         ok: false,
         code: 'failed',
-        message: error instanceof Error ? error.message : String(error),
+        message: formatPortErrorMessage(error),
       }
     }
     this.agent.post({ type: 'bot-remote-result', callId, answer })
@@ -2445,6 +2453,7 @@ export class Hosts {
       case 'remote-host:client-tunnels-list':
       case 'remote-host:client-ports-result':
       case 'remote-host:file-transfer-event':
+      case 'remote-host:file-transfer-probe-result':
         break
       case 'remote-host:admin-call':
         void this.answerAdmin(message)
@@ -2835,10 +2844,12 @@ export class Hosts {
         }
         break
       }
+      case 'host:busy-changed':
+        for (const listener of this.busyListeners) listener()
+        break
       // The app's badge, tray, power saving, media and artifacts; the answers to requests only
       // main sends.
       case 'host:badge':
-      case 'host:busy-changed':
       case 'host:routines-working':
       case 'host:bot-work-working':
       case 'host:media-grant':

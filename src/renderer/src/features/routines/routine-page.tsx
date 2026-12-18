@@ -1,7 +1,15 @@
 // A routine's page, and New routine, which uses the same fields before the routine exists: a bar
 // like the screens' heads, the settings cards on the left and its runs on the right.
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import {
   Alert02Icon,
   ArrowLeft01Icon,
@@ -15,7 +23,13 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { Project } from '@shared/agent-host'
+import { sortBotsByPriority } from '@shared/bot-sidebar-dedupe'
 import type { WorkflowPermissionMode } from '@shared/permission-modes'
+import {
+  activeRoutineEditingError,
+  displayedRoutineFields,
+  type RoutineSaveOutcome,
+} from '@shared/routine-editing-draft'
 import {
   DEFAULT_KEPT_RUN_SESSIONS,
   DEFAULT_SCHEDULE,
@@ -64,7 +78,7 @@ import {
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { AwayContent, WindowHostAway } from '@renderer/features/shell/window-host-away'
 import { basename } from '@renderer/lib/format'
-import { errorMessage, routineHost } from '@renderer/lib/host'
+import { botHost, botKey, errorMessage, hostOfBotKey, routineHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
@@ -75,17 +89,17 @@ import {
   type OptionValues,
 } from '@renderer/stores/agent-options'
 import { agentName, useAgentsStore } from '@renderer/stores/agents'
-import { sortedBots, useBotsStore } from '@renderer/stores/bots'
+import { botsOn, useBotsStore } from '@renderer/stores/bots'
 import { useHostDefaultAgent } from '@renderer/stores/host-scope'
 import { useProjectsStore } from '@renderer/stores/projects'
 import {
+  acquireRoutineDraftSaver,
   clearNewRoutineDraft,
-  clearRoutineEditingDraft,
+  disposeRoutineDraftSaver,
   hostTimeZoneOf,
   loadRoutinePage,
   routinesRead,
   setNewRoutineDraft,
-  setRoutineEditingDraft,
   useRoutinesStore,
 } from '@renderer/stores/routines'
 import { useSessionsStore } from '@renderer/stores/sessions'
@@ -209,98 +223,55 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
   const hostTimeZone = useRoutinesStore((s) => hostTimeZoneOf(s, hostId))
   const away = useWindowHostAway()?.id === hostId && hostId !== null
   const read = useRoutinesStore((s) => routinesRead(s, hostId).read)
-  const [error, setError] = useState<string | null>(null)
+  const [pageError, setPageError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null)
   const [openingRun, setOpeningRun] = useState(false)
-  const [initialDraft] = useState(
-    () => useRoutinesStore.getState().editingDrafts[routine.id] ?? null,
-  )
-  const [name, setName] = useState(initialDraft?.name ?? routine.name)
-  const [promptDraft, setPromptDraft] = useState<string | null>(() =>
-    initialDraft && initialDraft.prompt !== routine.prompt ? initialDraft.prompt : null,
-  )
-  const prompt = promptDraft ?? routine.prompt
+  const [saver] = useState(() => acquireRoutineDraftSaver(routine.id))
+  const draftState = useSyncExternalStore(saver.subscribe, saver.getState)
+  const [initialEditingPrompt] = useState(() => saver.getState().prompt.draft !== null)
+  const { name, prompt } = displayedRoutineFields(draftState, routine)
+  const error = activeRoutineEditingError(draftState) ?? pageError
   // A lower number of kept run sessions that would remove some, until it is confirmed.
   const [trimming, setTrimming] = useState<KeptRunSessions | null>(null)
   const nameCancelled = useRef(false)
 
-  // 同步尚未失焦保存的临时名称或提示词，切去其他会话再切回时不丢失未提交编辑。
+  // Keep external editingDrafts reconciled with live saved routine fields when the host updates.
   useEffect(() => {
-    if (name === routine.name && prompt === routine.prompt) {
-      clearRoutineEditingDraft(routine.id)
-    } else {
-      setRoutineEditingDraft(routine.id, { name, prompt })
-    }
-  }, [routine.id, routine.name, routine.prompt, name, prompt])
+    saver.syncDraft()
+  }, [saver, routine.name, routine.prompt])
+
+  const setNonDraftError = (message: string | null) => {
+    saver.clearErrors()
+    setPageError(message)
+  }
 
   const save = (changes: RoutineChanges) => {
-    setError(null)
+    setNonDraftError(null)
     useRoutinesStore
       .getState()
       .update(routine.id, changes)
-      .catch((failure: unknown) => setError(errorMessage(failure)))
+      .catch((failure: unknown) => setNonDraftError(errorMessage(failure)))
   }
 
   const saveName = () => {
+    setPageError(null)
     if (nameCancelled.current) {
       nameCancelled.current = false
-      setName(routine.name)
+      void saver.cancelName()
       return
     }
-    const next = name.trim()
-    if (!next || next === routine.name) {
-      setName(routine.name)
-      return
-    }
-    setError(null)
-    useRoutinesStore
-      .getState()
-      .update(routine.id, { name: next })
-      .then((view) => {
-        setName(view.name)
-        if (prompt === routine.prompt) clearRoutineEditingDraft(routine.id)
-      })
-      .catch((failure: unknown) => {
-        setName(routine.name)
-        setError(errorMessage(failure))
-      })
+    void saver.commit('name')
   }
 
-  const savePrompt = () => {
-    if (!prompt.trim()) {
-      setPromptDraft(null)
-      return
-    }
-    if (prompt === routine.prompt) {
-      setPromptDraft(null)
-      return
-    }
-    setError(null)
-    useRoutinesStore
-      .getState()
-      .update(routine.id, { prompt })
-      .then(() => {
-        setPromptDraft(null)
-        if (name === routine.name) clearRoutineEditingDraft(routine.id)
-      })
-      .catch((failure: unknown) => {
-        setPromptDraft(null)
-        setError(errorMessage(failure))
-      })
+  const savePrompt = (): Promise<RoutineSaveOutcome> => {
+    setPageError(null)
+    return saver.commit('prompt')
   }
 
   const revertPrompt = (previousValue: string) => {
-    setPromptDraft(null)
-    if (name === routine.name) clearRoutineEditingDraft(routine.id)
-    if (previousValue === routine.prompt) return
-    setError(null)
-    useRoutinesStore
-      .getState()
-      .update(routine.id, { prompt: previousValue })
-      .catch((failure: unknown) => {
-        setError(errorMessage(failure))
-      })
+    setPageError(null)
+    void saver.revertPrompt(previousValue)
   }
 
   const saveKept = (keptRunSessions: KeptRunSessions) => {
@@ -312,32 +283,32 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
   const stopping = !!activeRun && stoppingRunId === activeRun.id
 
   const runNow = () => {
-    setError(null)
+    setNonDraftError(null)
     useRoutinesStore
       .getState()
       .runNow(routine.id)
-      .catch((failure: unknown) => setError(errorMessage(failure)))
+      .catch((failure: unknown) => setNonDraftError(errorMessage(failure)))
   }
 
   const openRun = () => {
     if (!activeRun?.sessionId || openingRun) return
-    setError(null)
+    setNonDraftError(null)
     setOpeningRun(true)
     openActiveRun(routine)
-      .catch((failure: unknown) => setError(errorMessage(failure)))
+      .catch((failure: unknown) => setNonDraftError(errorMessage(failure)))
       .finally(() => setOpeningRun(false))
   }
 
   const stopRun = () => {
     if (!activeRun || stopping) return
-    setError(null)
+    setNonDraftError(null)
     setStoppingRunId(activeRun.id)
     useRoutinesStore
       .getState()
       .cancelRun(routine.id, activeRun.id)
       .catch((failure: unknown) => {
         setStoppingRunId(null)
-        setError(errorMessage(failure))
+        setNonDraftError(errorMessage(failure))
       })
   }
 
@@ -404,13 +375,13 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
               title={t('routine.rename')}
               autoComplete="off"
               spellCheck={false}
-              onChange={(event) => setName(event.target.value)}
+              onChange={(event) => saver.edit('name', event.target.value)}
               onBlur={saveName}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
                   event.preventDefault()
                   event.currentTarget.blur()
-                } else if (event.key === 'Escape') {
+                } else if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
                   event.preventDefault()
                   nameCancelled.current = true
                   event.currentTarget.blur()
@@ -529,14 +500,14 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
             projectHost={hostId}
             prompt={prompt}
             savedPrompt={routine.prompt}
-            initialEditingPrompt={initialDraft !== null && initialDraft.prompt !== routine.prompt}
-            onPrompt={setPromptDraft}
+            initialEditingPrompt={initialEditingPrompt}
+            onPrompt={(value) => saver.edit('prompt', value)}
             onPromptBlur={savePrompt}
             onPromptRevert={revertPrompt}
             projectPath={routine.projectPath}
             noProject={routine.projectPath === null}
             onProject={(projectPath) => save({ projectPath })}
-            onProjectError={setError}
+            onProjectError={setNonDraftError}
             agentId={routine.agentId}
             values={optionValues(routine.options)}
             onChoose={(agentId, model) => {
@@ -549,6 +520,7 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
               save({
                 agentId,
                 options: routineOptions(entry, next, agentId),
+                ...(routine.inheritBotAgent ? { inheritBotAgent: false } : {}),
               })
             }}
             onValues={(optionId, value) => {
@@ -562,6 +534,7 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
                   },
                   routine.agentId,
                 ),
+                ...(routine.inheritBotAgent ? { inheritBotAgent: false } : {}),
               })
             }}
             timeLimit={routine.timeLimitMinutes}
@@ -572,13 +545,18 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
             onScope={(scope) => save({ scope })}
             readRoots={routine.readRoots ?? []}
             onReadRoots={(readRoots) => save({ readRoots })}
-            onReadRootsError={setError}
+            onReadRootsError={setNonDraftError}
             permissionMode={routine.permissionMode ?? null}
             onPermissionMode={(permissionMode) => save({ permissionMode })}
             allowSubsessions={routine.allowSubsessions === true}
             onAllowSubsessions={(allowSubsessions) => save({ allowSubsessions })}
             botId={routine.botId ?? null}
-            onBotId={(botId) => save({ botId })}
+            onBotId={(botId) =>
+              save({
+                botId,
+                ...(botId === null && routine.inheritBotAgent ? { inheritBotAgent: false } : {}),
+              })
+            }
             schedule={routine.trigger.schedule}
             savedSchedule={routine.trigger.schedule}
             done={routine.state === 'done'}
@@ -597,7 +575,7 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
             if (!open) setDeleting(false)
           }}
           onDeleted={() => {
-            clearRoutineEditingDraft(routine.id)
+            disposeRoutineDraftSaver(routine.id)
             openRoutines({ toList: true, restoreScroll: true })
           }}
         />
@@ -746,9 +724,13 @@ function NewRoutine({
   const [allowSubsessions, setAllowSubsessions] = useState(
     restoredDraft ? restoredDraft.allowSubsessions : copy?.draft.allowSubsessions === true,
   )
-  const [botId, setBotId] = useState<string | null>(
-    restoredDraft ? restoredDraft.botId : (copy?.draft.botId ?? bot),
-  )
+  const [botId, setBotId] = useState<string | null>(() => {
+    if (restoredDraft) return restoredDraft.botId
+    if (copy) return copy.hostId === hostId ? (copy.draft.botId ?? null) : null
+    if (!bot) return null
+    const botHome = useBotsStore.getState().homes[bot] ?? botHost(bot)
+    return botHome === hostId ? bot : null
+  })
   const [schedule, setSchedule] = useState<Schedule>(() =>
     restoredDraft
       ? cloneSchedule(restoredDraft.schedule)
@@ -843,7 +825,7 @@ function NewRoutine({
           scope,
           ...(permissionMode !== null ? { permissionMode } : {}),
           ...(allowSubsessions ? { allowSubsessions: true } : {}),
-          ...(hostId === null && botId ? { botId } : {}),
+          ...(botId ? { botId } : {}),
           timeLimitMinutes: timeLimit,
           keptRunSessions: kept,
         },
@@ -946,6 +928,7 @@ function NewRoutine({
                 setAgentId(start)
                 setValues(initialValues(start, on))
                 setReadRoots([])
+                setBotId(null)
               }
             }}
             onProjectError={setError}
@@ -977,7 +960,7 @@ function NewRoutine({
             onPermissionMode={setPermissionMode}
             allowSubsessions={allowSubsessions}
             onAllowSubsessions={setAllowSubsessions}
-            botId={hostId === null ? botId : null}
+            botId={botId}
             onBotId={setBotId}
             schedule={schedule}
             savedSchedule={null}
@@ -1103,7 +1086,7 @@ function RoutineFields({
   savedPrompt?: string
   initialEditingPrompt?: boolean
   onPrompt: (prompt: string) => void
-  onPromptBlur?: () => void
+  onPromptBlur?: () => void | RoutineSaveOutcome | Promise<RoutineSaveOutcome>
   onPromptRevert?: (previousValue: string) => void
   promptField?: RefObject<HTMLTextAreaElement | null>
   projectPath: string | null
@@ -1143,7 +1126,32 @@ function RoutineFields({
   const { t: tBots } = useTranslation('bots')
   const projects = useProjectsStore((s) => s.projects)
   const botsById = useBotsStore((s) => s.byId)
-  const localBots = hostId === null ? sortedBots(botsById) : []
+  const botHomes = useBotsStore((s) => s.homes)
+  const botsKnown = useBotsStore((s) => (hostId ?? '') in s.syncedAt)
+  useEffect(() => {
+    const state = useBotsStore.getState()
+    if ((hostId ?? '') in state.syncedAt) return
+    void state.load(hostId)
+  }, [hostId])
+  const hostBots = sortBotsByPriority(botsOn(botsById, botHomes, hostId))
+  const scopedBotId =
+    botId === null ? null : hostOfBotKey(botId) === null ? botKey(hostId, botId) : botId
+  const hasSelectedBot = scopedBotId !== null && hostBots.some((bot) => bot.id === scopedBotId)
+  const botOptions = [
+    { value: '', label: tBots('channels.routineAssignNone') },
+    ...(scopedBotId !== null && !hasSelectedBot
+      ? [
+          {
+            value: scopedBotId,
+            label: botsKnown ? t('row.missingBot') : tBots('work.botFallback'),
+          },
+        ]
+      : []),
+    ...hostBots.map((bot) => ({
+      value: bot.id,
+      label: `${bot.name} (@${bot.handle})`,
+    })),
+  ]
   const project: Project | null =
     projectPath === null
       ? null
@@ -1198,21 +1206,15 @@ function RoutineFields({
             />
           </span>
         </Row>
-        {localBots.length > 0 && (
+        {(hostBots.length > 0 || scopedBotId !== null) && (
           <Row
             title={tBots('channels.routineAssignTitle')}
             note={tBots('channels.routineAssignHint')}
           >
             <Select
               label={tBots('channels.routineAssignTitle')}
-              value={botId ?? ''}
-              options={[
-                { value: '', label: tBots('channels.routineAssignNone') },
-                ...localBots.map((bot) => ({
-                  value: bot.id,
-                  label: `${bot.name} (@${bot.handle})`,
-                })),
-              ]}
+              value={scopedBotId ?? ''}
+              options={botOptions}
               onChange={(value) => onBotId(value ? value : null)}
             />
           </Row>

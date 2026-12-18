@@ -8,7 +8,12 @@ import { harnessOf, isStartMode } from '@shared/agents'
 import { carriedLevel, modelHasNoLevels } from '@shared/effort'
 import { resolveInheritedParentMode } from '@shared/permission-modes'
 import type { ModelProvider } from '@shared/providers'
-import { isSpeedOption, modelHasNoSpeeds, speedValueForOption } from '@shared/speed-option'
+import {
+  isSpeedOption,
+  modelHasNoSpeeds,
+  speedValueForOption,
+  translateSpeedValue,
+} from '@shared/speed-option'
 import { isConfigValue, type AgentId, type ConfigOption, type HarnessId } from '@shared/thread'
 import { harnessReason, programHere, sharedReason } from '@renderer/features/agents/harness-problem'
 import { cliOutdated, listedInstalled, readiness } from '@renderer/features/agents/readiness'
@@ -312,11 +317,16 @@ export function preparedConfig(
       return [pick !== null ? { ...base, value: pick } : base]
     }
     if (isSpeedOption(option) && typeof pickedModel === 'string') {
-      // 目标模型已知不支持速度档位时，在等待上游返回前立即隐藏旧速度选项。
+      // Hide speed immediately when the target model is known to offer no speed tiers.
       if (noSpeed) return []
       const base = speeds?.[pickedModel] ?? option
       const pick = speedValueForOption(base, picks)
-      return [pick !== null ? { ...base, value: pick } : base]
+      if (pick !== null) return [{ ...base, value: pick }]
+      const carried = translateSpeedValue(base, option.id, option.value)
+      if (carried !== null) return [{ ...base, value: carried }]
+      if (base.type === 'boolean') return [{ ...base, value: false }]
+      const standard = translateSpeedValue(base, 'service-tier', 'default')
+      return [standard !== null ? { ...base, value: standard } : base]
     }
     const pick = heldBy(option, picks[option.id], true)
     return [pick !== null ? { ...option, value: pick } : option]
@@ -435,7 +445,15 @@ export function startValues(
       )
     : startConfig(entry!, picks, flags)
   const model = entry?.config.find((o) => o.category === 'model' && o.type === 'select')
-  const ownModel = !model || config.find((o) => o.id === model.id)?.value === model.value
+  const selectedModel = model ? config.find((o) => o.id === model.id)?.value : undefined
+  const ownModel = !model || selectedModel === model.value
+  const defaultValueOf = (option: ConfigOption): string | boolean | undefined => {
+    if (entry && !entry.provisional && isSpeedOption(option) && typeof selectedModel === 'string') {
+      const perModel = entry.speeds?.[selectedModel]
+      if (perModel && perModel.id === option.id) return perModel.value
+    }
+    return defaults.get(option.id)
+  }
   const values: OptionValues = {}
   for (const option of config) {
     // For a sub-session without a prepared session, leave an unpicked inherited mode to the host
@@ -450,6 +468,7 @@ export function startValues(
     const picked =
       (start?.optionId === option.id || inherited?.optionId === option.id) &&
       picks[option.id] === option.value
+    const speedPicked = isSpeedOption(option) && speedValueForOption(option, picks) === option.value
     const preparedMode = flags.prepared !== undefined && option.category === 'mode'
     const level = option.category === 'thought_level' && !ownModel
     const rememberedHeld =
@@ -461,10 +480,11 @@ export function startValues(
     const overridesRemembered = rememberedHeld !== null && rememberedHeld !== option.value
     if (
       picked ||
+      speedPicked ||
       preparedMode ||
       level ||
       overridesRemembered ||
-      defaults.get(option.id) !== option.value
+      defaultValueOf(option) !== option.value
     ) {
       values[option.id] = option.value
     }
@@ -622,6 +642,7 @@ export function menuGroups(
   query: string,
   contains: (text: string, query: string) => boolean,
   expanded: AgentId | null = null,
+  extraCount = 0,
 ): MenuGroup[] {
   const q = query.trim()
   const groups: MenuGroup[] = []
@@ -644,9 +665,16 @@ export function menuGroups(
       const providerReads = lists.all.filter((r) => decodeProviderModelChoice(r.value) !== null)
       const items: string[] = []
       if (official) {
-        items.push(...keys(official.main))
-        if (official.more.length > 0) items.push(moreKey(agent.agentId))
-        if (expanded === agent.agentId) items.push(...keys(moreInOrder(official.more)))
+        const orderedMore = moreInOrder(official.more)
+        const promoted = Math.min(Math.max(0, extraCount), orderedMore.length)
+        const visibleMain =
+          promoted > 0 ? [...official.main, ...orderedMore.slice(0, promoted)] : official.main
+        const remainingMore = promoted > 0 ? orderedMore.slice(promoted) : orderedMore
+        items.push(...keys(visibleMain))
+        if (remainingMore.length > 0) items.push(moreKey(agent.agentId))
+        if (expanded === agent.agentId && remainingMore.length > 0) {
+          items.push(...keys(remainingMore))
+        }
       }
       if (providerReads.length > 0) items.push(...keys(providerReads))
       groups.push({ agentId: agent.agentId, items })

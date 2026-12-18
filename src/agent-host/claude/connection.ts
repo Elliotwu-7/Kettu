@@ -25,6 +25,7 @@ import {
   type AgentInit,
   type AuthMethodInfo,
   type CollectedTurn,
+  type CollectOptions,
   type FolderHooks,
   type ForkPoint,
   type ListedSession,
@@ -46,7 +47,8 @@ import {
 } from '../connection'
 import type { HostedContext } from '../driver'
 import { formFields, isWebUrl } from '../elicitation'
-import { getEnv, type Env } from '../find-command'
+import { hasQuotaOrRateLimitJsonError } from '../errors'
+import { deleteEnv, getEnv, type Env } from '../find-command'
 import { t } from '../i18n'
 import { frontmatter } from '../marketplace/frontmatter'
 import {
@@ -59,6 +61,7 @@ import {
   type MapperEffect,
   type MapperOutput,
 } from '../session-updates'
+import { isClaudeRowlessCall } from '../plan-tool'
 import { SERVICE_NAME } from '../service-name'
 import { GATEWAY_TOOL } from '../tool-gateway'
 import { nativeSidePrompt, sideOverridesDiffer } from '../side-chat'
@@ -97,6 +100,7 @@ import {
   ANSWER_IN_REPLY,
   answeredMode,
   BUILD_MODES,
+  CANCELLED,
   OTHER_ANSWER,
   pendingQuestions,
   permissionOptions,
@@ -106,9 +110,11 @@ import {
   questionAnswers,
   questionOptions,
   QUESTIONS_SKIPPED,
+  REJECTED,
 } from './permissions'
 import { findClaudeTranscript } from '../prompt-cache'
 import { readSettings } from '../settings-file'
+import { applyEntrypoint } from './entrypoint'
 import { removeFlagSettings, writeFlagSettings, writeMcpConfig } from './flag-settings'
 import { buildOfficialClaudeIsolationEnv } from '../providers/adapters'
 import { folderHooks, heldEnv, heldHelpers } from './project-hooks'
@@ -151,6 +157,8 @@ import type {
   PermissionMode,
   PermissionResult,
   PostModelSwitchHookInput,
+  PreToolUseHookInput,
+  PreToolUseHookOutput,
   PromptSuggestionMessage,
   Query,
   QueryOptions,
@@ -173,12 +181,15 @@ export const WORKTREE_TOOLS = ['EnterWorktree', 'ExitWorktree'] as const
 export type LoadSdk = (entry: string) => Promise<ClaudeSdk>
 
 const CONFIG_DIR = 'CLAUDE_CONFIG_DIR'
+/** Serializes temporary process.env[CONFIG_DIR] mutations across all ClaudeConnection instances. */
+let configDirEnvQueue: Promise<unknown> = Promise.resolve()
 const CLI_VARIABLE = 'CLAUDE_CODE_EXECUTABLE'
 const LIST_PAGE = 1000
 const PENDING_SESSIONS = 32
 const PENDING_DELIVERIES = 2000
 const PENDING_TTL_MS = 60_000
 const CLOSED_SESSIONS = 256
+const PLUGIN_CHECKED_TOOLS_LIMIT = 256
 /** Accepted pages that have not reported done; the oldest is forgotten past this. */
 const OPEN_PAGES = 64
 const TITLE_CONTEXT = 1000
@@ -225,6 +236,21 @@ function hiddenUserSettings(settings: Record<string, unknown>): Record<string, u
 /** How Claude Code says a request failed for want of a sign-in. */
 const SIGN_IN_TEXT =
   /please run \/login|not logged in|invalid api key|oauth token (has expired|revoked)|authentication_failed/i
+
+/**
+ * Classifies whether a Claude Code turn error requires sign-in.
+ * Checks structured JSON `type`/`code` for quota or rate-limit rejections first so HTTP 403
+ * gateway quota errors (which the CLI may tag as `authentication_failed`) stay ordinary errors.
+ */
+export function isClaudeSignInError(
+  failure: string | null,
+  text: string,
+  notice?: string | null,
+): boolean {
+  if (hasQuotaOrRateLimitJsonError(text)) return false
+  if (notice && notice !== text && hasQuotaOrRateLimitJsonError(notice)) return false
+  return failure === 'authentication_failed' || SIGN_IN_TEXT.test(text)
+}
 
 class Input implements AsyncIterable<UserInput> {
   private readonly items: UserInput[] = []
@@ -283,6 +309,8 @@ interface Turn {
   texts: string[] | null
   /** The agent's text as it streams, for `answer`. */
   onText: ((text: string) => void) | null
+  /** Reports incremental output or reasoning activity during `collect`. */
+  onActivity: (() => void) | null
   /** Claude Code started it between Kettu's turns, so its end goes to the host as an effect. */
   byAgent: boolean
 }
@@ -354,12 +382,22 @@ interface Session {
   deferredIdleBackground: { listed: boolean } | null
   /** 由用户或宿主显式调用 `stopTask` 停止的任务 ID，结束时无需等待唤醒交接窗口。 */
   stoppedTasks: Set<string>
+  /** Auto-allowed MCP tool names (`mcp__<server>__<tool>`) for this session. */
+  autoAllowedTools: ReadonlySet<string>
   /** Kettu built-in tools auto-allowed for this session (also honored behind `call_kettu_tool`). */
   kettuAutoAllow: ReadonlySet<string>
+  /** Tool use IDs already cleared by permission plugins in `PreToolUse` to avoid double checks. */
+  pluginCheckedTools: Set<string>
   /** Whether this process was opened with native `promptSuggestions: true`. */
   suggestionsEnabled: boolean
   /** Last pause state sent via `set_prompt_suggestions_paused` (a new CLI process starts unpaused). */
   suggestionsPaused: boolean
+}
+
+interface PendingPrompt {
+  cancelled: boolean
+  cancel(): void
+  reject(error: Error): void
 }
 
 interface Pending {
@@ -399,6 +437,7 @@ function newTurn(
     failure: null,
     texts,
     onText: null,
+    onActivity: null,
     byAgent: false,
   }
 }
@@ -473,6 +512,34 @@ function claudeServers(servers: readonly McpServer[]): Record<string, McpServerC
           },
     ]),
   )
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function toolInputRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+/** Regex matcher scoping `PreToolUse` only to MCP servers with auto-allowed tools or Kettu's gateway. */
+function mcpPreToolUseMatcher(servers: readonly McpServer[]): string | null {
+  const names = [
+    ...new Set(
+      servers.flatMap((server) =>
+        server.type !== 'stdio' &&
+        ((server.autoAllow?.length ?? 0) > 0 || server.name === SERVICE_NAME)
+          ? [server.name]
+          : [],
+      ),
+    ),
+  ]
+  if (names.length === 0) return null
+  return names.length === 1
+    ? `^mcp__${escapeRegExp(names[0]!)}__`
+    : `^mcp__(?:${names.map(escapeRegExp).join('|')})__`
 }
 
 function errorText(error: unknown): string {
@@ -718,6 +785,10 @@ export class ClaudeConnection implements AgentConnection {
   private readonly sessions = new Map<string, Session>()
   private readonly targets = new Map<string, SessionTarget>()
   private readonly pending = new Map<string, Pending>()
+  /** Prompts awaiting `ready()` by session id so `cancel()` aborts dispatch even across reopens. */
+  private readonly pendingPrompts = new Map<string, PendingPrompt>()
+  /** Shared in-flight `ready()` handles so retries after pre-dispatch cancel avoid duplicate reopens. */
+  private readonly readying = new Map<string, { active: boolean; promise: Promise<Session> }>()
   private readonly unregistered = new Set<string>()
   /** The session each subagent's task runs under. */
   private readonly children = new Map<string, string>()
@@ -725,7 +796,6 @@ export class ClaudeConnection implements AgentConnection {
   private readonly asking = new Map<string, number>()
   /** The entry of each accepted `url` request, by elicitation id, until its server reports done. */
   private readonly openPages = new Map<string, { targetId: string; entryId: string }>()
-  private envQueue: Promise<unknown> = Promise.resolve()
   private account: string | null = null
   private readonly terminalCommands: TerminalCommands
   private readonly wakeupHandoffMs: number
@@ -770,6 +840,12 @@ export class ClaudeConnection implements AgentConnection {
   close(): void {
     if (this.done) return
     this.done = true
+    for (const entry of this.readying.values()) entry.active = false
+    this.readying.clear()
+    for (const pending of this.pendingPrompts.values()) {
+      pending.reject(this.closedError())
+    }
+    this.pendingPrompts.clear()
     for (const session of this.sessions.values()) {
       const turn = session.turn
       session.turn = null
@@ -787,7 +863,15 @@ export class ClaudeConnection implements AgentConnection {
 
   /** The agent's environment with its own variables, as Claude Code gets it. */
   private get env(): Env {
-    return { ...this.context.env, ...this.context.spec.env }
+    const merged: Env = { ...this.context.env, ...this.context.spec.env }
+    const platform: Platform =
+      this.context.platform ??
+      (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin')
+    if (this.cli && getEnv(merged, CLI_VARIABLE, platform) !== undefined) {
+      deleteEnv(merged, CLI_VARIABLE, platform)
+      merged[CLI_VARIABLE] = this.cli
+    }
+    return merged
   }
 
   /** Where Claude Code keeps its Plan mode plans: `plans` in its configuration folder. */
@@ -937,8 +1021,8 @@ export class ClaudeConnection implements AgentConnection {
         else process.env[CONFIG_DIR] = before
       }
     }
-    const next = this.envQueue.then(run, run)
-    this.envQueue = next.catch(() => {})
+    const next = configDirEnvQueue.then(run, run)
+    configDirEnvQueue = next.catch(() => {})
     return next
   }
 
@@ -1096,7 +1180,26 @@ export class ClaudeConnection implements AgentConnection {
     return same[point.occurrence - 1]?.uuid ?? null
   }
 
+  private dropReadying(sessionId: string): void {
+    const entry = this.readying.get(sessionId)
+    if (entry) {
+      entry.active = false
+      this.readying.delete(sessionId)
+    }
+    const pending = this.pendingPrompts.get(sessionId)
+    if (pending) {
+      pending.reject(
+        new AgentRequestError(
+          'agent_error',
+          t('agentRun.notOpen', { id: sessionId }),
+          RESOURCE_NOT_FOUND,
+        ),
+      )
+    }
+  }
+
   async closeSession(sessionId: string): Promise<void> {
+    this.dropReadying(sessionId)
     const session = this.sessions.get(sessionId)
     if (!session) return
     this.sessions.delete(sessionId)
@@ -1104,6 +1207,7 @@ export class ClaudeConnection implements AgentConnection {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
+    this.dropReadying(sessionId)
     const session = this.sessions.get(sessionId)
     if (session) {
       this.sessions.delete(sessionId)
@@ -1362,7 +1466,9 @@ export class ClaudeConnection implements AgentConnection {
       wakeupHandoff: null,
       deferredIdleBackground: null,
       stoppedTasks: new Set(),
+      autoAllowedTools: new Set(),
       kettuAutoAllow: new Set(),
+      pluginCheckedTools: new Set(),
       suggestionsEnabled: false,
       suggestionsPaused: false,
     }
@@ -1383,6 +1489,11 @@ export class ClaudeConnection implements AgentConnection {
       ...(providerFlagEnv ?? {}),
     }
     const flags: Record<string, unknown> = {}
+    // Default thinking summaries on for visible sessions so newer models still stream thinking
+    // blocks unless the resolved settings already configure showThinkingSummaries.
+    if (!hidden && settings.known && typeof settings.values.showThinkingSummaries !== 'boolean') {
+      flags.showThinkingSummaries = true
+    }
     // Through the SDK, Claude Code runs the hooks and the helper commands of a folder's own
     // settings without asking, the helpers as soon as it starts, and takes its env, which may send
     // requests and sign-ins elsewhere; a hidden session runs no hooks.
@@ -1465,10 +1576,12 @@ export class ClaudeConnection implements AgentConnection {
     // `setMcpServers`: tokens stay off the command line and Kettu's copies shadow Claude Code's
     // own configuration before Claude Code spawns any duplicate servers.
     const mcpServers = claudeServers(servers)
-    const allowedTools = servers.flatMap((server) =>
-      server.type === 'stdio'
-        ? []
-        : (server.autoAllow ?? []).map((tool) => `mcp__${server.name}__${tool}`),
+    session.autoAllowedTools = new Set(
+      servers.flatMap((server) =>
+        server.type === 'stdio'
+          ? []
+          : (server.autoAllow ?? []).map((tool) => `mcp__${server.name}__${tool}`),
+      ),
     )
     const kettuServer = servers.find(
       (server) => server.type !== 'stdio' && server.name === SERVICE_NAME,
@@ -1476,6 +1589,7 @@ export class ClaudeConnection implements AgentConnection {
     session.kettuAutoAllow = new Set(
       kettuServer && kettuServer.type !== 'stdio' ? (kettuServer.autoAllow ?? []) : [],
     )
+    const preToolUseMatcher = bare ? null : mcpPreToolUseMatcher(servers)
     const plugins = bare
       ? []
       : (options.localPlugins ?? []).map((folder) => ({ type: 'local' as const, path: folder }))
@@ -1489,6 +1603,14 @@ export class ClaudeConnection implements AgentConnection {
           ...(options.botContext ? [options.botContext] : []),
         ]
     const cli = await this.runnableCli()
+    const cliPlatform: Platform =
+      this.context.platform ??
+      (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin')
+    if (getEnv(env as Env, CLI_VARIABLE, cliPlatform) !== undefined) {
+      deleteEnv(env as Env, CLI_VARIABLE, cliPlatform)
+      env[CLI_VARIABLE] = cli
+    }
+    applyEntrypoint(env as Env, cliPlatform)
     // Written last, so nothing that could still fail leaves them behind.
     const launchFiles: string[] = []
     let settingsFile: string | null = null
@@ -1578,7 +1700,9 @@ export class ClaudeConnection implements AgentConnection {
       // Hidden utility sessions (`sample`, `titles`) get no tools or user MCP servers at all.
       tools: bare ? [] : { type: 'preset', preset: 'claude_code' },
       ...(bare ? { strictMcpConfig: true } : {}),
-      ...(allowedTools.length > 0 && !bare ? { allowedTools } : {}),
+      // Do not pass bare mcp__* entries in allowedTools: the SDK emits
+      // CLAUDE_SDK_CAN_USE_TOOL_SHADOWED and bypasses canUseTool and permission plugins.
+      // Auto-allowed MCP tools are approved via PreToolUse (with canUseTool fallback).
       // Kettu keeps a session in its folder: the panels, the diffs and the permission scope follow
       // that folder, and a worktree is Kettu's to make.
       ...(bare ? {} : { disallowedTools: [...WORKTREE_TOOLS] }),
@@ -1589,6 +1713,19 @@ export class ClaudeConnection implements AgentConnection {
       onElicitation: (request, { signal, requestId }) =>
         this.elicit(session, request, requestId, signal),
       hooks: {
+        ...(preToolUseMatcher
+          ? {
+              PreToolUse: [
+                {
+                  matcher: preToolUseMatcher,
+                  hooks: [
+                    (hookInput, toolUseId, { signal }) =>
+                      this.preToolUse(session, hookInput, toolUseId, signal),
+                  ],
+                },
+              ],
+            }
+          : {}),
         PostModelSwitch: [
           {
             hooks: [
@@ -1751,6 +1888,7 @@ export class ClaudeConnection implements AgentConnection {
   private stop(session: Session): Promise<void> {
     this.clearWakeupHandoff(session)
     session.stoppedTasks.clear()
+    session.pluginCheckedTools.clear()
     const { query, input, process: child } = session
     session.query = null
     session.input = null
@@ -1791,6 +1929,7 @@ export class ClaudeConnection implements AgentConnection {
     if (current) {
       this.clearWakeupHandoff(session)
       session.stoppedTasks.clear()
+      session.pluginCheckedTools.clear()
       session.query = null
       session.input?.close()
       session.input = null
@@ -1808,7 +1947,7 @@ export class ClaudeConnection implements AgentConnection {
     else if (turn.error) turn.reject(turn.error)
     else if (turn.failure) {
       const text = turn.notice || turn.failure
-      const signIn = turn.failure === 'authentication_failed' || SIGN_IN_TEXT.test(text)
+      const signIn = isClaudeSignInError(turn.failure, text, turn.notice)
       const missing = !signIn && missingSession(text)
       turn.reject(
         new AgentRequestError(
@@ -1908,6 +2047,7 @@ export class ClaudeConnection implements AgentConnection {
           .join('')
         if (text) {
           turn?.texts?.push(text)
+          turn?.onActivity?.()
           this.noteTitle(session, text)
         }
       }
@@ -1924,6 +2064,15 @@ export class ClaudeConnection implements AgentConnection {
       const top = !stream.parent_tool_use_id && !stream.agent_id
       if (!turn && top && event.type === 'message_start' && !session.options.hidden) {
         turn = this.agentTurn(session)
+      }
+      if (
+        turn?.onActivity &&
+        top &&
+        (event.type === 'message_start' ||
+          event.type === 'content_block_start' ||
+          event.type === 'content_block_delta')
+      ) {
+        turn.onActivity()
       }
       if (
         turn?.onText &&
@@ -2131,7 +2280,7 @@ export class ClaudeConnection implements AgentConnection {
         (result.subtype === 'success' ? result.result : result.errors?.join('\n')) ||
         turn.notice ||
         result.subtype
-      const signIn = turn.failure === 'authentication_failed' || SIGN_IN_TEXT.test(text)
+      const signIn = isClaudeSignInError(turn.failure, text, turn.notice)
       const missing = !signIn && missingSession(text)
       turn.error = new AgentRequestError(
         signIn ? 'auth_required' : 'agent_error',
@@ -2331,7 +2480,21 @@ export class ClaudeConnection implements AgentConnection {
   // Turns.
 
   /** The session, its query opened again when it ended or its sign-in failed. */
-  private async ready(sessionId: string): Promise<Session> {
+  private ready(sessionId: string): Promise<Session> {
+    const existing = this.readying.get(sessionId)
+    if (existing) return existing.promise
+    const entry: { active: boolean; promise: Promise<Session> } = {
+      active: true,
+      promise: Promise.resolve() as unknown as Promise<Session>,
+    }
+    this.readying.set(sessionId, entry)
+    entry.promise = this.ensureReady(sessionId, () => entry.active).finally(() => {
+      if (this.readying.get(sessionId) === entry) this.readying.delete(sessionId)
+    })
+    return entry.promise
+  }
+
+  private async ensureReady(sessionId: string, isCurrent: () => boolean): Promise<Session> {
     const session = this.sessions.get(sessionId)
     if (!session) {
       throw new AgentRequestError(
@@ -2341,7 +2504,23 @@ export class ClaudeConnection implements AgentConnection {
       )
     }
     if (session.query && !session.stale && (session.turn || !(await this.released(session)))) {
+      if (this.done) throw this.closedError()
+      if (!isCurrent() || this.sessions.get(sessionId) !== session) {
+        throw new AgentRequestError(
+          'agent_error',
+          t('agentRun.notOpen', { id: sessionId }),
+          RESOURCE_NOT_FOUND,
+        )
+      }
       return session
+    }
+    if (this.done) throw this.closedError()
+    if (!isCurrent() || this.sessions.get(sessionId) !== session) {
+      throw new AgentRequestError(
+        'agent_error',
+        t('agentRun.notOpen', { id: sessionId }),
+        RESOURCE_NOT_FOUND,
+      )
     }
     if (session.options.hidden) {
       throw new AgentRequestError('agent_error', t('agentRun.ended', { id: sessionId }))
@@ -2352,10 +2531,40 @@ export class ClaudeConnection implements AgentConnection {
     } catch (error) {
       // Claude Code keeps no history for a session never prompted, so it starts again as new.
       if (!(error instanceof AgentRequestError) || error.code !== RESOURCE_NOT_FOUND) throw error
+      if (this.done) throw this.closedError()
+      if (!isCurrent()) {
+        throw new AgentRequestError(
+          'agent_error',
+          t('agentRun.notOpen', { id: sessionId }),
+          RESOURCE_NOT_FOUND,
+        )
+      }
       reopened = await this.open(sessionId, session.cwd, session.options, { resume: false })
+    }
+    if (this.done || !isCurrent()) {
+      if (this.sessions.get(sessionId) === reopened) this.sessions.delete(sessionId)
+      void this.stop(reopened)
+      throw this.done
+        ? this.closedError()
+        : new AgentRequestError(
+            'agent_error',
+            t('agentRun.notOpen', { id: sessionId }),
+            RESOURCE_NOT_FOUND,
+          )
     }
     // What the user chose before goes back to the reopened query.
     await this.restoreChoices(reopened, session.choices)
+    if (this.done || !isCurrent()) {
+      if (this.sessions.get(sessionId) === reopened) this.sessions.delete(sessionId)
+      void this.stop(reopened)
+      throw this.done
+        ? this.closedError()
+        : new AgentRequestError(
+            'agent_error',
+            t('agentRun.notOpen', { id: sessionId }),
+            RESOURCE_NOT_FOUND,
+          )
+    }
     reopened.buildMode = session.buildMode
     reopened.titleText = session.titleText
     return reopened
@@ -2481,12 +2690,73 @@ export class ClaudeConnection implements AgentConnection {
     this.deliver({ sessionId: session.id, map: () => ({ patches: [], effects: [effect] }) })
   }
 
+  private beginPendingPrompt(sessionId: string): {
+    pending: PendingPrompt
+    settled: Promise<null>
+  } {
+    let resolveSettled!: () => void
+    let rejectSettled!: (error: Error) => void
+    const settled = new Promise<null>((resolve, reject) => {
+      resolveSettled = () => resolve(null)
+      rejectSettled = reject
+    })
+    // Avoid unhandled rejections if ready() settles before close() rejects the pending prompt.
+    settled.catch(() => {})
+    let done = false
+    const pending: PendingPrompt = {
+      cancelled: false,
+      cancel: () => {
+        if (done) return
+        done = true
+        pending.cancelled = true
+        if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
+        resolveSettled()
+      },
+      reject: (error: Error) => {
+        if (done) return
+        done = true
+        if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
+        rejectSettled(error)
+      },
+    }
+    this.pendingPrompts.set(sessionId, pending)
+    return { pending, settled }
+  }
+
   async prompt(
     sessionId: string,
     prompt: readonly PromptBlock[],
     sent?: (ref: string) => void,
   ): Promise<PromptResult> {
-    const session = await this.ready(sessionId)
+    const current = this.sessions.get(sessionId)
+    if (!current) {
+      throw new AgentRequestError(
+        'agent_error',
+        t('agentRun.notOpen', { id: sessionId }),
+        RESOURCE_NOT_FOUND,
+      )
+    }
+    if (this.pendingPrompts.has(sessionId) || (current.turn && !current.turn.byAgent)) {
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    const { pending, settled } = this.beginPendingPrompt(sessionId)
+    let session: Session | null
+    try {
+      const ready = this.ready(sessionId)
+      // Avoid unhandled rejections if cancellation settles before a shared reopen fails.
+      ready.catch(() => {})
+      session = await Promise.race([ready, settled])
+    } catch (error) {
+      if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
+      if (pending.cancelled) return { stopReason: 'cancelled', tokens: null, models: [] }
+      throw error
+    }
+    if (pending.cancelled || !session) {
+      if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
+      return { stopReason: 'cancelled', tokens: null, models: [] }
+    }
+    // Hand off synchronously to `startTurn` with no await gap so `cancel()` always sees one.
+    if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
     const turn = this.startTurn(session, null)
     const uuid = this.send(session, prompt)
     sent?.(uuid)
@@ -2600,18 +2870,66 @@ export class ClaudeConnection implements AgentConnection {
     }
   }
 
-  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
-    return (await this.collectWithUsage(sessionId, prompt)).texts
+  async collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]> {
+    return (await this.collectWithUsage(sessionId, prompt, options)).texts
   }
 
   async collectWithUsage(
     sessionId: string,
     prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
   ): Promise<CollectedTurn> {
     const startedAt = performance.now()
-    const session = await this.ready(sessionId)
+    const current = this.sessions.get(sessionId)
+    if (!current) {
+      throw new AgentRequestError(
+        'agent_error',
+        t('agentRun.notOpen', { id: sessionId }),
+        RESOURCE_NOT_FOUND,
+      )
+    }
+    if (this.pendingPrompts.has(sessionId) || current.turn) {
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    const { pending, settled } = this.beginPendingPrompt(sessionId)
+    let session: Session | null
+    try {
+      const ready = this.ready(sessionId)
+      ready.catch(() => {})
+      session = await Promise.race([ready, settled])
+    } catch (error) {
+      if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
+      if (pending.cancelled) {
+        return {
+          texts: [],
+          tokens: null,
+          model: current.model ?? null,
+          models: [],
+          durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+          coldStartMs: null,
+        }
+      }
+      throw error
+    }
+    if (pending.cancelled || !session) {
+      if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
+      return {
+        texts: [],
+        tokens: null,
+        model: current.model ?? null,
+        models: [],
+        durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+        coldStartMs: null,
+      }
+    }
+    if (this.pendingPrompts.get(sessionId) === pending) this.pendingPrompts.delete(sessionId)
     const texts: string[] = []
     const turn = this.startTurn(session, texts)
+    if (session.turn && options?.onActivity) session.turn.onActivity = options.onActivity
     this.send(session, typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt)
     const result = await turn
     const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
@@ -2641,6 +2959,10 @@ export class ClaudeConnection implements AgentConnection {
     if (root) {
       await this.sessions.get(root)?.query?.stopTask(sessionId)
       return
+    }
+    const pending = this.pendingPrompts.get(sessionId)
+    if (pending) {
+      pending.cancel()
     }
     const session = this.sessions.get(sessionId)
     if (!session?.turn || !session.query) return
@@ -2934,6 +3256,100 @@ export class ClaudeConnection implements AgentConnection {
 
   // Permissions.
 
+  private isAutoAllowedMcpTool(
+    session: Session,
+    toolName: string,
+    input: Record<string, unknown>,
+  ): boolean {
+    if (toolName === `mcp__${SERVICE_NAME}__${GATEWAY_TOOL}`) {
+      // Always unwrap call_kettu_tool even if listed in autoAllow (tiered mode): only schema
+      // lookups or auto-allowed Kettu tools pass without asking; gated tools and external
+      // servers behind the gateway still prompt.
+      return (
+        input.server == null &&
+        typeof input.tool === 'string' &&
+        (input.arguments == null || session.kettuAutoAllow.has(input.tool))
+      )
+    }
+    return session.autoAllowedTools.has(toolName)
+  }
+
+  private rememberPluginChecked(session: Session, toolUseId: string): void {
+    if (!toolUseId) return
+    if (session.pluginCheckedTools.size >= PLUGIN_CHECKED_TOOLS_LIMIT) {
+      const oldest = session.pluginCheckedTools.values().next().value
+      if (oldest !== undefined) session.pluginCheckedTools.delete(oldest)
+    }
+    session.pluginCheckedTools.add(toolUseId)
+  }
+
+  private async preToolUse(
+    session: Session,
+    hookInput: PreToolUseHookInput,
+    toolUseId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<PreToolUseHookOutput> {
+    const toolName = hookInput.tool_name
+    const input = toolInputRecord(hookInput.tool_input)
+    if (!this.isAutoAllowedMcpTool(session, toolName, input)) return {}
+
+    const own = hookInput.agent_id && this.children.get(hookInput.agent_id) === session.id
+    const targetId = own ? hookInput.agent_id! : session.id
+    const target = this.targets.get(targetId)
+    if (!target) return {}
+
+    const effectiveToolUseId = toolUseId ?? hookInput.tool_use_id
+    if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
+      const ctx = target.context()
+      const output = session.mapper.permissionTool(
+        ctx,
+        { type: 'tool_use', id: effectiveToolUseId, name: toolName, input },
+        targetId,
+      )
+      const entryId = toolEntryId(ctx, effectiveToolUseId)
+      const options = permissionOptions(toolName, {}, session.modes)
+      let denied: PermissionAnswer | null
+      try {
+        denied = await target.checkPermissionPlugin(
+          {
+            toolCallId: effectiveToolUseId,
+            toolEntryId: entryId,
+            output,
+            options,
+          },
+          signal,
+        )
+      } catch {
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: CANCELLED,
+          },
+        }
+      }
+      if (denied !== null) {
+        const picked = optionAnswer(denied)
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason:
+              picked === 'cancelled' ? CANCELLED : (picked.note ?? REJECTED),
+          },
+        }
+      }
+      this.rememberPluginChecked(session, effectiveToolUseId)
+    }
+
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    }
+  }
+
   private async canUseTool(
     session: Session,
     toolName: string,
@@ -2944,50 +3360,59 @@ export class ClaudeConnection implements AgentConnection {
     const targetId = own ? permission.agentID! : session.id
     const target = this.targets.get(targetId)
     if (!target) return permissionResult(null, input, permission)
-    // 会话已切到完全访问时，对运行中回合或已启动原生子代理仍发来的普通工具审批自动放行；
-    // 提问（AskUserQuestion）与退出计划审批（ExitPlanMode）始终保留给用户确认。
-    // 同时对 `call_kettu_tool` 解包：仅查询 schema 或调用 Kettu 已标记自动放行的内置只读/自确认工具时自动放行。
-    const gatewayAutoAllow =
-      toolName === `mcp__${SERVICE_NAME}__${GATEWAY_TOOL}` &&
-      input.server == null &&
-      typeof input.tool === 'string' &&
-      (input.arguments == null || session.kettuAutoAllow.has(input.tool))
+    const mcpAutoAllow = this.isAutoAllowedMcpTool(session, toolName, input)
     if (
-      gatewayAutoAllow ||
+      mcpAutoAllow ||
       (session.choices.mode === 'bypassPermissions' &&
         toolName !== 'AskUserQuestion' &&
         toolName !== 'ExitPlanMode')
     ) {
-      const options = permissionOptions(toolName, permission, session.modes)
-      const ctx = target.context()
-      const output = session.mapper.permissionTool(
-        ctx,
-        { type: 'tool_use', id: permission.toolUseID, name: toolName, input },
-        targetId,
-      )
-      const entryId = toolEntryId(ctx, permission.toolUseID)
-      if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-        const denied = await target.checkPermissionPlugin(
-          {
-            toolCallId: permission.toolUseID,
-            toolEntryId: entryId,
-            output,
-            options,
-            ...(toolName === 'PowerShell' ? { shell: 'powershell' as const } : {}),
-          },
-          permission.signal,
+      const rowless = isClaudeRowlessCall(toolName)
+      const needsPluginCheck =
+        Boolean(target.hasPermissionPlugins?.() && target.checkPermissionPlugin) &&
+        !session.pluginCheckedTools.delete(permission.toolUseID)
+      let output: MapperOutput | null = null
+      if (needsPluginCheck || !rowless) {
+        const ctx = target.context()
+        output = session.mapper.permissionTool(
+          ctx,
+          { type: 'tool_use', id: permission.toolUseID, name: toolName, input },
+          targetId,
         )
-        if (denied !== null) {
-          const picked = optionAnswer(denied)
-          return permissionResult(
-            picked === 'cancelled' ? null : picked.optionId,
-            input,
-            permission,
-          )
+        if (needsPluginCheck) {
+          const entryId = toolEntryId(ctx, permission.toolUseID)
+          const options = permissionOptions(toolName, permission, session.modes)
+          let denied: PermissionAnswer | null
+          try {
+            denied = await target.checkPermissionPlugin!(
+              {
+                toolCallId: permission.toolUseID,
+                toolEntryId: entryId,
+                output,
+                options,
+                ...(toolName === 'PowerShell' ? { shell: 'powershell' as const } : {}),
+              },
+              permission.signal,
+            )
+          } catch {
+            return permissionResult(null, input, permission)
+          }
+          if (denied !== null) {
+            const picked = optionAnswer(denied)
+            return permissionResult(
+              picked === 'cancelled' ? null : picked.optionId,
+              input,
+              permission,
+            )
+          }
         }
       }
-      target.apply(output)
-      target.apply(session.mapper.toolStatus(target.context(), permission.toolUseID, 'in_progress'))
+      if (output && !rowless) {
+        target.apply(output)
+        target.apply(
+          session.mapper.toolStatus(target.context(), permission.toolUseID, 'in_progress'),
+        )
+      }
       return { behavior: 'allow', updatedInput: input, toolUseID: permission.toolUseID }
     }
     if (targetId === session.id)

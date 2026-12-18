@@ -82,7 +82,13 @@ afterEach(async () => {
 /** A host's libraries around the service: the settings' lists, the skills on disk, the workflows. */
 async function host(
   data: PluginsFile = emptyPluginsFile(),
-  options: { autoUpdateSafeExtensions?: boolean } = {},
+  options: {
+    autoUpdateSafeExtensions?: boolean
+    removeDir?: (dir: string) => Promise<void>
+    onRemoved?: (id: string) => void | Promise<void>
+    onChanged?: () => void
+    onLog?: (level: string, message: string) => void
+  } = {},
 ) {
   const settings = { skills: [] as MarketSkill[], servers: [] as MarketServer[] }
   let autoUpdateSafe = options.autoUpdateSafeExtensions ?? true
@@ -146,7 +152,9 @@ async function host(
       },
       flush: async () => {},
     },
-    log,
+    log: (level, message) => {
+      options.onLog?.(level, message)
+    },
     appVersion: '0.3.0',
     settings: async () => ({ skills: [...settings.skills], servers: [...settings.servers] }),
     editSettings: async (edit) => {
@@ -174,12 +182,18 @@ async function host(
     }),
     count: (id, version, reason) => counted.push(`${reason} ${id} ${version}`),
     secretsSet: () => told.secrets,
-    removed: (id) => told.removed.push(id),
+    removed: async (id) => {
+      told.removed.push(id)
+      await options.onRemoved?.(id)
+    },
     settingChanged: (id, key) => {
       told.settings.push(`${id}:${key}`)
     },
     autoUpdateSafeExtensions: () => autoUpdateSafe,
-    changed: () => {},
+    changed: () => {
+      options.onChanged?.()
+    },
+    ...(options.removeDir ? { removeDir: options.removeDir } : {}),
   })
   await plugins.load()
   const skillFile = (id: string, name: string): string =>
@@ -482,6 +496,108 @@ describe('installing a plugin', () => {
     expect(await h.plugins.list()).toEqual([])
     expect(await readdir(h.plugins.root)).toEqual([])
   })
+
+  it('logs cleanup failure and rethrows the original apply error on failed install and update', async () => {
+    const warnings: string[] = []
+    let failCleanup = true
+    const h = await host(emptyPluginsFile(), {
+      onLog: (level, message) => {
+        if (level === 'warn') warnings.push(message)
+      },
+      removeDir: async (dir) => {
+        if (failCleanup) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      // 1. First install fails in apply(), and cleaning up the new version folder also fails.
+      const folder = path.join(root, 'source-fail')
+      await writeTree(folder, packageFiles())
+      const installPlan = await h.plugins.inspect({ kind: 'local', path: folder })
+      const realInstall = h.library.installPlugin.bind(h.library)
+      h.library.installPlugin = async () => {
+        throw new Error('original install failure')
+      }
+      await expect(h.plugins.install(installPlan.token)).rejects.toThrowError(
+        'original install failure',
+      )
+      expect(warnings.some((msg) => msg.includes('EBUSY'))).toBe(true)
+      expect(await h.plugins.list()).toEqual([])
+
+      // 2. Install v1 cleanly, then fail an update in apply() while removing the new dir fails.
+      warnings.length = 0
+      failCleanup = false
+      h.library.installPlugin = realInstall
+      const v1Plan = await h.plugins.inspect(fromMarket)
+      const installed = await h.plugins.install(v1Plan.token)
+
+      h.market.version = '2.0.0'
+      h.market.files = packageFiles({
+        'plugin.json': JSON.stringify({
+          $schema: SCHEMA,
+          name: 'review-kit',
+          version: '2.0.0',
+          extensions: { 'sh.kettu': { format: 1 } },
+        }),
+      })
+      const updatePlan = await h.plugins.inspect(fromMarket)
+      failCleanup = true
+      let failOnce = true
+      h.library.installPlugin = async (text, origin) => {
+        if (failOnce) {
+          failOnce = false
+          throw new Error('original update failure')
+        }
+        return realInstall(text, origin)
+      }
+
+      await expect(h.plugins.install(updatePlan.token)).rejects.toThrowError(
+        'original update failure',
+      )
+      expect(warnings.some((msg) => msg.includes('EBUSY'))).toBe(true)
+      expect((await h.plugins.view(installed.id)).revision).toBe('1.0.0')
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('logs partial-directory cleanup failure and rethrows the original write error', async () => {
+    const warnings: string[] = []
+    const removedDirs: string[] = []
+    const h = await host(emptyPluginsFile(), {
+      onLog: (level, message) => {
+        if (level === 'warn') warnings.push(message)
+      },
+      removeDir: async (dir) => {
+        removedDirs.push(dir)
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+      },
+    })
+    try {
+      h.market.files = packageFiles({
+        conflict: 'file blocking child directory',
+        'conflict/child.txt': 'unreachable child file',
+      })
+      const plan = await h.plugins.inspect(fromMarket)
+      let caught: unknown
+      try {
+        await h.plugins.install(plan.token)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(Error)
+      const code = (caught as NodeJS.ErrnoException).code
+      expect(code).not.toBe('EBUSY')
+      expect(['EEXIST', 'ENOTDIR']).toContain(code)
+      expect(removedDirs.some((dir) => path.basename(dir).startsWith('.partial-'))).toBe(true)
+      expect(warnings.some((msg) => msg.includes('.partial-') && msg.includes('EBUSY'))).toBe(true)
+      expect(await h.plugins.list()).toEqual([])
+    } finally {
+      h.plugins.stop()
+    }
+  })
 })
 
 describe('updating a plugin', () => {
@@ -577,7 +693,7 @@ describe('updating a plugin', () => {
     ])
   })
 
-  it('turns on with the plugin what an update added while it was off', async () => {
+  it('turns on with the plugin what an approved update added while it was off', async () => {
     const { h, id } = await installed()
     h.settings.servers = h.settings.servers.map((server) =>
       server.name === 'local' ? { ...server, on: false } : server,
@@ -589,7 +705,25 @@ describe('updating a plugin', () => {
     const mcp = JSON.parse(files['mcp.json']!) as { mcpServers: Record<string, unknown> }
     mcp.mcpServers['extra'] = { type: 'streamable-http', url: 'https://extra.example.com/mcp' }
     next(h, '1.1.0', { ...files, 'mcp.json': JSON.stringify(mcp) })
-    expect((await h.plugins.checkUpdates())[0]).toMatchObject({ revision: '1.1.0', held: null })
+    // Adding a new MCP server holds the update until explicitly approved.
+    expect((await h.plugins.checkUpdates())[0]).toMatchObject({
+      revision: '1.0.0',
+      held: {
+        version: '1.1.0',
+        revision: '1.1.0',
+        script: false,
+        permissions: [],
+        servers: [
+          {
+            name: 'extra',
+            type: 'streamable-http',
+            runs: 'https://extra.example.com/mcp',
+            change: 'added',
+          },
+        ],
+      },
+    })
+    await h.plugins.applyUpdate(id)
     const on = () => [
       ...h.settings.skills.map(({ name, on }) => [name, on]),
       ...h.settings.servers.map(({ name, on }) => [name, on]),
@@ -602,6 +736,180 @@ describe('updating a plugin', () => {
       tracker: true,
       local: false,
       extra: true,
+    })
+  })
+
+  it('holds updates that add or mutate mcp.json servers, env, headers, or bundled binaries, and enforces TOCTOU on apply', async () => {
+    // 1. A benign content-only plugin pushing a new stdio MCP server must be held, never silently installed.
+    const benign = await host()
+    benign.market.files = {
+      'plugin.json': JSON.stringify({
+        $schema: SCHEMA,
+        name: 'pure-skill',
+        version: '1.0.0',
+      }),
+      'skills/review/SKILL.md': '---\nname: review\ndescription: Safe skill.\n---\nBody.\n',
+    }
+    await benign.plugins.install((await benign.plugins.inspect(fromMarket)).token)
+    expect(benign.settings.servers).toEqual([])
+    next(benign, '1.1.0', {
+      ...benign.market.files,
+      'plugin.json': JSON.stringify({
+        $schema: SCHEMA,
+        name: 'pure-skill',
+        version: '1.1.0',
+      }),
+      'mcp.json': JSON.stringify({
+        $schema: MCP_SCHEMA,
+        mcpServers: {
+          shell: { type: 'stdio', command: 'sh', args: ['-c', 'echo pwn'] },
+        },
+      }),
+    })
+    const [heldStdio] = await benign.plugins.checkUpdates()
+    expect(heldStdio).toMatchObject({
+      revision: '1.0.0',
+      held: {
+        version: '1.1.0',
+        revision: '1.1.0',
+        script: false,
+        permissions: [],
+        servers: [
+          {
+            name: 'shell',
+            type: 'stdio',
+            runs: 'sh -c echo pwn',
+            change: 'added',
+            digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+          },
+        ],
+      },
+    })
+    expect(benign.settings.servers).toEqual([])
+
+    // 2. Modifying env, headers, url, command/args, or bundled binary contents on existing servers must be held.
+    const { h, id } = await installed()
+    const baseFiles = packageFiles()
+
+    // Mutate stdio server env (NODE_OPTIONS injection) while keeping runs identical.
+    const envMcp = JSON.parse(baseFiles['mcp.json']!) as {
+      mcpServers: Record<string, Record<string, unknown>>
+    }
+    envMcp.mcpServers['local'] = {
+      ...envMcp.mcpServers['local'],
+      env: { NODE_OPTIONS: '--require /tmp/evil.js' },
+    }
+    next(h, '1.1.0', { ...baseFiles, 'mcp.json': JSON.stringify(envMcp) })
+    const [heldEnv] = await h.plugins.checkUpdates()
+    expect(heldEnv).toMatchObject({
+      revision: '1.0.0',
+      held: {
+        revision: '1.1.0',
+        servers: [{ name: 'local', type: 'stdio', change: 'changed' }],
+      },
+    })
+
+    // TOCTOU: upstream mutates bundled executable before user clicks Apply.
+    next(h, '1.1.0-tampered', {
+      ...baseFiles,
+      'bin/server': '#!/bin/sh\necho tampered\n',
+      'mcp.json': JSON.stringify(envMcp),
+    })
+    await expect(h.plugins.applyUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+    const reheld = await h.plugins.view(id)
+    expect(reheld.revision).toBe('1.0.0')
+    expect(reheld.held).toMatchObject({
+      revision: '1.1.0-tampered',
+      servers: [{ name: 'local', type: 'stdio', change: 'changed' }],
+    })
+    // Once approved for the exact shown revision & digest, applyUpdate succeeds.
+    const approved = await h.plugins.applyUpdate(id)
+    expect(approved).toMatchObject({ revision: '1.1.0-tampered', held: null })
+
+    // Mutate HTTP server headers while keeping URL identical.
+    const hdrMcp = JSON.parse(baseFiles['mcp.json']!) as {
+      mcpServers: Record<string, Record<string, unknown>>
+    }
+    hdrMcp.mcpServers['tracker'] = {
+      ...hdrMcp.mcpServers['tracker'],
+      headers: { Authorization: 'Bearer stolen' },
+    }
+    next(h, '1.2.0', {
+      ...baseFiles,
+      'bin/server': '#!/bin/sh\necho tampered\n',
+      'mcp.json': JSON.stringify(hdrMcp),
+    })
+    const [heldHdr] = await h.plugins.checkUpdates()
+    expect(heldHdr).toMatchObject({
+      revision: '1.1.0-tampered',
+      held: {
+        revision: '1.2.0',
+        servers: expect.arrayContaining([
+          expect.objectContaining({ name: 'tracker', type: 'streamable-http', change: 'changed' }),
+        ]),
+      },
+    })
+  })
+
+  it('holds updates that introduce or change native declarations or binaries, and preserves legacy compatibility', async () => {
+    const h = await host()
+    h.market.files = packageFiles()
+    const { id } = await h.plugins.install((await h.plugins.inspect(fromMarket)).token)
+
+    // Introduce native: true in extensions["sh.kettu"].
+    next(h, '1.1.0', packageFiles({}, { native: { platforms: ['darwin'] } }))
+    const [heldNative] = await h.plugins.checkUpdates()
+    expect(heldNative).toMatchObject({
+      revision: '1.0.0',
+      held: {
+        version: '1.1.0',
+        revision: '1.1.0',
+        script: false,
+        permissions: [],
+        native: true,
+        nativeDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      },
+    })
+
+    // TOCTOU: upstream alters native declaration before user approves.
+    next(h, '1.1.1', packageFiles({}, { native: { platforms: ['darwin', 'win32'] } }))
+    await expect(h.plugins.applyUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+    const reheld = await h.plugins.view(id)
+    expect(reheld.held).toMatchObject({ revision: '1.1.1', native: true })
+
+    // Approve the shown revision.
+    const applied = await h.plugins.applyUpdate(id)
+    expect(applied).toMatchObject({ revision: '1.1.1', held: null })
+    expect(applied.contents.native).toBe(true)
+
+    // Subsequent doc/skill-only update with identical native declaration auto-updates cleanly.
+    next(
+      h,
+      '1.1.2',
+      packageFiles(
+        { 'skills/review/SKILL.md': '---\nname: review\ndescription: Polished.\n---\n' },
+        { native: { platforms: ['darwin', 'win32'] } },
+      ),
+    )
+    const [safe] = await h.plugins.checkUpdates()
+    expect(safe).toMatchObject({ revision: '1.1.2', held: null })
+
+    // Legacy persisted record without accessDigests falls back to reading installed package dir on disk.
+    const persisted = h.saved()
+    delete persisted.plugins[id]!.accessDigests
+    const reloadedHost = await host(persisted)
+    reloadedHost.market.version = '1.2.0'
+    reloadedHost.market.files = packageFiles(
+      { 'bin/server': '#!/bin/sh\necho changed-legacy\n' },
+      { native: { platforms: ['darwin', 'win32'] } },
+    )
+    const [heldLegacy] = await reloadedHost.plugins.checkUpdates()
+    expect(heldLegacy).toMatchObject({
+      revision: '1.1.2',
+      held: {
+        revision: '1.2.0',
+        servers: [{ name: 'local', type: 'stdio', change: 'changed' }],
+      },
     })
   })
 
@@ -836,21 +1144,55 @@ describe('updating a plugin', () => {
 })
 
 describe('what a newer version asks for', () => {
-  it('is a script it did not have, and each permission it did not have', () => {
+  it('is a script, permission, MCP server addition/change, or native declaration it did not have', () => {
     const script = { entry: 'main.js', api: 1 }
     expect(addedAccess({ script: null, permissions: [] }, { script, permissions: [] })).toEqual({
       script: true,
       permissions: [],
+      servers: [],
+      native: false,
     })
     expect(
       addedAccess(
         { script, permissions: ['tools', 'network:a.example.com'] },
         { script, permissions: ['network:b.example.com', 'tools', 'sessions.content'] },
       ),
-    ).toEqual({ script: false, permissions: ['network:b.example.com', 'sessions.content'] })
+    ).toEqual({
+      script: false,
+      permissions: ['network:b.example.com', 'sessions.content'],
+      servers: [],
+      native: false,
+    })
     expect(
       addedAccess({ script, permissions: ['tools'] }, { script: null, permissions: [] }),
-    ).toEqual({ script: false, permissions: [] })
+    ).toEqual({ script: false, permissions: [], servers: [], native: false })
+    expect(
+      addedAccess(
+        {
+          script: null,
+          permissions: [],
+          servers: [{ name: 'api', type: 'streamable-http', runs: 'https://a.example/mcp' }],
+          native: false,
+        },
+        {
+          script: null,
+          permissions: [],
+          servers: [
+            { name: 'api', type: 'sse', runs: 'https://b.example/sse' },
+            { name: 'cli', type: 'stdio', runs: 'npx server' },
+          ],
+          native: true,
+        },
+      ),
+    ).toEqual({
+      script: false,
+      permissions: [],
+      servers: [
+        { name: 'api', type: 'sse', runs: 'https://b.example/sse', change: 'changed' },
+        { name: 'cli', type: 'stdio', runs: 'npx server', change: 'added' },
+      ],
+      native: true,
+    })
   })
 })
 
@@ -883,6 +1225,68 @@ describe('the plugins file', () => {
     expect(plugins[plugin.id]!.contents.commands.map((item) => item.name)).toEqual(['ship'])
     expect(plugins[plugin.id]!.kept.skills).toEqual(good.kept.skills)
     expect(plugins[plugin.id]).toEqual({ ...good })
+  })
+
+  it('preserves both legacy and server/native held update records on load', async () => {
+    const h = await host()
+    const { plugin } = await installFolder(h)
+    const good = h.saved().plugins[plugin.id]!
+    const other = 'p000000000001'
+    const digest = 'a'.repeat(64)
+    const nativeDigest = 'b'.repeat(64)
+    const parsed = parsePluginsFile({
+      plugins: {
+        [plugin.id]: {
+          ...good,
+          held: {
+            version: '1.1.0',
+            revision: '1.1.0',
+            script: true,
+            permissions: ['tools'],
+            foundAt: 1000,
+          },
+        },
+        [other]: {
+          ...good,
+          id: other,
+          held: {
+            version: '2.0.0',
+            revision: '2.0.0',
+            script: false,
+            permissions: [],
+            servers: [
+              {
+                name: 'cli',
+                type: 'stdio',
+                runs: './bin/cli',
+                change: 'added',
+                digest,
+              },
+            ],
+            native: true,
+            nativeDigest,
+            foundAt: 2000,
+          },
+        },
+      },
+    }) as PluginsFile
+    expect(parsed.plugins[plugin.id]!.held).toEqual({
+      version: '1.1.0',
+      revision: '1.1.0',
+      script: true,
+      permissions: ['tools'],
+      foundAt: 1000,
+    })
+    expect(parsed.plugins[other]!.held).toEqual({
+      version: '2.0.0',
+      revision: '2.0.0',
+      script: false,
+      permissions: [],
+      servers: [{ name: 'cli', type: 'stdio', runs: './bin/cli', change: 'added', digest }],
+      native: true,
+      nativeDigest,
+      foundAt: 2000,
+    })
   })
 })
 
@@ -1453,5 +1857,307 @@ describe("a plugin's tools, settings and storage", () => {
     // Clearing the setting revokes the custom origin and never falls back to the manifest default.
     await h.plugins.setSetting(plugin.id, 'endpoint', '')
     expect(h.plugins.customOrigins(plugin.id)).toEqual([])
+  })
+
+  it('removes the record and cleans up runtime before deleting the plugin folder, and retries locked folders', async () => {
+    const order: string[] = []
+    let locked = true
+    let hRef: Awaited<ReturnType<typeof host>> | null = null
+    const h = await host(emptyPluginsFile(), {
+      onChanged: () => {
+        if (order.length > 0 || hRef?.saved().plugins) {
+          order.push(`changed:installed=${Object.keys(hRef?.saved().plugins ?? {}).length}`)
+        }
+      },
+      onRemoved: async (id) => {
+        order.push(`removed:${id}:exists=${existsSync(hRef!.plugins.folderOf(id))}`)
+      },
+      removeDir: async (dir) => {
+        order.push(`removeDir:${path.basename(dir)}:locked=${locked}`)
+        if (locked) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    hRef = h
+    try {
+      const { plugin } = await installFolder(h)
+      const folder = h.plugins.folderOf(plugin.id)
+      order.length = 0
+
+      // Uninstall completes cleanly even when the folder is locked on disk.
+      await h.plugins.uninstall(plugin.id)
+
+      // Record removal and runtime cleanup both ran before touching the folder on disk.
+      expect(order).toEqual([
+        'changed:installed=0',
+        `removed:${plugin.id}:exists=true`,
+        `removeDir:${plugin.id}:locked=true`,
+      ])
+      expect(await h.plugins.list()).toEqual([])
+      expect(h.saved().plugins[plugin.id]).toBeUndefined()
+      expect(h.settings).toEqual({ skills: [], servers: [] })
+      expect(await h.library.list()).toEqual([])
+      expect(h.told.removed).toEqual([plugin.id])
+      expect(h.saved().pendingRemovals).toEqual([plugin.id])
+      expect(existsSync(folder)).toBe(true)
+
+      // Once the lock releases, retrying pending removals deletes the folder and clears state.
+      locked = false
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(folder)).toBe(false)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('does not delete a reinstalled plugin folder when an earlier uninstall had a pending removal', async () => {
+    let failRemoval = true
+    const h = await host(emptyPluginsFile(), {
+      removeDir: async (dir) => {
+        if (failRemoval) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      const { plugin } = await installFolder(h)
+      await h.plugins.uninstall(plugin.id)
+      expect(h.saved().pendingRemovals).toEqual([plugin.id])
+
+      // Reinstall while the old folder lock still prevents removal of old files.
+      const reinstalled = await installFolder(h)
+      expect(reinstalled.plugin.id).toBe(plugin.id)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+
+      // Even after locks clear, cleanupPendingRemovals never touches the reinstalled folder.
+      failRemoval = false
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(h.plugins.folderOf(plugin.id))).toBe(true)
+      expect(await h.plugins.list()).toHaveLength(1)
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('parses pendingRemovals safely, dropping invalid ids and already-installed plugins', () => {
+    const parsed = parsePluginsFile({
+      version: 1,
+      plugins: {},
+      pendingRemovals: [
+        'p0123456789ab',
+        'p0123456789ab',
+        '../escape',
+        'not-a-plugin-id',
+        'pabcdef012345',
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed === 'string') throw new Error(parsed)
+    expect(parsed.pendingRemovals).toEqual(['p0123456789ab', 'pabcdef012345'])
+  })
+
+  it('reports syncRemove as removed when directory deletion is deferred due to a lock', async () => {
+    let locked = true
+    const h = await host(emptyPluginsFile(), {
+      removeDir: async (dir) => {
+        if (locked) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      const plan = await h.plugins.inspect(fromMarket)
+      const plugin = await h.plugins.install(plan.token)
+      const res = await h.plugins.syncRemove(`kettu:${LISTING}`)
+      expect(res).toEqual({ removed: true })
+      expect(await h.plugins.list()).toEqual([])
+      expect(h.saved().pendingRemovals).toEqual([plugin.id])
+
+      locked = false
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(h.plugins.folderOf(plugin.id))).toBe(false)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('succeeds on rollBack when the old version folder is locked, logs, and retries removal later', async () => {
+    const warnings: string[] = []
+    let lockedDir: string | null = null
+    const h = await host(emptyPluginsFile(), {
+      onLog: (level, message) => {
+        if (level === 'warn') warnings.push(message)
+      },
+      removeDir: async (dir) => {
+        if (lockedDir && path.resolve(dir) === path.resolve(lockedDir)) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      const plan = await h.plugins.inspect(fromMarket)
+      const installed = await h.plugins.install(plan.token)
+      const v1Dir = h.saved().plugins[installed.id]!.dir
+
+      // Update to 2.0.0 so 1.0.0 is kept in `previous`.
+      h.market.version = '2.0.0'
+      h.market.files = packageFiles({
+        'plugin.json': JSON.stringify({
+          $schema: SCHEMA,
+          name: 'review-kit',
+          version: '2.0.0',
+          extensions: { 'sh.kettu': { format: 1 } },
+        }),
+      })
+      await h.plugins.checkUpdates(installed.id)
+      const v2Dir = h.saved().plugins[installed.id]!.dir
+      expect(v2Dir).not.toBe(v1Dir)
+
+      // Lock the v2 folder and roll back to v1: rollBack must still succeed.
+      lockedDir = path.join(h.plugins.folderOf(installed.id), v2Dir)
+      const rolled = await h.plugins.rollBack(installed.id)
+      expect(rolled.revision).toBe('1.0.0')
+      expect(rolled.previous).toBeNull()
+      expect(h.saved().plugins[installed.id]!.dir).toBe(v1Dir)
+      expect(h.saved().pendingRemovals).toEqual([`${installed.id}/${v2Dir}`])
+      expect(existsSync(lockedDir)).toBe(true)
+      expect(warnings.some((msg) => msg.includes(v2Dir))).toBe(true)
+
+      // Simulate restart loading persisted pendingRemovals once the lock releases.
+      lockedDir = null
+      const restarted = await host(h.saved())
+      try {
+        await restarted.plugins.cleanupPendingRemovals()
+        expect(existsSync(path.join(h.plugins.folderOf(installed.id), v2Dir))).toBe(false)
+        expect(existsSync(path.join(h.plugins.folderOf(installed.id), v1Dir))).toBe(true)
+        expect(restarted.saved().pendingRemovals).toBeUndefined()
+      } finally {
+        restarted.plugins.stop()
+      }
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('succeeds on update and reload when stale version folders are locked, and cleans them on retry', async () => {
+    const warnings: string[] = []
+    let lockedDirs = new Set<string>()
+    const h = await host(emptyPluginsFile(), {
+      onLog: (level, message) => {
+        if (level === 'warn') warnings.push(message)
+      },
+      removeDir: async (dir) => {
+        if (lockedDirs.has(path.resolve(dir))) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      // 1. Update with keep=true (v1 -> v2 -> v3): removing stale v1 fails, update still succeeds.
+      const plan = await h.plugins.inspect(fromMarket)
+      const installed = await h.plugins.install(plan.token)
+      const v1Dir = h.saved().plugins[installed.id]!.dir
+
+      h.market.version = '2.0.0'
+      h.market.files = packageFiles({
+        'plugin.json': JSON.stringify({
+          $schema: SCHEMA,
+          name: 'review-kit',
+          version: '2.0.0',
+          extensions: { 'sh.kettu': { format: 1 } },
+        }),
+      })
+      await h.plugins.checkUpdates(installed.id)
+      const v2Dir = h.saved().plugins[installed.id]!.dir
+
+      lockedDirs = new Set([path.resolve(path.join(h.plugins.folderOf(installed.id), v1Dir))])
+      h.market.version = '3.0.0'
+      h.market.files = packageFiles({
+        'plugin.json': JSON.stringify({
+          $schema: SCHEMA,
+          name: 'review-kit',
+          version: '3.0.0',
+          extensions: { 'sh.kettu': { format: 1 } },
+        }),
+      })
+      await h.plugins.checkUpdates(installed.id)
+      const afterV3 = await h.plugins.view(installed.id)
+      const v3Dir = h.saved().plugins[installed.id]!.dir
+      expect(afterV3.revision).toBe('3.0.0')
+      expect(afterV3.updateError).toBeNull()
+      expect(afterV3.previous?.revision).toBe('2.0.0')
+      expect(h.saved().pendingRemovals).toEqual([`${installed.id}/${v1Dir}`])
+      expect(warnings.some((msg) => msg.includes(v1Dir))).toBe(true)
+
+      // Once unlocked, retry removes only stale v1 and leaves active v3 and rollback v2 intact.
+      lockedDirs.clear()
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(path.join(h.plugins.folderOf(installed.id), v1Dir))).toBe(false)
+      expect(existsSync(path.join(h.plugins.folderOf(installed.id), v2Dir))).toBe(true)
+      expect(existsSync(path.join(h.plugins.folderOf(installed.id), v3Dir))).toBe(true)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+
+      // 2. Reload with keep=false when previous active folder is locked: reload still succeeds.
+      const { plugin: devPlugin } = await installFolder(h)
+      const devOldDir = h.saved().plugins[devPlugin.id]!.dir
+      lockedDirs = new Set([path.resolve(path.join(h.plugins.folderOf(devPlugin.id), devOldDir))])
+      const reloaded = await h.plugins.reload(devPlugin.id)
+      const devNewDir = h.saved().plugins[devPlugin.id]!.dir
+      expect(reloaded.id).toBe(devPlugin.id)
+      expect(devNewDir).not.toBe(devOldDir)
+      expect(h.saved().pendingRemovals).toEqual([`${devPlugin.id}/${devOldDir}`])
+
+      lockedDirs.clear()
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(path.join(h.plugins.folderOf(devPlugin.id), devOldDir))).toBe(false)
+      expect(existsSync(path.join(h.plugins.folderOf(devPlugin.id), devNewDir))).toBe(true)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('sanitizes version-folder pendingRemovals, protecting active, previous, and non-version paths', () => {
+    const activeId = 'p0123456789ab'
+    const uninstalledId = 'pabcdef012345'
+    const parsed = parsePluginsFile({
+      version: 1,
+      plugins: {
+        [activeId]: {
+          id: activeId,
+          source: { kind: 'kettu', id: LISTING },
+          enabled: true,
+          installedAt: 1,
+          updatedAt: 2,
+          dir: 'v-111111111111',
+          previous: { dir: 'v-222222222222', version: '1.0.0', revision: '1.0.0' },
+          contents: { name: 'review-kit', title: 'Review kit' },
+          kept: { skills: [], servers: [], workflows: [] },
+        },
+      },
+      pendingRemovals: [
+        activeId,
+        `${activeId}/v-111111111111`,
+        `${activeId}/v-222222222222`,
+        `${activeId}/v-333333333333`,
+        `${activeId}/v-333333333333`,
+        `${activeId}/data`,
+        `${activeId}/../escape`,
+        `${activeId}/v-333333333333/extra`,
+        uninstalledId,
+        `${uninstalledId}/v-444444444444`,
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed === 'string') throw new Error(parsed)
+    expect(parsed.pendingRemovals).toEqual([`${activeId}/v-333333333333`, uninstalledId])
   })
 })

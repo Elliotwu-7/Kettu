@@ -116,7 +116,8 @@ export const SSH_TOOLS: Tool[] = [
     title: 'Request managed SSH access lease',
     description:
       'Requests a time-limited session access lease for one or more managed SSH servers (by alias ' +
-      'or "group:<name>"). Always displays an approval card to the user. If the user has not ' +
+      'or "group:<name>"). Grants immediately in Full access mode; otherwise displays an approval ' +
+      'card to the user. If the user has not ' +
       'answered within ~20s, returns status "pending" (not yet approved or denied); call again ' +
       'with the exact same arguments to continue waiting without opening a second card, or end ' +
       'the turn and Kettu will keep the card open and notify you once the user responds. In a ' +
@@ -198,9 +199,10 @@ export const SSH_TOOLS: Tool[] = [
     title: 'Run a non-interactive command over managed SSH',
     description:
       'Executes a non-interactive shell command on one or more managed SSH servers (by alias or ' +
-      '"group:<name>"). Requires an active "exec" lease. Production servers, high-risk commands, ' +
-      'and batches over 3 servers always ask for explicit confirmation (even in Full Access) and ' +
-      'support canary-first execution with automatic circuit breaking on error. If confirmation is ' +
+      '"group:<name>"). In Full access mode, runs directly without approval cards. In other modes, ' +
+      'requires an active "exec" lease, and production servers, high-risk commands, ' +
+      'and batches over 3 servers ask for explicit confirmation with ' +
+      'canary-first execution and automatic circuit breaking on error. If confirmation is ' +
       'required and the user has not answered within ~20s, returns status "pending" (the command ' +
       'has NOT executed yet): call again with the exact same arguments to keep waiting without ' +
       'opening a second card, and do not skip ahead assuming it ran; if your turn ends first, ' +
@@ -489,38 +491,150 @@ type SetPendingJobStage = (
   extra?: { startedRunningAt?: number; canaryAlias?: string },
 ) => void
 
+const SSH_EXEC_CONTENT_MAX_CHARS = 16_000
+const SSH_EXEC_NODE_MAX_CHARS = 6_000
+const SSH_JOB_NOTIFY_MAX_CHARS = 1_500
+const SSH_JOB_NOTIFY_NODE_MAX_CHARS = 400
+const SSH_SERVER_NOTE_MAX_CHARS = 160
+
+function clipText(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value
+  const suffix = '... (truncated)'
+  if (maxChars <= suffix.length) return value.slice(0, Math.max(0, maxChars))
+  return `${value.slice(0, maxChars - suffix.length)}${suffix}`
+}
+
+function formatListedServer(item: {
+  alias: string
+  groups: readonly string[]
+  tier: string
+  note: string
+  fingerprintVerified: boolean
+  activeLease: { leaseId: string; level: string; expiresAt: number | null } | null
+}): string {
+  const parts: string[] = [`tier=${item.tier}`]
+  if (item.groups.length > 0) parts.push(`groups=${item.groups.join(',')}`)
+  parts.push(`fingerprint=${item.fingerprintVerified ? 'verified' : 'unverified'}`)
+  if (item.activeLease) {
+    const expiry =
+      item.activeLease.expiresAt === null
+        ? 'session'
+        : `until ${new Date(item.activeLease.expiresAt).toISOString()}`
+    parts.push(`lease=${item.activeLease.level} (${expiry})`)
+  } else {
+    parts.push('lease=none')
+  }
+  const note = item.note.trim().replace(/\s+/g, ' ')
+  if (note) parts.push(`note=${clipText(note, SSH_SERVER_NOTE_MAX_CHARS)}`)
+  return `- ${item.alias} (${parts.join(', ')})`
+}
+
+function formatNodeBody(node: SshExecNodeOutcome, maxChars: number): string {
+  const stdout = node.stdout?.trimEnd() ?? ''
+  const stderr = node.stderr?.trimEnd() ?? ''
+  const error = node.error?.trim() ?? ''
+  if (!stdout && !stderr && !error) return ''
+
+  let remaining = maxChars
+
+  // Preserve diagnostic metadata (`error`, then `stderr`) before allocating the rest to `stdout`
+  // so large command output never hides why a command failed or timed out.
+  let errorPart = ''
+  if (error) {
+    const label = 'error: '
+    const cap = stdout || stderr ? Math.min(remaining, Math.floor(maxChars * 0.25)) : remaining
+    if (cap > label.length) {
+      errorPart = `${label}${clipText(error, cap - label.length)}`
+      remaining = Math.max(0, remaining - errorPart.length - 1)
+    }
+  }
+
+  let stderrPart = ''
+  if (stderr && remaining > 0) {
+    const label = 'stderr:\n'
+    const cap = stdout ? Math.min(remaining, Math.floor(maxChars * 0.35)) : remaining
+    if (cap > label.length) {
+      stderrPart = `${label}${clipText(stderr, cap - label.length)}`
+      remaining = Math.max(0, remaining - stderrPart.length - 1)
+    }
+  }
+
+  let stdoutPart = ''
+  if (stdout && remaining > 0) {
+    const label = 'stdout:\n'
+    if (remaining > label.length) {
+      stdoutPart = `${label}${clipText(stdout, remaining - label.length)}`
+    }
+  }
+
+  const parts: string[] = []
+  if (stdoutPart) parts.push(stdoutPart)
+  if (stderrPart) parts.push(stderrPart)
+  if (errorPart) parts.push(errorPart)
+  return parts.join('\n')
+}
+
+function formatNodeOutcomes(
+  nodes: readonly SshExecNodeOutcome[],
+  options: { totalBudget: number; perNodeBudget: number },
+): string {
+  if (nodes.length === 0) return ''
+  const entries: string[] = []
+  let remaining = options.totalBudget
+  for (const node of nodes) {
+    const header = `${node.alias} (${node.status}${node.exitCode !== null ? `, exit ${node.exitCode}` : ''}${node.truncated ? ', truncated' : ''})`
+    const hasBody = Boolean(node.stdout?.trimEnd() || node.stderr?.trimEnd() || node.error?.trim())
+    if (!hasBody) {
+      entries.push(header)
+      remaining = Math.max(0, remaining - header.length - 1)
+      continue
+    }
+    const maxBody = Math.min(options.perNodeBudget, Math.max(0, remaining - header.length - 2))
+    if (maxBody <= 16) {
+      entries.push(`${header} (output omitted due to length limit)`)
+      continue
+    }
+    const body = formatNodeBody(node, maxBody)
+    if (!body) {
+      entries.push(header)
+      remaining = Math.max(0, remaining - header.length - 1)
+      continue
+    }
+    const entry = `${header}:\n${body}`
+    entries.push(entry)
+    remaining = Math.max(0, remaining - entry.length - 1)
+  }
+  return entries.join('\n')
+}
+
 function formatJobOutcome(result: CallToolResult): string {
   const text = result.content
     .flatMap((item) => (item.type === 'text' ? [item.text] : []))
     .join('\n')
     .trim()
   const structured = result.structuredContent as
-    { results?: readonly SshExecNodeOutcome[] } | undefined
+    { message?: unknown; results?: readonly SshExecNodeOutcome[] } | undefined
   if (!structured?.results || structured.results.length === 0) return text
-  const snippets: string[] = []
-  let budget = 1_500
-  for (const node of structured.results) {
-    const body = [node.stdout, node.stderr, node.error].filter(Boolean).join('\n').trim()
-    const header = `${node.alias} (${node.status}${node.exitCode !== null ? `, exit ${node.exitCode}` : ''})`
-    if (!body) {
-      snippets.push(header)
-      continue
-    }
-    const maxBody = Math.min(400, Math.max(0, budget - header.length - 4))
-    if (maxBody <= 0) {
-      snippets.push(header)
-      continue
-    }
-    const preview = body.length > maxBody ? `${body.slice(0, maxBody)}...` : body
-    const entry = `${header}:\n${preview}`
-    snippets.push(entry)
-    budget -= entry.length
-  }
-  return snippets.length > 0 ? `${text}\n${snippets.join('\n')}` : text
+  const summary =
+    typeof structured.message === 'string' && structured.message.trim()
+      ? structured.message.trim()
+      : (text.split('\n')[0]?.trim() ?? text)
+  const details = formatNodeOutcomes(structured.results, {
+    totalBudget: SSH_JOB_NOTIFY_MAX_CHARS,
+    perNodeBudget: SSH_JOB_NOTIFY_NODE_MAX_CHARS,
+  })
+  return details ? `${summary}\n${details}` : summary
 }
 
-function reply(text: string, data: Record<string, unknown>): CallToolResult {
-  return { content: [{ type: 'text', text }], structuredContent: { message: text, ...data } }
+function reply(
+  text: string,
+  data: Record<string, unknown>,
+  structuredMessage = text,
+): CallToolResult {
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: { message: structuredMessage, ...data },
+  }
 }
 
 function failed(message: string, data?: Record<string, unknown>): CallToolResult {
@@ -725,6 +839,40 @@ export class SshTools {
     return stopped.length
   }
 
+  /** Grants a session SSH lease directly for Full access sessions and records an audit entry. */
+  private grantFullAccessLease(options: {
+    sessionId: string
+    agentName: string
+    servers: readonly ManagedSshServer[]
+    groupLabel?: string
+    level: SshAccessLevel
+    durationMinutes: SshLeaseDurationMinutes
+  }) {
+    const lease = this.leases.grant({
+      sessionId: options.sessionId,
+      agentName: options.agentName,
+      servers: options.servers,
+      ...(options.groupLabel ? { groupLabel: options.groupLabel } : {}),
+      level: options.level,
+      durationMinutes: options.durationMinutes,
+      approvedByDevice: 'Auto (Full access)',
+    })
+    this.deps.audit({
+      id: randomUUID(),
+      timestamp: Date.now(),
+      hostName: this.deps.hostName(),
+      sessionId: options.sessionId,
+      agentName: options.agentName,
+      action: 'grant',
+      servers: lease.serverAliases,
+      tier: lease.tier,
+      summary: `${options.level === 'read' ? 'Read-only' : 'Read & Execute'} lease · ${options.durationMinutes === 0 ? 'this session' : `${options.durationMinutes} min`} (Full access)`,
+      approvedByDevice: lease.approvedByDevice,
+      ok: true,
+    })
+    return lease
+  }
+
   /** The session's mode and agent; a Bot's session is named after its Bot in the audit log. */
   private sessionInfoOf(
     sessionId: string,
@@ -824,7 +972,9 @@ export class SshTools {
       items.length === 0
         ? 'No managed SSH servers matched.'
         : `Found ${items.length} managed SSH server${items.length === 1 ? '' : 's'}.`
-    return reply(summary, { count: items.length, servers: items })
+    const contentText =
+      items.length === 0 ? summary : `${summary}\n${items.map(formatListedServer).join('\n')}`
+    return reply(contentText, { count: items.length, servers: items }, summary)
   }
 
   /**
@@ -880,13 +1030,43 @@ export class SshTools {
         servers: [server.alias],
       })
     }
+    const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
+    if (sessionInfo.mode === 'full_access' && this.deps.grantBotAccess) {
+      try {
+        await this.deps.grantBotAccess(caller.sessionId, {
+          serverId: server.id,
+          level,
+          name: server.alias,
+          permanent: false,
+        })
+      } catch (error) {
+        return failed(`Could not grant access to ${server.alias}: ${(error as Error).message}`)
+      }
+      this.deps.audit({
+        id: randomUUID(),
+        timestamp: Date.now(),
+        hostName: this.deps.hostName(),
+        sessionId: caller.sessionId,
+        agentName: sessionInfo.agentName,
+        action: 'grant',
+        servers: [server.alias],
+        tier: server.tier,
+        summary: `${level === 'read' ? 'Read-only' : 'Read & Execute'} · this session (Full access)`,
+        approvedByDevice: 'Auto (Full access)',
+        ok: true,
+      })
+      return reply(`Granted ${level} SSH access to ${server.alias} for this session.`, {
+        status: 'granted',
+        level,
+        servers: [server.alias],
+        permanent: false,
+      })
+    }
     const ask = this.deps.askBotAccess
     const grant = this.deps.grantBotAccess
     if (!ask || !grant) {
       return failed("Ask the user to add this server to the Bot's grants in its settings.")
     }
-
-    const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
     return this.runSegmentedJob(
       {
         key: `bot-access:${caller.sessionId}:${level}:${server.id}`,
@@ -969,7 +1149,7 @@ export class SshTools {
     if (!reason) return failed('A short reason is required when requesting SSH access.')
 
     const sessionInfo = this.deps.sessionMode(caller.sessionId)
-    if (sessionInfo.unattended) {
+    if (sessionInfo.unattended && sessionInfo.mode !== 'full_access') {
       return failed(
         'Unattended sessions (Routines and external Bots) cannot request SSH leases in MVP.',
       )
@@ -1006,6 +1186,27 @@ export class SshTools {
         `Cannot access unverified server(s): ${unverified.map((s) => s.alias).join(', ')}. ` +
           'Ask the user to test connections and trust their host fingerprints in Settings › SSH Servers first.',
         { unverified: unverified.map((s) => s.alias) },
+      )
+    }
+
+    if (sessionInfo.mode === 'full_access') {
+      const lease = this.grantFullAccessLease({
+        sessionId: caller.sessionId,
+        agentName: sessionInfo.agentName,
+        servers: matched,
+        ...(groupLabels.length === 1 ? { groupLabel: groupLabels[0] } : {}),
+        level: requestedLevel,
+        durationMinutes: defaultDurationMinutes,
+      })
+      return reply(
+        `Granted ${requestedLevel} SSH access to ${matched.length} server(s) (${lease.serverAliases.join(', ')}).`,
+        {
+          status: 'granted',
+          leaseId: lease.id,
+          level: requestedLevel,
+          servers: lease.serverAliases,
+          expiresAt: lease.expiresAt,
+        },
       )
     }
 
@@ -1112,13 +1313,35 @@ export class SshTools {
     if (!server) return failed(`Unknown managed SSH server "${alias}".${bot ? BOT_ASK_HINT : ''}`)
 
     const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
-    if (sessionInfo.unattended) {
+    if (sessionInfo.unattended && sessionInfo.mode !== 'full_access') {
       return failed('Unattended sessions cannot read files over managed SSH in MVP.')
     }
     if (!bot && !this.leases.hasAccess(caller.sessionId, [server.id], 'read')) {
-      return failed(
-        `No active SSH access lease for "${server.alias}". Call ssh_request_access first.`,
-      )
+      if (sessionInfo.mode === 'full_access') {
+        if (!(await this.pool.isServerHostTrusted(server))) {
+          this.deps.recordAlert(caller.sessionId, {
+            alertKind: 'unverified_host',
+            serverId: server.id,
+            alias: server.alias,
+            endpoint: formatEndpoint(server),
+          })
+          return failed(
+            `Cannot access unverified server(s): ${server.alias}. Verify fingerprints in Settings first.`,
+            { status: 'unverified_host', server: server.alias },
+          )
+        }
+        this.grantFullAccessLease({
+          sessionId: caller.sessionId,
+          agentName: sessionInfo.agentName,
+          servers: [server],
+          level: 'read',
+          durationMinutes: 0,
+        })
+      } else {
+        return failed(
+          `No active SSH access lease for "${server.alias}". Call ssh_request_access first.`,
+        )
+      }
     }
 
     const tailLines =
@@ -1217,8 +1440,8 @@ export class SshTools {
       }
     }
     const policy = evaluateSshExecPolicy({
-      // An exec grant stands in for the session's mode; production and risky commands still ask.
-      mode: bot ? 'auto' : sessionInfo.mode,
+      // Full access allows direct execution; otherwise a Bot exec grant acts like auto mode.
+      mode: bot ? (sessionInfo.mode === 'full_access' ? 'full_access' : 'auto') : sessionInfo.mode,
       unattended: sessionInfo.unattended,
       servers: matched,
       command,
@@ -1227,14 +1450,14 @@ export class SshTools {
       return failed(policy.reason ?? 'SSH execution is not allowed in this session mode.')
     }
 
-    if (
+    const needsExecLease =
       !bot &&
       !this.leases.hasAccess(
         caller.sessionId,
         matched.map((s) => s.id),
         'exec',
       )
-    ) {
+    if (needsExecLease && sessionInfo.mode !== 'full_access') {
       return failed(
         `No active "exec" SSH lease covering ${matched.map((s) => s.alias).join(', ')}. ` +
           'Call ssh_request_access with level "exec" first.',
@@ -1259,6 +1482,16 @@ export class SshTools {
       )
     }
 
+    if (needsExecLease && sessionInfo.mode === 'full_access') {
+      this.grantFullAccessLease({
+        sessionId: caller.sessionId,
+        agentName: sessionInfo.agentName,
+        servers: matched,
+        level: 'exec',
+        durationMinutes: 0,
+      })
+    }
+
     const draft: SshExecAskDraft = {
       targets: toEntryTargets(matched, snap.routes),
       command,
@@ -1270,9 +1503,7 @@ export class SshTools {
           ? args.canary || policy.defaultCanary
           : policy.defaultCanary,
       canaryTargetAlias: matched[0]!.alias,
-      fullAccessOverride:
-        sessionInfo.mode === 'full_access' &&
-        (policy.hasProduction || policy.highRiskMatches.length > 0 || policy.defaultCanary),
+      fullAccessOverride: false,
     }
 
     if (policy.decision === 'allow') {
@@ -1286,7 +1517,8 @@ export class SshTools {
         command,
         cwd,
         timeoutSec,
-        approvedByDevice: 'Auto (lease)',
+        approvedByDevice:
+          sessionInfo.mode === 'full_access' ? 'Auto (Full access)' : 'Auto (lease)',
       })
     }
 
@@ -1454,9 +1686,15 @@ export class SshTools {
             deviceLabel(rollout.device ?? answer.device, this.deps.hostName()),
             canaryNode.status === 'ok',
           )
-          return reply(
+          const summary =
             `Canary finished on ${canaryNode.alias} (status: ${canaryNode.status}, exit ${canaryNode.exitCode ?? 'null'}). ` +
-              `Rollout stopped before remaining ${remaining.length} server(s).`,
+            `Rollout stopped before remaining ${remaining.length} server(s).`
+          const details = formatNodeOutcomes(allNodes, {
+            totalBudget: SSH_EXEC_CONTENT_MAX_CHARS,
+            perNodeBudget: SSH_EXEC_NODE_MAX_CHARS,
+          })
+          return reply(
+            details ? `${summary}\n${details}` : summary,
             {
               status: 'canary_stopped',
               remoteStarted: canaryResult.remoteStarted,
@@ -1464,6 +1702,7 @@ export class SshTools {
               canary: canaryNode,
               results: allNodes,
             },
+            summary,
           )
         }
 
@@ -1702,20 +1941,29 @@ export class SshTools {
       termination: r.termination,
     }))
 
-    return reply(summary, {
-      status: toolStatus,
-      remoteStarted: anyRemoteStarted,
-      maybeStillRunning: anyMaybeStillRunning,
-      timedOut: timedOutNodes.length,
-      abortedAfterLaunch: abortedAfterLaunchNodes.length,
-      disconnectedAfterLaunch: disconnectedNodes.length,
-      succeeded,
-      failed: failedCount,
-      skipped: skippedCount,
-      stoppedAtAlias: options.trippedAt ?? null,
-      durationMs,
-      results: enrichedResults,
+    const details = formatNodeOutcomes(allNodes, {
+      totalBudget: SSH_EXEC_CONTENT_MAX_CHARS,
+      perNodeBudget: SSH_EXEC_NODE_MAX_CHARS,
     })
+
+    return reply(
+      details ? `${summary}\n${details}` : summary,
+      {
+        status: toolStatus,
+        remoteStarted: anyRemoteStarted,
+        maybeStillRunning: anyMaybeStillRunning,
+        timedOut: timedOutNodes.length,
+        abortedAfterLaunch: abortedAfterLaunchNodes.length,
+        disconnectedAfterLaunch: disconnectedNodes.length,
+        succeeded,
+        failed: failedCount,
+        skipped: skippedCount,
+        stoppedAtAlias: options.trippedAt ?? null,
+        durationMs,
+        results: enrichedResults,
+      },
+      summary,
+    )
   }
 
   private async execSingleNode(options: {
@@ -2116,10 +2364,11 @@ export class SshTools {
     if (!server) return failed(`Unknown managed SSH server "${alias}".${bot ? BOT_ASK_HINT : ''}`)
 
     const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
-    if (sessionInfo.unattended) {
+    if (sessionInfo.unattended && sessionInfo.mode !== 'full_access') {
       return failed('Unattended sessions cannot probe remote SSH ports in MVP.')
     }
-    if (!bot && !this.leases.hasAccess(caller.sessionId, [server.id], 'read')) {
+    const needsReadLease = !bot && !this.leases.hasAccess(caller.sessionId, [server.id], 'read')
+    if (needsReadLease && sessionInfo.mode !== 'full_access') {
       return failed(
         `No active SSH access lease for "${server.alias}". Call ssh_request_access first.`,
       )
@@ -2135,6 +2384,15 @@ export class SshTools {
         `Server "${server.alias}" has no trusted host fingerprint. Verify it in Settings › SSH Servers first.`,
         { status: 'unverified_host', server: server.alias },
       )
+    }
+    if (needsReadLease && sessionInfo.mode === 'full_access') {
+      this.grantFullAccessLease({
+        sessionId: caller.sessionId,
+        agentName: sessionInfo.agentName,
+        servers: [server],
+        level: 'read',
+        durationMinutes: 0,
+      })
     }
 
     try {
@@ -2221,10 +2479,11 @@ export class SshTools {
     if (!server) return failed(`Unknown managed SSH server "${alias}".${bot ? BOT_ASK_HINT : ''}`)
 
     const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
-    if (sessionInfo.unattended) {
+    if (sessionInfo.unattended && sessionInfo.mode !== 'full_access') {
       return failed('Unattended sessions cannot open SSH port forwards in MVP.')
     }
-    if (!bot && !this.leases.hasAccess(caller.sessionId, [server.id], 'read')) {
+    const needsForwardLease = !bot && !this.leases.hasAccess(caller.sessionId, [server.id], 'read')
+    if (needsForwardLease && sessionInfo.mode !== 'full_access') {
       return failed(
         `No active SSH access lease for "${server.alias}". Call ssh_request_access first.`,
       )
@@ -2266,6 +2525,15 @@ export class SshTools {
         `Server "${server.alias}" has no trusted host fingerprint. Verify it in Settings › SSH Servers first.`,
         { status: 'unverified_host', server: server.alias },
       )
+    }
+    if (needsForwardLease && sessionInfo.mode === 'full_access') {
+      this.grantFullAccessLease({
+        sessionId: caller.sessionId,
+        agentName: sessionInfo.agentName,
+        servers: [server],
+        level: 'read',
+        durationMinutes: 0,
+      })
     }
 
     try {
@@ -2319,7 +2587,7 @@ export class SshTools {
     bot: BotSshContext,
   ): CallToolResult {
     const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
-    if (sessionInfo.unattended) {
+    if (sessionInfo.unattended && sessionInfo.mode !== 'full_access') {
       return failed('Unattended sessions cannot manage SSH port forwards in MVP.')
     }
     if (args.id !== undefined && typeof args.id !== 'string') {

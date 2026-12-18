@@ -1,8 +1,9 @@
 // Cross-session and cross-host dispatch types: bridge calls between the agent host and main,
 // remote targets and catalogs, remote session reads and manual delegation parameters.
 
-import type { SessionAttention, SessionSummary } from './agent-host'
-import type { AgentId, HarnessId } from './agents'
+import type { AgentStatus, SessionAttention, SessionSummary } from './agent-host'
+import { supportsModelProviders } from './agent-providers'
+import { harnessOf, type AgentId, type HarnessId } from './agents'
 import type { BotWorkVisibility } from './bots'
 import type {
   ComputerScreenToolName,
@@ -11,6 +12,7 @@ import type {
   RemoteComputerControlAction,
 } from './computer-use'
 import type { Platform } from './platform'
+import type { PortErrorCode } from './port-rpc'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { FromSession, SessionStatus, UserContent } from './thread'
 
@@ -25,6 +27,60 @@ export interface RemoteStarterRef {
 export interface HostTargetProject {
   path: string
   name: string
+}
+
+/** Optional Model API provider state overriding `AgentStatus` flags when resolving readiness. */
+export interface AgentToolProviderReadiness {
+  officialDisabled?: boolean
+  hasUsableProvider?: boolean
+}
+
+/**
+ * Resolves whether an agent can be started by session tools, Bots, or cross-host dispatch.
+ * Returns null for unregistered, disabled, or hidden agents; aligns Model API readiness with
+ * normal new sessions so agents with a usable bound custom provider are ready without official
+ * sign-in while agents with no usable source stay `needs_sign_in`.
+ */
+export function resolveToolAgentStatus(
+  status: Pick<
+    AgentStatus,
+    | 'id'
+    | 'registered'
+    | 'disabled'
+    | 'hidden'
+    | 'state'
+    | 'uninstalled'
+    | 'package'
+    | 'cli'
+    | 'signIn'
+    | 'officialDisabled'
+    | 'hasUsableProvider'
+  > & { harnessId?: HarnessId },
+  providerState?: AgentToolProviderReadiness,
+): HostTargetAgent['status'] | null {
+  if (status.registered === false || status.disabled || status.hidden) return null
+  switch (status.state) {
+    case 'not-installed':
+    case 'node-missing':
+    case 'node-outdated':
+      return 'not_installed'
+    case 'installing':
+      return 'installing'
+    case 'failed':
+      return 'failed'
+  }
+  if (status.uninstalled || (status.package && !status.package.installed && !status.cli)) {
+    return 'not_installed'
+  }
+  const harnessId = status.harnessId ?? harnessOf(status.id)
+  const providerCapable = supportsModelProviders(harnessId)
+  const officialDisabled =
+    providerCapable && (providerState?.officialDisabled ?? status.officialDisabled === true)
+  const hasUsableProvider =
+    providerCapable && (providerState?.hasUsableProvider ?? status.hasUsableProvider === true)
+  if (hasUsableProvider) return 'ready'
+  if (officialDisabled) return 'needs_sign_in'
+  return status.signIn === 'required' ? 'needs_sign_in' : 'ready'
 }
 
 /** An agent in the cross-host target list. */
@@ -71,6 +127,8 @@ export interface RemoteAgentCatalogEntry {
   modes?: { id: string; name: string; description: string }[]
   models: { id: string; name: string; efforts: string[] | null }[] | null
   efforts: string[] | null
+  /** Underlying config option id for `thought_level` (e.g. `effort` or `reasoning_effort`). */
+  effortOptionId?: string
   /** Optional speed tiers offered by this agent (e.g. Codex fast-mode or proxy service_tier). */
   serviceTiers?: { id: string; name: string; description?: string }[] | null
   /** Underlying config option id for `serviceTiers` (`service_tier` or `fast-mode`). */
@@ -210,6 +268,8 @@ export type HostBridgeCall =
       text: string
       from?: FromSession
       now?: boolean
+      /** True when attributing a Bot's follow-up to its own `bot_work` session via `sessions.toolSend`. */
+      ownBotWork?: boolean
     }
   | { kind: 'stop_session'; hostId: string; sessionId: string; cascade: boolean }
   | { kind: 'archive_session'; hostId: string; sessionId: string; byAgent?: string }
@@ -254,7 +314,15 @@ export type HostBridgeCall =
 /** The answer to a cross-host bridge call. */
 export type HostBridgeAnswer =
   | { ok: true; data: unknown }
-  | { ok: false; code: 'offline' | 'not_found' | 'conflict' | 'failed'; message: string }
+  | {
+      ok: false
+      code: 'offline' | 'not_found' | 'conflict' | 'invalid' | 'failed'
+      message: string
+      /** Original remote RPC / PortError code when the failure came from a peer host. */
+      remoteCode?: PortErrorCode
+      /** Optional structured error metadata forwarded from the remote RPC error. */
+      data?: unknown
+    }
 
 /** Remote host lifecycle and session events pushed to the agent host. */
 export type HostBridgeEvent =

@@ -14,7 +14,7 @@ import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { AgentStatus, AgentTask, ProgramMethod, VersionMoveReason } from '@shared/agent-host'
 import { updateOffer } from '@shared/agent-update-offer'
-import { fleetHarnessKey } from '@shared/fleet-harness-updates'
+import { fleetHarnessKey, resolveHarnessListUpdateAction } from '@shared/fleet-harness-updates'
 import { isHarnessInstalled } from '@shared/harness-install-state'
 import type { HarnessId } from '@shared/thread'
 import { AgentTile } from '@renderer/components/agents/agent-mark'
@@ -89,6 +89,7 @@ import {
   ControlError,
   CopyAction,
   DangerButton,
+  FindField,
   LoadingDots,
   Pill,
   SetButton,
@@ -258,19 +259,22 @@ function HarnessState({ status }: { status: AgentStatus }) {
       </SetButton>
     )
   }
+  const updateAction = resolveHarnessListUpdateAction(status, hostId)
   const cliUpdate = status.cli?.update
   const version = cliUpdate?.version ?? status.update?.cliVersion ?? status.update?.adapterVersion
-  if (cliUpdate || status.update) {
+  if (updateAction) {
     return (
       <>
         {version && <Pill tone="attention">{t('harnesses.versionOut', { version })}</Pill>}
         <SetButton
           variant="primary"
           title={cliUpdate?.command}
-          // The user's own CLI changes outside Kettu, so its update runs from the page that shows
-          // the command; Kettu's own package updates here.
+          // Self-installed CLIs confirm their exact update command via the fleet update flow;
+          // Kettu's own package updates directly here.
           onClick={() =>
-            cliUpdate ? openHarnessSettings(harness) : startUpdate(useAgentsStore, harness)
+            updateAction.kind === 'cli'
+              ? void requestFleetHarnessUpdates([updateAction.target])
+              : startUpdate(useAgentsStore, updateAction.harnessId)
           }
         >
           {t('agents.update.button')}
@@ -469,6 +473,27 @@ export function HarnessGroupActions() {
         </SetButton>
       )}
     </>
+  )
+}
+
+/** Compact search field for the Not installed group header; filters live while deferring IME preedit. */
+export function HarnessMissingSearch({
+  value,
+  onChange,
+}: {
+  value: string
+  onChange: (value: string) => void
+}) {
+  const { t } = useTranslation('settings')
+  return (
+    <FindField
+      value={value}
+      onChange={onChange}
+      label={t('harnesses.searchPlaceholder')}
+      clearLabel={t('page.clearSearch')}
+      className="k-find--compact"
+      deferComposing
+    />
   )
 }
 
@@ -1332,6 +1357,11 @@ function InstallNotice({ status, kind }: { status: AgentStatus; kind: InstallKin
 
 /** The versions an npm range covers, as the page says them: `~0.2.2` is 0.2.x. */
 function rangeText(t: SettingsT, range: string): string {
+  const branches = range
+    .split(/\s*\|\|\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+  if (branches.length > 1) return branches.map((part) => rangeText(t, part)).join(' / ')
   const tilde = /^~(\d+)\.(\d+)\.\S+$/.exec(range)
   if (tilde) return `${tilde[1]}.${tilde[2]}.x`
   const from = /^>=\s*(\S+)$/.exec(range)

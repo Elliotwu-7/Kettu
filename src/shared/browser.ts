@@ -553,6 +553,11 @@ export function isBrowserDevToolsMode(value: unknown): value is BrowserDevToolsM
   return value === 'closed' || value === 'docked' || value === 'detached'
 }
 
+/** Snapshot returned when main freezes a docked DevTools view behind a renderer overlay. */
+export interface BrowserDevToolsFreezeResult {
+  still: string | null
+}
+
 /** Options passed to Electron's in-page find on a browser tab. */
 export interface BrowserFindOptions {
   forward?: boolean
@@ -876,14 +881,23 @@ export interface BrowserToolError {
   upload?: BrowserUploadApprovalRequest
 }
 
+/** Supported MIME types for `browser_take_screenshot` image payloads. */
+export type BrowserScreenshotMimeType = 'image/jpeg' | 'image/png'
+
+export function isBrowserScreenshotMimeType(value: unknown): value is BrowserScreenshotMimeType {
+  return value === 'image/jpeg' || value === 'image/png'
+}
+
 /** What main answers for a browser call: the tool's result, or its error. */
 export interface BrowserCallResult {
   /** One line of text saying what happened. */
   text: string
   /** The tool's structured value, as its output schema says. */
   value: Record<string, unknown>
-  /** A PNG in base64, for browser_take_screenshot. */
+  /** Base64-encoded screenshot image (JPEG by default, PNG for older hosts), for browser_take_screenshot. */
   image?: string
+  /** MIME type of `image` when known; omitted by older hosts. */
+  imageMimeType?: BrowserScreenshotMimeType
 }
 
 export type BrowserCallAnswer = { result: BrowserCallResult } | { error: BrowserToolError }

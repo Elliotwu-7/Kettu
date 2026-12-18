@@ -12,6 +12,12 @@ import type { MemoryLayer } from './memory'
 import type { PluginMemoryBackendDecl } from './plugin-memory'
 import type { PluginSyncBackendDecl } from './plugin-sync'
 import type { PluginActionDecl, PluginViewDecl } from './plugin-views'
+export {
+  PLUGIN_LOG_BUFFER_LIMIT,
+  type PluginLogEntry,
+  type PluginLogLevel,
+  type PluginLogSource,
+} from './plugin-host'
 
 export const PLUGIN_NAMESPACE = 'sh.kettu'
 /** The only version of the `sh.kettu` entry this app reads. */
@@ -50,6 +56,45 @@ export const PLUGIN_SETTING_CHARS = 2_048
 export const PLUGIN_SECRET_BYTES = 8_192
 /** The one line of plain text a script may say about itself, such as who it is signed in as. */
 export const PLUGIN_STATUS_CHARS = 120
+/** Maximum raw byte length accepted by zero-permission plugin crypto and encoding primitives. */
+export const PLUGIN_CRYPTO_MAX_BYTES = 1024 * 1024
+
+export interface PluginCryptoSha256Input {
+  data: string
+  encoding?: 'utf8' | 'base64'
+}
+
+export interface PluginCryptoHmacSha256Input {
+  key: string
+  keyEncoding?: 'utf8' | 'base64' | 'hex'
+  data: string
+  dataEncoding?: 'utf8' | 'base64'
+}
+
+export interface PluginCryptoDigestResult {
+  hex: string
+  base64: string
+}
+
+export type PluginBase64EncodeInput =
+  | { data: string; bytes?: undefined; urlSafe?: boolean }
+  | { bytes: number[]; data?: undefined; urlSafe?: boolean }
+
+export interface PluginBase64EncodeResult {
+  base64: string
+  byteLength: number
+}
+
+export interface PluginBase64DecodeInput {
+  data: string
+  output?: 'utf8' | 'bytes'
+}
+
+export interface PluginBase64DecodeResult {
+  text?: string
+  bytes?: number[]
+  byteLength: number
+}
 
 const ITEM_PREFIX = 'plugin:'
 
@@ -96,6 +141,7 @@ export const PLUGIN_PERMISSIONS = [
   'remote.forward',
   'desktop.control',
   'usage.read',
+  'projects.add',
 ] as const
 type FixedPermission = (typeof PLUGIN_PERMISSIONS)[number]
 const NETWORK_PREFIX = 'network:'
@@ -164,6 +210,7 @@ const PERMISSION_RISK: Readonly<Record<FixedPermission, PermissionRisk>> = {
   'remote.forward': 'high',
   'desktop.control': 'high',
   'usage.read': 'normal',
+  'projects.add': 'caution',
 }
 
 export function permissionRisk(permission: string): PermissionRisk {
@@ -189,6 +236,7 @@ const PERMISSION_TEXT = {
   'remote.forward': 'remoteForward',
   'desktop.control': 'desktopControl',
   'usage.read': 'usageRead',
+  'projects.add': 'projectsAdd',
 } as const satisfies Record<FixedPermission, string>
 
 type PermissionText = (typeof PERMISSION_TEXT)[FixedPermission] | 'network' | 'networkSubdomains'
@@ -547,7 +595,15 @@ export interface PluginSkippedSkill {
   from: string
 }
 
-/** A newer version that waits for the user, since it adds a script or asks for more. */
+/** An MCP server added or modified by a held plugin update. */
+export interface PluginHeldServer extends PluginServer {
+  /** Whether this server is newly added or modifies an installed server. */
+  change: 'added' | 'changed'
+  /** Canonical SHA-256 digest of the server definition and bundled executable(s) for approval checks. */
+  digest?: string
+}
+
+/** A newer version that waits for the user, since it adds a script, permissions, MCP servers, or native access. */
 export interface PluginHeldUpdate {
   version: string | null
   /** The commit or listing version that names it. */
@@ -557,6 +613,12 @@ export interface PluginHeldUpdate {
   permissions: string[]
   /** Every permission it declares, the ones the installed version has too; absent from older hosts. */
   declared?: string[]
+  /** MCP servers added or modified compared to the installed version; absent from older hosts. */
+  servers?: PluginHeldServer[]
+  /** Whether the update adds or changes a `native` declaration or bundled native binary; absent from older hosts. */
+  native?: boolean
+  /** Canonical SHA-256 digest of the update's `native` declaration/files for approval checks. */
+  nativeDigest?: string
   foundAt: number
 }
 
@@ -682,4 +744,64 @@ export interface PluginResource extends PluginItem {
 export interface PluginServerSpec {
   name: string
   spec: McpSpec
+}
+
+/** Maximum custom project display name length accepted by `projects.add`. */
+export const PLUGIN_PROJECT_NAME_MAX = 200
+/** Maximum optional reason length accepted by `projects.add`. */
+export const PLUGIN_PROJECT_REASON_MAX = 500
+/** Maximum raw path length accepted by `projects.add`. */
+export const PLUGIN_PROJECT_PATH_MAX = 4_096
+/** How long a `projects.add` confirmation card waits for the user before expiring. */
+export const PLUGIN_PROJECT_ADD_CONFIRM_MS = 90_000
+
+/** Minimal project info returned to a plugin by `projects.add`. */
+export interface PluginProjectInfo {
+  /** Canonical local folder path of the project. */
+  path: string
+  /** Sidebar display name of the project. */
+  name: string
+}
+
+/** Input passed by a plugin script to `kettu.call('projects.add', input)`. */
+export interface PluginProjectAddInput {
+  /** Absolute local folder path (or ~/... home-relative path) on this host. */
+  path: string
+  /** Optional custom sidebar display name (at most 200 characters). */
+  name?: string
+  /** Optional short explanation shown to the user in the confirmation card (at most 500 characters). */
+  reason?: string
+}
+
+/** Result returned to a plugin script from `kettu.call('projects.add', input)`. */
+export type PluginProjectAddResult =
+  | { outcome: 'added'; added: true; project: PluginProjectInfo }
+  | { outcome: 'already_registered'; added: false; project: PluginProjectInfo }
+  | { outcome: 'declined'; added: false; project: null }
+  | { outcome: 'expired'; added: false; project: null }
+
+/** Confirmation card payload broadcast by the host when a plugin calls `projects.add`. */
+export interface PluginProjectAddAsk {
+  requestId: string
+  pluginId: string
+  /** Package name (`plugin.json` `name`), used as icon fallback color seed. */
+  pluginName: string
+  /** Human-readable plugin title shown on the confirmation card. */
+  pluginTitle: string
+  /** Optional validated data URL icon from the plugin package. */
+  pluginIcon: string | null
+  /** Canonical local folder path on the asking host. */
+  path: string
+  /** Folder basename derived from `path` on the asking host's platform. */
+  folderName: string
+  /** Display name that will appear in the sidebar (custom `name` if given, else `folderName`). */
+  name: string
+  /** True when the plugin requested a custom display name differing from `folderName`. */
+  customName?: boolean
+  /** Optional plugin-supplied reason displayed in the card's reason slot. */
+  reason?: string
+  /** Host display name as known by the asking host. */
+  hostName: string
+  /** Epoch milliseconds when this confirmation card expires. */
+  expiresAt: number
 }

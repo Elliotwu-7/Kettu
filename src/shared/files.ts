@@ -36,6 +36,13 @@ export interface FolderList {
   truncated: boolean
 }
 
+/** Lightweight existence and kind check for a relative path strictly inside a project root. */
+export interface ProjectPathStat {
+  kind: 'file' | 'folder'
+  /** Normalized project-relative path with `/` separators. */
+  path: string
+}
+
 export type FileContent =
   // `version` is the SHA-256 of the bytes; `editable` is false when they are not valid UTF-8, or
   // the file is one an agent keeps for itself.
@@ -441,7 +448,9 @@ export function hostFilePreviewReducer(
     case 'editDraft':
       if (
         !state.selected ||
+        !state.selected.writable ||
         state.preview?.kind !== 'text' ||
+        !state.preview.editable ||
         state.preview.path !== state.selected.path
       ) {
         return state
@@ -488,13 +497,20 @@ export function hostFilePreviewReducer(
   }
 }
 
+function normalizeHostFileLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n')
+}
+
 export function isHostFilePreviewDirty(state: HostFilePreviewState): boolean {
   return (
     state.selected !== null &&
+    state.selected.writable &&
     state.preview?.kind === 'text' &&
+    state.preview.editable &&
     state.preview.path === state.selected.path &&
     state.draftText !== null &&
-    state.draftText !== state.preview.text
+    normalizeHostFileLineEndings(state.draftText) !==
+      normalizeHostFileLineEndings(state.preview.text)
   )
 }
 
@@ -507,7 +523,9 @@ export function getHostFileSaveTarget(
     state.loading ||
     state.hostId !== hostId ||
     !state.selected ||
+    !state.selected.writable ||
     state.preview?.kind !== 'text' ||
+    !state.preview.editable ||
     state.preview.path !== state.selected.path ||
     state.draftText === null
   ) {
@@ -520,4 +538,118 @@ export function getHostFileSaveTarget(
     text: state.draftText,
     version: state.preview.version,
   }
+}
+
+/**
+ * Coherent directory-listing state for the host file browser, scoped to a single `hostId` so
+ * host switches and dialog closes never leave stale roots, entries, or path drafts visible.
+ */
+export interface HostFileBrowserState {
+  hostId: string | null
+  sep: '/' | '\\'
+  roots: HostFsRoot[]
+  currentPath: string
+  pathDraft: string
+  parentPath: string | null
+  entries: HostFsEntry[]
+  truncated: boolean
+  loading: boolean
+  error: string | null
+}
+
+export type HostFileBrowserAction =
+  | { type: 'reset'; hostId: string | null; loading: boolean }
+  | { type: 'rootsLoaded'; hostId: string | null; sep: '/' | '\\'; roots: HostFsRoot[] }
+  | { type: 'dirStart'; hostId: string | null }
+  | {
+      type: 'dirLoaded'
+      hostId: string | null
+      path: string
+      parent: string | null
+      entries: HostFsEntry[]
+      truncated: boolean
+    }
+  | { type: 'fail'; hostId: string | null; error: string }
+  | { type: 'setPathDraft'; pathDraft: string }
+
+export function createHostFileBrowserState(
+  hostId: string | null,
+  loading = false,
+): HostFileBrowserState {
+  return {
+    hostId,
+    sep: '/',
+    roots: [],
+    currentPath: '',
+    pathDraft: '',
+    parentPath: null,
+    entries: [],
+    truncated: false,
+    loading,
+    error: null,
+  }
+}
+
+export function hostFileBrowserReducer(
+  state: HostFileBrowserState,
+  action: HostFileBrowserAction,
+): HostFileBrowserState {
+  switch (action.type) {
+    case 'reset':
+      return createHostFileBrowserState(action.hostId, action.loading)
+    case 'rootsLoaded':
+      if (state.hostId !== action.hostId) return state
+      return {
+        ...state,
+        sep: action.sep,
+        roots: action.roots,
+      }
+    case 'dirStart':
+      if (state.hostId !== action.hostId) return state
+      return {
+        ...state,
+        loading: true,
+        error: null,
+      }
+    case 'dirLoaded':
+      if (state.hostId !== action.hostId) return state
+      return {
+        ...state,
+        currentPath: action.path,
+        pathDraft: action.path,
+        parentPath: action.parent,
+        entries: action.entries,
+        truncated: action.truncated,
+        loading: false,
+        error: null,
+      }
+    case 'fail':
+      if (state.hostId !== action.hostId) return state
+      return {
+        ...state,
+        loading: false,
+        error: action.error,
+      }
+    case 'setPathDraft':
+      return {
+        ...state,
+        pathDraft: action.pathDraft,
+      }
+  }
+}
+
+/**
+ * Whether an async mutation (`fs.mkdir`, `fs.rename`, `fs.delete`, upload) should refresh the
+ * directory listing on completion: only while the dialog stays open on the same host and folder.
+ */
+export function shouldReloadHostBrowserDir(
+  current: { open: boolean; hostId: string | null; currentPath: string },
+  target: { hostId: string | null; dir: string },
+): boolean {
+  return (
+    current.open &&
+    target.dir !== '' &&
+    current.hostId === target.hostId &&
+    current.currentPath === target.dir
+  )
 }

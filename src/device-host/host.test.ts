@@ -7,7 +7,7 @@ import type { DeviceEvent, DeviceInput } from '@shared/device-host'
 import type { DeviceHostToMain, MainToDeviceHost } from '@shared/host-control'
 import type { FromPort } from '@shared/port-rpc'
 import type { PortDevice } from '@shared/remote/device'
-import type { DriverEvents } from './driver'
+import { DriverError, type DriverEvents } from './driver'
 import type { FoundDevice } from './discovery'
 import { DeviceError, DeviceManager } from './devices'
 import { startDeviceHost, type StartedDeviceHost } from './start'
@@ -44,7 +44,15 @@ const fake = vi.hoisted(() => {
       message: string
     } | null,
     /** Number of periodic/on-demand discovery list refreshes executed. */
+    findToolsCalls: 0,
+    findToolsPending: null as Promise<void> | null,
+    findToolsError: null as Error | null,
     listCalls: 0,
+    physicalIosCalls: 0,
+    androidCalls: 0,
+    simulatorsError: null as Error | null,
+    physicalIosError: null as Error | null,
+    androidError: null as Error | null,
     env: {} as Record<string, string>,
     /** The AVD each running emulator was started from. */
     avds: new Map<string, string>(),
@@ -87,18 +95,31 @@ const fake = vi.hoisted(() => {
 })
 
 vi.mock('./discovery', () => ({
-  findTools: async () => ({
-    xcrun: '/usr/bin/xcrun',
-    adb: '/sdk/adb',
-    emulator: '/sdk/emulator/emulator',
-  }),
+  findTools: async () => {
+    fake.findToolsCalls += 1
+    if (fake.findToolsPending) await fake.findToolsPending
+    if (fake.findToolsError) throw fake.findToolsError
+    return {
+      xcrun: '/usr/bin/xcrun',
+      adb: '/sdk/adb',
+      emulator: '/sdk/emulator/emulator',
+    }
+  },
   listSimulators: async () => {
     fake.listCalls += 1
+    if (fake.simulatorsError) throw fake.simulatorsError
     return fake.devices.filter((device) => device.kind === 'simulator')
   },
-  listPhysicalIos: async () =>
-    fake.devices.filter((device) => device.platform === 'ios' && device.kind === 'physical'),
-  listAndroid: async () => fake.devices.filter((device) => device.platform === 'android'),
+  listPhysicalIos: async () => {
+    fake.physicalIosCalls += 1
+    if (fake.physicalIosError) throw fake.physicalIosError
+    return fake.devices.filter((device) => device.platform === 'ios' && device.kind === 'physical')
+  },
+  listAndroid: async () => {
+    fake.androidCalls += 1
+    if (fake.androidError) throw fake.androidError
+    return fake.devices.filter((device) => device.platform === 'android')
+  },
   run: async (_file: string, args: string[]) => {
     if (args[2] === 'emu' && args[3] === 'kill') {
       fake.shutdowns.push(args[1]!)
@@ -382,7 +403,15 @@ beforeEach(async () => {
   fake.bootFails = false
   fake.physicalProbeResult = { ok: true }
   fake.physicalActionError = null
+  fake.findToolsCalls = 0
+  fake.findToolsPending = null
+  fake.findToolsError = null
   fake.listCalls = 0
+  fake.physicalIosCalls = 0
+  fake.androidCalls = 0
+  fake.simulatorsError = null
+  fake.physicalIosError = null
+  fake.androidError = null
   fake.env = {}
 })
 
@@ -642,6 +671,36 @@ describe('device streams', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('stops the driver and broadcasts an error when starting a stream fails', async () => {
+    const devices = manager()
+    await devices.open(EMULATOR.id, 's1')
+    let failStart!: (error: Error) => void
+    fake.starting = new Promise<void>((_resolve, reject) => (failStart = reject))
+
+    const watching = devices.watch('p1', EMULATOR.id, 's1')
+    for (let i = 0; i < 50 && fake.drivers.length === 0; i++) {
+      await Promise.resolve()
+    }
+    expect(fake.drivers).toHaveLength(1)
+    failStart(new DriverError('connect', 'connect failed'))
+
+    await expect(watching).rejects.toMatchObject({
+      code: 'unavailable',
+      data: { reason: 'connect' },
+    })
+    expect(fake.drivers[0]!.stopped).toBe(true)
+    expect(
+      events.some(
+        (sent) =>
+          sent.port === 'p1' &&
+          sent.event.type === 'device.stream' &&
+          sent.event.deviceId === EMULATOR.id &&
+          sent.event.state === 'error' &&
+          sent.event.error === 'connect failed',
+      ),
+    ).toBe(true)
   })
 })
 
@@ -1538,5 +1597,183 @@ describe('device list polling with remote capabilities', () => {
 
     local.close()
     remote.close()
+  })
+})
+
+describe('DeviceManager per-provider failure backoff and log deduplication (#6523)', () => {
+  // Step one 5s interval at a time and drain the full async chain of runList() -> refresh() ->
+  // finally { this.listing = null } before the next tick or assertion inspects call counts/logs.
+  const advancePollTicks = async (ticks = 1): Promise<void> => {
+    for (let i = 0; i < ticks; i++) {
+      await vi.advanceTimersByTimeAsync(5_000)
+      for (let j = 0; j < 16; j++) await Promise.resolve()
+    }
+  }
+
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+  })
+
+  it('applies exponential backoff and log deduplication to failing providers without starving healthy ones', async () => {
+    vi.useFakeTimers()
+    const logs: string[] = []
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir: null,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      log: (message) => logs.push(message),
+    })
+    managers.push(devices)
+
+    fake.simulatorsError = new Error('CoreSimulatorService unavailable')
+    devices.setPolling(true)
+
+    // Tick 1 at t=5s: simulators fails (failure #1 -> 10s backoff, nextAttemptAt = 15s), logs once.
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(1)
+    expect(fake.androidCalls).toBe(1)
+    expect(fake.physicalIosCalls).toBe(1)
+    expect(logs).toEqual(['Cannot list simulators: Error: CoreSimulatorService unavailable'])
+
+    // Tick 2 at t=10s: simulators is skipped due to backoff, while android & physicalIos keep polling.
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(1)
+    expect(fake.androidCalls).toBe(2)
+    expect(fake.physicalIosCalls).toBe(2)
+    expect(logs).toHaveLength(1)
+
+    // Tick 3 at t=15s: simulators retries (failure #2 -> 20s backoff, nextAttemptAt = 35s), identical error deduplicated.
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(2)
+    expect(fake.androidCalls).toBe(3)
+    expect(logs).toHaveLength(1)
+
+    // Ticks at t=20s, 25s, 30s: simulators remains backed off.
+    await advancePollTicks(3)
+    expect(fake.listCalls).toBe(2)
+    expect(fake.androidCalls).toBe(6)
+
+    // Tick at t=35s: simulators retries with a DIFFERENT error -> logged once, failure #3 -> 40s backoff (nextAttemptAt = 75s).
+    fake.simulatorsError = new Error('Xcode license agreement required')
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(3)
+    expect(logs).toEqual([
+      'Cannot list simulators: Error: CoreSimulatorService unavailable',
+      'Cannot list simulators: Error: Xcode license agreement required',
+    ])
+
+    // Recovery at t=75s: simulators succeeds -> logs recovery and resets backoff to normal 5s polling.
+    fake.simulatorsError = null
+    await advancePollTicks(8)
+    expect(fake.listCalls).toBe(4)
+    expect(logs.at(-1)).toBe('Listed simulators again after 3 failures')
+
+    // Next 5s tick polls simulators normally again.
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(5)
+
+    // A later failure after recovery logs once again (dedup state was reset).
+    fake.simulatorsError = new Error('Xcode license agreement required')
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(6)
+    expect(logs.at(-1)).toBe('Cannot list simulators: Error: Xcode license agreement required')
+  })
+
+  it('bypasses active backoff on explicit list() refresh and resets backoff upon recovery', async () => {
+    vi.useFakeTimers()
+    const logs: string[] = []
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir: null,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      log: (message) => logs.push(message),
+    })
+    managers.push(devices)
+
+    fake.simulatorsError = new Error('CoreSimulatorService unavailable')
+    devices.setPolling(true)
+
+    // First poll fails -> enters 10s backoff.
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(1)
+
+    // Service recovers and user triggers explicit list() before backoff expires.
+    fake.simulatorsError = null
+    const listed = await devices.list()
+    expect(fake.listCalls).toBe(2)
+    expect(listed.some((device) => device.kind === 'simulator')).toBe(true)
+    expect(logs.at(-1)).toBe('Listed simulators again after 1 failure')
+
+    // Subsequent 5s poll runs without backoff.
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(3)
+  })
+})
+
+describe('DeviceManager concurrent tool discovery coalescing (#6566)', () => {
+  it('coalesces parallel cold-start loadTools() calls into a single findTools() probe and retries after failure', async () => {
+    const envCalls: number[] = []
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir,
+      env: async () => {
+        envCalls.push(1)
+        return {}
+      },
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      log: () => {},
+    })
+    managers.push(devices)
+
+    let releaseProbe!: () => void
+    fake.findToolsPending = new Promise<void>((resolve) => {
+      releaseProbe = resolve
+    })
+
+    // Cold startup triggers environment(), list(), and toolPaths() concurrently.
+    const pending = Promise.all([devices.environment(), devices.list(), devices.toolPaths()])
+    await vi.waitFor(() => expect(fake.findToolsCalls).toBe(1))
+    releaseProbe()
+
+    const [envInfo, listed, tools] = await pending
+    expect(fake.findToolsCalls).toBe(1)
+    expect(envInfo.ios).toBe(true)
+    expect(listed.length).toBeGreaterThan(0)
+    expect(tools.xcrun).toBe('/usr/bin/xcrun')
+
+    // Subsequent calls reuse the cached tools without invoking findTools() again.
+    await devices.environment()
+    await devices.toolPaths()
+    expect(fake.findToolsCalls).toBe(1)
+
+    // Failure during cold probe must clear the in-flight promise without caching so retries succeed.
+    const retryManager = new DeviceManager({
+      platform: 'darwin',
+      dataDir,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      log: () => {},
+    })
+    managers.push(retryManager)
+
+    fake.findToolsCalls = 0
+    fake.findToolsPending = null
+    fake.findToolsError = new Error('transient env failure')
+    await expect(
+      Promise.all([retryManager.environment(), retryManager.toolPaths()]),
+    ).rejects.toThrow('transient env failure')
+    expect(fake.findToolsCalls).toBe(1)
+
+    fake.findToolsError = null
+    const recovered = await retryManager.toolPaths()
+    expect(fake.findToolsCalls).toBe(2)
+    expect(recovered.xcrun).toBe('/usr/bin/xcrun')
   })
 })

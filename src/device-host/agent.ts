@@ -21,6 +21,10 @@ import {
   type PhysicalIosRunnerProblem,
 } from './ios-physical-setup'
 import { nodeCommand, packageRoot } from './runtime'
+import {
+  compressDeviceScreenshotFile,
+  type CompressedDeviceScreenshot,
+} from './screenshot-compress'
 
 const COMMAND_TIMEOUT_MS = 180_000
 const PROBE_TIMEOUT_MS = 120_000
@@ -73,6 +77,12 @@ export interface AgentActionsOptions {
   readDaemonPid?: (stateDir: string) => Promise<number | null>
   /** Injectable fallback daemon reaper for unit tests. */
   reapDaemon?: (stateDir: string) => Promise<boolean>
+  /** Injectable screenshot compressor for unit tests. */
+  compressScreenshot?: (
+    filePath: string,
+    rawPng: Buffer,
+    signal: AbortSignal,
+  ) => Promise<CompressedDeviceScreenshot>
 }
 
 export interface ReapDaemonDeps {
@@ -267,6 +277,11 @@ export class AgentActions {
   private readonly idleDaemonMs: number
   private readonly readDaemonPid: (stateDir: string) => Promise<number | null>
   private readonly reapDaemon: (stateDir: string) => Promise<boolean>
+  private readonly compressScreenshot: (
+    filePath: string,
+    rawPng: Buffer,
+    signal: AbortSignal,
+  ) => Promise<CompressedDeviceScreenshot>
   private inFlight = 0
   private daemonUsed = false
   private disposed = false
@@ -294,6 +309,10 @@ export class AgentActions {
           env: base,
         })
       })
+    this.compressScreenshot =
+      options.compressScreenshot ??
+      ((filePath, rawPng, signal) =>
+        compressDeviceScreenshotFile(filePath, rawPng, { platform: this.platform, signal }))
   }
 
   async run(
@@ -464,9 +483,18 @@ export class AgentActions {
           const out = await this.cli(['screenshot', '--session', session, '--json'], signal, device)
           const file = (JSON.parse(out.stdout) as { data?: { path?: string } }).data?.path
           if (!file) throw new ActionError('screenshot', 'No screenshot was saved')
-          const png = await readFile(file)
-          await rm(file, { force: true })
-          return { text: 'Screenshot of the device.', image: png.toString('base64') }
+          try {
+            const png = await readFile(file)
+            const compressed = await this.compressScreenshot(file, png, signal)
+            if (signal.aborted) throw new ActionError('stopped', 'The user stopped the agent')
+            return {
+              text: 'Screenshot of the device.',
+              image: compressed.bytes.toString('base64'),
+              imageMimeType: compressed.mimeType,
+            }
+          } finally {
+            await rm(file, { force: true }).catch(() => undefined)
+          }
         }
         case 'appearance':
           return {

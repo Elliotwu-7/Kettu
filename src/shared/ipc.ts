@@ -14,6 +14,7 @@ import type {
   BrowserBounds,
   BrowserConsoleError,
   BrowserConsoleErrorsEvent,
+  BrowserDevToolsFreezeResult,
   BrowserDevToolsMode,
   BrowserElementAnnotatedEvent,
   BrowserFindOptions,
@@ -30,6 +31,10 @@ import type {
   PanePageSizeMode,
   SessionBrowserEngine,
 } from './browser'
+import type {
+  BrowserExtensionDownloadTarget,
+  BrowserExtensionUpdateStatus,
+} from './browser-extension-updates'
 import type {
   ConfigSyncApi,
   ConfigSyncBotTakeoverFallback,
@@ -50,8 +55,8 @@ import type { BusySession, BusyTerminal } from './host-control'
 import type { HostSessionChange } from './host-sessions'
 import type { Locale } from './locale'
 import type { MarketKeysPatch, MarketKeyState } from './marketplace'
-import type { CarriedMedia } from './media'
-import type { NotificationSoundPreset } from './notification-sounds'
+import type { CarriedMedia, CopyImageOptions } from './media'
+import type { NotificationSoundPreset, NotificationSoundScenario } from './notification-sounds'
 import type { Platform } from './platform'
 import type { DeviceActivity } from './remote/activity'
 import type { HostAdminMethod, JoinedDevice, JoinedVia } from './remote/host-admin'
@@ -253,6 +258,8 @@ export interface QuitRequest {
   sessions: BusySession[]
   terminals: BusyTerminal[]
   unsaved: UnsavedFile[]
+  /** Dirty unsaved-guard editor names when main asks this window to confirm them first. */
+  unsavedGuards?: string[]
   /** The work may keep running in the background, with the windows closed, instead of stopping. */
   keepRunning: boolean
   /** A restart to update may wait for the working sessions to finish instead of stopping them. */
@@ -459,6 +466,8 @@ export interface IpcInvokeContract {
   // A folder for an agent to add, which `settings:add-agent` then accepts; null when cancelled.
   'dialog:choose-agent-folder': { args: []; result: string | null }
   'dialog:choose-mcpb-file': { args: []; result: string | null }
+  'dialog:choose-extension-file': { args: []; result: string | null }
+  'dialog:choose-publish-zip': { args: []; result: string | null }
   // `folder`: one the dialog returned, or null for a new folder Kettu makes. Resolves to the id.
   'settings:add-agent': {
     args: [
@@ -530,16 +539,24 @@ export interface IpcInvokeContract {
   'editors:list': { args: []; result: EditorList }
   // `editorId`: one `editors:list` gave; `path`: an existing file or folder, absolute.
   'editors:open': { args: [editorId: string, path: string]; result: void }
+  // Opens `path` in the best available editor, or the macOS default app for files when unset.
+  'editors:open-default': { args: [path: string]; result: void }
   // Asks for an app and opens `path` in it; null when the dialog was cancelled.
   'editors:choose': { args: [path: string]; result: EditorApp | null }
   // A media URL main still grants, never a path; copy and save also take the bytes the thread
   // carries. `media:save-as` is false when the save dialog was cancelled.
-  'media:copy-image': { args: [source: string | CarriedMedia]; result: void }
+  'media:copy-image': {
+    args: [source: string | CarriedMedia, options: CopyImageOptions | null]
+    result: void
+  }
   'media:save-as': { args: [source: string | CarriedMedia]; result: boolean }
   'media:reveal': { args: [url: string]; result: void }
   'media:open-external': { args: [url: string]; result: void }
   'notifications:test': { args: []; result: boolean }
-  'notifications:preview-sound': { args: [sound: NotificationSoundPreset]; result: boolean }
+  'notifications:preview-sound': {
+    args: [sound: NotificationSoundPreset, scenario: NotificationSoundScenario | null]
+    result: boolean
+  }
   'island:status': { args: []; result: IslandState }
   'island:retry': { args: []; result: void }
   /** 客户端原生插件（Tier 3）：列出、安装、卸载、启停与重启本机原生插件。 */
@@ -586,6 +603,7 @@ export interface IpcInvokeContract {
   'update:beta-status': { args: [revalidate?: boolean]; result: BetaVerificationSnapshot }
   'update:beta-vote': { args: [input: BetaVoteRequest]; result: BetaVerificationSnapshot }
   'update:dismiss-beta-prompt': { args: []; result: BetaVerificationSnapshot }
+  'update:snooze-beta-prompt': { args: []; result: BetaVerificationSnapshot }
   'agent-host:restart': { args: []; result: void }
   'terminal-host:restart': { args: []; result: void }
   'terminal-host:running': { args: []; result: boolean }
@@ -937,6 +955,12 @@ export interface IpcInvokeContract {
   'browser:freeze': { args: [sessionId: string]; result: string | null }
   'browser:capture': { args: [sessionId: string]; result: Uint8Array | null }
   'browser:thaw': { args: [sessionId: string]; result: void }
+  // The docked DevTools view as it looks now, for the dock to show while an overlay covers it.
+  'browser:freeze-devtools': {
+    args: [sessionId: string]
+    result: BrowserDevToolsFreezeResult | null
+  }
+  'browser:thaw-devtools': { args: [sessionId: string]; result: void }
   /** Take over: the page is the user's, and the agent's calls wait, until Hand back. */
   'browser:take-over': { args: [sessionId: string]; result: void }
   /** Hand back: the agent goes on with the page. */
@@ -1044,6 +1068,31 @@ export interface IpcInvokeContract {
     args: [instanceId: string]
     result: ExternalExtensionPingResult
   }
+  /** Reads the current offline browser extension update status. */
+  'browser:extension-update-status': {
+    args: []
+    result: BrowserExtensionUpdateStatus
+  }
+  /** Checks for newer official offline browser extension releases. */
+  'browser:check-extension-updates': {
+    args: []
+    result: BrowserExtensionUpdateStatus
+  }
+  /** Downloads and verifies the offline browser extension archive for `target` (null = auto-inferred). */
+  'browser:download-extension-update': {
+    args: [target: BrowserExtensionDownloadTarget | null]
+    result: BrowserExtensionUpdateStatus
+  }
+  /** Reveals the most recently verified downloaded extension archive in Finder / Explorer. */
+  'browser:reveal-extension-download': {
+    args: []
+    result: boolean
+  }
+  /** Persists or clears the dismissed offline browser extension release version. */
+  'browser:dismiss-extension-update': {
+    args: [version: string | null]
+    result: BrowserExtensionUpdateStatus
+  }
   /** Other connected hosts' agents for the menu bar panel, taken from the panel's page alone. */
   'tray:host-agents': { args: []; result: TrayHostAgents[] }
   /** A switch tile's action in the menu bar panel. */
@@ -1117,6 +1166,10 @@ export interface IpcEventContract {
   'browser:external-state': ExternalBrowserSessionState
   /** 浏览器扩展共享、暂存、收回或拒绝标签时的轻提示事件。 */
   'browser:external-notice': ExternalBrowserNotice
+  /** Broadcast whenever offline browser extension update status changes. */
+  'browser:extension-update-changed': BrowserExtensionUpdateStatus
+  /** Sent when the extension popup requests opening Kettu's in-app extension update guide dialog. */
+  'browser:open-extension-update-dialog': { target?: BrowserExtensionDownloadTarget } | null
   /** An agent's first navigation opened a session's page, so the pane may show it. */
   'browser:opened': { sessionId: string }
   /** The user picked a page element in annotation mode to reference in the session composer. */
@@ -1173,6 +1226,8 @@ export interface IpcSendContract {
   'app:confirm-quit-unhandled': [id: number]
   /** Every file with unsaved edits, whenever that changes, so quitting can ask without a round trip. */
   'app:set-unsaved': [files: UnsavedFile[]]
+  /** Dirty shared unsaved-guard editor names (e.g. Role editor, Bot memory) for close/quit checks. */
+  'app:set-unsaved-guards': [names: string[]]
   /** 渲染进程上报当前窗口页面的 document.hidden 状态，用于按窗口独立控制隐藏态推流节拍。 */
   'app:page-visibility': [hidden: boolean]
   /** Windows 渲染端在主题翻转帧上报生效明暗模式，用于将 titleBarOverlay 符号色与页面过渡对齐。 */
@@ -1244,6 +1299,7 @@ export interface KettuApi {
     onConfirmQuit(listener: (request: QuitRequest) => void): () => void
     onConfirmQuitResolved(listener: (id: number) => void): () => void
     setUnsaved(files: UnsavedFile[]): void
+    setUnsavedGuards(names: string[]): void
     setPageVisibility?(hidden: boolean): void
     /** 渲染端在主题翻转帧通知主进程对齐原生窗口主题色（仅 Windows 桌面端生效）。 */
     syncColorMode?(mode: 'light' | 'dark'): void
@@ -1672,6 +1728,10 @@ export interface KettuApi {
     /** Picks or creates a configuration folder for an agent to add, which `addAgent` accepts. */
     chooseAgentFolder(): Promise<string | null>
     chooseMcpbFile(): Promise<string | null>
+    /** Picks a local extension file (.zip, .json, .yaml, .yml, .mcpb) for smart auto-detection. */
+    chooseExtensionFile(): Promise<string | null>
+    /** Picks a local .zip archive for publishing to the Marketplace. */
+    choosePublishZip(): Promise<string | null>
     chooseShell(): Promise<string | null>
     /**
      * Asks where to save a session's conversation as Markdown, named after its title. The path
@@ -1748,13 +1808,15 @@ export interface KettuApi {
     list(): Promise<EditorList>
     /** Opens a file or folder, by its absolute path, in a listed editor, the last one from then. */
     open(editorId: string, path: string): Promise<void>
+    /** Opens a file or folder in the best available editor (macOS default app first for files when unset). */
+    openDefault(path: string): Promise<void>
     /** Asks for an app and opens the path in it, which `list` offers from then; null if cancelled. */
     choose(path: string): Promise<EditorApp | null>
   }
   /** Actions on a file served on the media scheme, by its URL, or on bytes the thread carries. */
   media: {
     /** Puts the picture on the clipboard as an image. */
-    copyImage(source: string | CarriedMedia): Promise<void>
+    copyImage(source: string | CarriedMedia, options?: CopyImageOptions): Promise<void>
     /** Saves a copy where the save dialog says; false when cancelled. */
     saveAs(source: string | CarriedMedia): Promise<boolean>
     /** Shows the file in the system file manager. */
@@ -1765,8 +1827,14 @@ export interface KettuApi {
   notifications: {
     /** Shows a sample notification at once; false when the system does not support them. */
     test(): Promise<boolean>
-    /** Plays a short preview of a built-in notification sound preset; false if muted or unavailable. */
-    previewSound(sound: NotificationSoundPreset): Promise<boolean>
+    /**
+     * Plays a short preview of the scenario's active theme sound (if configured) or built-in
+     * notification sound preset; false if muted or unavailable.
+     */
+    previewSound(
+      sound: NotificationSoundPreset,
+      scenario?: NotificationSoundScenario,
+    ): Promise<boolean>
   }
   /** The macOS notch island, as its switch in Settings › Notifications shows it. */
   island: {
@@ -1821,6 +1889,7 @@ export interface KettuApi {
     betaStatus(revalidate?: boolean): Promise<BetaVerificationSnapshot>
     betaVote(input: BetaVoteRequest): Promise<BetaVerificationSnapshot>
     dismissBetaPrompt(): Promise<BetaVerificationSnapshot>
+    snoozeBetaPrompt(): Promise<BetaVerificationSnapshot>
     onChanged(listener: (status: UpdateStatus) => void): () => void
     onBetaChanged(listener: (snapshot: BetaVerificationSnapshot) => void): () => void
   }
@@ -1884,6 +1953,9 @@ export interface KettuApi {
     /** A still of the page for the pane to show, after which main hides the view. */
     freeze(sessionId: string): Promise<string | null>
     thaw(sessionId: string): Promise<void>
+    /** A still of the docked DevTools view, after which main hides the native view. */
+    freezeDevTools(sessionId: string): Promise<BrowserDevToolsFreezeResult | null>
+    thawDevTools(sessionId: string): Promise<void>
     /** The page as PNG bytes, for attaching to a message; null when there is none to capture. */
     capture(sessionId: string): Promise<Uint8Array | null>
     /** Take over: the page is the user's until Hand back; the agent's calls wait meanwhile. */
@@ -1969,6 +2041,24 @@ export interface KettuApi {
     onExternalState(listener: (state: ExternalBrowserSessionState) => void): () => void
     /** 订阅浏览器扩展共享/暂存/拒绝等轻提示事件。 */
     onExternalNotice(listener: (notice: ExternalBrowserNotice) => void): () => void
+    /** Reads the current offline browser extension update status. */
+    extensionUpdateStatus(): Promise<BrowserExtensionUpdateStatus>
+    /** Checks for newer offline browser extension releases. */
+    checkExtensionUpdates(): Promise<BrowserExtensionUpdateStatus>
+    /** Downloads and verifies the offline browser extension package into Downloads. */
+    downloadExtensionUpdate(
+      target?: BrowserExtensionDownloadTarget,
+    ): Promise<BrowserExtensionUpdateStatus>
+    /** Reveals the last verified downloaded extension package in Finder / Explorer. */
+    revealExtensionDownload(): Promise<boolean>
+    /** Dismisses or restores notifications for a specific offline browser extension version. */
+    dismissExtensionUpdate(version: string | null): Promise<BrowserExtensionUpdateStatus>
+    /** Subscribes to offline browser extension update status broadcasts. */
+    onExtensionUpdateChanged(listener: (status: BrowserExtensionUpdateStatus) => void): () => void
+    /** Subscribes to extension popup requests to open the in-app extension update dialog. */
+    onOpenExtensionUpdateDialog(
+      listener: (payload: { target?: BrowserExtensionDownloadTarget } | null) => void,
+    ): () => void
   }
   /** Sign-ins brought from the user's own browsers into Kettu's, by site. */
   signIns: {

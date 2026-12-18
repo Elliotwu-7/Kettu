@@ -1378,4 +1378,89 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
     })
     expect(answer).toEqual({ ok: true, data: { delivered: 'interrupted' } })
   })
+
+  it('forwards `from` on dispatch_session and retries without `from` on legacy remote hosts', async () => {
+    const from = {
+      sessionId: 'chat-1',
+      title: 'Issue #6594',
+      hostName: 'Home Mac',
+      bot: {
+        id: 'bot-1',
+        name: 'Issue Bot',
+        avatar: { kind: 'preset' as const, preset: 'owl' as const, palette: 'indigo' as const },
+        level: 'commands' as const,
+      },
+    }
+    const callHost = vi.fn(async () => ({ id: 'remote-sess-1', branch: 'bot/fix' }))
+    const ok = await dispatchRemoteBotSession({
+      call: makeCall({ from }),
+      host: makeHost([SESSION_SCOPE_FEATURE]),
+      callHost,
+    })
+    expect(ok).toEqual({ ok: true, data: { sessionId: 'remote-sess-1', branch: 'bot/fix' } })
+    expect(callHost).toHaveBeenCalledWith(
+      HOST_ID,
+      'sessions.create',
+      expect.objectContaining({ from }),
+    )
+
+    // Older remote host rejecting `from` falls back cleanly without `from`.
+    const legacyPayloads: Record<string, unknown>[] = []
+    const legacyCallHost = vi.fn(async (_hostId: string, _method: string, payload: unknown) => {
+      const record = { ...(payload as Record<string, unknown>) }
+      legacyPayloads.push(record)
+      if ('from' in record) {
+        throw { code: 'invalid_params', message: 'from must be a valid session origin' }
+      }
+      return { id: 'legacy-sess-1', branch: null }
+    })
+    const fallback = await dispatchRemoteBotSession({
+      call: makeCall({ from }),
+      host: makeHost([SESSION_SCOPE_FEATURE]),
+      callHost: legacyCallHost,
+    })
+    expect(fallback).toEqual({ ok: true, data: { sessionId: 'legacy-sess-1', branch: null } })
+    expect(legacyPayloads).toHaveLength(2)
+    expect(legacyPayloads[0]?.from).toEqual(from)
+    expect(legacyPayloads[1]?.from).toBeUndefined()
+  })
+
+  it('reports real worktree status from remote SessionSummary for non-Git and Git projects (#6622)', async () => {
+    const plainCallHost = vi.fn(async () => ({
+      id: 'remote-plain-1',
+      origin: 'bot_work',
+      branch: null,
+    }))
+    const plainRes = await dispatchRemoteBotSession({
+      call: makeCall(),
+      host: makeHost([SESSION_SCOPE_FEATURE]),
+      callHost: plainCallHost,
+    })
+    expect(plainRes).toEqual({
+      ok: true,
+      data: { sessionId: 'remote-plain-1', branch: null, worktree: false },
+    })
+
+    const gitCallHost = vi.fn(async () => ({
+      id: 'remote-git-1',
+      origin: 'bot_work',
+      branch: 'kettu/remote-fix',
+      worktree: {
+        path: '/tmp/wt-1',
+        branch: 'kettu/remote-fix',
+        base: 'dev',
+        baseOid: 'a'.repeat(40),
+        state: 'copying',
+      },
+    }))
+    const gitRes = await dispatchRemoteBotSession({
+      call: makeCall(),
+      host: makeHost([SESSION_SCOPE_FEATURE]),
+      callHost: gitCallHost,
+    })
+    expect(gitRes).toEqual({
+      ok: true,
+      data: { sessionId: 'remote-git-1', branch: 'kettu/remote-fix', worktree: true },
+    })
+  })
 })

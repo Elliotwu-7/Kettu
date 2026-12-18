@@ -48,6 +48,7 @@ import {
   type Workflow,
   type WireWorkflowEntry,
 } from '@shared/workflow'
+import { fastValueFromConfig } from '@shared/workflow-fast'
 import {
   isWorktreeEligible,
   normalizeProjectNewSessionWorkspace,
@@ -239,12 +240,15 @@ import { useStartConfig } from './new-session/use-start-config'
 import { openTask } from './new-session/open-task'
 import {
   chooseWorkflowPermissionMode,
-  chooseWorkflowSelection,
+  clearWorkflowAiPlanError,
+  filterStepPinsForWorkflow,
+  getWorkflowDraftOverrides,
   resolveWorkflowSelection,
-  setAiPlannedDraft,
+  runWorkflowAiPlan,
   setDraftStepModelMode,
   taskStarted,
   useWorkflowChoice,
+  workflowDraftScopeKey,
 } from './new-session/workflow-choice'
 import { WorkflowComposerCap } from './new-session/workflow-composer-cap'
 import { ModeSwitch } from './new-session/mode-switch'
@@ -405,14 +409,6 @@ export function NewSessionView({
   })
   const [draftBridge] = useState(() => new DraftTextBridge())
 
-  const drop = useFileDrop(draftKey, false)
-  const cornered = usePane()?.cornered
-
-  useEffect(() => {
-    enterNewSession()
-    return () => leaveNewSession()
-  }, [])
-
   const workflowEnabled = useSettingsStore((s) => s.settings.workflow.enabled !== false)
   const taskProject = !parent && !noProject && project && !folderMissing ? project : null
   const taskPathForMode = taskProject ? (startPath ?? taskProject.path) : null
@@ -420,6 +416,18 @@ export function NewSessionView({
     taskPathForMode ? (s.modes[taskPathForMode] ?? 'chat') : 'chat',
   )
   const inWorkflowMode = workflowEnabled && !!taskPathForMode && sessionMode === 'workflow'
+
+  const drop = useFileDrop(draftKey, false, {
+    disabled: inWorkflowMode,
+    onRejected: () =>
+      toast(t('newSession.workflow.attachmentsDisabled'), undefined, { tone: 'warning' }),
+  })
+  const cornered = usePane()?.cornered
+
+  useEffect(() => {
+    enterNewSession()
+    return () => leaveNewSession()
+  }, [])
 
   return (
     <div className="relative flex h-full min-h-0 flex-col" {...drop.handlers}>
@@ -583,6 +591,15 @@ function DraftComposer({
   const projectPath = parent?.projectPath ?? (noProject ? null : (folder ?? project?.path ?? null))
   const folderMissing =
     !inScratch && !!project && !!projectPath && isFolderMissing(project, projectPath)
+  // A sub-session works in its parent's worktree, so only a top-level session in a repository
+  // with a commit (or a multi-repo project with at least one valid repository) chooses one.
+  const workingPath = !parent && !inScratch && project ? (projectPath ?? project.path) : null
+  // A task runs in a project of its own host, never as a sub-session or with No project.
+  const taskProject = !parent && !inScratch && project && !folderMissing ? project : null
+  const taskPath = taskProject ? (workingPath ?? taskProject.path) : null
+  const workflowEnabled = useSettingsStore((s) => s.settings.workflow.enabled !== false)
+  const sessionMode = useWorkflowChoice((s) => (taskPath ? (s.modes[taskPath] ?? 'chat') : 'chat'))
+  const workflowMode = workflowEnabled && !!taskPath && sessionMode === 'workflow'
   const sending = useRef(false)
   const [submitting, setSubmitting] = useState(false)
   const box = usePromptBox({
@@ -593,6 +610,10 @@ function DraftComposer({
     noProject: inScratch,
     hostId,
     disabled: submitting,
+    attachmentsDisabled: workflowMode,
+    attachmentsDisabledReason: workflowMode
+      ? t('newSession.workflow.attachmentsDisabled')
+      : undefined,
     onActivity: noteActivity,
   })
   const { attachments, artifacts, browserAnnotations, editor } = box
@@ -603,12 +624,9 @@ function DraftComposer({
   // Read as values, so typing renders New session only when one of them changes.
   const heldBy = useBoxText(box, (text) => attachmentsBlock(attachments, text)?.message ?? null)
   const held = heldBy === null ? null : attachmentsBlock(attachments, box.source.text)
-  const holdsMessage = useBoxText(box, (text) =>
-    hasMessage(text, attachments, artifacts, browserAnnotations),
-  )
-  // A sub-session works in its parent's worktree, so only a top-level session in a repository
-  // with a commit (or a multi-repo project with at least one valid repository) chooses one.
-  const workingPath = !parent && !inScratch && project ? (projectPath ?? project.path) : null
+  const hasText = useBoxText(box, (text) => text.trim().length > 0)
+  const holdsMessage =
+    hasText || attachments.length > 0 || artifacts.length > 0 || browserAnnotations.length > 0
   const gitStatus = useWorktreeStatus(workingPath ?? '')
   const multiRepoWorktree = !parent && !inScratch && shouldUseMultiRepoWorktree(project)
   const repoCandidates = useWorktreeRepoCandidates(multiRepoWorktree ? project : null, workingPath)
@@ -652,24 +670,32 @@ function DraftComposer({
     }
   }, [shouldLoadProjectRepos, project])
 
-  // A task runs in a project of its own host, never as a sub-session or with No project.
-  const taskProject = !parent && !inScratch && project && !folderMissing ? project : null
-  const taskPath = taskProject ? (workingPath ?? taskProject.path) : null
-  const workflowEnabled = useSettingsStore((s) => s.settings.workflow.enabled !== false)
   const workflows = useHostWorkflows(hostId)
-  const sessionMode = useWorkflowChoice((s) => (taskPath ? (s.modes[taskPath] ?? 'chat') : 'chat'))
   const storedSelection = useWorkflowChoice((s) => (taskPath ? s.selections[taskPath] : undefined))
-  const draftStepPins = useWorkflowChoice((s) => s.stepPins)
+  const selection = useMemo(
+    () => (workflowMode ? resolveWorkflowSelection(storedSelection, workflows.entries) : null),
+    [workflowMode, storedSelection, workflows.entries],
+  )
+  const draftScopeKey = useMemo(
+    () => workflowDraftScopeKey(taskPath, selection, hostId),
+    [taskPath, selection, hostId],
+  )
+  const draftOverrides = useWorkflowChoice((s) =>
+    getWorkflowDraftOverrides(s.draftOverrides, draftScopeKey),
+  )
   const aiPrefs = useWorkflowChoice((s) => s.aiPrefs)
-  const aiDraft = useWorkflowChoice((s) => s.aiDraft)
-  const draftStepModelMode = useWorkflowChoice((s) => s.stepModelMode)
-  const draftAutoPoolOverride = useWorkflowChoice((s) => s.autoPoolOverride)
+  const aiPlan = useWorkflowChoice((s) => (taskPath ? s.aiPlans[taskPath] : undefined))
+  const aiDraft = aiPlan?.draft ?? null
+  const aiPlanning = aiPlan?.pending != null
+  const aiPlanError = aiPlan?.error ?? null
+  const draftStepModelMode = draftOverrides.stepModelMode
+  const draftAutoPoolOverride = draftOverrides.autoPoolOverride
+  const workflowPermissionMode = draftOverrides.permissionMode
   const defaultStepAgent = useSettingsStore((s) => s.settings.workflow.defaultStepAgent)
   const workflowUsesAutoMode =
     draftStepModelMode === 'auto' ||
     draftAutoPoolOverride !== undefined ||
     (draftStepModelMode === 'default' && defaultStepAgent?.mode === 'auto')
-  const workflowMode = workflowEnabled && !!taskPath && sessionMode === 'workflow'
 
   const globalWorkspacePolicy = useHostNewSessionWorkspace(hostId)
   const projectWorkspaceOverride = normalizeProjectNewSessionWorkspace(project?.worktreeDefault)
@@ -751,10 +777,6 @@ function DraftComposer({
   const templateError = useWorktreeChoice((s) =>
     workingPath ? (s.templateError[workingPath] ?? null) : null,
   )
-  const selection = useMemo(
-    () => (workflowMode ? resolveWorkflowSelection(storedSelection, workflows.entries) : null),
-    [workflowMode, storedSelection, workflows.entries],
-  )
   const selectedLibraryEntry =
     selection?.kind === 'library'
       ? workflows.entries.find((entry) => entry.id === selection.workflowId)
@@ -765,6 +787,13 @@ function DraftComposer({
       : undefined
   const marketTarget = selection?.kind === 'market' ? selection : null
   const aiDraftReady = selection?.kind === 'ai' && aiDraft !== null
+  const setBoxError = box.setError
+  useEffect(() => {
+    if (workflowMode && selection === null && aiPlanError && taskPath) {
+      setBoxError(aiPlanError)
+      clearWorkflowAiPlanError(taskPath)
+    }
+  }, [workflowMode, selection, aiPlanError, taskPath, setBoxError])
   // When no workflow is chosen or AI planning has no draft yet, submitting plans in-place in Stage 1.
   const aiGenerateMode =
     workflowMode && (selection === null || (selection.kind === 'ai' && !aiDraftReady))
@@ -819,9 +848,10 @@ function DraftComposer({
     !usableWorkflow(selectedLibraryEntry)
   const canSend =
     !submitting &&
+    !(workflowMode && aiPlanning && (aiGenerateMode || selection?.kind === 'ai')) &&
     (workflowMode
       ? aiGenerateMode
-        ? !!agentId && !!taskProject && holdsMessage && !held
+        ? !!agentId && !!taskProject && hasText && !held && attachments.length === 0
         : !!agentId &&
           !!taskProject &&
           (!!workflow || !!marketTarget || aiDraftReady) &&
@@ -939,19 +969,21 @@ function DraftComposer({
     const effortVal =
       effort?.pending?.value ??
       (typeof effort?.value === 'string' && effort.value ? effort.value : null)
+    const fastVal = !displayProvider && config ? fastValueFromConfig(config) : undefined
     return {
       agentId,
       model: modelVal ? String(modelVal) : null,
       effort: effortVal ? String(effortVal) : null,
+      ...(fastVal !== undefined ? { fast: fastVal } : {}),
     }
-  }, [agentId, model, effort])
+  }, [agentId, model, effort, displayProvider, config])
   // A used-up window of another model does not hold the picked one back. Select only the reached
   // limit index and formatted reset time from the 30 s clock so idle DraftComposer never re-renders.
   const reachedLimitKey = useClock((now) => {
     if (displayProvider || agentOfficialDisabled || !limits || limits.length === 0) return ''
     const tightest = tightestLimit(limitsForModel(limits, model), now)
-    if (tightest?.state !== 'reached' || !tightest.resetsAt) return ''
-    return `${limits.indexOf(tightest)}:${resetTime(tightest.resetsAt, now)}`
+    if (tightest?.state !== 'reached' || (!tightest.resetsAt && !tightest.extraUsage)) return ''
+    return `${limits.indexOf(tightest)}:${tightest.resetsAt ? resetTime(tightest.resetsAt, now) : ''}`
   })
   const reachedSep = reachedLimitKey.indexOf(':')
   const reached =
@@ -1070,9 +1102,12 @@ function DraftComposer({
             worktreeBaseRepo,
           ) ?? { base: defaultTaskBase ?? 'HEAD' })
         : false
-    const pins = Object.keys(draftStepPins).length > 0 ? draftStepPins : undefined
-    const { maxRounds, maxDurationMinutes, stepModelMode, autoPoolOverride } =
-      useWorkflowChoice.getState()
+    const scopedOverrides = getWorkflowDraftOverrides(
+      useWorkflowChoice.getState().draftOverrides,
+      draftScopeKey,
+    )
+    const pins = filterStepPinsForWorkflow(scopedOverrides.stepPins, entry.workflow)
+    const { maxRounds, maxDurationMinutes, stepModelMode, autoPoolOverride } = scopedOverrides
     const currentDefaultStepAgent = useSettingsStore.getState().settings.workflow.defaultStepAgent
     const usesAutoMode =
       stepModelMode === 'auto' ||
@@ -1107,7 +1142,7 @@ function DraftComposer({
         },
         hostId,
       )
-      taskStarted()
+      taskStarted(taskPath)
       openTask(view.id)
     } catch (error) {
       box.restore(taken)(error)
@@ -1115,7 +1150,6 @@ function DraftComposer({
   }
 
   // The message leaves the draft with the request and comes back to it if the start fails.
-  const workflowPermissionMode = useWorkflowChoice((s) => s.permissionMode)
   const inheritedWorkflowLevel: WorkflowPermissionMode | null = (() => {
     if (parent && parentConfig) {
       const fromParent = captureTaskPermissionFromConfig(parent.agentId, parentConfig)?.level
@@ -1182,34 +1216,16 @@ function DraftComposer({
         const rawText = editor.current?.text() ?? box.source.text
         const planPrompt = rawText.trim()
         if (!planPrompt) return
-        try {
-          const planned = await hostAt(hostId, 'workflows.plan', {
-            prompt: planPrompt,
-            prefs: {
-              addReview: aiPrefs.addReview,
-              allowParallel: aiPrefs.allowParallel,
-            },
-            language: i18n.language || undefined,
-            projectPath: taskPath,
-            agentId: activeAgentId,
-          })
-          if (!planned.workflow || planned.problems.length > 0) {
-            box.setError(planned.problems[0]?.message ?? t('newSession.workflow.unreadableHint'))
-            return
-          }
-          chooseWorkflowSelection(taskPath, { kind: 'ai' })
-          setAiPlannedDraft({
-            yaml: planned.yaml,
-            workflow: planned.workflow,
-            summary: planned.summary,
-            history: [
-              { role: 'user', text: planPrompt },
-              ...(planned.summary ? [{ role: 'assistant' as const, text: planned.summary }] : []),
-            ],
-          })
-        } catch (error) {
-          box.setError(errorMessage(error))
-        }
+        await runWorkflowAiPlan({
+          hostId,
+          projectPath: taskPath,
+          prompt: planPrompt,
+          refine: false,
+          source: 'composer',
+          agentId: activeAgentId,
+          language: i18n.language || undefined,
+          fallbackUnreadableError: t('newSession.workflow.unreadableHint'),
+        })
         return
       }
       if (startingTask && (workflow || marketTarget || aiDraftReady)) {
@@ -1219,7 +1235,10 @@ function DraftComposer({
               options && opt.id in options ? { ...opt, value: options[opt.id]! } : opt,
             )
           : undefined
-        const explicitPermission = useWorkflowChoice.getState().permissionMode
+        const explicitPermission = getWorkflowDraftOverrides(
+          useWorkflowChoice.getState().draftOverrides,
+          draftScopeKey,
+        ).permissionMode
         const derivedLevel = settledConfig
           ? (captureTaskPermissionFromConfig(activeAgentId, settledConfig)?.level ?? undefined)
           : (inheritedWorkflowLevel ?? undefined)
@@ -1395,7 +1414,7 @@ function DraftComposer({
           ? (selectedLibraryEntry?.problems[0]?.message ?? t('newSession.workflow.unreadableHint'))
           : firstOff
             ? t('newSession.workflow.stepAgents')
-            : startingTask && attachments.length > 0
+            : workflowMode && attachments.length > 0
               ? t('newSession.workflow.textOnly')
               : (!workflowMode && noWorktreeRepos) || taskNoWorktreeRepos
                 ? t('worktree.selectAtLeastOneRepo')
@@ -1415,7 +1434,10 @@ function DraftComposer({
     send: () => void send(),
   })
   const shownError =
-    box.error ?? (held && !held.adding ? held.message : null) ?? blockedEnter.refused
+    box.error ??
+    (workflowMode && attachments.length > 0 ? t('newSession.workflow.textOnly') : null) ??
+    (held && !held.adding ? held.message : null) ??
+    blockedEnter.refused
 
   const choose = (id: AgentId) => {
     if (paneId) choosePaneAgent(paneId, id)
@@ -1493,12 +1515,14 @@ function DraftComposer({
   }
 
   const chooseHost = (next: string | null) => {
+    if (sending.current) return
     const first = activeProjects(projects).find((p) => hostOfPath(p.path) === next && !p.missing)
     const nextPath = first?.path ?? null
     switchTarget(buildHostTargetChange(next, nextPath), () => chooseNewSessionHost(next, nextPath))
   }
 
   const chooseProject = (nextPath: string | null, nextHost?: string | null) => {
+    if (sending.current) return
     switchTarget(buildProjectTargetChange(nextPath, nextHost), () =>
       chooseNewSessionProject(nextPath, nextHost),
     )
@@ -1542,7 +1566,7 @@ function DraftComposer({
   }, [agentId, startingTask, rawMode, workflowPermissionMode, inheritedWorkflowLevel, t])
   const pickMode = (optionId: string, value: string | boolean) => {
     if (startingTask && agentId && typeof value === 'string' && isWorkflowPermissionMode(value)) {
-      chooseWorkflowPermissionMode(value)
+      chooseWorkflowPermissionMode(draftScopeKey, value)
       return Promise.resolve(true)
     }
     return pick(optionId, value)
@@ -1667,7 +1691,9 @@ function DraftComposer({
     void loadKettuRoles(hostId)
     refreshOnMenu(
       hostId,
-      railAgents.filter((s) => s.state === 'ready').map((s) => s.id),
+      railAgents
+        .filter((s) => s.state === 'ready' || (s.harnessId === 'codex' && s.state === 'available'))
+        .map((s) => s.id),
     )
   })
 
@@ -1679,6 +1705,7 @@ function DraftComposer({
         data-kettu-region="composer"
         data-composer=""
         data-composer-session={draftKey}
+        data-attachments-disabled={workflowMode ? '' : undefined}
         data-variant="new"
       >
         <ThemeRegionBackground region="composer" />
@@ -1715,7 +1742,7 @@ function DraftComposer({
               commands={commands}
               commandsNote={commandsNote}
               placeholder={
-                reached?.resetsAt
+                reached && (reached.resetsAt || reached.extraUsage)
                   ? tc(
                       reached.extraUsage
                         ? 'prompt.placeholder.limitExtraUsage'
@@ -1747,6 +1774,12 @@ function DraftComposer({
           addRequest={box.addRequest}
           {...modeControl}
           models={[]}
+          extra={
+            <PromptStashTrigger
+              visible={stash.canStash && !stash.disabled}
+              onStash={stash.stashCurrent}
+            />
+          }
           modelSlot={
             workflowMode && workflowUsesAutoMode ? (
               <Tooltip>
@@ -1754,7 +1787,7 @@ function DraftComposer({
                   render={
                     <button
                       type="button"
-                      onClick={() => setDraftStepModelMode('follow')}
+                      onClick={() => setDraftStepModelMode(draftScopeKey, 'follow')}
                       className="inline-flex h-7 items-center gap-1.5 rounded-full bg-(--control-on-tint) px-2.5 text-small font-medium text-(--control-on) transition-colors hover:opacity-90"
                     />
                   }
@@ -1798,66 +1831,54 @@ function DraftComposer({
                       : t('newSession.workflow.autoApproveNotice')}
                   </span>
                 )}
-                <span className="kettu-send-group">
-                  <PromptStashTrigger
-                    visible={stash.canStash && !stash.disabled}
-                    onStash={stash.stashCurrent}
-                  />
-                  <Tooltip>
-                    <TooltipTrigger render={<span className="kettu-send-wrap" />}>
-                      <button
-                        type="button"
-                        disabled={!canSend}
-                        aria-busy={submitting || undefined}
-                        onClick={() => void send()}
-                        className="kettu-workflow-send inline-flex h-7 items-center gap-1.5 rounded-full"
-                      >
-                        {submitting ? (
-                          <TurnDots phase="working" />
-                        ) : (
-                          <Glyph icon={aiGenerateMode ? SparklesIcon : PlayIcon} size={12} />
-                        )}
-                        <span>
-                          {submitting
-                            ? aiGenerateMode
-                              ? t('newSession.workflow.aiPlanning')
-                              : t('agentStart.sending')
-                            : aiGenerateMode
-                              ? t('newSession.workflow.aiPlanButton')
-                              : t('newSession.workflow.startRun')}
-                        </span>
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent>{blocked ?? t('newSession.send')}</TooltipContent>
-                  </Tooltip>
-                </span>
-              </div>
-            ) : (
-              <span className="kettu-send-group">
-                <PromptStashTrigger
-                  visible={stash.canStash && !stash.disabled}
-                  onStash={stash.stashCurrent}
-                />
                 <Tooltip>
                   <TooltipTrigger render={<span className="kettu-send-wrap" />}>
-                    <SendButton
+                    <button
+                      type="button"
                       disabled={!canSend}
-                      busy={submitting}
-                      label={t('newSession.send')}
+                      aria-busy={submitting || (aiGenerateMode && aiPlanning) || undefined}
                       onClick={() => void send()}
-                    />
+                      className="kettu-workflow-send inline-flex h-7 items-center gap-1.5 rounded-full"
+                    >
+                      {submitting || (aiGenerateMode && aiPlanning) ? (
+                        <TurnDots phase="working" />
+                      ) : (
+                        <Glyph icon={aiGenerateMode ? SparklesIcon : PlayIcon} size={12} />
+                      )}
+                      <span>
+                        {submitting || (aiGenerateMode && aiPlanning)
+                          ? aiGenerateMode
+                            ? t('newSession.workflow.aiPlanning')
+                            : t('agentStart.sending')
+                          : aiGenerateMode
+                            ? t('newSession.workflow.aiPlanButton')
+                            : t('newSession.workflow.startRun')}
+                      </span>
+                    </button>
                   </TooltipTrigger>
                   <TooltipContent>{blocked ?? t('newSession.send')}</TooltipContent>
                 </Tooltip>
-              </span>
+              </div>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger render={<span className="kettu-send-wrap" />}>
+                  <SendButton
+                    disabled={!canSend}
+                    busy={submitting}
+                    label={t('newSession.send')}
+                    onClick={() => void send()}
+                  />
+                </TooltipTrigger>
+                <TooltipContent>{blocked ?? t('newSession.send')}</TooltipContent>
+              </Tooltip>
             )
           }
           labels={{
             composer: name
               ? t('newSession.messageAgent', { agent: name })
               : t('newSession.message'),
-            add: tc('attachments.add'),
-            addMenu: tc('attachments.add'),
+            add: workflowMode ? tc('attachments.addTextOnly') : tc('attachments.add'),
+            addMenu: workflowMode ? tc('attachments.addTextOnly') : tc('attachments.add'),
             approvalMenu: tc('controls.permissionMode'),
             selected: (label) => tc('controls.selected', { label }),
             voiceInput: tc('controls.voiceInput'),
@@ -1878,7 +1899,7 @@ function DraftComposer({
                   </>
                 ) : (
                   <>
-                    <HostMenu hostId={hostId} onChoose={chooseHost} />
+                    <HostMenu hostId={hostId} onChoose={chooseHost} disabled={submitting} />
                     <ProjectMenu
                       project={project}
                       noProject={noProject}
@@ -1886,12 +1907,14 @@ function DraftComposer({
                       onChoose={chooseProject}
                       chip
                       host={hostId}
+                      disabled={submitting}
                     />
                     {!noProject && (
                       <SourceFolderMenu
                         project={project}
                         folder={projectPath}
                         onChoose={(nextFolder) => chooseProject(nextFolder)}
+                        disabled={submitting}
                       />
                     )}
                   </>

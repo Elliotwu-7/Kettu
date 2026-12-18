@@ -16,6 +16,7 @@ import {
   optionAnswer,
   type AgentConnection,
   type AgentInit,
+  type CollectOptions,
   type ConnectionHooks,
   type ListedSession,
   type McpServer,
@@ -175,6 +176,11 @@ interface Proc {
   completedQueries: Map<string, SessionQueryCompletedNotification>
 }
 
+interface PendingPrompt {
+  cancelled: boolean
+  cancel(): void
+}
+
 interface Session {
   id: string
   cwd: string
@@ -193,6 +199,8 @@ interface Session {
   preset: string
   plan: boolean
   turn: Turn | null
+  /** Prompt awaiting `ready()`, so `cancel()` aborts dispatch before `session.turn` exists. */
+  pendingPrompt: PendingPrompt | null
   /** Local filesystem skills discovered from DSH's project and user skill roots. */
   diskSkills: DshSkill[]
   /** Local filesystem skill names explicitly marked `user-invocable: false`. */
@@ -350,13 +358,43 @@ export function mcpPatch(servers: readonly McpServer[]): {
   return { yaml: taken.size > 0 ? `${lines.join('\n')}\n` : '', env }
 }
 
+const DSH_THINKING_LEVELS: readonly string[] = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+
+function normalizeProviderEfforts(levels?: readonly string[] | null): string[] {
+  if (!levels || levels.length === 0) return []
+  const out: string[] = []
+  for (const raw of levels) {
+    const mapped = raw === 'none' ? 'off' : raw
+    if (DSH_THINKING_LEVELS.includes(mapped) && !out.includes(mapped)) out.push(mapped)
+  }
+  // dsh-llm-pi-ai requires at least one thinking level beyond "off".
+  return out.some((level) => level !== 'off') ? out : []
+}
+
+function defaultProviderEffort(efforts: readonly string[]): string | null {
+  if (efforts.length === 0) return null
+  if (efforts.includes('medium')) return 'medium'
+  return efforts.find((level) => level !== 'off') ?? efforts[0]!
+}
+
 /**
  * 将单会话纯静态直连模型服务商配置编译为 `dsh --profile sdk --patch` 的临时 YAML 覆盖行与内存环境变量：
  * - 仅写入会话级临时 patch，不修改用户原有的 `cordis.patch.yml` 或 `.credentials.yaml`；
  * - 严禁将密钥或请求头值明文写入磁盘：密钥走 `apiKeyEnv`，请求头走 `!!js process.env.*`，
  *   所有环境变量名均包含 `SECRET`，使 `dsh` 自动将其从工具子进程中隔离。
  */
-export function providerPatch(spec: DshProviderLaunchPayload): {
+export function providerPatch(
+  spec: DshProviderLaunchPayload,
+  reasoningEffort?: string | null,
+): {
   yaml: string
   env: Record<string, string>
 } {
@@ -385,6 +423,7 @@ export function providerPatch(spec: DshProviderLaunchPayload): {
       lines.push(`          ${q(name)}: !!js process.env.${headerEnv}`)
     })
   }
+  let activeEfforts: string[] = []
   lines.push('        models:')
   for (const model of spec.models) {
     lines.push(`          - id: ${q(model.id)}`)
@@ -406,11 +445,34 @@ export function providerPatch(spec: DshProviderLaunchPayload): {
     if (model.input && model.input.length > 0) {
       lines.push(`            input: [${model.input.map(q).join(', ')}]`)
     }
+    const efforts = normalizeProviderEfforts(model.reasoningEfforts)
+    if (model.id === spec.model) activeEfforts = efforts
+    if (efforts.length > 0) {
+      lines.push('            reasoningEfforts:')
+      for (const level of efforts) {
+        if (level === 'off') {
+          lines.push('              off: null')
+        } else {
+          lines.push(`              ${level}: ${q(level)}`)
+        }
+      }
+    }
   }
+  const normalizedEffort =
+    typeof reasoningEffort === 'string' &&
+    reasoningEffort !== '' &&
+    reasoningEffort !== DEFAULT_LEVEL
+      ? reasoningEffort === 'none'
+        ? 'off'
+        : reasoningEffort
+      : null
   lines.push('- id: agent-default-model')
   lines.push('  config:')
   lines.push(`    provider: ${q(spec.providerKey)}`)
   lines.push(`    model: ${q(spec.model)}`)
+  if (normalizedEffort !== null && activeEfforts.includes(normalizedEffort)) {
+    lines.push(`    reasoningEffort: ${q(normalizedEffort)}`)
+  }
   return { yaml: `${lines.join('\n')}\n`, env }
 }
 
@@ -522,6 +584,7 @@ export class DshConnection implements AgentConnection {
     for (const session of this.sessions.values()) {
       session.closed = true
       session.starting = null
+      session.pendingPrompt = null
       session.turn?.reject(new AgentRequestError('closed', 'DeepSeek Harness stopped'))
       session.turn = null
       void this.stop(session)
@@ -705,12 +768,26 @@ export class DshConnection implements AgentConnection {
     )
   }
 
+  private providerEfforts(session: Session): string[] {
+    const launch = session.options.providerLaunch
+    const dshProvider = launch?.dshProvider
+    if (!dshProvider) return []
+    const activeModel = dshProvider.models.find((model) => model.id === dshProvider.model)
+    return normalizeProviderEfforts(activeModel?.reasoningEfforts ?? launch.effortLevels)
+  }
+
   /** Keeps the session on a model the home lists, and on a level that model has. */
   private settle(session: Session): ModelChoice | null {
     const dshProvider = session.options.providerLaunch?.dshProvider
     if (dshProvider) {
       session.model = dshProvider.model
-      session.effort = null
+      const efforts = this.providerEfforts(session)
+      if (efforts.length === 0) {
+        session.effort = null
+      } else {
+        const carried = session.effort === null ? null : carriedEffort(efforts, session.effort)
+        session.effort = carried ?? defaultProviderEffort(efforts)
+      }
       return null
     }
     const listed = this.models.find((choice) => choice.value === session.model)
@@ -729,7 +806,11 @@ export class DshConnection implements AgentConnection {
 
   private options(session: Session): ConfigOption[] {
     this.settle(session)
-    return configOptions(session, this.models)
+    const dshProvider = session.options.providerLaunch?.dshProvider
+    return configOptions(
+      dshProvider ? { ...session, customEfforts: this.providerEfforts(session) } : session,
+      this.models,
+    )
   }
 
   authenticate(methodId: string): Promise<void> {
@@ -765,6 +846,7 @@ export class DshConnection implements AgentConnection {
         options.fullAccess === true && !options.hidden ? 'danger-full-access' : DEFAULT_PRESET,
       plan: false,
       turn: null,
+      pendingPrompt: null,
       diskSkills: [],
       nonUserInvocable: new Set(),
       catalogSkills: [],
@@ -858,6 +940,7 @@ export class DshConnection implements AgentConnection {
     if (!session) return
     session.closed = true
     session.starting = null
+    session.pendingPrompt = null
     this.sessions.delete(sessionId)
     await this.stop(session)
     for (const [childId, child] of this.children)
@@ -908,11 +991,54 @@ export class DshConnection implements AgentConnection {
 
   // Turns.
 
+  private beginPendingPrompt(session: Session): {
+    pending: PendingPrompt
+    cancelled: Promise<null>
+  } {
+    let resolveCancelled!: () => void
+    const cancelled = new Promise<null>((resolve) => {
+      resolveCancelled = () => resolve(null)
+    })
+    const pending: PendingPrompt = {
+      cancelled: false,
+      cancel: () => {
+        if (pending.cancelled) return
+        pending.cancelled = true
+        if (session.pendingPrompt === pending) session.pendingPrompt = null
+        resolveCancelled()
+      },
+    }
+    session.pendingPrompt = pending
+    return { pending, cancelled }
+  }
+
   async prompt(sessionId: string, prompt: readonly PromptBlock[]): Promise<PromptResult> {
     const session = this.requireSession(sessionId)
-    if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
-    const proc = await this.ready(session)
-    if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    if (session.turn || session.pendingPrompt) {
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    const { pending, cancelled } = this.beginPendingPrompt(session)
+    let proc: Proc | null
+    try {
+      const ready = this.ready(session)
+      // Avoid unhandled rejections if cancellation settles before a shared startup fails.
+      ready.catch(() => {})
+      proc = await Promise.race([ready, cancelled])
+    } catch (error) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      if (pending.cancelled) return { stopReason: 'cancelled', tokens: null, models: [] }
+      throw error
+    }
+    if (pending.cancelled || !proc) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      return { stopReason: 'cancelled', tokens: null, models: [] }
+    }
+    if (session.turn) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    // Hand off synchronously to `session.turn` with no await gap so `cancel()` always sees one.
+    if (session.pendingPrompt === pending) session.pendingPrompt = null
     proc.cancelling = false
     const command = parseQueryCommand(prompt)
     let resolveTurn!: (result: PromptResult) => void
@@ -1026,12 +1152,36 @@ export class DshConnection implements AgentConnection {
     else this.hold(session.id, (ctx) => session.mapper.say(ctx, markdown))
   }
 
-  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
+  async collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]> {
     const texts: string[] = []
     const session = this.requireSession(sessionId)
-    if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
-    const proc = await this.ready(session)
-    if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    if (session.turn || session.pendingPrompt) {
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    const { pending, cancelled } = this.beginPendingPrompt(session)
+    let proc: Proc | null
+    try {
+      const ready = this.ready(session)
+      ready.catch(() => {})
+      proc = await Promise.race([ready, cancelled])
+    } catch (error) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      if (pending.cancelled) return texts
+      throw error
+    }
+    if (pending.cancelled || !proc) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      return texts
+    }
+    if (session.turn) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    if (session.pendingPrompt === pending) session.pendingPrompt = null
     proc.cancelling = false
     let turn!: Turn
     const done = new Promise<void>((resolve, reject) => {
@@ -1046,7 +1196,7 @@ export class DshConnection implements AgentConnection {
       session.turn = turn
     })
     done.catch(() => {})
-    const off = this.collector(sessionId, texts)
+    const off = this.collector(sessionId, texts, options?.onActivity)
     try {
       await proc.rpc.request('session/prompt', {
         sessionId,
@@ -1064,10 +1214,10 @@ export class DshConnection implements AgentConnection {
     return texts
   }
 
-  private readonly collectors = new Map<string, string[]>()
+  private readonly collectors = new Map<string, { texts: string[]; onActivity?: () => void }>()
 
-  private collector(sessionId: string, texts: string[]): () => void {
-    this.collectors.set(sessionId, texts)
+  private collector(sessionId: string, texts: string[], onActivity?: () => void): () => void {
+    this.collectors.set(sessionId, { texts, onActivity })
     return () => this.collectors.delete(sessionId)
   }
 
@@ -1081,8 +1231,12 @@ export class DshConnection implements AgentConnection {
 
   async cancel(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId)
-    const proc = session?.proc
-    if (!session?.turn || !proc) return
+    if (!session) return
+    if (session.pendingPrompt) {
+      session.pendingPrompt.cancel()
+    }
+    const proc = session.proc
+    if (!session.turn || !proc) return
     proc.cancelling = true
     await this.stop(session, proc)
   }
@@ -1105,11 +1259,31 @@ export class DshConnection implements AgentConnection {
       case CONFIG.effort: {
         const dshProvider = session.options.providerLaunch?.dshProvider
         if (dshProvider) {
-          if (optionId === CONFIG.model && value === dshProvider.model) break
-          throw new AgentRequestError(
-            'agent_error',
-            t('agentRun.noChoice', { option: optionId, value }),
-          )
+          if (optionId === CONFIG.model) {
+            if (value === dshProvider.model) break
+            throw new AgentRequestError(
+              'agent_error',
+              t('agentRun.noChoice', { option: optionId, value }),
+            )
+          }
+          const efforts = this.providerEfforts(session)
+          if (!efforts.includes(value)) {
+            throw new AgentRequestError(
+              'agent_error',
+              t('agentRun.noChoice', { option: optionId, value }),
+            )
+          }
+          if (session.turn || session.pendingPrompt) {
+            throw new AgentRequestError('agent_error', t('agentRun.betweenTurns'))
+          }
+          this.settle(session)
+          const changed = session.effort !== value
+          session.effort = value
+          if (changed && (session.proc || session.starting)) {
+            session.starting = null
+            await this.stop(session)
+          }
+          break
         }
         // A model added in dsh since the home was last read is one of its models too.
         if (optionId === CONFIG.model && !this.models.some((choice) => choice.value === value)) {
@@ -1126,7 +1300,9 @@ export class DshConnection implements AgentConnection {
             t('agentRun.noChoice', { option: optionId, value }),
           )
         }
-        if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.betweenTurns'))
+        if (session.turn || session.pendingPrompt) {
+          throw new AgentRequestError('agent_error', t('agentRun.betweenTurns'))
+        }
         const changed =
           optionId === CONFIG.model ? session.model !== value : session.effort !== value
         if (optionId === CONFIG.model) session.model = value
@@ -1261,7 +1437,19 @@ export class DshConnection implements AgentConnection {
     let rows: string
     let extraEnv: Record<string, string>
     if (dshProvider) {
-      const provider = providerPatch(dshProvider)
+      this.settle(session)
+      const efforts = this.providerEfforts(session)
+      const activeModel = dshProvider.models.find((model) => model.id === dshProvider.model)
+      const patchSpec =
+        efforts.length > 0 && !activeModel?.reasoningEfforts?.length
+          ? {
+              ...dshProvider,
+              models: dshProvider.models.map((model) =>
+                model.id === dshProvider.model ? { ...model, reasoningEfforts: efforts } : model,
+              ),
+            }
+          : dshProvider
+      const provider = providerPatch(patchSpec, session.effort)
       rows = `${provider.yaml}${mcp.yaml}`
       extraEnv = { ...provider.env, ...mcp.env }
     } else {
@@ -1343,8 +1531,8 @@ export class DshConnection implements AgentConnection {
     const dshProvider = session.options.providerLaunch?.dshProvider
     let provider: string
     let modelId: string
-    let effort: string | null = null
     if (dshProvider) {
+      this.settle(session)
       provider = dshProvider.providerKey
       modelId = dshProvider.model
     } else {
@@ -1352,8 +1540,8 @@ export class DshConnection implements AgentConnection {
       if (!model) throw new AgentRequestError('auth_required', t('dsh.noModel'))
       provider = model.provider ?? this.signedIn ?? 'deepseek-official'
       modelId = model.model
-      effort = session.effort === DEFAULT_LEVEL ? null : session.effort
     }
+    const effort = session.effort === DEFAULT_LEVEL ? null : session.effort
     const timeout = new Promise<never>((_, reject) =>
       setTimeout(() => reject(new Error(t('dsh.didNotStart'))), INITIALIZE_TIMEOUT_MS).unref(),
     )
@@ -1563,12 +1751,13 @@ export class DshConnection implements AgentConnection {
       }
       return
     }
-    const collected = this.collectors.get(sessionId)
-    if (collected && event.type === 'assistant/message') {
+    const collector = this.collectors.get(sessionId)
+    if (collector && event.type === 'assistant/message') {
+      collector.onActivity?.()
       const text = (event.data as EventData['assistant/message']).message.content
         .flatMap((block) => (block.type === 'text' ? [block.text] : []))
         .join('')
-      if (text) collected.push(text)
+      if (text) collector.texts.push(text)
       return
     }
     const target = this.targets.get(sessionId)
@@ -1653,8 +1842,21 @@ export class DshConnection implements AgentConnection {
         break
       }
       case 'model/selection': {
-        if (session.options.providerLaunch?.dshProvider) break
         const data = event.data as EventData['model/selection']
+        const dshProvider = session.options.providerLaunch?.dshProvider
+        if (dshProvider) {
+          if (
+            data.provider === dshProvider.providerKey &&
+            data.model === dshProvider.model &&
+            data.reasoningEffort &&
+            this.providerEfforts(session).includes(data.reasoningEffort) &&
+            session.effort !== data.reasoningEffort
+          ) {
+            session.effort = data.reasoningEffort
+            this.config(session)
+          }
+          break
+        }
         const model = choiceOf(this.models, data.provider, data.model)
         if (!model) break
         session.model = model.value

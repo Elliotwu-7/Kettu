@@ -82,14 +82,39 @@ export interface BetaVerificationSnapshot {
   version: string
   activeMinutes: number
   dismissedPrompt: boolean
+  /** Active-minute target set when the user snoozed the first confirmation prompt, or null. */
+  snoozedUntilMinutes?: number | null
   signedIn: boolean
   cloudEnabled: boolean
   status: BetaVerificationStatus | null
   error?: string
 }
 
+/** Default active-minute delay applied when the user chooses to be reminded later on a beta build. */
+export const DEFAULT_BETA_PROMPT_SNOOZE_MINUTES = 30
+
 /** Maximum reason length accepted when reporting an issue on a beta build. */
 export const BETA_VOTE_REASON_MAX = 2_000
+
+/** Stable error code emitted across IPC when beta voting is closed or the release is settled. */
+export const BETA_VOTING_CLOSED_ERROR_CODE = 'beta_voting_closed'
+
+const BETA_VOTING_CLOSED_CODES: ReadonlySet<string> = new Set([
+  BETA_VOTING_CLOSED_ERROR_CODE,
+  'beta_closed',
+  'voting_closed',
+  'beta_settled',
+  'beta_not_active',
+  'beta_inactive',
+  'not_active_beta',
+  'version_not_active',
+  'release_settled',
+  'not_in_testing',
+  'release_not_found',
+])
+
+const BETA_VOTING_CLOSED_MESSAGE_RE =
+  /voting\s+is\s+closed|beta\s+version\s+is\s+settled|no\s+longer\s+in\s+testing|not\s+an?\s+active\s+beta|beta\s+verification\s+is\s+closed/i
 
 export function isBetaVerdict(value: unknown): value is BetaVerdict {
   return value === 'approve' || value === 'block'
@@ -103,15 +128,49 @@ export function isBetaSettlementStatus(value: unknown): value is BetaSettlementS
   return value === 'pending' || value === 'settled'
 }
 
+/** Whether voting is currently open for a beta build (active beta still in the `testing` gate). */
+export function isBetaVotingOpen(status: BetaVerificationStatus | null | undefined): boolean {
+  if (!status || !status.isActiveBeta) return false
+  return status.gateStatus === 'testing'
+}
+
+/** Whether a vote submission failure indicates that voting for this beta version has closed. */
+export function isBetaVotingClosedError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null) {
+    const rec = error as { code?: unknown; status?: unknown }
+    if (typeof rec.code === 'string' && BETA_VOTING_CLOSED_CODES.has(rec.code)) {
+      return true
+    }
+    if (rec.status === 404 || rec.status === 409 || rec.status === 410) {
+      return true
+    }
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'object' && error !== null && 'message' in error
+        ? String((error as { message: unknown }).message)
+        : typeof error === 'string'
+          ? error
+          : ''
+  const trimmed = message.trim()
+  if (!trimmed) return false
+  if (trimmed === BETA_VOTING_CLOSED_ERROR_CODE || BETA_VOTING_CLOSED_CODES.has(trimmed)) {
+    return true
+  }
+  return BETA_VOTING_CLOSED_MESSAGE_RE.test(trimmed)
+}
+
 /** Whether the quiet bottom-left beta confirmation card is eligible to appear. */
 export function isBetaPromptEligible(snapshot: BetaVerificationSnapshot | null): boolean {
   if (!snapshot) return false
   if (!snapshot.cloudEnabled || !snapshot.signedIn) return false
   if (snapshot.dismissedPrompt) return false
   const status = snapshot.status
-  if (!status || !status.isActiveBeta) return false
-  if (status.myVote !== null) return false
-  return snapshot.activeMinutes >= status.minActiveMinutes
+  if (!isBetaVotingOpen(status)) return false
+  if (status!.myVote !== null) return false
+  const requiredMinutes = Math.max(status!.minActiveMinutes, snapshot.snoozedUntilMinutes ?? 0)
+  return snapshot.activeMinutes >= requiredMinutes
 }
 
 /** Formats a summary's approval rate as an integer percentage (0-100), handling 0..1 or 0..100 inputs. */
@@ -517,6 +576,31 @@ export function shouldDismissUpdatedNoticeOnReleaseNotesClose(
   const currentVersion =
     normalizeReleaseVersion(status.current) ?? status.current.replace(/^v/i, '')
   return targetVersion === currentVersion
+}
+
+export interface UpdateModalsState<TTarget = { version: string; context: ReleaseNotesContext }> {
+  dialogOpen: boolean
+  releaseNotesTarget: TTarget | null
+}
+
+/**
+ * Transitions the update prompt open state without allowing the release notes modal to stay open
+ * alongside it.
+ */
+export function transitionUpdateDialogOpen<TTarget>(
+  current: UpdateModalsState<TTarget>,
+  open: boolean,
+): UpdateModalsState<TTarget> {
+  return open
+    ? { dialogOpen: true, releaseNotesTarget: null }
+    : { dialogOpen: false, releaseNotesTarget: current.releaseNotesTarget }
+}
+
+/**
+ * Transitions modal state when opening release notes so it never stacks above the update prompt.
+ */
+export function transitionReleaseNotesOpen<TTarget>(target: TTarget): UpdateModalsState<TTarget> {
+  return { dialogOpen: false, releaseNotesTarget: target }
 }
 
 /**

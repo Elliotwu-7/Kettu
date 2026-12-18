@@ -3,7 +3,12 @@ import { create } from 'zustand'
 import { isSummaryBotWorkReadOnly } from '@renderer/stores/bots'
 import { IDLE_CONTROL, type ActiveControl } from '@shared/control'
 import type { PortConnectionState } from '@shared/port-rpc'
-import type { TerminalCommand, TerminalEvent, TerminalInfo } from '@shared/terminal-host'
+import {
+  isAgentPasswordWaiting,
+  type TerminalCommand,
+  type TerminalEvent,
+  type TerminalInfo,
+} from '@shared/terminal-host'
 import { findLocalUrl } from '@shared/terminal-text'
 import { emitAppEvent } from '@renderer/app/events'
 import {
@@ -14,6 +19,10 @@ import {
   terminals,
   terminalsAt,
 } from '@renderer/lib/host'
+import {
+  estimatePanelTerminalSize,
+  type TerminalSize,
+} from '@renderer/features/terminal/terminal-size'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isWeb } from '@renderer/lib/platform'
 import {
@@ -212,7 +221,9 @@ function upsert(info: TerminalInfo, announceArrival = true): void {
   else if (!known && info.owner && (announceArrival || info.control.kind !== 'idle')) {
     agentTerminalArrived(panel, info.id, info.owner.sessionId)
   }
-  if (info.waiting === 'password' && before?.waiting !== 'password') passwordAsked(panel, info)
+  if (isAgentPasswordWaiting(info) && (!before || !isAgentPasswordWaiting(before))) {
+    passwordAsked(panel, info)
+  }
   replyRunInfo(info.id, info.busy, info.exitCode)
   const signIn = signIns.get(info.id)
   if (signIn) {
@@ -251,8 +262,8 @@ function agentTerminalArrived(panel: string, id: string, sessionId: string): voi
 }
 
 /**
- * A terminal of a session on screen asks for a password: the pane opens on it and the keyboard
- * goes to it, for the user to type it there.
+ * A terminal of a session on screen asks for a password an agent waits on: the pane opens on it
+ * and the keyboard goes to it, for the user to type it there.
  */
 function passwordAsked(panel: string, info: TerminalInfo): void {
   const sessionId = info.owner?.sessionId ?? info.sessionId
@@ -504,8 +515,7 @@ export interface CreateTerminalOptions extends Partial<TerminalCommand> {
   folder?: string
 }
 
-type Size = { cols: number; rows: number }
-const SIZE: Size = { cols: 100, rows: 24 }
+type Size = TerminalSize
 
 /**
  * Starts a terminal in a project's folder for a session's panel, or New session's, and shows it,
@@ -514,7 +524,7 @@ const SIZE: Size = { cols: 100, rows: 24 }
 export async function createTerminal(
   projectPath: string,
   panel: string,
-  size: Size = SIZE,
+  size?: Size,
   options?: CreateTerminalOptions,
 ): Promise<TerminalInfo | null> {
   showOnArrival.add(panel)
@@ -527,19 +537,20 @@ export async function createTerminal(
 async function startTerminal(
   projectPath: string,
   panel: string,
-  size: Size = SIZE,
-  options?: CreateTerminalOptions,
+  size?: Size,
+  options?: CreateTerminalOptions & { split?: boolean },
 ): Promise<TerminalInfo | null> {
   beginCreate(panel)
   setError([panel], null)
   const sessionId = panelSession(panel)
   try {
+    const initialSize = size ?? (await estimatePanelTerminalSize(panel, { split: options?.split }))
     const info = await terminals('terminals.create', {
       projectPath,
       ...(options?.folder ? { folder: options.folder } : {}),
       ...(sessionId ? { sessionId } : {}),
-      cols: size.cols,
-      rows: size.rows,
+      cols: initialSize.cols,
+      rows: initialSize.rows,
       ...(options?.text !== undefined
         ? { command: { text: options.text, run: options.run ?? false } }
         : {}),
@@ -633,7 +644,8 @@ export async function toggleSplit(projectPath: string, panel: string): Promise<v
     useTerminalsStore.setState((s) => unsplit(s, panel))
     return
   }
-  const info = await startTerminal(projectPath, panel)
+  const hasExisting = Boolean(useTerminalsStore.getState().active[panel])
+  const info = await startTerminal(projectPath, panel, undefined, { split: hasExisting })
   if (!info) return
   useTerminalsStore.setState((s) => {
     const left = s.active[panel]
@@ -786,7 +798,14 @@ function markStale(test: (id: string) => boolean): void {
       if (t.stale || !test(id)) continue
       byId = {
         ...byId,
-        [id]: { ...t, stale: true, busy: false, waiting: null, control: IDLE_CONTROL },
+        [id]: {
+          ...t,
+          stale: true,
+          busy: false,
+          waiting: null,
+          waitingSource: null,
+          control: IDLE_CONTROL,
+        },
       }
       controls = withControl(controls, id, IDLE_CONTROL)
       ended.push(id)
@@ -819,9 +838,13 @@ export async function reattachTerminals(hostId: string): Promise<void> {
     for (const info of list) upsert(info)
     await Promise.all(
       known.map(async ({ id }) => {
+        const before = useTerminalsStore.getState().byId[id]
         const replay = replays.get(id)
-        if (!alive.has(id) || !replay) return
-        replay((await terminals('terminals.attach', { id })).replay)
+        if (!alive.has(id) || !before || before.stale || !replay) return
+        const { replay: data } = await terminals('terminals.attach', { id })
+        const current = useTerminalsStore.getState().byId[id]
+        if (!current || current.stale || replays.get(id) !== replay) return
+        replay(data)
       }),
     )
   } catch (error) {

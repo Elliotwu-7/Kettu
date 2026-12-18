@@ -13,6 +13,11 @@ export interface VersionActiveMinutes {
   minutes: number
 }
 
+export interface BetaPromptSnooze {
+  version: string
+  untilMinutes: number
+}
+
 export interface AppState {
   lastRunVersion: string | null // the version that ran last, to tell a launch after an update
   dismissedUpdate: string | null // the version whose update notice was dismissed
@@ -24,6 +29,8 @@ export interface AppState {
   rolloutSeed: string | null // machine-local 128-bit hex seed for staged rollout bucketing
   versionActiveMinutes: VersionActiveMinutes | null // local active minutes accumulated on a version
   dismissedBetaPromptVersion: string | null // beta version whose prompt was dismissed locally
+  betaPromptSnooze: BetaPromptSnooze | null // beta version whose prompt was snoozed until an active-minute target
+  dismissedBrowserExtensionUpdate: string | null // offline browser extension version dismissed locally
 }
 
 interface AppStateFile extends AppState {
@@ -59,6 +66,22 @@ function sameVersionActiveMinutes(
   return a.version === b.version && a.minutes === b.minutes
 }
 
+function parseBetaPromptSnooze(value: unknown): BetaPromptSnooze | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const { version, untilMinutes } = value as Record<string, unknown>
+  if (typeof version !== 'string' || version.length === 0 || version.length > 64) return null
+  if (typeof untilMinutes !== 'number' || !Number.isFinite(untilMinutes) || untilMinutes <= 0) {
+    return null
+  }
+  return { version, untilMinutes: Math.floor(untilMinutes) }
+}
+
+function sameBetaPromptSnooze(a: BetaPromptSnooze | null, b: BetaPromptSnooze | null): boolean {
+  if (a === b) return true
+  if (a === null || b === null) return false
+  return a.version === b.version && a.untilMinutes === b.untilMinutes
+}
+
 function parseAppState(raw: unknown): AppState | null {
   if (typeof raw !== 'object' || raw === null) return null
   // Older files lack newer fields; each defaults cleanly when absent.
@@ -74,6 +97,8 @@ function parseAppState(raw: unknown): AppState | null {
     rolloutSeed = null,
     versionActiveMinutes = null,
     dismissedBetaPromptVersion = null,
+    betaPromptSnooze = null,
+    dismissedBrowserExtensionUpdate = null,
   } = raw as Record<string, unknown>
   const optionalString = (value: unknown): value is string | null =>
     value === null || (typeof value === 'string' && value.length <= 256)
@@ -84,7 +109,8 @@ function parseAppState(raw: unknown): AppState | null {
     !optionalString(updateAfterMove) ||
     !optionalString(notifiedUpdate) ||
     !optionalString(windowsPinnedAppId) ||
-    !optionalString(dismissedBetaPromptVersion)
+    !optionalString(dismissedBetaPromptVersion) ||
+    !optionalString(dismissedBrowserExtensionUpdate)
   ) {
     return null
   }
@@ -100,6 +126,8 @@ function parseAppState(raw: unknown): AppState | null {
     rolloutSeed: parseRolloutSeed(rolloutSeed),
     versionActiveMinutes: parseVersionActiveMinutes(versionActiveMinutes),
     dismissedBetaPromptVersion,
+    betaPromptSnooze: parseBetaPromptSnooze(betaPromptSnooze),
+    dismissedBrowserExtensionUpdate,
   }
 }
 
@@ -133,6 +161,8 @@ export class AppStateStore {
       rolloutSeed: null,
       versionActiveMinutes: null,
       dismissedBetaPromptVersion: null,
+      betaPromptSnooze: null,
+      dismissedBrowserExtensionUpdate: null,
     }
     const read = await readJsonFile(path)
     let state = empty
@@ -176,7 +206,9 @@ export class AppStateStore {
       next.windowsPinnedAppId === this.state.windowsPinnedAppId &&
       next.rolloutSeed === this.state.rolloutSeed &&
       sameVersionActiveMinutes(next.versionActiveMinutes, this.state.versionActiveMinutes) &&
-      next.dismissedBetaPromptVersion === this.state.dismissedBetaPromptVersion
+      next.dismissedBetaPromptVersion === this.state.dismissedBetaPromptVersion &&
+      sameBetaPromptSnooze(next.betaPromptSnooze, this.state.betaPromptSnooze) &&
+      next.dismissedBrowserExtensionUpdate === this.state.dismissedBrowserExtensionUpdate
     ) {
       return
     }

@@ -28,6 +28,7 @@ import {
   isLoopbackUrl,
   splitGeminiEndpoint,
   type ModelProvider,
+  type ModelReasoningLevel,
   type ProviderAuthKind,
   type ProviderModel,
   type ProviderProtocol,
@@ -122,6 +123,7 @@ export interface DshProviderLaunchModel {
   contextWindow?: number
   maxTokens?: number
   input?: ('text' | 'image')[]
+  reasoningEfforts?: readonly string[]
 }
 
 /** DeepSeek Harness (`dsh --profile sdk`) 单会话静态模型服务商直连配置。 */
@@ -363,14 +365,40 @@ function buildPiThinkingLevelMap(levels: readonly string[]): PiThinkingLevelMap 
   return Object.keys(map).length > 0 ? map : undefined
 }
 
+const PI_DEFAULT_CONTEXT_WINDOW = 128_000
+const PI_MAX_TOKENS_CAP = 32_000
+const PI_FALLBACK_MIN_MAX_TOKENS = 4_096
+
+function positiveSafeInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null
+}
+
+function resolvePiMaxTokens(
+  contextWindow: number,
+  maxOutputTokens: number | null | undefined,
+): number {
+  const declared = positiveSafeInt(maxOutputTokens)
+  if (declared !== null) {
+    return Math.min(PI_MAX_TOKENS_CAP, contextWindow, declared)
+  }
+  return Math.min(
+    PI_MAX_TOKENS_CAP,
+    contextWindow,
+    Math.max(PI_FALLBACK_MIN_MAX_TOKENS, Math.floor(contextWindow / 4)),
+  )
+}
+
 function buildPiModelEntry(
-  m: Pick<ProviderModel, 'id' | 'name' | 'reasoning' | 'reasoningLevels'> & {
+  m: Pick<ProviderModel, 'id' | 'name' | 'maxOutputTokens' | 'reasoning' | 'reasoningLevels'> & {
     contextWindow?: number | null
   },
   selectedModel: string,
   contextWindow: number | null,
 ): PiRegisteredProviderPayload['models'][number] {
-  const ctx = (m.id === selectedModel ? contextWindow : null) ?? m.contextWindow ?? 128_000
+  const ctx =
+    (m.id === selectedModel ? positiveSafeInt(contextWindow) : null) ??
+    positiveSafeInt(m.contextWindow) ??
+    PI_DEFAULT_CONTEXT_WINDOW
   const hasExplicitLevels = Boolean(m.reasoningLevels && m.reasoningLevels.length > 0)
   const piLevels =
     m.reasoning !== false && hasExplicitLevels ? providerModelEffortLevels('pi', m) : []
@@ -383,7 +411,7 @@ function buildPiModelEntry(
     input: ['text', 'image'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: ctx,
-    maxTokens: Math.min(32_000, Math.max(4_096, Math.floor(ctx / 4))),
+    maxTokens: resolvePiMaxTokens(ctx, m.maxOutputTokens),
   }
 }
 
@@ -675,6 +703,8 @@ export function buildSessionProviderLaunch(
         name?: string
         contextWindow?: number | null
         maxOutputTokens?: number | null
+        reasoning?: boolean
+        reasoningLevels?: readonly ModelReasoningLevel[]
       }): void => {
         const trimmedId = entry.id.trim()
         if (!trimmedId || seen.has(trimmedId)) return
@@ -686,6 +716,7 @@ export function buildSessionProviderLaunch(
           entry.maxOutputTokens > 0
             ? entry.maxOutputTokens
             : undefined
+        const reasoningEfforts = providerModelEffortLevels('deepseek', entry)
         dshModels.push({
           id: trimmedId,
           name: entry.name?.trim() || trimmedId,
@@ -694,6 +725,7 @@ export function buildSessionProviderLaunch(
             : {}),
           ...(maxTokens !== undefined ? { maxTokens } : {}),
           input: ['text', 'image'],
+          ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
         })
       }
       for (const m of listed) {
@@ -753,6 +785,7 @@ export function buildSessionProviderLaunch(
       return {
         env: {},
         dshProvider,
+        effortLevels,
       }
     }
 

@@ -20,6 +20,7 @@ import type {
   PendingPermission,
   PendingQuestion,
   QuestionAnswer,
+  SessionUsage,
   SideChatStep,
   StopReason,
   TokenTotals,
@@ -145,6 +146,11 @@ export interface ConnectionHooks {
   account(account: AgentAccount): void
   /** The account's balances read alongside its plan limits (such as Codex credits). */
   balances?(balances: ProviderBalance[]): void
+  /**
+   * Reports Codex credit availability from rate-limit reads or rolling updates.
+   * Omitted on sparse updates that carry no credit metadata.
+   */
+  codexCredits?(state: 'available' | 'unavailable', observedAt: number): void
   /** The providers an agent that signs in to each one itself lists models from (Pi). */
   modelProviders?(providers: ModelProvider[]): void
   /**
@@ -204,6 +210,8 @@ export interface AgentInit {
     deleteSession: boolean
     /** Syncs session archive/unarchive state with the upstream agent (e.g. Codex `thread/archive`). */
     archiveSession?: boolean
+    /** Syncs session title changes with the upstream agent (e.g. Codex `thread/name/set`). */
+    renameSession?: boolean
     forkSession: boolean
     /** A fork up to a message, which only some adapters take, outside ACP. */
     forkAtMessage: boolean
@@ -310,6 +318,32 @@ export class RewindPointMissingError extends AgentRequestError {
   constructor(message: string, code: number | null = null, data?: unknown) {
     super('agent_error', message, code, data)
     this.name = 'RewindPointMissingError'
+  }
+}
+
+/**
+ * Upstream refused `session/fork` because this conversation has invoked subagents.
+ */
+export class ForkSubagentUnsupportedError extends AgentRequestError {
+  constructor(message: string, code: number | null = null, data?: unknown) {
+    super('agent_error', message, code, data)
+    this.name = 'ForkSubagentUnsupportedError'
+  }
+}
+
+/**
+ * The agent cannot rewind this conversation due to an upstream session-level limitation
+ * (for example, an Antigravity conversation that has invoked subagents cannot be forked).
+ */
+export class RewindUnsupportedError extends AgentRequestError {
+  constructor(
+    message: string,
+    readonly reason: 'subagent' = 'subagent',
+    code: number | null = null,
+    data?: unknown,
+  ) {
+    super('agent_error', message, code, data)
+    this.name = 'RewindUnsupportedError'
   }
 }
 
@@ -748,6 +782,14 @@ export interface ProjectHooksGate {
  * A connection to one running agent. Session ids here are the agent's own; each session's updates
  * reach the target registered for it.
  */
+export interface CollectOptions {
+  /**
+   * Called whenever the agent emits incremental output, reasoning, or non-user item progress
+   * during the collected turn so callers can distinguish active generation from a stalled turn.
+   */
+  onActivity?: () => void
+}
+
 export interface AgentConnection {
   /** Settles once the connection has closed, from either side. */
   readonly closed: Promise<void>
@@ -796,6 +838,11 @@ export interface AgentConnection {
    * 若该子代理已在父进程就绪则直接幂等返回。
    */
   ensureSubagentLoaded?(childId: string, parentId: string, quiet?: boolean): Promise<void>
+  /**
+   * Reads cumulative `{ used, size, tokens, cost }` usage for a subagent directly from its
+   * persisted session file without loading its full transcript into memory.
+   */
+  readSubagentUsage?(sessionId: string, cwd: string | null): Promise<SessionUsage | null>
   /** Opens a session again without replaying its history. */
   resumeSession(sessionId: string, cwd: string, options?: SessionOptions): Promise<SessionSetup>
   /**
@@ -818,6 +865,8 @@ export interface AgentConnection {
   archiveSession?(sessionId: string): Promise<void>
   /** Restores an archived session upstream when `capabilities.archiveSession` is true. */
   unarchiveSession?(sessionId: string): Promise<void>
+  /** Syncs a session's display title upstream when `capabilities.renameSession` is true. */
+  renameSession?(sessionId: string, title: string): Promise<void>
   listSessions(
     cwd: string | null,
     cursor: string | null,
@@ -829,6 +878,12 @@ export interface AgentConnection {
    * may not take it. Asked without opening the session.
    */
   canRewind?(sessionId: string, cwd: string): Promise<boolean>
+  /**
+   * Whether the session can be rewound past its first prompt via native fork (for example, an
+   * Antigravity conversation that has invoked subagents cannot be forked, while resetting the
+   * first prompt still works). Asked without opening the session.
+   */
+  canForkRewind?(sessionId: string, cwd: string): Promise<boolean>
   /** `rewindSession` cuts only a session that is open. */
   readonly rewindsOpen?: boolean
   /**
@@ -891,7 +946,11 @@ export interface AgentConnection {
    * or prompt blocks, and returns the text of each agent message of the turn, in order. Its other
    * updates are dropped.
    */
-  collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]>
+  collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]>
   /**
    * Like `collect`, while also returning token usage, model, and timing metrics when the adapter
    * observes them during the turn.
@@ -899,6 +958,7 @@ export interface AgentConnection {
   collectWithUsage?(
     sessionId: string,
     prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
   ): Promise<CollectedTurn>
   /**
    * Sends a message into the running turn. An agent with no turn running answers
@@ -1003,7 +1063,8 @@ export interface AgentConnection {
   /**
    * Reads refreshed account plan limits in-process over an already-running session connection
    * (e.g. `agy acp` 1.5.31+ `/usage`) without spawning a second CLI subprocess.
-   * Returns `null` when unavailable or unsupported.
+   * Returns `[]` when `/usage` succeeds without a quota section, or `null` when unavailable,
+   * transiently unreadable, or unsupported.
    */
   readLiveLimits?(existingLimits?: readonly PlanLimit[]): Promise<PlanLimit[] | null>
   /** A request of the agent's own protocol outside any session, for what only its harness has. */

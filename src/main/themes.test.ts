@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { crc32, deflateRawSync } from 'node:zlib'
 import JSZip from 'jszip'
 import { afterEach, describe, expect, it } from 'vitest'
 import { PLUGIN_THEMES_VERSION } from '@shared/plugin-themes'
@@ -75,6 +76,49 @@ async function makeZip(
     })
   }
   return zip.generateAsync({ type: 'nodebuffer', platform: 'UNIX' })
+}
+
+/** A deflated zip written by hand so declared entry CRCs can be corrupted in tests. */
+function makeRawZip(entries: { name: string; data: Buffer; crc?: number }[]): Buffer {
+  const locals: Buffer[] = []
+  const centrals: Buffer[] = []
+  let offset = 0
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name)
+    const packed = deflateRawSync(entry.data)
+    const crc = entry.crc ?? crc32(entry.data)
+    const size = entry.data.byteLength
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(8, 8)
+    local.writeUInt32LE(crc >>> 0, 14)
+    local.writeUInt32LE(packed.byteLength, 18)
+    local.writeUInt32LE(size, 22)
+    local.writeUInt16LE(name.byteLength, 26)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE((3 << 8) | 20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(8, 10)
+    central.writeUInt32LE(crc >>> 0, 16)
+    central.writeUInt32LE(packed.byteLength, 20)
+    central.writeUInt32LE(size, 24)
+    central.writeUInt16LE(name.byteLength, 28)
+    central.writeUInt32LE((0o100644 << 16) >>> 0, 38)
+    central.writeUInt32LE(offset, 42)
+    locals.push(local, name, packed)
+    centrals.push(central, name)
+    offset += local.byteLength + name.byteLength + packed.byteLength
+  }
+  const directory = Buffer.concat(centrals)
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  end.writeUInt16LE(entries.length, 8)
+  end.writeUInt16LE(entries.length, 10)
+  end.writeUInt32LE(directory.byteLength, 12)
+  end.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, directory, end])
 }
 
 describe('ThemeStore and theme package installation', () => {
@@ -379,6 +423,42 @@ describe('ThemeStore and theme package installation', () => {
     expect(env.store.state().chosen).toBe(BUILTIN_THEME_ID)
     expect(env.store.state().installed[0]?.marketplace?.version).toBe('2.1.0')
 
+    // 5. Signed-out installs of public themes succeed without sending install stats; 401/404 asks to sign in.
+    const anonCalls: MarketCall[] = []
+    let anonStatus: 'public' | 'unauth' | 'missing' = 'public'
+    const anonEnv = await makeEnv({
+      cloudEnabled: () => true,
+      signedIn: () => false,
+      call: async (rawCall) => {
+        const call = rawCall as MarketCall
+        anonCalls.push(call)
+        if (anonStatus === 'unauth') {
+          return { error: { code: 'unauthorized', status: 401, message: 'Unauthorized' } }
+        }
+        if (anonStatus === 'missing') {
+          return { error: { code: 'not_found', status: 404, message: 'Not found' } }
+        }
+        return market.call(rawCall)
+      },
+    })
+    expect(await anonEnv.store.installMarketplace(listingId, { use: true })).toEqual({
+      status: 'installed',
+      id: 'nordic-pack',
+      ignored: [],
+    })
+    expect(anonCalls.some((call) => call.kind === 'install')).toBe(false)
+
+    anonStatus = 'unauth'
+    expect(await anonEnv.store.installMarketplace(listingId)).toEqual({
+      status: 'failed',
+      error: { code: 'signed-out' },
+    })
+    anonStatus = 'missing'
+    expect(await anonEnv.store.installMarketplace(listingId)).toEqual({
+      status: 'failed',
+      error: { code: 'signed-out' },
+    })
+
     // 5. Failed chosen Marketplace theme keeps its marketplace metadata so Reinstall can recover it.
     env.store.choose('nordic-pack')
     await writeFile(path.join(env.dir, 'nordic-pack', 'theme.json'), '{not-json', 'utf8')
@@ -398,5 +478,96 @@ describe('ThemeStore and theme package installation', () => {
       expect(replaced).toEqual({ status: 'installed', id: 'nordic-pack', ignored: [] })
       expect(env.store.state().installed[0]?.marketplace?.listingId).toBe(listingId)
     }
+  })
+
+  it('installs validated GitHub themes with persisted origin metadata and rejects invalid sources', async () => {
+    const env = await makeEnv()
+    const github = {
+      url: 'https://github.com/acme-dev/nordic-mist/tree/v2.0.0',
+      repo: 'acme-dev/nordic-mist',
+      ref: 'v2.0.0',
+      commit: '2c5958ecac7cee2b583967a2c4981d0f4a75c579',
+    }
+    const files = [
+      { path: 'theme.json', data: Buffer.from(V2_MANIFEST('Nordic Pack'), 'utf8') },
+      { path: 'theme.css', data: Buffer.from(V2_CSS, 'utf8') },
+      { path: 'assets/font.woff2', data: WOFF2_BYTES },
+      { path: 'assets/bg.png', data: PNG_BYTES },
+    ]
+
+    // Invalid non-GitHub origin is refused before writing anything.
+    const badOrigin = await env.store.installGithub(files, {
+      url: 'https://evil.example/nordic-mist',
+      repo: 'acme-dev/nordic-mist',
+    })
+    expect(badOrigin.status).toBe('failed')
+
+    // Valid package installs, activates, and persists GitHub source across refresh.
+    const installed = await env.store.installGithub(files, github, { use: true })
+    expect(installed).toEqual({ status: 'installed', id: 'nordic-pack', ignored: [] })
+    expect(env.store.state().chosen).toBe('nordic-pack')
+    expect(env.store.state().installed[0]?.github).toEqual(github)
+    expect(env.store.state().installed[0]?.hasCss).toBe(true)
+
+    const refreshed = await env.store.refresh()
+    expect(refreshed.installed[0]?.github).toEqual(github)
+
+    // Unsafe CSS in a GitHub theme is rejected.
+    const unsafeCss = await env.store.installGithub(
+      [
+        { path: 'theme.json', data: Buffer.from(V2_MANIFEST('Bad Theme'), 'utf8') },
+        {
+          path: 'theme.css',
+          data: Buffer.from('@import url("https://evil.example/a.css");\n', 'utf8'),
+        },
+      ],
+      github,
+    )
+    expect(unsafeCss.status).toBe('failed')
+  })
+
+  it('accepts 0-byte zip entries during theme import while rejecting corrupted CRCs on non-empty entries', async () => {
+    // A valid format 2 package with an empty theme.css must not fail zip inflation as not-package.
+    const emptyCssZip = await makeZip([
+      { name: 'theme.json', content: V2_MANIFEST('Empty Css Pack') },
+      { name: 'theme.css', content: '' },
+      { name: 'assets/bg.png', content: PNG_BYTES },
+      { name: 'assets/font.woff2', content: WOFF2_BYTES },
+    ])
+    const okRes = await checkThemeZipBytes(emptyCssZip)
+    expect(okRes.ok).toBe(true)
+    if (okRes.ok) {
+      expect(okRes.hasCss).toBe(true)
+      expect(okRes.payload.kind).toBe('package')
+      if (okRes.payload.kind === 'package') {
+        expect(okRes.payload.files.find((f) => f.path === 'theme.css')?.data).toEqual(
+          Buffer.alloc(0),
+        )
+      }
+    }
+
+    // A 0-byte disallowed placeholder inflates cleanly and is reported as disallowed-file, not not-package.
+    const gitkeepZip = await makeZip([
+      { name: 'theme.json', content: V2_MANIFEST('Gitkeep Pack') },
+      { name: '.gitkeep', content: '' },
+      { name: 'assets/bg.png', content: PNG_BYTES },
+      { name: 'assets/font.woff2', content: WOFF2_BYTES },
+    ])
+    expect(await checkThemeZipBytes(gitkeepZip)).toEqual({
+      ok: false,
+      error: { code: 'disallowed-file', file: '.gitkeep', line: 1 },
+    })
+
+    // Non-empty entries with a bad CRC are still refused as not-package.
+    const badCrcZip = makeRawZip([
+      { name: 'theme.json', data: Buffer.from(V2_MANIFEST('Corrupt Pack'), 'utf8') },
+      { name: 'theme.css', data: Buffer.from(V2_CSS, 'utf8'), crc: 0xdeadbeef },
+      { name: 'assets/bg.png', data: PNG_BYTES },
+      { name: 'assets/font.woff2', data: WOFF2_BYTES },
+    ])
+    expect(await checkThemeZipBytes(badCrcZip)).toEqual({
+      ok: false,
+      error: { code: 'not-package', file: 'theme.css', line: 1 },
+    })
   })
 })

@@ -135,6 +135,7 @@ export const HOST_SETTING_KEYS = {
   idleSessions: 'all',
   workflow: 'all',
   startedSessions: 'all',
+  bots: 'all',
   updates: 'all',
   diagnostics: 'all',
   computerUse: ['enabled', 'allowedApps', 'pauseOnUse', 'stopShortcut'],
@@ -249,6 +250,8 @@ export interface HostSettingsPart {
     /** Optional unarchived child limit; absent from older hosts, which fall back to default (null). */
     unarchived?: SettingsFile['startedSessions']['unarchived']
   }
+  /** Host-wide Bot concurrency cap and agent handoff toggle; absent from older hosts. */
+  bots?: SettingsFile['bots']
   updates: SettingsFile['updates']
   /** Detailed records window of the host; absent from older hosts, which default to off. */
   diagnostics?: SettingsFile['diagnostics']
@@ -622,7 +625,10 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       // A host older than a section or newer field works with defaults for missing keys.
       const fallback = DEFAULT_SETTINGS[section as keyof SettingsFile]
       if (
-        (section === 'git' || section === 'workflow' || section === 'startedSessions') &&
+        (section === 'git' ||
+          section === 'workflow' ||
+          section === 'startedSessions' ||
+          section === 'bots') &&
         typeof value === 'object' &&
         value !== null &&
         !Array.isArray(value)
@@ -659,6 +665,9 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
         autoArchiveFinishedSessions:
           hostGeneral.autoArchiveFinishedSessions ??
           DEFAULT_SETTINGS.general.autoArchiveFinishedSessions,
+        autoArchiveFinishedBotWork:
+          hostGeneral.autoArchiveFinishedBotWork ??
+          DEFAULT_SETTINGS.general.autoArchiveFinishedBotWork,
         localizeUpstreamTitles:
           hostGeneral.localizeUpstreamTitles ?? DEFAULT_SETTINGS.general.localizeUpstreamTitles,
         sessionTitleConstraints:
@@ -801,12 +810,24 @@ export type DeviceReport =
   | { ok: true; zip: string; files: ReportFileInfo[]; size: number; ref: string }
   | { ok: false; reason: 'too_large' | 'failed' }
 
+/**
+ * Why a host cannot perform automatic/remote updates (`updates: false`); absent from older hosts,
+ * which clients treat as legacy daemons that only accept manual `kettu update`.
+ */
+export type HostUpdatesUnavailableReason =
+  'container' | 'foreground' | 'development' | 'package_manager'
+
 /** The host's own facts, and what it can do beyond its sessions. */
 export interface HostInfo extends AppInfo {
   /** Publishing artifacts, which the desktop app has and the daemon does not. */
   sharing: boolean
   /** Updating Kettu from Settings, which the desktop app has and the daemon does not. */
   updates: boolean
+  /**
+   * Why remote updates are unavailable when `updates` is false; absent from older hosts (treated
+   * as a legacy daemon without remote update RPC).
+   */
+  updatesUnavailableReason?: HostUpdatesUnavailableReason
   /**
    * Rich remote update lifecycle status and timing confirmation (`updates.confirm`); absent from
    * older hosts.

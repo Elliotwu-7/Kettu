@@ -25,8 +25,11 @@ import {
 } from '@shared/thread'
 import {
   AgentRequestError,
+  ForkSubagentUnsupportedError,
   optionAnswer,
   RewindPointMissingError,
+  RewindUnsupportedError,
+  SideQuestionUnsupported,
   type ConnectionHooks,
   type PermissionAnswer,
   type PermissionRequest,
@@ -37,6 +40,11 @@ import { setLocale } from '../i18n'
 import { newTurnScope, type MapperEffect } from '../session-updates'
 import { AcpConnection, inProcessTransport, type AcpHooks } from './connection'
 import { isAgyProcessLostError } from './agy-access'
+import {
+  isAgyForkInvalidPointError,
+  isAgyForkSubagentUnsupportedError,
+  isAgyForkUnsupportedError,
+} from './agy-fork'
 import { AGY_TRANSIENT_NOT_FOUND_CONTINUE_PROMPT } from './agy-not-found-retry'
 import { AgyContextEstimator } from './agy-context'
 import type { AgyStore } from './agy-subagents'
@@ -1354,6 +1362,40 @@ describe("agy's ACP mode", () => {
     // An API key or a cloud project has no plan: the answer shows no sign-in of Google's.
     await connection.newSession('/repo')
     expect(signIns).toEqual(['oauth-personal', 'oauth-business', null])
+    connection.close()
+  })
+
+  it('recognizes Google Workspace Team plans without consumer Ultra multiplier badges (#7264)', async () => {
+    const reported: Array<{ label: string; tier?: string }> = []
+    const { connection, signIns } = connect(
+      '1.5.31',
+      undefined,
+      [
+        {
+          name: 'Team Premium',
+          id: 'ws-gemini-teams-premium-tier',
+          upgradeUri: '',
+          description: '5x Team Standard',
+        } as unknown as typeof TIER,
+        {
+          name: 'Workspace Pay-As-You-Go',
+          id: 'agy-business-paygo-tier',
+          upgradeUri: '',
+        },
+      ],
+      true,
+      'end_turn',
+      {
+        account: (account) => {
+          reported.push({ label: account.label, ...(account.tier ? { tier: account.tier } : {}) })
+        },
+      },
+    )
+    await connection.initialize('1.0.0')
+    await connection.newSession('/repo')
+    await connection.newSession('/repo')
+    expect(reported).toEqual([{ label: 'Team Premium' }, { label: 'Workspace Pay-As-You-Go' }])
+    expect(signIns).toEqual(['oauth-personal', 'oauth-personal'])
     connection.close()
   })
 
@@ -6340,6 +6382,427 @@ describe("agy's steered /compact and error notices", () => {
       await fs.rm(fakeHome, { recursive: true, force: true })
     }
   })
+
+  it('settles background commands from session_message and session_message_chunk without leaving ghost running entries (#6725)', async () => {
+    let clientRef!: AgentContext
+    const { connection } = connect('1.5.30', async (client, sessionId) => {
+      clientRef = client
+      // Command 1 fails mid-turn via session_message while its original tool_call stays in_progress.
+      await client.notify(
+        methods.client.session.update,
+        update(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'bg-sql-mid',
+          name: 'run_command',
+          title: 'Run run_command',
+          status: 'in_progress',
+          rawInput: {
+            CommandLine: 'mysql -e "SELECT label_type FROM items"',
+            toolSummary: 'Query label_type',
+            WaitMsBeforeAsync: 500,
+          },
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: `Tool is running as a background task with task id: ${sessionId}/task-12`,
+              },
+            },
+          ],
+        } as unknown as SessionUpdate),
+      )
+      await client.notify(
+        methods.client.session.update,
+        update(sessionId, {
+          sessionUpdate: 'session_message',
+          messageId: 'sm-mid-12',
+          senderSessionId: `${sessionId}/task-12`,
+          content: [
+            {
+              type: 'text',
+              text:
+                `Task id "${sessionId}/task-12" finished with result:\n` +
+                'Duration: 1s\nCommand exited with code 1.\n\n' +
+                "Command output:\nERROR 1054: Unknown column 'label_type' in 'field list'",
+            },
+          ],
+        } as unknown as SessionUpdate),
+      )
+
+      // Command 2 outlives the turn, receives a heartbeat, then finishes via streamed chunks.
+      await client.notify(
+        methods.client.session.update,
+        update(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'bg-sql-after',
+          name: 'run_command',
+          title: 'Run run_command',
+          status: 'in_progress',
+          rawInput: {
+            CommandLine: 'mysql -e "SELECT name FROM items"',
+            toolSummary: 'Query name',
+            WaitMsBeforeAsync: 500,
+          },
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: `Tool is running as a background task with task id: ${sessionId}/task-16`,
+              },
+            },
+          ],
+        } as unknown as SessionUpdate),
+      )
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const thread = recording()
+    connection.register(sessionId, thread.target)
+
+    await connection.prompt(sessionId, text('run queries'))
+
+    // Command 1 already failed mid-turn: its tool entry is failed and only Command 2 is carried.
+    expect(thread.entries().find((e) => e.id === 't:bg-sql-mid')).toMatchObject({
+      status: 'failed',
+    })
+    expect(thread.last('tasks')?.tasks).toMatchObject([{ id: 'bg-sql-after', status: 'running' }])
+    expect(thread.last('backgroundRunning')).toMatchObject({ running: true })
+
+    // Heartbeat ping must not prematurely settle Command 2.
+    await clientRef.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'session_message',
+        messageId: 'sm-ping-16',
+        senderSessionId: `${sessionId}/task-16`,
+        content: [
+          {
+            type: 'text',
+            text: 'Background command is still running after 120s: mysql -e "SELECT name FROM items"',
+          },
+        ],
+      } as unknown as SessionUpdate),
+    )
+    expect(thread.last('tasks')?.tasks).toMatchObject([{ id: 'bg-sql-after', status: 'running' }])
+
+    // Streamed completion chunks settle Command 2 and its linked tool entry to failed.
+    await clientRef.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'session_message',
+        messageId: 'sm-done-16',
+        senderSessionId: `${sessionId}/task-16`,
+        content: [{ type: 'text', text: `Task id "${sessionId}/task-16" finished with result:\n` }],
+      } as unknown as SessionUpdate),
+    )
+    await clientRef.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'session_message_chunk',
+        messageId: 'sm-done-16',
+        content: {
+          type: 'text',
+          text:
+            'Duration: 2s\nCommand exited with code 1.\n\n' +
+            "Command output:\nERROR 1054: Unknown column 'name' in 'field list'",
+        },
+      } as unknown as SessionUpdate),
+    )
+
+    await vi.waitFor(() =>
+      expect(thread.last('tasks')?.tasks).toMatchObject([
+        {
+          id: 'bg-sql-after',
+          status: 'failed',
+          summary: 'Command exited with code 1.',
+        },
+      ]),
+    )
+    expect(thread.last('backgroundRunning')).toMatchObject({ running: false })
+    expect(thread.entries().find((e) => e.id === 't:bg-sql-after')).toMatchObject({
+      status: 'failed',
+    })
+    connection.close()
+  })
+
+  it('reconciles exited background commands automatically via periodic liveness and transcript checks (#6725)', async () => {
+    const fakeHome = await mkdtemp(path.join(os.tmpdir(), 'kettu-agy-reconcile-'))
+    try {
+      const now = Date.now()
+      let rows = [
+        { pid: 900, ppid: 1, pgid: 900, startedAt: now - 30_000, command: 'agy acp' },
+        {
+          pid: 941,
+          ppid: 900,
+          pgid: 941,
+          startedAt: now,
+          command: 'mysql -e "SELECT label_type FROM items"',
+        },
+      ]
+      let transcriptPath = ''
+
+      const { connection } = connect(
+        '1.5.30',
+        async (client, sessionId) => {
+          const logsDir = path.join(
+            fakeHome,
+            '.gemini',
+            'antigravity-cli',
+            'brain',
+            sessionId,
+            '.system_generated',
+            'logs',
+          )
+          await mkdir(logsDir, { recursive: true })
+          transcriptPath = path.join(logsDir, 'transcript.jsonl')
+          await writeFile(transcriptPath, '', 'utf8')
+
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'bg-reconcile-1',
+              name: 'run_command',
+              title: 'Run run_command',
+              status: 'in_progress',
+              rawInput: {
+                CommandLine: 'mysql -e "SELECT label_type FROM items"',
+                toolSummary: 'Query label_type',
+                WaitMsBeforeAsync: 500,
+              },
+              content: [
+                {
+                  type: 'content',
+                  content: {
+                    type: 'text',
+                    text: `Tool is running as a background task with task id: ${sessionId}/task-31`,
+                  },
+                },
+              ],
+            } as unknown as SessionUpdate),
+          )
+        },
+        [],
+        true,
+        'end_turn',
+        {
+          home: fakeHome,
+          platform: 'darwin',
+          process: { pid: 900, startedAt: now - 30_000 },
+          agyCommandReconcileMs: 25,
+          processControl: {
+            platform: 'darwin',
+            list: async () => rows,
+            listWithCommand: async () => rows,
+            kill: () => {},
+            taskkill: async () => {},
+            delay: async () => {},
+          },
+        },
+      )
+
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const thread = recording()
+      connection.register(sessionId, thread.target)
+
+      await connection.prompt(sessionId, text('run query'))
+      expect(thread.last('tasks')?.tasks).toMatchObject([
+        { id: 'bg-reconcile-1', status: 'running' },
+      ])
+
+      // Simulate the command exiting with code 1 while agy emits no ACP update.
+      await writeFile(
+        transcriptPath,
+        `${JSON.stringify({
+          step_index: 32,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `Task id "${sessionId}/task-31" finished with result:\nDuration: 1s\nCommand exited with code 1.\n`,
+        })}\n`,
+        'utf8',
+      )
+      rows = [{ pid: 900, ppid: 1, pgid: 900, startedAt: now - 30_000, command: 'agy acp' }]
+
+      await vi.waitFor(() =>
+        expect(thread.last('tasks')?.tasks).toMatchObject([
+          {
+            id: 'bg-reconcile-1',
+            status: 'failed',
+            summary: 'Command exited with code 1.',
+          },
+        ]),
+      )
+      expect(thread.last('backgroundRunning')).toMatchObject({ running: false })
+      expect(thread.entries().find((e) => e.id === 't:bg-reconcile-1')).toMatchObject({
+        status: 'failed',
+      })
+      connection.close()
+    } finally {
+      await rm(fakeHome, { recursive: true, force: true })
+    }
+  })
+
+  it('converges stale running background command on Stop when missing from process tree and transcript, while rejecting ambiguous live matches (#6725)', async () => {
+    const now = Date.now()
+    let rows = [{ pid: 900, ppid: 1, pgid: 900, startedAt: now - 30_000, command: 'agy acp' }]
+    const { connection } = connect(
+      '1.5.30',
+      async (client, sessionId) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'bg-missing-1',
+            name: 'run_command',
+            title: 'Run run_command',
+            status: 'in_progress',
+            rawInput: {
+              CommandLine: 'mysql -e "SELECT missing_col FROM items"',
+              toolSummary: 'Missing process query',
+              IsDaemon: true,
+            },
+          } as unknown as SessionUpdate),
+        )
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'bg-ambiguous-1',
+            name: 'run_command',
+            title: 'Run run_command',
+            status: 'in_progress',
+            rawInput: {
+              CommandLine: 'python3 -m http.server 9090',
+              toolSummary: 'Ambiguous server',
+              IsDaemon: true,
+            },
+          } as unknown as SessionUpdate),
+        )
+      },
+      [],
+      true,
+      'end_turn',
+      {
+        platform: 'darwin',
+        process: { pid: 900, startedAt: now - 30_000 },
+        agyCommandReconcileMs: 0,
+        processControl: {
+          platform: 'darwin',
+          list: async () => rows,
+          listWithCommand: async () => rows,
+          kill: () => {},
+          taskkill: async () => {},
+          delay: async () => {},
+        },
+      },
+    )
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const thread = recording()
+    connection.register(sessionId, thread.target)
+
+    await connection.prompt(sessionId, text('start commands'))
+
+    // Clicking Stop on a command absent from the process tree reconciles it instead of deadlocking.
+    await connection.stopTask!(sessionId, 'bg-missing-1')
+    expect(thread.last('tasks')?.tasks).toMatchObject([
+      { id: 'bg-missing-1', status: 'stopped' },
+      { id: 'bg-ambiguous-1', status: 'running' },
+    ])
+    expect(thread.entries().find((e) => e.id === 't:bg-missing-1')).toMatchObject({
+      status: 'cancelled',
+    })
+
+    // Ambiguous live processes must still reject so the wrong process is never killed or dismissed.
+    rows = [
+      { pid: 900, ppid: 1, pgid: 900, startedAt: now - 30_000, command: 'agy acp' },
+      { pid: 951, ppid: 900, pgid: 951, startedAt: now, command: 'python3 -m http.server 9090' },
+      { pid: 952, ppid: 900, pgid: 952, startedAt: now, command: 'python3 -m http.server 9090' },
+    ]
+    await expect(connection.stopTask!(sessionId, 'bg-ambiguous-1')).rejects.toThrow(
+      /Multiple matching background processes/i,
+    )
+    expect(thread.last('tasks')?.tasks).toMatchObject([
+      { id: 'bg-missing-1', status: 'stopped' },
+      { id: 'bg-ambiguous-1', status: 'running' },
+    ])
+    connection.close()
+  })
+
+  it('clears stale background commands on loadSession, resumeSession, and agy server restart notices (#6725)', async () => {
+    let clientRef!: AgentContext
+    const { connection } = connect('1.5.30', async (client, sessionId) => {
+      clientRef = client
+      await client.notify(
+        methods.client.session.update,
+        update(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'bg-ghost-1',
+          name: 'run_command',
+          title: 'Run run_command',
+          status: 'in_progress',
+          rawInput: {
+            CommandLine: 'mysql -e "SELECT 1"',
+            toolSummary: 'Ghost query',
+            IsDaemon: true,
+          },
+        } as unknown as SessionUpdate),
+      )
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const thread = recording()
+    connection.register(sessionId, thread.target)
+
+    // 1. Server restart notice stops all running background commands immediately.
+    await connection.prompt(sessionId, text('run 1'))
+    expect(thread.last('tasks')?.tasks).toMatchObject([{ id: 'bg-ghost-1', status: 'running' }])
+    await clientRef.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'session_message',
+        messageId: 'sm-restart',
+        content: [
+          {
+            type: 'text',
+            text: '[Notice] All your subagents and background tasks have been stopped due to server restart.',
+          },
+        ],
+      } as unknown as SessionUpdate),
+    )
+    await vi.waitFor(() =>
+      expect(thread.last('tasks')?.tasks).toMatchObject([{ id: 'bg-ghost-1', status: 'stopped' }]),
+    )
+    expect(thread.last('backgroundRunning')).toMatchObject({ running: false })
+
+    // 2. resumeSession clears stale commands belonging to the previous agy child process.
+    await connection.prompt(sessionId, text('run 2'))
+    expect(thread.last('backgroundRunning')).toMatchObject({ running: false })
+
+    const { sessionId: session2 } = await connection.newSession('/repo')
+    const thread2 = recording()
+    connection.register(session2, thread2.target)
+    await connection.prompt(session2, text('run on session 2'))
+    expect(thread2.last('tasks')?.tasks).toMatchObject([{ id: 'bg-ghost-1', status: 'running' }])
+
+    await connection.resumeSession(session2, '/repo')
+    expect(thread2.last('tasks')?.tasks).toEqual([])
+    expect(thread2.last('backgroundRunning')).toMatchObject({ running: false })
+
+    // 3. loadSession also clears stale commands from a prior process.
+    await connection.prompt(session2, text('run again'))
+    expect(thread2.last('tasks')?.tasks).toMatchObject([{ id: 'bg-ghost-1', status: 'running' }])
+    await connection.loadSession(session2, '/repo')
+    expect(thread2.last('tasks')?.tasks).toEqual([])
+    expect(thread2.last('backgroundRunning')).toMatchObject({ running: false })
+    connection.close()
+  })
 })
 
 describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker 按需加载）', () => {
@@ -7051,6 +7514,103 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
     expect(genericConn.rewindSession).toBeUndefined()
     genericConn.close()
   })
+
+  it('classifies upstream subagent fork rejection cleanly across fork, hidden side-fork, rewind, and canForkRewind (#6243)', async () => {
+    const rawMsg =
+      'Failed to fork session agy-sub-1: forking is not supported for conversations that have invoked subagents'
+    expect(isAgyForkSubagentUnsupportedError(new RequestError(-32603, rawMsg))).toBe(true)
+    expect(isAgyForkSubagentUnsupportedError(new RequestError(-32602, rawMsg))).toBe(true)
+    expect(
+      isAgyForkSubagentUnsupportedError(
+        new RequestError(-32603, 'Internal error', { details: rawMsg }),
+      ),
+    ).toBe(true)
+    expect(isAgyForkUnsupportedError(new RequestError(-32603, rawMsg))).toBe(false)
+    expect(isAgyForkInvalidPointError(new RequestError(-32602, rawMsg))).toBe(false)
+
+    let forkAttempts = 0
+    const storeChildren = new Map<string, Array<{ id: string; parentId: string }>>()
+    const app = agent({ name: 'agy-subagent-fork-guard' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, close: {}, fork: {} },
+        },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.fork, () => {
+        forkAttempts++
+        throw new RequestError(-32603, rawMsg)
+      })
+
+    const conn = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      agyAppDataDir: async () => 'antigravity-cli',
+      agyStore: async (parentIds) =>
+        parentIds.flatMap((parentId) =>
+          (storeChildren.get(parentId) ?? []).map((child) => ({
+            ...child,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            killed: false,
+            agent: 'research',
+            title: 'Child',
+          })),
+        ),
+    })
+    await conn.initialize('1.0.0')
+
+    // canForkRewind reports true before subagents and false once a child exists in agy's store.
+    expect(await conn.canForkRewind!('agy-clean', '/repo')).toBe(true)
+    storeChildren.set('agy-sub-1', [{ id: 'child-1', parentId: 'agy-sub-1' }])
+    expect(await conn.canForkRewind!('agy-sub-1', '/repo')).toBe(false)
+
+    // Normal fork surfaces a localized ForkSubagentUnsupportedError without retrying full-access downgrade.
+    const forkErr = await conn
+      .forkSession('agy-sub-1', '/repo', { fullAccess: true })
+      .catch((error: unknown) => error)
+    expect(forkErr).toBeInstanceOf(ForkSubagentUnsupportedError)
+    expect((forkErr as Error).message).toContain('Google Antigravity')
+    expect((forkErr as Error).message).not.toContain('Failed to fork session')
+    expect(forkAttempts).toBe(1)
+
+    // Hidden side-chat fork converts to SideQuestionUnsupported so side chat falls back to hidden text copy.
+    await expect(conn.forkSession('agy-sub-1', '/repo', { hidden: 'side' })).rejects.toBeInstanceOf(
+      SideQuestionUnsupported,
+    )
+
+    // Rewind past turn 1 maps to RewindUnsupportedError (not RewindPointMissingError), even in zh-CN.
+    setLocale('zh-CN')
+    try {
+      const rewindErr = await conn.rewindSession!(
+        'agy-sub-1',
+        '/repo',
+        {
+          ref: null,
+          text: 'second',
+          occurrence: 1,
+          isFirst: false,
+          previousForkPoint: { messageId: 'step-1', text: 'first reply', occurrence: 1 },
+        },
+        null,
+      ).catch((error: unknown) => error)
+      expect(rewindErr).toBeInstanceOf(RewindUnsupportedError)
+      expect(rewindErr).not.toBeInstanceOf(RewindPointMissingError)
+      expect((rewindErr as RewindUnsupportedError).reason).toBe('subagent')
+      expect((rewindErr as Error).message).toContain('子智能体')
+      expect((rewindErr as Error).message).not.toContain('Failed to fork session')
+    } finally {
+      setLocale('en')
+    }
+
+    conn.close()
+  })
 })
 
 describe("agy's binary media reads", () => {
@@ -7706,6 +8266,225 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
 
     finishPrompt!()
     await turn
+    connection.close()
+  })
+
+  it('formats agy inline media budget warnings, error notices, and RPC errors by CLI version (#6533)', async () => {
+    const rawError =
+      'agent executor error: generating and executing: resolving message[101] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824'
+    const rawCompactError =
+      'agent executor error: pre-invocation hook: context summarization: resolving message[101] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824'
+
+    // 1. Inline warning on agy 1.5.31 shows the 1.5.32+ upgrade hint on both notice and rejected error.
+    {
+      const { connection } = connect('1.5.31', async (client, sessionId) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `\n\u26a0 ${rawError}\n` },
+          }),
+        )
+      })
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const base = threadTarget()
+      connection.register(sessionId, base.target)
+
+      const failure = await connection
+        .prompt(sessionId, text('follow up'))
+        .catch((err: unknown) => err)
+      expect(failure).toBeInstanceOf(AgentRequestError)
+      const notice = base.entries().find((entry) => entry.kind === 'notice')
+      expect(notice).toMatchObject({ kind: 'notice', severity: 'error' })
+      expect((failure as AgentRequestError).noticeId).toBe(notice?.id)
+      expect((failure as AgentRequestError).message).toContain('(agy 1.5.31)')
+      expect((failure as AgentRequestError).message).toContain('1.5.32')
+      expect((failure as AgentRequestError).message).toContain('Settings › Harnesses')
+      expect((notice as Extract<ThreadEntry, { kind: 'notice' }>).title).toBe(
+        (failure as AgentRequestError).message,
+      )
+      connection.close()
+    }
+
+    // 2. Inline warning on agy 1.5.32 shows single-turn media reduction guidance without upgrade hint.
+    {
+      const { connection } = connect('1.5.32', async (client, sessionId) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `\n\u26a0 ${rawError}\n` },
+          }),
+        )
+      })
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const base = threadTarget()
+      connection.register(sessionId, base.target)
+
+      const failure = await connection
+        .prompt(sessionId, text('large turn'))
+        .catch((err: unknown) => err)
+      expect(failure).toBeInstanceOf(AgentRequestError)
+      expect((failure as AgentRequestError).message).toContain('24 MiB')
+      expect((failure as AgentRequestError).message).toContain('single turn')
+      expect((failure as AgentRequestError).message).not.toContain('agy update')
+      connection.close()
+    }
+
+    // 3. Error notice update carrying raw mediaresolve text is rewritten in-place.
+    {
+      const { connection } = connect('1.5.31', async (client, sessionId) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'notice',
+            severity: 'error',
+            title: 'Turn failed',
+            description: rawCompactError,
+          }),
+        )
+      })
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const base = threadTarget()
+      connection.register(sessionId, base.target)
+
+      const failure = await connection
+        .prompt(sessionId, text('/compact'))
+        .catch((err: unknown) => err)
+      expect(failure).toBeInstanceOf(AgentRequestError)
+      const notice = base.entries().find((entry) => entry.kind === 'notice') as
+        Extract<ThreadEntry, { kind: 'notice' }> | undefined
+      expect(notice?.severity).toBe('error')
+      expect(notice?.description).toContain('(agy 1.5.31)')
+      expect(notice?.description).not.toContain('mediaresolve')
+      expect((failure as AgentRequestError).noticeId).toBe(notice?.id)
+      expect((failure as AgentRequestError).message).toBe(notice?.description)
+      connection.close()
+    }
+
+    // 4. JSON-RPC RequestError maps media budget failures according to CLI version.
+    for (const [version, expectedFragment, forbiddenFragment] of [
+      ['1.5.31', '(agy 1.5.31)', 'single turn'],
+      ['1.5.32', 'single turn', 'agy update'],
+    ] as const) {
+      const { connection } = connect(version, async () => {
+        throw new RequestError(-32603, 'Internal error', { details: rawError })
+      })
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const base = threadTarget()
+      connection.register(sessionId, base.target)
+
+      const failure = await connection
+        .prompt(sessionId, text('send media'))
+        .catch((err: unknown) => err)
+      expect(failure).toBeInstanceOf(AgentRequestError)
+      expect((failure as AgentRequestError).kind).toBe('agent_error')
+      expect((failure as AgentRequestError).message).toContain('24 MiB')
+      expect((failure as AgentRequestError).message).toContain(expectedFragment)
+      expect((failure as AgentRequestError).message).not.toContain(forbiddenFragment)
+      connection.close()
+    }
+  })
+
+  it('clamps stale thinking effort on Antigravity model switch and refreshes full effort choices (#6452)', async () => {
+    let activeModel = 'gemini-4-neon'
+    let activeThought = 'xhigh'
+    const calls: { configId: string; value: string }[] = []
+
+    const configOptions = () => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: activeModel,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level' as const,
+        type: 'select' as const,
+        currentValue: activeThought,
+        options:
+          activeModel === 'gemini-4-neon'
+            ? [
+                { value: 'low', name: 'Low' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'high', name: 'High' },
+                { value: 'xhigh', name: 'XHigh' },
+              ]
+            : [
+                { value: 'low', name: 'Low' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'high', name: 'High' },
+              ],
+      },
+    ]
+
+    const app = agent()
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true },
+        agentInfo: { name: 'antigravity', version: '1.5.32' },
+      }))
+      .onRequest(methods.agent.session.new, () => ({
+        sessionId: 'agy-effort-1',
+        configOptions: configOptions(),
+      }))
+      .onRequest(methods.agent.session.setConfigOption, (ctx) => {
+        const { configId, value } = ctx.params as { configId: string; value: string }
+        calls.push({ configId, value })
+        if (configId === 'model') activeModel = value
+        if (configId === 'thought_level') activeThought = value
+        // Simulate agy returning Carbon's [low, medium, high] choices with stale currentValue: xhigh.
+        return { configOptions: configOptions() }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      log: () => {},
+      traffic: () => {},
+      ignored: () => {},
+      account: () => {},
+    })
+    await connection.initialize('1.0.0')
+    const opened = await connection.newSession('/repo')
+    expect(opened.config.find((o) => o.id === 'thought_level')?.value).toBe('xhigh')
+
+    // Switching Neon (xhigh) -> Carbon clamps xhigh -> high and sends follow-up setConfigOption.
+    const carbonCfg = await connection.setConfigOption(opened.sessionId, 'model', 'gemini-4-carbon')
+    expect(carbonCfg.find((o) => o.id === 'model')?.value).toBe('gemini-4-carbon')
+    expect(carbonCfg.find((o) => o.id === 'thought_level')?.value).toBe('high')
+    expect(carbonCfg.find((o) => o.id === 'thought_level')?.choices?.map((c) => c.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+    ])
+    expect(calls).toEqual([
+      { configId: 'model', value: 'gemini-4-carbon' },
+      { configId: 'thought_level', value: 'high' },
+    ])
+
+    // Switching Carbon (high) -> Neon refreshes the full option list including xhigh.
+    const neonCfg = await connection.setConfigOption(opened.sessionId, 'model', 'gemini-4-neon')
+    expect(neonCfg.find((o) => o.id === 'model')?.value).toBe('gemini-4-neon')
+    expect(neonCfg.find((o) => o.id === 'thought_level')?.value).toBe('high')
+    expect(neonCfg.find((o) => o.id === 'thought_level')?.choices?.map((c) => c.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ])
+
     connection.close()
   })
 })

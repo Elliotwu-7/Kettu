@@ -275,14 +275,14 @@ export const WORKFLOW_TOOLS: Tool[] = [
               step: { type: 'string', maxLength: ID_CHARS },
               agent: { type: 'string', maxLength: ID_CHARS, description: 'An agent id.' },
               model: {
-                type: ['string', 'null'],
+                type: 'string',
                 maxLength: 200,
                 description:
                   'Optional model override; omit or pass null to inherit the main session model ' +
                   'when offered by the chosen agent, or fall back to its default model.',
               },
               effort: {
-                type: ['string', 'null'],
+                type: 'string',
                 maxLength: 64,
                 description:
                   'Optional effort override; omit or pass null to inherit the main session ' +
@@ -508,7 +508,7 @@ async function awaitReportWithGuard(
         new ReportAbortError(
           'cancelled',
           'commit',
-          'report_step was cancelled; the report was not committed.',
+          'report_step was cancelled while committing the step report. Check the step status before retrying.',
         ),
       )
     }

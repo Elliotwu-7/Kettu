@@ -1,14 +1,52 @@
 import { create } from 'zustand'
 import type { WorkflowPermissionMode } from '@shared/permission-modes'
+import type { AgentId } from '@shared/thread'
 import {
   usableWorkflow,
   type AutoModelCandidate,
   type StepPick,
   type WireWorkflowEntry,
-  type Workflow,
-  type WorkflowPlanHistoryItem,
 } from '@shared/workflow'
+import {
+  beginProjectAiPlan,
+  clearProjectAiPlanError,
+  getProjectAiPlanState,
+  resetProjectAiPlan,
+  setProjectAiDraft,
+  setProjectAiPlanInput,
+  setProjectAiRefineInput,
+  settleProjectAiPlanFailure,
+  settleProjectAiPlanSuccess,
+  type AiPlannedDraft,
+  type AiPlanPendingRequest,
+  type AiPlanSource,
+  type BeginProjectAiPlanResult,
+  type ProjectAiPlanState,
+} from '@shared/workflow-ai-plan'
+import {
+  clearProjectWorkflowDraftOverrides,
+  clearScopeWorkflowStepPins,
+  EMPTY_WORKFLOW_DRAFT_OVERRIDES,
+  filterStepPinsForWorkflow,
+  getWorkflowDraftOverrides,
+  updateWorkflowDraftOverrides,
+  workflowDraftScopeKey,
+  type DraftStepModelMode,
+  type WorkflowDraftOverrides,
+} from '@shared/workflow-draft-overrides'
+import { errorMessage, hostAt } from '@renderer/lib/host'
 import { readJson, writeJson } from '@renderer/lib/storage'
+
+export {
+  EMPTY_WORKFLOW_DRAFT_OVERRIDES,
+  filterStepPinsForWorkflow,
+  getWorkflowDraftOverrides,
+  workflowDraftScopeKey,
+  type AiPlannedDraft,
+  type DraftStepModelMode,
+  type ProjectAiPlanState,
+  type WorkflowDraftOverrides,
+}
 
 // 新建会话页的启动模式（Chat / Workflow）、各项目选中的工作流目标、最近使用顺序、
 // AI 规划偏好，以及启动前针对单个步骤的临时模型/跨主机覆写。
@@ -30,15 +68,20 @@ export interface WorkflowAiPrefs {
   allowParallel: boolean
 }
 
-/** In-place AI-planned workflow draft held inside Stage 1 planning before starting execution. */
-export interface AiPlannedDraft {
-  yaml: string
-  workflow: Workflow
-  summary: string
-  history: WorkflowPlanHistoryItem[]
+let nextAiPlanRequestId = 0
+
+function createPlanId(requestId: number): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  return `wfplan-${requestId}-${rand}`
 }
 
-export type DraftStepModelMode = 'default' | 'follow' | 'auto'
+function cancelPendingPlanOnHost(pending: AiPlanPendingRequest | null): void {
+  if (!pending) return
+  void hostAt(pending.hostId, 'workflows.cancelPlan', { planId: pending.planId }).catch(() => {})
+}
 
 const DEFAULT_AI_PREFS: WorkflowAiPrefs = {
   preferMarket: true,
@@ -88,22 +131,12 @@ interface WorkflowChoiceStore {
   selections: Record<string, WorkflowSelection | null>
   /** 最近选用过的本地工作流 ID 列表，用于场景起手画廊优先展示高频编排流程。 */
   recentIds: string[]
-  /** 本次发起任务的临时权限模式覆写；null 表示沿用默认。 */
-  permissionMode: WorkflowPermissionMode | null
-  /** 启动前针对单步临时指定的 Agent / 模型 / 思考力度 / 跨主机覆写。 */
-  stepPins: Record<string, StepPick>
-  /** Per-task step model strategy override on launch ('default' inherits host, 'follow' follows tray model, 'auto' picks dynamically). */
-  stepModelMode: DraftStepModelMode
-  /** Per-task temporary Auto candidate pool override (undefined inherits settings, null lifts restriction). */
-  autoPoolOverride: AutoModelCandidate[] | null | undefined
-  /** 启动前临时覆盖的全局总轮数熔断上限（undefined 沿用流程定义，null 显式不限）。 */
-  maxRounds: number | null | undefined
-  /** 启动前临时覆盖的全局总时长熔断上限（分钟；undefined 沿用流程定义，null 显式不限）。 */
-  maxDurationMinutes: number | null | undefined
+  /** Temporary launch overrides keyed by `(host, project, workflow selection)`. */
+  draftOverrides: Record<string, WorkflowDraftOverrides>
   /** 让 Agent 自动规划工作流时的轻量偏好。 */
   aiPrefs: WorkflowAiPrefs
-  /** In-place AI-generated workflow draft currently being previewed or refined in Stage 1. */
-  aiDraft: AiPlannedDraft | null
+  /** Per-project Stage 1 AI planning drafts, inputs, in-flight requests, and errors. */
+  aiPlans: Record<string, ProjectAiPlanState>
 }
 
 const initialChosen = loadRecord(KEY)
@@ -118,14 +151,9 @@ export const useWorkflowChoice = create<WorkflowChoiceStore>(() => ({
     ]),
   ),
   recentIds: loadRecent(),
-  permissionMode: null,
-  stepPins: {},
-  stepModelMode: 'default',
-  autoPoolOverride: undefined,
-  maxRounds: undefined,
-  maxDurationMinutes: undefined,
+  draftOverrides: {},
   aiPrefs: { ...DEFAULT_AI_PREFS },
-  aiDraft: null,
+  aiPlans: {},
 }))
 
 /** 记录最近使用的本地工作流，保持去重且最新靠前。 */
@@ -145,6 +173,7 @@ export function chooseNewSessionMode(projectPath: string, mode: NewSessionMode):
 
 /** 为指定项目选中某条本地工作流，传入 null 则切回 Chat 模式。 */
 export function chooseWorkflow(projectPath: string, workflowId: string | null): void {
+  let cancelledPending: AiPlanPendingRequest | null = null
   useWorkflowChoice.setState((s) => {
     const chosen = { ...s.chosen }
     const selections = { ...s.selections }
@@ -160,25 +189,28 @@ export function chooseWorkflow(projectPath: string, workflowId: string | null): 
       modes[projectPath] = 'workflow'
       recentIds = recordRecent(s.recentIds, workflowId)
     }
+    const currentPlan = getProjectAiPlanState(s.aiPlans, projectPath)
+    const reset = resetProjectAiPlan(currentPlan, { clearPlanInput: true })
+    cancelledPending = reset.cancelledPending
+    const aiPlans =
+      reset.state === currentPlan ? s.aiPlans : { ...s.aiPlans, [projectPath]: reset.state }
     return {
       chosen,
       selections,
       modes,
       recentIds,
-      stepPins: {},
-      stepModelMode: 'default',
-      autoPoolOverride: undefined,
-      maxRounds: undefined,
-      maxDurationMinutes: undefined,
-      aiDraft: null,
+      draftOverrides: clearProjectWorkflowDraftOverrides(s.draftOverrides, projectPath),
+      aiPlans,
     }
   })
+  cancelPendingPlanOnHost(cancelledPending)
   writeJson(KEY, useWorkflowChoice.getState().chosen)
   writeJson(MODE_KEY, useWorkflowChoice.getState().modes)
 }
 
 /** 在 Workflow 模式下选中任意目标（本地已编排工作流、Marketplace 模板或 AI 自动规划）。 */
 export function chooseWorkflowSelection(projectPath: string, selection: WorkflowSelection): void {
+  let cancelledPending: AiPlanPendingRequest | null = null
   useWorkflowChoice.setState((s) => {
     const chosen = { ...s.chosen }
     let recentIds = s.recentIds
@@ -186,59 +218,84 @@ export function chooseWorkflowSelection(projectPath: string, selection: Workflow
       chosen[projectPath] = selection.workflowId
       recentIds = recordRecent(s.recentIds, selection.workflowId)
     }
+    let aiPlans = s.aiPlans
+    if (selection.kind !== 'ai') {
+      const currentPlan = getProjectAiPlanState(s.aiPlans, projectPath)
+      const reset = resetProjectAiPlan(currentPlan, { clearPlanInput: true })
+      cancelledPending = reset.cancelledPending
+      if (reset.state !== currentPlan) {
+        aiPlans = { ...s.aiPlans, [projectPath]: reset.state }
+      }
+    }
     return {
       chosen,
       modes: { ...s.modes, [projectPath]: 'workflow' },
       selections: { ...s.selections, [projectPath]: selection },
       recentIds,
-      stepPins: {},
-      stepModelMode: 'default',
-      autoPoolOverride: undefined,
-      maxRounds: undefined,
-      maxDurationMinutes: undefined,
-      aiDraft: selection.kind === 'ai' ? s.aiDraft : null,
+      draftOverrides: clearProjectWorkflowDraftOverrides(s.draftOverrides, projectPath),
+      aiPlans,
     }
   })
+  cancelPendingPlanOnHost(cancelledPending)
   writeJson(KEY, useWorkflowChoice.getState().chosen)
   writeJson(MODE_KEY, useWorkflowChoice.getState().modes)
 }
 
 /** 清空当前选中的工作流，停留在 Workflow 模式并回到「态① 场景起手画廊」。 */
 export function clearWorkflowSelection(projectPath: string): void {
+  let cancelledPending: AiPlanPendingRequest | null = null
   useWorkflowChoice.setState((s) => {
     const chosen = { ...s.chosen }
     delete chosen[projectPath]
+    const currentPlan = getProjectAiPlanState(s.aiPlans, projectPath)
+    const reset = resetProjectAiPlan(currentPlan, { clearPlanInput: true })
+    cancelledPending = reset.cancelledPending
+    const aiPlans =
+      reset.state === currentPlan ? s.aiPlans : { ...s.aiPlans, [projectPath]: reset.state }
     return {
       chosen,
       selections: { ...s.selections, [projectPath]: null },
-      stepPins: {},
-      stepModelMode: 'default',
-      autoPoolOverride: undefined,
-      maxRounds: undefined,
-      maxDurationMinutes: undefined,
-      aiDraft: null,
+      draftOverrides: clearProjectWorkflowDraftOverrides(s.draftOverrides, projectPath),
+      aiPlans,
     }
   })
+  cancelPendingPlanOnHost(cancelledPending)
   writeJson(KEY, useWorkflowChoice.getState().chosen)
 }
 
-export function chooseWorkflowPermissionMode(permissionMode: WorkflowPermissionMode | null): void {
-  useWorkflowChoice.setState({ permissionMode })
-}
-
-/** 设置或清除启动前对单个步骤的临时模型/跨主机覆写。 */
-export function setDraftStepPin(stepId: string, pick: StepPick | null): void {
+export function chooseWorkflowPermissionMode(
+  scopeKey: string | null,
+  permissionMode: WorkflowPermissionMode | null,
+): void {
   useWorkflowChoice.setState((s) => {
-    const stepPins = { ...s.stepPins }
-    if (pick === null) delete stepPins[stepId]
-    else stepPins[stepId] = pick
-    return { stepPins }
+    const draftOverrides = updateWorkflowDraftOverrides(s.draftOverrides, scopeKey, (current) =>
+      current.permissionMode === permissionMode ? current : { ...current, permissionMode },
+    )
+    return draftOverrides === s.draftOverrides ? s : { draftOverrides }
   })
 }
 
-/** 清空本次编辑的所有单步临时覆写。 */
-export function clearAllDraftStepPins(): void {
-  useWorkflowChoice.setState({ stepPins: {} })
+export function setDraftStepPin(
+  scopeKey: string | null,
+  stepId: string,
+  pick: StepPick | null,
+): void {
+  useWorkflowChoice.setState((s) => {
+    const draftOverrides = updateWorkflowDraftOverrides(s.draftOverrides, scopeKey, (current) => {
+      const stepPins = { ...current.stepPins }
+      if (pick === null) delete stepPins[stepId]
+      else stepPins[stepId] = pick
+      return { ...current, stepPins }
+    })
+    return draftOverrides === s.draftOverrides ? s : { draftOverrides }
+  })
+}
+
+export function clearAllDraftStepPins(scopeKey: string | null): void {
+  useWorkflowChoice.setState((s) => {
+    const draftOverrides = clearScopeWorkflowStepPins(s.draftOverrides, scopeKey)
+    return draftOverrides === s.draftOverrides ? s : { draftOverrides }
+  })
 }
 
 export function toggleWorkflowAiPref(key: keyof WorkflowAiPrefs): void {
@@ -247,43 +304,268 @@ export function toggleWorkflowAiPref(key: keyof WorkflowAiPrefs): void {
   }))
 }
 
-export function setDraftCircuitBreaker(patch: {
-  maxRounds?: number | null | undefined
-  maxDurationMinutes?: number | null | undefined
-}): void {
-  useWorkflowChoice.setState((s) => ({
-    maxRounds: 'maxRounds' in patch ? patch.maxRounds : s.maxRounds,
-    maxDurationMinutes:
-      'maxDurationMinutes' in patch ? patch.maxDurationMinutes : s.maxDurationMinutes,
-  }))
+export function setDraftCircuitBreaker(
+  scopeKey: string | null,
+  patch: {
+    maxRounds?: number | null | undefined
+    maxDurationMinutes?: number | null | undefined
+  },
+): void {
+  useWorkflowChoice.setState((s) => {
+    const draftOverrides = updateWorkflowDraftOverrides(s.draftOverrides, scopeKey, (current) => ({
+      ...current,
+      maxRounds: 'maxRounds' in patch ? patch.maxRounds : current.maxRounds,
+      maxDurationMinutes:
+        'maxDurationMinutes' in patch ? patch.maxDurationMinutes : current.maxDurationMinutes,
+    }))
+    return draftOverrides === s.draftOverrides ? s : { draftOverrides }
+  })
 }
 
-export function setDraftStepModelMode(stepModelMode: DraftStepModelMode): void {
-  useWorkflowChoice.setState((s) => ({
-    stepModelMode,
-    autoPoolOverride: stepModelMode === 'auto' ? s.autoPoolOverride : undefined,
-  }))
+export function setDraftStepModelMode(
+  scopeKey: string | null,
+  stepModelMode: DraftStepModelMode,
+): void {
+  useWorkflowChoice.setState((s) => {
+    const draftOverrides = updateWorkflowDraftOverrides(s.draftOverrides, scopeKey, (current) => ({
+      ...current,
+      stepModelMode,
+      autoPoolOverride: stepModelMode === 'auto' ? current.autoPoolOverride : undefined,
+    }))
+    return draftOverrides === s.draftOverrides ? s : { draftOverrides }
+  })
 }
 
-export function setDraftAutoPool(autoPoolOverride: AutoModelCandidate[] | null | undefined): void {
-  useWorkflowChoice.setState({ autoPoolOverride })
+export function setDraftAutoPool(
+  scopeKey: string | null,
+  autoPoolOverride: AutoModelCandidate[] | null | undefined,
+): void {
+  useWorkflowChoice.setState((s) => {
+    const draftOverrides = updateWorkflowDraftOverrides(s.draftOverrides, scopeKey, (current) => ({
+      ...current,
+      autoPoolOverride,
+    }))
+    return draftOverrides === s.draftOverrides ? s : { draftOverrides }
+  })
 }
 
-export function setAiPlannedDraft(aiDraft: AiPlannedDraft | null): void {
-  useWorkflowChoice.setState({ aiDraft, stepPins: {} })
+export function setWorkflowAiPlanInput(projectPath: string, value: string): void {
+  useWorkflowChoice.setState((s) => {
+    const current = getProjectAiPlanState(s.aiPlans, projectPath)
+    const next = setProjectAiPlanInput(current, value)
+    if (next === current) return s
+    return { aiPlans: { ...s.aiPlans, [projectPath]: next } }
+  })
+}
+
+export function setWorkflowAiRefineInput(projectPath: string, value: string): void {
+  useWorkflowChoice.setState((s) => {
+    const current = getProjectAiPlanState(s.aiPlans, projectPath)
+    const next = setProjectAiRefineInput(current, value)
+    if (next === current) return s
+    return { aiPlans: { ...s.aiPlans, [projectPath]: next } }
+  })
+}
+
+export function clearWorkflowAiPlanError(projectPath: string): void {
+  useWorkflowChoice.setState((s) => {
+    const current = getProjectAiPlanState(s.aiPlans, projectPath)
+    const next = clearProjectAiPlanError(current)
+    if (next === current) return s
+    return { aiPlans: { ...s.aiPlans, [projectPath]: next } }
+  })
+}
+
+export function setAiPlannedDraft(projectPath: string, aiDraft: AiPlannedDraft | null): void {
+  let cancelledPending: AiPlanPendingRequest | null = null
+  useWorkflowChoice.setState((s) => {
+    const current = getProjectAiPlanState(s.aiPlans, projectPath)
+    const updated = setProjectAiDraft(current, aiDraft)
+    cancelledPending = updated.cancelledPending
+    return {
+      aiPlans: { ...s.aiPlans, [projectPath]: updated.state },
+      draftOverrides: clearScopeWorkflowStepPins(
+        s.draftOverrides,
+        workflowDraftScopeKey(projectPath, { kind: 'ai' }),
+      ),
+    }
+  })
+  cancelPendingPlanOnHost(cancelledPending)
+}
+
+export function resetWorkflowAiPlan(projectPath: string): void {
+  let cancelledPending: AiPlanPendingRequest | null = null
+  useWorkflowChoice.setState((s) => {
+    const current = getProjectAiPlanState(s.aiPlans, projectPath)
+    const reset = resetProjectAiPlan(current)
+    cancelledPending = reset.cancelledPending
+    if (reset.state === current) return s
+    return {
+      aiPlans: { ...s.aiPlans, [projectPath]: reset.state },
+      draftOverrides: clearScopeWorkflowStepPins(
+        s.draftOverrides,
+        workflowDraftScopeKey(projectPath, { kind: 'ai' }),
+      ),
+    }
+  })
+  cancelPendingPlanOnHost(cancelledPending)
+}
+
+export interface RunWorkflowAiPlanOptions {
+  hostId: string | null
+  projectPath: string
+  prompt: string
+  refine: boolean
+  source: AiPlanSource
+  agentId?: AgentId | null
+  language?: string
+  fallbackUnreadableError: string
+}
+
+export interface RunWorkflowAiPlanOutcome {
+  applied: boolean
+  ok: boolean
+  error?: string
+}
+
+/**
+ * Runs a Stage 1 `workflows.plan` request outside any React component lifecycle so switching
+ * sessions preserves the instruction, pending status, updated blueprint, and errors, while
+ * discarding late responses after the user switches workflow or starts another edit.
+ */
+export async function runWorkflowAiPlan(
+  options: RunWorkflowAiPlanOptions,
+): Promise<RunWorkflowAiPlanOutcome> {
+  let started: BeginProjectAiPlanResult | null = null
+  let prefs: WorkflowAiPrefs = DEFAULT_AI_PREFS
+  const requestId = ++nextAiPlanRequestId
+  const planId = createPlanId(requestId)
+  useWorkflowChoice.setState((s) => {
+    prefs = s.aiPrefs
+    const current = getProjectAiPlanState(s.aiPlans, options.projectPath)
+    const begun = beginProjectAiPlan(current, {
+      requestId,
+      planId,
+      hostId: options.hostId,
+      prompt: options.prompt,
+      refine: options.refine,
+      source: options.source,
+    })
+    if (!begun) return s
+    started = begun
+    return {
+      aiPlans: {
+        ...s.aiPlans,
+        [options.projectPath]: begun.state,
+      },
+    }
+  })
+  if (!started) return { applied: false, ok: false }
+  const begun = started as BeginProjectAiPlanResult
+
+  try {
+    const result = await hostAt(options.hostId, 'workflows.plan', {
+      planId: begun.pending.planId,
+      prompt: begun.pending.prompt,
+      ...(begun.currentYaml !== undefined
+        ? { currentYaml: begun.currentYaml, history: begun.history }
+        : {}),
+      prefs: {
+        addReview: prefs.addReview,
+        allowParallel: prefs.allowParallel,
+      },
+      language: options.language || undefined,
+      projectPath: options.projectPath,
+      ...(options.agentId ? { agentId: options.agentId } : {}),
+    })
+    let outcome: RunWorkflowAiPlanOutcome = { applied: false, ok: false }
+    useWorkflowChoice.setState((s) => {
+      const sel = s.selections[options.projectPath]
+      if (sel && sel.kind !== 'ai') return s
+      const current = getProjectAiPlanState(s.aiPlans, options.projectPath)
+      const settled = settleProjectAiPlanSuccess(
+        current,
+        requestId,
+        result,
+        options.fallbackUnreadableError,
+      )
+      if (!settled.applied) return s
+      if (!settled.ok) {
+        outcome = { applied: true, ok: false, error: settled.state.error ?? undefined }
+        return {
+          aiPlans: {
+            ...s.aiPlans,
+            [options.projectPath]: settled.state,
+          },
+        }
+      }
+      outcome = { applied: true, ok: true }
+      return {
+        selections:
+          sel?.kind === 'ai'
+            ? s.selections
+            : { ...s.selections, [options.projectPath]: { kind: 'ai' } },
+        aiPlans: {
+          ...s.aiPlans,
+          [options.projectPath]: settled.state,
+        },
+        draftOverrides: clearScopeWorkflowStepPins(
+          s.draftOverrides,
+          workflowDraftScopeKey(options.projectPath, { kind: 'ai' }, options.hostId),
+        ),
+      }
+    })
+    return outcome
+  } catch (error) {
+    const message = errorMessage(error)
+    let applied = false
+    useWorkflowChoice.setState((s) => {
+      const sel = s.selections[options.projectPath]
+      if (sel && sel.kind !== 'ai') return s
+      const current = getProjectAiPlanState(s.aiPlans, options.projectPath)
+      const settled = settleProjectAiPlanFailure(current, requestId, message)
+      if (!settled.applied) return s
+      applied = true
+      return {
+        aiPlans: {
+          ...s.aiPlans,
+          [options.projectPath]: settled.state,
+        },
+      }
+    })
+    return { applied, ok: false, ...(applied ? { error: message } : {}) }
+  }
 }
 
 /** 任务发出后重置一次性临时覆写。 */
-export function taskStarted(): void {
-  useWorkflowChoice.setState({
-    permissionMode: null,
-    stepPins: {},
-    stepModelMode: 'default',
-    autoPoolOverride: undefined,
-    maxRounds: undefined,
-    maxDurationMinutes: undefined,
-    aiDraft: null,
+export function taskStarted(projectPath?: string): void {
+  const cancelled: AiPlanPendingRequest[] = []
+  useWorkflowChoice.setState((s) => {
+    let aiPlans = s.aiPlans
+    if (projectPath) {
+      const current = getProjectAiPlanState(s.aiPlans, projectPath)
+      const reset = resetProjectAiPlan(current, { clearPlanInput: true })
+      if (reset.cancelledPending) cancelled.push(reset.cancelledPending)
+      if (reset.state !== current) {
+        aiPlans = { ...s.aiPlans, [projectPath]: reset.state }
+      }
+    } else {
+      const nextPlans: Record<string, ProjectAiPlanState> = {}
+      for (const [key, current] of Object.entries(s.aiPlans)) {
+        const reset = resetProjectAiPlan(current, { clearPlanInput: true })
+        if (reset.cancelledPending) cancelled.push(reset.cancelledPending)
+        nextPlans[key] = reset.state
+      }
+      aiPlans = nextPlans
+    }
+    return {
+      draftOverrides: projectPath
+        ? clearProjectWorkflowDraftOverrides(s.draftOverrides, projectPath)
+        : {},
+      aiPlans,
+    }
   })
+  for (const pending of cancelled) cancelPendingPlanOnHost(pending)
 }
 
 /**

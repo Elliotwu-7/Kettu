@@ -159,7 +159,25 @@ const TARGETS = {
   ssh_list_ports: ['server'],
   ssh_forward_port: ['server', 'remotePort'],
   ssh_stop_forward: ['id'],
+  list_bots: [],
+  get_bot: ['bot', 'handle', 'id'],
+  create_bot: ['name', 'handle'],
+  update_bot: ['name', 'bot', 'handle'],
+  delete_bot: ['bot', 'handle'],
+  request_bot_target_access: [
+    { path: 'projectPath' },
+    'project',
+    { path: 'path' },
+    'reason',
+    'host',
+  ],
+  read_bot_work: ['requestId', 'request_id', { session: 'sessionId' }, { session: 'session_id' }],
+  answer_work_request: [{ session: 'sessionId' }, 'optionId', 'decision'],
+  escalate_work_request: ['title', 'reason', { session: 'sessionId' }],
+  handoff_to_bot: ['bot', 'title'],
+  open_bot_chat: ['title', 'bot'],
   register_project: [{ path: 'path' }],
+  unregister_project: [{ path: 'path' }, { list: 'paths', separator: ', ' }],
 } satisfies Record<KettuTool, readonly Target[]>
 
 const known = (tool: string): tool is KettuTool => Object.hasOwn(TARGETS, tool)

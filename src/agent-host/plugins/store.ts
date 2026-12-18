@@ -18,6 +18,7 @@ import {
   pluginStatusText,
   type PluginAvailableUpdate,
   type PluginContents,
+  type PluginHeldServer,
   type PluginHeldUpdate,
   type PluginItem,
   type PluginSettingValue,
@@ -50,10 +51,17 @@ export const PLUGINS_MIGRATIONS: Readonly<Record<number, Migration>> = {}
 /** A folder of a plugin's own folder that holds one version of the package. */
 export const VERSION_DIR = /^v-[0-9a-f]{12}$/
 const WORKFLOW_ID = /^[a-z0-9][a-z0-9-]{0,127}$/
+const SHA256_HEX = /^[0-9a-f]{64}$/
 const MAX_TEXT = 4_096
 // Encoded data URL length for an icon up to MARKET_ICON_LIMITS.bytes (base64 expands 4/3 plus prefix).
 const MAX_ICON = Math.ceil(MARKET_ICON_LIMITS.bytes / 3) * 4 + 64
 const MAX_ITEMS = 500
+
+/** Canonical SHA-256 digests of an installed package's MCP servers and native declaration/files. */
+export interface PluginAccessDigests {
+  servers: Record<string, string>
+  native: string | null
+}
 
 export interface PluginRecord {
   id: string
@@ -69,6 +77,8 @@ export interface PluginRecord {
   /** The folder under the plugin's own that holds the package in place. */
   dir: string
   contents: PluginContents
+  /** Persisted canonical digests of the installed package's MCP servers and native declarations. */
+  accessDigests?: PluginAccessDigests
   kept: { skills: string[]; servers: string[]; workflows: string[] }
   /** Its skills left out of `kept`, since a skill from elsewhere has the name. */
   skipped: PluginSkippedSkill[]
@@ -93,6 +103,60 @@ export interface PluginRecord {
 export interface PluginsFile {
   version: 1
   plugins: Record<string, PluginRecord>
+  /**
+   * Uninstalled plugin ids (`<id>`) or stale version folders (`<id>/<versionDir>`) whose removal
+   * failed (e.g. due to a file lock) and awaits retry cleanup.
+   */
+  pendingRemovals?: string[]
+}
+
+export type PendingRemovalTarget =
+  { kind: 'plugin'; id: string } | { kind: 'version'; id: string; dir: string }
+
+/** Parses a persisted pending-removal entry into either a plugin folder or a version subfolder. */
+export function parsePendingRemoval(entry: string): PendingRemovalTarget | null {
+  if (PLUGIN_ID.test(entry)) return { kind: 'plugin', id: entry }
+  const slash = entry.indexOf('/')
+  if (slash <= 0 || entry.indexOf('/', slash + 1) !== -1) return null
+  const id = entry.slice(0, slash)
+  const dir = entry.slice(slash + 1)
+  if (!PLUGIN_ID.test(id) || !VERSION_DIR.test(dir)) return null
+  return { kind: 'version', id, dir }
+}
+
+/**
+ * Filters persisted or queued pending-removal entries: drops malformed entries, whole-plugin
+ * removals for currently installed plugins, version removals subsumed by a whole-plugin removal,
+ * and version removals matching a plugin's active or rollback folder.
+ */
+export function sanitizePendingRemovals(
+  entries: readonly unknown[],
+  plugins: Readonly<Record<string, PluginRecord>>,
+): string[] {
+  const wholePlugins = new Set<string>()
+  for (const item of entries) {
+    if (typeof item === 'string' && PLUGIN_ID.test(item) && !(item in plugins)) {
+      wholePlugins.add(item)
+    }
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of entries) {
+    if (typeof item !== 'string' || seen.has(item)) continue
+    const target = parsePendingRemoval(item)
+    if (!target) continue
+    if (target.kind === 'plugin') {
+      if (target.id in plugins) continue
+    } else {
+      if (wholePlugins.has(target.id)) continue
+      const record = plugins[target.id]
+      if (record && (record.dir === target.dir || record.previous?.dir === target.dir)) continue
+    }
+    seen.add(item)
+    out.push(item)
+    if (out.length >= MAX_ITEMS) break
+  }
+  return out
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -383,10 +447,57 @@ function ids(value: unknown, pluginId: string): string[] {
   )
 }
 
+function heldServersOf(value: unknown): PluginHeldServer[] {
+  if (!Array.isArray(value)) return []
+  return value.slice(0, MAX_ITEMS).flatMap((raw: unknown): PluginHeldServer[] => {
+    if (
+      !isRecord(raw) ||
+      typeof raw.name !== 'string' ||
+      !PLUGIN_ITEM_NAME.test(raw.name) ||
+      (raw.type !== 'stdio' && raw.type !== 'streamable-http' && raw.type !== 'sse') ||
+      !text(raw.runs, 1_000_000) ||
+      (raw.change !== 'added' && raw.change !== 'changed')
+    ) {
+      return []
+    }
+    const digest =
+      typeof raw.digest === 'string' && SHA256_HEX.test(raw.digest) ? raw.digest : undefined
+    return [
+      {
+        name: raw.name,
+        type: raw.type,
+        runs: raw.runs,
+        change: raw.change,
+        ...(digest ? { digest } : {}),
+      },
+    ]
+  })
+}
+
+function accessDigestsOf(value: unknown): PluginAccessDigests | undefined {
+  if (!isRecord(value) || !isRecord(value.servers)) return undefined
+  const servers: Record<string, string> = {}
+  for (const [name, digest] of Object.entries(value.servers).slice(0, MAX_ITEMS)) {
+    if (!PLUGIN_ITEM_NAME.test(name) || typeof digest !== 'string' || !SHA256_HEX.test(digest)) {
+      continue
+    }
+    servers[name] = digest
+  }
+  const native =
+    typeof value.native === 'string' && SHA256_HEX.test(value.native) ? value.native : null
+  return { servers, native }
+}
+
 function heldOf(value: unknown): PluginHeldUpdate | null {
   if (!isRecord(value) || !text(value.revision, 200) || typeof value.foundAt !== 'number') {
     return null
   }
+  const servers = heldServersOf(value.servers)
+  const native = value.native === true
+  const nativeDigest =
+    typeof value.nativeDigest === 'string' && SHA256_HEX.test(value.nativeDigest)
+      ? value.nativeDigest
+      : undefined
   return {
     version: nullableText(value.version),
     revision: value.revision,
@@ -403,6 +514,9 @@ function heldOf(value: unknown): PluginHeldUpdate | null {
           ),
         }
       : {}),
+    ...(servers.length > 0 ? { servers } : {}),
+    ...(native ? { native: true } : {}),
+    ...(native && nativeDigest ? { nativeDigest } : {}),
     foundAt: value.foundAt,
   }
 }
@@ -465,6 +579,9 @@ export function parsePluginsFile(data: Record<string, unknown>): PluginsFile | s
       origin: nullableText(raw.origin),
       dir: raw.dir,
       contents,
+      ...(accessDigestsOf(raw.accessDigests)
+        ? { accessDigests: accessDigestsOf(raw.accessDigests) }
+        : {}),
       kept: {
         skills: ids(kept.skills, id),
         servers: ids(kept.servers, id),
@@ -487,7 +604,12 @@ export function parsePluginsFile(data: Record<string, unknown>): PluginsFile | s
       toolAgents: toolAgentsOf(raw.toolAgents),
     }
   }
-  return { version: 1, plugins }
+  const pendingRemovals = Array.isArray(data.pendingRemovals)
+    ? sanitizePendingRemovals(data.pendingRemovals, plugins)
+    : []
+  return pendingRemovals.length > 0
+    ? { version: 1, plugins, pendingRemovals }
+    : { version: 1, plugins }
 }
 
 export function emptyPluginsFile(): PluginsFile {

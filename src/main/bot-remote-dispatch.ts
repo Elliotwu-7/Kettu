@@ -27,9 +27,10 @@ import {
   grantLevelOfWorkflowPermission,
   scopeOfLevel,
 } from '@shared/bot-grants'
+import { resolveToolAgentStatus } from '@shared/host-dispatch'
 import { isReadOnlyModeValue } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
-import { isPortError } from '@shared/port-rpc'
+import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
 import type { PathCompletion } from '@shared/remote/host-admin'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
 import { SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
@@ -171,7 +172,9 @@ export async function listRemoteBotTargets(params: {
               .map((a) => ({
                 id: a.id,
                 name: a.name,
-                ready: a.state === 'ready' || a.state === 'available',
+                ready:
+                  (a.state === 'ready' || a.state === 'available') &&
+                  resolveToolAgentStatus(a) === 'ready',
                 mcp: a.kettuServer?.runs !== false && a.capabilities?.mcpHttp !== false,
               }))
           : []
@@ -199,6 +202,25 @@ export function remoteHostSupportsSessionScope(host: HostStatus | undefined): bo
     host?.connection.state === 'online' &&
     host.connection.features?.includes(SESSION_SCOPE_FEATURE) === true
   )
+}
+
+function remoteDispatchResult(created: SessionSummary): {
+  sessionId: string
+  branch: string | null
+  worktree?: boolean
+} {
+  const wt = created.worktree
+  const worktree =
+    wt !== undefined
+      ? wt.path !== '' && wt.state !== 'gone' && wt.state !== 'removed'
+      : 'origin' in created
+        ? false
+        : undefined
+  return {
+    sessionId: created.id,
+    branch: created.branch,
+    ...(worktree !== undefined ? { worktree } : {}),
+  }
 }
 
 /**
@@ -256,31 +278,58 @@ export async function dispatchRemoteBotSession(params: {
         })()
       : undefined
 
+  const createPayload: Record<string, unknown> = {
+    agentId: call.agentId,
+    projectPath: call.projectPath,
+    prompt: [{ type: 'text', text: call.prompt }],
+    title: call.title,
+    scope: effectiveScope,
+    ...(ownerTier ? { permissionMode: ownerTier } : {}),
+    bot: call.bot,
+    // Hosts before it ignore it, and older hosts that reject `from` are retried without it below.
+    ...(call.from ? { from: call.from } : {}),
+    // Hosts before it ignore it, and their work just has no delivery card.
+    ...(useWorktree && call.context ? { botContext: call.context } : {}),
+    ...(call.extraFolder ? { registerProject: false } : {}),
+    ...(Object.keys(options).length > 0 ? { options } : {}),
+    ...(call.role ? { role: call.role } : {}),
+    ...(useWorktree
+      ? {
+          worktree: {
+            base: call.worktreeBase || 'HEAD',
+            ...(resolvedRepositories ? { repositories: resolvedRepositories } : {}),
+          },
+        }
+      : {}),
+  }
+
   try {
-    const created = (await callHost(call.hostId, 'sessions.create', {
-      agentId: call.agentId,
-      projectPath: call.projectPath,
-      prompt: [{ type: 'text', text: call.prompt }],
-      title: call.title,
-      scope: effectiveScope,
-      ...(ownerTier ? { permissionMode: ownerTier } : {}),
-      bot: call.bot,
-      // Hosts before it ignore it, and their work just has no delivery card.
-      ...(useWorktree && call.context ? { botContext: call.context } : {}),
-      ...(call.extraFolder ? { registerProject: false } : {}),
-      ...(Object.keys(options).length > 0 ? { options } : {}),
-      ...(call.role ? { role: call.role } : {}),
-      ...(useWorktree
-        ? {
-            worktree: {
-              base: call.worktreeBase || 'HEAD',
-              ...(resolvedRepositories ? { repositories: resolvedRepositories } : {}),
-            },
-          }
-        : {}),
-    })) as SessionSummary
-    return { ok: true, data: { sessionId: created.id, branch: created.branch } }
+    const created = (await callHost(
+      call.hostId,
+      'sessions.create',
+      createPayload,
+    )) as SessionSummary
+    return { ok: true, data: remoteDispatchResult(created) }
   } catch (error) {
+    if (
+      call.from &&
+      isPortError(error) &&
+      error.code === 'invalid_params' &&
+      /from|session origin/i.test(error.message)
+    ) {
+      try {
+        const retryPayload = { ...createPayload }
+        delete retryPayload.from
+        const created = (await callHost(
+          call.hostId,
+          'sessions.create',
+          retryPayload,
+        )) as SessionSummary
+        return { ok: true, data: remoteDispatchResult(created) }
+      } catch (retryError) {
+        return botRemoteErrorAnswer(retryError)
+      }
+    }
     if (
       isPortError(error) &&
       error.code === 'invalid_params' &&
@@ -297,11 +346,9 @@ export async function dispatchRemoteBotSession(params: {
   }
 }
 
-/** 提取远端 RPC 异常的可读文本，兼容 Error 实例与纯对象 PortError。 */
+/** Extracts a readable message from an Error, plain PortError object, or structured error value. */
 function remoteErrorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  if (isPortError(error)) return error.message
-  return String(error)
+  return formatPortErrorMessage(error)
 }
 
 /** 判断远端异常是否代表目标主机离线、连接断开或不可达。 */
@@ -329,7 +376,7 @@ function isUnknownRemoteMethod(error: unknown): boolean {
   if (isPortError(error)) {
     return error.code === 'unknown_method' || /unknown method/i.test(error.message)
   }
-  const message = error instanceof Error ? error.message : String(error)
+  const message = formatPortErrorMessage(error)
   return /unknown method|not implemented|no handler/i.test(message)
 }
 
@@ -625,7 +672,7 @@ export async function readRemoteBotSessionState(params: {
   const state: BotWorkSessionState = {
     status: summary.status,
     permissionCount: summary.permissionCount,
-    error: lastTurnError(summary.lastTurn),
+    error: lastTurnError(summary.lastTurn) ?? summary.error ?? null,
     lastTurnEndedAt: summary.lastTurn?.endedAt ?? null,
     lastTurnReason: summary.lastTurn?.reason ?? null,
     workPending: summary.workPending === true,
@@ -713,7 +760,7 @@ export function botRemoteSessionUpdateEvent(
     sessionId: summary.id,
     status: summary.status,
     permissionCount: summary.permissionCount,
-    error: lastTurnError(summary.lastTurn),
+    error: lastTurnError(summary.lastTurn) ?? summary.error ?? null,
     title: summary.title,
     branch: summary.branch,
     archivedAt: summary.archivedAt,

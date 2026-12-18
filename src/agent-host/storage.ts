@@ -651,6 +651,8 @@ export interface SessionRecord {
   memorySentAt?: string
   /** Its agent said the conversation cannot be cut, as for an older Codex thread. */
   noRewind?: true
+  /** Its agent cannot fork this conversation to rewind past its first prompt (e.g. agy subagents). */
+  noForkRewind?: true
   /** Native branch leaf id selected inside the session (Pi), kept across reopen/reconnect. */
   branchLeafId?: string | null
   /** Brought into Kettu via `sessions.import`, so its history comes from the agent on first open. */
@@ -734,6 +736,11 @@ export interface EarlierAgent {
   /** Its own session id; empty once it no longer resumes, as in a fork. */
   acpSessionId: string
   configDir?: string
+  /**
+   * Model API provider the native session ran under; `null` for the agent's official/native
+   * provider, and omitted on legacy records written before this field existed.
+   */
+  provider?: SessionProviderView | null
   /** The takeover entry that ended its turns, so it has seen every entry before it. */
   endedAt: string
 }
@@ -923,6 +930,9 @@ function routineOf(value: unknown): Routine | null {
     }
     if (value.readRoots.length > 0) readRoots = [...value.readRoots]
   }
+  if (value.inheritBotAgent !== undefined && typeof value.inheritBotAgent !== 'boolean') {
+    return null
+  }
   return {
     id,
     name,
@@ -931,6 +941,9 @@ function routineOf(value: unknown): Routine | null {
     projectPath: value.projectPath as string | null,
     ...(readRoots ? { readRoots } : {}),
     ...(typeof value.botId === 'string' && value.botId.length > 0 ? { botId: value.botId } : {}),
+    ...(typeof value.botId === 'string' && value.botId.length > 0 && value.inheritBotAgent === true
+      ? { inheritBotAgent: true }
+      : {}),
     options,
     trigger: { kind: 'schedule', schedule: value.trigger.schedule },
     scope: value.scope,
@@ -963,7 +976,7 @@ export interface ReturnedFile {
   messages: { sessionId: string | null; content: UserContent[]; at: number }[]
 }
 
-/** One recoverable session actively executing or waiting on background work when snapshotted. */
+/** One live session actively executing or waiting on background work when snapshotted. */
 export interface RunningSessionSnapshot {
   sessionId: string
   /** Epoch ms when the turn started, or when it was last recorded active. */
@@ -972,11 +985,16 @@ export interface RunningSessionSnapshot {
   waitingForUser: boolean
   /** True when the session was waiting on background commands, timers, monitors, or subagents. */
   waitingBackground?: boolean
+  /** Session origin when recorded (`user`, `task`, `routine`, `bot_main`, `bot_work`, `subagent`). */
+  origin?: SessionRecord['origin']
+  /** Parent session id for child sessions or native subagents when present. */
+  parentId?: string
 }
 
 /**
- * Persisted live snapshot of actively running user sessions so a subsequent launch can identify
- * turns interrupted by a graceful quit/restart, update relaunch, or unexpected crash.
+ * Persisted live snapshot of all actively running sessions (including workflow steps, routines,
+ * Bot sessions, and child/subagent sessions) so a subsequent launch can reconcile turns
+ * interrupted by a graceful quit/restart, update relaunch, or unexpected crash.
  */
 export interface RunningSessionsFile {
   version: 1
@@ -1393,6 +1411,7 @@ function taskRefOf(value: unknown): { task?: SessionTaskRef } {
     value.stepIndex >= 1
       ? { stepIndex: value.stepIndex }
       : {}),
+    ...(isString(value.stepName) && value.stepName.trim() ? { stepName: value.stepName } : {}),
     ...(isString(value.stepPrefix) && value.stepPrefix.trim()
       ? { stepPrefix: value.stepPrefix }
       : {}),
@@ -1456,6 +1475,11 @@ function botRefOf(value: unknown): { bot?: BotSessionRef } {
   }
 }
 
+function earlierProviderOf(value: unknown): { provider?: SessionProviderView | null } {
+  if (value === null) return { provider: null }
+  return sessionProviderOf(value)
+}
+
 /** The earlier agents a session lists; one that does not read is dropped, not the session. */
 function earlierOf(value: unknown): { earlier?: EarlierAgent[] } {
   if (!Array.isArray(value)) return {}
@@ -1472,6 +1496,7 @@ function earlierOf(value: unknown): { earlier?: EarlierAgent[] } {
             ...(isString(item.configDir) && item.configDir !== ''
               ? { configDir: item.configDir }
               : {}),
+            ...earlierProviderOf(item.provider),
             endedAt: item.endedAt,
           },
         ]
@@ -1799,6 +1824,17 @@ function parseRemoteStarter(value: unknown): RemoteStarterRef | null {
   }
 }
 
+function isSessionOrigin(value: unknown): value is SessionRecord['origin'] {
+  return (
+    value === 'user' ||
+    value === 'subagent' ||
+    value === 'routine' ||
+    value === 'task' ||
+    value === 'bot_main' ||
+    value === 'bot_work'
+  )
+}
+
 export function parseSessionsFile(data: Record<string, unknown>): SessionsFile | string {
   if (!Array.isArray(data.sessions)) return 'sessions is not a list'
   const sessions: SessionRecord[] = []
@@ -1815,12 +1851,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       !isTime(item.updatedAt) ||
       !isNullable(isTime)(item.lastViewedAt) ||
       !nullableString(item.parentId) ||
-      (item.origin !== 'user' &&
-        item.origin !== 'subagent' &&
-        item.origin !== 'routine' &&
-        item.origin !== 'task' &&
-        item.origin !== 'bot_main' &&
-        item.origin !== 'bot_work') ||
+      !isSessionOrigin(item.origin) ||
       !nullableString(item.description) ||
       !nullableString(item.branch)
     ) {
@@ -1926,6 +1957,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         ? { memorySentAt: item.memorySentAt }
         : {}),
       ...(item.noRewind === true ? { noRewind: true as const } : {}),
+      ...(item.noForkRewind === true ? { noForkRewind: true as const } : {}),
       ...(item.branchLeafId === null || (isString(item.branchLeafId) && item.branchLeafId !== '')
         ? { branchLeafId: item.branchLeafId }
         : {}),
@@ -2357,17 +2389,26 @@ export function parseRunningSessionsFile(
     }
     const startedAt = isTime(item.startedAt) ? item.startedAt : updatedAt
     const waitingBackground = item.waitingBackground === true ? true : undefined
+    const origin = isSessionOrigin(item.origin) ? item.origin : undefined
+    const parentId =
+      isString(item.parentId) && item.parentId !== '' && item.parentId.length <= 256
+        ? item.parentId
+        : undefined
     const existing = byId.get(item.sessionId)
     if (existing) {
       if (item.waitingForUser) existing.waitingForUser = true
       if (waitingBackground) existing.waitingBackground = true
       if (startedAt > existing.startedAt) existing.startedAt = startedAt
+      if (origin && !existing.origin) existing.origin = origin
+      if (parentId && !existing.parentId) existing.parentId = parentId
     } else if (byId.size < RUNNING_SESSIONS_MAX) {
       byId.set(item.sessionId, {
         sessionId: item.sessionId,
         startedAt,
         waitingForUser: item.waitingForUser,
         ...(waitingBackground ? { waitingBackground: true } : {}),
+        ...(origin ? { origin } : {}),
+        ...(parentId ? { parentId } : {}),
       })
     }
   }

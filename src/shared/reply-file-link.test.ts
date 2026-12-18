@@ -3,13 +3,18 @@ import {
   buildNfcPathMap,
   classifyReplyProjectRef,
   isBareFileWithLine,
+  lookupReplyPathCheck,
   parseReplyFileRef,
   safeDecodePercent,
   shouldPreserveFileLinkLabel,
+  shouldVerifyReplyLink,
+  type ReplyPathCheck,
   type ReplyProjectIndex,
 } from './reply-file-link'
 
 const MAC_ROOT = '/Users/dev/project'
+const REMOTE_HOST_ID = '0123456789abcdef0123456789abcdef'
+const REMOTE_MAC_ROOT = `kettu-host:${REMOTE_HOST_ID}:/Users/dev/project`
 const WIN_ROOT = 'C:\\Users\\dev\\project'
 
 function makeIndex(partial: Partial<ReplyProjectIndex> = {}): ReplyProjectIndex {
@@ -250,6 +255,61 @@ describe('parseReplyFileRef', () => {
       explicitRelative: false,
       trailingSlash: false,
     })
+
+    // Remote macOS host-qualified roots must also fold /private aliases, case, NFC, and ~/.
+    expect(
+      parseReplyFileRef(
+        '/private/var/folders/ab/work/batch2_skc_review.html',
+        `kettu-host:${REMOTE_HOST_ID}:/var/folders/ab/work`,
+        true,
+        'darwin',
+      ),
+    ).toEqual({
+      path: 'batch2_skc_review.html',
+      line: null,
+      absolute: true,
+      explicitRelative: false,
+      trailingSlash: false,
+    })
+
+    expect(
+      parseReplyFileRef(
+        '/Users/Dev/Project/batch2_skc_review.html',
+        REMOTE_MAC_ROOT,
+        true,
+        'darwin',
+      ),
+    ).toEqual({
+      path: 'batch2_skc_review.html',
+      line: null,
+      absolute: true,
+      explicitRelative: false,
+      trailingSlash: false,
+    })
+
+    expect(
+      parseReplyFileRef(
+        `file:///Users/Dev/Project/batch2_skc_review.html`,
+        REMOTE_MAC_ROOT,
+        true,
+        'darwin',
+      ),
+    ).toEqual({
+      path: 'batch2_skc_review.html',
+      line: null,
+      absolute: true,
+      explicitRelative: false,
+      trailingSlash: false,
+    })
+
+    expect(
+      parseReplyFileRef(
+        `/Users/dev/${'Caf\u00e9'}/batch2_skc_review.html`,
+        `kettu-host:${REMOTE_HOST_ID}:/Users/dev/${'Cafe\u0301'}`,
+        true,
+        'darwin',
+      )?.path,
+    ).toBe('batch2_skc_review.html')
   })
 
   it('expands ~/ paths only when they resolve strictly inside projectPath', () => {
@@ -414,6 +474,202 @@ describe('classifyReplyProjectRef', () => {
 
     const lineOnFolder = parseReplyFileRef('reports:1', MAC_ROOT, true, 'darwin')
     expect(lineOnFolder).toBeNull()
+  })
+
+  it('falls back to case-insensitive index matching on macOS/Windows while preserving disk casing and keeping Linux case-sensitive (#5602)', () => {
+    const index = makeIndex({
+      known: new Set(['Reports/Batch2_SKC_Review.html', 'docs/ReadMe.md', 'docs/readme.md']),
+      knownFolders: new Set(['Reports', 'Output']),
+      ignored: ['Dist/Export.html'],
+      ignoredFolders: ['Output'],
+    })
+    const folderReads = {
+      Output: { status: 'read' as const, files: ['Output/QA-1.jpg'], folders: ['Output/SubDir'] },
+    }
+
+    const htmlRef = parseReplyFileRef('reports/batch2_skc_review.html', MAC_ROOT, true, 'darwin')!
+    expect(classifyReplyProjectRef(htmlRef, index, folderReads, true, true, 'darwin')).toEqual({
+      kind: 'file',
+      path: 'Reports/Batch2_SKC_Review.html',
+    })
+    expect(classifyReplyProjectRef(htmlRef, index, folderReads, true, true, 'win32')).toEqual({
+      kind: 'file',
+      path: 'Reports/Batch2_SKC_Review.html',
+    })
+    expect(classifyReplyProjectRef(htmlRef, index, folderReads, true, true, 'linux')).toBeNull()
+
+    // Exact casing always wins when both variants exist.
+    const exactRef = parseReplyFileRef('docs/readme.md', MAC_ROOT, true, 'darwin')!
+    expect(classifyReplyProjectRef(exactRef, index, folderReads, true, true, 'darwin')).toEqual({
+      kind: 'file',
+      path: 'docs/readme.md',
+    })
+
+    // Ignored files, ignored folders, and read folder entries also fold case on darwin/win32.
+    const ignoredRef = parseReplyFileRef('dist/export.html', MAC_ROOT, false, 'darwin')!
+    expect(classifyReplyProjectRef(ignoredRef, index, folderReads, false, true, 'darwin')).toEqual({
+      kind: 'file',
+      path: 'Dist/Export.html',
+    })
+
+    const readEntryRef = parseReplyFileRef('output/qa-1.jpg', MAC_ROOT, true, 'darwin')!
+    expect(classifyReplyProjectRef(readEntryRef, index, folderReads, true, true, 'darwin')).toEqual(
+      {
+        kind: 'file',
+        path: 'Output/QA-1.jpg',
+      },
+    )
+
+    const insideIgnoredRef = parseReplyFileRef('output/new_report.html', MAC_ROOT, true, 'darwin')!
+    expect(
+      classifyReplyProjectRef(insideIgnoredRef, index, folderReads, true, true, 'darwin'),
+    ).toEqual({
+      kind: 'file',
+      path: 'output/new_report.html',
+    })
+    expect(
+      classifyReplyProjectRef(insideIgnoredRef, index, folderReads, true, true, 'linux'),
+    ).toBeNull()
+  })
+
+  it('resolves unindexed ordinary relative links once verified on disk across Windows and POSIX while rejecting missing targets, bare domains, and out-of-root paths (#6769)', () => {
+    const staleIndex = makeIndex({ known: new Set(['README.md']) })
+    const checks: Record<string, ReplyPathCheck> = {
+      'docs/报告.md': { status: 'exists', kind: 'file', path: 'docs/报告.md' },
+      'docs/报告.docx': { status: 'exists', kind: 'file', path: 'docs/报告.docx' },
+      'docs/报告.pdf': { status: 'exists', kind: 'file', path: 'docs/报告.pdf' },
+      'docs/不存在.md': { status: 'missing' },
+      exports: { status: 'exists', kind: 'folder', path: 'exports' },
+    }
+
+    // Windows & POSIX ordinary relative paths (including backslash and root-relative forms) stay
+    // null before verification and resolve identically to `./` and `file:///` once verified.
+    for (const [root, platform] of [
+      [WIN_ROOT, 'win32'],
+      [MAC_ROOT, 'darwin'],
+      ['/srv/project', 'linux'],
+    ] as const) {
+      for (const href of ['docs/报告.md', 'docs/报告.docx', 'docs/报告.pdf']) {
+        const plainRef = parseReplyFileRef(href, root, true, platform)!
+        expect(shouldVerifyReplyLink(plainRef)).toBe(true)
+        // Before verification, unindexed ordinary relative links must not be guessed.
+        expect(
+          classifyReplyProjectRef(plainRef, undefined, undefined, true, true, platform),
+        ).toBeNull()
+        expect(
+          classifyReplyProjectRef(plainRef, staleIndex, undefined, true, true, platform),
+        ).toBeNull()
+        // Once verified on disk, they resolve identically with or without a loaded index, and even
+        // on secondary multi-root folders (`allowUnindexed = false`).
+        expect(
+          classifyReplyProjectRef(plainRef, undefined, undefined, true, true, platform, checks),
+        ).toEqual({ kind: 'file', path: href })
+        expect(
+          classifyReplyProjectRef(plainRef, staleIndex, undefined, true, false, platform, checks),
+        ).toEqual({ kind: 'file', path: href })
+      }
+
+      const missingRef = parseReplyFileRef('docs/不存在.md', root, true, platform)!
+      expect(shouldVerifyReplyLink(missingRef)).toBe(true)
+      expect(
+        classifyReplyProjectRef(missingRef, undefined, undefined, true, true, platform, checks),
+      ).toBeNull()
+      // A confirmed missing disk check also suppresses false positives on truncated indexes or `./`.
+      expect(
+        classifyReplyProjectRef(
+          missingRef,
+          makeIndex({ truncated: true }),
+          undefined,
+          true,
+          true,
+          platform,
+          checks,
+        ),
+      ).toBeNull()
+      const explicitMissing = parseReplyFileRef('./docs/不存在.md', root, true, platform)!
+      expect(
+        classifyReplyProjectRef(
+          explicitMissing,
+          staleIndex,
+          undefined,
+          true,
+          true,
+          platform,
+          checks,
+        ),
+      ).toBeNull()
+    }
+
+    // Windows backslash relative path and line-targeted reference resolve cleanly once verified.
+    const winBackslash = parseReplyFileRef('docs\\报告.md#L12-L20', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(winBackslash, undefined, undefined, true, true, 'win32', checks),
+    ).toEqual({ kind: 'file', path: 'docs/报告.md' })
+
+    // Verified folders resolve as folders for links, stay null for line targets and inline code,
+    // and trailing-slash links on verified files stay rejected.
+    const folderRef = parseReplyFileRef('exports', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(folderRef, undefined, undefined, true, true, 'win32', checks),
+    ).toEqual({ kind: 'folder', path: 'exports' })
+    const folderSlashRef = parseReplyFileRef('exports/', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(folderSlashRef, undefined, undefined, true, true, 'win32', checks),
+    ).toEqual({ kind: 'folder', path: 'exports' })
+    const folderLineRef = parseReplyFileRef('exports#L1', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(folderLineRef, undefined, undefined, true, true, 'win32', checks),
+    ).toBeNull()
+    const folderInlineRef = parseReplyFileRef('exports', WIN_ROOT, false, 'win32')!
+    expect(
+      classifyReplyProjectRef(folderInlineRef, undefined, undefined, false, true, 'win32', checks),
+    ).toBeNull()
+    const fileWithTrailingSlash = parseReplyFileRef('docs/报告.md/', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(
+        fileWithTrailingSlash,
+        undefined,
+        undefined,
+        true,
+        true,
+        'win32',
+        checks,
+      ),
+    ).toBeNull()
+
+    // Case-insensitive pathCheck lookup applies on Windows/macOS and stays strict on Linux.
+    const upperRef = parseReplyFileRef('DOCS/报告.MD', WIN_ROOT, true, 'win32')!
+    expect(lookupReplyPathCheck(checks, upperRef.path, 'win32')).toEqual(checks['docs/报告.md'])
+    expect(lookupReplyPathCheck(checks, upperRef.path, 'darwin')).toEqual(checks['docs/报告.md'])
+    expect(lookupReplyPathCheck(checks, upperRef.path, 'linux')).toBeUndefined()
+    expect(
+      classifyReplyProjectRef(upperRef, undefined, undefined, true, true, 'win32', checks),
+    ).toEqual({ kind: 'file', path: 'docs/报告.md' })
+    expect(
+      classifyReplyProjectRef(upperRef, undefined, undefined, true, true, 'linux', checks),
+    ).toBeNull()
+
+    // Bare web domains are never eligible for on-demand probing and never resolve unindexed.
+    for (const domain of ['example.com', 'docs.example.com/guide', 'kettu.ai/docs']) {
+      const domainRef = parseReplyFileRef(domain, WIN_ROOT, true, 'win32')!
+      expect(shouldVerifyReplyLink(domainRef)).toBe(false)
+      expect(
+        classifyReplyProjectRef(domainRef, undefined, undefined, true, true, 'win32', checks),
+      ).toBeNull()
+    }
+
+    // Out-of-project paths and unsupported URI schemes stay rejected at parse time.
+    for (const blocked of [
+      '../docs/报告.md',
+      'docs/../../secret.md',
+      'D:\\other\\报告.md',
+      'file:///D:/other/报告.md',
+      'file://evil.example/share/报告.md',
+      'vscode://file/C:/Users/dev/project/docs/报告.md',
+      'javascript:alert(1)',
+    ]) {
+      expect(parseReplyFileRef(blocked, WIN_ROOT, true, 'win32')).toBeNull()
+    }
   })
 })
 

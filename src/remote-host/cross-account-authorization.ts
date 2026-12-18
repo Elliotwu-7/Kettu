@@ -353,6 +353,11 @@ export class CrossAccountAuthorization {
     return this.revokedKeys.has(publicKeyFingerprint.toLowerCase())
   }
 
+  isGrantRevoked(grantId: string): boolean {
+    const grant = this.grants.get(grantId)
+    return grant !== undefined && grant.revokedAt !== null
+  }
+
   revoke(grantId: string): boolean {
     const grant = this.grants.get(grantId)
     if (!grant || grant.revokedAt !== null) return false

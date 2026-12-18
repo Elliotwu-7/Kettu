@@ -73,7 +73,12 @@ import type {
 import type { PairingState } from './remote/pairing'
 import type { RedeemShortPairingResult, ShortPairingCode } from './remote/short-pairing'
 import type { DirectAddress } from './remote/protocol'
-import type { CrossAccountPermissionName, RemoteStatus } from './remote/status'
+import type {
+  CrossAccountPermissionName,
+  CrossAccountRequesterView,
+  CrossAccountRequestView,
+  RemoteStatus,
+} from './remote/status'
 import type { DiscoveredLoopbackPort, UserForwardsStatus } from './remote/user-forwards'
 import type { HostInboxStatus } from './remote/inbox'
 import type {
@@ -727,13 +732,25 @@ export interface IpcInvokeContract {
     args: [requestId: number, add: boolean, name: string]
     result: 'gone' | null
   }
+  'remote:cross-account-request': {
+    args: [
+      requester: CrossAccountRequesterView,
+      permissions: CrossAccountPermissionName[],
+      targetDeviceId?: string,
+    ]
+    result: CrossAccountRequestView | null
+  }
+  'remote:cross-account-cancel': {
+    args: [authorizationRequestId: string, requesterAccountId: string]
+    result: boolean
+  }
   'remote:cross-account-approve': {
     args: [
       authorizationRequestId: string,
       verificationCode: string,
       permissions?: CrossAccountPermissionName[],
     ]
-    result: boolean
+    result: { ok: boolean; grantId?: string; token?: string }
   }
   'remote:cross-account-reject': {
     args: [authorizationRequestId: string]
@@ -1463,11 +1480,20 @@ export interface KettuApi {
      * answered elsewhere first, or ended.
      */
     answerDiscovery(requestId: number, add: boolean, name: string): Promise<'gone' | null>
+    requestCrossAccount?(
+      requester: CrossAccountRequesterView,
+      permissions: CrossAccountPermissionName[],
+      targetDeviceId?: string,
+    ): Promise<CrossAccountRequestView | null>
+    cancelCrossAccount?(
+      authorizationRequestId: string,
+      requesterAccountId: string,
+    ): Promise<boolean>
     approveCrossAccount?(
       authorizationRequestId: string,
       verificationCode: string,
       permissions?: CrossAccountPermissionName[],
-    ): Promise<boolean>
+    ): Promise<{ ok: boolean; grantId?: string; token?: string }>
     rejectCrossAccount?(authorizationRequestId: string): Promise<boolean>
     revokeCrossAccount?(grantId: string): Promise<boolean>
     onDiscovery(listener: (event: DiscoveryRequestEvent) => void): () => void

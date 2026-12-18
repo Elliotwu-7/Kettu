@@ -164,7 +164,9 @@ import {
 import type { PairingCode, PairingCodes } from './pairing'
 import {
   publicKeyFingerprint,
+  type CreateCrossAccountRequestInput,
   type CrossAccountAuthorization,
+  type CrossAccountAuthorizationRequest,
   type CrossAccountPermission,
 } from './cross-account-authorization'
 import { SessionTitles } from './titles'
@@ -383,28 +385,93 @@ export class RemoteServer {
     return this.options.account?.() ?? null
   }
 
-  /** Revokes an owner grant and closes every control/data connection using it immediately. */
-  revokeCrossAccount(grantId: string): boolean {
+  /** Current clock reading used by device expiry and sweep checks. */
+  nowTime(): number {
+    return this.now()
+  }
+
+  /** Creates a pending cross-account authorization request for the host owner to review. */
+  requestCrossAccount(
+    input: Omit<CreateCrossAccountRequestInput, 'ownerAccountId' | 'targetDeviceId'> & {
+      targetDeviceId?: string
+    },
+  ): CrossAccountAuthorizationRequest | null {
+    const authorization = this.options.crossAccount
+    const ownerAccountId = this.account
+    if (!authorization || !ownerAccountId) return null
+    const targetDeviceId = input.targetDeviceId ?? this.options.relayId?.() ?? 'local-host'
+    const request = authorization.createRequest({
+      requester: input.requester,
+      ownerAccountId,
+      targetDeviceId,
+      permissions: input.permissions,
+    })
+    if (request) this.options.changed()
+    return request
+  }
+
+  /** Cancels a pending cross-account authorization request on behalf of the requester. */
+  cancelCrossAccount(requestId: string, requesterAccountId: string): boolean {
+    const authorization = this.options.crossAccount
+    if (!authorization) return false
+    const cancelled = authorization.cancel(requestId, requesterAccountId)
+    if (cancelled) this.options.changed()
+    return cancelled
+  }
+
+  /**
+   * Revokes an owner grant following F1-T11 order: remove authorization from device storage first,
+   * then immediately close every control session and data lane using it.
+   */
+  async revokeCrossAccount(grantId: string): Promise<boolean> {
     const authorization = this.options.crossAccount
     if (!authorization) return false
     const summary = authorization.grantById(grantId)
     if (!authorization.revoke(grantId)) return false
+    const targetFp = summary?.requester.publicKeyFingerprint ?? null
+    const paired =
+      targetFp !== null
+        ? this.options.devices
+            .list()
+            .find(
+              (device) =>
+                device.crossAccount?.grantId === grantId ||
+                publicKeyFingerprint(device.publicKey) === targetFp,
+            )
+        : null
+    if (paired) {
+      // Remove from device storage BEFORE closing control/data connections (F1-T11).
+      const removed = await this.options.devices.remove(paired.id)
+      if (removed) {
+        this.focusedByDevice.delete(paired.id)
+        this.options.notifications?.()?.forget(paired.id)
+        this.options.activity.record(paired.id, { kind: 'removed', by: 'owner' })
+      }
+    }
+    const closing: Promise<void>[] = []
     for (const connection of this.crossAccountConnections.values()) {
-      if (connection.crossAccountGrantId === grantId) void connection.close('removed')
+      if (
+        connection.crossAccountGrantId === grantId ||
+        (paired && connection.device?.id === paired.id)
+      ) {
+        closing.push(connection.close('removed'))
+      }
     }
     for (const session of this.sessions) {
-      if (session.crossAccountGrantId === grantId) void session.close('removed')
-    }
-    if (summary) {
-      const targetFp = summary.requester.publicKeyFingerprint
-      for (const lane of this.dataLanes) {
-        if (publicKeyFingerprint(lane.device.publicKey) === targetFp) void lane.close('removed')
+      if (session.crossAccountGrantId === grantId || (paired && session.device.id === paired.id)) {
+        closing.push(session.close('removed'))
       }
-      const paired = this.options.devices
-        .list()
-        .find((device) => publicKeyFingerprint(device.publicKey) === targetFp)
-      if (paired) void this.removeDevice(paired.id, 'owner')
     }
+    for (const lane of this.dataLanes) {
+      if (
+        lane.device.crossAccount?.grantId === grantId ||
+        (paired && lane.device.id === paired.id) ||
+        (targetFp !== null && publicKeyFingerprint(lane.device.publicKey) === targetFp)
+      ) {
+        closing.push(lane.close('removed'))
+      }
+    }
+    await Promise.all(closing)
     this.options.changed()
     return true
   }
@@ -429,25 +496,34 @@ export class RemoteServer {
   accountChanged(): void {
     const account = this.account
     const authorization = this.options.crossAccount
-    if (authorization) {
-      const revoked = new Set(authorization.revokeForAccountChange(account))
-      if (revoked.size > 0) {
-        for (const connection of this.crossAccountConnections.values()) {
-          if (connection.crossAccountGrantId && revoked.has(connection.crossAccountGrantId)) {
-            void connection.close('other_account')
-          }
-        }
-        for (const session of this.sessions) {
-          if (session.crossAccountGrantId && revoked.has(session.crossAccountGrantId)) {
-            void session.close('other_account')
-          }
-        }
-        for (const lane of this.dataLanes) {
-          const fp = publicKeyFingerprint(lane.device.publicKey)
-          if (authorization.isKeyRevoked(fp)) void lane.close('other_account')
-        }
-        this.options.changed()
+    const crossAccountDevices = this.options.devices
+      .list()
+      .filter((device) => device.crossAccount && device.crossAccount.ownerAccountId !== account)
+    const revoked = new Set(authorization?.revokeForAccountChange(account) ?? [])
+    if (revoked.size > 0 || crossAccountDevices.length > 0) {
+      // Remove external cross-account devices from storage so logout/switch/relogin requires fresh approval (F1-T13).
+      for (const device of crossAccountDevices) {
+        void this.removeDevice(device.id, 'owner')
       }
+      for (const connection of this.crossAccountConnections.values()) {
+        if (connection.crossAccountGrantId && revoked.has(connection.crossAccountGrantId)) {
+          void connection.close('other_account')
+        }
+      }
+      for (const session of this.sessions) {
+        if (session.crossAccountGrantId && revoked.has(session.crossAccountGrantId)) {
+          void session.close('other_account')
+        }
+      }
+      for (const lane of this.dataLanes) {
+        if (
+          (lane.device.crossAccount && lane.device.crossAccount.ownerAccountId !== account) ||
+          (authorization && authorization.isKeyRevoked(publicKeyFingerprint(lane.device.publicKey)))
+        ) {
+          void lane.close('other_account')
+        }
+      }
+      this.options.changed()
     }
     if (account === null) return
     const away = (id: string | undefined): boolean => {
@@ -700,8 +776,18 @@ export class RemoteServer {
         }
       }
     }
-    const open = new Set([...this.sessions].map((session) => session.device.id))
     const now = this.now()
+    for (const session of this.sessions) {
+      if (session.device.crossAccount && session.device.crossAccount.expiresAt <= now) {
+        void session.close('other_account')
+      }
+    }
+    for (const lane of this.dataLanes) {
+      if (lane.device.crossAccount && lane.device.crossAccount.expiresAt <= now) {
+        void lane.close('other_account')
+      }
+    }
+    const open = new Set([...this.sessions].map((session) => session.device.id))
     for (const device of this.options.devices.list()) {
       if (!open.has(device.id) && removalAt(device) <= now) {
         await this.removeDevice(device.id, 'unseen')
@@ -1217,52 +1303,97 @@ class DeviceConnection {
     const known = this.device ?? this.removed
     const account = hello.account ?? null
     const hostAccount = this.server.account
-    if (account !== null && hostAccount !== null && account !== hostAccount) {
+    const storedCrossAccount = this.device?.crossAccount ?? null
+    const isCrossAccountAttempt =
+      storedCrossAccount !== null ||
+      (account !== null && hostAccount !== null && account !== hostAccount)
+    if (isCrossAccountAttempt) {
       const authorization = this.server.options.crossAccount
       const grant = hello.authorization
       const verifiedFp = this.remotePublicKey
         ? publicKeyFingerprint(Buffer.from(this.remotePublicKey).toString('base64'))
         : null
-      const grantMatchesKey =
-        grant !== undefined && verifiedFp !== null && grant.publicKeyFingerprint === verifiedFp
-      const connected =
-        authorization && grant && grantMatchesKey
-          ? authorization.connect({
-              token: grant.token,
-              accountId: account,
-              clientId: grant.clientId,
-              publicKeyFingerprint: verifiedFp,
-            })
-          : null
-      if (!connected?.ok) {
-        // A failed authorization attempt never tells the requester whether this host exists.
-        if (this.device) this.server.options.devices.noteAccount(this.device.id, account)
-        this.server.options.log(
-          'info',
-          `Turned away ${this.device ? `device ${this.device.id}` : 'a device'} of another account`,
-        )
-        const closeReason = connected?.code === 'revoked' ? 'removed' : 'other_account'
-        return void this.close(closeReason)
-      }
-      this.crossAccountGrantId = connected.connection.grantId
-      this.crossAccountConnectionId = connected.connection.id
-      this.crossAccountPermissions = new Set(connected.connection.permissions)
-      this.server.registerCrossAccountConnection(connected.connection.id, this)
-      if (!this.device && !joining && this.remotePublicKey) {
-        const added = await this.server.addDevice(
-          {
-            publicKey: Buffer.from(this.remotePublicKey).toString('base64'),
-            name: normalizeDeviceName(hello.device?.name) ?? grant!.clientId,
-            model: hello.device?.model ?? '',
-            kind: hello.client.kind,
-            platform: hello.client.platform,
-            account,
-          },
-          'code',
-        )
-        if (!added || this.state !== 'hello') return void this.close('invalid')
-        this.device = added
-        this.removed = null
+      if (storedCrossAccount !== null && !grant) {
+        // Already-authorized cross-account device reconnecting, resuming, or opening a Data Lane:
+        // enforce stored owner binding, exact requester account, revocation, and expiry; never allow
+        // omitting or forging hello.account to escalate to owner privileges.
+        const revoked =
+          verifiedFp === null ||
+          authorization?.isKeyRevoked(verifiedFp) === true ||
+          authorization?.isGrantRevoked(storedCrossAccount.grantId) === true
+        if (revoked) return void this.close('removed')
+        const expired = this.server.nowTime() >= storedCrossAccount.expiresAt
+        const accountValid =
+          hostAccount !== null &&
+          storedCrossAccount.ownerAccountId === hostAccount &&
+          account !== null &&
+          account === this.device!.account
+        if (expired || !accountValid) return void this.close('other_account')
+        this.crossAccountGrantId = storedCrossAccount.grantId
+        this.crossAccountPermissions = new Set(storedCrossAccount.permissions)
+      } else {
+        const grantMatchesKey =
+          grant !== undefined && verifiedFp !== null && grant.publicKeyFingerprint === verifiedFp
+        const connected =
+          authorization &&
+          grant &&
+          grantMatchesKey &&
+          account !== null &&
+          hostAccount !== null &&
+          account !== hostAccount
+            ? authorization.connect({
+                token: grant.token,
+                accountId: account,
+                clientId: grant.clientId,
+                publicKeyFingerprint: verifiedFp,
+              })
+            : null
+        if (!connected?.ok) {
+          // A failed authorization attempt never tells the requester whether this host exists.
+          if (this.device && !this.device.crossAccount) {
+            this.server.options.devices.noteAccount(this.device.id, account)
+          }
+          this.server.options.log(
+            'info',
+            `Turned away ${this.device ? `device ${this.device.id}` : 'a device'} of another account`,
+          )
+          const closeReason =
+            connected?.code === 'revoked' ||
+            this.removed !== null ||
+            (verifiedFp !== null && authorization?.isKeyRevoked(verifiedFp) === true)
+              ? 'removed'
+              : 'other_account'
+          return void this.close(closeReason)
+        }
+        this.crossAccountGrantId = connected.connection.grantId
+        this.crossAccountConnectionId = connected.connection.id
+        this.crossAccountPermissions = new Set(connected.connection.permissions)
+        this.server.registerCrossAccountConnection(connected.connection.id, this)
+        const grantSummary = authorization?.grantById(connected.connection.grantId)
+        if (!joining && this.remotePublicKey && grantSummary) {
+          const added = await this.server.addDevice(
+            {
+              publicKey: Buffer.from(this.remotePublicKey).toString('base64'),
+              name: normalizeDeviceName(hello.device?.name) ?? grant!.clientId,
+              model: hello.device?.model ?? '',
+              kind: hello.client.kind,
+              platform: hello.client.platform,
+              account: account!,
+              crossAccount: {
+                ownerAccountId: hostAccount!,
+                grantId: grantSummary.id,
+                clientId: grantSummary.requester.clientId,
+                permissions: [...grantSummary.permissions],
+                issuedAt: grantSummary.issuedAt,
+                expiresAt: grantSummary.expiresAt,
+              },
+            },
+            'code',
+          )
+          if (!added || this.state !== 'hello') return void this.close('invalid')
+          this.device = added
+          this.removed = null
+        }
       }
     }
     const device = this.discovery
@@ -1285,12 +1416,15 @@ class DeviceConnection {
       }
     }
     if (hello.role === 'data') {
+      if (this.crossAccountPermissions && this.crossAccountPermissions.size === 0) {
+        return void this.close('other_account')
+      }
       const welcome: Welcome = {
         type: 'welcome',
         protocol: version,
         host: this.server.options.host,
         features: [DATA_LANE_FEATURE],
-        role: 'owner',
+        role: this.crossAccountPermissions ? 'guest' : 'owner',
         device: { id: this.device.id, name: this.device.name },
         terminal: false,
         addresses: [],
@@ -1623,6 +1757,7 @@ class DeviceSession {
     this.crossAccountPermissions = crossAccountPermissions
     this.crossAccountGrantId = crossAccountGrantId
     this.crossAccountConnectionId = crossAccountConnectionId
+    this.role = crossAccountPermissions ? 'guest' : 'owner'
     this.resumable = version >= RESUME_VERSION
     this.standbys = version >= KEEPALIVE_VERSION
     this.outbox = new Outbox({
@@ -2248,7 +2383,10 @@ class DeviceSession {
       return
     }
     const requiredPermission = this.permissionForMethod(typeof method === 'string' ? method : null)
-    if (requiredPermission && !this.crossAccountPermissions?.has(requiredPermission)) {
+    if (
+      requiredPermission === 'forbidden' ||
+      (requiredPermission && !this.crossAccountPermissions?.has(requiredPermission))
+    ) {
       if (typeof id === 'number') {
         this.send({
           type: 'error',
@@ -2304,9 +2442,11 @@ class DeviceSession {
     void this.withUploads(value, id, named)
   }
 
-  private permissionForMethod(method: string | null): CrossAccountPermission | null {
+  private permissionForMethod(method: string | null): CrossAccountPermission | 'forbidden' | null {
     if (!this.crossAccountPermissions || method === null) return null
     const raw: unknown = method
+    // Host-admin and owner-only RPCs are strictly forbidden to cross-account guest sessions.
+    if (isHostAdminMethod(method)) return 'forbidden'
     if (method.startsWith('terminal.') || isTerminalMethod(raw)) return 'terminal'
     if (method.startsWith('devices.') || isDeviceMethod(raw)) return 'deviceControl'
     if (
@@ -2317,7 +2457,8 @@ class DeviceSession {
       return 'remoteDesktop'
     }
     if (method.startsWith('browser.')) return 'browser'
-    return 'sessions'
+    if (method.startsWith('sessions.')) return 'sessions'
+    return 'forbidden'
   }
 
   /**

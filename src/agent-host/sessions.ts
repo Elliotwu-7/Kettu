@@ -17,6 +17,7 @@ import type { DeviceAccessAnswer, DeviceAccessDecision } from '@shared/device-ag
 import {
   AccountFallbackCoordinator,
   classifyAccountFallbackFailure,
+  extractFallbackErrorMeta,
   sanitizeFallbackErrorMessage,
   type AccountFallbackFailureCategory,
 } from './account-fallback'
@@ -1384,6 +1385,7 @@ export interface SessionManagerDeps {
   /** Automatic Google Antigravity quota-exhaustion failover hook. */
   antigravityFailover?: {
     enabled(): boolean
+    order?(): readonly AgentId[]
     markExhausted(agentId: AgentId): void
     clearExhausted(agentId: AgentId): void
     pickNext(
@@ -1392,6 +1394,10 @@ export interface SessionManagerDeps {
       model: string | null,
     ): Promise<AgentId | null>
   }
+  /** Optional candidate concurrency availability check for account fallback selection. */
+  hasConcurrencySlot?: (agentId: AgentId) => boolean
+  /** Optional backoff delay in milliseconds for the single cancellable concurrency retry (F2-T06). */
+  concurrencyRetryDelayMs?: number
   /** What to watch for changes to the agent's options in a folder; without it nothing is. */
   settingsTargets?: (agentId: AgentId, folder: string) => WatchTarget[]
   /** The host's settings, read as a turn starts for whether a title is to be written. */
@@ -30586,6 +30592,7 @@ export class SessionManager {
     let agyRetryNoticeId: string | null = null
     let agyContinueWire: Parameters<AgentConnection['prompt']>[1] | null = null
     let prePromptEvicted = false
+    let concurrencyRetried = false
     let agyPoisonRetries = 0
     let promptPrepared = false
     let attachmentsCommitted = false
@@ -31102,6 +31109,36 @@ export class SessionManager {
           agyContinueWire = agentAddedNothing(live.thread, turn.entryId)
             ? null
             : [{ type: 'text', text: ANTIGRAVITY_TRANSIENT_404_CONTINUE_PROMPT }]
+          attempt++
+          continue
+        }
+        const concurrencyMeta = extractFallbackErrorMeta(error)
+        const concurrencyCategory = classifyAccountFallbackFailure({
+          ...concurrencyMeta,
+          message: agentError(error).message,
+        })
+        if (
+          concurrencyCategory === 'concurrency_limit' &&
+          !concurrencyRetried &&
+          !turn.byAgent &&
+          !turn.ended &&
+          !turn.cancelRequested &&
+          !this.stopped &&
+          !live.closing &&
+          live.connection === connection
+        ) {
+          concurrencyRetried = true
+          const delayMs = this.deps.concurrencyRetryDelayMs ?? 1500
+          const waited = await this.waitRetryBackoff(turn, delayMs)
+          if (turn.ended) return
+          if (!waited || turn.cancelRequested) {
+            this.endTurn(live, turn, 'cancelled', null)
+            return
+          }
+          if (this.stopped || live.closing || live.connection !== connection) {
+            this.failTurn(live, turn, error, agyRetryNoticeId)
+            return
+          }
           attempt++
           continue
         }
@@ -32168,6 +32205,10 @@ export class SessionManager {
       ? (agentId: AgentId, model: string) =>
           taskHooks.allowsAutoFallback!(record.id, agentId, model)
       : null
+    const preferredOrder = this.deps.antigravityFailover?.order?.() ?? []
+    const preferenceRankById = new Map<AgentId, number>()
+    preferredOrder.forEach((id, index) => preferenceRankById.set(id, index))
+    const hasExplicitOrder = preferredOrder.length > 0
     const candidates = this.deps.agents.statuses().map((status) => {
       const opts = this.deps.options?.get(status.id)
       const filteredConfig =
@@ -32190,6 +32231,12 @@ export class SessionManager {
               return option
             })
           : opts?.config
+      const hasConcurrencySlot = this.deps.hasConcurrencySlot
+        ? this.deps.hasConcurrencySlot(status.id)
+        : status.state === 'ready' || status.state === 'available'
+      const preferenceRank = hasExplicitOrder
+        ? (preferenceRankById.get(status.id) ?? preferredOrder.length)
+        : undefined
       return {
         id: status.id,
         name: status.name,
@@ -32201,6 +32248,8 @@ export class SessionManager {
         signIn: status.signIn,
         credentialExpired: status.credentialExpired,
         startable: status.cli?.installed?.problem?.kind !== 'too-old',
+        hasConcurrencySlot,
+        ...(preferenceRank !== undefined ? { preferenceRank } : {}),
         config: filteredConfig,
         levels: opts?.levels,
         limits: status.limits,
@@ -32335,13 +32384,6 @@ export class SessionManager {
         throw new Error('auto-switch preconditions no longer met')
       }
       activeHandoff = this.beginHandoff(live)
-      this.emitLimitAutoSwitchNotice(
-        live,
-        fromName,
-        backup,
-        ctx.limit,
-        ctx.fallbackCategory ?? 'quota_exhausted',
-      )
       if (live.record.rewound) {
         await this.applyRewind(live)
         if (this.fallbackCoordinator.isCancelled(sessionId)) {
@@ -32360,6 +32402,14 @@ export class SessionManager {
       if (!this.isHandoffOwned(live, activeHandoff.token, activeHandoff.generation)) {
         throw new Error('auto-switch preconditions no longer met')
       }
+      // Emit the handoff notice only AFTER handOver succeeds and pre-commit cancellation cannot abort it.
+      this.emitLimitAutoSwitchNotice(
+        live,
+        fromName,
+        backup,
+        ctx.limit,
+        ctx.fallbackCategory ?? 'quota_exhausted',
+      )
       this.applyBotChatLevelToTakeover(live)
       live.failure = null
       handedOver = true
@@ -32496,12 +32546,20 @@ export class SessionManager {
     chain.add(backup.agentId)
     this.limitRelayChain.set(sessionId, chain)
     let handedOver = false
+    let cancelledBeforeCommit = false
     let handoffLive: Live | null = null
     let activeHandoff: { token: symbol; generation: number } | null = null
     try {
-      if (this.fallbackCoordinator.isCancelled(sessionId)) return
+      if (this.fallbackCoordinator.isCancelled(sessionId)) {
+        cancelledBeforeCommit = true
+        return
+      }
       const live = this.live.get(sessionId) ?? (await this.revive(sessionId))
-      if (this.fallbackCoordinator.isCancelled(sessionId)) return
+      handoffLive = live
+      if (this.fallbackCoordinator.isCancelled(sessionId)) {
+        cancelledBeforeCommit = true
+        return
+      }
       const eligibleReason =
         live.record.lastTurn?.reason === 'limit' ||
         fallbackCategory === 'quota_exhausted' ||
@@ -32543,19 +32601,26 @@ export class SessionManager {
 
       handoffLive = live
       activeHandoff = this.beginHandoff(live)
-      this.emitLimitAutoSwitchNotice(live, fromName, backup, limit, fallbackCategory)
       if (live.record.rewound) {
         await this.applyRewind(live)
-        if (this.fallbackCoordinator.isCancelled(sessionId)) return
+        if (this.fallbackCoordinator.isCancelled(sessionId)) {
+          cancelledBeforeCommit = true
+          return
+        }
         if (!this.isHandoffOwned(live, activeHandoff.token, activeHandoff.generation)) {
           throw new Error('delayed auto-switch preconditions no longer met')
         }
       }
       await this.handOver(live, backup.agentId, backup.options, false, null, activeHandoff)
-      if (this.fallbackCoordinator.isCancelled(sessionId)) return
+      if (this.fallbackCoordinator.isCancelled(sessionId)) {
+        cancelledBeforeCommit = true
+        return
+      }
       if (!this.isHandoffOwned(live, activeHandoff.token, activeHandoff.generation)) {
         throw new Error('delayed auto-switch preconditions no longer met')
       }
+      // Emit the handoff notice only AFTER handOver succeeds.
+      this.emitLimitAutoSwitchNotice(live, fromName, backup, limit, fallbackCategory)
       this.applyBotChatLevelToTakeover(live)
       live.failure = null
       handedOver = true
@@ -32593,22 +32658,63 @@ export class SessionManager {
         )
       }
     } catch (error) {
+      const sanitizedError = sanitizeFallbackErrorMessage((error as Error).message)
       this.deps.diagnostics.log(
         'warn',
-        `Delayed auto-switch backup handoff for session ${sessionId} (${fromAgentId} -> ${backup.agentId}) fell back: ${(error as Error).message}`,
+        `Delayed auto-switch backup handoff for session ${sessionId} (${fromAgentId} -> ${backup.agentId}) fell back: ${sanitizedError}`,
       )
-      if (!handedOver) {
+      if (this.fallbackCoordinator.isCancelled(sessionId)) {
+        cancelledBeforeCommit = true
+      } else if (!handedOver) {
         const live = this.live.get(sessionId)
         const record = live?.record ?? this.records.get(sessionId)
+        if (live && !live.closing && !live.turn) {
+          const originalReason = sanitizeFallbackErrorMessage(
+            record?.lastTurn?.error ??
+              (fallbackCategory === 'account_closed' ? 'account closed' : 'quota exhausted'),
+          )
+          this.emit(live, [
+            {
+              op: 'entry.add',
+              entry: {
+                kind: 'notice',
+                id: this.nextId(live),
+                severity: 'error',
+                title: t('notice.accountFallbackFailed.title', { to: backup.name }),
+                description: t('notice.accountFallbackFailed.description', {
+                  from: fromName,
+                  to: backup.name,
+                  reason: originalReason,
+                  error: sanitizedError,
+                }),
+                cause: 'turn_failed',
+                after: agentEntryBefore(live.thread),
+              },
+            },
+          ])
+        }
         if (record && record.lastTurn?.reason === 'limit') {
           this.planContinue(record)
           if (live) this.persist(live)
           else this.saveIndex(sessionId)
           this.touch(sessionId)
           this.tellStepLimit(record)
+        } else if (live) {
+          this.persist(live)
+          this.touch(sessionId)
         }
       }
     } finally {
+      if (
+        cancelledBeforeCommit &&
+        !handedOver &&
+        handoffLive &&
+        this.isLiveCurrent(sessionId, handoffLive)
+      ) {
+        handoffLive.record.lastTurn = { reason: 'cancelled', endedAt: this.now() }
+        this.persist(handoffLive)
+        this.touch(sessionId)
+      }
       if (handoffLive && activeHandoff && handoffLive.handoff === activeHandoff.token) {
         handoffLive.handoff = null
       }
@@ -33777,10 +33883,14 @@ export class SessionManager {
             ? `${cutNotice.title}: ${cutNotice.description}`
             : cutNotice.title
           : mapped.message
+    const errorMeta = extractFallbackErrorMeta(error)
     const fallbackCategory = classifyAccountFallbackFailure({
+      ...errorMeta,
       message: `${rawError ?? ''} ${failureText}`,
       ...(isOutOfCredit(mapped) ? { quotaExhausted: true } : {}),
     })
+    const nonLimitText =
+      isNonLimitTurnError(failureText) || (rawError !== undefined && isNonLimitTurnError(rawError))
     const allowLimit =
       !conversionFailure &&
       !authRequired &&
@@ -33788,24 +33898,23 @@ export class SessionManager {
       !(error instanceof BotReportStallError) &&
       fallbackCategory !== 'content_restriction' &&
       fallbackCategory !== 'concurrency_limit' &&
-      !isNonLimitTurnError(failureText) &&
-      !(rawError !== undefined && isNonLimitTurnError(rawError))
+      !nonLimitText
     const nextLastTurn = this.failedTurn(live, failureText, now, { allowLimit })
     const eligibleFallback =
-      nextLastTurn.reason === 'limit' ||
-      fallbackCategory === 'quota_exhausted' ||
-      fallbackCategory === 'account_closed'
+      !conversionFailure &&
+      !contextOverflow &&
+      !(error instanceof BotReportStallError) &&
+      (nextLastTurn.reason === 'limit' ||
+        (fallbackCategory === 'quota_exhausted' && !nonLimitText) ||
+        fallbackCategory === 'account_closed')
     const uncertainMidTurnTool =
       closed &&
       fallbackCategory === 'account_closed' &&
       !hadNoAgentOutput &&
       this.hasInFlightToolCall(live, turn.entryId)
-    const autoBackup =
+    const candidateBackup =
       eligibleFallback &&
-      !uncertainMidTurnTool &&
       !turn.cancelRequested &&
-      !contextOverflow &&
-      !(error instanceof BotReportStallError) &&
       (!authRequired || fallbackCategory === 'account_closed')
         ? this.selectAutoSwitchBackup(
             live.record,
@@ -33813,6 +33922,7 @@ export class SessionManager {
             live.thread.session.heldOutside === true,
           )
         : null
+    const autoBackup = uncertainMidTurnTool ? null : candidateBackup
     if (autoBackup) {
       const canReplayDirect = !turn.byAgent && turn.entryId !== null && hadNoAgentOutput
       if (canReplayDirect) turn.attachments = []
@@ -33909,46 +34019,82 @@ export class SessionManager {
     if (authRequired) live.signInNotices.push(noticeId)
     live.cutNoticeId = closed ? noticeId : null
     if (contextOverflow) live.contextOverflowNoticeShown = true
-    const noticeDetails = conversionFailure
+    const noticeDetails = uncertainMidTurnTool
       ? {
-          title: this.conversionFailureTitle(conversionFailure),
-          description: conversionDescription ?? conversionFailure.detail,
-          cause: 'protocol_conversion_failed' as const,
+          title: t('notice.accountFallbackUncertainTool.title', {
+            to: candidateBackup?.name ?? agentName,
+          }),
+          description: t('notice.accountFallbackUncertainTool.description', {
+            from: agentName,
+            to: candidateBackup?.name ?? agentName,
+          }),
+          ...(turn.byAgent ? {} : { cause: 'turn_failed' as const }),
         }
-      : authRequired
+      : conversionFailure
         ? {
-            title: t('notice.signInNeeded', {
-              agent: agentName,
-            }),
-            description: mapped.message,
+            title: this.conversionFailureTitle(conversionFailure),
+            description: conversionDescription ?? conversionFailure.detail,
+            cause: 'protocol_conversion_failed' as const,
           }
-        : cutNotice
-          ? cutNotice
-          : isOutOfCredit(mapped)
-            ? outOfCreditNotice(agentName, live.thread.session.config, mapped.message)
-            : contextOverflow
-              ? contextOverflowNotice(agentName, {
-                  compactSupported: this.agentSupportsCompact(live),
-                  compactFailed:
-                    options.compactFailed === true ||
-                    autoCompact !== undefined ||
-                    isCompactCommand(turn.content) ||
-                    live.contextOverflowCompactTried,
-                  detail: mapped.message,
-                  retryable: !turn.byAgent && !autoCompact && !options.forceContextOverflow,
-                })
-              : error instanceof BotReportStallError
-                ? {
-                    title: error.noticeTitle,
-                    description: error.noticeDescription,
-                    ...(turn.byAgent ? {} : { cause: 'turn_failed' as const }),
-                  }
-                : {
-                    title: t('notice.turnFailed'),
-                    description: mapped.message,
-                    // A turn of a message has Retry, which sends it again; the agent's own has none.
-                    ...(turn.byAgent ? {} : { cause: 'turn_failed' as const }),
-                  }
+        : authRequired
+          ? {
+              title: t('notice.signInNeeded', {
+                agent: agentName,
+              }),
+              description: mapped.message,
+            }
+          : cutNotice
+            ? cutNotice
+            : isOutOfCredit(mapped)
+              ? outOfCreditNotice(agentName, live.thread.session.config, mapped.message)
+              : contextOverflow
+                ? contextOverflowNotice(agentName, {
+                    compactSupported: this.agentSupportsCompact(live),
+                    compactFailed:
+                      options.compactFailed === true ||
+                      autoCompact !== undefined ||
+                      isCompactCommand(turn.content) ||
+                      live.contextOverflowCompactTried,
+                    detail: mapped.message,
+                    retryable: !turn.byAgent && !autoCompact && !options.forceContextOverflow,
+                  })
+                : error instanceof BotReportStallError
+                  ? {
+                      title: error.noticeTitle,
+                      description: error.noticeDescription,
+                      ...(turn.byAgent ? {} : { cause: 'turn_failed' as const }),
+                    }
+                  : fallbackCategory === 'content_restriction'
+                    ? {
+                        title: t('notice.contentRestriction.title'),
+                        description:
+                          `${t('notice.contentRestriction.description')} ${sanitizeFallbackErrorMessage(mapped.message)}`.trim(),
+                        ...(turn.byAgent ? {} : { cause: 'turn_failed' as const }),
+                      }
+                    : fallbackCategory === 'concurrency_limit'
+                      ? {
+                          title: t('notice.concurrencyLimit.title'),
+                          description:
+                            `${t('notice.concurrencyLimit.description')} ${sanitizeFallbackErrorMessage(mapped.message)}`.trim(),
+                          ...(turn.byAgent ? {} : { cause: 'turn_failed' as const }),
+                        }
+                      : eligibleFallback &&
+                          autoBackup === null &&
+                          this.deps.settings().autoSwitchAccountOnLimit === true
+                        ? {
+                            title: t('notice.accountFallbackNoCandidate.title'),
+                            description: t('notice.accountFallbackNoCandidate.description', {
+                              from: agentName,
+                              reason: sanitizeFallbackErrorMessage(mapped.message),
+                            }),
+                            ...(turn.byAgent ? {} : { cause: 'turn_failed' as const }),
+                          }
+                        : {
+                            title: t('notice.turnFailed'),
+                            description: mapped.message,
+                            // A turn of a message has Retry, which sends it again; the agent's own has none.
+                            ...(turn.byAgent ? {} : { cause: 'turn_failed' as const }),
+                          }
     if (reusedErrorNotice) {
       // 仅当标题或描述文本发生变化时原地更新，且保留原卡片原有的 cause（如 turn_failed）。
       const nextDescription = noticeDetails.description ?? ''
@@ -34204,19 +34350,23 @@ export class SessionManager {
       ...(turn.interSession ? { interSession: true } : {}),
     })
     const rawConnectError = error instanceof Error ? error.message : undefined
+    const connectMeta = extractFallbackErrorMeta(error)
     const connectCategory = classifyAccountFallbackFailure({
+      ...connectMeta,
       message: `${rawConnectError ?? ''} ${failure.message}`,
     })
+    const nonLimitConnect =
+      isNonLimitTurnError(failure.message) ||
+      (rawConnectError !== undefined && isNonLimitTurnError(rawConnectError))
     const allowLimit =
       failure.code !== 'auth_required' &&
       connectCategory !== 'content_restriction' &&
       connectCategory !== 'concurrency_limit' &&
-      !isNonLimitTurnError(failure.message) &&
-      !(rawConnectError !== undefined && isNonLimitTurnError(rawConnectError))
+      !nonLimitConnect
     live.record.lastTurn = this.failedTurn(live, failure.message, this.now(), { allowLimit })
     const connectBackup =
       (live.record.lastTurn.reason === 'limit' ||
-        connectCategory === 'quota_exhausted' ||
+        (connectCategory === 'quota_exhausted' && !nonLimitConnect) ||
         connectCategory === 'account_closed') &&
       !turn.cancelRequested
         ? this.selectAutoSwitchBackup(
@@ -35249,6 +35399,10 @@ export class SessionManager {
     ) {
       this.fallbackCoordinator.cancel(sessionId)
       live.handoff = null
+      const abort = live.attachAbort
+      live.attachAbort = null
+      live.attaching = null
+      if (abort && !abort.signal.aborted) abort.abort(new Error('Cancelled'))
     }
     const turn = live.turn
     if (!turn || turn.ended || turn.cancelRequested) {

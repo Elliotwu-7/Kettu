@@ -292,14 +292,6 @@
       "title": "当前账号并发已满",
       "description": "当前账号临时过载或达到并发上限。Kettu 已保留当前账号，未按额度耗尽切换账号。"
     },
-    "crossAccountAuthorization": {
-      "pendingTitle": "来自 {{device}} 的跨账号访问请求",
-      "pendingDescription": "{{account}} 请求访问 {{target}} 的 {{permissions}}，请逐项审核并授权。",
-      "approved": "{{device}} 已通过加密通道连接。",
-      "revoked": "已撤销 {{device}} 的访问权限，连接已关闭。",
-      "expired": "授权已过期，请让设备主人重新发起请求。",
-      "permissionDenied": "该账号没有执行此操作的权限。"
-    },
     "pendingModelSwitchFailed": {
       "title": "未能切换到预约的模型",
       "description": "{{detail}}。为避免按旧模型继续发送，排队消息已暂停。"

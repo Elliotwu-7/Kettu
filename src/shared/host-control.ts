@@ -31,7 +31,12 @@ import type { PlanLimitNoticeLevel } from './plan-limits'
 import type { PortError } from './port-rpc'
 import type { ProtocolBridgeFailureCode } from './protocol-bridge'
 import type { DeviceActivity, PairedVia } from './remote/activity'
-import type { CrossAccountPermissionName, CrossAccountStatus } from './remote/status'
+import type {
+  CrossAccountPermissionName,
+  CrossAccountRequesterView,
+  CrossAccountRequestView,
+  CrossAccountStatus,
+} from './remote/status'
 import type { NewDevice, PairedDevice, PortDevice } from './remote/device'
 import type {
   DiscoveredHosts,
@@ -1131,6 +1136,19 @@ export type MainToRemoteHost =
       by: string | null
     }
   | {
+      type: 'remote-host:cross-account-request'
+      requestId: number
+      requester: CrossAccountRequesterView
+      permissions: CrossAccountPermissionName[]
+      targetDeviceId?: string
+    }
+  | {
+      type: 'remote-host:cross-account-cancel'
+      requestId: number
+      authorizationRequestId: string
+      requesterAccountId: string
+    }
+  | {
       type: 'remote-host:cross-account-approve'
       requestId: number
       authorizationRequestId: string
@@ -1531,7 +1549,18 @@ export type RemoteHostToMain =
   | { type: 'remote-host:discovered'; requestId: number; result: DiscoveredHosts }
   // Whether the answer to remote-host:discovery-answer was the first and counted.
   | { type: 'remote-host:discovery-answer'; requestId: number; counted: boolean }
-  | { type: 'remote-host:cross-account-answer'; requestId: number; ok: boolean }
+  | {
+      type: 'remote-host:cross-account-request-result'
+      requestId: number
+      request: CrossAccountRequestView | null
+    }
+  | {
+      type: 'remote-host:cross-account-answer'
+      requestId: number
+      ok: boolean
+      grantId?: string
+      token?: string
+    }
   // Whether remote-host:rename-device persisted the new name (sent after the updated status).
   | { type: 'remote-host:device-renamed'; requestId: number; renamed: boolean }
   // A device was added, by any path.

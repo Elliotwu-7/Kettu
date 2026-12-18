@@ -28,7 +28,11 @@ import type { ActiveUserForwardTunnel, DiscoveredLoopbackPort } from '@shared/re
 import { pushedAttention } from '@shared/attention'
 import type { BrowserForward } from '@shared/browser'
 import type { DeviceActivity } from '@shared/remote/activity'
-import type { CrossAccountPermissionName } from '@shared/remote/status'
+import type {
+  CrossAccountPermissionName,
+  CrossAccountRequesterView,
+  CrossAccountRequestView,
+} from '@shared/remote/status'
 import { isDirectStatus } from '@shared/remote/address'
 import {
   parseDiscoveredHosts,
@@ -811,13 +815,45 @@ export class RemoteHost {
     return answer?.type === 'remote-host:discovery-answer' && answer.counted === true
   }
 
+  /** Registers a pending cross-account authorization request for the host owner to review. */
+  async requestCrossAccount(
+    requester: CrossAccountRequesterView,
+    permissions: CrossAccountPermissionName[],
+    targetDeviceId?: string,
+  ): Promise<CrossAccountRequestView | null> {
+    if (!this.serving) return null
+    const answer = await this.request((requestId) => ({
+      type: 'remote-host:cross-account-request',
+      requestId,
+      requester,
+      permissions,
+      ...(targetDeviceId ? { targetDeviceId } : {}),
+    }))
+    return answer?.type === 'remote-host:cross-account-request-result' ? answer.request : null
+  }
+
+  /** Cancels a pending cross-account authorization request on behalf of the requester. */
+  async cancelCrossAccount(
+    authorizationRequestId: string,
+    requesterAccountId: string,
+  ): Promise<boolean> {
+    if (!this.serving) return false
+    const answer = await this.request((requestId) => ({
+      type: 'remote-host:cross-account-cancel',
+      requestId,
+      authorizationRequestId,
+      requesterAccountId,
+    }))
+    return answer?.type === 'remote-host:cross-account-answer' && answer.ok === true
+  }
+
   /** Approves a pending cross-account authorization request with matching verification code and scoped permissions. */
   async approveCrossAccount(
     authorizationRequestId: string,
     verificationCode: string,
     permissions?: CrossAccountPermissionName[],
-  ): Promise<boolean> {
-    if (!this.serving) return false
+  ): Promise<{ ok: boolean; grantId?: string; token?: string }> {
+    if (!this.serving) return { ok: false }
     const answer = await this.request((requestId) => ({
       type: 'remote-host:cross-account-approve',
       requestId,
@@ -825,7 +861,14 @@ export class RemoteHost {
       verificationCode,
       ...(permissions ? { permissions } : {}),
     }))
-    return answer?.type === 'remote-host:cross-account-answer' && answer.ok === true
+    if (answer?.type !== 'remote-host:cross-account-answer' || answer.ok !== true) {
+      return { ok: false }
+    }
+    return {
+      ok: true,
+      ...(answer.grantId ? { grantId: answer.grantId } : {}),
+      ...(answer.token ? { token: answer.token } : {}),
+    }
   }
 
   /** Rejects a pending cross-account authorization request. */
@@ -2015,6 +2058,7 @@ export class RemoteHost {
       case 'remote-host:activity':
       case 'remote-host:discovery-answer':
       case 'remote-host:cross-account-answer':
+      case 'remote-host:cross-account-request-result':
       case 'remote-host:device-renamed':
       case 'remote-host:reverse-host':
       case 'remote-host:events-flushed':

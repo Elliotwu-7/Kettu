@@ -244,8 +244,8 @@ export interface Welcome {
   host: { name: string; platform: Platform; version: string; systemName?: string }
   /** What the host offers beyond the base protocol. */
   features: string[]
-  /** Who this device is on the host: the owner, for every paired device. */
-  role: 'owner'
+  /** Who this device is on the host: `owner` for same-account paired devices, `guest` for cross-account grants. */
+  role: 'owner' | 'guest'
   /** The device as the host knows it, with the name the owner may have given it when pairing. */
   device: { id: string; name: string }
   /** Whether the device may use the host's terminal; a `terminal` message says when it changes. */
@@ -610,6 +610,7 @@ export function parseWelcome(value: unknown): Welcome | null {
     protocol,
     host,
     features,
+    role,
     device,
     terminal,
     addresses,
@@ -641,7 +642,7 @@ export function parseWelcome(value: unknown): Welcome | null {
     features: Array.isArray(features)
       ? features.filter((feature): feature is string => typeof feature === 'string')
       : [],
-    role: 'owner',
+    role: role === 'guest' ? 'guest' : 'owner',
     device: { id, name: kept },
     terminal: terminal === true,
     addresses: parseAddresses(addresses),

@@ -5,12 +5,13 @@
 // when it is removed and never leave the remote host.
 
 import path from 'node:path'
-import { isAccountId } from '@shared/remote/protocol'
+import { isAccountId, isClientId } from '@shared/remote/protocol'
 import {
   deviceId,
   isDeviceField,
   isDeviceModel,
   isDeviceName,
+  type CrossAccountDeviceBinding,
   type NewDevice,
   type PairedDevice,
 } from '@shared/remote/device'
@@ -54,10 +55,61 @@ export function publicKeyBytes(text: unknown): Uint8Array | null {
 const isTime = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0
 
+const CROSS_ACCOUNT_PERMISSIONS = new Set([
+  'sessions',
+  'browser',
+  'terminal',
+  'deviceControl',
+  'remoteDesktop',
+])
+
+function parseCrossAccount(value: unknown): CrossAccountDeviceBinding | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { ownerAccountId, grantId, clientId, permissions, issuedAt, expiresAt } = value as Record<
+    string,
+    unknown
+  >
+  if (
+    !isAccountId(ownerAccountId) ||
+    typeof grantId !== 'string' ||
+    grantId.length === 0 ||
+    !isClientId(clientId) ||
+    !Array.isArray(permissions) ||
+    !isTime(issuedAt) ||
+    !isTime(expiresAt)
+  ) {
+    return null
+  }
+  const kept = permissions.filter(
+    (item): item is CrossAccountDeviceBinding['permissions'][number] =>
+      typeof item === 'string' && CROSS_ACCOUNT_PERMISSIONS.has(item),
+  )
+  if (kept.length === 0 || kept.length !== permissions.length) return null
+  return {
+    ownerAccountId,
+    grantId,
+    clientId,
+    permissions: [...new Set(kept)],
+    issuedAt,
+    expiresAt,
+  }
+}
+
 function parseDevice(value: unknown): StoredDevice | null {
   if (typeof value !== 'object' || value === null) return null
-  const { id, publicKey, name, kind, platform, model, addedAt, lastConnectedAt, push, account } =
-    value as Record<string, unknown>
+  const {
+    id,
+    publicKey,
+    name,
+    kind,
+    platform,
+    model,
+    addedAt,
+    lastConnectedAt,
+    push,
+    account,
+    crossAccount,
+  } = value as Record<string, unknown>
   if (typeof id !== 'string' || publicKeyBytes(publicKey) === null) return null
   if (!isDeviceName(name) || !isDeviceField(kind) || !isDeviceField(platform)) return null
   // Devices paired before models were kept have none.
@@ -67,6 +119,8 @@ function parseDevice(value: unknown): StoredDevice | null {
   // Devices kept before accounts were noted have none until their next hello.
   const accountId = account ?? null
   if (accountId !== null && !isAccountId(accountId)) return null
+  const parsedCrossAccount = crossAccount === undefined ? null : parseCrossAccount(crossAccount)
+  if (crossAccount !== undefined && parsedCrossAccount === null) return null
   // Notifications that do not read are dropped, not the device: it sets them again.
   const notifications = push === undefined ? null : parseDevicePush(push)
   return {
@@ -79,6 +133,7 @@ function parseDevice(value: unknown): StoredDevice | null {
     addedAt,
     lastConnectedAt,
     account: accountId,
+    ...(parsedCrossAccount ? { crossAccount: parsedCrossAccount } : {}),
     ...(notifications ? { push: notifications } : {}),
   }
 }
@@ -190,6 +245,9 @@ export class DeviceStore {
     if (!isDeviceModel(device.model)) return null
     const account = device.account ?? null
     if (account !== null && !isAccountId(account)) return null
+    const crossAccount =
+      device.crossAccount === undefined ? undefined : parseCrossAccount(device.crossAccount)
+    if (device.crossAccount !== undefined && !crossAccount) return null
     const id = await deviceId(key)
     if (!this.byId.has(id) && this.byId.size >= MAX_DEVICES) return null
     const added: PairedDevice = {
@@ -202,6 +260,7 @@ export class DeviceStore {
       addedAt: this.now(),
       lastConnectedAt: null,
       account,
+      ...(crossAccount ? { crossAccount } : {}),
     }
     this.put(added)
     // Paired again, it starts over and sets its notifications anew.
@@ -263,7 +322,8 @@ export class DeviceStore {
   /** Notes the account a device's hello named, as when the host turned it away for it. */
   noteAccount(id: string, account: string | null): void {
     const device = this.byId.get(id)
-    if (!device || device.account === account) return
+    // Never allow an unverified hello.account to overwrite or clear a persisted cross-account binding.
+    if (!device || device.crossAccount || device.account === account) return
     this.put({ ...device, account })
     this.save()
   }

@@ -287,6 +287,7 @@ export function selectLimitBackupAccount(
   if (!source) return null
 
   const sourceHarness = harnessOf(input.currentAgentId)
+  const sourceMode = input.sourceConfig?.find((option) => option.category === 'mode')
   const eligible: {
     selected: SelectedLimitBackupAccount
     order: number
@@ -299,6 +300,11 @@ export function selectLimitBackupAccount(
     if (input.excludeAgentIds?.has(candidate.id)) continue
     if (harnessOf(candidate.id) !== sourceHarness) continue
     if (!isCandidateAccountReady(candidate)) continue
+
+    if (sourceMode) {
+      const targetMode = candidate.config?.find((option) => option.category === 'mode')
+      if (targetMode && !isConfigValue(targetMode, sourceMode.value)) continue
+    }
 
     const targetModelConfig = candidate.config?.find(
       (option) => option.category === 'model' && option.type === 'select',

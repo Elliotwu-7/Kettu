@@ -292,14 +292,6 @@
       "title": "Account concurrency limit reached",
       "description": "This account is temporarily busy. Kettu kept the current account instead of treating it as quota exhaustion."
     },
-    "crossAccountAuthorization": {
-      "pendingTitle": "Access request from {{device}}",
-      "pendingDescription": "{{account}} requests {{permissions}} on {{target}}. Review and approve each permission.",
-      "approved": "{{device}} is connected through an encrypted channel.",
-      "revoked": "Access for {{device}} was revoked and the connection was closed.",
-      "expired": "This authorization expired. Ask the device owner for a new request.",
-      "permissionDenied": "This account is not authorized for that action."
-    },
     "pendingModelSwitchFailed": {
       "title": "Could not switch to the queued model",
       "description": "{{detail}}. Queued messages have been paused so they do not run on the previous model."

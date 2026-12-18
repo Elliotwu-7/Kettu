@@ -1550,6 +1550,47 @@ export function registerIpcHandlers({
     const named = add ? deviceName(name) : ''
     return (await remoteHost.answerDiscovery(pairingCode(requestId), add, named)) ? null : 'gone'
   })
+  handle('remote:cross-account-request', 3, async (_, requester, permissions, targetDeviceId) => {
+    if (typeof requester !== 'object' || requester === null || !Array.isArray(permissions)) {
+      throw new Error('"remote:cross-account-request" takes requester metadata and permissions')
+    }
+    const req = requester as Record<string, unknown>
+    if (
+      typeof req.accountId !== 'string' ||
+      typeof req.clientId !== 'string' ||
+      typeof req.deviceName !== 'string' ||
+      typeof req.platform !== 'string' ||
+      typeof req.publicKeyFingerprint !== 'string'
+    ) {
+      throw new Error('"remote:cross-account-request" received invalid requester identity')
+    }
+    const allowed = new Set(['sessions', 'browser', 'terminal', 'deviceControl', 'remoteDesktop'])
+    const scoped = permissions.filter(
+      (item): item is 'sessions' | 'browser' | 'terminal' | 'deviceControl' | 'remoteDesktop' =>
+        typeof item === 'string' && allowed.has(item),
+    )
+    return remoteHost.requestCrossAccount(
+      {
+        accountId: req.accountId,
+        clientId: req.clientId,
+        deviceName: req.deviceName,
+        platform: req.platform,
+        publicKeyFingerprint: req.publicKeyFingerprint,
+      },
+      scoped,
+      typeof targetDeviceId === 'string' ? targetDeviceId : undefined,
+    )
+  })
+  handle(
+    'remote:cross-account-cancel',
+    2,
+    async (_, authorizationRequestId, requesterAccountId) => {
+      if (typeof authorizationRequestId !== 'string' || typeof requesterAccountId !== 'string') {
+        throw new Error('"remote:cross-account-cancel" takes a request id and requester account id')
+      }
+      return remoteHost.cancelCrossAccount(authorizationRequestId, requesterAccountId)
+    },
+  )
   handle(
     'remote:cross-account-approve',
     3,

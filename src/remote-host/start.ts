@@ -1976,11 +1976,57 @@ export function startRemoteHost(
         if (!answered) reply(false)
         break
       }
-      case 'remote-host:cross-account-approve': {
-        const { requestId, authorizationRequestId, verificationCode, permissions } = message
+      case 'remote-host:cross-account-request': {
+        const { requestId, requester, permissions, targetDeviceId } = message
+        if (!Number.isSafeInteger(requestId)) break
+        const reply = (request: ReturnType<CrossAccountAuthorization['createRequest']>): void =>
+          send({ type: 'remote-host:cross-account-request-result', requestId, request })
+        if (!requester || !Array.isArray(permissions)) {
+          reply(null)
+          break
+        }
+        const ok = withServing(
+          ({ server: s }) =>
+            reply(
+              s.requestCrossAccount({
+                requester,
+                permissions,
+                ...(typeof targetDeviceId === 'string' ? { targetDeviceId } : {}),
+              }),
+            ),
+          () => reply(null),
+        )
+        if (!ok) reply(null)
+        break
+      }
+      case 'remote-host:cross-account-cancel': {
+        const { requestId, authorizationRequestId, requesterAccountId } = message
         if (!Number.isSafeInteger(requestId)) break
         const reply = (ok: boolean): void =>
           send({ type: 'remote-host:cross-account-answer', requestId, ok })
+        if (typeof authorizationRequestId !== 'string' || typeof requesterAccountId !== 'string') {
+          reply(false)
+          break
+        }
+        const ok = withServing(
+          ({ server: s }) =>
+            reply(s.cancelCrossAccount(authorizationRequestId, requesterAccountId)),
+          () => reply(false),
+        )
+        if (!ok) reply(false)
+        break
+      }
+      case 'remote-host:cross-account-approve': {
+        const { requestId, authorizationRequestId, verificationCode, permissions } = message
+        if (!Number.isSafeInteger(requestId)) break
+        const reply = (ok: boolean, grantId?: string, token?: string): void =>
+          send({
+            type: 'remote-host:cross-account-answer',
+            requestId,
+            ok,
+            ...(grantId ? { grantId } : {}),
+            ...(token ? { token } : {}),
+          })
         if (
           typeof authorizationRequestId !== 'string' ||
           typeof verificationCode !== 'string' ||
@@ -1998,7 +2044,7 @@ export function startRemoteHost(
               permissions,
             )
             if (grant) s.options.changed()
-            reply(Boolean(grant))
+            reply(Boolean(grant), grant?.id, grant?.token)
           },
           () => reply(false),
         )
@@ -2036,7 +2082,7 @@ export function startRemoteHost(
           break
         }
         const ok = withServing(
-          ({ server: s }) => reply(s.revokeCrossAccount(grantId)),
+          async ({ server: s }) => reply(await s.revokeCrossAccount(grantId)),
           () => reply(false),
         )
         if (!ok) reply(false)

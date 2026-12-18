@@ -5,13 +5,14 @@ import { selectLimitBackupAccount } from '@shared/limit-account-fallback'
 import {
   AccountFallbackCoordinator,
   classifyAccountFallbackFailure,
+  extractFallbackErrorMeta,
   sanitizeFallbackErrorMessage,
   selectAccountFallback,
 } from '../account-fallback'
 
 describe('账号额度接力生产逻辑与边界集成验证', () => {
-  it('区分内容限制、并发/通用限流、账号关闭与明确额度耗尽', () => {
-    // Content restriction wins even when message contains "quota".
+  it('区分内容限制、并发/通用限流、账号关闭与明确额度耗尽（含 rate limit + quota 共存）', () => {
+    // Content restriction wins even when message contains "quota" or "rate limit".
     expect(
       classifyAccountFallbackFailure({
         contentBlocked: true,
@@ -29,6 +30,7 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
     expect(
       classifyAccountFallbackFailure({
         code: 'rate_limit_exceeded',
+        statusCode: 429,
         message: 'Rate limit exceeded, please retry later',
       }),
     ).toBe('concurrency_limit')
@@ -43,6 +45,18 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
         message: 'Too many requests: concurrency slot full',
       }),
     ).toBe('concurrency_limit')
+
+    // Proven quota takes precedence over generic "rate limit" wording in the same provider text.
+    expect(
+      classifyAccountFallbackFailure({
+        message: 'Rate limit exceeded: insufficient quota (402)',
+      }),
+    ).toBe('quota_exhausted')
+    expect(
+      classifyAccountFallbackFailure({
+        message: 'Rate limit: plan limit reached for this billing window',
+      }),
+    ).toBe('quota_exhausted')
 
     // Proven account closed / revoked credentials.
     expect(
@@ -71,6 +85,12 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
       }),
     ).toBe('quota_exhausted')
 
+    // Structured error extraction helper reads code and HTTP status.
+    expect(extractFallbackErrorMeta({ statusCode: 402, code: 'insufficient_quota' })).toEqual({
+      code: 'insufficient_quota',
+      statusCode: 402,
+    })
+
     // Unknown error stays ordinary_error.
     expect(
       classifyAccountFallbackFailure({
@@ -89,7 +109,7 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
     expect(cleaned).toContain('[redacted]')
   })
 
-  it('复用共享规范化模型 ID、严格同平台/同权限，并优先遵循接力偏好再按剩余额度破平', () => {
+  it('复用共享规范化模型 ID、严格同平台/同权限模式，并优先遵循接力偏好再按剩余额度破平', () => {
     const source = {
       id: 'codex~b1',
       platform: 'codex',
@@ -140,12 +160,74 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
     ])
     expect(picked?.id).toBe('codex~b3')
 
-    // Shared selectLimitBackupAccount honors preferenceRank primary sort and remainingPercent tie-breaker.
+    // Shared selectLimitBackupAccount enforces permission mode compatibility, hasConcurrencySlot,
+    // and primary preferenceRank sort with remainingPercent tie-breaker.
     const shared = selectLimitBackupAccount({
       currentAgentId: 'codex~b1',
-      summaryModel: 'gpt-5.4/high',
+      sourceConfig: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'gpt-5.4/high',
+          choices: [{ value: 'gpt-5.4/high', name: 'GPT-5.4' }],
+        },
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          value: 'plan',
+          choices: [
+            { value: 'plan', name: 'Plan' },
+            { value: 'auto', name: 'Auto' },
+          ],
+        },
+      ],
       now: 1_000,
       candidates: [
+        {
+          id: 'codex~incompatible-mode',
+          name: 'IncompatibleMode',
+          state: 'ready',
+          preferenceRank: 0,
+          config: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              value: 'gpt-5.4',
+              choices: [{ value: 'gpt-5.4', name: 'GPT-5.4' }],
+            },
+            {
+              id: 'mode',
+              name: 'Mode',
+              category: 'mode',
+              type: 'select',
+              value: 'auto',
+              choices: [{ value: 'auto', name: 'Auto' }],
+            },
+          ],
+        },
+        {
+          id: 'codex~full-concurrency',
+          name: 'BusySlot',
+          state: 'ready',
+          hasConcurrencySlot: false,
+          preferenceRank: 0,
+          config: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              value: 'gpt-5.4',
+              choices: [{ value: 'gpt-5.4', name: 'GPT-5.4' }],
+            },
+          ],
+        },
         {
           id: 'codex~b2',
           name: 'B2',
@@ -159,6 +241,14 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
               type: 'select',
               value: 'gpt-5.4',
               choices: [{ value: 'gpt-5.4', name: 'GPT-5.4' }],
+            },
+            {
+              id: 'mode',
+              name: 'Mode',
+              category: 'mode',
+              type: 'select',
+              value: 'plan',
+              choices: [{ value: 'plan', name: 'Plan' }],
             },
           ],
           limits: [
@@ -186,6 +276,14 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
               value: 'gpt-5.4-20260301',
               choices: [{ value: 'gpt-5.4-20260301', name: 'GPT-5.4' }],
             },
+            {
+              id: 'mode',
+              name: 'Mode',
+              category: 'mode',
+              type: 'select',
+              value: 'plan',
+              choices: [{ value: 'plan', name: 'Plan' }],
+            },
           ],
           limits: [
             {
@@ -203,7 +301,7 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
     expect(shared?.agentId).toBe('codex~b3')
   })
 
-  it('协调器防止并发双触发、A -> B -> A 循环并支持提交前取消', () => {
+  it('协调器防止并发双触发、取消后在收尾前仍持锁防重入并阻止 A -> B -> A 循环', () => {
     const coord = new AccountFallbackCoordinator(3)
     expect(coord.begin('s1', 'B1')).toBe(true)
     expect(coord.begin('s1', 'B1')).toBe(false)
@@ -215,11 +313,15 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
     coord.cancel('s1')
     expect(coord.isCancelled('s1')).toBe(true)
     expect(coord.hasActiveHandoff('s1')).toBe(false)
+    // Lock stays held until finish() so concurrent callbacks cannot race while handoff unwinds.
+    expect(coord.begin('s1', 'B2')).toBe(false)
+    coord.finish('s1')
+    expect(coord.isCancelled('s1')).toBe(false)
   })
 
-  it('中英文界面文案在 host/hosts/settings/session 中完整对称且不泄露敏感字段', () => {
+  it('中英文界面文案在 host/hosts/settings/session/web 中完整对称且不泄露敏感字段', () => {
     const root = path.resolve(__dirname, '../../shared/locales')
-    const pairs = ['host.json', 'hosts.json', 'settings.json', 'session.json']
+    const pairs = ['host.json', 'hosts.json', 'settings.json', 'session.json', 'web.json']
     for (const file of pairs) {
       const en = JSON.parse(readFileSync(path.join(root, 'en', file), 'utf8'))
       const zh = JSON.parse(readFileSync(path.join(root, 'zh-CN', file), 'utf8'))
@@ -235,12 +337,18 @@ describe('账号额度接力生产逻辑与边界集成验证', () => {
       'accountFallbackUncertainTool',
       'contentRestriction',
       'concurrencyLimit',
-      'crossAccountAuthorization',
     ]) {
       expect(enHost.notice[key]).toBeTruthy()
       expect(zhHost.notice[key]).toBeTruthy()
     }
     expect(enHost.notice.limitAutoSwitched.descriptionAccountClosed).toContain('{{from}}')
     expect(zhHost.notice.limitAutoSwitched.descriptionAccountClosed).toContain('{{to}}')
+
+    const enSettings = JSON.parse(readFileSync(path.join(root, 'en/settings.json'), 'utf8'))
+    const zhSettings = JSON.parse(readFileSync(path.join(root, 'zh-CN/settings.json'), 'utf8'))
+    expect(enSettings.remote.crossAccount.requestMeta).toContain('{{createdAt}}')
+    expect(zhSettings.remote.crossAccount.requestMeta).toContain('{{createdAt}}')
+    expect(enSettings.remote.crossAccount.grantMeta).toContain('{{issuedAt}}')
+    expect(zhSettings.remote.crossAccount.grantMeta).toContain('{{issuedAt}}')
   })
 })

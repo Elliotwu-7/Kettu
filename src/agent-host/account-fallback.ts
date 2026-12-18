@@ -86,10 +86,12 @@ const CONTENT_CODE_RE =
 const CONTENT_MESSAGE_RE =
   /content\s*(?:policy|filter|safety|blocked|restricted|violation|moderation)|safety\s*(?:filter|policy|block|system)|copyright\s*(?:restriction|claim|violation|blocked)|policy\s*violation|disallowed\s*content|内容(?:安全|限制|策略|违规|拦截)|版权限制/i
 
-const CONCURRENCY_CODE_RE =
-  /concurr|too.?many.?requests|overloaded|capacity.?full|rate.?limit|throttl/i
-const CONCURRENCY_MESSAGE_RE =
-  /concurr(?:ency)?(?:\s*limit|\s*slots?\s*(?:full|exhausted))?|too\s+many\s+requests|temporar(?:ily|y)\s+overloaded|overloaded_error|rate[\s_-]*limit(?:ed|\s*exceeded)?|并发(?:上限|已满|限制|槽位)|槽位已满|临时过载|请求过于频繁/i
+const CONCURRENCY_EXPLICIT_CODE_RE = /concurr|overloaded|capacity.?full/i
+const CONCURRENCY_EXPLICIT_MESSAGE_RE =
+  /concurr(?:ency)?(?:\s*limit|\s*slots?\s*(?:full|exhausted))?|temporar(?:ily|y)\s+overloaded|overloaded_error|并发(?:上限|已满|限制|槽位)|槽位已满|临时过载|同时运行/i
+const GENERIC_RATE_LIMIT_CODE_RE = /too.?many.?requests|rate.?limit|throttl/i
+const GENERIC_RATE_LIMIT_MESSAGE_RE =
+  /too\s+many\s+requests|rate[\s_-]*limit(?:ed|\s*exceeded)?|请求过于频繁/i
 
 const ACCOUNT_CLOSED_CODE_RE =
   /account.?closed|account.?disabled|account.?suspended|account.?deactivated|auth(?:entication)?.?revoked|token.?revoked|invalid_grant|unauthorized_client|deleted_client/i
@@ -108,6 +110,39 @@ const SENSITIVE_PATTERN_RE =
 export function sanitizeFallbackErrorMessage(text: string | null | undefined): string {
   if (!text) return ''
   return text.replace(SENSITIVE_PATTERN_RE, '[redacted]').trim()
+}
+
+/** Extracts structured provider code and HTTP status from an error object when present. */
+export function extractFallbackErrorMeta(error: unknown): {
+  code?: string
+  statusCode?: number
+} {
+  if (typeof error !== 'object' || error === null) return {}
+  const record = error as Record<string, unknown>
+  const data =
+    typeof record.data === 'object' && record.data !== null
+      ? (record.data as Record<string, unknown>)
+      : null
+  const rawCode =
+    typeof record.providerCode === 'string'
+      ? record.providerCode
+      : typeof data?.code === 'string'
+        ? data.code
+        : typeof record.code === 'string'
+          ? record.code
+          : undefined
+  const rawStatus =
+    typeof record.statusCode === 'number'
+      ? record.statusCode
+      : typeof record.status === 'number'
+        ? record.status
+        : typeof data?.status === 'number'
+          ? data.status
+          : undefined
+  return {
+    ...(rawCode ? { code: rawCode } : {}),
+    ...(rawStatus !== undefined ? { statusCode: rawStatus } : {}),
+  }
 }
 
 /**
@@ -129,14 +164,14 @@ export function classifyAccountFallbackFailure(
     return 'content_restriction'
   }
 
-  // 2. Proven quota codes/flags vs concurrency/generic rate-limit separation.
+  // 2. Explicit concurrency / overload restrictions win over ambiguous quota text unless structured quota is set.
   const hasStructuredQuota =
     input.quotaExhausted === true || input.statusCode === 402 || PROVEN_QUOTA_CODE_RE.test(code)
 
   if (
     input.concurrencyLimited === true ||
-    (!hasStructuredQuota && CONCURRENCY_CODE_RE.test(code)) ||
-    (!hasStructuredQuota && CONCURRENCY_MESSAGE_RE.test(message))
+    (!hasStructuredQuota && CONCURRENCY_EXPLICIT_CODE_RE.test(code)) ||
+    (!hasStructuredQuota && CONCURRENCY_EXPLICIT_MESSAGE_RE.test(message))
   ) {
     return 'concurrency_limit'
   }
@@ -150,9 +185,19 @@ export function classifyAccountFallbackFailure(
     return 'account_closed'
   }
 
-  // 4. Proven quota / plan-window / credit exhaustion (402, insufficient_quota, out of credits).
+  // 4. Proven quota / plan-window / credit exhaustion (402, insufficient_quota, out of credits)
+  //    takes precedence over generic "rate limit" wording when both appear in the same provider text.
   if (hasStructuredQuota || PROVEN_QUOTA_MESSAGE_RE.test(message)) {
     return 'quota_exhausted'
+  }
+
+  // 5. Generic 429 / rate-limit / too-many-requests without proven quota evidence stays concurrency_limit.
+  if (
+    input.statusCode === 429 ||
+    GENERIC_RATE_LIMIT_CODE_RE.test(code) ||
+    GENERIC_RATE_LIMIT_MESSAGE_RE.test(message)
+  ) {
+    return 'concurrency_limit'
   }
 
   return 'ordinary_error'
@@ -230,7 +275,6 @@ export class AccountFallbackCoordinator {
     if (this.active.has(sessionId)) {
       this.cancelled.add(sessionId)
     }
-    this.active.delete(sessionId)
   }
 
   isCancelled(sessionId: string): boolean {
@@ -249,7 +293,7 @@ export class AccountFallbackCoordinator {
   }
 
   hasActiveHandoff(sessionId: string): boolean {
-    return this.active.has(sessionId)
+    return this.active.has(sessionId) && !this.cancelled.has(sessionId)
   }
 
   triedAccounts(sessionId: string): string[] {

@@ -18,8 +18,8 @@ const PERMISSION_KEYS = {
   remoteDesktop: 'remote.crossAccount.permissions.remoteDesktop',
 } as const satisfies Readonly<Record<CrossAccountPermissionName, string>>
 
-function formatExpiry(expiresAt: number): string {
-  return new Date(expiresAt).toLocaleString()
+function formatTimestamp(ts: number): string {
+  return new Date(ts).toLocaleString()
 }
 
 /** Displays a pending cross-account authorization request with per-permission review and code confirmation. */
@@ -41,12 +41,19 @@ export function CrossAccountRequestRow({ request }: { request: CrossAccountReque
     if (selected.length === 0 || !api.remote.approveCrossAccount) return
     setBusy(true)
     try {
-      const ok = await api.remote.approveCrossAccount(
+      const result = await api.remote.approveCrossAccount(
         request.id,
         request.verificationCode,
         selected,
       )
-      if (!ok) toast(t('remote.crossAccount.expiredOrInvalid'))
+      if (!result.ok) {
+        toast(t('remote.crossAccount.expiredOrInvalid'))
+      } else if (result.token) {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(result.token).catch(() => {})
+        }
+        toast(t('remote.crossAccount.approvedDelivered', { device: request.requester.deviceName }))
+      }
     } catch (e) {
       toast(errorMessage(e))
     } finally {
@@ -81,7 +88,8 @@ export function CrossAccountRequestRow({ request }: { request: CrossAccountReque
             platform: request.requester.platform,
             fingerprint: request.requester.publicKeyFingerprint,
             code: request.verificationCode,
-            expiresAt: formatExpiry(request.expiresAt),
+            createdAt: formatTimestamp(request.createdAt),
+            expiresAt: formatTimestamp(request.expiresAt),
           })}
         </small>
         <small>{t('remote.crossAccount.encryptedPath')}</small>
@@ -147,7 +155,8 @@ export function CrossAccountGrantRow({ grant }: { grant: CrossAccountGrantView }
           {t('remote.crossAccount.grantMeta', {
             clientId: grant.requester.clientId,
             fingerprint: grant.requester.publicKeyFingerprint,
-            expiresAt: formatExpiry(grant.expiresAt),
+            issuedAt: formatTimestamp(grant.issuedAt),
+            expiresAt: formatTimestamp(grant.expiresAt),
           })}
         </small>
         <span className="mt-1 flex flex-wrap gap-1">

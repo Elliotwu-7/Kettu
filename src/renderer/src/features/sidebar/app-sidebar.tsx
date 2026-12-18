@@ -162,7 +162,8 @@ import { useIdleBots } from '@renderer/features/bots/use-idle-bots'
 import { useDraftedSelector } from '@renderer/features/session/composer/drafts'
 import { projectNameHints } from '@renderer/features/session/project-names'
 import { ActivityView } from './activity-view'
-import { AddProjectButton, CloneProjectButton, useCloneProject } from './add-project'
+import { AddProjectButton, CloneProjectButton } from './add-project'
+import { useCloneProject } from './use-clone-project'
 import { LocateCurrentSessionButton } from './locate-session'
 import {
   locateCurrentSession,

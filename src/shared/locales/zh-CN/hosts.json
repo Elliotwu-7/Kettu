@@ -4,6 +4,7 @@
     "hostCouldNotAnswer": "这台电脑没能回应",
     "hostSilent": "这台电脑没有及时响应“{{method}}”",
     "deviceMayNotCall": "已配对的设备不能调用“{{method}}”",
+    "crossAccountPermissionDenied": "该账号没有执行此操作的权限",
     "noNotifications": "这台电脑不发送通知",
     "notPaired": "这台设备已取消配对",
     "uploadUnreadable": "没能读取上传的文件",

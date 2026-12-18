@@ -1321,34 +1321,13 @@
       "named": "{{hello}}, {{name}}",
       "first": "Hi, I’m Kettu",
       "lines": {
-        "morning": [
-          "Where shall we start?",
-          "What’s first?"
-        ],
-        "afternoon": [
-          "What’s next?",
-          "Time for the hard part"
-        ],
-        "evening": [
-          "Anything to wrap up?",
-          "Long day?"
-        ],
-        "late": [
-          "Take it slow",
-          "One more, then rest"
-        ],
-        "monday": [
-          "New week. What’s first?",
-          "Easing into Monday"
-        ],
-        "friday": [
-          "Friday. Wrap it up",
-          "Good week?"
-        ],
-        "weekend": [
-          "Busy weekend?",
-          "Something light today?"
-        ]
+        "morning": ["Where shall we start?", "What’s first?"],
+        "afternoon": ["What’s next?", "Time for the hard part"],
+        "evening": ["Anything to wrap up?", "Long day?"],
+        "late": ["Take it slow", "One more, then rest"],
+        "monday": ["New week. What’s first?", "Easing into Monday"],
+        "friday": ["Friday. Wrap it up", "Good week?"],
+        "weekend": ["Busy weekend?", "Something light today?"]
       }
     },
     "branchHint": "The session starts on this branch",
@@ -1824,6 +1803,7 @@
     "switchAgent": "Switch agent",
     "viewUsage": "View usage",
     "noOtherAgent": "No other available agents to switch to",
+    "noBackupCandidate": "No eligible same-platform backup account on this model is available.",
     "heldOutside": "Release this session from the terminal before switching agents"
   },
   "thread": {

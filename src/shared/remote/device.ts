@@ -4,6 +4,16 @@
 import type { PortChannel } from '../port-channel'
 import { currentPrimitives } from './primitives'
 
+/** Persistent authorization metadata for a paired device owned by another Kettu account. */
+export interface CrossAccountDeviceBinding {
+  ownerAccountId: string
+  grantId: string
+  clientId: string
+  permissions: ('sessions' | 'browser' | 'terminal' | 'deviceControl' | 'remoteDesktop')[]
+  issuedAt: number
+  expiresAt: number
+}
+
 /** A device's id: the first 16 bytes of its X25519 public key's SHA-256, in hex. */
 export const DEVICE_ID = /^[0-9a-f]{32}$/
 
@@ -36,11 +46,13 @@ export interface PairedDevice {
    * set and differs from the host's own cannot connect until the host signs in to it again.
    */
   account: string | null
+  /** Present only for externally authorized devices owned by another account; enforces guest role, permissions, and expiry on every reconnect. */
+  crossAccount?: CrossAccountDeviceBinding
 }
 
 /** What pairing learns of a device; the host derives its id and the times. */
 export type NewDevice = Pick<PairedDevice, 'publicKey' | 'name' | 'kind' | 'platform' | 'model'> &
-  Partial<Pick<PairedDevice, 'account'>>
+  Partial<Pick<PairedDevice, 'account' | 'crossAccount'>>
 
 /** Whether a device belongs to another account than the host's: both set, and not the same. */
 export function otherAccount(device: Pick<PairedDevice, 'account'>, host: string | null): boolean {

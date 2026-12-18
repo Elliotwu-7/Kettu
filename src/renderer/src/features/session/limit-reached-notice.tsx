@@ -301,7 +301,11 @@ export const LimitReachedNotice = memo(function LimitReachedNotice({
           percent: backup.remainingPercent,
         })
       : t('limitReached.backupAvailableNoPercent', { agent: backup.name })
-    : t(switchAvailability.available ? 'limitReached.note' : 'limitReached.noteNoSwitch')
+    : t(
+        switchAvailability.available
+          ? 'limitReached.noBackupCandidate'
+          : 'limitReached.noteNoSwitch',
+      )
   const disabledHint = !switchAvailability.available
     ? switchAvailability.reason === 'held_outside'
       ? t('limitReached.heldOutside')

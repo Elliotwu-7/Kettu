@@ -388,6 +388,15 @@ const api: KettuApi = {
     pendingDiscovery: () => invoke('remote:discovery-pending'),
     answerDiscovery: (requestId, add, name) =>
       invoke('remote:discovery-answer', requestId, add, name),
+    requestCrossAccount: (requester, permissions, targetDeviceId) =>
+      invoke('remote:cross-account-request', requester, permissions, targetDeviceId),
+    cancelCrossAccount: (authorizationRequestId, requesterAccountId) =>
+      invoke('remote:cross-account-cancel', authorizationRequestId, requesterAccountId),
+    approveCrossAccount: (authorizationRequestId, verificationCode, permissions) =>
+      invoke('remote:cross-account-approve', authorizationRequestId, verificationCode, permissions),
+    rejectCrossAccount: (authorizationRequestId) =>
+      invoke('remote:cross-account-reject', authorizationRequestId),
+    revokeCrossAccount: (grantId) => invoke('remote:cross-account-revoke', grantId),
     onDiscovery: onRemoteDiscovery,
     // Main tells this computer's user of a device that joined with a system notification.
     onDeviceJoined: () => () => {},

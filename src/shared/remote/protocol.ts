@@ -194,6 +194,12 @@ export interface Hello {
    * Local mode. Reported, not proven: a host of another account closes with `other_account`.
    */
   account?: string
+  /** A single-use owner grant for an already paired device from another account. */
+  authorization?: {
+    token: string
+    clientId: string
+    publicKeyFingerprint: string
+  }
 }
 
 export type StandbyRequest = 'keep' | 'join'
@@ -238,8 +244,8 @@ export interface Welcome {
   host: { name: string; platform: Platform; version: string; systemName?: string }
   /** What the host offers beyond the base protocol. */
   features: string[]
-  /** Who this device is on the host: the owner, for every paired device. */
-  role: 'owner'
+  /** Who this device is on the host: `owner` for same-account paired devices, `guest` for cross-account grants. */
+  role: 'owner' | 'guest'
   /** The device as the host knows it, with the name the owner may have given it when pairing. */
   device: { id: string; name: string }
   /** Whether the device may use the host's terminal; a `terminal` message says when it changes. */
@@ -429,9 +435,32 @@ export function isClientId(value: unknown): value is string {
 /** A hello as the host reads it, or null when it is not one, as with an account that is none. */
 export function parseHello(value: unknown): Hello | null {
   if (typeof value !== 'object' || value === null) return null
-  const { type, protocol, client, role, device, resume, features, standby, account } =
-    value as Record<string, unknown>
+  const {
+    type,
+    protocol,
+    client,
+    role,
+    device,
+    resume,
+    features,
+    standby,
+    account,
+    authorization,
+  } = value as Record<string, unknown>
   if (account !== undefined && !isAccountId(account)) return null
+  if (authorization !== undefined) {
+    if (typeof authorization !== 'object' || authorization === null) return null
+    const { token, clientId, publicKeyFingerprint } = authorization as Record<string, unknown>
+    if (
+      typeof token !== 'string' ||
+      token.length < 16 ||
+      !isClientId(clientId) ||
+      typeof publicKeyFingerprint !== 'string' ||
+      !/^[A-Za-z0-9._-]{2,128}$/.test(publicKeyFingerprint)
+    ) {
+      return null
+    }
+  }
   if (role !== undefined && role !== 'control' && role !== 'data') return null
   if (type !== 'hello' || typeof protocol !== 'object' || protocol === null) return null
   const { min, max } = protocol as Record<string, unknown>
@@ -457,6 +486,18 @@ export function parseHello(value: unknown): Hello | null {
     if (kept.length > 0) hello.features = kept
   }
   if (account !== undefined) hello.account = account
+  if (authorization !== undefined) {
+    const { token, clientId, publicKeyFingerprint } = authorization as {
+      token: string
+      clientId: string
+      publicKeyFingerprint: string
+    }
+    hello.authorization = {
+      token,
+      clientId,
+      publicKeyFingerprint: publicKeyFingerprint.toLowerCase(),
+    }
+  }
   return hello
 }
 
@@ -569,6 +610,7 @@ export function parseWelcome(value: unknown): Welcome | null {
     protocol,
     host,
     features,
+    role,
     device,
     terminal,
     addresses,
@@ -600,7 +642,7 @@ export function parseWelcome(value: unknown): Welcome | null {
     features: Array.isArray(features)
       ? features.filter((feature): feature is string => typeof feature === 'string')
       : [],
-    role: 'owner',
+    role: role === 'guest' ? 'guest' : 'owner',
     device: { id, name: kept },
     terminal: terminal === true,
     addresses: parseAddresses(addresses),

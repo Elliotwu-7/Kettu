@@ -31,6 +31,12 @@ import type { PlanLimitNoticeLevel } from './plan-limits'
 import type { PortError } from './port-rpc'
 import type { ProtocolBridgeFailureCode } from './protocol-bridge'
 import type { DeviceActivity, PairedVia } from './remote/activity'
+import type {
+  CrossAccountPermissionName,
+  CrossAccountRequesterView,
+  CrossAccountRequestView,
+  CrossAccountStatus,
+} from './remote/status'
 import type { NewDevice, PairedDevice, PortDevice } from './remote/device'
 import type {
   DiscoveredHosts,
@@ -1156,6 +1162,36 @@ export type MainToRemoteHost =
       name: string
       by: string | null
     }
+  | {
+      type: 'remote-host:cross-account-request'
+      requestId: number
+      requester: CrossAccountRequesterView
+      permissions: CrossAccountPermissionName[]
+      targetDeviceId?: string
+    }
+  | {
+      type: 'remote-host:cross-account-cancel'
+      requestId: number
+      authorizationRequestId: string
+      requesterAccountId: string
+    }
+  | {
+      type: 'remote-host:cross-account-approve'
+      requestId: number
+      authorizationRequestId: string
+      verificationCode: string
+      permissions?: CrossAccountPermissionName[]
+    }
+  | {
+      type: 'remote-host:cross-account-reject'
+      requestId: number
+      authorizationRequestId: string
+    }
+  | {
+      type: 'remote-host:cross-account-revoke'
+      requestId: number
+      grantId: string
+    }
   // Lists the account's hosts this computer may pair with; answered by remote-host:discovered.
   | { type: 'remote-host:discover'; requestId: number }
   // Pairs with a host remote-host:discover listed, by its relay id, as remote-host:pair-host does:
@@ -1445,6 +1481,8 @@ export interface RemoteHostStatus {
   ownRelay?: OwnRelayStatus
   /** All enabled self-hosted relays with their live status, version, RTT, and features. */
   ownRelays?: OwnRelayStatus[]
+  /** Pending cross-account authorization requests and active owner grants. */
+  crossAccount?: CrossAccountStatus
 }
 
 /** Live status of one self-hosted relay reported by the remote host. */
@@ -1545,6 +1583,18 @@ export type RemoteHostToMain =
   | { type: 'remote-host:discovered'; requestId: number; result: DiscoveredHosts }
   // Whether the answer to remote-host:discovery-answer was the first and counted.
   | { type: 'remote-host:discovery-answer'; requestId: number; counted: boolean }
+  | {
+      type: 'remote-host:cross-account-request-result'
+      requestId: number
+      request: CrossAccountRequestView | null
+    }
+  | {
+      type: 'remote-host:cross-account-answer'
+      requestId: number
+      ok: boolean
+      grantId?: string
+      token?: string
+    }
   // Whether remote-host:rename-device persisted the new name (sent after the updated status).
   | { type: 'remote-host:device-renamed'; requestId: number; renamed: boolean }
   // A device was added, by any path.

@@ -3214,6 +3214,7 @@ export class AgentHost {
       worktrees: this.worktrees,
       antigravityFailover: {
         enabled: () => this.antigravityFailover.enabled(),
+        order: () => this.antigravityFailover.current().order,
         markExhausted: (agentId) => this.antigravityFailover.markExhausted(agentId),
         clearExhausted: (agentId) => this.antigravityFailover.clearExhausted(agentId),
         pickNext: async (currentAgentId, triedAgentIds, model) => {

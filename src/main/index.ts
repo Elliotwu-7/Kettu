@@ -1888,6 +1888,7 @@ async function start(): Promise<void> {
       }),
       ownRelayKeyEnd: accessKeyEnd(primaryKey),
       account: remoteHost.account,
+      ...(status?.crossAccount ? { crossAccount: status.crossAccount } : {}),
     }
   }
   const remoteChanged = (): void => {

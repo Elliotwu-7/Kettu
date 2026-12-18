@@ -311,6 +311,7 @@ export function hello(
   client: Hello['client'],
   device?: Hello['device'],
   account?: string | null,
+  authorization?: Hello['authorization'],
 ): Hello {
   return {
     type: 'hello',
@@ -328,6 +329,7 @@ export function hello(
       DEVICE_LIST_WATCH_FEATURE,
     ],
     ...(account ? { account } : {}),
+    ...(authorization ? { authorization } : {}),
   }
 }
 

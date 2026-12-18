@@ -272,7 +272,28 @@
     "limitAutoSwitched": {
       "title": "Switched to {{to}} automatically",
       "description": "{{from}} reached its {{limit}} limit; automatically handed off to {{to}} on the same model ({{model}}).",
-      "descriptionNoLimit": "{{from}} reached a plan limit; automatically handed off to {{to}} on the same model ({{model}})."
+      "descriptionNoLimit": "{{from}} reached a plan limit; automatically handed off to {{to}} on the same model ({{model}}).",
+      "descriptionAccountClosed": "{{from}} was closed or its credentials were revoked; automatically handed off to {{to}} on the same model ({{model}})."
+    },
+    "accountFallbackFailed": {
+      "title": "Automatic handoff to {{to}} failed",
+      "description": "Could not hand off from {{from}} to {{to}} ({{reason}}). Target error: {{error}}. Choose an account manually to retry."
+    },
+    "accountFallbackNoCandidate": {
+      "title": "No backup account available",
+      "description": "{{from}} failed ({{reason}}), and no eligible same-platform account on the same model is ready. Choose an account manually or retry later."
+    },
+    "accountFallbackUncertainTool": {
+      "title": "Confirmation required before continuing on {{to}}",
+      "description": "{{from}} closed while a tool call was still running. Review whether that action completed before continuing manually."
+    },
+    "contentRestriction": {
+      "title": "Request blocked by content policy",
+      "description": "The provider rejected this content. Kettu kept the current account and did not switch accounts."
+    },
+    "concurrencyLimit": {
+      "title": "Account concurrency limit reached",
+      "description": "This account is temporarily busy. Kettu kept the current account instead of treating it as quota exhaustion."
     },
     "pendingModelSwitchFailed": {
       "title": "Could not switch to the queued model",

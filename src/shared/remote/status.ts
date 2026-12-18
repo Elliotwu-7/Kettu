@@ -22,6 +22,49 @@ export function removalAt(device: Pick<PairedDevice, 'addedAt' | 'lastConnectedA
   return (device.lastConnectedAt ?? device.addedAt) + UNSEEN_DAYS * DAY
 }
 
+export type CrossAccountPermissionName =
+  'sessions' | 'browser' | 'terminal' | 'deviceControl' | 'remoteDesktop'
+
+export interface CrossAccountRequesterView {
+  accountId: string
+  clientId: string
+  deviceName: string
+  platform: string
+  publicKeyFingerprint: string
+}
+
+export interface CrossAccountRequestView {
+  id: string
+  requester: CrossAccountRequesterView
+  ownerAccountId: string
+  targetDeviceId: string
+  permissions: CrossAccountPermissionName[]
+  path: 'encrypted-direct-or-relay'
+  createdAt: number
+  expiresAt: number
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired'
+  verificationCode: string
+}
+
+export interface CrossAccountGrantView {
+  id: string
+  requestId: string
+  requester: CrossAccountRequesterView
+  ownerAccountId: string
+  targetDeviceId: string
+  permissions: CrossAccountPermissionName[]
+  issuedAt: number
+  expiresAt: number
+  redeemedAt: number | null
+  revokedAt: number | null
+  expiredAt: number | null
+}
+
+export interface CrossAccountStatus {
+  requests: CrossAccountRequestView[]
+  grants: CrossAccountGrantView[]
+}
+
 export interface RemoteStatus {
   /**
    * `off` while the setting is; `starting` until the remote host first reports; `on` while it runs;
@@ -56,6 +99,8 @@ export interface RemoteStatus {
    * cannot connect. Absent from older hosts.
    */
   account?: string | null
+  /** Pending cross-account authorization requests and active owner-approved grants. */
+  crossAccount?: CrossAccountStatus
 }
 
 /**

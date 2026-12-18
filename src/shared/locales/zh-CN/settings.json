@@ -3660,6 +3660,24 @@
       "staleMany": "90 天没连过的设备会自动移除。有 {{count}} 台设备快满 90 天了，连上一次就会留下。",
       "removalNote": "90 天没有连接的设备会被移除。"
     },
+    "crossAccount": {
+      "requestTitle": "来自 {{device}}（{{account}}）的跨账号访问请求",
+      "requestMeta": "客户端 {{clientId}} · {{platform}} · 公钥指纹 {{fingerprint}} · 验证码 {{code}} · 过期时间 {{expiresAt}}",
+      "encryptedPath": "通过 Kettu 既有加密配对及直连、P2P 或中继路径建立连接。",
+      "grantTitle": "已授权 {{device}}（{{account}}）",
+      "grantMeta": "客户端 {{clientId}} · 公钥指纹 {{fingerprint}} · 过期时间 {{expiresAt}}",
+      "approve": "批准",
+      "reject": "拒绝",
+      "revoke": "撤销授权",
+      "expiredOrInvalid": "该跨账号授权请求已过期或校验失败。",
+      "permissions": {
+        "sessions": "会话",
+        "browser": "浏览器",
+        "terminal": "终端",
+        "deviceControl": "设备控制",
+        "remoteDesktop": "远程桌面"
+      }
+    },
     "direct": {
       "group": "直连",
       "name": "直连",

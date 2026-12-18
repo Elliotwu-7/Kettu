@@ -11,6 +11,7 @@ import {
 import { openSettingsItem } from '@renderer/stores/view'
 import type { GroupDef, RowDef, SectionDef } from './model'
 import { DevicePage } from './remote-device'
+import { CrossAccountGrantRow, CrossAccountRequestRow } from './cross-account-section'
 import { RemoteDesktopManageRow } from './remote-desktop-row'
 import { DirectPortField, FoundAddresses, OwnAddresses } from './remote-direct'
 import {
@@ -166,6 +167,20 @@ export function useRemoteSection(): SectionDef {
           } satisfies RowDef,
         ]
       : []),
+    ...(status?.crossAccount?.requests ?? []).map((request): RowDef => ({
+      id: `cross-account-request-${request.id}`,
+      setting: 'remote.devices',
+      group: list,
+      layout: 'custom',
+      render: () => <CrossAccountRequestRow request={request} />,
+    })),
+    ...(status?.crossAccount?.grants ?? []).map((grant): RowDef => ({
+      id: `cross-account-grant-${grant.id}`,
+      setting: 'remote.devices',
+      group: list,
+      layout: 'custom',
+      render: () => <CrossAccountGrantRow grant={grant} />,
+    })),
   ]
   // Off, the devices are still listed to rename and remove; only adding one waits.
   if (!enabled) {

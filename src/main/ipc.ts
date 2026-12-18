@@ -1550,6 +1550,37 @@ export function registerIpcHandlers({
     const named = add ? deviceName(name) : ''
     return (await remoteHost.answerDiscovery(pairingCode(requestId), add, named)) ? null : 'gone'
   })
+  handle(
+    'remote:cross-account-approve',
+    3,
+    async (_, authorizationRequestId, verificationCode, permissions) => {
+      if (typeof authorizationRequestId !== 'string' || typeof verificationCode !== 'string') {
+        throw new Error('"remote:cross-account-approve" takes a request id and verification code')
+      }
+      const allowed = new Set(['sessions', 'browser', 'terminal', 'deviceControl', 'remoteDesktop'])
+      const scoped = Array.isArray(permissions)
+        ? permissions.filter(
+            (
+              item,
+            ): item is 'sessions' | 'browser' | 'terminal' | 'deviceControl' | 'remoteDesktop' =>
+              typeof item === 'string' && allowed.has(item),
+          )
+        : undefined
+      return remoteHost.approveCrossAccount(authorizationRequestId, verificationCode, scoped)
+    },
+  )
+  handle('remote:cross-account-reject', 1, async (_, authorizationRequestId) => {
+    if (typeof authorizationRequestId !== 'string') {
+      throw new Error('"remote:cross-account-reject" takes a request id')
+    }
+    return remoteHost.rejectCrossAccount(authorizationRequestId)
+  })
+  handle('remote:cross-account-revoke', 1, async (_, grantId) => {
+    if (typeof grantId !== 'string') {
+      throw new Error('"remote:cross-account-revoke" takes a grant id')
+    }
+    return remoteHost.revokeCrossAccount(grantId)
+  })
   handle('remote:offer', 0, () => remoteOffers.current)
   handle('remote:answer-offer', 2, async (_, clientId, turnOn) => {
     if (typeof clientId !== 'string' || typeof turnOn !== 'boolean') {

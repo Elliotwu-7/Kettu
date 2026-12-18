@@ -162,6 +162,11 @@ import {
   type OutboxWriteTiming,
 } from './outbox'
 import type { PairingCode, PairingCodes } from './pairing'
+import {
+  publicKeyFingerprint,
+  type CrossAccountAuthorization,
+  type CrossAccountPermission,
+} from './cross-account-authorization'
 import { SessionTitles } from './titles'
 import { UploadCounts, UploadError, Uploads } from './uploads'
 
@@ -253,6 +258,8 @@ export interface RemoteServerOptions {
   daemon?(): WelcomeDaemon | null
   /** A device that was not paired was added, by any path. */
   joined?(device: PairedDevice, via: JoinedVia): void
+  /** Owner-approved grants for already paired devices from another account. */
+  crossAccount?: CrossAccountAuthorization
   /** The relay regions, which devices that read them hear of; none without the relay. */
   regions?: ServerRegions
   /** The devices' notifications, which a host without its signing key has none of. */
@@ -334,6 +341,7 @@ export class RemoteServer {
   private readonly sessions = new Set<DeviceSession>()
   /** 已完成认证并运行独立 Data Lane 协议的数据面连接，与控制面会话物理隔离。 */
   private readonly dataLanes = new Set<HostDataLane>()
+  private readonly crossAccountConnections = new Map<string, DeviceConnection>()
   /** 数据面流路由器，供插件总线、受控端口转发与文件收件箱模块注册流处理器。 */
   readonly dataLaneRouter: DataLaneRouter
   /** Each session's token for its device's next hello to resume it, used once. */
@@ -375,6 +383,40 @@ export class RemoteServer {
     return this.options.account?.() ?? null
   }
 
+  /** Revokes an owner grant and closes every control/data connection using it immediately. */
+  revokeCrossAccount(grantId: string): boolean {
+    const authorization = this.options.crossAccount
+    if (!authorization) return false
+    const summary = authorization.grantById(grantId)
+    if (!authorization.revoke(grantId)) return false
+    for (const connection of this.crossAccountConnections.values()) {
+      if (connection.crossAccountGrantId === grantId) void connection.close('removed')
+    }
+    for (const session of this.sessions) {
+      if (session.crossAccountGrantId === grantId) void session.close('removed')
+    }
+    if (summary) {
+      const targetFp = summary.requester.publicKeyFingerprint
+      for (const lane of this.dataLanes) {
+        if (publicKeyFingerprint(lane.device.publicKey) === targetFp) void lane.close('removed')
+      }
+      const paired = this.options.devices
+        .list()
+        .find((device) => publicKeyFingerprint(device.publicKey) === targetFp)
+      if (paired) void this.removeDevice(paired.id, 'owner')
+    }
+    this.options.changed()
+    return true
+  }
+
+  registerCrossAccountConnection(id: string, connection: DeviceConnection): void {
+    this.crossAccountConnections.set(id, connection)
+  }
+
+  unregisterCrossAccountConnection(id: string): void {
+    this.crossAccountConnections.delete(id)
+  }
+
   /** WebRTC peer-to-peer backend when loaded on this host. */
   peers(): PeerSystem | null {
     return this.options.peers?.() ?? null
@@ -386,6 +428,27 @@ export class RemoteServer {
    */
   accountChanged(): void {
     const account = this.account
+    const authorization = this.options.crossAccount
+    if (authorization) {
+      const revoked = new Set(authorization.revokeForAccountChange(account))
+      if (revoked.size > 0) {
+        for (const connection of this.crossAccountConnections.values()) {
+          if (connection.crossAccountGrantId && revoked.has(connection.crossAccountGrantId)) {
+            void connection.close('other_account')
+          }
+        }
+        for (const session of this.sessions) {
+          if (session.crossAccountGrantId && revoked.has(session.crossAccountGrantId)) {
+            void session.close('other_account')
+          }
+        }
+        for (const lane of this.dataLanes) {
+          const fp = publicKeyFingerprint(lane.device.publicKey)
+          if (authorization.isKeyRevoked(fp)) void lane.close('other_account')
+        }
+        this.options.changed()
+      }
+    }
     if (account === null) return
     const away = (id: string | undefined): boolean => {
       const device = id === undefined ? null : this.options.devices.get(id)
@@ -518,6 +581,12 @@ export class RemoteServer {
 
   /** Forgets a device and ends its sessions at once. */
   async removeDevice(id: string, by: 'owner' | 'unseen' | 'reset' = 'owner'): Promise<boolean> {
+    const existing = this.options.devices.get(id)
+    if (existing && this.options.crossAccount) {
+      this.options.crossAccount.revokeByPublicKeyFingerprint(
+        publicKeyFingerprint(existing.publicKey),
+      )
+    }
     // The store forgets the device before its write, so a handshake meanwhile finds it removed.
     const removing = this.options.devices.remove(id)
     const closing = [
@@ -614,6 +683,23 @@ export class RemoteServer {
 
   /** Removes the devices not seen for 90 days; one with a session open now is seen. */
   async sweep(): Promise<void> {
+    const authorization = this.options.crossAccount
+    if (authorization) {
+      const closed = new Set(
+        authorization
+          .expireAndListConnections()
+          .filter((connection) => connection.closedAt !== null)
+          .map((connection) => connection.id),
+      )
+      for (const [id, connection] of this.crossAccountConnections) {
+        if (closed.has(id)) void connection.close('other_account')
+      }
+      for (const session of this.sessions) {
+        if (session.crossAccountConnectionId && closed.has(session.crossAccountConnectionId)) {
+          void session.close('other_account')
+        }
+      }
+    }
     const open = new Set([...this.sessions].map((session) => session.device.id))
     const now = this.now()
     for (const device of this.options.devices.list()) {
@@ -627,6 +713,10 @@ export class RemoteServer {
   async reset(): Promise<void> {
     this.options.pairing.stop()
     this.options.discovery?.stop()
+    this.options.crossAccount?.reset()
+    for (const connection of this.crossAccountConnections.values()) {
+      void connection.close('removed')
+    }
     for (const device of this.options.devices.list()) await this.removeDevice(device.id, 'reset')
     await this.options.devices.clearRemoved()
     await Promise.all([this.options.devices.flush(), this.options.activity.flush()])
@@ -807,6 +897,10 @@ interface Discovery {
 /** One connection of a device: its handshake and hello, then the session it opened or resumed. */
 class DeviceConnection {
   device: PairedDevice | null = null
+  private remotePublicKey: Uint8Array | null = null
+  crossAccountGrantId: string | null = null
+  private crossAccountConnectionId: string | null = null
+  private crossAccountPermissions: ReadonlySet<CrossAccountPermission> | null = null
   /** Whether the device's hello said it reads `relay.regions`. */
   readsRegions = false
   /** 客户端是否在 hello 中声明支持超过 64 KiB 的大响应走字节流分块传输。 */
@@ -947,6 +1041,7 @@ class DeviceConnection {
         prologue: DISCOVER_PROLOGUE,
         accept: (key) => {
           publicKey = key
+          this.remotePublicKey = key
           return true
         },
       })
@@ -1036,9 +1131,12 @@ class DeviceConnection {
         staticKey: options.staticKey,
         accept: (publicKey) => {
           named = true
+          this.remotePublicKey = publicKey
           this.device = options.devices.withKey(publicKey)
           this.removed = this.device ? null : options.devices.removedWithKey(publicKey)
-          return this.device !== null || this.removed !== null
+          if (this.device !== null || this.removed !== null) return true
+          const fp = publicKeyFingerprint(Buffer.from(publicKey).toString('base64'))
+          return options.crossAccount?.hasActiveGrantForKey(fp) === true
         },
       })
       await responder.readMessage(message)
@@ -1068,6 +1166,7 @@ class DeviceConnection {
         // Any key may pair; nothing is trusted until the message's last tag shows the secret.
         accept: (key) => {
           publicKey = key
+          this.remotePublicKey = key
           return true
         },
       })
@@ -1119,19 +1218,58 @@ class DeviceConnection {
     const account = hello.account ?? null
     const hostAccount = this.server.account
     if (account !== null && hostAccount !== null && account !== hostAccount) {
-      // Neither a failed try at the code nor a request the owner hears of: the code stays open.
-      if (this.device) this.server.options.devices.noteAccount(this.device.id, account)
-      this.server.options.log(
-        'info',
-        `Turned away ${this.device ? `device ${this.device.id}` : 'a device'} of another account`,
-      )
-      return void this.close('other_account')
+      const authorization = this.server.options.crossAccount
+      const grant = hello.authorization
+      const verifiedFp = this.remotePublicKey
+        ? publicKeyFingerprint(Buffer.from(this.remotePublicKey).toString('base64'))
+        : null
+      const grantMatchesKey =
+        grant !== undefined && verifiedFp !== null && grant.publicKeyFingerprint === verifiedFp
+      const connected =
+        authorization && grant && grantMatchesKey
+          ? authorization.connect({
+              token: grant.token,
+              accountId: account,
+              clientId: grant.clientId,
+              publicKeyFingerprint: verifiedFp,
+            })
+          : null
+      if (!connected?.ok) {
+        // A failed authorization attempt never tells the requester whether this host exists.
+        if (this.device) this.server.options.devices.noteAccount(this.device.id, account)
+        this.server.options.log(
+          'info',
+          `Turned away ${this.device ? `device ${this.device.id}` : 'a device'} of another account`,
+        )
+        const closeReason = connected?.code === 'revoked' ? 'removed' : 'other_account'
+        return void this.close(closeReason)
+      }
+      this.crossAccountGrantId = connected.connection.grantId
+      this.crossAccountConnectionId = connected.connection.id
+      this.crossAccountPermissions = new Set(connected.connection.permissions)
+      this.server.registerCrossAccountConnection(connected.connection.id, this)
+      if (!this.device && !joining && this.remotePublicKey) {
+        const added = await this.server.addDevice(
+          {
+            publicKey: Buffer.from(this.remotePublicKey).toString('base64'),
+            name: normalizeDeviceName(hello.device?.name) ?? grant!.clientId,
+            model: hello.device?.model ?? '',
+            kind: hello.client.kind,
+            platform: hello.client.platform,
+            account,
+          },
+          'code',
+        )
+        if (!added || this.state !== 'hello') return void this.close('invalid')
+        this.device = added
+        this.removed = null
+      }
     }
     const device = this.discovery
       ? await this.confirmDiscovery(hello)
       : this.pairing
         ? await this.confirm(hello)
-        : known && this.server.options.devices.get(known.id)
+        : (this.device ?? (known && this.server.options.devices.get(known.id)))
     if (this.state !== 'hello' && this.state !== 'confirming') return
     if (!device) {
       if (joining) return this.close('invalid')
@@ -1197,7 +1335,10 @@ class DeviceConnection {
     const port = await this.server.options.openAgentPort({
       id: device.id,
       name: device.name,
-      ...(hello.features?.includes(BROWSER_FEATURE) ? { browser: true as const } : {}),
+      ...(hello.features?.includes(BROWSER_FEATURE) &&
+      (!this.crossAccountPermissions || this.crossAccountPermissions.has('browser'))
+        ? { browser: true as const }
+        : {}),
       ...(hello.features?.includes(IMAGE_REFS_FEATURE) ? { imageRefs: true as const } : {}),
       ...(hello.features?.includes(TOOL_DIGESTS_FEATURE) ? { toolDigests: true as const } : {}),
       ...(hello.features?.includes(TOOL_OUTPUT_APPEND_FEATURE)
@@ -1209,7 +1350,15 @@ class DeviceConnection {
     })
     if (this.state !== 'opening') return port?.close()
     if (!port) return this.close('unavailable')
-    const session = new DeviceSession(this.server, this.device, version, port)
+    const session = new DeviceSession(
+      this.server,
+      this.device,
+      version,
+      port,
+      this.crossAccountPermissions,
+      this.crossAccountGrantId,
+      this.crossAccountConnectionId,
+    )
     this.session = session
     this.state = 'session'
     session.start(this)
@@ -1359,6 +1508,10 @@ class DeviceConnection {
     clearTimeout(this.timer)
     this.keepalive?.stop()
     this.transport.close()
+    if (this.crossAccountConnectionId) {
+      this.server.unregisterCrossAccountConnection(this.crossAccountConnectionId)
+      this.crossAccountConnectionId = null
+    }
     if (this.pairing) this.server.options.pairing.release(this.pairing.code)
     if (this.discovery) this.server.options.discovery?.release(this.discovery.slot)
     if (this.dataLane) {
@@ -1451,16 +1604,25 @@ class DeviceSession {
   /** Whether the latest welcome advertised P2P signaling, and this session's responder state. */
   private offersP2p = false
   private p2p: PeerAnswers | null = null
+  private readonly crossAccountPermissions: ReadonlySet<CrossAccountPermission> | null
+  readonly crossAccountGrantId: string | null
+  readonly crossAccountConnectionId: string | null
 
   constructor(
     private readonly server: RemoteServer,
     public device: PairedDevice,
     readonly version: number,
     port: PortChannel,
+    crossAccountPermissions: ReadonlySet<CrossAccountPermission> | null = null,
+    crossAccountGrantId: string | null = null,
+    crossAccountConnectionId: string | null = null,
   ) {
     const { options } = server
     this.now = options.now ?? Date.now
     this.port = port
+    this.crossAccountPermissions = crossAccountPermissions
+    this.crossAccountGrantId = crossAccountGrantId
+    this.crossAccountConnectionId = crossAccountConnectionId
     this.resumable = version >= RESUME_VERSION
     this.standbys = version >= KEEPALIVE_VERSION
     this.outbox = new Outbox({
@@ -1555,7 +1717,10 @@ class DeviceSession {
         ...(connection.deviceListWatch ? { deviceListWatch: true as const } : {}),
       },
       viaMainRelay: () => this.connection?.viaMainRelay === true,
-      open: (portDevice) => server.options.openDevicePort?.(portDevice) ?? Promise.resolve(null),
+      open: (portDevice) =>
+        this.crossAccountPermissions && !this.crossAccountPermissions.has('deviceControl')
+          ? Promise.resolve(null)
+          : (server.options.openDevicePort?.(portDevice) ?? Promise.resolve(null)),
       send: (value) => this.send(value),
       log: server.options.log,
     })
@@ -1569,7 +1734,9 @@ class DeviceSession {
             : 'direct',
       viaBlockedRelay: () => this.connection?.viaBlockedRdRelay === true,
       open: (portDevice, via) =>
-        server.options.openRemoteDesktopPort?.(portDevice, via) ?? Promise.resolve(null),
+        this.crossAccountPermissions && !this.crossAccountPermissions.has('remoteDesktop')
+          ? Promise.resolve(null)
+          : (server.options.openRemoteDesktopPort?.(portDevice, via) ?? Promise.resolve(null)),
       send: (value) => this.send(value),
       log: server.options.log,
     })
@@ -1941,7 +2108,9 @@ class DeviceSession {
       ],
       role: this.role,
       device: { id: this.device.id, name: this.device.name },
-      terminal: this.server.terminal,
+      terminal: this.crossAccountPermissions
+        ? this.server.terminal && this.crossAccountPermissions.has('terminal')
+        : this.server.terminal,
       addresses: this.server.addresses,
       ...this.server.relay(),
       ...(this.token ? { resume: this.token } : {}),
@@ -2054,7 +2223,10 @@ class DeviceSession {
     const { server } = this
     return new DeviceTerminal({
       device: { id: device.id, name: device.name },
-      allowed: () => server.terminal,
+      allowed: () =>
+        this.crossAccountPermissions
+          ? server.terminal && this.crossAccountPermissions.has('terminal')
+          : server.terminal,
       open: (portDevice) => server.options.openTerminalPort?.(portDevice) ?? Promise.resolve(null),
       send: (value) => this.send(value),
       opened: (terminalId, projectPath) =>
@@ -2073,6 +2245,17 @@ class DeviceSession {
     // The remote host's own requests on the port have negative ids, and their answers stay here.
     if (typeof id === 'number' && id < 0) {
       this.server.options.log('warn', `Device ${this.device.id} sent a request with a negative id`)
+      return
+    }
+    const requiredPermission = this.permissionForMethod(typeof method === 'string' ? method : null)
+    if (requiredPermission && !this.crossAccountPermissions?.has(requiredPermission)) {
+      if (typeof id === 'number') {
+        this.send({
+          type: 'error',
+          id,
+          error: { code: 'permission_denied', message: t('remote.crossAccountPermissionDenied') },
+        })
+      }
       return
     }
     const refused =
@@ -2119,6 +2302,22 @@ class DeviceSession {
     const named = findPlaces(value as Record<string, unknown>, 'params', isUploadRef)
     if (named.length === 0) return this.forward(value)
     void this.withUploads(value, id, named)
+  }
+
+  private permissionForMethod(method: string | null): CrossAccountPermission | null {
+    if (!this.crossAccountPermissions || method === null) return null
+    const raw: unknown = method
+    if (method.startsWith('terminal.') || isTerminalMethod(raw)) return 'terminal'
+    if (method.startsWith('devices.') || isDeviceMethod(raw)) return 'deviceControl'
+    if (
+      method.startsWith('remoteDesktop.') ||
+      method.startsWith('remote-desktop.') ||
+      isRemoteDesktopRpcMethod(raw)
+    ) {
+      return 'remoteDesktop'
+    }
+    if (method.startsWith('browser.')) return 'browser'
+    return 'sessions'
   }
 
   /**

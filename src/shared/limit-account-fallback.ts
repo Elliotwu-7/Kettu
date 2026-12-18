@@ -170,6 +170,10 @@ export interface LimitBackupAccountCandidate {
   credentialExpired?: boolean
   /** Optional surface-specific startability check (e.g. `canStart` in renderer). */
   startable?: boolean
+  /** Optional concurrency availability check; false excludes candidates with full concurrency slots. */
+  hasConcurrencySlot?: boolean
+  /** Optional explicit user relay preference rank (lower value = higher priority); ties fall back to remaining quota. */
+  preferenceRank?: number
   /** Cached config options for this candidate account (including its supported models). */
   config?: readonly ConfigOption[]
   /** Cached model-specific thought levels keyed by model value, if known. */
@@ -207,6 +211,7 @@ export function isCandidateAccountReady(candidate: LimitBackupAccountCandidate):
   if (candidate.registered === false) return false
   if (candidate.disabled || candidate.hidden || candidate.uninstalled) return false
   if (candidate.startable === false) return false
+  if (candidate.hasConcurrencySlot === false) return false
   if (candidate.state !== 'ready' && candidate.state !== 'available') return false
   if (candidate.signIn === 'required' || candidate.credentialExpired === true) return false
   return true
@@ -282,7 +287,11 @@ export function selectLimitBackupAccount(
   if (!source) return null
 
   const sourceHarness = harnessOf(input.currentAgentId)
-  const eligible: { selected: SelectedLimitBackupAccount; order: number }[] = []
+  const eligible: {
+    selected: SelectedLimitBackupAccount
+    order: number
+    preferenceRank: number
+  }[] = []
 
   for (let i = 0; i < input.candidates.length; i += 1) {
     const candidate = input.candidates[i]!
@@ -304,6 +313,7 @@ export function selectLimitBackupAccount(
 
     eligible.push({
       order: i,
+      preferenceRank: candidate.preferenceRank ?? 0,
       selected: {
         agentId: candidate.id,
         name: candidate.name,
@@ -319,6 +329,7 @@ export function selectLimitBackupAccount(
   if (eligible.length === 0) return null
 
   eligible.sort((a, b) => {
+    if (a.preferenceRank !== b.preferenceRank) return a.preferenceRank - b.preferenceRank
     const remA = a.selected.remainingPercent ?? -1
     const remB = b.selected.remainingPercent ?? -1
     if (remB !== remA) return remB - remA

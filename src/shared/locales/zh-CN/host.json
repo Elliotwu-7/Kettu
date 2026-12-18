@@ -269,7 +269,28 @@
     "limitAutoSwitched": {
       "title": "已自动切换至 {{to}} 继续",
       "description": "{{from}} 触发{{limit}}限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。",
-      "descriptionNoLimit": "{{from}} 触发套餐限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。"
+      "descriptionNoLimit": "{{from}} 触发套餐限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。",
+      "descriptionAccountClosed": "{{from}} 已关闭或凭据已撤销，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。"
+    },
+    "accountFallbackFailed": {
+      "title": "自动接力至 {{to}} 失败",
+      "description": "无法从 {{from}} 自动接力至 {{to}}（原因：{{reason}}）。目标账号错误：{{error}}。可手动选择账号后重试。"
+    },
+    "accountFallbackNoCandidate": {
+      "title": "暂无可用的同平台备用账号",
+      "description": "{{from}} 遇到{{reason}}，当前没有满足同平台同模型且可用的备用账号。请手动切换账号或稍后重试。"
+    },
+    "accountFallbackUncertainTool": {
+      "title": "需确认后才能在 {{to}} 继续",
+      "description": "{{from}} 在工具调用执行期间关闭，无法确认该调用是否已提交。请确认结果后再手动继续。"
+    },
+    "contentRestriction": {
+      "title": "内容受限，已保留当前账号",
+      "description": "服务商因内容或策略限制拒绝了请求。Kettu 不会通过切换账号绕过内容限制。"
+    },
+    "concurrencyLimit": {
+      "title": "当前账号并发已满",
+      "description": "当前账号临时过载或达到并发上限。Kettu 已保留当前账号，未按额度耗尽切换账号。"
     },
     "crossAccountAuthorization": {
       "pendingTitle": "来自 {{device}} 的跨账号访问请求",

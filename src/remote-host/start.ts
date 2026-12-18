@@ -123,6 +123,7 @@ import type {
   RemoteDesktopBinaryViewerOpenParams,
   RemoteDesktopViewerInbound,
 } from '@shared/remote-desktop'
+import { CrossAccountAuthorization } from './cross-account-authorization'
 import { PairingCodes } from './pairing'
 import { loadPeers } from './peers'
 import {
@@ -984,6 +985,7 @@ export function startRemoteHost(
       relay: pairingRelay,
       send: (codeId, state) => send({ type: 'remote-host:pairing', codeId, pairing: state }),
     })
+    const crossAccount = new CrossAccountAuthorization()
     const allCloudLegs = (): (RelayStatus & { hostRtt: number | null })[] => {
       const seen = new Set<string>()
       const legs: (RelayStatus & { hostRtt: number | null })[] = []
@@ -1065,6 +1067,7 @@ export function startRemoteHost(
           : {}),
         ...(primaryOwn ? { ownRelay: primaryOwn } : {}),
         ownRelays: ownStatuses,
+        crossAccount: crossAccount.snapshot(),
       }
     }
     let ready = false
@@ -1077,6 +1080,7 @@ export function startRemoteHost(
       activity,
       pairing,
       discovery,
+      crossAccount,
       host: {
         name: hostName,
         platform,
@@ -1970,6 +1974,72 @@ export function startRemoteHost(
           () => reply(false),
         )
         if (!answered) reply(false)
+        break
+      }
+      case 'remote-host:cross-account-approve': {
+        const { requestId, authorizationRequestId, verificationCode, permissions } = message
+        if (!Number.isSafeInteger(requestId)) break
+        const reply = (ok: boolean): void =>
+          send({ type: 'remote-host:cross-account-answer', requestId, ok })
+        if (
+          typeof authorizationRequestId !== 'string' ||
+          typeof verificationCode !== 'string' ||
+          !account
+        ) {
+          reply(false)
+          break
+        }
+        const ok = withServing(
+          ({ server: s }) => {
+            const grant = s.options.crossAccount?.approve(
+              authorizationRequestId,
+              account!,
+              verificationCode,
+              permissions,
+            )
+            if (grant) s.options.changed()
+            reply(Boolean(grant))
+          },
+          () => reply(false),
+        )
+        if (!ok) reply(false)
+        break
+      }
+      case 'remote-host:cross-account-reject': {
+        const { requestId, authorizationRequestId } = message
+        if (!Number.isSafeInteger(requestId)) break
+        const reply = (ok: boolean): void =>
+          send({ type: 'remote-host:cross-account-answer', requestId, ok })
+        if (typeof authorizationRequestId !== 'string' || !account) {
+          reply(false)
+          break
+        }
+        const ok = withServing(
+          ({ server: s }) => {
+            const rejected =
+              s.options.crossAccount?.reject(authorizationRequestId, account!) === true
+            if (rejected) s.options.changed()
+            reply(rejected)
+          },
+          () => reply(false),
+        )
+        if (!ok) reply(false)
+        break
+      }
+      case 'remote-host:cross-account-revoke': {
+        const { requestId, grantId } = message
+        if (!Number.isSafeInteger(requestId)) break
+        const reply = (ok: boolean): void =>
+          send({ type: 'remote-host:cross-account-answer', requestId, ok })
+        if (typeof grantId !== 'string') {
+          reply(false)
+          break
+        }
+        const ok = withServing(
+          ({ server: s }) => reply(s.revokeCrossAccount(grantId)),
+          () => reply(false),
+        )
+        if (!ok) reply(false)
         break
       }
       case 'remote-host:add-reverse-host': {

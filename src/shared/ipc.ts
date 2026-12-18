@@ -73,7 +73,7 @@ import type {
 import type { PairingState } from './remote/pairing'
 import type { RedeemShortPairingResult, ShortPairingCode } from './remote/short-pairing'
 import type { DirectAddress } from './remote/protocol'
-import type { RemoteStatus } from './remote/status'
+import type { CrossAccountPermissionName, RemoteStatus } from './remote/status'
 import type { DiscoveredLoopbackPort, UserForwardsStatus } from './remote/user-forwards'
 import type { HostInboxStatus } from './remote/inbox'
 import type {
@@ -726,6 +726,22 @@ export interface IpcInvokeContract {
   'remote:discovery-answer': {
     args: [requestId: number, add: boolean, name: string]
     result: 'gone' | null
+  }
+  'remote:cross-account-approve': {
+    args: [
+      authorizationRequestId: string,
+      verificationCode: string,
+      permissions?: CrossAccountPermissionName[],
+    ]
+    result: boolean
+  }
+  'remote:cross-account-reject': {
+    args: [authorizationRequestId: string]
+    result: boolean
+  }
+  'remote:cross-account-revoke': {
+    args: [grantId: string]
+    result: boolean
   }
   // Whether to let another client of the account use this computer: null when nothing is asked.
   'remote:offer': { args: []; result: RemoteOffer | null }
@@ -1447,6 +1463,13 @@ export interface KettuApi {
      * answered elsewhere first, or ended.
      */
     answerDiscovery(requestId: number, add: boolean, name: string): Promise<'gone' | null>
+    approveCrossAccount?(
+      authorizationRequestId: string,
+      verificationCode: string,
+      permissions?: CrossAccountPermissionName[],
+    ): Promise<boolean>
+    rejectCrossAccount?(authorizationRequestId: string): Promise<boolean>
+    revokeCrossAccount?(grantId: string): Promise<boolean>
     onDiscovery(listener: (event: DiscoveryRequestEvent) => void): () => void
     /**
      * A device joined the host: a browser hears it from its host, while the desktop app's own

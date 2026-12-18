@@ -28,6 +28,7 @@ import type { ActiveUserForwardTunnel, DiscoveredLoopbackPort } from '@shared/re
 import { pushedAttention } from '@shared/attention'
 import type { BrowserForward } from '@shared/browser'
 import type { DeviceActivity } from '@shared/remote/activity'
+import type { CrossAccountPermissionName } from '@shared/remote/status'
 import { isDirectStatus } from '@shared/remote/address'
 import {
   parseDiscoveredHosts,
@@ -808,6 +809,45 @@ export class RemoteHost {
       by,
     }))
     return answer?.type === 'remote-host:discovery-answer' && answer.counted === true
+  }
+
+  /** Approves a pending cross-account authorization request with matching verification code and scoped permissions. */
+  async approveCrossAccount(
+    authorizationRequestId: string,
+    verificationCode: string,
+    permissions?: CrossAccountPermissionName[],
+  ): Promise<boolean> {
+    if (!this.serving) return false
+    const answer = await this.request((requestId) => ({
+      type: 'remote-host:cross-account-approve',
+      requestId,
+      authorizationRequestId,
+      verificationCode,
+      ...(permissions ? { permissions } : {}),
+    }))
+    return answer?.type === 'remote-host:cross-account-answer' && answer.ok === true
+  }
+
+  /** Rejects a pending cross-account authorization request. */
+  async rejectCrossAccount(authorizationRequestId: string): Promise<boolean> {
+    if (!this.serving) return false
+    const answer = await this.request((requestId) => ({
+      type: 'remote-host:cross-account-reject',
+      requestId,
+      authorizationRequestId,
+    }))
+    return answer?.type === 'remote-host:cross-account-answer' && answer.ok === true
+  }
+
+  /** Revokes an active cross-account grant and closes all control/data connections immediately. */
+  async revokeCrossAccount(grantId: string): Promise<boolean> {
+    if (!this.serving) return false
+    const answer = await this.request((requestId) => ({
+      type: 'remote-host:cross-account-revoke',
+      requestId,
+      grantId,
+    }))
+    return answer?.type === 'remote-host:cross-account-answer' && answer.ok === true
   }
 
   /**
@@ -1974,6 +2014,7 @@ export class RemoteHost {
         break
       case 'remote-host:activity':
       case 'remote-host:discovery-answer':
+      case 'remote-host:cross-account-answer':
       case 'remote-host:device-renamed':
       case 'remote-host:reverse-host':
       case 'remote-host:events-flushed':

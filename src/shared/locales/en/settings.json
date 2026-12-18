@@ -3695,6 +3695,24 @@
       "staleMany": "Devices not connected for 90 days are removed. {{count}} devices are close to it; connecting once keeps each of them.",
       "removalNote": "A device that doesn’t connect for 90 days is removed."
     },
+    "crossAccount": {
+      "requestTitle": "Cross-account request from {{device}} ({{account}})",
+      "requestMeta": "Client {{clientId}} · {{platform}} · Key {{fingerprint}} · Code {{code}} · Expires {{expiresAt}}",
+      "encryptedPath": "Uses Kettu’s encrypted pairing over direct, P2P, or relay paths.",
+      "grantTitle": "Authorized {{device}} ({{account}})",
+      "grantMeta": "Client {{clientId}} · Key {{fingerprint}} · Expires {{expiresAt}}",
+      "approve": "Approve",
+      "reject": "Reject",
+      "revoke": "Revoke access",
+      "expiredOrInvalid": "This cross-account authorization request expired or could not be approved.",
+      "permissions": {
+        "sessions": "Sessions",
+        "browser": "Browser",
+        "terminal": "Terminal",
+        "deviceControl": "Device control",
+        "remoteDesktop": "Remote desktop"
+      }
+    },
     "direct": {
       "group": "Direct connections",
       "name": "Direct connections",

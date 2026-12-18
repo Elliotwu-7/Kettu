@@ -4,6 +4,7 @@
     "hostCouldNotAnswer": "The host could not answer",
     "hostSilent": "The host did not answer \"{{method}}\" in time",
     "deviceMayNotCall": "A paired device may not call \"{{method}}\"",
+    "crossAccountPermissionDenied": "This account is not authorized for that action",
     "noNotifications": "This host sends no notifications",
     "notPaired": "The device is no longer paired",
     "uploadUnreadable": "An upload could not be read",

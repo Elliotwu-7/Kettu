@@ -214,6 +214,7 @@ import {
   RunningSend,
   SendKey,
   ShellPicker,
+  SidebarActivityTime,
   SidebarAutoFollow,
   SidebarHover,
   SidebarPins,
@@ -797,6 +798,12 @@ export function useAppearanceSection(): SectionDef {
         setting: 'appearance.sidebar-auto-follow',
         group: sidebar,
         render: () => <SidebarAutoFollow label={t('appearance.sidebarAutoFollow.name')} />,
+      },
+      {
+        id: 'sidebar-activity-time',
+        setting: 'appearance.sidebar-activity-time',
+        group: sidebar,
+        render: () => <SidebarActivityTime label={t('appearance.sidebarActivityTime.name')} />,
       },
       {
         id: 'close-side-panel-with-last-tab',

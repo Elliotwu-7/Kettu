@@ -4146,11 +4146,29 @@ describe('BotManager & BotTools', () => {
     manager.portClosed('port-remote')
     expect(manager.showingPortsForMainSession(mainSessionId)).toEqual([])
 
-    // Resetting the main conversation stops treating the retired main session as shown.
-    await manager.show(bot.id, 'port-desktop')
+    // Resetting the main conversation clears explicit shownChats on the moved-out main session
+    // so the retired chat stops counting as shown and the next main session is tracked immediately.
+    await manager.show(bot.id, 'port-desktop', mainSessionId)
     expect(manager.showingPortsForMainSession(mainSessionId)).toEqual(['port-desktop'])
     await manager.resetMain(bot.id)
     expect(manager.showingPortsForMainSession(mainSessionId)).toEqual([])
+
+    const nextMain = await manager.sendMain(
+      { botId: bot.id, text: 'Fresh topic' },
+      { portId: 'port-desktop' },
+    )
+    expect(manager.showingPortsForMainSession(nextMain.sessionId)).toEqual(['port-desktop'])
+
+    // Opening a brand-new sibling chat and sending its first message immediately binds the sending
+    // desktop port to the new chat session before any follow-up bots.show round-trip arrives.
+    const createdChat = await manager.newChat(bot.id)
+    await manager.show(bot.id, 'port-desktop')
+    const sentSibling = await manager.sendChat(
+      { botId: bot.id, chatId: createdChat.chatId, text: 'Open roles settings' },
+      { portId: 'port-desktop' },
+    )
+    expect(manager.showingPortsForMainSession(sentSibling.sessionId)).toEqual(['port-desktop'])
+    expect(manager.showingPortsForMainSession(nextMain.sessionId)).toEqual([])
   })
 
   it('runs owner dispatches up to a full grant with mode/serviceTier and caps external channels at read-only', async () => {
@@ -4787,6 +4805,11 @@ describe('BotManager & BotTools', () => {
     // 3. Explicit Bot follow-up via sendToWorkSession still re-arms and delivers one report when done.
     await manager.sendToWorkSession(req.id, 'Please also run verification')
     expect((await manager.workOf(bot.id)).find((w) => w.id === req.id)?.status).toBe('running')
+    await manager.onLocalSessionUpdate({
+      sessionId: workSessionId,
+      status: 'running',
+      permissionCount: 0,
+    })
     await manager.onLocalSessionUpdate({
       sessionId: workSessionId,
       status: 'ready',
@@ -9739,9 +9762,9 @@ describe('Bots hand work along a chain started by the user, and private Bots (#4
     manager = makeManager()
     await manager.load()
 
-    // Only today's unarchived failure counts toward needsYouCount; yesterday's does not stick.
+    // Failed items stay in Not done without driving the Needs you dot; archiveRequest still archives them cleanly.
     const before = await manager.get(bot.id)
-    expect(before.needsYouCount).toBe(1)
+    expect(before.needsYouCount).toBe(0)
 
     const archived = await manager.archiveRequest('req-fail-today')
     expect(archived.archivedAt).toEqual(expect.any(Number))

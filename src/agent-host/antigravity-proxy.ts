@@ -59,6 +59,14 @@ function yamlScalar(value: string | number | boolean): string {
   return JSON.stringify(value)
 }
 
+function decodeYamlUnicode8(input: string): string {
+  return input.replace(/(?<!\\)((?:\\\\)*)\\U([0-9A-Fa-f]{8})/g, (match, slashes: string, hex: string) => {
+    const cp = Number.parseInt(hex, 16)
+    if (cp > 0x10ffff) return match
+    return `${slashes}${String.fromCodePoint(cp)}`
+  })
+}
+
 function unquoteYaml(raw: string): string {
   const trimmed = raw.trim()
   if (
@@ -66,10 +74,11 @@ function unquoteYaml(raw: string): string {
     (trimmed.startsWith("'") && trimmed.endsWith("'"))
   ) {
     if (trimmed.startsWith('"')) {
+      const normalized = decodeYamlUnicode8(trimmed)
       try {
-        return JSON.parse(trimmed) as string
+        return JSON.parse(normalized) as string
       } catch {
-        return trimmed.slice(1, -1)
+        return normalized.slice(1, -1)
       }
     }
     return trimmed.slice(1, -1).replace(/''/g, "'")
@@ -584,6 +593,19 @@ export function buildMihomoRuntimeYaml(params: {
     'ipv6: false',
     ...(iface ? [`interface-name: ${yamlScalar(iface)}`] : []),
     `external-controller: 127.0.0.1:${params.controllerPort}`,
+    // Explicit DNS avoids FakeIP / VPN split-DNS (e.g. Clash TUN 198.18.0.2 or Tailscale utun DNS)
+    // breaking domain-based proxy server resolution when egress is pinned to a physical interface.
+    'dns:',
+    '  enable: true',
+    '  enhanced-mode: redir-host',
+    '  default-nameserver:',
+    '    - 223.5.5.5',
+    '    - 119.29.29.29',
+    '    - 1.1.1.1',
+    '  nameserver:',
+    '    - 223.5.5.5',
+    '    - 119.29.29.29',
+    '    - 1.1.1.1',
     'proxies:',
     ...params.rawYamlProxies,
     'proxy-groups:',

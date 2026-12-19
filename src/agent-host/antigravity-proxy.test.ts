@@ -63,6 +63,9 @@ proxy-groups:
     expect(runtime).toContain('bind-address: 127.0.0.1')
     expect(runtime).toContain('mode: global')
     expect(runtime).toContain('interface-name: "en0"')
+    expect(runtime).toContain('dns:')
+    expect(runtime).toContain('enhanced-mode: redir-host')
+    expect(runtime).toContain('- 223.5.5.5')
     expect(runtime).not.toContain('tun:')
     const globalIdx = runtime.indexOf('name: GLOBAL')
     const sgIdx = runtime.indexOf('"SG-02"', globalIdx)
@@ -187,5 +190,24 @@ proxy-groups:
     expect(status.nodes[0]?.name).toBe('US-Clean')
     expect(status.config.selectedNode).toBe('US-Clean')
     await svc.stop()
+  })
+
+  it('decodes YAML 8-digit \\U unicode escapes in double-quoted proxy names', () => {
+    const yaml = `
+proxies:
+  - name: "\\U0001F1FA\\U0001F1F8 美国 · 加州"
+    type: vless
+    server: us.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+  - name: "\\\\U0001F1FA literal"
+    type: ss
+    server: lit.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+`
+    const parsed = parseSubscriptionContent(yaml)
+    expect(parsed.nodes.map((n) => n.name)).toEqual(['🇺🇸 美国 · 加州', '\\U0001F1FA literal'])
   })
 })

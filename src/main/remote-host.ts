@@ -3,8 +3,9 @@
 // agent host, takes each other host's session on a port of its own, and relays a pairing's
 // progress to whoever opened Add device or Add host.
 
+import { execFile } from 'node:child_process'
 import { hostname } from 'node:os'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import { BrowserWindow, MessageChannelMain, type MessagePortMain, type WebContents } from 'electron'
 import type { DaemonDelegationMode } from '@shared/account-api'
 import type {
@@ -57,6 +58,7 @@ import {
   parseHostPairingState,
   parseHostStatus,
   parseSshManageResult,
+  parseWslManageResult,
   type ClientRelayNodes,
   type HostPairingState,
   type HostRelayRoute,
@@ -64,6 +66,9 @@ import {
   type SshAddress,
   type SshManageAction,
   type SshManageResult,
+  type WslManageAction,
+  type WslManageResult,
+  type WslStartupMode,
 } from '@shared/remote/hosts'
 import { isPairingState, type PairingState } from '@shared/remote/pairing'
 import {
@@ -307,9 +312,12 @@ function isStatus(value: unknown): value is RemoteHostStatus {
 
 export class RemoteHost {
   private host: UtilityHost<MainToRemoteHost, RemoteHostToMain> | null = null
+  /** Live `wsl.exe` child PIDs reported by `remote-host` so Main can reap orphans if it crashes. */
+  private readonly activeWslPids = new Set<number>()
   private changes: Promise<void> = Promise.resolve()
   private latest: RemoteHostStatus | null = null
   private ownKey: string | null = null
+  private ownHostId: string | null = null
   private ownDeviceId: string | null = null
   private direct: string | null = null
   /** Whether devices may use the terminal, as the running process was last told. */
@@ -409,6 +417,11 @@ export class RemoteHost {
   /** This computer's public key as a host, once it has served devices in this run. */
   get publicKey(): string | null {
     return this.ownKey
+  }
+
+  /** This computer's host id as paired remote hosts know it, while remote access is enabled. */
+  get hostId(): string | null {
+    return this.enabled ? this.ownHostId : null
   }
 
   /** This computer's client device id when connecting to paired remote hosts, once loaded. */
@@ -1389,6 +1402,27 @@ export class RemoteHost {
     return pairId
   }
 
+  /**
+   * Adds or links a local WSL 2 distribution on Windows, reporting progress under `pairId`;
+   * null when the device key cannot be read.
+   */
+  async addWslHost(
+    distro: string,
+    startup: WslStartupMode,
+    model: string,
+    listener: HostPairingListener,
+  ): Promise<number | null> {
+    if (!(await this.loadDevice())) return null
+    const pairId = this.nextPair++
+    this.hostPairings.set(pairId, listener)
+    await this.reconcile()
+    if (!this.hostPairings.has(pairId)) return pairId
+    if (!this.host?.post({ type: 'remote-host:add-wsl-host', pairId, distro, startup, model })) {
+      this.finishPairing(pairId, { state: 'failed', reason: 'wsl_failed' })
+    }
+    return pairId
+  }
+
   /** Add host closed: its pairing ends unless the host was added. */
   closeHostPairing(pairId: number): void {
     if (!this.hostPairings.delete(pairId)) return
@@ -1468,6 +1502,40 @@ export class RemoteHost {
     return parseSshManageResult(answer.result) ?? { ok: false, reason: 'ssh_failed' }
   }
 
+  /** Runs an action on a local WSL 2 host (wake, disconnect, startup policy, update, uninstall). */
+  async manageWslHost(id: string, action: WslManageAction): Promise<WslManageResult> {
+    if (!this.hostList?.some((entry) => entry.id === id && entry.wsl)) {
+      return { ok: false, reason: 'unknown_host' }
+    }
+    const answer = await this.request(
+      (requestId) => ({ type: 'remote-host:manage-wsl', requestId, id, action }),
+      MANAGE_SSH_TIMEOUT_MS,
+    )
+    if (answer?.type !== 'remote-host:wsl-managed') return { ok: false, reason: 'wsl_failed' }
+    return parseWslManageResult(answer.result) ?? { ok: false, reason: 'wsl_failed' }
+  }
+
+  /** Reaps any orphaned `wsl.exe` child PIDs left behind if `remote-host` exits unexpectedly. */
+  private reapWslPids(): void {
+    if (this.activeWslPids.size === 0) return
+    const pids = [...this.activeWslPids]
+    this.activeWslPids.clear()
+    for (const pid of pids) {
+      if (process.platform === 'win32') {
+        const systemRoot =
+          process.env.SystemRoot?.trim() || process.env.WINDIR?.trim() || 'C:\\Windows'
+        const taskkill = win32.join(systemRoot, 'System32', 'taskkill.exe')
+        execFile(taskkill, ['/T', '/F', '/PID', String(pid)], { windowsHide: true }, () => {})
+      } else {
+        try {
+          process.kill(pid)
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+  }
+
   /** Forgets a host here; false when it is not known. */
   removeHost(id: string): boolean {
     if (!this.hostList?.some((entry) => entry.id === id)) return false
@@ -1497,6 +1565,9 @@ export class RemoteHost {
       const answer = await this.request((requestId) => ({ type: 'remote-host:reset', requestId }))
       if (!answer) throw new Error(t('remoteHost.resetFailed'))
       await this.stopServing()
+      this.ownKey = null
+      this.ownHostId = null
+      this.deps.hostsChanged?.()
       await this.deps.newIdentity()
       await this.deps.newRelayKey()
       this.relayIdentity = null
@@ -1634,16 +1705,29 @@ export class RemoteHost {
     }
   }
 
+  private async derivePublicKeyHostId(publicKeyBase64: string): Promise<string | null> {
+    try {
+      const raw = Buffer.from(publicKeyBase64, 'base64')
+      if (raw.length !== 32) return null
+      return await derivePublicKeyDeviceId(raw)
+    } catch {
+      return null
+    }
+  }
+
   /** The identity, or null when the system cannot decrypt it, which remote access then says. */
   private async loadIdentity(): Promise<RemoteIdentity | null> {
     try {
       this.identity = await this.deps.identity()
       this.failed = false
+      this.ownHostId = await this.deriveDeviceId(this.identity.privateKey)
     } catch (error) {
       log.error('Remote access cannot start without its key', error)
       this.identity = null
+      this.ownHostId = null
       this.failed = true
     }
+    this.deps.hostsChanged?.()
     if (this.identity) await this.loadRelayKey()
     return this.identity
   }
@@ -1696,6 +1780,7 @@ export class RemoteHost {
         this.latest = null
         this.awaitingRelayProbe = false
         this.unmeasuredRelayNodes = undefined
+        this.reapWslPids()
         this.lost()
       },
     })
@@ -1841,6 +1926,7 @@ export class RemoteHost {
     }
     this.voidCodes()
     this.deps.changed?.()
+    if (this.ownHostId !== null) this.deps.hostsChanged?.()
     await stopped
   }
 
@@ -2142,9 +2228,20 @@ export class RemoteHost {
         break
       case 'remote-host:status':
         if (this.host === host && this.serving && isStatus(message.status)) {
+          const prevKey = this.ownKey
           this.latest = message.status
           this.paired = message.status.devices
           this.ownKey = message.status.publicKey
+          if (this.ownHostId === null || prevKey !== message.status.publicKey) {
+            const publicKey = message.status.publicKey
+            void this.derivePublicKeyHostId(publicKey).then((derived) => {
+              if (derived === null || this.ownKey !== publicKey || derived === this.ownHostId) {
+                return
+              }
+              this.ownHostId = derived
+              this.deps.hostsChanged?.()
+            })
+          }
           this.deps.changed?.()
         }
         break
@@ -2251,6 +2348,7 @@ export class RemoteHost {
       case 'remote-host:stop-serving':
       case 'remote-host:forwarding':
       case 'remote-host:ssh-managed':
+      case 'remote-host:wsl-managed':
       case 'remote-host:discovered':
       case 'remote-host:ports-list':
       case 'remote-host:client-tunnel-result':
@@ -2280,6 +2378,12 @@ export class RemoteHost {
         break
       case 'remote-host:account-check':
         if (this.host === host) this.deps.accountCheck?.()
+        break
+      case 'remote-host:wsl-pid':
+        if (this.host === host && Number.isSafeInteger(message.pid) && message.pid > 0) {
+          if (message.alive) this.activeWslPids.add(message.pid)
+          else this.activeWslPids.delete(message.pid)
+        }
         break
       case 'remote-host:relay-unauthorized':
         if (

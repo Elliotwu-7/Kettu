@@ -266,7 +266,7 @@ function PullRequestView({
   const showMergeCard = !(
     mr &&
     pr.state === 'open' &&
-    pr.mergeable === 'unknown' &&
+    (pr.mergeable === 'unknown' || (pr.mergeable === 'clean' && pr.checks.unknown === true)) &&
     pr.checks.state === 'none' &&
     pr.review === null
   )

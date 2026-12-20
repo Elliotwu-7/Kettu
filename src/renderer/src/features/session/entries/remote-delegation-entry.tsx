@@ -8,15 +8,17 @@ import {
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
+import { resolveDelegatedTargetHostId } from '@shared/cross-host-delegation'
 import type { ThreadState } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { clockTime, daysBefore, fullTime, monthDayTime } from '@renderer/lib/format'
+import { sessionHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useClock } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { isAway, useOtherHost } from '@renderer/stores/hosts'
+import { isAway, useHostsStore, useOtherHost } from '@renderer/stores/hosts'
 import { sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { openRemoteDelegatedSession } from '../cross-host-delegation-tracker'
@@ -71,9 +73,16 @@ export const RemoteDelegationEntry = memo(function RemoteDelegationEntry({
     }),
   )
   const originProjectPath = useSessionsStore((s) => s.byId[sessionId]?.projectPath ?? null)
-  const effectiveTargetHostId =
-    entry?.targetHostId ?? (originProjectPath ? hostOfPath(originProjectPath) : null)
-  const remoteHost = useOtherHost(effectiveTargetHostId)
+  const selfStatus = useHostsStore((s) => s.status?.self ?? null)
+  const originHostId = originProjectPath ? hostOfPath(originProjectPath) : sessionHost(sessionId)
+  const resolvedTargetHostId = entry
+    ? resolveDelegatedTargetHostId({
+        originHostId,
+        recordedTargetHostId: entry.targetHostId,
+        selfHostId: selfStatus?.hostId ?? null,
+      })
+    : null
+  const remoteHost = useOtherHost(resolvedTargetHostId)
   const settledReport = useThreadsStore((s) => {
     if (!entry || entry.phase !== 'started') return null
     const thread = s.replicas[sessionId]?.state
@@ -88,13 +97,19 @@ export const RemoteDelegationEntry = memo(function RemoteDelegationEntry({
   if (!entry) return null
 
   const title = targetSession ? sessionTitle(targetSession) : entry.targetTitle
-  const hostName = remoteHost?.name ?? entry.targetHostName
-  const hostPlatform = remoteHost?.platform ?? entry.targetHostPlatform ?? ''
-  const hostOffline = effectiveTargetHostId !== null && isAway(remoteHost?.connection ?? null)
+  const hostName =
+    resolvedTargetHostId === null
+      ? selfStatus?.name?.trim() || entry.targetHostName
+      : (remoteHost?.name ?? entry.targetHostName)
+  const hostPlatform =
+    resolvedTargetHostId === null
+      ? (selfStatus?.platform ?? entry.targetHostPlatform ?? '')
+      : (remoteHost?.platform ?? entry.targetHostPlatform ?? '')
+  const hostOffline = resolvedTargetHostId !== null && isAway(remoteHost?.connection ?? null)
   const canOpen = targetSession !== null || entry.targetProjectPath !== null
   const onOpen = () => {
     openRemoteDelegatedSession({
-      targetHostId: effectiveTargetHostId,
+      targetHostId: resolvedTargetHostId,
       targetSessionId: entry.targetSessionId,
       targetProjectPath: entry.targetProjectPath,
     })
@@ -135,7 +150,7 @@ export const RemoteDelegationEntry = memo(function RemoteDelegationEntry({
         )}
       >
         <span className="grid size-3.5 shrink-0 place-items-center">
-          <AgentMark agent={entry.targetAgentId} size={14} hostId={effectiveTargetHostId} />
+          <AgentMark agent={entry.targetAgentId} size={14} hostId={resolvedTargetHostId} />
         </span>
         <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-tertiary">
           <span className="shrink-0">{t('remoteDelegation.delegatedTo', { host: hostName })}</span>
@@ -220,7 +235,7 @@ export const RemoteDelegationEntry = memo(function RemoteDelegationEntry({
             !isCompleted && !isStopped && 'text-danger',
           )}
         />
-        <AgentMark agent={entry.targetAgentId} size={13} hostId={entry.targetHostId} />
+        <AgentMark agent={entry.targetAgentId} size={13} hostId={resolvedTargetHostId} />
         <span className="shrink-0 font-medium text-foreground">{headline}</span>
         {entry.targetProjectName && (
           <span className="shrink-0 text-xs text-muted-foreground">

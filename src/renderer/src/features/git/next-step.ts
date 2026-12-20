@@ -5,6 +5,7 @@ import {
   forgeCompareUrl,
   forgeOf,
   isMergeRequest,
+  isPullRequestReadyToMerge,
   type GitStatus,
   type GitTools,
   type PullRequest,
@@ -170,15 +171,9 @@ export function failingRuns(pr: PullRequest): string[] {
   return pr.checks.runs.filter((run) => run.outcome === 'failed').map((run) => run.name)
 }
 
-/** Open, with nothing failing, nothing pending, no conflicts and no review that blocks it. */
+/** Open, with nothing failing, nothing pending, CI status known, no conflicts and no review that blocks it. */
 export function readyToMerge(pr: PullRequest): boolean {
-  return (
-    pr.state === 'open' &&
-    (pr.checks.state === 'passing' || pr.checks.state === 'none') &&
-    pr.mergeable === 'clean' &&
-    pr.review !== 'review_required' &&
-    pr.review !== 'changes_requested'
-  )
+  return isPullRequestReadyToMerge(pr)
 }
 
 function step(
@@ -336,7 +331,9 @@ export function waitingVariant(pr: PullRequest): WaitingVariant {
   if (pr.checks.state === 'pending') return 'checks'
   if (pr.review === 'review_required') return 'review'
   if (pr.review === 'changes_requested') return 'changes'
-  if (mr && pr.mergeable === 'unknown') return 'openMr'
+  if (mr && (pr.mergeable === 'unknown' || (pr.mergeable === 'clean' && pr.checks.unknown))) {
+    return 'openMr'
+  }
   return mr ? 'blockedMr' : 'blocked'
 }
 

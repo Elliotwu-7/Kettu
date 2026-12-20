@@ -4,6 +4,7 @@
 
 import path from 'node:path'
 import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
+import { normalizeWorktreeBaseBranch } from '@shared/branch-name'
 import {
   botProjectBasename,
   checkBotExtraFolderSafety,
@@ -31,7 +32,7 @@ import {
   scopeLevelOf,
   workflowPermissionOfGrantLevel,
 } from '@shared/bot-grants'
-import { resolveToolAgentStatus } from '@shared/host-dispatch'
+import { resolveRemoteHostTargetProjects, resolveToolAgentStatus } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
 import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
 import type { PathCompletion } from '@shared/remote/host-admin'
@@ -140,6 +141,7 @@ export async function listRemoteBotTargets(params: {
           load: null,
         }
       }
+      const startedAt = Date.now()
       const [projRes, agentRes, sessRes] = await settleWithinTimeout(
         [
           () => callHost(h.id, 'projects.list', undefined) as Promise<Project[]>,
@@ -164,10 +166,18 @@ export async function listRemoteBotTargets(params: {
           load: null,
         }
       }
-      const projects =
+      const rawProjects =
         projRes.status === 'fulfilled' && Array.isArray(projRes.value)
-          ? projRes.value.filter((p) => !p.missing).map((p) => ({ path: p.path, name: p.name }))
+          ? projRes.value.filter((p) => !p.missing)
           : []
+      const remainingTimeoutMs = Math.max(0, perHostTimeoutMs - (Date.now() - startedAt))
+      const projects = await resolveRemoteHostTargetProjects({
+        hostId: h.id,
+        platform: h.platform,
+        projects: rawProjects,
+        callHost,
+        timeoutMs: remainingTimeoutMs,
+      })
       const agents =
         agentRes.status === 'fulfilled' && Array.isArray(agentRes.value)
           ? agentRes.value
@@ -211,6 +221,7 @@ function remoteDispatchResult(created: SessionSummary): {
   sessionId: string
   branch: string | null
   worktree?: boolean
+  baseBranch?: string | null
 } {
   const wt = created.worktree
   const worktree =
@@ -219,10 +230,12 @@ function remoteDispatchResult(created: SessionSummary): {
       : 'origin' in created
         ? false
         : undefined
+  const baseBranch = wt ? normalizeWorktreeBaseBranch(wt.base) : undefined
   return {
     sessionId: created.id,
     branch: created.branch,
     ...(worktree !== undefined ? { worktree } : {}),
+    ...(baseBranch !== undefined && baseBranch !== null ? { baseBranch } : {}),
   }
 }
 
@@ -320,7 +333,7 @@ export async function dispatchRemoteBotSession(params: {
     ...(useWorktree
       ? {
           worktree: {
-            base: call.worktreeBase || 'HEAD',
+            base: call.worktreeBase || call.baseBranch || 'HEAD',
             ...(resolvedRepositories ? { repositories: resolvedRepositories } : {}),
           },
         }
@@ -358,7 +371,9 @@ export async function dispatchRemoteBotSession(params: {
       isPortError(error) &&
       error.code === 'invalid_params' &&
       isRestrictedBotScope(call.scope) &&
-      !/worktree|repositor|role|工作树|仓库|角色/i.test(error.message)
+      !/worktree|repositor|role|base|branch|ref|commit|工作树|仓库|角色|基准|分支|提交/i.test(
+        error.message,
+      )
     ) {
       return {
         ok: false,

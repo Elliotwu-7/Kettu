@@ -47,6 +47,7 @@ import {
   type CommentAuthor,
   type CommentThread,
 } from '@shared/artifact-comments'
+import { CLI_AGENTS_DEFAULT_LABEL, CLI_AGENTS_STARTER } from '@shared/cli-agents'
 import { isExternalStarter } from '@shared/external-mcp'
 import {
   ARTIFACT_TYPES,
@@ -1488,6 +1489,7 @@ export class ArtifactTools {
 
   private sessionName(sessionId: string | null): string {
     if (sessionId === null || sessionId === NO_SESSION) return 'user'
+    if (sessionId === CLI_AGENTS_STARTER) return CLI_AGENTS_DEFAULT_LABEL
     if (isExternalStarter(sessionId)) return 'External MCP'
     const known = this.deps.sessionTitle(sessionId)
     if (known === undefined) return 'Deleted session'

@@ -36,6 +36,11 @@ export type PairedHostAvailability =
 export interface PairedHostTarget {
   /** Remote host id, or null when targeting the local computer. */
   hostId: string | null
+  /**
+   * This computer's host id (`hostsStatus.self.hostId`) as paired remote hosts know it, set when
+   * `hostId === null` so a remote origin host can address this computer by id.
+   */
+  remoteHostId?: string | null
   name: string
   platform: Platform
   availability: PairedHostAvailability
@@ -114,15 +119,18 @@ export function pairedHostTargets(input: PairedHostFilterInput): PairedHostTarge
       ? input.accountStatus.account.id
       : null
   if (currentAccountId !== null) {
-    // When viewing a session on a paired remote computer, this computer itself is also a valid
-    // cross-host target under the same signed-in Kettu account.
+    // When viewing a session on a paired remote computer, this computer itself is selectable only
+    // while its own host id is available (Remote access enabled) so the remote origin host can
+    // address it by paired host id rather than falling back to local execution on the origin host.
     if (input.originHostId !== null) {
+      const selfHostId = input.hostsStatus?.self.hostId?.trim() || null
       targets.push({
         hostId: null,
+        ...(selfHostId ? { remoteHostId: selfHostId } : {}),
         name: selfName,
         platform: selfPlatform,
-        availability: 'online',
-        selectable: true,
+        availability: selfHostId ? 'online' : 'offline',
+        selectable: selfHostId !== null,
       })
     }
 

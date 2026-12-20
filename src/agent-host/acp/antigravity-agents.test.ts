@@ -1425,4 +1425,46 @@ describe('an added Google Antigravity agent', () => {
 
     await agents.stopAll()
   })
+
+  it('exposes GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL in status before ACP initializes', async () => {
+    const dir = await tempFolder('kettu-agy-key-bin-')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    await writeFile(program, '')
+    await chmod(program, 0o755)
+    const folder = await tempFolder('kettu-agy-key-env-')
+    const { agents } = await manager(program, folder, {
+      version: '1.6.1',
+      envKeyIsSet: (agentId, variable) =>
+        agentId === 'antigravity~work' && variable === 'GOOGLE_GEMINI_BASE_URL',
+    })
+    await agents.detectAll()
+
+    const defaultMethod = agents
+      .status('antigravity')
+      .authMethods.find((method) => method.id === 'gemini-api-key')
+    expect(defaultMethod).toEqual({
+      id: 'gemini-api-key',
+      name: 'Gemini API Key',
+      type: 'env',
+      envVars: [
+        { name: 'GEMINI_API_KEY', optional: false, set: false },
+        { name: 'GOOGLE_GEMINI_BASE_URL', optional: true, set: false },
+      ],
+    })
+
+    const addedMethod = agents
+      .status('antigravity~work')
+      .authMethods.find((method) => method.id === 'gemini-api-key')
+    expect(addedMethod).toEqual({
+      id: 'gemini-api-key',
+      name: 'Gemini API Key',
+      type: 'env',
+      envVars: [
+        { name: 'GEMINI_API_KEY', optional: false, set: false },
+        { name: 'GOOGLE_GEMINI_BASE_URL', optional: true, set: true },
+      ],
+    })
+
+    await agents.stopAll()
+  })
 })

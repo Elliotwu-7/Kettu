@@ -12848,7 +12848,23 @@ export class AgentManager {
     }))
     const { keySignIn, terminalSignIn } = slot.def
     if (keySignIn) {
-      const method = authMethods.find((item) => item.id === keySignIn.method)
+      let method = authMethods.find((item) => item.id === keySignIn.method)
+      if (
+        !method &&
+        slot.def.id === 'antigravity' &&
+        this.has(agentId) &&
+        !signsInWithKeyOnly(agentId)
+      ) {
+        // Antigravity launches per-session (`perSession: true`) and `agents.json` only persists
+        // `{ version, capabilities }` inside `init`, not `authMethods`. Keep its API key and base
+        // URL rows available in Settings immediately after app restarts before ACP initializes.
+        method = {
+          id: keySignIn.method,
+          name: 'Gemini API Key',
+          type: 'env',
+        }
+        authMethods.push(method)
+      }
       if (method) {
         method.type = 'env'
         method.envVars = [

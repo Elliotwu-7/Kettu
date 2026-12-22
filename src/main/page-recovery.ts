@@ -3,6 +3,7 @@
 // left hidden or empty with nothing said.
 
 import { app, BrowserWindow, dialog } from 'electron'
+import { PAGE_RECOVERY_HASH } from '@shared/page-recovery'
 import { t } from './i18n'
 import { createLogger } from './log'
 import { loadRenderer } from './renderer'
@@ -24,6 +25,8 @@ export interface PageRecoveryDeps {
   restart(): void
   quit(): void
   quitting(): boolean
+  /** Runs before reloading a crashed window (for example, to hide covering native browser views). */
+  beforeReload?(window: BrowserWindow): void
 }
 
 // Plain Electron until startup hands over the quit flow, which asks about running work first.
@@ -61,7 +64,7 @@ export function watchPage(window: BrowserWindow, wanted: boolean): void {
   }
   pages.set(window, page)
   window.webContents.on('render-process-gone', (_event, details) => {
-    if (window.isDestroyed() || deps.quitting()) return
+    if (window.isDestroyed() || deps.quitting() || page.asking) return
     const what = `${details.reason}, exit code ${details.exitCode}`
     if (page.policy.crashed(Date.now()).kind === 'restart') {
       log.warn(`The window's page lost its process (${what}); loading it again`)
@@ -105,14 +108,18 @@ export function revivePage(window: BrowserWindow): boolean {
 }
 
 // Not webContents.reload(): a page that died before its first load has no address to reload.
+// Pass PAGE_RECOVERY_HASH so bootstrap lands on a clean New session view instead of immediately
+// re-opening a session that just crashed the renderer.
 function reload(window: BrowserWindow, page: Page): void {
   page.failed = false
-  void loadRenderer(window).catch((error: unknown) =>
+  deps.beforeReload?.(window)
+  void loadRenderer(window, 'index', PAGE_RECOVERY_HASH).catch((error: unknown) =>
     log.error('Could not load the renderer', error),
   )
 }
 
 async function askToRestart(window: BrowserWindow, page: Page): Promise<void> {
+  if (page.asking) return
   page.asking = true
   const options: Electron.MessageBoxOptions = {
     type: 'error',
@@ -128,6 +135,7 @@ async function askToRestart(window: BrowserWindow, page: Page): Promise<void> {
     ? await dialog.showMessageBox(window, options)
     : await dialog.showMessageBox(options)
   page.asking = false
+  if (deps.quitting()) return
   const restart = response === 0
   log.info(
     restart ? 'Restarting: the window could not load' : 'Quitting: the window could not load',

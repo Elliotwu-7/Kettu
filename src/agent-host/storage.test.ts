@@ -621,6 +621,82 @@ describe('the host files', () => {
       version: 1,
       sessions: [{ ...session, lastTurn }],
     })
+
+    const coldPaused = {
+      ...session,
+      lastTurn: {
+        ...lastTurn,
+        continuesAt: null,
+        continuePaused: { reason: 'cold_cache' as const, contextTokens: 342_000 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [coldPaused] })).toEqual({
+      version: 1,
+      sessions: [coldPaused],
+    })
+
+    const coldPausedNoTokens = {
+      ...session,
+      lastTurn: {
+        ...lastTurn,
+        continuesAt: null,
+        continuePaused: { reason: 'cold_cache' as const, contextTokens: -10 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [coldPausedNoTokens] })).toEqual({
+      version: 1,
+      sessions: [
+        {
+          ...session,
+          lastTurn: {
+            ...lastTurn,
+            continuesAt: null,
+            continuePaused: { reason: 'cold_cache' },
+          },
+        },
+      ],
+    })
+
+    const invalidPauseReason = {
+      ...session,
+      lastTurn: {
+        ...lastTurn,
+        continuesAt: null,
+        continuePaused: { reason: 'unknown_reason', contextTokens: 200_000 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [invalidPauseReason] })).toEqual({
+      version: 1,
+      sessions: [cancelled],
+    })
+
+    // A scheduled numeric continuesAt contradicts continuePaused, so continuePaused is dropped.
+    const conflicting = {
+      ...session,
+      lastTurn: {
+        ...lastTurn,
+        continuesAt: 20,
+        continuePaused: { reason: 'cold_cache' as const, contextTokens: 200_000 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [conflicting] })).toEqual({
+      version: 1,
+      sessions: [planned],
+    })
+
+    // Non-limit turns never keep continuePaused.
+    const nonLimit = {
+      ...session,
+      lastTurn: {
+        reason: 'failed' as const,
+        endedAt: 10,
+        continuePaused: { reason: 'cold_cache' as const, contextTokens: 200_000 },
+      },
+    }
+    expect(parseSessionsFile({ sessions: [nonLimit] })).toEqual({
+      version: 1,
+      sessions: [{ ...session, lastTurn: { reason: 'failed', endedAt: 10 } }],
+    })
   })
 
   it('keeps allowlisted lastTurn failureReason and retryAt and drops invalid or non-failed values (#7641)', () => {
@@ -935,20 +1011,30 @@ describe('the host files', () => {
     const bot = { id: 'b1', name: 'Dev', level: 'write' as const }
     const kept: SessionRecord = {
       ...session,
-      pendingInterSession: [{ ...item, from: { ...from, bot } }],
+      pendingInterSession: [
+        { ...item, from: { ...from, bot }, interSessionKind: 'directive' },
+        { ...item, id: 'q2', from, interSessionKind: 'notification' },
+      ],
       botTurnRestore: { optionId: 'mode', value: 'bypassPermissions', applied: 'default' },
     }
     expect(parseSessionsFile({ sessions: [kept] })).toEqual({ version: 1, sessions: [kept] })
+    // Invalid interSessionKind values are stripped on load while valid entries remain intact.
     expect(
       parseSessionsFile({
         sessions: [
           {
             ...session,
-            pendingInterSession: [{ ...item, from: { ...from, bot: { id: 'b1', name: 'Dev' } } }],
+            pendingInterSession: [
+              { ...item, from, interSessionKind: 'unknown' },
+              { ...item, from: { ...from, bot: { id: 'b1', name: 'Dev' } } },
+            ],
           },
         ],
       }),
-    ).toEqual({ version: 1, sessions: [session] })
+    ).toEqual({
+      version: 1,
+      sessions: [{ ...session, pendingInterSession: [{ ...item, from }] }],
+    })
   })
 
   it('keeps who queued a prompt and whether they asked for no report of its turn', () => {
@@ -1314,6 +1400,35 @@ describe('the host files', () => {
     })
     for (const config of [null, 'auto', ['auto'], {}, { bad: 1 }]) {
       expect(parseSessionsFile({ sessions: [{ ...session, config }] })).toEqual({
+        version: 1,
+        sessions: [session],
+      })
+    }
+
+    // Persisted stepAllowedPaths normalizes valid relative paths, drops invalid ones, and stays omitted when empty.
+    expect(
+      parseSessionsFile({
+        sessions: [
+          {
+            ...session,
+            stepAllowedPaths: [
+              './docs/guide.md',
+              'docs\\sub\\',
+              'docs/guide.md',
+              '../escape.ts',
+              '/etc/passwd',
+              '',
+              42,
+            ],
+          },
+        ],
+      }),
+    ).toEqual({
+      version: 1,
+      sessions: [{ ...session, stepAllowedPaths: ['docs/guide.md', 'docs/sub/'] }],
+    })
+    for (const stepAllowedPaths of [null, 'docs/guide.md', [], ['../escape.ts', '/abs']]) {
+      expect(parseSessionsFile({ sessions: [{ ...session, stepAllowedPaths }] })).toEqual({
         version: 1,
         sessions: [session],
       })
@@ -2419,6 +2534,18 @@ describe('the host files', () => {
       version: 1,
       agents: { 'claude-code': { account: { ...account, tier: '5x' }, limits: [] } },
     })
+    // The account accepted for a shared sign-in outlives a sign-out; only an email is taken.
+    expect(
+      parseAgentsFile({
+        agents: {
+          antigravity: { account: null, limits: [], acceptedEmail: 'a@example.com' },
+          codex: { account: null, limits: [], acceptedEmail: 'not an email' },
+        },
+      }),
+    ).toEqual({
+      version: 1,
+      agents: { antigravity: { account: null, limits: [], acceptedEmail: 'a@example.com' } },
+    })
     // Legacy signInEnds fields from older state files are dropped on read.
     const ends = Date.parse('2026-12-02T13:46:01.033Z')
     expect(
@@ -2497,6 +2624,47 @@ describe('the host files', () => {
     expect(parseAgentsFile({ agents: {}, codexReportThreadsRemovedAt: 7 })).toEqual({
       version: 1,
       agents: {},
+    })
+  })
+
+  it('persists valid balances (including optional expiresAt) and drops malformed balance entries (#5793)', () => {
+    const expiresAt = Date.UTC(2026, 11, 22, 0, 0, 0)
+    expect(
+      parseAgentsFile({
+        agents: {
+          'qoder-cn': {
+            account: null,
+            limits: [],
+            balances: [
+              { label: 'Add-on credits', amount: 903, currency: 'credits' },
+              { label: 'Qoder Bot Exclusive', amount: 931, currency: 'credits', expiresAt },
+              { label: '', amount: 100, currency: 'credits' },
+              { label: 'Bad expiry', amount: 10, currency: 'credits', expiresAt: 'not-a-time' },
+            ],
+          },
+          qoder: {
+            account: { kind: 'account', label: 'Pro', email: null },
+            limits: [],
+            balances: [],
+          },
+        },
+      }),
+    ).toEqual({
+      version: 1,
+      agents: {
+        'qoder-cn': {
+          account: null,
+          limits: [],
+          balances: [
+            { label: 'Add-on credits', amount: 903, currency: 'credits' },
+            { label: 'Qoder Bot Exclusive', amount: 931, currency: 'credits', expiresAt },
+          ],
+        },
+        qoder: {
+          account: { kind: 'account', label: 'Pro', email: null },
+          limits: [],
+        },
+      },
     })
   })
 
@@ -2986,5 +3154,131 @@ describe('the host files', () => {
         { pid: 103, startedAt: 1_300 },
       ],
     })
+  })
+
+  it('preserves codexStuckCompactionModel across sessions.json persistence (#7200)', () => {
+    const parsed = parseSessionsFile({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-codex-stuck',
+          agentId: 'codex',
+          acpSessionId: 'thread-stuck',
+          projectPath: '/tmp/project',
+          title: 'Stuck compaction',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          codexStuckCompactionModel: '  gpt-6.3-astra  ',
+        },
+        {
+          id: 'sess-codex-blank',
+          agentId: 'codex',
+          acpSessionId: 'thread-blank',
+          projectPath: '/tmp/project',
+          title: 'Blank field dropped',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          codexStuckCompactionModel: '   ',
+        },
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed !== 'string') {
+      expect(parsed.sessions[0]?.codexStuckCompactionModel).toBe('gpt-6.3-astra')
+      expect(parsed.sessions[1]?.codexStuckCompactionModel).toBeUndefined()
+    }
+  })
+
+  it('preserves externalWorktree and Session Import 2.0 importInfo across sessions.json persistence', () => {
+    const parsed = parseSessionsFile({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-ext-wt',
+          agentId: 'claude-code',
+          acpSessionId: 'claude-ext-1',
+          projectPath: '/repo/main',
+          title: 'External worktree session',
+          createdAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'feat/wt',
+          externalWorktree: true,
+          worktree: {
+            path: '/repo-wt/feat',
+            branch: 'feat/wt',
+            base: '',
+            baseOid: '',
+            externalWorktree: true,
+          },
+          importInfo: {
+            tier: 'native',
+            sourceHarness: 'claude-code',
+            sourceSessionId: 'claude-ext-1',
+            forked: true,
+            sourceConfigDir: '/Users/dev/.claude',
+            externalWorktree: true,
+          },
+        },
+        {
+          id: 'sess-zcode-b',
+          agentId: 'zcode',
+          acpSessionId: 'zcode-sid-7',
+          projectPath: '/repo/main',
+          title: 'ZCode resumable',
+          createdAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          importInfo: {
+            tier: 'resumable',
+            sourceHarness: 'zcode',
+            sourceSessionId: 'z-local-7',
+            historyInOriginalTool: true,
+          },
+        },
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed !== 'string') {
+      expect(parsed.sessions[0]?.externalWorktree).toBe(true)
+      expect(parsed.sessions[0]?.worktree).toEqual({
+        path: '/repo-wt/feat',
+        branch: 'feat/wt',
+        base: '',
+        baseOid: '',
+        externalWorktree: true,
+      })
+      expect(parsed.sessions[0]?.importInfo).toEqual({
+        tier: 'native',
+        sourceHarness: 'claude-code',
+        sourceSessionId: 'claude-ext-1',
+        forked: true,
+        sourceConfigDir: '/Users/dev/.claude',
+        externalWorktree: true,
+      })
+      expect(parsed.sessions[1]?.importInfo).toEqual({
+        tier: 'resumable',
+        sourceHarness: 'zcode',
+        sourceSessionId: 'z-local-7',
+        historyInOriginalTool: true,
+      })
+    }
   })
 })

@@ -1,6 +1,7 @@
 // The Marketplace's dialogs: a kept server's keys, its agents and its uninstall, and a server
 // added by hand.
 
+import { Key01Icon } from '@hugeicons/core-free-icons'
 import { useId, useState, type FormEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { displayTitle, specInputs, type MarketServer, type MarketSkill } from '@shared/marketplace'
@@ -17,6 +18,7 @@ import {
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
 import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
+import { DialogSub } from '@renderer/components/ui/dialog-parts'
 import { toast } from '@renderer/components/ui/toast'
 import { SetButton } from '@renderer/features/settings/controls'
 import {
@@ -28,7 +30,9 @@ import {
   SettingsField,
 } from '@renderer/features/settings/settings-dialog'
 import { errorMessage } from '@renderer/lib/host'
+import type { ProtectedSurfaceKind } from '@renderer/lib/protected-surface-core'
 import { useTextFieldLabels } from '@renderer/lib/text-field-labels'
+import { resolveHostLabel } from '@renderer/stores/hosts'
 import { useHostScope } from '@renderer/stores/host-scope'
 import {
   installSkill,
@@ -39,6 +43,7 @@ import {
 } from './actions'
 import { AgentPicker, InputLabel } from './install'
 import { setPluginToolAgents } from './plugin-actions'
+import { RemovesList, type RemovedRow } from './uninstall-parts'
 
 /** New values for a server's inputs: one typed replaces its value, Clear removes it. */
 export function KeysDialog({
@@ -343,17 +348,39 @@ export function UninstallDialog({
 }) {
   const { t } = useTranslation('marketplace')
   const scope = useHostScope()
+  const rows: RemovedRow[] = [
+    ...(oauth
+      ? [
+          {
+            key: 'token',
+            icon: Key01Icon,
+            title: t('get.uninstall.serverToken'),
+            note: t('get.uninstall.serverTokenNote'),
+          },
+        ]
+      : []),
+    ...(specInputs(server.spec).length > 0
+      ? [
+          {
+            key: 'keys',
+            icon: Key01Icon,
+            title: t('get.uninstall.serverKeys'),
+            note: t('get.uninstall.serverKeysNote'),
+          },
+        ]
+      : []),
+  ]
   return (
     <ConfirmDialog
       open={open}
       onOpenChange={onOpenChange}
-      title={
-        oauth
-          ? t('dialogs.remove.title', { name: server.title })
-          : t('dialogs.uninstall.title', { name: server.title })
-      }
-      body={oauth ? t('dialogs.remove.body') : t('dialogs.uninstall.body')}
-      confirm={oauth ? t('dialogs.remove.confirm') : t('dialogs.uninstall.confirm')}
+      title={t('get.uninstall.title', { name: server.title })}
+      body={t('get.uninstall.byline', {
+        kind: t('kind.mcp'),
+        host: resolveHostLabel(scope.hostId),
+      })}
+      note={<RemovesList rows={rows} undoNote={t('get.uninstall.undoNote')} />}
+      confirm={t('get.uninstall.confirm')}
       action={async () => {
         await uninstallServer(scope, server.id)
         onUninstalled()
@@ -362,59 +389,51 @@ export function UninstallDialog({
   )
 }
 
-/** A destructive action's one confirmation; what it says when the action fails stays in it. */
+/** A destructive action's one confirmation; closes immediately and surfaces any failure via toast. */
 export function ConfirmDialog({
   open,
   onOpenChange,
   title,
   body,
+  sub,
+  note,
   confirm,
+  variant = 'destructive',
+  surface = 'confirm',
   action,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   title: string
   body: ReactNode
+  sub?: ReactNode
+  note?: ReactNode
   confirm: string
+  variant?: 'destructive' | 'default'
+  surface?: ProtectedSurfaceKind
   action: () => Promise<void>
 }) {
   const { t } = useTranslation(['marketplace', 'common'])
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
   const run = async () => {
-    setBusy(true)
-    setError(null)
+    onOpenChange(false)
     try {
       await action()
-      onOpenChange(false)
     } catch (e) {
-      setError(errorMessage(e))
-    } finally {
-      setBusy(false)
+      toast(t('dialogs.failed', { error: errorMessage(e) }), undefined, { tone: 'warning' })
     }
   }
   return (
-    <AlertDialog
-      open={open}
-      onOpenChange={(next) => {
-        if (busy) return
-        if (!next) setError(null)
-        onOpenChange(next)
-      }}
-    >
+    <AlertDialog protected surface={surface} open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{body}</AlertDialogDescription>
+          {sub && <DialogSub>{sub}</DialogSub>}
         </AlertDialogHeader>
-        {error && (
-          <p role="alert" className="text-xs text-danger" data-selectable="">
-            {t('dialogs.failed', { error })}
-          </p>
-        )}
+        {note}
         <AlertDialogFooter>
-          <AlertDialogCancel disabled={busy}>{t('common:actions.cancel')}</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" disabled={busy} onClick={() => void run()}>
+          <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
+          <AlertDialogAction variant={variant} onClick={() => void run()}>
             {confirm}
           </AlertDialogAction>
         </AlertDialogFooter>

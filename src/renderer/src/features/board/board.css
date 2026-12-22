@@ -583,6 +583,9 @@
 }
 
 .kb-sec-body {
+  --glide-fill-bg: var(--bg-hover);
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   padding: 3px 6px 0;
@@ -921,10 +924,6 @@
     color var(--duration-fast) ease;
 }
 
-.kb-git-repo-row:hover:not(:disabled) {
-  background: var(--bg-hover);
-}
-
 .kb-git-repo-row[data-selected='true']:not(:disabled) {
   background: var(--bg-selected);
 }
@@ -1242,11 +1241,6 @@
   align-items: start;
   padding: 8px;
   border-radius: calc(var(--radius) * 4 / 3);
-  transition: background-color var(--duration-fast) ease;
-}
-
-.kb-status-row:hover {
-  background: var(--bg-hover);
 }
 
 .kb-hit {
@@ -1859,7 +1853,6 @@
 }
 
 .kb-sec-more:hover {
-  background: var(--bg-hover);
   color: var(--text-primary);
 }
 
@@ -1923,12 +1916,6 @@
   border-radius: calc(var(--radius) * 4 / 3);
   text-align: left;
   outline: none;
-  transition: background-color var(--duration-fast) ease;
-}
-
-.kb-end:hover,
-.kb-art:hover {
-  background: var(--bg-hover);
 }
 
 .kb-end:focus-visible,
@@ -2421,6 +2408,10 @@
   --kb-clip-from: inherit;
 }
 
+.ks-session-stage > .ks-session-stage__main > .ks-session-stage__body > .kstar-foot-slot {
+  --kb-rail-width: inherit;
+}
+
 .ks-session-stage
   > .ks-session-stage__main
   > .ks-session-stage__body
@@ -2554,7 +2545,11 @@
 .ks-session-stage[data-floating-board='true']
   > .ks-session-stage__main
   > .ks-session-stage__body
-  > .ks-drop-overlay {
+  > .ks-drop-overlay,
+.ks-session-stage[data-floating-board='true']
+  > .ks-session-stage__main
+  > .ks-session-stage__body
+  > .kstar-foot-slot {
   right: var(--kb-rail-width, 0px);
 }
 
@@ -2614,10 +2609,6 @@
   pointer-events: none;
 }
 
-.kb-floating-scroll::-webkit-scrollbar {
-  display: none;
-}
-
 /* 窄窗叠层模式：取消 50% 高度腰斩，自然展开至底部输入框上方（零外层背景、零透明擦穿）；
    仅在内容超长顶到输入框上方时，由水填充限高保住长卡片完整底圆角并在卡片内部局部滚动。 */
 .ks-session-stage[data-board-overlay='true'] > .kb-floating-rail {
@@ -2674,29 +2665,12 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: var(--scrollbar-width);
-  scrollbar-color: color-mix(in srgb, var(--text-tertiary) 30%, transparent) transparent;
-}
-
-.ks-session-stage[data-board-overlay='true']
-  > .kb-floating-rail
-  .kb-sec[data-open='true'][data-body-scroll='true']
-  .kb-sec-body::-webkit-scrollbar {
-  width: 4px;
-}
-
-.ks-session-stage[data-board-overlay='true']
-  > .kb-floating-rail
-  .kb-sec[data-open='true'][data-body-scroll='true']
-  .kb-sec-body::-webkit-scrollbar-thumb {
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--text-tertiary) 28%, transparent);
 }
 
 .ks-session-stage[data-board-overlay='true']
   > .kb-floating-rail[data-overflow-scroll='true']
   > .kb-floating-scroll {
   scrollbar-width: var(--scrollbar-width);
-  scrollbar-color: color-mix(in srgb, var(--text-tertiary) 30%, transparent) transparent;
 }
 
 /* 卡片内部底部同色微渐隐（仅在卡内下方仍有未读内容时显现，绝不擦穿卡片底板与底层叠字）。 */
@@ -3179,7 +3153,11 @@
   .ks-session-stage[data-floating-board='true']
     > .ks-session-stage__main
     > .ks-session-stage__body
-    > .ks-drop-overlay {
+    > .ks-drop-overlay,
+  .ks-session-stage[data-floating-board='true']
+    > .ks-session-stage__main
+    > .ks-session-stage__body
+    > .kstar-foot-slot {
     right: 0;
   }
 
@@ -3535,20 +3513,11 @@
   align-items: center;
   min-width: 0;
   border-radius: calc(var(--radius) * 4 / 3);
-  transition: background-color var(--duration-fast) ease;
-}
-
-.kb-end-row:hover {
-  background: var(--bg-hover);
 }
 
 .kb-end-row .kb-end {
   flex: 1;
   min-width: 0;
-}
-
-.kb-end-row .kb-end:hover {
-  background: transparent;
 }
 
 .kb-end__open {
@@ -3586,21 +3555,20 @@
    Layer 2: 居中完整运行记录弹窗（CommandLogsDialog）
    ============================================================================ */
 .kl-dialog {
-  width: min(1048px, calc(100vw - 48px)) !important;
-  max-width: min(1048px, calc(100vw - 48px)) !important;
+  display: flex;
+  flex-direction: column;
   height: min(676px, calc(100dvh - 72px));
-  padding: 0 !important;
-  gap: 0 !important;
   overflow: hidden;
-  background: var(--bg-app) !important;
 }
 
 .kl-modal {
   display: flex;
+  flex: 1;
   width: 100%;
-  height: 100%;
   min-height: 0;
   overflow: hidden;
+  border: var(--hairline) solid var(--border-subtle);
+  border-radius: var(--radius-card);
 }
 
 .kl-rail {
@@ -3637,9 +3605,10 @@
   min-width: 0;
 }
 
-.kl-dialog-title {
-  font-size: var(--ui-size) !important;
-  font-weight: var(--weight-semibold) !important;
+.kl-rail-label {
+  font-size: var(--text-control);
+  font-weight: var(--weight-medium);
+  color: var(--text-secondary);
   white-space: nowrap;
 }
 
@@ -3704,6 +3673,9 @@
 }
 
 .kl-list {
+  --glide-fill-bg: var(--bg-hover);
+  position: relative;
+  isolation: isolate;
   flex: 1;
   min-height: 0;
   padding: 2px 8px 12px;
@@ -3738,10 +3710,6 @@
   text-align: left;
   outline: none;
   transition: background-color var(--duration-fast) ease;
-}
-
-.kl-run-item:hover {
-  background: var(--bg-hover);
 }
 
 .kl-run-item[data-selected='true'] {
@@ -4139,6 +4107,7 @@
 
 .kl-earlier-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
@@ -4150,6 +4119,24 @@
   font-family: var(--font-sans);
   font-size: calc(11.5px * var(--type-scale-caption));
   color: var(--text-secondary);
+}
+
+.kl-earlier-bar--error {
+  box-shadow: inset 0 0 0 var(--hairline) var(--danger-border);
+}
+
+.kl-earlier-bar__info {
+  display: flex;
+  flex: 1 1 200px;
+  flex-direction: column;
+  gap: calc(2px * var(--spacing-scale));
+  min-width: 0;
+}
+
+.kl-earlier-bar__err {
+  margin: 0;
+  color: var(--danger);
+  overflow-wrap: anywhere;
 }
 
 .kl-log-table {

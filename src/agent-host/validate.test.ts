@@ -599,11 +599,18 @@ describe('createValidators', () => {
       enabled: false,
     })
     rejects(() => posix['plugins.setEnabled']({ pluginId }))
+    expect(posix['plugins.uninstall']({ pluginId, undoable: true })).toEqual({
+      pluginId,
+      undoable: true,
+    })
+    rejects(() => posix['plugins.uninstall']({ pluginId, undoable: 'yes' }))
     for (const method of [
       'plugins.uninstall',
+      'plugins.restore',
       'plugins.reload',
       'plugins.applyUpdate',
       'plugins.declineUpdate',
+      'plugins.restoreUpdate',
       'plugins.rollBack',
       'plugins.logs',
       'plugins.clearLogs',
@@ -796,18 +803,111 @@ describe('createValidators', () => {
       id,
       change: { name: 'Changelog writer', description: 'One line.', about: '' },
     })
+    // The listing's own fields beyond its text: two categories at most, an SPDX license and an
+    // https homepage, examples and screenshots by hash.
+    expect(
+      update({
+        categories: ['development', 'documents'],
+        license: 'MIT',
+        homepage: 'https://example.com/pr',
+        examples: ['Write the PR description'],
+        screenshots: ['b'.repeat(64)],
+      }).change,
+    ).toEqual({
+      categories: ['development', 'documents'],
+      license: 'MIT',
+      homepage: 'https://example.com/pr',
+      examples: ['Write the PR description'],
+      screenshots: ['b'.repeat(64)],
+    })
+    rejects(() => update({ categories: ['a', 'b', 'c'] }))
+    rejects(() => update({ homepage: 'http://example.com' }))
+    rejects(() => update({ license: 'not a license!' }))
+    rejects(() => update({ screenshots: ['nope'] }))
+    // One language's text, written at once: only the parts given, each within its limit.
+    const text = (given: unknown, locale = 'zh-CN') =>
+      posix['market.writeListingText']({ id, locale, text: given })
+    expect(text({ description: '按改动写 PR 描述。', other: 1 })).toEqual({
+      id,
+      locale: 'zh-CN',
+      text: { description: '按改动写 PR 描述。' },
+    })
+    expect(text({ confirm: true }).text).toEqual({ confirm: true })
+    expect(text({ readme: null, examples: ['Write the PR'] }).text).toEqual({
+      readme: null,
+      examples: ['Write the PR'],
+    })
+    rejects(() => text({}))
+    rejects(() => text({ confirm: false }))
+    rejects(() => text({ examples: Array.from({ length: 7 }, () => 'x') }))
+    rejects(() => text({ name: 'x' }, 'zh CN'))
+
+    // A screenshot goes up as base64 of one of the image types, and comes back only from a
+    // listing's own screenshot address.
+    const upload = (given: Record<string, unknown>) =>
+      posix['market.uploadScreenshot']({ id, type: 'image/png', data: 'iVBORw0KGgo=', ...given })
+    expect(upload({})).toEqual({ id, type: 'image/png', data: 'iVBORw0KGgo=' })
+    rejects(() => upload({ type: 'image/svg+xml' }))
+    rejects(() => upload({ data: 'not base64!' }))
+    rejects(() => upload({ data: 'A'.repeat(3_000_000) }))
+    const sha = 'a'.repeat(64)
+    const shot = (url: string) =>
+      posix['market.screenshot']({ shot: { url, sha256: sha, type: 'image/webp' } })
+    expect(shot(`/api/v1/marketplace/listings/${id}/screenshots/${sha}`).shot.sha256).toBe(sha)
+    rejects(() => shot(`https://example.com/${sha}`))
+    rejects(() => shot(`/api/v1/marketplace/listings/${id}/screenshots/../icon`))
+
+    // The publish page's edits, kept with the folder's draft.
+    const edits = {
+      language: 'en',
+      name: 'PR description',
+      description: 'Writes PR descriptions.',
+      locales: {},
+      about: null,
+      categories: ['development'],
+      notes: null,
+      visibility: 'link',
+      updatedAt: 1,
+    }
+    const save = (given: Record<string, unknown>) =>
+      posix['market.saveDraftEdits']({
+        path: '/home/me/skill',
+        listingId: null,
+        manifest: { slug: 'pr', name: 'pr', kind: 'skill', description: 'PR.', version: '1.0.0' },
+        edits,
+        ...given,
+      })
+    expect(save({})).toMatchObject({ path: '/home/me/skill', listingId: null, edits })
+    rejects(() => save({ path: 'relative' }))
+    rejects(() => save({ edits: { name: 'no language' } }))
+    rejects(() => save({ manifest: { slug: 'pr', name: 'pr', kind: 'nope', version: '1.0.0' } }))
+    rejects(() => save({ listingId: '../x' }))
+
+    // Anyone with the link is its own value; unlisted stays a listing its publisher took out.
+    expect(update({ visibility: 'link' })).toEqual({ id, change: { visibility: 'link' } })
     rejects(() => update({}))
     rejects(() => update({ visibility: 'everyone' }))
     rejects(() => update({ name: '' }))
     rejects(() => update({ name: 'Two\nlines' }))
     rejects(() => update({ description: 'x'.repeat(121) }))
     // A changed line has to fit the one-line limit, counted in characters.
-    expect(update({ description: '\u{1F600}'.repeat(50) })).toMatchObject({
-      change: { description: '\u{1F600}'.repeat(50) },
+    // The limit is a width: 60 Latin letters, or 30 CJK characters or emoji.
+    expect(update({ description: '\u{1F600}'.repeat(30) })).toMatchObject({
+      change: { description: '\u{1F600}'.repeat(30) },
     })
-    rejects(() => update({ description: 'x'.repeat(51) }))
-    rejects(() => update({ description: '\u{1F600}'.repeat(51) }))
+    expect(update({ description: 'x'.repeat(60) })).toMatchObject({
+      change: { description: 'x'.repeat(60) },
+    })
+    rejects(() => update({ description: 'x'.repeat(61) }))
+    rejects(() => update({ description: '写'.repeat(31) }))
+    rejects(() => update({ description: '\u{1F600}'.repeat(31) }))
     rejects(() => update({ about: 'x'.repeat(4001) }))
+    expect(update({ category: null, locales: { 'zh-CN': { name: '日志', x: 1 } } })).toEqual({
+      id,
+      change: { category: null, locales: { 'zh-CN': { name: '日志' } } },
+    })
+    rejects(() => update({ category: 'Not a slug' }))
+    rejects(() => update({ locales: { '../en': { name: 'x' } } }))
   })
 
   it('takes only an absolute folder and a publish card’s own answers to publish from a folder', () => {
@@ -838,20 +938,112 @@ describe('createValidators', () => {
       listing: { about: '' },
     })
     // The one line is held to the shorter limit, counted in characters.
-    expect(publish({ listing: { description: '\u{1F600}'.repeat(50) } })).toMatchObject({
-      listing: { description: '\u{1F600}'.repeat(50) },
+    expect(publish({ listing: { description: '\u{1F600}'.repeat(30) } })).toMatchObject({
+      listing: { description: '\u{1F600}'.repeat(30) },
     })
-    rejects(() => publish({ listing: { description: 'x'.repeat(51) } }))
-    rejects(() => publish({ listing: { description: '\u{1F600}'.repeat(51) } }))
+    rejects(() => publish({ listing: { description: 'x'.repeat(61) } }))
+    rejects(() => publish({ listing: { description: '\u{1F600}'.repeat(31) } }))
+    rejects(() => publish({ listing: { name: '写'.repeat(31) } }))
     rejects(() => publish({ listing: { description: '  ' } }))
     rejects(() => publish({ listing: { name: 'Two\nlines' } }))
     rejects(() => publish({ listing: { name: 'x'.repeat(81) } }))
     rejects(() => publish({ listing: { about: 'x'.repeat(4001) } }))
     rejects(() => publish({ listing: 'name' }))
+    // Other languages and the category, as the service takes them.
+    expect(
+      publish({
+        listing: {
+          category: 'development',
+          locales: { 'zh-CN': { name: '日志', description: '写日志。' }, ja: {} },
+        },
+      }),
+    ).toEqual({
+      path: '/home/me/skill',
+      listing: {
+        category: 'development',
+        locales: { 'zh-CN': { name: '日志', description: '写日志。' } },
+      },
+    })
+    rejects(() => publish({ listing: { category: '-dev' } }))
+    rejects(() => publish({ listing: { locales: { 'en us': { name: 'x' } } } }))
+    rejects(() => publish({ listing: { locales: { en: { description: 'x'.repeat(61) } } } }))
+    rejects(() => publish({ listing: { locales: { en: { name: 'a\nb' } } } }))
+    rejects(() =>
+      publish({
+        listing: {
+          locales: Object.fromEntries(
+            Array.from({ length: 13 }, (_, i) => [`x${'abcdefghijklm'[i]}`, { name: 'x' }]),
+          ),
+        },
+      }),
+    )
+    expect(publish({ visibility: 'link' })).toMatchObject({ visibility: 'link' })
     rejects(() => publish({ visibility: 'unlisted' }))
     rejects(() => publish({ notes: 'x'.repeat(4001) }))
     rejects(() => publish({ handle: 'Not A Handle' }))
     rejects(() => posix['market.publishFolder']({ path: 'relative' }))
+
+    // The publish page answers an agent's card with the listing's text.
+    expect(
+      posix['market.answerPublish']({
+        sessionId: 's1',
+        entryId: 'e1',
+        decision: 'confirm',
+        listing: { name: 'Changelog', locales: { en: { description: 'Writes it.' } } },
+      }),
+    ).toEqual({
+      sessionId: 's1',
+      entryId: 'e1',
+      decision: 'confirm',
+      listing: { name: 'Changelog', locales: { en: { description: 'Writes it.' } } },
+    })
+    rejects(() =>
+      posix['market.answerPublish']({
+        sessionId: 's1',
+        entryId: 'e1',
+        decision: 'confirm',
+        listing: { description: 'x'.repeat(61) },
+      }),
+    )
+
+    // A lightweight model writes the listing's text from an absolute folder only.
+    const write = (params: Record<string, unknown>) =>
+      posix['market.writeListing']({
+        path: '/home/me/skill',
+        name: 'pr',
+        description: 'PR.',
+        ...params,
+      })
+    expect(write({ task: 'category', categories: ['development'] })).toEqual({
+      task: 'category',
+      path: '/home/me/skill',
+      name: 'pr',
+      description: 'PR.',
+      categories: ['development'],
+    })
+    expect(write({ task: 'readme', language: 'zh-CN' })).toEqual({
+      task: 'readme',
+      path: '/home/me/skill',
+      name: 'pr',
+      description: 'PR.',
+      language: 'zh-CN',
+    })
+    rejects(() => write({ task: 'readme', language: 'zh CN' }))
+    rejects(() => write({ task: 'category', categories: 'development' }))
+    rejects(() => write({ task: 'category', categories: [] }))
+    rejects(() => write({ task: 'category', categories: ['A B'] }))
+    // Translating is the Marketplace's; a request to translate is no task here.
+    rejects(() => write({ task: 'prepare', original: 'en', languages: ['zh-CN'], categories: [] }))
+    rejects(() => write({ task: 'shell', language: 'en' }))
+    rejects(() =>
+      posix['market.writeListing']({
+        task: 'readme',
+        path: 'rel',
+        name: 'n',
+        description: 'd',
+        language: 'en',
+      }),
+    )
 
     // Smart inspect, GitHub theme install, and staging publish validators.
     expect(posix['market.inspectGithub']({ url: 'acme/repo' })).toEqual({ url: 'acme/repo' })
@@ -1784,6 +1976,17 @@ describe('createValidators', () => {
     rejects(() => rename({ projectPath: '/p', from: 'a\0', to: 'b' }))
     rejects(() => rename({ projectPath: '/p', from: 'a' }))
 
+    const move = posix['files.move']
+    expect(move({ projectPath: '/p', paths: ['a', 'b/c'], folder: '' })).toEqual({
+      projectPath: '/p',
+      paths: ['a', 'b/c'],
+      folder: '',
+    })
+    rejects(() => move({ projectPath: '/p', paths: [], folder: '' }))
+    rejects(() => move({ projectPath: '/p', paths: ['/a'], folder: '' }))
+    rejects(() => move({ projectPath: '/p', paths: ['a'], folder: '/tmp' }))
+    rejects(() => move({ projectPath: '/p', paths: 'a', folder: '' }))
+
     const copy = posix['files.copy']
     expect(copy({ projectPath: '/p', paths: ['a', 'b/c'], folder: '' })).toEqual({
       projectPath: '/p',
@@ -2445,6 +2648,70 @@ describe('comment and direct edit requests', () => {
     rejects(() => posix['artifacts.editElement']({ ...edit, style: null, text: 5 }))
     rejects(() => posix['artifacts.editElement']({ ...edit, offset: -1, style: null, text: 'x' }))
     rejects(() => posix['artifacts.markSent']({ id, threadIds: ['nope'], sessionId: 's' }))
+    const t1 = 'thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'
+    const t2 = 'thr_01J9Z3K4V5W6X7Y8Z9A0B1C2D4'
+    expect(
+      posix['artifacts.markSent']({
+        id,
+        threadIds: [t1],
+        sessionId: 's',
+        sentComments: [{ threadId: t1, comments: [{ n: 0, createdAt: 123 }, { n: 2 }] }],
+      }),
+    ).toEqual({
+      id,
+      threadIds: [t1],
+      sessionId: 's',
+      sentComments: [{ threadId: t1, comments: [{ n: 0, createdAt: 123 }, { n: 2 }] }],
+    })
+    expect(
+      posix['artifacts.markSent']({
+        id,
+        threadIds: [t1],
+        sessionId: 's',
+        sentComments: [{ threadId: t1, comments: [] }],
+      }),
+    ).toEqual({
+      id,
+      threadIds: [t1],
+      sessionId: 's',
+      sentComments: [{ threadId: t1, comments: [] }],
+    })
+    // Rejects unknown threadIds, duplicates, or malformed indices in sentComments.
+    rejects(() =>
+      posix['artifacts.markSent']({
+        id,
+        threadIds: [t1],
+        sessionId: 's',
+        sentComments: [{ threadId: t2, comments: [] }],
+      }),
+    )
+    rejects(() =>
+      posix['artifacts.markSent']({
+        id,
+        threadIds: [t1],
+        sessionId: 's',
+        sentComments: [
+          { threadId: t1, comments: [] },
+          { threadId: t1, comments: [] },
+        ],
+      }),
+    )
+    rejects(() =>
+      posix['artifacts.markSent']({
+        id,
+        threadIds: [t1],
+        sessionId: 's',
+        sentComments: [{ threadId: t1, comments: [{ n: -1 }] }],
+      }),
+    )
+    rejects(() =>
+      posix['artifacts.markSent']({
+        id,
+        threadIds: [t1],
+        sessionId: 's',
+        sentComments: [{ threadId: t1, comments: [{ n: 0, createdAt: 1.5 }] }],
+      }),
+    )
   })
 
   it('takes a seen version and the versions to compare as version numbers only', () => {
@@ -2465,6 +2732,18 @@ describe('comment and direct edit requests', () => {
       posix['artifacts.keepPosition']({
         id,
         position: { place: { kind: 'file', path: '../../etc/x.html' }, camera: null },
+      }),
+    )
+    rejects(() =>
+      posix['artifacts.keepPosition']({
+        id,
+        position: { place: { kind: 'file', path: 'imgs/a.png' }, camera: null },
+      }),
+    )
+    rejects(() =>
+      posix['artifacts.keepPosition']({
+        id,
+        position: { place: { kind: 'file', path: 'css/app.css' }, camera: null },
       }),
     )
     rejects(() => posix['artifacts.keepPosition']({ id, position: { place: null, camera: null } }))
@@ -2546,6 +2825,7 @@ describe('surface control requests', () => {
       },
     )
     expect(posix['browser.tabs']({ sessionId: 's' })).toEqual({ sessionId: 's' })
+    expect(posix['browser.bind']({ sessionId: 's' })).toEqual({ sessionId: 's' })
     expect(
       posix['browser.reportTabs']({
         sessionId: 's',
@@ -2587,6 +2867,8 @@ describe('surface control requests', () => {
       posix['genui.promote']({ sessionId: 's', entryId: 'e:1', state: { nested: { bad: 1 } } }),
     )
     rejects(() => posix['browser.tabs']({}))
+    rejects(() => posix['browser.bind']({}))
+    rejects(() => posix['browser.bind']({ sessionId: '' }))
     rejects(() => posix['browser.reportTabs']({ sessionId: 's', tabs: 'nope' }))
     rejects(() =>
       posix['browser.reportTabs']({
@@ -3259,6 +3541,29 @@ describe('worktree requests', () => {
     rejects(() => create('main'))
   })
 
+  it('accepts worktree: { path } for an existing worktree and rejects invalid or mixed forms', () => {
+    const createPosix = (worktree: unknown) =>
+      posix['sessions.create']({ agentId: 'codex', projectPath: '/repo', worktree })
+    expect(createPosix({ path: '/repo-worktrees/wt-1' })).toMatchObject({
+      worktree: { path: '/repo-worktrees/wt-1' },
+    })
+    expect(
+      windows['sessions.create']({
+        agentId: 'codex',
+        projectPath: 'C:\\repo',
+        worktree: { path: 'C:\\repo-worktrees\\wt-1' },
+      }),
+    ).toMatchObject({
+      worktree: { path: 'C:\\repo-worktrees\\wt-1' },
+    })
+    rejects(() => createPosix({ path: 'relative/wt' }))
+    rejects(() => createPosix({ path: '' }))
+    rejects(() => createPosix({ path: '/wt\0bad' }))
+    rejects(() => createPosix({ path: '/repo-worktrees/wt-1', base: 'main' }))
+    rejects(() => createPosix({ path: '/repo-worktrees/wt-1', branch: 'kettu/a' }))
+    rejects(() => createPosix({ path: '/repo-worktrees/wt-1', repositories: ['/repo/a'] }))
+  })
+
   it('forks into a new or the same worktree only', () => {
     expect(posix['sessions.fork']({ sessionId: 's', worktree: 'same' })).toEqual({
       sessionId: 's',
@@ -3419,6 +3724,14 @@ describe('worktree requests', () => {
       sessionId: 's',
       content,
     })
+    expect(posix['sessions.queue']({ sessionId: 's', content, requestId: 'op-1' })).toEqual({
+      sessionId: 's',
+      content,
+      requestId: 'op-1',
+    })
+    rejects(() => posix['sessions.queue']({ sessionId: 's', content, requestId: '' }))
+    rejects(() => posix['sessions.queue']({ sessionId: 's', content, requestId: '   ' }))
+    rejects(() => posix['sessions.queue']({ sessionId: 's', content, requestId: 42 }))
     for (const bad of [
       { count: 0, text: 'x' },
       { count: 1.5, text: 'x' },
@@ -3449,8 +3762,32 @@ describe('worktree requests', () => {
       sessionId: 's',
       itemId: 'item-1',
     })
+    expect(
+      posix['sessions.unqueue']({ sessionId: 's', itemId: 'item-1', holdForEdit: true }),
+    ).toEqual({
+      sessionId: 's',
+      itemId: 'item-1',
+      holdForEdit: true,
+    })
+    expect(
+      posix['sessions.unqueue']({ sessionId: 's', itemId: 'item-1', holdForEdit: false }),
+    ).toEqual({
+      sessionId: 's',
+      itemId: 'item-1',
+    })
     rejects(() =>
       posix['sessions.unqueue']({ sessionId: 's', itemId: 'item-1', holdForUndo: 'yes' }),
+    )
+    rejects(() =>
+      posix['sessions.unqueue']({ sessionId: 's', itemId: 'item-1', holdForEdit: 'yes' }),
+    )
+    rejects(() =>
+      posix['sessions.unqueue']({
+        sessionId: 's',
+        itemId: 'item-1',
+        holdForUndo: true,
+        holdForEdit: true,
+      }),
     )
     expect(posix['sessions.restoreUnqueued']({ sessionId: 's', itemId: 'item-1' })).toEqual({
       sessionId: 's',
@@ -3545,6 +3882,20 @@ describe('worktree requests', () => {
         expectedDigests: [{ path: 'a.ts', exists: true, sha256: sha, size: -1 }],
       }),
     )
+  })
+
+  it('validates market.translateListing payloads strictly', () => {
+    expect(
+      posix['market.translateListing']({ text: 'Builds pages.', language: 'zh-CN', extra: 1 }),
+    ).toEqual({ text: 'Builds pages.', language: 'zh-CN' })
+    rejects(() => posix['market.translateListing']({ text: '  ', language: 'zh-CN' }))
+    rejects(() =>
+      posix['market.translateListing']({
+        text: 'x'.repeat(THOUGHT_TRANSLATE_MAX_CHARS + 1),
+        language: 'zh-CN',
+      }),
+    )
+    rejects(() => posix['market.translateListing']({ text: 'Hi', language: 'zh_CN; rm -rf /' }))
   })
 
   it('validates sessions.translateThought payloads strictly', () => {
@@ -5218,6 +5569,52 @@ describe('worktree requests', () => {
         permissionMode: 'invalid',
       }),
     )
+
+    // sessions.create validates and normalizes optional allowedPaths (#8064)
+    expect(
+      posix['sessions.create']({
+        agentId: 'opencode',
+        projectPath: '/repo',
+        allowedPaths: ['./docs/guide.md', 'docs\\sub\\', 'docs/guide.md', 'README.md'],
+      }),
+    ).toMatchObject({
+      allowedPaths: ['docs/guide.md', 'docs/sub/', 'README.md'],
+    })
+    const emptyAllowed = posix['sessions.create']({
+      agentId: 'opencode',
+      projectPath: '/repo',
+      allowedPaths: [],
+    })
+    expect('allowedPaths' in emptyAllowed).toBe(false)
+    for (const bad of [
+      'docs/guide.md',
+      123,
+      {},
+      [''],
+      ['   '],
+      [42],
+      ['.'],
+      ['./'],
+      ['../secret.ts'],
+      ['docs/../secret.ts'],
+      ['/etc/passwd'],
+      ['\\server\\share\\a.ts'],
+      ['C:\\repo\\a.ts'],
+      ['C:a.ts'],
+      ['~/docs/a.md'],
+      ['docs/a\0b.md'],
+      ['docs/a\nb.md'],
+      ['a'.repeat(261)],
+      Array.from({ length: 21 }, (_, i) => `docs/file-${i}.md`),
+    ]) {
+      rejects(() =>
+        posix['sessions.create']({
+          agentId: 'opencode',
+          projectPath: '/repo',
+          allowedPaths: bad,
+        }),
+      )
+    }
   })
 
   it('validates bots.checkFolder, authorizedHosts extraFolders, and sessions.create registerProject (#3472)', () => {
@@ -5784,6 +6181,86 @@ describe('static model provider requests', () => {
     rejects(() => posix['bots.listCommands']({ botId: 'bot-aabbcc112233', model: 123 }))
   })
 
+  it('validates bots.prepareChat, bots.discardPrepared, and optional preparedId on send (#7744)', () => {
+    expect(posix['bots.prepareChat']({ botId: 'bot-aabbcc112233' })).toEqual({
+      botId: 'bot-aabbcc112233',
+    })
+    expect(
+      posix['bots.prepareChat']({
+        botId: 'bot-aabbcc112233',
+        chatId: 'chat-1',
+        start: {
+          agentId: 'antigravity',
+          model: 'gemini-4-carbon',
+          effort: 'high',
+          mode: 'auto',
+        },
+        replace: true,
+      }),
+    ).toEqual({
+      botId: 'bot-aabbcc112233',
+      chatId: 'chat-1',
+      start: {
+        agentId: 'antigravity',
+        model: 'gemini-4-carbon',
+        effort: 'high',
+        mode: 'auto',
+      },
+      replace: true,
+    })
+    rejects(() => posix['bots.prepareChat']({ botId: '' }))
+    rejects(() => posix['bots.prepareChat']({ botId: 'bot-aabbcc112233', replace: 'yes' }))
+    rejects(() => posix['bots.prepareChat']({ botId: 'bot-aabbcc112233', start: { mode: 42 } }))
+
+    expect(posix['bots.discardPrepared']({ botId: 'bot-aabbcc112233' })).toEqual({
+      botId: 'bot-aabbcc112233',
+    })
+    expect(
+      posix['bots.discardPrepared']({ botId: 'bot-aabbcc112233', preparedId: 'prep-1' }),
+    ).toEqual({
+      botId: 'bot-aabbcc112233',
+      preparedId: 'prep-1',
+    })
+    rejects(() => posix['bots.discardPrepared']({ botId: '' }))
+    rejects(() => posix['bots.discardPrepared']({ botId: 'bot-aabbcc112233', preparedId: '' }))
+
+    expect(
+      posix['bots.sendMain']({
+        botId: 'bot-aabbcc112233',
+        text: 'Hello',
+        preparedId: 'prep-main-1',
+      }),
+    ).toEqual({
+      botId: 'bot-aabbcc112233',
+      text: 'Hello',
+      preparedId: 'prep-main-1',
+    })
+    expect(
+      posix['bots.sendChat']({
+        botId: 'bot-aabbcc112233',
+        chatId: 'chat-1',
+        text: 'Hello',
+        preparedId: 'prep-chat-1',
+      }),
+    ).toEqual({
+      botId: 'bot-aabbcc112233',
+      chatId: 'chat-1',
+      text: 'Hello',
+      preparedId: 'prep-chat-1',
+    })
+    rejects(() =>
+      posix['bots.sendMain']({ botId: 'bot-aabbcc112233', text: 'Hello', preparedId: '' }),
+    )
+    rejects(() =>
+      posix['bots.sendChat']({
+        botId: 'bot-aabbcc112233',
+        chatId: 'chat-1',
+        text: 'Hello',
+        preparedId: 123,
+      }),
+    )
+  })
+
   it('validates optional scope on sessions.pin while staying backward-compatible', () => {
     expect(posix['sessions.pin']({ sessionId: 's1', pinned: true })).toEqual({
       sessionId: 's1',
@@ -6087,6 +6564,22 @@ describe('static model provider requests', () => {
     rejects(() => save({ slug: 'ok', title: 'Bad', body: '   ' }))
     rejects(() => save({ slug: 'ok', previousSlug: '../x', title: 'Bad', body: 'Hi' }))
 
+    // #7133: align title/description/suggestion max lengths with single source of truth (code points)
+    expect(save({ slug: 'ok', title: 'a'.repeat(100), body: 'Hi' }).title).toBe('a'.repeat(100))
+    expect(save({ slug: 'ok', title: `${'a'.repeat(99)}😀`, body: 'Hi' }).title).toBe(
+      `${'a'.repeat(99)}😀`,
+    )
+    expect(
+      save({ slug: 'ok', previousSlug: 'ok', title: 'In-place', body: 'Hi' }).previousSlug,
+    ).toBe('ok')
+    rejects(() => save({ slug: 'ok', title: 'a'.repeat(101), body: 'Hi' }))
+    rejects(() => save({ slug: 'ok', title: 'a'.repeat(120), body: 'Hi' }))
+    rejects(() => save({ slug: 'ok', title: `${'a'.repeat(100)}😀`, body: 'Hi' }))
+    rejects(() => save({ slug: 'ok', title: 'Ok', description: 'd'.repeat(501), body: 'Hi' }))
+    rejects(() =>
+      save({ slug: 'ok', title: 'Ok', suggests: { model: 'm'.repeat(201) }, body: 'Hi' }),
+    )
+
     const del = posix['roles.delete']
     expect(del({ slug: 'code-reviewer' })).toEqual({ slug: 'code-reviewer' })
     rejects(() => del({ slug: '../evil' }))
@@ -6134,6 +6627,69 @@ describe('static model provider requests', () => {
     rejects(() => revoke({ all: true, leaseId: 'lease-1' }))
     rejects(() => revoke(undefined))
     rejects(() => revoke(null))
+  })
+
+  it('validates ssh.probeDraft logins, addresses, trusted keys and secret sizes', () => {
+    const probe = posix['ssh.probeDraft']
+    const base = {
+      requestId: 'req-1',
+      host: 'example.com',
+      port: 22,
+      username: 'deploy',
+      login: { kind: 'typed', authType: 'managed_password', password: 'secret' },
+    }
+    const fingerprint = `SHA256:${'A'.repeat(43)}`
+    expect(probe({ ...base, trustedKey: { algorithm: 'ssh-ed25519', fingerprint } })).toEqual({
+      ...base,
+      trustedKey: { algorithm: 'ssh-ed25519', fingerprint },
+    })
+    expect(probe({ ...base, login: { kind: 'saved', credentialId: 'cred-1', extra: 1 } })).toEqual({
+      ...base,
+      login: { kind: 'saved', credentialId: 'cred-1' },
+    })
+    expect(
+      probe({
+        ...base,
+        login: { kind: 'typed', authType: 'ssh_agent', agentProvider: '1password' },
+      }).login,
+    ).toEqual({ kind: 'typed', authType: 'ssh_agent', agentProvider: '1password' })
+
+    rejects(() => probe({ ...base, host: '-oProxyCommand=x' }))
+    rejects(() => probe({ ...base, username: '-x' }))
+    rejects(() => probe({ ...base, port: 0 }))
+    rejects(() => probe({ ...base, port: '22' }))
+    rejects(() => probe({ ...base, requestId: 'r'.repeat(129) }))
+    rejects(() => probe({ ...base, login: { kind: 'other' } }))
+    rejects(() => probe({ ...base, login: { kind: 'typed', authType: 'nope' } }))
+    rejects(() =>
+      probe({
+        ...base,
+        login: { kind: 'typed', authType: 'managed_password', password: 'p'.repeat(4097) },
+      }),
+    )
+    rejects(() =>
+      probe({
+        ...base,
+        login: { kind: 'typed', authType: 'managed_key', privateKey: 'k'.repeat(64 * 1024 + 1) },
+      }),
+    )
+    rejects(() =>
+      probe({
+        ...base,
+        login: { kind: 'typed', authType: 'ssh_agent', agentProvider: 'gpg' },
+      }),
+    )
+    rejects(() =>
+      probe({ ...base, trustedKey: { algorithm: 'ssh-ed25519', fingerprint: 'MD5:x' } }),
+    )
+    rejects(() => probe({ ...base, trustedKey: { algorithm: 'a b', fingerprint } }))
+
+    expect(posix['ssh.cancelDraftProbe']({ requestId: 'req-1' })).toEqual({ requestId: 'req-1' })
+    rejects(() => posix['ssh.cancelDraftProbe']({ requestId: '' }))
+    expect(posix['ssh.listAgentKeys']({ agentProvider: 'system' })).toEqual({
+      agentProvider: 'system',
+    })
+    rejects(() => posix['ssh.listAgentKeys']({ agentProvider: 'system', agentSocketPath: 'a\0b' }))
   })
 
   it('validates git.discardChanges for legacy paths and typed change entries (#7530)', () => {
@@ -6198,5 +6754,499 @@ describe('static model provider requests', () => {
         entries: [{ path: 'a', status: 'deleted' }],
       }),
     )
+  })
+
+  it('validates sessions.toolSwitchAgent parameters and botUserSession invariants (#7573)', () => {
+    const sw = posix['sessions.toolSwitchAgent']
+    expect(
+      sw({
+        sessionId: 'sess-1',
+        agentId: 'codex',
+        options: { model: 'gpt-5', fast_mode: true },
+        mode: 'workspace-write',
+        maxRank: 2,
+        summarize: true,
+        text: 'Continue task',
+        from: { sessionId: 'parent-1', title: 'Parent', report: false },
+        extra: 1,
+      }),
+    ).toEqual({
+      sessionId: 'sess-1',
+      agentId: 'codex',
+      options: { model: 'gpt-5', fast_mode: true },
+      mode: 'workspace-write',
+      maxRank: 2,
+      summarize: true,
+      text: 'Continue task',
+      from: { sessionId: 'parent-1', title: 'Parent', report: false },
+    })
+
+    expect(
+      sw({
+        sessionId: 'sess-1',
+        agentId: 'claude-code',
+        botUserSession: true,
+        from: {
+          sessionId: 'bot-main',
+          title: 'Bot',
+          bot: { id: 'bot-1', name: 'Helper', level: 'write' },
+        },
+      }),
+    ).toMatchObject({
+      sessionId: 'sess-1',
+      agentId: 'claude-code',
+      botUserSession: true,
+    })
+
+    rejects(() => sw({ sessionId: 'sess-1', agentId: 'unknown-agent' }))
+    rejects(() => sw({ sessionId: 'sess-1', agentId: 'codex', maxRank: 5 }))
+    rejects(() => sw({ sessionId: 'sess-1', agentId: 'codex', maxRank: 0 }))
+    rejects(() => sw({ sessionId: 'sess-1', agentId: 'codex', summarize: 'yes' }))
+    rejects(() => sw({ sessionId: 'sess-1', agentId: 'codex', botUserSession: true }))
+    rejects(() =>
+      sw({
+        sessionId: 'sess-1',
+        agentId: 'codex',
+        botUserSession: true,
+        from: { sessionId: 'user-1', title: 'User' },
+      }),
+    )
+  })
+
+  it('validates sessions.create authorizedRoots and rejects empty, relative, scratch, or traversal paths (#8109)', () => {
+    const create = posix['sessions.create']
+    expect(
+      create({
+        agentId: 'codex',
+        projectPath: '/srv/app/packages/core',
+        authorizedRoots: ['/srv/app', '/srv/app', '/srv/shared'],
+      }),
+    ).toEqual({
+      agentId: 'codex',
+      projectPath: '/srv/app/packages/core',
+      authorizedRoots: ['/srv/app', '/srv/shared'],
+    })
+
+    // Empty array, non-array, scratch projectPath, relative root, NUL, and `..` traversal fail closed.
+    rejects(() =>
+      create({
+        agentId: 'codex',
+        projectPath: '/srv/app/sub',
+        authorizedRoots: [],
+      }),
+    )
+    rejects(() =>
+      create({
+        agentId: 'codex',
+        projectPath: '/srv/app/sub',
+        authorizedRoots: '/srv/app',
+      }),
+    )
+    rejects(() =>
+      create({
+        agentId: 'codex',
+        projectPath: null,
+        authorizedRoots: ['/srv/app'],
+      }),
+    )
+    rejects(() =>
+      create({
+        agentId: 'codex',
+        projectPath: '/srv/app/sub',
+        authorizedRoots: ['relative/app'],
+      }),
+    )
+    rejects(() =>
+      create({
+        agentId: 'codex',
+        projectPath: '/srv/app/sub',
+        authorizedRoots: ['/srv/app/\0bad'],
+      }),
+    )
+    rejects(() =>
+      create({
+        agentId: 'codex',
+        projectPath: '/srv/app/sub',
+        authorizedRoots: ['/srv/app/../outside'],
+      }),
+    )
+    rejects(() =>
+      create({
+        agentId: 'codex',
+        projectPath: '/srv/app/escape/../outside',
+        authorizedRoots: ['/srv/app'],
+      }),
+    )
+    rejects(() =>
+      create({
+        agentId: 'codex',
+        projectPath: '/srv/app/sub',
+        authorizedRoots: Array.from({ length: 33 }, (_, i) => `/srv/root-${i}`),
+      }),
+    )
+  })
+
+  it('preserves trailing Unicode and ASCII whitespace in fs.* paths while rejecting blank or non-absolute paths (#7218)', () => {
+    const fullwidthPosix = '/tmp/demo.txt\u3000'
+    const nbspPosix = '/tmp/demo.txt\u00a0'
+    const asciiSpacePosix = '/tmp/demo.txt '
+    const fullwidthWin = 'C:\\temp\\demo.txt\u3000'
+    const nbspWin = 'C:\\temp\\demo.txt\u00a0'
+
+    expect(posix['fs.listDir']({ path: '/tmp/dir\u3000' })).toEqual({ path: '/tmp/dir\u3000' })
+    expect(posix['fs.stat']({ path: fullwidthPosix })).toEqual({ path: fullwidthPosix })
+    expect(posix['fs.read']({ path: fullwidthPosix })).toEqual({ path: fullwidthPosix })
+    expect(posix['fs.write']({ path: nbspPosix, text: 'ok', version: null })).toEqual({
+      path: nbspPosix,
+      text: 'ok',
+      version: null,
+    })
+    expect(posix['fs.mkdir']({ path: '/tmp/dir\u00a0' })).toEqual({ path: '/tmp/dir\u00a0' })
+    expect(posix['fs.rename']({ from: fullwidthPosix, to: '/tmp/fresh.txt' })).toEqual({
+      from: fullwidthPosix,
+      to: '/tmp/fresh.txt',
+    })
+    expect(posix['fs.rename']({ from: asciiSpacePosix, to: '/tmp/fresh.txt' })).toEqual({
+      from: asciiSpacePosix,
+      to: '/tmp/fresh.txt',
+    })
+    expect(posix['fs.delete']({ paths: [fullwidthPosix, nbspPosix] })).toEqual({
+      paths: [fullwidthPosix, nbspPosix],
+    })
+    expect(posix['fs.read']({ path: '~/demo.txt\u3000' })).toEqual({ path: '~/demo.txt\u3000' })
+
+    expect(windows['fs.rename']({ from: fullwidthWin, to: 'C:\\temp\\fresh.txt' })).toEqual({
+      from: fullwidthWin,
+      to: 'C:\\temp\\fresh.txt',
+    })
+    expect(windows['fs.delete']({ paths: [fullwidthWin, nbspWin] })).toEqual({
+      paths: [fullwidthWin, nbspWin],
+    })
+
+    // Empty, whitespace-only, leading-space non-absolute, and NUL paths are still rejected.
+    rejects(() => posix['fs.read']({ path: '' }))
+    rejects(() => posix['fs.read']({ path: '   ' }))
+    rejects(() => posix['fs.read']({ path: '\u3000' }))
+    rejects(() => posix['fs.read']({ path: ' /tmp/demo.txt' }))
+    rejects(() => posix['fs.delete']({ paths: ['\u3000'] }))
+    rejects(() => windows['fs.rename']({ from: ' C:\\temp\\demo.txt', to: 'C:\\temp\\a.txt' }))
+    rejects(() => posix['fs.stat']({ path: '/tmp/bad\0path' }))
+  })
+
+  it('validates avatarPacks.readAvatar and cross-host bots.applyPackAvatar bundles (#8209)', () => {
+    const safeSvgB64 = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="36" fill="currentColor"/></svg>',
+    ).toString('base64')
+    const spriteSvgB64 = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="20" y="20" width="60" height="60" fill="currentColor"/></svg>',
+    ).toString('base64')
+
+    expect(
+      posix['avatarPacks.readAvatar']({ packId: 'micah', avatarId: 'bot_1', extra: 1 }),
+    ).toEqual({
+      packId: 'micah',
+      avatarId: 'bot_1',
+    })
+    rejects(() => posix['avatarPacks.readAvatar']({ packId: '../etc', avatarId: 'a' }))
+    rejects(() => posix['avatarPacks.readAvatar']({ packId: 'Micah', avatarId: 'a' }))
+    rejects(() => posix['avatarPacks.readAvatar']({ packId: 'micah', avatarId: '../a' }))
+
+    expect(
+      posix['bots.applyPackAvatar']({
+        botId: 'bot-abc123',
+        packId: 'micah',
+        avatarId: 'hero',
+        palette: 'indigo',
+        extra: true,
+      }),
+    ).toEqual({
+      botId: 'bot-abc123',
+      packId: 'micah',
+      avatarId: 'hero',
+      palette: 'indigo',
+    })
+
+    const rig = {
+      v: 1 as const,
+      box: [0, 0, 128, 128] as [number, number, number, number],
+      body: {
+        o: [64, 64] as [number, number],
+        shapes: [{ k: 'sprite' as const, asset: 'assets/body.svg', x: 0, y: 0, w: 128, h: 128 }],
+      },
+    }
+    expect(
+      posix['bots.applyPackAvatar']({
+        botId: 'bot-abc123',
+        packId: 'micah',
+        avatarId: 'hero',
+        bundle: {
+          mode: 'fullBleed',
+          extraField: 'drop',
+          files: {
+            idle: { mime: 'image/svg+xml', dataBase64: safeSvgB64, junk: 1 },
+          },
+          rig,
+          rigAssetFiles: {
+            'assets/body.svg': { mime: 'image/svg+xml', dataBase64: spriteSvgB64 },
+          },
+        },
+      }),
+    ).toEqual({
+      botId: 'bot-abc123',
+      packId: 'micah',
+      avatarId: 'hero',
+      bundle: {
+        mode: 'fullBleed',
+        files: {
+          idle: { mime: 'image/svg+xml', dataBase64: safeSvgB64 },
+        },
+        rig,
+        rigAssetFiles: {
+          'assets/body.svg': { mime: 'image/svg+xml', dataBase64: spriteSvgB64 },
+        },
+      },
+    })
+
+    rejects(() =>
+      posix['bots.applyPackAvatar']({ botId: 'bot-abc123', packId: '../micah', avatarId: 'hero' }),
+    )
+    rejects(() =>
+      posix['bots.applyPackAvatar']({
+        botId: 'bot-abc123',
+        packId: 'micah',
+        avatarId: 'hero',
+        palette: 'ultraviolet',
+      }),
+    )
+    rejects(() =>
+      posix['bots.applyPackAvatar']({
+        botId: 'bot-abc123',
+        packId: 'micah',
+        avatarId: 'hero',
+        bundle: {
+          mode: 'fullBleed',
+          files: {
+            idle: {
+              mime: 'image/svg+xml',
+              dataBase64: Buffer.from('<svg><script>alert(1)</script></svg>').toString('base64'),
+            },
+          },
+        },
+      }),
+    )
+    rejects(() =>
+      posix['bots.applyPackAvatar']({
+        botId: 'bot-abc123',
+        packId: 'micah',
+        avatarId: 'hero',
+        bundle: {
+          mode: 'fullBleed',
+          files: { idle: { mime: 'image/svg+xml', dataBase64: safeSvgB64 } },
+          rig,
+        },
+      }),
+    )
+  })
+
+  it('validates proxy.status and proxy.test parameters strictly', () => {
+    const status = posix['proxy.status']
+    const test = posix['proxy.test']
+    expect(status(undefined)).toBeUndefined()
+    expect(test(undefined)).toEqual({})
+    expect(test({})).toEqual({})
+    expect(test({ url: 'http://127.0.0.1:7890' })).toEqual({ url: 'http://127.0.0.1:7890' })
+    expect(test({ agentId: 'codex', url: 'socks5://127.0.0.1:10808' })).toEqual({
+      agentId: 'codex',
+      url: 'socks5://127.0.0.1:10808',
+    })
+    rejects(() => test({ agentId: 'unknown-agent' }))
+    rejects(() => test({ url: 123 }))
+    rejects(() => test({ url: 'http://127.0.0.1:7890\nHost: evil' }))
+    rejects(() => test({ url: 'http://127.0.0.1:7890\0' }))
+    rejects(() => test({ url: `http://example.com/${'a'.repeat(2049)}` }))
+  })
+
+  it('validates Session Import 2.0 RPCs and upgraded sessions.import options', () => {
+    const discover = posix['sessions.discoverImportable']
+    expect(discover(undefined)).toEqual({})
+    expect(
+      discover({
+        agentIds: ['claude-code'],
+        harnessIds: ['zcode', 'cline', 'cursor'],
+        projectPath: '/repo',
+        query: 'zcode --resume sid-1',
+        includeUnregistered: true,
+        includeProtocol: false,
+        hideEmpty: true,
+        hideImported: false,
+        updatedAfter: 1_750_000_000_000,
+        limit: 50,
+        cursor: '10',
+        extra: 'drop',
+      }),
+    ).toEqual({
+      agentIds: ['claude-code'],
+      harnessIds: ['zcode', 'cline', 'cursor'],
+      projectPath: '/repo',
+      query: 'zcode --resume sid-1',
+      includeUnregistered: true,
+      includeProtocol: false,
+      hideEmpty: true,
+      hideImported: false,
+      updatedAfter: 1_750_000_000_000,
+      limit: 50,
+      cursor: '10',
+    })
+    rejects(() => discover({ harnessIds: ['unknown-harness'] }))
+    rejects(() => discover({ limit: 0 }))
+    rejects(() => discover({ limit: 5000 }))
+    rejects(() => discover({ updatedAfter: -5 }))
+
+    const preview = posix['sessions.previewImportable']
+    expect(
+      preview({
+        harnessId: 'zcode',
+        agentId: 'zcode',
+        configDir: '/Users/dev/.zcode',
+        nativeSessionId: 'sid-1',
+        cwd: '/repo',
+        extra: 1,
+      }),
+    ).toEqual({
+      harnessId: 'zcode',
+      agentId: 'zcode',
+      configDir: '/Users/dev/.zcode',
+      nativeSessionId: 'sid-1',
+      cwd: '/repo',
+    })
+    rejects(() => preview({ harnessId: 'zcode', nativeSessionId: '' }))
+    rejects(() => preview({ harnessId: 'nope', nativeSessionId: 'sid-1' }))
+
+    const imp = posix['sessions.import']
+    expect(
+      imp({
+        agentId: 'zcode',
+        acpSessionId: 'sid-1',
+        overrideCwd: '/repo/wt',
+        sourceHarnessId: 'zcode',
+        configDir: '/Users/dev/.zcode',
+        tier: 'resumable',
+        continueWithAgentId: 'claude-code',
+        remoteSessionId: 'zcode-sid-1',
+        autoAddProject: false,
+        replica: {
+          title: 'Bundle',
+          turns: [{ role: 'user', text: 'hi' }],
+        },
+      }),
+    ).toEqual({
+      agentId: 'zcode',
+      acpSessionId: 'sid-1',
+      overrideCwd: '/repo/wt',
+      sourceHarnessId: 'zcode',
+      configDir: '/Users/dev/.zcode',
+      tier: 'resumable',
+      continueWithAgentId: 'claude-code',
+      remoteSessionId: 'zcode-sid-1',
+      autoAddProject: false,
+      replica: {
+        title: 'Bundle',
+        turns: [{ role: 'user', text: 'hi' }],
+      },
+    })
+    rejects(() => imp({ agentId: 'zcode', acpSessionId: 'sid-1', tier: 'invalid' }))
+    rejects(() => imp({ agentId: 'zcode', acpSessionId: 'sid-1', autoAddProject: 'yes' }))
+    rejects(() =>
+      imp({
+        agentId: 'zcode',
+        acpSessionId: 'sid-1',
+        replica: { turns: [{ role: 'system', text: 'nope' }] },
+      }),
+    )
+
+    const batch = posix['sessions.importBatch']
+    expect(
+      batch({
+        items: [{ harnessId: 'zcode', acpSessionId: 'sid-1', clientKey: 'k1' }],
+        concurrency: 4,
+        autoAddProject: true,
+      }),
+    ).toEqual({
+      items: [{ harnessId: 'zcode', acpSessionId: 'sid-1', clientKey: 'k1' }],
+      concurrency: 4,
+      autoAddProject: true,
+    })
+    rejects(() => batch({ items: [] }))
+    rejects(() => batch({ items: [{ acpSessionId: 'sid-1' }] }))
+    rejects(() =>
+      batch({ items: [{ harnessId: 'zcode', acpSessionId: 'sid-1' }], concurrency: 99 }),
+    )
+
+    const reg = posix['sessions.registerImportConfigDir']
+    expect(
+      reg({ harnessId: 'claude-code', configDir: '/Users/dev/.claude-work', name: 'Work' }),
+    ).toEqual({ harnessId: 'claude-code', configDir: '/Users/dev/.claude-work', name: 'Work' })
+    rejects(() => reg({ harnessId: 'unknown', configDir: '/Users/dev/.x' }))
+    rejects(() => reg({ harnessId: 'claude-code', configDir: '' }))
+
+    // External tool migration RPCs (#3451)
+    expect(posix['migration.detect'](undefined)).toBeUndefined()
+    expect(posix['migration.cacheStatus'](undefined)).toBeUndefined()
+    expect(posix['migration.clearCache'](undefined)).toBeUndefined()
+    expect(posix['migration.scan']({ scanId: 'mig-1', source: 'orca' })).toEqual({
+      scanId: 'mig-1',
+      source: 'orca',
+    })
+    expect(
+      posix['migration.scan']({ scanId: 'mig-2', source: 't3', sourceDir: '/Users/dev/.t3' }),
+    ).toEqual({
+      scanId: 'mig-2',
+      source: 't3',
+      sourceDir: '/Users/dev/.t3',
+    })
+    rejects(() => posix['migration.scan']({ scanId: 'mig-3', source: 'unknown' }))
+    rejects(() =>
+      posix['migration.scan']({ scanId: 'mig-4', source: 'paseo', sourceDir: 'relative/dir' }),
+    )
+    expect(posix['migration.cancelScan']({ scanId: 'mig-1' })).toEqual({ scanId: 'mig-1' })
+    expect(
+      posix['migration.inspectOffline']({ scanId: 'off-1', targetPath: '/Users/dev/bundle' }),
+    ).toEqual({ scanId: 'off-1', targetPath: '/Users/dev/bundle' })
+    rejects(() =>
+      posix['migration.inspectOffline']({ scanId: 'off-2', targetPath: 'relative/bundle' }),
+    )
+    const apply = posix['migration.apply']
+    expect(
+      apply({
+        plan: {
+          schemaVersion: 1,
+          migratorVersion: '0.1.0',
+          generatedAt: '2026-12-21T00:00:00.000Z',
+          sources: [],
+          projects: [],
+          sessions: [],
+          bots: [],
+          repoInitScripts: [],
+          skipped: [],
+          warnings: [],
+        },
+        options: {
+          importProjects: true,
+          importSessions: true,
+          importBots: false,
+          importRepoInitScripts: false,
+          clearCacheAfter: true,
+        },
+      }),
+    ).toMatchObject({
+      options: {
+        importProjects: true,
+        importSessions: true,
+        importBots: false,
+        importRepoInitScripts: false,
+        clearCacheAfter: true,
+      },
+    })
+    rejects(() => apply({ plan: { schemaVersion: 99 }, options: {} }))
   })
 })

@@ -295,6 +295,7 @@ const KNOWN_REPORT: ReadonlySet<string> = new Set([
   'deliverables',
   'committed',
   'merged',
+  'allowed_paths',
   'picks',
 ])
 
@@ -504,7 +505,7 @@ function NextLine({
 }) {
   const { t } = useTranslation('session')
   const list = (ids: string[]) => listOf(ids.map(nameOf))
-  let text: string
+  let text = ''
   if (!next) {
     text = accepted ? '' : t(`workflow.check.next.${retry}`, { agent })
   } else {
@@ -523,6 +524,35 @@ function NextLine({
           count: next.steps.length,
         })
         break
+      case 'mixed': {
+        const parts: string[] = []
+        if (Array.isArray(next.started) && next.started.length > 0) {
+          parts.push(
+            t('workflow.check.next.start', {
+              steps: list(next.started),
+              count: next.started.length,
+            }),
+          )
+        }
+        if (Array.isArray(next.waiting?.steps) && next.waiting.steps.length > 0) {
+          parts.push(
+            t('workflow.check.next.wait', {
+              steps: list(next.waiting.steps),
+              count: next.waiting.steps.length,
+            }),
+          )
+        }
+        if (Array.isArray(next.person) && next.person.length > 0) {
+          parts.push(
+            t('workflow.check.next.person', {
+              steps: list(next.person),
+              count: next.person.length,
+            }),
+          )
+        }
+        text = parts.join(' ')
+        break
+      }
       case 'end':
         text = t(
           next.end === 'done' ? 'workflow.check.next.endDone' : 'workflow.check.next.endDropped',

@@ -14,6 +14,7 @@ import { useReason } from '@renderer/features/settings/theme-reason'
 import { ReplaceDialog, type Conflict } from '@renderer/features/settings/theme-section'
 import { useMarketplaceCatalogOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import { errorMessage } from '@renderer/lib/host'
+import { i18n } from '@renderer/lib/i18n'
 import {
   getInstalledThemesForHost,
   installMarketplaceThemeOnHost,
@@ -24,8 +25,17 @@ import {
 } from '@renderer/stores/host-scope'
 import { resolveHostLabel } from '@renderer/stores/hosts'
 import { useSettingsStore } from '@renderer/stores/settings'
-import { useThemesStore } from '@renderer/stores/themes'
-import { updateFor } from './model'
+import { openMarketplace } from '@renderer/stores/view'
+import {
+  localThemesPushVersion,
+  syncLocalThemesAfterMutation,
+  useThemesStore,
+} from '@renderer/stores/themes'
+import { itemKey, updateFor } from './model'
+import { readyToast } from './ready'
+
+// Bound to the namespace only: each call reads the language shown at the time.
+const tm = i18n.getFixedT(null, 'marketplace')
 
 const SHAPE_TOKEN = /^(?:radius(?:$|[-])|hairline$|border-width|elevation-|blur-)/
 const TYPE_TOKEN = /^(?:type-|line-height-|letter-spacing-|weight-)/
@@ -98,6 +108,28 @@ export function summaryContrastTotal(contrast: MarketThemeSummary['contrast'] | 
 }
 
 /** Shared Marketplace theme install/update/use action state with conflict dialog handling. */
+/**
+ * Use: the theme is on now. Undo puts the theme before back and keeps this one installed;
+ * Customize opens the theme's own page.
+ */
+export function themeUsedToast(name: string, themeId: string, before: string): void {
+  readyToast(
+    tm('get.ready.themeUsed', { name }),
+    tm('get.ready.themeWhere'),
+    {
+      label: tm('get.ready.customize'),
+      onClick: () => openMarketplace({ item: itemKey({ kind: 'theme', id: themeId }) }),
+    },
+    before === themeId
+      ? undefined
+      : () =>
+          void useSettingsStore
+            .getState()
+            .update({ appearance: { colorTheme: before } })
+            .catch((error) => toast(errorMessage(error), undefined, { tone: 'warning' })),
+  )
+}
+
 export function useMarketplaceThemeAction(listingId: string, name: string) {
   const { t } = useTranslation('marketplace')
   const reason = useReason()
@@ -122,6 +154,7 @@ export function useMarketplaceThemeAction(listingId: string, name: string) {
     targetHostId: string | null,
     result: ThemeMarketplaceInstallResult,
     mode: 'install' | 'update',
+    usedOver?: string,
   ) => {
     if (result.status === 'conflict') {
       setConflict({ hostId: targetHostId, data: result })
@@ -139,6 +172,8 @@ export function useMarketplaceThemeAction(listingId: string, name: string) {
       const remoteHost = targetHostId !== null ? resolveHostLabel(targetHostId) : null
       if (mode === 'update') {
         toast(t('themes.toast.updated', { name }), undefined, { tone: 'success' })
+      } else if (usedOver !== undefined && !remoteHost) {
+        themeUsedToast(name, result.id, usedOver)
       } else if (remoteHost) {
         toast(t('multiHost.toast.themeInstalledOn', { name, host: remoteHost }), undefined, {
           tone: 'success',
@@ -170,10 +205,19 @@ export function useMarketplaceThemeAction(listingId: string, name: string) {
     const mode = options?.update ? 'update' : 'install'
     setBusy(mode)
     try {
-      // Installing a theme never switches the active theme automatically unless `use: true` is explicitly passed.
-      const effectiveOptions = { ...options, use: options?.use ?? false }
+      // Use installs a theme and puts it on, on this computer; an update keeps the theme in use.
+      const effectiveOptions = {
+        ...options,
+        use: options?.use ?? (!options?.update && targetHostId === null),
+      }
+      const before = useSettingsStore.getState().settings.appearance.colorTheme
       const result = await installMarketplaceThemeOnHost(targetHostId, listingId, effectiveOptions)
-      await handleInstallResult(targetHostId, result, mode)
+      await handleInstallResult(
+        targetHostId,
+        result,
+        mode,
+        effectiveOptions.use && targetHostId === null ? before : undefined,
+      )
     } catch (error) {
       toast(t('themes.installFailed', { name, reason: errorMessage(error) }), undefined, {
         tone: 'warning',
@@ -233,7 +277,9 @@ export function useMarketplaceThemeAction(listingId: string, name: string) {
     if (!isLocal || !installed || busy) return
     setBusy('use')
     try {
+      const before = useSettingsStore.getState().settings.appearance.colorTheme
       await useSettingsStore.getState().update({ appearance: { colorTheme: installed.id } })
+      themeUsedToast(name, installed.id, before)
     } catch (error) {
       toast(errorMessage(error), undefined, { tone: 'warning' })
     } finally {
@@ -258,5 +304,63 @@ export function useMarketplaceThemeAction(listingId: string, name: string) {
         onReplace={(token) => void replace(token)}
       />
     ),
+  }
+}
+
+/**
+ * Uninstalls a Marketplace-installed theme immediately without a confirmation dialog and offers an
+ * Undo toast that reinstalls it from the Marketplace (and re-applies it if it was active).
+ */
+export async function uninstallMarketplaceTheme({
+  id,
+  name,
+  listingId,
+  formatReason,
+  onRemoved,
+}: {
+  id: string
+  name: string
+  listingId: string
+  formatReason: ReturnType<typeof useReason>
+  onRemoved?: () => void
+}): Promise<void> {
+  const wasChosen = useThemesStore.getState().state.chosen === id
+  const pushVersion = localThemesPushVersion()
+  try {
+    await window.kettu.themes.remove(id)
+    await syncLocalThemesAfterMutation(pushVersion)
+    void scopeOfHost(null).useMarketplaceStore.getState().loadCommunityInstalled(true)
+    onRemoved?.()
+    toast(i18n.t('settings:appearance.theme.removed', { name }), {
+      label: i18n.t('common:actions.undo'),
+      onClick: () => {
+        const undoVersion = localThemesPushVersion()
+        void window.kettu.themes
+          .installMarketplace(listingId, { use: wasChosen })
+          .then(async (result) => {
+            await syncLocalThemesAfterMutation(undoVersion)
+            void scopeOfHost(null).useMarketplaceStore.getState().loadCommunityInstalled(true)
+            if (result.status === 'failed') {
+              toast(
+                i18n.t('marketplace:themes.installFailed', {
+                  name,
+                  reason: formatReason(result.error),
+                }),
+                undefined,
+                { tone: 'warning' },
+              )
+            }
+          })
+          .catch((error: unknown) => {
+            toast(
+              i18n.t('marketplace:themes.installFailed', { name, reason: errorMessage(error) }),
+              undefined,
+              { tone: 'warning' },
+            )
+          })
+      },
+    })
+  } catch (error) {
+    toast(errorMessage(error), undefined, { tone: 'warning' })
   }
 }

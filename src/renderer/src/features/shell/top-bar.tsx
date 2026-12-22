@@ -158,6 +158,8 @@ export function CornerControls() {
 export function CornerDragHole() {
   const [rect, setRect] = useState<DOMRect | null>(null)
   const fullScreen = useWindowFullScreen()
+  const sidebarStyle = useSettingsStore((s) => s.settings.appearance.sidebarStyle)
+  const zoom = useSettingsStore((s) => s.settings.appearance.zoom)
   useLayoutEffect(() => {
     const tools = document.querySelector('.ui-as-corner__tools')
     if (!tools) return
@@ -181,7 +183,7 @@ export function CornerDragHole() {
       observer.disconnect()
       window.removeEventListener('resize', update)
     }
-  }, [fullScreen])
+  }, [fullScreen, sidebarStyle, zoom])
   if (!rect || rect.width === 0) return null
   return (
     <div
@@ -270,9 +272,15 @@ export function SidebarToggle({ className }: { className?: string }) {
       useViewStore.subscribe((state, previous) => {
         const at = document.activeElement
         if (state.sidebarCollapsed && !previous.sidebarCollapsed) {
-          if (at?.closest('.ui-as-side')) button.current?.focus()
+          if (at?.closest('.ui-as-side') && !at.closest('.kettu-ab-bar')) button.current?.focus()
         } else if (!state.sidebarDrawer && previous.sidebarDrawer) {
-          if (!at || at === document.body || at.closest('.ui-as-side')) button.current?.focus()
+          if (
+            !at ||
+            at === document.body ||
+            (at.closest('.ui-as-side') && !at.closest('.kettu-ab-bar'))
+          ) {
+            button.current?.focus()
+          }
         }
       }),
     [],

@@ -59,9 +59,12 @@ import {
 } from '@renderer/lib/workspace-popover'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { runProjectScriptInTerminal, SCRIPT_ICON_GLYPH } from './project-scripts'
+import { rowGlide } from './row-glide'
 import { useSessionWorkspaceModel, type SessionWorkspaceModel } from './session-header-hooks'
 import { TurnDots } from './turn-dots'
 import { WORKTREE_ICON } from './worktree/worktree-icon'
+
+const glideTargets = rowGlide('.ks-workspace-open-item')
 
 function ScriptIcon({ icon, size = 14 }: { icon?: ProjectScriptIcon; size?: number }) {
   return (
@@ -281,13 +284,15 @@ export function SessionWorkspacePopoverContent({
   const fmName = fileManagerName()
 
   const openWithTarget = async (target: WorkspaceOpenTarget) => {
+    const externalPath = model.localExternalTarget
+    if (!externalPath) return
     try {
       if (target.kind === 'file-manager') {
-        await window.kettu.shell.showItem(model.targetFolder)
+        await window.kettu.shell.showItem(externalPath)
         writePreferredOpenTarget(FILE_MANAGER_TARGET_ID)
         setPreferredTargetId(FILE_MANAGER_TARGET_ID)
       } else {
-        await window.kettu.editors.open(target.app.id, model.targetFolder)
+        await window.kettu.editors.open(target.app.id, externalPath)
         writePreferredOpenTarget(target.app.id)
         setPreferredTargetId(target.app.id)
         setEditorList((prev) => (prev ? { ...prev, last: target.app.id } : prev))
@@ -300,8 +305,10 @@ export function SessionWorkspacePopoverContent({
   }
 
   const chooseCustomApp = async () => {
+    const externalPath = model.localExternalTarget
+    if (!externalPath) return
     try {
-      const picked = await window.kettu.editors.choose(model.targetFolder)
+      const picked = await window.kettu.editors.choose(externalPath)
       if (!picked) return
       writePreferredOpenTarget(picked.id)
       setPreferredTargetId(picked.id)
@@ -625,7 +632,7 @@ export function SessionWorkspacePopoverContent({
           </div>
 
           {pickerOpen && (
-            <div className="ks-workspace-open-list" data-workspace-open-list="">
+            <div ref={glideTargets} className="ks-workspace-open-list" data-workspace-open-list="">
               <div className="ks-workspace-open-list__group">
                 <div className="ks-workspace-open-list__label">
                   {t('session:workspace.openIn.groupFileManager')}

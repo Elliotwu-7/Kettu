@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown01Icon, Clock01Icon, Globe02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { ArtifactChanges } from '@shared/artifact-changes'
+import { selectHistoryVersion } from '@shared/artifact-compare'
 import type { VersionSummary } from '@shared/artifacts'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
@@ -9,6 +10,7 @@ import { Skeleton } from '@renderer/components/ui/skeleton'
 import { longAgo } from '@renderer/lib/format'
 import { BoundedMap } from '@renderer/lib/bounded-map'
 import { host } from '@renderer/lib/host'
+import { pageGlide } from '@renderer/lib/page-glide'
 import { useNow } from '@renderer/lib/use-now'
 import { setViewerState } from '@renderer/stores/artifact-viewer'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
@@ -16,6 +18,8 @@ import { artifactSharing, useArtifactRecord } from './artifact-host'
 import { changeLine } from './change-words'
 import { CardHead } from './tool-parts'
 import { useAuthor, versionNote } from './use-versions'
+
+const glideVersions = pageGlide('.k-vt-ver', '[aria-current]')
 
 /** The most rows whose changes are read. */
 const READ_ROWS = 40
@@ -90,6 +94,7 @@ export function VersionHistory({
   const rows = useMemo(() => (versions ? rowsOf(versions) : []), [versions])
   const [open, setOpen] = useState<ReadonlySet<number>>(new Set())
   const list = useRef<HTMLDivElement>(null)
+  useEffect(() => glideVersions(list.current), [])
 
   useEffect(() => {
     list.current
@@ -312,7 +317,7 @@ export function HistoryCard({
       shown={shown}
       published={published}
       changes={changes}
-      onPick={(version) => setViewerState(id, { version: version === head ? null : version })}
+      onPick={(version) => setViewerState(id, selectHistoryVersion(version, head))}
     />
   )
 }

@@ -4,10 +4,11 @@ import { useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { ComputerFacts, ComputerWhy } from '@shared/marketplace-computers'
 import { platformName } from '@shared/platform'
-import { routeName } from '@renderer/features/settings/host-text'
+import { connectionText, routeName } from '@renderer/features/settings/host-text'
 import { mediumAgo } from '@renderer/lib/format'
 import { currentLocale } from '@renderer/lib/i18n'
-import { useOtherHosts } from '@renderer/stores/hosts'
+import { useNow } from '@renderer/lib/use-now'
+import { useHostsStore, useOtherHosts } from '@renderer/stores/hosts'
 
 /** Turns a computer's reasons into one short line, in the language shown. */
 export function useWhyText(): (why: readonly ComputerWhy[]) => string | null {
@@ -62,12 +63,58 @@ export function useRouteText(): (facts: ComputerFacts) => string {
   const { t } = useTranslation('marketplace')
   const { t: ts } = useTranslation('settings')
   const others = useOtherHosts()
+  const relayNodes = useHostsStore((s) => s.status?.relayNodes ?? null)
   return useCallback(
     (facts) => {
       if (facts.thisComputer) return t('computers.sub.thisComputer')
       const host = others.find((other) => other.id === facts.id)
-      return host && 'relay' in host.connection ? routeName(ts, host) : platformName(facts.platform)
+      return host && 'relay' in host.connection
+        ? routeName(ts, host, relayNodes)
+        : platformName(facts.platform)
     },
-    [others, t, ts],
+    [others, relayNodes, t, ts],
+  )
+}
+
+/**
+ * State line matching Settings' host picker:
+ * "This computer" for the local machine, "Online · <route>" for an online paired computer,
+ * or "Offline · <last seen>" / "Connecting…" when away.
+ */
+export function useComputerStateLine(): (facts: ComputerFacts) => string {
+  const { t: ts } = useTranslation('settings')
+  const others = useOtherHosts()
+  const relayNodes = useHostsStore((s) => s.status?.relayNodes ?? null)
+  const now = useNow()
+  return useCallback(
+    (facts) => {
+      if (facts.thisComputer) return ts('hostPicker.selfUnnamed')
+      const host = others.find((other) => other.id === facts.id)
+      if (!host) {
+        return facts.online
+          ? ts('hosts.state.online')
+          : facts.lastOnlineAt !== null
+            ? ts('hosts.state.offlineSince', { ago: mediumAgo(facts.lastOnlineAt, now) })
+            : ts('hosts.state.offline')
+      }
+      return host.connection.state === 'online'
+        ? `${connectionText(ts, host, now)} · ${routeName(ts, host, relayNodes)}`
+        : connectionText(ts, host, now)
+    },
+    [others, relayNodes, ts, now],
+  )
+}
+
+/** Hardware model (for this computer) or system/server kind (for a paired computer). */
+export function useComputerModelLine(): (facts: ComputerFacts) => string {
+  const { t } = useTranslation('marketplace')
+  const selfModel = useHostsStore((s) => s.status?.self?.model ?? '')
+  return useCallback(
+    (facts) => {
+      if (facts.thisComputer) return selfModel.trim() || platformName(facts.platform)
+      const system = platformName(facts.platform)
+      return facts.desktop === false ? t('computers.sub.server', { system }) : system
+    },
+    [selfModel, t],
   )
 }

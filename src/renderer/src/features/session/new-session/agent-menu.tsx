@@ -15,20 +15,31 @@ import { ArrowRight01Icon, Search01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { AgentStatus } from '@shared/agent-host'
-import { nextModelPickerFillState, type ModelPickerFillState } from '@shared/model-picker-fill'
+import {
+  nextModelPickerFillState,
+  shouldFillModelPickerList,
+  type ModelPickerFillState,
+} from '@shared/model-picker-fill'
 import {
   decodeProviderModelChoice,
+  effectiveDefaultSelection,
   encodeProviderModelChoice,
+  isKettuManagedModelChoice,
   providerEffortOptionId,
   resolveProviderEffortOption,
   supportsModelProviders,
   type AgentProvidersConfig,
 } from '@shared/agent-providers'
 import { harnessOf } from '@shared/agents'
-import type { ModelProvider } from '@shared/providers'
+import {
+  defaultProviderModelId,
+  offeredProviderModels,
+  type ModelProvider,
+} from '@shared/providers'
 import { booleanConfigValue, type AgentId, type ConfigOption } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
+import { ChooseModelsRows } from '@renderer/components/providers/choose-models'
 import { SegmentedControl } from '@renderer/components/segmented-control'
 import { Button } from '@renderer/components/ui/button'
 import {
@@ -94,6 +105,7 @@ import {
   type OptionValues,
 } from '@renderer/stores/agent-options'
 import {
+  clearedBoundProvidersFor,
   usableBoundProvidersFor,
   useHostModelProviders,
   type UsableBoundProvider,
@@ -121,6 +133,7 @@ import {
   officialAgentLists,
   parseItemKey,
   preparedConfig,
+  withOwnModels,
   resolveProviderChoiceEffortLabel,
   resolveProviderChoiceLabel,
   startConfig,
@@ -259,6 +272,8 @@ export function AgentMenu({
         officialDisabled: boolean
         usableBound: UsableBoundProvider[]
         hasBoundProvider: boolean
+        cleared: ModelProvider[]
+        defaultSelection: AgentProvidersConfig['defaultSelection']
         noModelSources: boolean
       }
     >()
@@ -276,6 +291,10 @@ export function AgentMenu({
         officialDisabled,
         usableBound,
         hasBoundProvider,
+        cleared: providerCapable
+          ? clearedBoundProvidersFor(status.harnessId, cfg, hostProviders)
+          : [],
+        defaultSelection: effectiveDefaultSelection(cfg, hostProviders),
         noModelSources: officialDisabled && !hasBoundProvider,
       })
     }
@@ -298,7 +317,7 @@ export function AgentMenu({
         const live = preparedFor({ prepared }, hostId, status.id)?.summary?.prepared
         if (live) {
           base = preparedConfig(
-            live.config,
+            withOwnModels(live.config, entry),
             entry?.levels ?? {},
             own,
             entry?.noLevels,
@@ -312,16 +331,14 @@ export function AgentMenu({
 
       const rawModelOpt = base?.find((o) => o.category === 'model' && o.type === 'select')
       const rawOfficialChoices = (rawModelOpt?.choices ?? []).filter(
-        (c) => !c.value.startsWith('kettu_'),
+        (c) => !isKettuManagedModelChoice(c),
       )
       const officialReads =
         rawOfficialChoices.length > 0 ? modelLists(rawOfficialChoices, undefined).all : undefined
 
       const providerChoices: NonNullable<ConfigOption['choices']> = []
       for (const { provider, binding } of usableBound) {
-        const available = provider.models.filter((m) => !m.missingUpstream)
-        const enabled = available.filter((m) => m.enabled)
-        const candidates = enabled.length > 0 ? enabled : available
+        const candidates = offeredProviderModels(provider)
         const list =
           candidates.length > 0
             ? candidates
@@ -347,8 +364,14 @@ export function AgentMenu({
           : modelOptId !== 'model' && typeof own?.model === 'string'
             ? (own.model as string)
             : null
+      // A model picked here earlier goes with its provider's other models once all are unticked; a
+      // caller's own value and a running session's model stay.
+      const pickCleared =
+        rawOwnModel !== null &&
+        !(status.id === agentId && (values || liveOwn)) &&
+        info?.cleared.some((p) => p.id === decodeProviderModelChoice(rawOwnModel)?.providerId)
       const activeVal =
-        rawOwnModel ??
+        (pickCleared ? null : rawOwnModel) ??
         (liveOwn && status.id === agentId && typeof rawModelOpt?.value === 'string'
           ? rawModelOpt.value
           : null)
@@ -367,16 +390,14 @@ export function AgentMenu({
       }
 
       const defaultProviderValue = (() => {
-        const def = info?.config?.defaultSelection
+        const def = info?.defaultSelection
         if (def?.kind === 'provider') {
           const bound = usableBound.find((item) => item.provider.id === def.providerId)
           if (bound) {
             const preferredModel =
               def.model?.trim() ||
               bound.binding.mainModel?.trim() ||
-              bound.provider.models.find((m) => m.enabled && !m.missingUpstream)?.id ||
-              bound.provider.models.find((m) => !m.missingUpstream)?.id ||
-              ''
+              defaultProviderModelId(bound.provider)
             if (preferredModel) {
               const encoded = encodeProviderModelChoice(bound.provider.id, preferredModel)
               if (providerChoices.some((c) => c.value === encoded)) return encoded
@@ -434,7 +455,7 @@ export function AgentMenu({
         if (opt.category !== 'model' || opt.type !== 'select') return opt
         const keptOfficial = officialDisabled
           ? []
-          : (opt.choices ?? []).filter((c) => !c.value.startsWith('kettu_'))
+          : (opt.choices ?? []).filter((c) => !isKettuManagedModelChoice(c))
         const existingValues = new Set([
           ...keptOfficial.map((c) => c.value),
           ...providerChoices.map((c) => c.value),
@@ -455,9 +476,7 @@ export function AgentMenu({
           activeVal ??
           (officialDisabled
             ? (defaultProviderValue ?? '')
-            : !liveOwn &&
-                info?.config?.defaultSelection?.kind === 'provider' &&
-                defaultProviderValue
+            : !liveOwn && info?.defaultSelection?.kind === 'provider' && defaultProviderValue
               ? defaultProviderValue
               : opt.value)
         return {
@@ -548,15 +567,18 @@ export function AgentMenu({
   const searching = query.trim().length > 0
   const shownAgent = shown ? agents.find((a) => a.agentId === shown) : undefined
   const shownOfficial = shownAgent ? officialAgentLists(shownAgent) : null
+  const allowFillPane = shouldFillModelPickerList({
+    hasFavorites: Boolean(shownOfficial?.hasFavorites),
+  })
   const shownOfficialMainIds = shownOfficial?.main.map((r) => r.value).join('\n') ?? ''
   const shownOfficialMoreIds = shownOfficial
     ? moreInOrder(shownOfficial.more)
         .map((r) => r.value)
         .join('\n')
     : ''
-  const fillSig = `${openGen}:${shown ?? ''}:${modelOnly ? 1 : 0}:${fillLayoutGen}:${shownOfficialMainIds}:${shownOfficialMoreIds}`
+  const fillSig = `${openGen}:${shown ?? ''}:${modelOnly ? 1 : 0}:${allowFillPane ? 1 : 0}:${fillLayoutGen}:${shownOfficialMainIds}:${shownOfficialMoreIds}`
   const promoted =
-    open && !modelOnly && !searching && shownOfficial && fillState.sig === fillSig
+    open && !modelOnly && !searching && allowFillPane && shownOfficial && fillState.sig === fillSig
       ? Math.min(fillState.count, shownOfficial.more.length)
       : 0
   const remainingMoreCount = shownOfficial ? Math.max(0, shownOfficial.more.length - promoted) : 0
@@ -681,6 +703,7 @@ export function AgentMenu({
     loaded &&
     !modelOnly &&
     !searching &&
+    allowFillPane &&
     expanded !== shown &&
     Boolean(shownOfficial && shownOfficial.more.length > 0)
 
@@ -968,6 +991,7 @@ export function AgentMenu({
                     config={shown ? (configs.get(shown) ?? null) : null}
                     officialDisabled={shownInfo?.officialDisabled === true}
                     hasBoundProvider={shownInfo?.hasBoundProvider === true}
+                    cleared={shownInfo?.cleared ?? []}
                     providerById={providerById}
                     agentSupportsEffort={Boolean(
                       shownStatus &&
@@ -1379,6 +1403,7 @@ function Pane({
   config,
   officialDisabled,
   hasBoundProvider,
+  cleared,
   providerById,
   agentSupportsEffort,
   loaded,
@@ -1402,6 +1427,8 @@ function Pane({
   config: ConfigOption[] | null
   officialDisabled: boolean
   hasBoundProvider: boolean
+  /** The bound providers whose models the user unticked. */
+  cleared: readonly ModelProvider[]
   providerById: ReadonlyMap<string, ModelProvider>
   /** Whether the agent supports adjustable effort on at least some models. */
   agentSupportsEffort: boolean
@@ -1519,7 +1546,11 @@ function Pane({
               {tc('agentPicker.noModelSourcesTitle', { agent: name })}
             </p>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              {tc('agentPicker.noModelSourcesDesc')}
+              {tc(
+                cleared.length > 0
+                  ? 'agentPicker.noModelsTickedDesc'
+                  : 'agentPicker.noModelSourcesDesc',
+              )}
             </p>
           </div>
           {hostId === null && (
@@ -1639,10 +1670,10 @@ function Pane({
           ))}
         </div>
       ) : (
-        <div className="relative min-h-0 scroll-fade-y-overlay [--scroll-fade-bg:var(--popover)]">
+        <div className="relative flex min-h-0 flex-col scroll-fade-y-overlay [--scroll-fade-bg:var(--popover)]">
           <ComboboxList
             ref={listRef}
-            className="max-h-72 scroll-py-0 p-0 [scroll-timeline:--scroll-fade-y_y]"
+            className="max-h-72 min-h-0 scroll-py-0 p-0 [scroll-timeline:--scroll-fade-y_y]"
           >
             {(group: MenuGroup) => (
               <ModelGroup
@@ -1658,6 +1689,7 @@ function Pane({
           </ComboboxList>
         </div>
       )}
+      {!searching && <ChooseModelsRows providers={cleared} hostId={hostId} onLeave={onLeave} />}
       {searching && groups.length === 0 && (
         <p className="px-2 py-5 text-center text-small text-muted-foreground">
           {t('newSession.agentMenu.noMatch')}
@@ -1791,7 +1823,8 @@ export function ModelGroup({
   const lists = agentLists(agent)
   const officialLists = officialAgentLists(agent)
   const moreIndex = !searching && expanded ? group.items.findIndex(isMoreKey) : -1
-  const remainingMoreCount = Math.max(0, (officialLists?.more.length ?? 0) - promotedCount)
+  const effectivePromoted = officialLists?.hasFavorites ? 0 : promotedCount
+  const remainingMoreCount = Math.max(0, (officialLists?.more.length ?? 0) - effectivePromoted)
   return (
     <ComboboxGroup items={group.items}>
       {searching ? (

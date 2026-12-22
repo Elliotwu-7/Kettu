@@ -17,7 +17,9 @@ import {
   type MutableRefObject,
   type ReactElement,
   type ReactNode,
+  type TransitionEvent,
 } from "react";
+import { resolveToolCallCardHeadState } from "@shared/tool-call-card";
 import { anchorBeforeCollapse, useCollapsibleSticky } from "@renderer/lib/collapsible-sticky";
 import { isPageHidden, subscribePageVisibility } from "@renderer/lib/page-visibility";
 
@@ -167,6 +169,49 @@ export type ToolCallGroupProps = {
 
 const ToolCallGroupOpenContext = createContext(true);
 
+/** True while the enclosing `ToolCallCard` (and any parent `ToolCallGroup`) is expanded. */
+export const ToolCallCardOpenContext = createContext(true);
+
+const BODY_CLOSE_SETTLE_MS = 380;
+
+/**
+ * Tracks when a collapsed card or group body has finished its close transition so CSS can apply
+ * `content-visibility: hidden` and skip style, layout, and paint for hidden subtrees.
+ */
+function useSettledClosed(open: boolean, instant: boolean) {
+  const [settledClosed, setSettledClosed] = useState(!open);
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    setSettledClosed(!open && instant);
+  }
+  const effectiveSettled = !open && (instant || settledClosed);
+  useEffect(() => {
+    if (open || effectiveSettled) return;
+    const reduced =
+      (typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) ||
+      (typeof document !== "undefined" &&
+        (document.documentElement.getAttribute("data-reduce-motion") === "always" ||
+          document.documentElement.hasAttribute("data-motion-none")));
+    const timer = window.setTimeout(
+      () => setSettledClosed(true),
+      reduced ? 0 : BODY_CLOSE_SETTLE_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [open, effectiveSettled]);
+  const onBodyTransitionEnd = (event: TransitionEvent<HTMLDivElement>) => {
+    if (
+      !open &&
+      event.target === event.currentTarget &&
+      event.propertyName === "grid-template-rows"
+    ) {
+      setSettledClosed(true);
+    }
+  };
+  return { settledClosed: effectiveSettled, onBodyTransitionEnd };
+}
+
 export function ToolCallCard({
   name,
   summary,
@@ -204,7 +249,12 @@ export function ToolCallCard({
   useEffect(() => () => cancelAnchorRef.current?.(), []);
   const L = { ...LABELS, ...labels };
   const bodyless = children === false;
-  const inert = bodyless && !onActivate;
+  const { inert, showChevron } = resolveToolCallCardHeadState({
+    bodyless,
+    hasActivate: Boolean(onActivate),
+    status,
+    chevron,
+  });
   const [openState, setOpenState] = useState(defaultOpen);
   const open = openProp ?? openState;
   const setOpen = (next: boolean) => {
@@ -212,7 +262,7 @@ export function ToolCallCard({
     onOpenChange?.(next);
   };
   const parentGroupOpen = useContext(ToolCallGroupOpenContext);
-  const { sticky, stuck } = useCollapsibleSticky({
+  const { sticky, stuck, large } = useCollapsibleSticky({
     kind: "card",
     open: open && !bodyless && parentGroupOpen,
     enabled: stickyHeader && !bodyless,
@@ -220,6 +270,7 @@ export function ToolCallCard({
     headerRef,
     contentRef: sectionsRef,
   });
+  const { settledClosed, onBodyTransitionEnd } = useSettledClosed(open, large);
   const showFooter = !bodyless && collapseFooter && sticky;
 
   // Open on failure, close again on the next run – only while nobody has toggled it by hand
@@ -294,6 +345,7 @@ export function ToolCallCard({
       data-status={status}
       data-open={open || undefined}
       data-sticky={sticky || undefined}
+      data-disclosure-large={large || undefined}
       data-has-foot={showFooter || undefined}
     >
       {/* React 19 hoists this into <head> once, no matter how many cards render */}
@@ -321,7 +373,7 @@ export function ToolCallCard({
         tabIndex={inert ? -1 : undefined}
         onClick={toggleHead}
       >
-        {chevron === "before" && <Chevron />}
+        {showChevron && chevron === "before" && <Chevron />}
         <span className="ui-tcc__icon" aria-hidden="true">
           {icon ?? <WrenchIcon />}
         </span>
@@ -338,7 +390,7 @@ export function ToolCallCard({
           )}
         </span>
         {!splitEnd && statusNode}
-        {!splitEnd && chevron === "after" && <Chevron />}
+        {showChevron && !splitEnd && chevron === "after" && <Chevron />}
       </button>
       {headerActions != null && headerActions !== false && (
         <span className="ui-tcc__actions">{headerActions}</span>
@@ -354,16 +406,23 @@ export function ToolCallCard({
           onClick={toggleHead}
         >
           {statusNode}
-          <Chevron />
+          {showChevron && <Chevron />}
         </button>
       )}
       {trail != null && <span className="ui-tcc__trail">{trail}</span>}
       </div>
 
       {!bodyless && (
-      <div className="ui-tcc__body" id={`${id}-body`} inert={!open}>
+      <div
+        className="ui-tcc__body"
+        id={`${id}-body`}
+        inert={!open}
+        data-settled-closed={settledClosed || undefined}
+        onTransitionEnd={onBodyTransitionEnd}
+      >
         <div className="ui-tcc__clip">
           <div ref={sectionsRef} className="ui-tcc__sections">
+            <ToolCallCardOpenContext value={open && parentGroupOpen}>
             {children !== undefined ? children : (<>
             {status === "error" && (
               <div className="ui-tcc__error">
@@ -395,6 +454,7 @@ export function ToolCallCard({
               <p className="ui-tcc__pending">{L.empty}</p>
             )}
             </>)}
+            </ToolCallCardOpenContext>
           </div>
           {showFooter && (
             <div className="ui-tcc__foot">
@@ -446,7 +506,7 @@ export function ToolCallGroup({
   const runningLabel = runningLabelProp ?? L.usingTools;
   const [openState, setOpenState] = useState(defaultOpen);
   const open = openProp ?? openState;
-  const { sticky, stuck } = useCollapsibleSticky({
+  const { sticky, stuck, large } = useCollapsibleSticky({
     kind: "group",
     open,
     enabled: stickyHeader,
@@ -454,6 +514,7 @@ export function ToolCallGroup({
     headerRef,
     contentRef: listRef,
   });
+  const { settledClosed, onBodyTransitionEnd } = useSettledClosed(open, large);
 
   // Read the cards' props to summarise them in the header
   const calls = Children.toArray(children)
@@ -507,6 +568,7 @@ export function ToolCallGroup({
       data-running={running || undefined}
       data-open={open || undefined}
       data-sticky={sticky || undefined}
+      data-disclosure-large={large || undefined}
       data-has-foot={showFooter || undefined}
     >
       <style href="ui-tool-call-clean" precedence="default">
@@ -554,7 +616,13 @@ export function ToolCallGroup({
       {trail != null && <span className="ui-tcc__trail">{trail}</span>}
       </div>
 
-      <div className="ui-tcc__body" id={`${id}-list`} inert={!open}>
+      <div
+        className="ui-tcc__body"
+        id={`${id}-list`}
+        inert={!open}
+        data-settled-closed={settledClosed || undefined}
+        onTransitionEnd={onBodyTransitionEnd}
+      >
         <div className="ui-tcc__clip">
           <ToolCallGroupOpenContext value={open}>
             <div ref={listRef} className="ui-tcc-group__list">{children}</div>
@@ -1116,7 +1184,7 @@ const css = /* css */ `
   cursor: pointer;
   transition: background-color 160ms ease, border-radius 0ms linear 380ms;
 }
-.ui-tcc[data-open] .ui-tcc__head {
+.ui-tcc[data-open] > .ui-tcc__top > .ui-tcc__head {
   border-radius: 10px 10px 0 0;
   transition: background-color 160ms ease;
 }

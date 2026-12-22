@@ -1,16 +1,14 @@
-// The sidebar with other hosts added: Needs you across the hosts, and each host's heading over
-// its Bots, pins and projects, which says whether it is online.
+// The sidebar with other hosts added: each host's heading over its Bots, pins and projects, which
+// says whether it is online.
 
-import { memo, useMemo, useState, type ReactNode } from 'react'
+import { memo, useState, type ReactNode } from 'react'
 import {
   Add01Icon,
   Alert02Icon,
   ArrowRight01Icon,
   MoreHorizontalIcon,
 } from '@hugeicons/core-free-icons'
-import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
-import { useShallow } from 'zustand/react/shallow'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -21,6 +19,7 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
+import { computerNodeId } from '@shared/remote/topology'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { prefetchRemoteDesktopHostStatus } from '@renderer/features/remote-desktop/remote-desktop-client'
 import { HostIcon, OnlineDot } from '@renderer/features/settings/remote-parts'
@@ -29,111 +28,12 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { hostPlatform } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { isAway, useOtherHost, type OtherHost } from '@renderer/stores/hosts'
-import { hostOfPath } from '@renderer/lib/host-paths'
-import {
-  findProjectForPath,
-  isProjectArchived,
-  isSessionInArchivedProject,
-  useProjectsStore,
-} from '@renderer/stores/projects'
-import {
-  byActivity,
-  hostGroup,
-  hostOfSession,
-  needsYouSummaries,
-  needsYouTree,
-  sidebarRows,
-  useSessionsStore,
-} from '@renderer/stores/sessions'
-import { needingTasks, useTasksStore } from '@renderer/stores/tasks'
+import { isAway, useHostsStore, useOtherHost, type OtherHost } from '@renderer/stores/hosts'
+import { hostGroup } from '@renderer/stores/sessions'
+import { openTopology } from '@renderer/stores/topology'
 import { useHostLabel } from './host-label'
-import { showsHostAcrossHosts } from './host-pill-model'
-import { GroupRenameHints } from './rename-hints'
-import { RenameScope } from './rename-scope'
 import { RowEnd } from './session-indicator'
-import { SessionRow } from './session-row'
 import { useIsGroupTabStop } from './tab-stop-store'
-import { TaskRow } from './task-row'
-
-// Its rows' group, for the rename keys at its end; no project path looks like it.
-const NEEDS_YOU_GROUP = 'needs-you'
-
-/**
- * The sessions and tasks on the hosts shown that wait for you or failed, each naming its host; a
- * task stands alone there, without its steps.
- */
-export const NeedsYouGroup = memo(function NeedsYouGroup({
-  hosts,
-  away,
-}: {
-  hosts: readonly (string | null)[]
-  /** Hosts not connected now: what waits on them cannot be answered, so it is left out. */
-  away: readonly string[]
-}) {
-  const { t } = useTranslation('sidebar')
-  const projects = useProjectsStore((s) => s.projects)
-  // The sessions that need you and their parents, so a sub-session's request lists its root.
-  const summaries = useSessionsStore(useShallow((s) => needsYouSummaries(s.byId)))
-  const shown = (host: string | null) =>
-    hosts.includes(host) && !(host !== null && away.includes(host))
-  const tasks = useTasksStore(
-    useShallow((s) =>
-      needingTasks(s.summaries).filter((task) => {
-        if (!shown(hostOfPath(task.projectPath))) return false
-        const owner = findProjectForPath(projects, task.projectPath)
-        return !(owner && isProjectArchived(owner))
-      }),
-    ),
-  )
-  const rows = useMemo(
-    () =>
-      sidebarRows(
-        needsYouTree(Object.fromEntries(summaries.map((x) => [x.id, x]))).filter((node) => {
-          const host = hostOfSession(node.summary)
-          return (
-            hosts.includes(host) &&
-            !(host !== null && away.includes(host)) &&
-            !isSessionInArchivedProject(node.summary, projects)
-          )
-        }),
-        tasks,
-        byActivity,
-      ),
-    [summaries, hosts, away, tasks, projects],
-  )
-  if (rows.length === 0) return null
-  // 仅当多台电脑同时显示时才在行尾标注远端来源主机；单选单台主机时隐藏冗余主机标。
-  const showHost = showsHostAcrossHosts(hosts)
-  return (
-    <section aria-label={t('needsYou.label')} data-needs-you-group="" className="ui-as-side__group">
-      <div className="ui-as-side__label kettu-host-label">
-        <h3>{t('needsYou.label')}</h3>
-        <span className="tabular-nums">{rows.length}</span>
-      </div>
-      <ul className="flex flex-col">
-        <RenameScope value={NEEDS_YOU_GROUP}>
-          <AnimatePresence initial={false}>
-            {rows.map((row) =>
-              row.kind === 'session' ? (
-                <SessionRow
-                  key={row.id}
-                  node={row.node}
-                  tabStopDisabled
-                  showHost={showHost}
-                  asBot
-                />
-              ) : (
-                <TaskRow key={row.id} task={row.task} tabStopDisabled showHost={showHost} flat />
-              ),
-            )}
-          </AnimatePresence>
-        </RenameScope>
-        <GroupRenameHints scope={NEEDS_YOU_GROUP} />
-      </ul>
-    </section>
-  )
-})
 
 /**
  * A host's heading in the all-hosts view, the only heading over its Bots, pins and projects: its
@@ -145,6 +45,7 @@ export const HostHeading = memo(function HostHeading({
   open,
   onToggle,
   handleRef,
+  bots,
   status,
   menu,
   addMenu,
@@ -154,6 +55,8 @@ export const HostHeading = memo(function HostHeading({
   onToggle: () => void
   /** Where a drag picks the host's group up, with other hosts to move it among. */
   handleRef?: (element: Element | null) => void
+  /** The folded host's Bots, which stay in place on hover. */
+  bots?: ReactNode
   /** What the folded host holds that is most urgent, before how it is reached. */
   status?: ReactNode
   /** The host's menu, built when its More button or context menu opens. */
@@ -176,7 +79,17 @@ export const HostHeading = memo(function HostHeading({
   const [addMounted, setAddMounted] = useState(false)
   if (addOpen && !addMounted) setAddMounted(true)
   const state = host ? (
-    <span className="kettu-host-label__state">
+    <span
+      className="kettu-host-label__state"
+      data-opens-topology=""
+      title={t('topology.open')}
+      onClick={(event) => {
+        // The connection's state opens Network topology at this computer, not the group.
+        event.preventDefault()
+        event.stopPropagation()
+        openTopology({ select: computerNodeId(host.id) })
+      }}
+    >
       <HostStateText host={host} />
     </span>
   ) : null
@@ -212,8 +125,11 @@ export const HostHeading = memo(function HostHeading({
         <Glyph icon={ArrowRight01Icon} size={13} />
       </span>
       <RowEnd empty={!status && !state}>
-        {status}
-        {state}
+        {bots}
+        <span className="kettu-host-row__end">
+          {status}
+          {state}
+        </span>
       </RowEnd>
     </button>
   )
@@ -237,7 +153,7 @@ export const HostHeading = memo(function HostHeading({
         }}
       >
         <ContextMenuTrigger render={row} />
-        {ctxMounted && <ContextMenuContent className="w-56">{menu()}</ContextMenuContent>}
+        {ctxMounted && <ContextMenuContent>{menu()}</ContextMenuContent>}
       </ContextMenu>
       <span className="ui-as-chat-row__tools">
         <DropdownMenu
@@ -260,11 +176,7 @@ export const HostHeading = memo(function HostHeading({
           >
             <Glyph icon={MoreHorizontalIcon} size={15} />
           </DropdownMenuTrigger>
-          {moreMounted && (
-            <DropdownMenuContent align="start" className="w-56">
-              {menu()}
-            </DropdownMenuContent>
-          )}
+          {moreMounted && <DropdownMenuContent align="start">{menu()}</DropdownMenuContent>}
         </DropdownMenu>
         {addMenu && (
           <DropdownMenu
@@ -298,13 +210,16 @@ export const HostHeading = memo(function HostHeading({
 /** 展示远端主机在线路由、连接中、离线时长或异常停止状态。 */
 export function HostStateText({ host }: { host: OtherHost }) {
   const { t } = useTranslation('settings')
+  const needsRelayNodes =
+    host.connection.state === 'online' && 'relay' in host.connection && !host.connection.own
+  const relayNodes = useHostsStore((s) => (needsRelayNodes ? (s.status?.relayNodes ?? null) : null))
   const now = useNow()
   const { connection } = host
   if (connection.state === 'online') {
     return (
       <span className="inline-flex shrink-0 items-center gap-[5px]">
         <OnlineDot />
-        <span>{routeName(t, host)}</span>
+        <span>{routeName(t, host, relayNodes)}</span>
         <span className="sr-only">{t('hosts.state.online')}</span>
       </span>
     )

@@ -18,6 +18,8 @@ import {
 } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
+import { toolHasExpandableFailureDetail } from '@shared/hook-failure'
+import { isMcpToolDisplay } from '@shared/mcp-call'
 import {
   hasToolDigest,
   isMemoryStep,
@@ -76,8 +78,10 @@ export function stepFacts(sessionId: string, entry: ThreadEntry): StepFacts | nu
     const liveTime = toolTime(sessionId, entry.id)
     const startedAt = entry.timing?.startedAt ?? liveTime.startedAt
     const duration = entry.timing?.durationMs ?? liveTime.durationMs
+    const effectiveKind: ToolKind =
+      entry.toolKind === 'execute' && isMcpToolDisplay(entry) ? 'other' : entry.toolKind
     return {
-      glyph: isSwarmToolEntry(entry) ? SWARM_ICON : KIND_GLYPH[entry.toolKind],
+      glyph: isSwarmToolEntry(entry) ? SWARM_ICON : KIND_GLYPH[effectiveKind],
       status,
       startedAt,
       duration,
@@ -124,6 +128,7 @@ const toolHasBodyCache = new WeakMap<ToolEntry, { projectPath: string; value: bo
 
 function computeToolHasBody(entry: ToolEntry, projectPath: string): boolean {
   if (hasToolDigest(entry)) return true
+  if (toolHasExpandableFailureDetail(entry)) return true
   const label = toolLabel(entry, projectPath)
   const command = label.kind === 'command' ? label.target : null
   if (command) {

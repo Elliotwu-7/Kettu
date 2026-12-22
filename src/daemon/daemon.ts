@@ -102,8 +102,14 @@ import type { RemoteIdentity } from '../main/remote-identity'
 import { SettingsStore } from '../main/settings'
 import { answerSettingsCall } from '../main/settings-call'
 import { answerThemeCall } from '../main/theme-call'
-import { SettingsError } from '../main/settings-schema'
+import {
+  assertSafeScratchSettingsOnDisk,
+  mergeSettings,
+  SettingsError,
+  validateSettingsPatch,
+} from '../main/settings-schema'
 import { createDaemonAccountAttacher } from './account'
+import type { AgentFolders } from '../main/agent-folders'
 import { startDaemonAdmin } from './admin'
 import {
   callControl,
@@ -140,7 +146,7 @@ import { keyPath, logFolderPath } from './paths'
 import { clearRuntimeDaemonRecord, writeRuntimeDaemonRecord } from './runtime'
 import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
 import { RESUME_CACHE_DIR_NAME } from './package-download'
-import { DaemonUpdater, detectContainerEnvironment } from './remote-updater'
+import { DaemonUpdater, runsFromDockerImage } from './remote-updater'
 import { readSshPort, writeSshPort } from './ssh-port'
 import { installedVersions } from './update'
 import { createStorageCleanupService, type StorageCleanupOptions } from '../main/storage-cleanup'
@@ -280,6 +286,58 @@ async function clearDaemonVerboseRecords(folder: string): Promise<void> {
   log.info('Detailed records deleted')
 }
 
+export interface CollectDaemonBusyWorkOptions {
+  hosts: Pick<Hosts, 'busySessionsChecked' | 'busyTerminalsChecked' | 'status'> | null
+  timeoutMs: number
+  excludePids?: readonly number[]
+  platform?: NodeJS.Platform
+  daemonPid?: number
+  service: boolean
+  detectCgroup?: typeof detectServiceCgroupProcesses
+}
+
+/**
+ * Queries running sessions, active terminals, and Linux systemd cgroup processes while preserving
+ * whether both host probes completed reliably (`sessionsCovered` / `terminalsCovered`).
+ */
+export async function collectDaemonBusyWork(
+  options: CollectDaemonBusyWorkOptions,
+): Promise<DaemonBusyWorkReport> {
+  const { hosts: runningHosts, timeoutMs, excludePids, service } = options
+  const [sessionsResult, terminalResult] = runningHosts
+    ? await Promise.all([
+        runningHosts.busySessionsChecked(timeoutMs),
+        runningHosts.busyTerminalsChecked(timeoutMs, excludePids),
+      ])
+    : [
+        { sessions: [], covered: false },
+        { terminals: [], covered: false },
+      ]
+  const alreadyReportedPids = new Set<number>()
+  for (const terminal of terminalResult.terminals) {
+    if (typeof terminal.pid === 'number' && terminal.pid > 0) {
+      alreadyReportedPids.add(terminal.pid)
+    }
+  }
+  const detectCgroup = options.detectCgroup ?? detectServiceCgroupProcesses
+  const cgroup = await detectCgroup({
+    platform: options.platform ?? process.platform,
+    daemonPid: options.daemonPid ?? process.pid,
+    service,
+    terminalHostPid: runningHosts?.status().terminal.pid ?? null,
+    terminalHostCovered: terminalResult.covered,
+    alreadyReportedPids,
+    excludePids,
+  })
+  return {
+    sessions: sessionsResult.sessions,
+    terminals: mergeBusyTerminals(terminalResult.terminals, cgroup.processes),
+    systemdCgroupKill: cgroup.inServiceCgroup,
+    sessionsCovered: sessionsResult.covered,
+    terminalsCovered: terminalResult.covered,
+  }
+}
+
 export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon> {
   const startedAt = Date.now()
   await prepareDataFolder(options.dataPath)
@@ -360,39 +418,16 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     })
     return { pairId }
   }
-  const collectBusyWork = async (
+  const collectBusyWork = (
     timeoutMs: number,
     excludePids?: readonly number[],
-  ): Promise<DaemonBusyWorkReport> => {
-    const runningHosts = hosts
-    const isService = options.env[SERVICE_ENV] === '1'
-    const [sessions, terminalResult] = runningHosts
-      ? await Promise.all([
-          runningHosts.busySessions(timeoutMs),
-          runningHosts.busyTerminalsChecked(timeoutMs, excludePids),
-        ])
-      : [[], { terminals: [], covered: false }]
-    const alreadyReportedPids = new Set<number>()
-    for (const terminal of terminalResult.terminals) {
-      if (typeof terminal.pid === 'number' && terminal.pid > 0) {
-        alreadyReportedPids.add(terminal.pid)
-      }
-    }
-    const cgroup = await detectServiceCgroupProcesses({
-      platform: process.platform,
-      daemonPid: process.pid,
-      service: isService,
-      terminalHostPid: runningHosts?.status().terminal.pid ?? null,
-      terminalHostCovered: terminalResult.covered,
-      alreadyReportedPids,
+  ): Promise<DaemonBusyWorkReport> =>
+    collectDaemonBusyWork({
+      hosts,
+      timeoutMs,
       excludePids,
+      service: options.env[SERVICE_ENV] === '1',
     })
-    return {
-      sessions,
-      terminals: mergeBusyTerminals(terminalResult.terminals, cgroup.processes),
-      systemdCgroupKill: cgroup.inServiceCgroup,
-    }
-  }
 
   const handlers: ControlHandlers = {
     status: async () => status(),
@@ -1090,6 +1125,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       })
     }
     let themesRef: ThemeStore | null = null
+    let daemonAgentFolders: AgentFolders | null = null
     const running = new Hosts({
       bundleDir: options.bundleDir,
       dataPath: options.dataPath,
@@ -1166,6 +1202,18 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
             'remote.devices': hosts?.remoteAccess().devices.length ?? null,
             'advanced.data-folder': options.dataPath,
           }),
+          beforeChange: async (patch, patchOptions) => {
+            const validated = validateSettingsPatch(patch)
+            const merged = mergeSettings(settings.get(), validated, patchOptions)
+            await assertSafeScratchSettingsOnDisk(merged, validated, {
+              userDataPath: settings.dataPath,
+            })
+          },
+          addAgent: async (harnessId, name, configDir) => {
+            if (!daemonAgentFolders) throw new Error('Daemon agent registry is still starting.')
+            daemonAgentFolders.remember(configDir)
+            return daemonAgentFolders.add(harnessId, name, configDir, { readOnlyExisting: true })
+          },
         }),
       themeCall: (call) =>
         themesRef
@@ -1540,12 +1588,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     void configSync.start().catch((error: unknown) => {
       configSyncLog.warn(`Daemon config sync init failed: ${String(error)}`)
     })
-    const inContainer = await detectContainerEnvironment({ env: options.env })
     const updater = new DaemonUpdater({
       version: options.version,
       bundleDir: options.bundleDir,
       service: options.env[SERVICE_ENV] === '1',
-      container: inContainer,
+      container: runsFromDockerImage(options.env),
       env: options.env,
       proxy: () => settings.get().proxy,
       ownRelayUrl: () => ownRelayBypassUrls(settings.get()),
@@ -1601,6 +1648,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       sshAudit,
       themes,
       sync: configSync,
+      onAgentFolders: (folders) => {
+        daemonAgentFolders = folders
+      },
       useOwnRelay: useOwn,
       addOwnRelay: addOwn,
       updateOwnRelay: updateOwn,
@@ -1780,7 +1830,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           configSync?.stop()
           relayToken?.stop()
           account?.stop()
-          await Promise.all([nativePlugins.dispose(), running.stop()])
+          await Promise.all([account?.flush(), nativePlugins.dispose(), running.stop()])
           try {
             await flushBeforeExit(
               [
@@ -1833,6 +1883,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       stopQuietly('relay token', () => relayToken?.stop())
       stopQuietly('account', () => account?.stop())
       await Promise.all([
+        settleQuietly('account', account ? () => account!.flush() : undefined),
         settleQuietly(
           'native plugins',
           nativePluginsRef ? () => nativePluginsRef!.dispose() : undefined,

@@ -3,6 +3,7 @@
 // and cleaned up only on explicit cancel/leave, draft discard, or publish completion.
 
 import type { PublishPlan } from './agent-host'
+import type { ListingText } from './market-listing-text'
 import type { PublishVisibility } from './market-publish'
 
 export interface PublishFlowEdits {
@@ -12,6 +13,22 @@ export interface PublishFlowEdits {
   notes?: string
   visibility?: PublishVisibility
   handle?: string
+  /** The name and one line in each language, as the publish page left them. */
+  text?: ListingText
+  /** The categories picked, at most `LISTING_CATEGORIES_MAX`. */
+  categories?: string[]
+  /** Example requests in the original language, the homepage and the license. */
+  examples?: string[]
+  homepage?: string | null
+  license?: string | null
+  /** The lightweight model already picked a category once for this publish. */
+  prepared?: boolean
+}
+
+/** The agent's card a publish answers, when an agent asked for it in a session. */
+export interface PublishFlowAgentAsk {
+  sessionId: string
+  entryId: string
 }
 
 export interface PublishPlanLike {
@@ -45,6 +62,8 @@ export interface PublishFlowRecord<TPlan = PublishPlan> {
   published: boolean
   /** Listing fields edited by the publisher, kept across navigation away and back. */
   edits?: PublishFlowEdits
+  /** The agent's card this publish answers instead of publishing the folder itself. */
+  agentAsk?: PublishFlowAgentAsk | null
 }
 
 export interface PublishFlowInit<TPlan = PublishPlan> {
@@ -54,6 +73,7 @@ export interface PublishFlowInit<TPlan = PublishPlan> {
   label?: string | null
   draftId?: string | null
   plan?: TPlan | null
+  agentAsk?: PublishFlowAgentAsk | null
 }
 
 export type PublishFlowMap<TPlan = PublishPlan> = Record<string, PublishFlowRecord<TPlan>>
@@ -188,6 +208,7 @@ export function createPublishFlow<TPlan = PublishPlan>(
     draftId: init.draftId ?? null,
     plan: init.plan ?? null,
     published: false,
+    ...(init.agentAsk ? { agentAsk: init.agentAsk } : {}),
   }
   return {
     flow,
@@ -290,17 +311,19 @@ export function pickPublishFlowCandidate<TPlan = PublishPlan>(
 
 /**
  * Updates a flow after `market.convertFolder` writes a converted Kettu plugin. When conversion ran
- * on a subpackage inside a staged archive, the output still lives inside `stagingRoot`, so staging
- * ownership is preserved instead of discarding the newly converted directory.
+ * on a staged source, the host writes the converted package into managed staging (`convertedStaged`
+ * is true, or inside the existing `stagingRoot`), so `staged: true`, `stagingRoot`, and the
+ * human-readable `label` are preserved and any superseded staging root is discarded.
  */
 export function adoptConvertedPublishFlow<TPlan = PublishPlan>(
   flows: PublishFlowMap<TPlan>,
   id: string,
   convertedPath: string,
   localLabel: string,
+  convertedStaged = false,
 ): PublishFlowPlanAdoptResult<TPlan> {
   const flow = flows[id]
-  if (!flow) return { flows, discardFolder: null }
+  if (!flow) return { flows, discardFolder: convertedStaged ? convertedPath : null }
   const stagingRoot = flow.staged ? (flow.stagingRoot ?? flow.folder) : null
   if (stagingRoot && isInsideRoot(stagingRoot, convertedPath)) {
     return {
@@ -315,6 +338,21 @@ export function adoptConvertedPublishFlow<TPlan = PublishPlan>(
         },
       },
       discardFolder: null,
+    }
+  }
+  if (convertedStaged) {
+    return {
+      flows: {
+        ...flows,
+        [id]: {
+          ...flow,
+          folder: convertedPath,
+          staged: true,
+          stagingRoot: convertedPath,
+          plan: null,
+        },
+      },
+      discardFolder: stagingRoot,
     }
   }
   return {

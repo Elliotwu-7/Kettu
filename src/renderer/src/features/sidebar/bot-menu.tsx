@@ -1,6 +1,5 @@
 // 侧边栏 Bot 行、Bots 分区标题栏与展开子对话行的统一菜单组件，视觉与交互规范完全对齐 ProjectMenuItems。
 
-import { useState } from 'react'
 import {
   Archive01Icon,
   BubbleChatIcon,
@@ -14,10 +13,10 @@ import {
   PencilEdit02Icon,
   PlayIcon,
   Settings02Icon,
-  UnfoldMoreIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
+import { saveBotChatRename } from '@shared/bot-chat-rename'
 import {
   botDefaultChat,
   isBotDefaultCandidate,
@@ -25,51 +24,22 @@ import {
   type BotChat,
   type BotView,
 } from '@shared/bots'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@renderer/components/ui/alert-dialog'
-import { Button } from '@renderer/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@renderer/components/ui/dialog'
+import { mapWslPathToWindows } from '@shared/wsl-path'
 import {
   DropdownMenuGroup,
   DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
   DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
 } from '@renderer/components/ui/dropdown-menu'
-import { Input } from '@renderer/components/ui/input'
 import { toast } from '@renderer/components/ui/toast'
-import { CONFIRM } from '@renderer/features/settings/controls'
+import { BotChatDeleteDialog, BotChatRenameDialog } from '@renderer/features/bots/bot-chat-dialogs'
+import { useLocalWslDistroForHost } from '@renderer/features/files/wsl-local'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { errorMessage } from '@renderer/lib/host'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { useBotsStore } from '@renderer/stores/bots'
 import { sessionTitle } from '@renderer/stores/sessions'
+import { openBotEditor, toggleBotExpanded } from '@renderer/stores/view'
 import {
-  openBotEditor,
-  setBotDensity,
-  toggleBotExpanded,
-  type BotSidebarDensity,
-} from '@renderer/stores/view'
-import {
-  BOT_SIDEBAR_DENSITIES,
   botMenuGroups,
   botSubChatMenuGroups,
   isBotMenuItemDisabled,
@@ -78,9 +48,11 @@ import {
   type BotMenuItem,
   type BotSubChatMenuItem,
 } from './bot-menu-model'
+import { MenuWhat } from './sidebar-menu-parts'
 
 /**
- * Bot 行的统一菜单项：基于 Base UI Menu 原语，可同时挂载于右键 ContextMenu 与右侧 `...` DropdownMenu。
+ * A Bot row's menu, the same from its context menu and its More button: first a faint line naming
+ * the Bot and its computer.
  */
 export function BotMenuItems({
   bot,
@@ -88,7 +60,6 @@ export function BotMenuItems({
   away,
   hasMultipleChats,
   expanded,
-  density,
   onRequestDelete,
 }: {
   bot: BotView
@@ -96,12 +67,12 @@ export function BotMenuItems({
   away: boolean
   hasMultipleChats: boolean
   expanded: boolean
-  density: BotSidebarDensity
   onRequestDelete: () => void
 }) {
   const { t } = useTranslation('bots')
-  // 仅桌面端且属于本机的 Bot 可在系统文件管理器中直接打开工作区目录。
-  const revealable = !isWeb && home === null
+  const wslDistro = useLocalWslDistroForHost(home)
+  // Local (and same-machine WSL 2 on Windows) Bots can reveal their workspace in the file manager.
+  const revealable = !isWeb && (home === null || wslDistro !== null)
   const groups = botMenuGroups({ hasMultipleChats, revealable, away })
 
   const handleTogglePause = () => {
@@ -112,6 +83,18 @@ export function BotMenuItems({
   }
 
   const handleRevealWorkspace = () => {
+    if (home !== null && wslDistro) {
+      void (async () => {
+        const list = await useBotsStore.getState().listSpace(bot.id)
+        const mapped = list.displayPath ? mapWslPathToWindows(list.displayPath, wslDistro) : null
+        if (!mapped) {
+          toast(t('space.revealFailed'), undefined, { tone: 'warning' })
+          return
+        }
+        await window.kettu.shell.showItem(mapped, mapped)
+      })().catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
+      return
+    }
     void useBotsStore
       .getState()
       .revealWorkspace(bot.id)
@@ -159,10 +142,6 @@ export function BotMenuItems({
             {expanded ? t('sidebar.collapseChats') : t('sidebar.expandChats')}
           </DropdownMenuItem>
         )
-      case 'rowSize':
-        return (
-          <BotSizeSubMenu key={item} value={density} disabled={disabled} onChange={setBotDensity} />
-        )
       case 'showInFileManager':
         return (
           <DropdownMenuItem key={item} disabled={disabled} onClick={handleRevealWorkspace}>
@@ -201,6 +180,7 @@ export function BotMenuItems({
 
   return (
     <>
+      <MenuWhat name={bot.name} hostId={home} />
       {groups.map((group, index) => (
         <DropdownMenuGroup key={group[0]}>
           {index > 0 && <DropdownMenuSeparator />}
@@ -208,65 +188,6 @@ export function BotMenuItems({
         </DropdownMenuGroup>
       ))}
     </>
-  )
-}
-
-/** 侧边栏 Bot 行菜单内的「行尺寸」二级单选子菜单，对齐 Project 菜单的「排序方式」子菜单。 */
-function BotSizeSubMenu({
-  value,
-  disabled,
-  onChange,
-}: {
-  value: BotSidebarDensity
-  disabled: boolean
-  onChange: (next: BotSidebarDensity) => void
-}) {
-  const { t } = useTranslation('bots')
-  return (
-    <DropdownMenuSub>
-      <DropdownMenuSubTrigger disabled={disabled}>
-        <MenuGlyph icon={UnfoldMoreIcon} />
-        {t('sidebar.menu.rowSize')}
-      </DropdownMenuSubTrigger>
-      <DropdownMenuSubContent>
-        <DropdownMenuRadioGroup
-          value={value}
-          onValueChange={(next) => onChange(next as BotSidebarDensity)}
-        >
-          {BOT_SIDEBAR_DENSITIES.map((mode) => (
-            <DropdownMenuRadioItem key={mode} value={mode}>
-              {t(`sidebar.density.${mode}`)}
-            </DropdownMenuRadioItem>
-          ))}
-        </DropdownMenuRadioGroup>
-      </DropdownMenuSubContent>
-    </DropdownMenuSub>
-  )
-}
-
-/** Bots 分区标题栏的单级尺寸选择菜单，对齐 Pinned 标题栏的 PinnedSortMenuItems。 */
-export function BotSizeMenuItems({
-  value,
-  onChange,
-}: {
-  value: BotSidebarDensity
-  onChange: (next: BotSidebarDensity) => void
-}) {
-  const { t } = useTranslation('bots')
-  return (
-    <DropdownMenuGroup>
-      <DropdownMenuLabel>{t('sidebar.menu.rowSize')}</DropdownMenuLabel>
-      <DropdownMenuRadioGroup
-        value={value}
-        onValueChange={(next) => onChange(next as BotSidebarDensity)}
-      >
-        {BOT_SIDEBAR_DENSITIES.map((mode) => (
-          <DropdownMenuRadioItem key={mode} value={mode}>
-            {t(`sidebar.density.${mode}`)}
-          </DropdownMenuRadioItem>
-        ))}
-      </DropdownMenuRadioGroup>
-    </DropdownMenuGroup>
   )
 }
 
@@ -375,47 +296,26 @@ export function BotSubChatDialogs({
   const { t } = useTranslation('bots')
   const renameChat = useBotsStore((s) => s.renameChat)
   const deleteChat = useBotsStore((s) => s.deleteChat)
-  const [draft, setDraft] = useState('')
-  const [trackedRenameId, setTrackedRenameId] = useState<string | null>(null)
-  const [renaming, setRenaming] = useState(false)
-  const [deleting, setDeleting] = useState(false)
 
   const titleOf = (target: BotChat) => {
     const summary = target.sessionId ? chatSummaries[target.sessionId] : undefined
     return target.title || (summary ? sessionTitle(summary) : t('chats.untitled'))
   }
 
-  // 当打开新的重命名目标时同步初始标题，避免使用额外 effect。
-  const renameId = renameTarget?.id ?? null
-  if (renameId !== trackedRenameId) {
-    setTrackedRenameId(renameId)
-    if (renameTarget) setDraft(titleOf(renameTarget))
-  }
+  const submitRename = (target: BotChat, nextTitle: string): Promise<boolean> =>
+    saveBotChatRename({
+      botId: bot.id,
+      chatId: target.id,
+      nextTitle,
+      renameChat,
+      onError: (error) => toast(errorMessage(error), undefined, { tone: 'warning' }),
+    })
 
-  const submitRename = async () => {
-    if (!renameTarget || renaming) return
-    const nextTitle = draft.trim()
-    if (!nextTitle) return
-    setRenaming(true)
-    try {
-      await renameChat(bot.id, renameTarget.id, nextTitle)
-      onCloseRename()
-    } catch (error) {
-      toast(errorMessage(error), undefined, { tone: 'warning' })
-    } finally {
-      setRenaming(false)
-    }
-  }
-
-  const confirmDelete = async () => {
-    if (!deleteTarget || deleting) return
-    const target = deleteTarget
+  const confirmDelete = async (target: BotChat) => {
     const wasDefault = !target.archived && isBotDefaultChat(bot, target)
     const title = titleOf(target)
-    setDeleting(true)
     try {
       const updated = await deleteChat(bot.id, target.id)
-      onCloseDelete()
       const nextDefault = wasDefault ? botDefaultChat(updated) : null
       const message =
         wasDefault && nextDefault && nextDefault.sessionId !== null
@@ -424,101 +324,26 @@ export function BotSubChatDialogs({
       toast(message)
     } catch (error) {
       toast(errorMessage(error), undefined, { tone: 'warning' })
-    } finally {
-      setDeleting(false)
     }
   }
 
   return (
     <>
-      <Dialog
-        open={renameTarget !== null}
-        onOpenChange={(open) => {
-          if (!open && !renaming) onCloseRename()
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t('chats.renameTitle')}</DialogTitle>
-          </DialogHeader>
-          <form
-            className="flex flex-col gap-3"
-            onSubmit={(event) => {
-              event.preventDefault()
-              void submitRename()
-            }}
-          >
-            <Input
-              autoFocus
-              value={draft}
-              placeholder={t('chats.renamePlaceholder')}
-              maxLength={120}
-              disabled={renaming}
-              onChange={(event) => setDraft(event.target.value)}
-            />
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                size="dialog"
-                disabled={renaming}
-                onClick={onCloseRename}
-              >
-                {t('chats.cancel')}
-              </Button>
-              <Button type="submit" size="dialog" disabled={renaming || draft.trim().length === 0}>
-                {t('chats.renameSave')}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <BotChatRenameDialog
+        target={renameTarget}
+        initialTitle={renameTarget ? titleOf(renameTarget) : ''}
+        onClose={onCloseRename}
+        onSave={submitRename}
+      />
 
-      <AlertDialog
-        open={deleteTarget !== null}
-        onOpenChange={(open) => {
-          if (!open && !deleting) onCloseDelete()
-        }}
-      >
-        <AlertDialogContent className={CONFIRM}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {deleteTarget ? t('chats.deleteTitle', { title: titleOf(deleteTarget) }) : ''}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('chats.deleteBody', { name: bot.name })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>{t('chats.cancel')}</AlertDialogCancel>
-            {deleteTarget && !deleteTarget.archived && (
-              <Button
-                type="button"
-                variant="outline"
-                size="dialog"
-                disabled={deleting}
-                onClick={() => {
-                  const target = deleteTarget
-                  onCloseDelete()
-                  void onArchive(target)
-                }}
-              >
-                {t('chats.deleteInsteadArchive')}
-              </Button>
-            )}
-            <AlertDialogAction
-              variant="destructive"
-              disabled={deleting}
-              onClick={(event) => {
-                event.preventDefault()
-                void confirmDelete()
-              }}
-            >
-              {t('chats.deleteConfirm')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <BotChatDeleteDialog
+        botName={bot.name}
+        target={deleteTarget}
+        title={deleteTarget ? titleOf(deleteTarget) : ''}
+        onClose={onCloseDelete}
+        onArchive={(target) => void onArchive(target)}
+        onDelete={(target) => void confirmDelete(target)}
+      />
     </>
   )
 }

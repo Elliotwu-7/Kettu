@@ -2,7 +2,11 @@
 
 import type { SessionSummary } from '@shared/agent-host'
 import { botDeliveryWaits } from '@shared/bot-delivery'
-import type { BotLiveSidebarState } from '@shared/bot-sidebar-state'
+import {
+  resolveBotWorkingHost,
+  type BotLiveSidebarState,
+  type BotSidebarWorkingHost,
+} from '@shared/bot-sidebar-state'
 import {
   BOT_DESCRIPTION_CHARS,
   botDefaultChat,
@@ -12,7 +16,6 @@ import {
   type BotRequest,
   type BotView,
 } from '@shared/bots'
-import type { Platform } from '@shared/platform'
 import { isMultiVendorAgent, type AgentId, type ConfigOption } from '@shared/thread'
 import { decodeProviderModelChoice } from '@shared/agent-providers'
 import type { ModelProvider } from '@shared/providers'
@@ -24,20 +27,8 @@ import {
 import { folderStatusCounts } from './folder-status'
 import type { RowStatus } from './row-status'
 
-/** Bot 侧边栏卡片的缩放密度档位：紧凑 S(30px)、舒适 M(38px)、详览 L(44px)。 */
-export type BotSidebarDensity = 'compact' | 'comfortable' | 'detailed'
-
-/** 校验并读取持久化的 Bot 侧边栏密度，无效值默认回退到舒适档。 */
-export function readBotSidebarDensity(value: unknown): BotSidebarDensity {
-  return value === 'compact' || value === 'detailed' ? value : 'comfortable'
-}
-
 /** 跨主机任务正在执行或等待的目标电脑信息。 */
-export interface BotLineHost {
-  hostId: string | null
-  name: string
-  platform: Platform
-}
+export type BotLineHost = BotSidebarWorkingHost
 
 export type BotLine =
   | { kind: 'needs'; title: string | null }
@@ -113,6 +104,7 @@ export function botRowLine(
   requests: readonly BotRequest[],
   now: number = Date.now(),
   live?: BotLiveSidebarState,
+  home: string | null = null,
 ): BotLine {
   const isTodayFailed = (r: BotRequest) =>
     r.status === 'failed' && sameLocalDay(r.endedAt ?? r.updatedAt, now)
@@ -137,9 +129,8 @@ export function botRowLine(
   if (bot.paused) return { kind: 'paused', finishing: working.length }
   const queued = activeRows.filter((r) => r.status === 'queued')
   if (working.length > 0 || queued.length > 0 || bot.status === 'running' || live?.isLiveWorking) {
-    // 仅当全部进行中的任务都落在同一台远端主机上时才附带电脑名。
-    const away = working.length > 0 && working.every((r) => r.targetHostId !== null)
-    const sameHost = away && working.every((r) => r.targetHostId === working[0]!.targetHostId)
+    // 仅当全部进行中的任务都跨机落在同一台非所属电脑上时才附带电脑名。
+    const workingHost = resolveBotWorkingHost(working, home)
     const workingCount = Math.max(working.length, live?.liveWorkingCount ?? 0)
     return {
       kind: 'working',
@@ -151,7 +142,7 @@ export function botRowLine(
             : null,
       working: workingCount,
       queued: queued.length,
-      host: sameHost ? hostOf(working[0]!) : null,
+      host: workingHost,
     }
   }
 

@@ -38,6 +38,7 @@ import type {
   CrossAccountStatus,
 } from './remote/status'
 import type { NewDevice, PairedDevice, PortDevice } from './remote/device'
+import type { DeviceSessionReport } from './remote/sessions'
 import type {
   DiscoveredHosts,
   DiscoveryRequestEvent,
@@ -72,7 +73,7 @@ import type {
 } from './plugin-sync'
 import type { ClientForwardTunnel, RemoteTransferItem } from './remote/transfers'
 import type { ActiveUserForwardTunnel, DiscoveredLoopbackPort } from './remote/user-forwards'
-import type { InboxRecentItem } from './remote/inbox'
+import type { InboxAsk, InboxRecentItem } from './remote/inbox'
 import type { DaemonDelegationMode } from './account-api'
 import type { PairingState } from './remote/pairing'
 import type { DirectAddress, WelcomeDaemonClientInfo } from './remote/protocol'
@@ -283,6 +284,8 @@ export type MainToHost =
   | { type: 'browser-result'; callId: number; result?: unknown; error?: unknown }
   // The answer to a host:device-call, from the device host.
   | { type: 'device-result'; callId: number; answer: DeviceCallAnswer }
+  // Asks the agent host which persisted device lease holders are archived, deleted, or ended.
+  | { type: 'host:reconcile-device-leases'; requestId: number; sessionIds: string[] }
   // The answer to a host:terminal-call, from the terminal host.
   | { type: 'terminal-result'; callId: number; answer: TerminalCallAnswer }
   // The host's Kettu account while it is signed in with Kettu's services on, which lists the
@@ -427,10 +430,13 @@ export interface SettingsSnapshot {
 
 /** `plugins`: the change is the plugin service's own, the only one that may remove a plugin's items. */
 export type SettingsCall =
-  { kind: 'read' } | { kind: 'change'; patch: SettingsPatch; plugins?: true }
+  | { kind: 'read' }
+  | { kind: 'change'; patch: SettingsPatch; plugins?: true }
+  | { kind: 'addAgent'; harnessId: HarnessId; name: string; configDir: string }
 
 /** The snapshot after the call, or why the owner refused the change, which changed nothing. */
-export type SettingsCallAnswer = { result: SettingsSnapshot } | { error: string }
+export type SettingsCallAnswer =
+  { result: SettingsSnapshot; addedAgentId?: AgentId } | { error: string }
 
 /** Summary of an installed theme returned by main/daemon to agent-host extension tools. */
 export interface HostThemeSummary {
@@ -459,7 +465,7 @@ export interface HostThemeInstallFile {
 }
 
 export type ThemeCall =
-  | { kind: 'list' }
+  | { kind: 'list'; force?: boolean }
   | { kind: 'installMarketplace'; listingId: string; use: boolean }
   | {
       kind: 'installGithub'
@@ -468,7 +474,7 @@ export type ThemeCall =
       use: boolean
     }
   | { kind: 'installLocal'; path: string; use: boolean }
-  | { kind: 'path'; id: string }
+  | { kind: 'path'; id: string; force?: boolean }
   | { kind: 'remove'; id: string }
 
 export type ThemeCallResult =
@@ -751,6 +757,8 @@ export type HostToMain =
   | { type: 'host:browser-ask-answer'; sessionId: string; outcome: ControlOutcome }
   // An agent's device tool call for the device host; answered by device-result.
   | { type: 'host:device-call'; callId: number; call: DeviceCall }
+  // Answers host:reconcile-device-leases with ended/orphaned session IDs.
+  | { type: 'host:device-leases-reconciled'; requestId: number; endedSessionIds: string[] }
   // Cross-computer Bot bridge calls routed through main's HostSessions; answered via bot-remote-result.
   | { type: 'host:bot-remote-call'; callId: number; call: BotRemoteCall }
   // Whether local Bots currently need remote host/session events forwarded from main.
@@ -919,7 +927,7 @@ export type MainToTerminalHost =
       socketPath?: string
     }
   // The port travels in the transfer list; `device` names the paired device it serves, if any.
-  | { type: 'terminal-host:connect'; windowId: number; device?: PortDevice }
+  | { type: 'terminal-host:connect'; windowId: number; device?: PortDevice; devicePortId?: number }
   | { type: 'terminal-host:settings'; settings: TerminalSettings }
   | { type: 'terminal-host:proxy'; proxy: ProxySettings }
   | { type: 'terminal-host:locale'; locale: Locale }
@@ -938,6 +946,7 @@ export type TerminalHostToMain =
   | { type: 'terminal-host:busy'; requestId: number; terminals: BusyTerminal[] }
   | { type: 'terminal-host:answer'; callId: number; answer: TerminalCallAnswer }
   | { type: 'terminal-host:handed-back'; sessionId: string; durationMs: number }
+  | { type: 'terminal-host:device-port-closed'; devicePortId: number }
   | { type: 'terminal-host:stopped' }
 
 export type MainToDeviceHost =
@@ -957,14 +966,20 @@ export type MainToDeviceHost =
       windowsVisible?: boolean
       // Under Node.js, the local socket the host takes its ports on; the desktop app hands them over.
       socketPath?: string
+      /** Sessions that ended while the device host was offline before this startup. */
+      endedSessionIds?: string[]
+      /** When true, the host asks main/daemon to reconcile persisted lease holders on startup. */
+      reconcileLeases?: boolean
     }
   // The port travels in the transfer list; `device` names the paired device it serves, if any.
-  | { type: 'device-host:connect'; windowId: number; device?: PortDevice }
+  | { type: 'device-host:connect'; windowId: number; device?: PortDevice; devicePortId?: number }
   | { type: 'device-host:allow-devices'; allowed: boolean }
   // Every desktop window was hidden or minimized, or one shows again.
   | { type: 'device-host:windows-visible'; visible: boolean }
   | { type: 'device-host:locale'; locale: Locale }
   | { type: 'device-host:sessions-ended'; sessionIds: string[] }
+  /** Answers device-host:reconcile-leases with the subset of ended/orphaned session IDs. */
+  | { type: 'device-host:reconcile-leases-result'; requestId: number; endedSessionIds: string[] }
   /** An agent's device tool call, which the agent host sent its parent. */
   | { type: 'device-host:call'; callId: number; call: DeviceCall }
   /** The turn of a session whose agent used devices ended; null: every turn, as the host stopped. */
@@ -974,8 +989,11 @@ export type MainToDeviceHost =
 export type DeviceHostToMain =
   | { type: 'device-host:ready' }
   | { type: 'device-host:answer'; callId: number; answer: DeviceCallAnswer }
+  /** Asks main/daemon which persisted lease holders are archived, deleted, or disconnected. */
+  | { type: 'device-host:reconcile-leases'; requestId: number; sessionIds: string[] }
   /** The user handed a device back to the turn of `sessionId` after holding it for `durationMs`. */
   | { type: 'device-host:handed-back'; sessionId: string; durationMs: number }
+  | { type: 'device-host:device-port-closed'; devicePortId: number }
   | { type: 'device-host:stopped' }
 
 export type RemoteHostStopReason = 'remote_off' | 'stopping'
@@ -1119,6 +1137,8 @@ export type MainToRemoteHost =
   | { type: 'remote-host:list-ports'; requestId: number }
   // 主机更新内置流式文件收件箱配置。
   | { type: 'remote-host:inbox'; inbox: RemoteInboxSettings }
+  // The user's answer to a remote-host:inbox-ask.
+  | { type: 'remote-host:inbox-answer'; askId: string; receive: boolean }
   // 主进程向在线配对主机广播配置同步热推通知。
   | { type: 'remote-host:sync-notify'; notification: RemoteSyncPeerNotificationWire }
   // 主进程请求经 Noise 数据面向在线源主机拉取同步主密钥交接信封；由 remote-host:sync-handoff-result 应答。
@@ -1488,6 +1508,8 @@ export interface RemoteHostStatus {
   devices: PairedDevice[]
   /** The ids of the devices with a session open now. */
   online: string[]
+  /** Each connected device's session: its path, relay, round trip and standby. */
+  sessions?: DeviceSessionReport[]
   /**
    * Connections refused since the remote host started: at their first message, or by the limits
    * on direct connections' handshakes.
@@ -1704,6 +1726,10 @@ export type RemoteHostToMain =
     }
   // 收件箱成功校验并原子落盘一个新文件后上报给主进程。
   | { type: 'remote-host:inbox-received'; item: InboxRecentItem }
+  // An offer waits for the user, in the desktop app alone; answered by remote-host:inbox-answer.
+  | { type: 'remote-host:inbox-ask'; ask: InboxAsk }
+  // It needs no answer any more: the sender cancelled, or its time ran out.
+  | { type: 'remote-host:inbox-ask-closed'; askId: string }
   // 收到同账号其他在线配对主机推送的配置同步变更通知。
   | { type: 'remote-host:sync-peer-notify'; notification: RemoteSyncPeerNotificationWire }
   // 源主机收到新设备的 Noise 密钥交接请求，等待主进程主人确认 6 位安全码。

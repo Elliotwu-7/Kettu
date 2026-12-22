@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { EMBED_BYTES, embedsText, readTextThumb } from '@shared/attachments'
+import { ATTACHMENT_IMAGE_TILE_LAYOUT } from '@shared/attachment-tile-layout'
 import type { AgentId } from '@shared/thread'
 import { bytes } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
@@ -204,7 +205,7 @@ export function AttachmentTray({
                     : { opacity: 0, scale: 0.9, transition: { duration: 0.12 } }
                 }
                 transition={{ duration: 0.2, ease: EASE_OUT_QUART }}
-                className="shrink-0 self-start"
+                className={ATTACHMENT_IMAGE_TILE_LAYOUT.small.wrapperClass}
               >
                 <AttachmentTile
                   view={view(item)}
@@ -251,7 +252,8 @@ function draftView(
   ]
     .filter(Boolean)
     .join(' · ')
-  const noImages = item.kind === 'image' && !takes.images
+  const animated = item.attachment?.animated === true
+  const noImages = item.kind === 'image' && !takes.images && !animated
   const note =
     item.status === 'failed'
       ? (item.error ?? t('attachments.cannotRead'))
@@ -267,13 +269,15 @@ function draftView(
             ? item.attachment && embedsText(item.attachment) && takes.text
               ? t('attachments.sentWithContents')
               : t('attachments.sentAsFileLink', { agent: agentName })
-            : noImages
-              ? t('attachments.sentAsLink', { agent: agentName })
-              : item.scaled
-                ? t('attachments.sentScaled', {
-                    size: `${item.scaled.width} × ${item.scaled.height}`,
-                  })
-                : t('attachments.sentAsImage')
+            : animated
+              ? t('attachments.sentAsFileLink', { agent: agentName })
+              : noImages
+                ? t('attachments.sentAsLink', { agent: agentName })
+                : item.scaled
+                  ? t('attachments.sentScaled', {
+                      size: `${item.scaled.width} × ${item.scaled.height}`,
+                    })
+                  : t('attachments.sentAsImage')
   return {
     name: item.name,
     kind: item.kind,

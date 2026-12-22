@@ -8,11 +8,13 @@ import {
   isSessionSortMode,
   MAX_PINNED_PROJECT_ORDER,
   MAX_SESSION_ORDER,
+  sanitizeContinuePaused,
   type AgentAccount,
   type AgentUpdate,
   type LastTurn,
   type PinnedSessionSortMode,
   type PlanLimit,
+  type ProviderBalance,
   type SessionPinScope,
   type SessionSortMode,
   type VersionMoveReason,
@@ -25,11 +27,20 @@ import {
   type WorktreeRepositoryRecord,
 } from '@shared/git'
 import { parseBotDelivery, type BotDelivery } from '@shared/bot-delivery'
-import { isBotRequestSourceKind, isBotWorkVisibility, type BotSessionRef } from '@shared/bots'
+import {
+  isBotGrantLevel,
+  isBotRequestSourceKind,
+  isBotWorkVisibility,
+  type BotGrantLevel,
+  type BotSessionRef,
+} from '@shared/bots'
+import { isSessionImportTier, type SessionImportInfo } from '@shared/session-import'
+import { isHarnessId } from '@shared/agents'
 import type { RemoteStarterRef } from '@shared/host-dispatch'
 import {
   isTaskPermissionPolicy,
   isWorkflowPermissionMode,
+  type ModeRank,
   type TaskPermissionPolicy,
 } from '@shared/permission-modes'
 import type {
@@ -47,7 +58,7 @@ import {
 import { parseProjectIcon, type ProjectIcon } from '@shared/project-icon'
 import { parseProjectScripts, type ProjectScript } from '@shared/project-scripts'
 import { isSessionFailureReason, sanitizeRetryAt } from '@shared/session-failure'
-import { isStepMode, type SessionTaskRef } from '@shared/workflow'
+import { isStepMode, parseStepAllowedPaths, type SessionTaskRef } from '@shared/workflow'
 import {
   isAgentId,
   isQueuedComments,
@@ -55,6 +66,7 @@ import {
   parseFromChannel,
   parseFromSession,
   type AgentId,
+  type InterSessionKind,
   type PromptCache,
   type QueuedPrompt,
   type SessionInterrupted,
@@ -568,6 +580,11 @@ export interface WorktreeRecord {
   repositories?: WorktreeRepositoryRecord[]
   removed?: 'worktree' | 'branch'
   pending?: true // its preparation has not finished, so a restart shows it as failed
+  /**
+   * True when this worktree was imported from an external CLI session rather than created by Kettu.
+   * External worktrees are strictly read-only to Kettu's lifecycle and must never be auto-cleaned.
+   */
+  externalWorktree?: true
 }
 
 export interface ProjectsFile {
@@ -585,6 +602,12 @@ export interface ProjectsFile {
 /** How many opened pull requests a session keeps; the oldest go first. */
 export const MAX_SESSION_PULL_REQUESTS = 20
 export const MAX_DISMISSED_REFERENCES = 200
+
+/** Enforced Bot work permission ceiling persisted on `bot_work` sessions. */
+export interface BotWorkPermissionRecord {
+  level: BotGrantLevel
+  requestedMode?: string
+}
 
 /** A role a session started as; `name` is the role's own name, `title` what the user sees. */
 export interface SessionRole {
@@ -624,9 +647,13 @@ export interface SessionRecord {
    * session inherit the right ceiling even after an idle release or host restart.
    */
   permissionPolicy?: TaskPermissionPolicy
+  /** Persisted relative file/folder allowlist constraining auto-approved edits in a workflow step session. */
+  stepAllowedPaths?: string[]
   /** Whether a routine session is allowed to spawn sub-sessions via `start_session`. */
   routineAllowSubsessions?: boolean
   bot?: BotSessionRef // Owning Bot metadata for bot_main and bot_work sessions
+  /** Effective Bot work permission ceiling captured at dispatch time; cleared if user switches native mode. */
+  botWorkPermission?: BotWorkPermissionRecord
   /** A Bot work session from another computer: what its home told it about delivering. */
   botContext?: string
   /** That session's change as last reported, with the user's answers its home sent back. */
@@ -646,6 +673,12 @@ export interface SessionRecord {
   provider?: SessionProviderView
   /** 仅当用户显式从第三方服务商切回官方订阅时置为 true，此时允许隔离终端第三方配置。 */
   explicitOfficial?: true
+  /**
+   * Codex model pinned on the thread when compaction failed or was cancelled. Switching to a
+   * different model renews the Codex thread with carried history so pre-turn compaction runs on
+   * the new model instead of retrying the failing previous model.
+   */
+  codexStuckCompactionModel?: string
   /** Last known config option values (mode, model, effort, etc.), kept across wakes without a stored thread. */
   config?: Record<string, string | boolean>
   pinnedAt?: number // when the user pinned it, which orders pinned sessions
@@ -739,6 +772,10 @@ export interface SessionRecord {
   imported?: true
   /** Deduplication key for sessions imported from external tools (T3 Code, Paseo, Codex, Claude). */
   externalKey?: string
+  /** Explicit marker persisted on imported external worktree sessions; never auto-cleaned. */
+  externalWorktree?: true
+  /** Session Import 2.0 metadata (tier, original tool history flag, source harness/id). */
+  importInfo?: SessionImportInfo
   /** Entry ids of non-blocking decision cards still waiting for an answer while not live. */
   waitingDecisions?: string[]
   /** True once the session has recorded at least one conversation message or dispatch card. */
@@ -808,6 +845,13 @@ export interface PendingCarry {
   summarize?: boolean
   /** The values chosen for it, set once its session opens. */
   values?: Record<string, string | boolean>
+  /**
+   * Lowest-precedence takeover fallbacks (below remembered options and startMode), such as
+   * same-harness mode/thought_level carryover or Bot chat level defaults.
+   */
+  fallbackValues?: Record<string, string | boolean>
+  /** Server-authoritative permission ceiling enforced when the takeover opens (from tool switches). */
+  maxRank?: ModeRank
 }
 
 /** An agent that had a session before another took it over, and its own session for it. */
@@ -840,6 +884,7 @@ export interface AgentsFile {
   /**
    * `apiKey`: Kettu handed the agent's harness an API key, which only it keeps. `signIn`: the
    * sign-in method the agent's last answer showed, for one that names it only that way.
+   * `acceptedEmail`: the account the user knows a sign-in shared with the vendor's apps is on.
    */
   agents: Partial<
     Record<
@@ -847,9 +892,11 @@ export interface AgentsFile {
       {
         account: AgentAccount | null
         limits: PlanLimit[]
+        balances?: ProviderBalance[]
         init?: RememberedInit
         apiKey?: true
         signIn?: string
+        acceptedEmail?: string
       }
     >
   >
@@ -1367,14 +1414,19 @@ function pendingInterSessionOf(value: unknown): { pendingInterSession?: QueuedPr
  * from comments keeps their summary, for its row.
  */
 function withFrom(item: QueuedPrompt): QueuedPrompt[] {
-  const { from, comments, channel, ...kept } = item as QueuedPrompt & {
+  const { from, comments, channel, interSessionKind, ...kept } = item as QueuedPrompt & {
     from?: unknown
     comments?: unknown
     channel?: unknown
+    interSessionKind?: unknown
   }
   const withComments = isQueuedComments(comments) ? { ...kept, comments } : kept
   const parsedChannel = parseFromChannel(channel)
-  const rest = parsedChannel ? { ...withComments, channel: parsedChannel } : withComments
+  const withChannel = parsedChannel ? { ...withComments, channel: parsedChannel } : withComments
+  const rest: QueuedPrompt =
+    interSessionKind === 'notification' || interSessionKind === 'directive'
+      ? { ...withChannel, interSessionKind: interSessionKind as InterSessionKind }
+      : withChannel
   const parsedFrom = parseFromSession(from)
   // A Bot's message that lost its level would run without it; it is dropped instead.
   if (!parsedFrom && isRecord(from) && from.bot !== undefined) return []
@@ -1434,6 +1486,11 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
     isFailure && isSessionFailureReason(value.failureReason) ? value.failureReason : undefined
   const retryAt =
     failureReason !== undefined ? sanitizeRetryAt(value.retryAt, value.endedAt) : undefined
+  const continuesAt = isNullable(isTime)(value.continuesAt) ? value.continuesAt : undefined
+  const continuePaused =
+    value.reason === 'limit' && typeof continuesAt !== 'number'
+      ? sanitizeContinuePaused(value.continuePaused)
+      : undefined
   return {
     lastTurn: {
       reason: value.reason as LastTurn['reason'],
@@ -1455,7 +1512,8 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
       ...(isString(value.error) ? { error: value.error } : {}),
       ...(failureReason !== undefined ? { failureReason } : {}),
       ...(retryAt !== undefined ? { retryAt } : {}),
-      ...(isNullable(isTime)(value.continuesAt) ? { continuesAt: value.continuesAt } : {}),
+      ...(continuesAt !== undefined ? { continuesAt } : {}),
+      ...(continuePaused !== undefined ? { continuePaused } : {}),
       ...(isRecord(limit) &&
       isString(limit.window) &&
       isString(limit.label) &&
@@ -1540,6 +1598,20 @@ function routineRefOf(value: unknown): { routine?: RoutineRef } {
       runId: value.runId,
       trigger: value.trigger,
       scheduledFor: value.scheduledFor,
+    },
+  }
+}
+
+function botWorkPermissionOf(value: unknown): { botWorkPermission?: BotWorkPermissionRecord } {
+  if (!isRecord(value) || !isBotGrantLevel(value.level)) return {}
+  const requestedMode =
+    isString(value.requestedMode) && value.requestedMode.trim() !== ''
+      ? value.requestedMode.trim()
+      : undefined
+  return {
+    botWorkPermission: {
+      level: value.level,
+      ...(requestedMode ? { requestedMode } : {}),
     },
   }
 }
@@ -1767,12 +1839,26 @@ function carryOf(value: unknown): { carry?: PendingCarry } {
         ),
       )
     : null
+  const fallbackValues = isRecord(value.fallbackValues)
+    ? Object.fromEntries(
+        Object.entries(value.fallbackValues).filter(
+          (entry): entry is [string, string | boolean] =>
+            typeof entry[1] === 'string' || typeof entry[1] === 'boolean',
+        ),
+      )
+    : null
+  const maxRank =
+    value.maxRank === 1 || value.maxRank === 2 || value.maxRank === 3 || value.maxRank === 4
+      ? (value.maxRank as ModeRank)
+      : undefined
   return {
     carry: {
       entryId: value.entryId,
       fromTurn: value.fromTurn,
       ...(value.summarize === true ? { summarize: true } : {}),
       ...(values && Object.keys(values).length > 0 ? { values } : {}),
+      ...(fallbackValues && Object.keys(fallbackValues).length > 0 ? { fallbackValues } : {}),
+      ...(maxRank !== undefined ? { maxRank } : {}),
     },
   }
 }
@@ -1851,6 +1937,7 @@ function worktreeRepositoriesOf(value: unknown): WorktreeRepositoryRecord[] | nu
 
 function worktreeOf(value: unknown): { worktree?: WorktreeRecord } {
   if (value === undefined) return {}
+  const isExternal = isRecord(value) && value.externalWorktree === true
   if (
     !isRecord(value) ||
     !isString(value.path) ||
@@ -1859,7 +1946,8 @@ function worktreeOf(value: unknown): { worktree?: WorktreeRecord } {
     value.branch === '' ||
     !isString(value.base) ||
     !isString(value.baseOid) ||
-    !OBJECT_ID.test(value.baseOid) ||
+    (!isExternal && !OBJECT_ID.test(value.baseOid)) ||
+    (isExternal && value.baseOid !== '' && !OBJECT_ID.test(value.baseOid)) ||
     (value.cwd !== undefined && (!isString(value.cwd) || value.cwd === '')) ||
     (value.removed !== undefined && value.removed !== 'worktree' && value.removed !== 'branch')
   ) {
@@ -1883,6 +1971,26 @@ function worktreeOf(value: unknown): { worktree?: WorktreeRecord } {
       ...(repositories ? { repositories } : {}),
       ...(value.removed === undefined ? {} : { removed: value.removed }),
       ...(value.pending === true ? { pending: true as const } : {}),
+      ...(isExternal ? { externalWorktree: true as const } : {}),
+    },
+  }
+}
+
+function importInfoOf(value: unknown): { importInfo?: SessionImportInfo } {
+  if (!isRecord(value) || !isSessionImportTier(value.tier)) return {}
+  return {
+    importInfo: {
+      tier: value.tier,
+      ...(isHarnessId(value.sourceHarness) ? { sourceHarness: value.sourceHarness } : {}),
+      ...(isString(value.sourceSessionId) && value.sourceSessionId !== ''
+        ? { sourceSessionId: value.sourceSessionId }
+        : {}),
+      ...(value.forked === true ? { forked: true as const } : {}),
+      ...(isString(value.sourceConfigDir) && value.sourceConfigDir !== ''
+        ? { sourceConfigDir: value.sourceConfigDir }
+        : {}),
+      ...(value.historyInOriginalTool === true ? { historyInOriginalTool: true as const } : {}),
+      ...(value.externalWorktree === true ? { externalWorktree: true as const } : {}),
     },
   }
 }
@@ -1983,10 +2091,14 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isTaskPermissionPolicy(item.permissionPolicy)
         ? { permissionPolicy: item.permissionPolicy }
         : {}),
+      ...(parseStepAllowedPaths(item.stepAllowedPaths)
+        ? { stepAllowedPaths: parseStepAllowedPaths(item.stepAllowedPaths)! }
+        : {}),
       ...(typeof item.routineAllowSubsessions === 'boolean'
         ? { routineAllowSubsessions: item.routineAllowSubsessions }
         : {}),
       ...botRefOf(item.bot),
+      ...botWorkPermissionOf(item.botWorkPermission),
       ...(isString(item.botContext) ? { botContext: item.botContext } : {}),
       ...(parseBotDelivery(item.botDelivery)
         ? { botDelivery: parseBotDelivery(item.botDelivery)! }
@@ -2001,6 +2113,9 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isString(item.model) ? { model: item.model } : {}),
       ...sessionProviderOf(item.provider),
       ...(item.explicitOfficial === true ? { explicitOfficial: true as const } : {}),
+      ...(isString(item.codexStuckCompactionModel) && item.codexStuckCompactionModel.trim() !== ''
+        ? { codexStuckCompactionModel: item.codexStuckCompactionModel.trim() }
+        : {}),
       ...configValuesOf(item.config),
       ...(isTime(item.pinnedAt) ? { pinnedAt: item.pinnedAt } : {}),
       ...(isTime(item.pinnedAt) &&
@@ -2059,6 +2174,8 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isString(item.externalKey) && item.externalKey !== ''
         ? { externalKey: item.externalKey }
         : {}),
+      ...(item.externalWorktree === true ? { externalWorktree: true as const } : {}),
+      ...importInfoOf(item.importInfo),
       ...waitingDecisionsOf(item.waitingDecisions),
       ...(item.hasMessages === true ? { hasMessages: true as const } : {}),
       ...interruptedOf(item.interrupted),
@@ -2191,6 +2308,33 @@ function limitOf(value: unknown): PlanLimit | null {
   }
 }
 
+function balanceOf(value: unknown): ProviderBalance | null {
+  if (
+    !isRecord(value) ||
+    !isString(value.label) ||
+    !value.label.trim() ||
+    typeof value.amount !== 'number' ||
+    !Number.isFinite(value.amount) ||
+    !isString(value.currency) ||
+    !value.currency.trim()
+  ) {
+    return null
+  }
+  const expiresAt =
+    value.expiresAt === undefined || value.expiresAt === null
+      ? undefined
+      : isTime(value.expiresAt)
+        ? value.expiresAt
+        : null
+  if (expiresAt === null) return null
+  return {
+    label: value.label,
+    amount: value.amount,
+    currency: value.currency,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  }
+}
+
 // A cache of what the agents report: an entry that does not parse is dropped, not the file.
 export function parseAgentsFile(data: Record<string, unknown>): AgentsFile | string {
   if (!isRecord(data.agents)) return 'agents is not an object'
@@ -2201,6 +2345,9 @@ export function parseAgentsFile(data: Record<string, unknown>): AgentsFile | str
     const limits = Array.isArray(entry.limits)
       ? entry.limits.map(limitOf).filter((l): l is PlanLimit => l !== null)
       : []
+    const balances = Array.isArray(entry.balances)
+      ? entry.balances.map(balanceOf).filter((b): b is ProviderBalance => b !== null)
+      : []
     const account = accountOf(entry.account)
     const init = initOf(entry.init)
     const apiKey = entry.apiKey === true
@@ -2208,13 +2355,28 @@ export function parseAgentsFile(data: Record<string, unknown>): AgentsFile | str
       typeof entry.signIn === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(entry.signIn)
         ? entry.signIn
         : null
-    if (account || limits.length > 0 || init || apiKey || signIn) {
+    const acceptedEmail =
+      typeof entry.acceptedEmail === 'string' &&
+      /^[^\s@]{1,256}@[^\s@]{1,256}$/.test(entry.acceptedEmail)
+        ? entry.acceptedEmail
+        : null
+    if (
+      account ||
+      limits.length > 0 ||
+      balances.length > 0 ||
+      init ||
+      apiKey ||
+      signIn ||
+      acceptedEmail
+    ) {
       agents[id] = {
         account,
         limits,
+        ...(balances.length > 0 ? { balances } : {}),
         ...(init ? { init } : {}),
         ...(apiKey ? { apiKey } : {}),
         ...(signIn ? { signIn } : {}),
+        ...(acceptedEmail ? { acceptedEmail } : {}),
       }
     }
   }

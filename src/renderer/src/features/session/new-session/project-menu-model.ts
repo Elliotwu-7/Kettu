@@ -1,73 +1,66 @@
 import type { Project } from '@shared/agent-host'
+import {
+  BOT_COLLAPSED_LIMIT,
+  BOT_ITEM,
+  botItemValue,
+  buildProjectGroups,
+  collectNewSessionBotTargets,
+  isBotHostAway,
+  isMoreBotsValue,
+  matchesProjectMenuItem,
+  MORE_BOTS,
+  NO_PROJECT,
+  OPEN_ON,
+  OPEN_PROJECT,
+  parseBotItemValue,
+  resolveBotHomeHost,
+  sortPinnedProjects,
+  type NewSessionBotTarget,
+  type ProjectGroup,
+  type ProjectGroupsOptions,
+} from '@shared/new-session-targets'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import type { OtherHost } from '@renderer/stores/hosts'
 
-// The values of the No project, Open project…, and Clone… items, which no project's path can take.
-export const NO_PROJECT = '\0no-project'
-export const OPEN_PROJECT = '\0open-project'
+// Value for the Clone… item, which no project path or Bot ID can take.
 export const CLONE_PROJECT = '\0clone-project'
-// Open project on <host>..., followed by the host's id.
-export const OPEN_ON = '\0open-on:'
 
-export interface ProjectGroup {
-  value: 'none' | 'recent' | 'open' | `host:${string}`
-  /** With other hosts added, the host of a group of projects, null being this computer. */
-  hostId?: string | null
-  items: string[]
+export {
+  BOT_COLLAPSED_LIMIT,
+  BOT_ITEM,
+  botItemValue,
+  collectNewSessionBotTargets,
+  isBotHostAway,
+  isMoreBotsValue,
+  matchesProjectMenuItem,
+  MORE_BOTS,
+  NO_PROJECT,
+  OPEN_ON,
+  OPEN_PROJECT,
+  parseBotItemValue,
+  resolveBotHomeHost,
+  sortPinnedProjects,
+  type NewSessionBotTarget,
+  type ProjectGroup,
+  type ProjectGroupsOptions,
 }
 
 /**
- * The groups of the menu: No project, the projects, by host once there are others, and Open. With
- * `scope`, one host's projects alone (null being this computer), including No project on that host.
+ * The groups of the menu: No project, pinned then recent projects (or grouped by host with pinned
+ * projects first once there are other hosts), optional Bots after projects and before Open
+ * project…, and Open last. With `scope`, one host's projects alone (null being this computer),
+ * including No project on that host.
  */
 export function projectGroups(
   projects: readonly Project[],
   hosts: readonly OtherHost[],
   scope?: string | null,
+  options?: ProjectGroupsOptions,
 ): ProjectGroup[] {
-  if (scope !== undefined) {
-    const online = hosts.some((h) => h.id === scope && h.connection.state === 'online')
-    const scoped: ProjectGroup[] = [
-      { value: 'none' as const, items: [NO_PROJECT] },
-      {
-        value: 'recent',
-        items: projects.filter((p) => hostOfPath(p.path) === scope).map((p) => p.path),
-      },
-      {
-        value: 'open',
-        items:
-          scope === null
-            ? [OPEN_PROJECT, CLONE_PROJECT]
-            : online
-              ? [`${OPEN_ON}${scope}`, CLONE_PROJECT]
-              : [],
-      },
-    ]
-    return scoped.filter((group) => group.items.length > 0)
-  }
-  if (hosts.length === 0) {
-    return [
-      { value: 'none', items: [NO_PROJECT] },
-      { value: 'recent', items: projects.map((p) => p.path) },
-      { value: 'open', items: [OPEN_PROJECT, CLONE_PROJECT] },
-    ]
-  }
-  const of = (hostId: string | null) =>
-    projects.filter((p) => hostOfPath(p.path) === hostId).map((p) => p.path)
-  const byHost: ProjectGroup[] = [
-    { value: 'host:', hostId: null, items: of(null) },
-    ...hosts.map((h): ProjectGroup => ({ value: `host:${h.id}`, hostId: h.id, items: of(h.id) })),
-  ]
-  return [
-    { value: 'none', items: [NO_PROJECT] },
-    ...byHost.filter((group) => group.items.length > 0),
-    {
-      value: 'open',
-      items: [
-        OPEN_PROJECT,
-        CLONE_PROJECT,
-        ...hosts.filter((h) => h.connection.state === 'online').map((h) => `${OPEN_ON}${h.id}`),
-      ],
-    },
-  ]
+  const groups = buildProjectGroups(projects, hosts, hostOfPath, scope, options)
+  return groups.map((group) => {
+    if (group.value !== 'open' || group.items.length === 0) return group
+    const [first, ...rest] = group.items
+    return { ...group, items: [first!, CLONE_PROJECT, ...rest] }
+  })
 }

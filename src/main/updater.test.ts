@@ -26,7 +26,7 @@ class FakeAutoUpdater extends EventEmitter {
   disableDifferentialDownload = false
   disableWebInstaller = false
   netSession = { setProxy: vi.fn(async () => {}) }
-  downloadPromise: Promise<string[]> | null = null
+  downloadPromise: Promise<unknown> | null = null
   setFeedURL = vi.fn()
   checkForUpdates = vi.fn(async () => {
     this.emit('update-available', {
@@ -50,6 +50,8 @@ const mockState = vi.hoisted(() => ({
   checkedCallback: null as ((run: SourceRun) => void) | null,
   downloadSourceCallback: null as (() => UpdateSource | null) | null,
   broadcast: vi.fn(),
+  inApplications: false,
+  move: vi.fn(() => true),
 }))
 
 vi.mock('electron', async () => {
@@ -66,6 +68,8 @@ vi.mock('electron', async () => {
       hide: vi.fn(),
       relaunch: vi.fn(),
       commandLine: { hasSwitch: () => false, getSwitchValue: () => '' },
+      isInApplicationsFolder: () => mockState.inApplications,
+      moveToApplicationsFolder: () => mockState.move(),
     }),
     autoUpdater: squirrel,
     BrowserWindow: {
@@ -108,6 +112,7 @@ vi.mock('./events', () => ({
 vi.stubEnv('MAIN_VITE_UPDATE_MODE', 'install')
 
 const { Updater } = await import('./updater')
+const { offSystemVolume } = await import('./update-state')
 
 function makeSettings(): SettingsFile {
   return {
@@ -238,26 +243,28 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
     })
 
     let rejectZombie!: (err: Error) => void
-    let resolveFallback!: (files: string[]) => void
+    let resolveFallback!: (result: { updateFile: string }) => void
 
+    // Mirrors electron-updater >= 6.8.11 where `downloadPromise` holds the raw
+    // DownloadExecutorResult promise while `downloadUpdate()` returns a derived string[] promise.
     auto.downloadUpdate
       .mockImplementationOnce(() => {
-        const p = new Promise<string[]>((_resolve, reject) => {
+        const inner = new Promise<{ updateFile: string }>((_resolve, reject) => {
           rejectZombie = reject
         }).finally(() => {
           auto.downloadPromise = null
         })
-        auto.downloadPromise = p
-        return p
+        auto.downloadPromise = inner
+        return inner.then(({ updateFile }) => [updateFile])
       })
       .mockImplementationOnce(() => {
-        const p = new Promise<string[]>((resolve) => {
+        const inner = new Promise<{ updateFile: string }>((resolve) => {
           resolveFallback = resolve
         }).finally(() => {
           auto.downloadPromise = null
         })
-        auto.downloadPromise = p
-        return p
+        auto.downloadPromise = inner
+        return inner.then(({ updateFile }) => [updateFile])
       })
 
     await updater.check()
@@ -279,7 +286,7 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
 
     // Fallback finishes and transitions to ready.
     auto.emit('update-downloaded', { version: '0.1.82', releaseNotes: null })
-    resolveFallback(['pending/Kettu-0.1.82-x64-setup.exe'])
+    resolveFallback({ updateFile: 'pending/Kettu-0.1.82-x64-setup.exe' })
     await download
 
     expect(updater.getStatus().state).toEqual({ kind: 'ready', version: '0.1.82' })
@@ -381,7 +388,7 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
           removeTempDirIfAny: () => Promise<void>,
         ) => Promise<void>
         done?: (event: unknown) => Promise<void>
-      }) => Promise<string[]>
+      }) => Promise<{ updateFile: string }>
     }
 
     guardableAuto.httpExecutor = {
@@ -410,13 +417,13 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
         throw error
       }
       await taskOptions.done?.({ version: '0.1.82', releaseNotes: null })
-      return ['pending/Kettu-0.1.82-x64-setup.exe']
+      return { updateFile: 'pending/Kettu-0.1.82-x64-setup.exe' }
     }
 
     let attemptIndex = 0
     auto.downloadUpdate.mockImplementation(() => {
       const idx = ++attemptIndex
-      const p = guardableAuto
+      const inner = guardableAuto
         .executeDownload({
           task: async () => {
             if (idx <= 2) {
@@ -441,8 +448,8 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
         .finally(() => {
           auto.downloadPromise = null
         })
-      auto.downloadPromise = p
-      return p
+      auto.downloadPromise = inner
+      return inner.then(({ updateFile }) => [updateFile])
     })
 
     auto.checkForUpdates.mockImplementationOnce(async () => {
@@ -495,5 +502,84 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
     expect(removeCalled).toBe(0)
     expect(dispatchDownloadedCalled).toBe(1)
     expect(dispatchErrorCalled).toBe(0)
+  })
+})
+
+describe('macOS updates off the system volume (#8782)', () => {
+  const APP = '/Volumes/External/Kettu.app'
+  const devices =
+    (byPath: Record<string, number>) =>
+    async (path: string): Promise<number> => {
+      const device = byPath[path]
+      if (device === undefined) throw Object.assign(new Error('no such file'), { code: 'ENOENT' })
+      return device
+    }
+
+  beforeEach(() => {
+    mockState.appEmitter?.removeAllListeners()
+    mockState.squirrel?.removeAllListeners()
+    mockState.autoUpdater = new FakeAutoUpdater()
+    mockState.inApplications = false
+    mockState.move.mockClear()
+  })
+
+  it('tells the system volume, its Data volume included, from any other', async () => {
+    const split = { '/': 1, '/System/Volumes/Data': 2 }
+    const installed = '/Applications/Kettu.app'
+    const inHome = '/Users/me/Applications/Kettu.app'
+    expect(await offSystemVolume(installed, devices({ ...split, [installed]: 2 }))).toBe(false)
+    expect(await offSystemVolume(inHome, devices({ ...split, [inHome]: 2 }))).toBe(false)
+    expect(await offSystemVolume(installed, devices({ ...split, [installed]: 1 }))).toBe(false)
+    // Before macOS 10.15 there is no Data volume.
+    expect(await offSystemVolume(installed, devices({ '/': 1, [installed]: 1 }))).toBe(false)
+    expect(await offSystemVolume(APP, devices({ '/': 1, [APP]: 3 }))).toBe(true)
+    expect(await offSystemVolume(APP, devices({ ...split, [APP]: 3 }))).toBe(true)
+  })
+
+  function externalUpdater(automatic: SettingsFile['updates']['automatic']) {
+    const settings = makeSettings()
+    const requestMove = vi.fn(() => true)
+    const updater = new Updater({
+      appState: makeAppState(),
+      settings: () => ({ ...settings, updates: { ...settings.updates, automatic } }),
+      platform: 'darwin',
+      checkBundleWritable: async () => {},
+      deviceOf: async (path) => (path === '/' || path === '/System/Volumes/Data' ? 1 : 2),
+      requestRestart: () => true,
+      waitableSessions: async () => 0,
+      requestMove,
+    })
+    return { updater, requestMove }
+  }
+
+  it.each(['download', 'restart'] as const)(
+    'offers a move instead of installing on quit when updates are set to %s',
+    async (automatic) => {
+      const { updater, requestMove } = externalUpdater(automatic)
+      const auto = mockState.autoUpdater!
+      await updater.check()
+
+      expect(updater.getStatus()).toMatchObject({
+        state: { kind: 'available', version: '0.1.82', mode: 'install' },
+        readOnly: true,
+        offSystemVolume: true,
+      })
+      expect(auto.autoDownload).toBe(false)
+      expect(auto.autoInstallOnAppQuit).toBe(false)
+
+      await updater.download()
+      expect(requestMove).toHaveBeenCalledTimes(1)
+      expect(auto.downloadUpdate).not.toHaveBeenCalled()
+      expect(auto.quitAndInstall).not.toHaveBeenCalled()
+    },
+  )
+
+  it('asks for a move by hand from an Applications folder of another disk', async () => {
+    mockState.inApplications = true
+    const { updater } = externalUpdater('download')
+    await updater.check()
+    expect(await updater.moveNow()).toBe(false)
+    expect(mockState.move).not.toHaveBeenCalled()
+    expect(updater.getStatus().state).toMatchObject({ kind: 'error', move: true })
   })
 })

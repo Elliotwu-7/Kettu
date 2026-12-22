@@ -394,6 +394,10 @@ describe('stored Bot chats', () => {
     expect(botRequestChatSession(bot, from('s2'))).toBe('m-1')
     expect(botRequestChatSession(bot, from())).toBe('m-1')
     expect(botRequestChatSession(bot, { source: { kind: 'webhook', sessionId: 's1' } })).toBe('m-1')
+    expect(
+      botRequestChatSession(bot, { source: { kind: 'handoff', sessionId: 'bot-a-session' } }),
+    ).toBeNull()
+    expect(botRequestChatSession(bot, { source: { kind: 'handoff', sessionId: 's1' } })).toBeNull()
   })
 })
 
@@ -514,26 +518,22 @@ describe('BotManager chats', () => {
       handle: 'dev',
       agentId: 'claude-code',
       chatLevel: 'commands',
-      grants: [{ kind: 'ssh', serverId: 'srv-1', name: 'prod-1', level: 'read' }],
     })
     const main = await manager.sendMain({ botId: bot.id, text: 'Restart the relay' })
     const ref = { botId: bot.id, botName: 'Dev', role: 'main' as const }
 
+    // A one-time answer lasts for its session only, and a granted server is always full access.
     await manager.grantSsh(ref, main.sessionId, {
       serverId: 'srv-1',
-      level: 'exec',
+      level: 'read',
       name: 'prod-1',
       permanent: false,
     })
     expect(manager.sshGrantsFor(ref, main.sessionId).servers).toEqual([
       { serverId: 'srv-1', level: 'exec' },
     ])
-    expect(manager.sshGrantsFor(ref, 'another-session').servers).toEqual([
-      { serverId: 'srv-1', level: 'read' },
-    ])
-    expect((await manager.get(bot.id)).grants).toEqual([
-      { kind: 'ssh', serverId: 'srv-1', name: 'prod-1', level: 'read' },
-    ])
+    expect(manager.sshGrantsFor(ref, 'another-session').servers).toEqual([])
+    expect((await manager.get(bot.id)).grants.filter((g) => g.kind === 'ssh')).toEqual([])
 
     await manager.grantSsh(ref, main.sessionId, {
       serverId: 'srv-2',
@@ -545,12 +545,11 @@ describe('BotManager chats', () => {
       kind: 'ssh',
       serverId: 'srv-2',
       name: 'staging',
-      level: 'read',
+      level: 'exec',
     })
     manager.clearTemporaryGrantsForSession(main.sessionId)
     expect(manager.sshGrantsFor(ref, main.sessionId).servers).toEqual([
-      { serverId: 'srv-1', level: 'read' },
-      { serverId: 'srv-2', level: 'read' },
+      { serverId: 'srv-2', level: 'exec' },
     ])
   })
 
@@ -560,7 +559,7 @@ describe('BotManager chats', () => {
       name: 'Dev',
       handle: 'dev',
       agentId: 'claude-code',
-      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'read' }],
     })
     const main = await manager.sendMain({ botId: bot.id, text: 'Hello' })
     const { chatId } = await manager.newChat(bot.id)
@@ -624,7 +623,7 @@ describe('BotManager chats', () => {
       name: 'Dev',
       handle: 'dev',
       agentId: 'claude-code',
-      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'read' }],
     })
     const main = await manager.sendMain({ botId: bot.id, text: 'Hello' })
     const { chatId } = await manager.newChat(bot.id)
@@ -2126,7 +2125,7 @@ describe('BotManager chats', () => {
       name: 'SyncBot',
       handle: 'sync-bot',
       agentId: 'claude-code',
-      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'read' }],
     })
     const first = await manager.sendMain({ botId: bot.id, text: 'Default thread' })
     const { chatId: secondId } = await manager.newChat(bot.id)
@@ -2378,5 +2377,162 @@ describe('BotManager chats', () => {
 
     // Unknown Bot IDs fail with not_found.
     await expect(manager.listCommands('bot-missing')).rejects.toMatchObject({ code: 'not_found' })
+  })
+
+  it('pre-warms blank main and sibling chats, forwards portId/preparedId on send, and drops prepared sessions on pause/update/reset/delete (#7744)', async () => {
+    const h = makeHarness(tmpDir)
+    let prepSeq = 0
+    const prepareMainSession = vi.fn(async (params) => ({
+      id: `prep-${++prepSeq}`,
+      agentId: params.bot.agentId,
+      projectPath: params.workspaceDir,
+      title: null,
+      status: 'ready' as const,
+      origin: 'bot_main' as const,
+      createdAt: 1,
+      updatedAt: 1,
+      lastViewedAt: 1,
+      parentId: null,
+      bot: {
+        botId: params.bot.id,
+        role: 'main' as const,
+        homeHostId: null,
+        botName: params.bot.name,
+        botHandle: params.bot.handle,
+      },
+      permissionCount: 0,
+      unread: false,
+      prepared: {
+        config: [],
+        commands: [{ name: 'bot-skill', description: 'Bot skill', kind: 'skill' as const }],
+        notices: [],
+        openedAt: 1,
+      },
+    }))
+    const discardPreparedBotSession = vi.fn(async () => {})
+    const dropPreparedForBot = vi.fn(async () => {})
+    h.bridge.prepareMainSession =
+      prepareMainSession as unknown as BotSessionBridge['prepareMainSession']
+    h.bridge.discardPreparedBotSession = discardPreparedBotSession
+    h.bridge.dropPreparedForBot = dropPreparedForBot
+
+    const manager = h.makeManager()
+    const bot = await manager.create({
+      name: 'WarmBot',
+      handle: 'warm-bot',
+      agentId: 'antigravity',
+      model: 'gemini-4-carbon',
+      effort: 'high',
+      grants: [],
+    })
+
+    // 1. Blank main chat pre-warms and returns preparedId + commands.
+    const mainPrep = await manager.prepareChat({ botId: bot.id }, 'port-1')
+    expect(mainPrep).toEqual({
+      preparedId: 'prep-1',
+      commands: [{ name: 'bot-skill', description: 'Bot skill', kind: 'skill' }],
+    })
+    expect(prepareMainSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bot: expect.objectContaining({
+          id: bot.id,
+          agentId: 'antigravity',
+          model: 'gemini-4-carbon',
+          effort: 'high',
+        }),
+        workspaceDir: path.join(tmpDir, 'bots', bot.id, 'workspace'),
+        autoTitle: true,
+      }),
+      'port-1',
+    )
+
+    // 2. Sending on main chat forwards portId and preparedId to createMainSession.
+    await manager.sendMain(
+      { botId: bot.id, text: 'Hello main', preparedId: 'prep-1' },
+      { portId: 'port-1' },
+    )
+    expect(h.bridge.createMainSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        portId: 'port-1',
+        preparedId: 'prep-1',
+      }),
+    )
+
+    // 3. Once main chat has a sessionId, prepareChat without chatId skips warm-up cleanly.
+    const skippedMain = await manager.prepareChat({ botId: bot.id }, 'port-1')
+    expect(skippedMain).toEqual({ preparedId: null })
+    expect(prepareMainSession).toHaveBeenCalledTimes(1)
+
+    // 4. `+ New chat` blank sibling chat warms up and forwards portId/preparedId on sendChat.
+    const { chatId: siblingChatId } = await manager.newChat(bot.id)
+    const siblingPrep = await manager.prepareChat(
+      {
+        botId: bot.id,
+        chatId: siblingChatId,
+        start: { agentId: 'claude-code', model: 'claude-opus-4-6', effort: 'high', mode: 'auto' },
+      },
+      'port-1',
+    )
+    expect(siblingPrep.preparedId).toBe('prep-2')
+    expect(prepareMainSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        bot: expect.objectContaining({
+          id: bot.id,
+          agentId: 'claude-code',
+          model: 'claude-opus-4-6',
+          effort: 'high',
+        }),
+        mode: 'auto',
+      }),
+      'port-1',
+    )
+    await manager.sendChat(
+      {
+        botId: bot.id,
+        chatId: siblingChatId,
+        text: 'Hello sibling',
+        start: { agentId: 'claude-code', model: 'claude-opus-4-6', effort: 'high', mode: 'auto' },
+        preparedId: 'prep-2',
+      },
+      { portId: 'port-1' },
+    )
+    expect(h.bridge.createMainSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        portId: 'port-1',
+        preparedId: 'prep-2',
+        mode: 'auto',
+      }),
+    )
+
+    // 5. Explicit discardPrepared forwards botId, portId, and optional preparedId.
+    await manager.discardPrepared({ botId: bot.id, preparedId: 'prep-2' }, 'port-1')
+    expect(discardPreparedBotSession).toHaveBeenCalledWith(bot.id, 'port-1', 'prep-2')
+
+    // 6. Paused Bot drops prepared sessions and skips prepareChat.
+    dropPreparedForBot.mockClear()
+    await manager.setPaused(bot.id, true)
+    expect(dropPreparedForBot).toHaveBeenCalledWith(bot.id)
+    const { chatId: pausedChatId } = await manager.newChat(bot.id)
+    expect(await manager.prepareChat({ botId: bot.id, chatId: pausedChatId }, 'port-1')).toEqual({
+      preparedId: null,
+    })
+
+    // 7. Role/identity/level/reset/delete mutations drop prepared sessions cleanly.
+    await manager.setPaused(bot.id, false)
+    dropPreparedForBot.mockClear()
+    await manager.update(bot.id, { roleMarkdown: '# Updated role' })
+    expect(dropPreparedForBot).toHaveBeenCalledWith(bot.id)
+
+    dropPreparedForBot.mockClear()
+    await manager.setChatLevel(bot.id, pausedChatId, 'read')
+    expect(dropPreparedForBot).toHaveBeenCalledWith(bot.id)
+
+    dropPreparedForBot.mockClear()
+    await manager.resetMain(bot.id)
+    expect(dropPreparedForBot).toHaveBeenCalledWith(bot.id)
+
+    dropPreparedForBot.mockClear()
+    await manager.delete(bot.id, false)
+    expect(dropPreparedForBot).toHaveBeenCalledWith(bot.id)
   })
 })

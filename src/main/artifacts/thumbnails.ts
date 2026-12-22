@@ -16,11 +16,13 @@ import {
 import { canvasPagePath, versionUrlPath, type CanvasPage } from '@shared/artifact-page'
 import { artifactPathProblem, isHtmlPath } from '@shared/artifact-files'
 import type { ArtifactContentResult } from '@shared/host-control'
+import { PortRequestError } from '@shared/port-rpc'
 import { t } from '../i18n'
 import { createLogger } from '../log'
 import { encodeNativeImageToPng } from '../browser/png-encoder'
 import { limitBroadcasts } from '../events'
 import { restrictPermissions } from '../permissions'
+import { assertPdfPrintable } from './files'
 import { filterArtifactRequests, frameArtifact, mayNavigate } from './guards'
 import { artifactHost } from './origins'
 import { WINDOW_PROXY } from './policy'
@@ -565,30 +567,45 @@ export class Thumbnails {
   }
 
   /**
-   * A typed version printed by its viewer, one sheet a page, as a PDF, in a window of the
-   * thumbnails' session; one at a time, with the page images.
+   * Prints a version as a PDF in a window of the thumbnails' session; one at a time, with the
+   * page images. Typed versions wait for their viewer's print layout, while untyped HTML pages
+   * print their entry URL directly.
    */
   print(id: string, version: number): Promise<Buffer> {
-    return this.inPrintView(id, version, printViewer)
+    return this.inPrintView(id, version, (session, page, found) =>
+      printViewer(session, page, { waitForViewer: Boolean(found.type) }),
+    )
   }
 
   /** A workbook version's formula results, as its viewer works them out laid out for print. */
   sheetResults(id: string, version: number): Promise<unknown> {
-    return this.inPrintView(id, version, viewerResults)
+    return this.inPrintView(id, version, (session, page) => viewerResults(session, page))
   }
 
   private inPrintView<T>(
     id: string,
     version: number,
-    read: (session: Session, page: string) => Promise<T>,
+    read: (
+      session: Session,
+      page: string,
+      found: Extract<ArtifactContentResult, { kind: 'found' }>,
+    ) => Promise<T>,
   ): Promise<T> {
     const run = this.exports.then(async () => {
-      if (!this.session) throw new Error(t('artifacts.printNotReady'))
-      const found = await this.deps.content(id, version)
-      if (found.kind !== 'found') throw new Error(t('artifacts.notFound'))
+      if (!this.session) {
+        throw new PortRequestError({
+          code: 'unavailable',
+          message: t('artifacts.printNotReady'),
+          log: 'Artifact print session is not initialized',
+        })
+      }
+      const found = assertPdfPrintable(await this.deps.content(id, version), (file) =>
+        isStored(this.deps.source, id, file),
+      )
       return read(
         this.session,
         `${this.deps.serve(id).replace(/\/$/, '')}${versionUrlPath(version)}`,
+        found,
       )
     })
     this.exports = run.catch(() => {})

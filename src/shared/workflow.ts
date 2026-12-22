@@ -2,7 +2,9 @@
 // requirement through it, each agent step in a session of its own. Shared by the agent host and
 // its clients.
 
+import type { ContinuePausedInfo } from './agent-host'
 import { HARNESS_IDS, harnessOf, isAgentId } from './agents'
+import { pickLocalized } from './listing-locale'
 import type { CatalogServer, SkillSource } from './marketplace'
 import {
   isWorkflowPermissionMode,
@@ -130,6 +132,16 @@ export const STEP_OUTPUTS = ['note', 'document'] as const
 /** Expected output artifact type for a workflow step (`format: 2`). */
 export type StepOutput = (typeof STEP_OUTPUTS)[number]
 
+/**
+ * Optional step-level permission ceiling declared in workflow YAML (`options.permission`).
+ * Intentionally excludes `'full-access'`: workflow files may narrow a step below the task
+ * permission policy, never widen or escalate privileges.
+ */
+export const STEP_PERMISSION_CAPS = ['read-only', 'ask', 'accept-edits', 'auto'] as const
+export type StepPermissionCap = (typeof STEP_PERMISSION_CAPS)[number]
+export const MAX_STEP_ALLOWED_PATHS = 20
+export const STEP_ALLOWED_PATH_CHARS = 260
+
 /** Optional input widget configuration for a `mode: 'input'` step. */
 export interface StepInputConfig {
   placeholder?: string
@@ -211,6 +223,10 @@ export interface WorkflowStep {
   host?: string
   /** Optional project path or name on the target host (used only with `host`). */
   project?: string
+  /** Optional step-level permission ceiling (`options.permission` in v2); narrows only, never widens. */
+  permission?: StepPermissionCap
+  /** Optional relative file/folder allowlist (`options.allowed_paths` in v2) constraining edits. */
+  allowedPaths?: string[]
 }
 
 /** A workflow's text, step names, prefixes and outcome names in another language. */
@@ -232,6 +248,10 @@ export interface Workflow {
   shortName?: string
   description: string
   when?: string
+  /** The Marketplace category it is listed under, such as `dev`. */
+  category?: string
+  /** Words it is found by in the Marketplace. */
+  tags?: string[]
   locales: Record<string, WorkflowLocale>
   sendBackLimit: number
   /** Optional global circuit breaker: max total step rounds across a task; omitted = unlimited. */
@@ -317,6 +337,30 @@ export interface WorkflowEntry {
   pins: Record<string, StepPick>
   /** 是否启用（缺省为 true）；关闭后新建会话与 Agent 建议列表自动隐藏该工作流。 */
   enabled?: boolean
+  /**
+   * A newer version that arrived while this one is approved: kept beside it until the user
+   * approves it, while tasks keep using the approved file. Absent from an older host.
+   */
+  pending?: PendingWorkflowVersion | null
+}
+
+/** A new version of an approved workflow, waiting for the user's approval. */
+export interface PendingWorkflowVersion {
+  /** SHA-256 of the waiting file, hex; what approving it names. */
+  hash: string
+  /** The listing's version for one from the Kettu Marketplace; null for other sources. */
+  version: string | null
+  /** When it arrived. */
+  at: number
+}
+
+/** The waiting version as read, for the approval view to draw beside the approved one. */
+export interface PendingWorkflowRead extends PendingWorkflowVersion {
+  text: string
+  /** Null when it no longer reads. */
+  workflow: Workflow | null
+  /** What keeps it from being approved, empty when nothing does. Absent from an older host. */
+  problems?: WorkflowProblem[]
 }
 
 /**
@@ -484,12 +528,13 @@ export type RoundState =
 
 export type StuckReason =
   | 'send_back_limit' // an arrow back was taken as often as it may be
-  | 'no_report' // the session stopped without reporting, once after a reminder
-  | 'no_pick' // the session stopped without picking, once after a reminder
+  | 'no_report' // the session stopped without reporting: after a reminder, cancelled, or on an error
+  | 'no_pick' // the session stopped without picking, in the same ways
   | 'picks_refused' // three picks in a row did not hold
   | 'session_gone' // its session was deleted
   | 'start_failed' // its session could not start
   | 'merge_failed' // merging a branch at the end conflicted or failed
+  | 'paths_outside' // it changed files outside its `allowed_paths`, which the detail lists
 
 /** What a round was sent back with, shown on top of its session and given to its agent. */
 export interface SentBack {
@@ -586,7 +631,16 @@ export interface PoolCandidateDiagnostic {
 
 /** Why a step that should start cannot. */
 export type BlockedReason =
-  | { kind: 'limit'; agentId: AgentId; resetsAt: number | null } // starts at the reset
+  | {
+      kind: 'limit'
+      agentId: AgentId
+      /** Auto-continue timestamp when scheduled, or null when the step will not continue on its own. */
+      resetsAt: number | null
+      /** Structured reason when Kettu paused auto-continue (such as guaranteed cold prompt cache). */
+      continuePaused?: ContinuePausedInfo
+      /** Holding plan-limit reset timestamp when `resetsAt` is null due to `continuePaused`. */
+      limitResetsAt?: number | null
+    } // starts at the reset
   | {
       kind: 'unusable'
       agentId: AgentId
@@ -990,6 +1044,7 @@ export type ReportCheck =
   | 'deliverables'
   | 'committed'
   | 'merged'
+  | 'allowed_paths'
   | 'picks'
 
 export type PickCheck =
@@ -1002,13 +1057,31 @@ export interface CheckLine<C extends string> {
   detail: string | null
 }
 
+/** Waiting branch details when one or more next steps did not start yet. */
+export interface CheckNextWait {
+  steps: string[]
+  /** Why the step(s) did not start yet when blocked or paused (omitted for plain branch joins). */
+  reason?: string
+  /** Whether user intervention is required before the waiting step(s) can start. */
+  needsUser?: boolean
+}
+
 /** What happens after an accepted report or pick, for the card's last line. */
 export type CheckNext =
   | { kind: 'review' } // the person reviews what it handed in
   | { kind: 'pick'; steps: string[] } // it picks who does these
   | { kind: 'start'; steps: string[] }
-  | { kind: 'wait'; steps: string[] } // these wait for other branches
+  | ({ kind: 'wait' } & CheckNextWait) // these wait for other branches, a circuit breaker, or a blocker
   | { kind: 'person'; steps: string[] }
+  | {
+      kind: 'mixed'
+      /** Parallel targets that started (queued for execution), when any. */
+      started?: string[]
+      /** Parallel targets waiting for a join, circuit breaker, or blocker, when any. */
+      waiting?: CheckNextWait
+      /** Parallel targets waiting for user input (`by: you`), when any. */
+      person?: string[]
+    } // parallel split where targets ended in different states
   | { kind: 'end'; end: TaskEnd }
   | { kind: 'retry' } // refused: fix and report or pick again
   | { kind: 'stop' } // refused permanently (step closed or task ended): do not retry report_step
@@ -1048,6 +1121,19 @@ function ownEntry<T>(map: Record<string, T> | undefined, key: string | undefined
   return map !== undefined && key !== undefined && Object.hasOwn(map, key) ? map[key] : undefined
 }
 
+/**
+ * The workflow's locale for `locale` in the listing fallback order: that language, then another
+ * region of it, then English; none when it has no such locale, so each field falls back to the
+ * file's own.
+ */
+function localeEntry(
+  locales: Record<string, WorkflowLocale> | undefined,
+  locale: string | undefined,
+): WorkflowLocale | undefined {
+  if (!locales || !locale) return undefined
+  return pickLocalized(locales, locale)?.value
+}
+
 /** Canonical execution mode of a step, safely derived for both v2 and pre-v2 stored steps. */
 export function stepModeOf(
   step: Pick<WorkflowStep, 'by' | 'youReview' | 'interactive' | 'mode'>,
@@ -1070,7 +1156,7 @@ export function workflowText(
   workflow: Pick<Workflow, 'name' | 'shortName' | 'description' | 'when' | 'locales'>,
   locale: string,
 ): { name: string; shortName: string; description: string; when?: string } {
-  const own = ownEntry(workflow.locales, locale)
+  const own = localeEntry(workflow.locales, locale)
   const when = own?.when ?? workflow.when
   const name = own?.name ?? workflow.name
   const shortName = own?.shortName ?? workflow.shortName ?? name
@@ -1087,7 +1173,7 @@ export function workflowShortName(
   workflow: Pick<Workflow, 'name' | 'shortName' | 'locales'>,
   locale?: string,
 ): string {
-  const own = ownEntry(workflow.locales, locale)
+  const own = localeEntry(workflow.locales, locale)
   return (own?.shortName ?? workflow.shortName ?? own?.name ?? workflow.name).trim()
 }
 
@@ -1096,7 +1182,7 @@ export function stepName(
   stepId: string,
   locale?: string,
 ): string {
-  const own = ownEntry(ownEntry(workflow.locales, locale)?.steps, stepId)
+  const own = ownEntry(localeEntry(workflow.locales, locale)?.steps, stepId)
   return own ?? workflow.steps.find((step) => step.id === stepId)?.name ?? stepId
 }
 
@@ -1111,7 +1197,7 @@ export function stepPrefixOf(
 ): string {
   const idx = workflow.steps.findIndex((step) => step.id === stepId)
   const step = idx >= 0 ? workflow.steps[idx] : undefined
-  const localizedPrefix = ownEntry(ownEntry(workflow.locales, locale)?.prefixes, stepId)?.trim()
+  const localizedPrefix = ownEntry(localeEntry(workflow.locales, locale)?.prefixes, stepId)?.trim()
   if (localizedPrefix) return localizedPrefix
   if (step?.prefix?.trim()) return step.prefix.trim()
   const label = stepName(workflow, stepId, locale)
@@ -1162,7 +1248,7 @@ export function outcomeName(
   outcome: string,
   locale?: string,
 ): string {
-  const step = ownEntry(ownEntry(workflow.locales, locale)?.outcomes, stepId)
+  const step = ownEntry(localeEntry(workflow.locales, locale)?.outcomes, stepId)
   return ownEntry(step, outcome) ?? outcome
 }
 
@@ -1283,6 +1369,106 @@ export function isStepMode(value: unknown): value is StepMode {
 
 export function isStepOutput(value: unknown): value is StepOutput {
   return typeof value === 'string' && (STEP_OUTPUTS as readonly string[]).includes(value)
+}
+
+export function isStepPermissionCap(value: unknown): value is StepPermissionCap {
+  return typeof value === 'string' && (STEP_PERMISSION_CAPS as readonly string[]).includes(value)
+}
+
+/** Maps a step-level permission cap to the corresponding cross-harness workflow permission tier. */
+export function stepPermissionCapMode(cap: StepPermissionCap): WorkflowPermissionMode {
+  return cap === 'read-only' ? 'ask' : cap
+}
+
+/**
+ * Validates and normalizes one relative file/folder entry for a workflow step's `allowed_paths`.
+ * Rejects non-strings, empty or overly long entries, NUL/line breaks, absolute roots, and `..`.
+ */
+export function normalizeStepAllowedPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const raw = value.trim()
+  if (
+    !raw ||
+    raw.length > STEP_ALLOWED_PATH_CHARS ||
+    raw.includes('\0') ||
+    /[\r\n\u2028\u2029]/u.test(raw) ||
+    raw.startsWith('/') ||
+    raw.startsWith('\\') ||
+    raw.startsWith('~') ||
+    /^[A-Za-z]:/.test(raw)
+  ) {
+    return null
+  }
+  const normalized = raw.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  const segments = normalized.split('/').filter((segment) => segment.length > 0 && segment !== '.')
+  if (segments.length === 0 || segments.some((segment) => segment === '..')) {
+    return null
+  }
+  return normalized.endsWith('/') ? `${segments.join('/')}/` : segments.join('/')
+}
+
+/**
+ * Whether a normalized `allowed_paths` entry uses pattern syntax that is not supported, a leading
+ * `!` or a `{a,b}` list, which would otherwise be read as a plain name that matches nothing.
+ */
+export function hasUnsupportedPathPattern(entry: string): boolean {
+  return entry.startsWith('!') || /\{[^{}/]*,[^{}/]*\}/.test(entry)
+}
+
+/** Greedy wildcard match in at most `pattern.length * value.length` steps. */
+function wildcardMatch(
+  pattern: readonly string[],
+  value: readonly string[],
+  star: string,
+  same: (pattern: string, value: string) => boolean,
+): boolean {
+  let p = 0
+  let v = 0
+  let starAt = -1
+  let resume = 0
+  while (v < value.length) {
+    if (p < pattern.length && pattern[p] === star) {
+      starAt = p++
+      resume = v
+    } else if (p < pattern.length && same(pattern[p]!, value[v]!)) {
+      p++
+      v++
+    } else if (starAt >= 0) {
+      p = starAt + 1
+      v = ++resume
+    } else return false
+  }
+  while (pattern[p] === star) p++
+  return p === pattern.length
+}
+
+/**
+ * Whether a file, relative to the project with `/` separators, is covered by an `allowed_paths`
+ * entry. A plain entry covers that file or everything in that folder. In a pattern, `*` and `?`
+ * match within one name and `**` matches any number of folders; every other character is literal.
+ */
+export function matchesStepAllowedPath(entry: string, file: string): boolean {
+  const segments = entry.split('/').filter(Boolean)
+  const last = segments.at(-1)
+  if (last === undefined) return false
+  if (entry.endsWith('/') || !/[*?]/.test(last)) segments.push('**')
+  return wildcardMatch(segments, file.split('/'), '**', (pattern, name) =>
+    wildcardMatch([...pattern], [...name], '*', (a, b) => a === '?' || a === b),
+  )
+}
+
+/**
+ * Normalizes and deduplicates a persisted `allowed_paths` list, dropping invalid entries.
+ * Returns undefined when no valid relative paths remain.
+ */
+export function parseStepAllowedPaths(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: string[] = []
+  for (const item of value.slice(0, MAX_STEP_ALLOWED_PATHS)) {
+    const clean = normalizeStepAllowedPath(item)
+    if (clean && !out.includes(clean)) out.push(clean)
+  }
+  return out.length > 0 ? out : undefined
 }
 
 const STEP_INPUT_ATTACHMENT_ID = /^[A-Za-z0-9_-]{1,128}$/

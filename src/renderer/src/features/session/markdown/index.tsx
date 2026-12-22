@@ -14,8 +14,10 @@ export interface MarkdownProps {
   className?: string
   components?: import('streamdown').Components
   remarkPlugins?: import('streamdown').StreamdownProps['remarkPlugins']
-  /** 是否将单个换行符渲染为硬换行；默认 true（适配会话与终端输出），文档预览传 false。 */
+  /** Whether single newlines render as hard breaks; defaults to true for session prose. */
   hardBreaks?: boolean
+  /** Mounts long settled multi-chunk content progressively across frames (`'paused'` holds while hidden). */
+  progressive?: boolean | 'paused'
 }
 
 /** Streamdown, loaded the first time a session shows prose; until then the plain text. */
@@ -45,8 +47,11 @@ export function Markdown(props: MarkdownProps) {
 
 export interface DiffProps {
   path: string
+  oldPath?: string | null
   oldText: string | null
   newText: string
+  /** Precomputed git unified patch to render directly with faithful line numbers. */
+  patch?: string
   /** 单 Hunk 内联时的 1-based 修改前起始行号（与 `newStart` 成对出现，与 `hunks` 互斥）。 */
   oldStart?: number
   /** 单 Hunk 内联时的 1-based 修改后起始行号（与 `oldStart` 成对出现，与 `hunks` 互斥）。 */

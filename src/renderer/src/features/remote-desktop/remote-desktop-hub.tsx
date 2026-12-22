@@ -6,7 +6,6 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Add01Icon,
   ArrowReloadHorizontalIcon,
   ComputerIcon,
   Cursor02Icon,
@@ -25,7 +24,6 @@ import { Switch } from '@renderer/components/ui/switch'
 import { toast } from '@renderer/components/ui/toast'
 import { nativePluginItemKey } from '@renderer/features/marketplace/native-plugin-hooks'
 import { TurnDots } from '@renderer/features/session/turn-dots'
-import { AddHostDialog } from '@renderer/features/settings/host-add'
 import {
   connectionText,
   mainRelayOrigin,
@@ -35,6 +33,7 @@ import {
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { useCornered } from '@renderer/features/shell/corner'
 import { errorMessage } from '@renderer/lib/host'
+import { pageGlide } from '@renderer/lib/page-glide'
 import { isMac, isWeb, isWindows } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
@@ -58,6 +57,8 @@ import {
   useRemoteDesktopHostStatus,
 } from './remote-desktop-client'
 import './remote-desktop-hub.css'
+
+const glideRows = pageGlide('.k-rd-hub__row--clickable')
 
 function formatRemaining(expiresAt: number | null, now: number): string {
   if (!expiresAt) return '00:00'
@@ -99,7 +100,6 @@ export function RemoteDesktopHub() {
   )
 
   const [refreshing, setRefreshing] = useState(false)
-  const [addingHost, setAddingHost] = useState(false)
   const [disconnectingLocal, setDisconnectingLocal] = useState(false)
   const spinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -225,7 +225,7 @@ export function RemoteDesktopHub() {
           : { label: t('hub.local.ready'), tone: 'success' as const }
 
   return (
-    <div className="k-rd-hub">
+    <div data-kettu-region="remote-desktop" className="k-rd-hub">
       <div className="k-rd-hub__scroll" data-cornered={cornered || undefined}>
         <div className="k-rd-hub__col">
           <header className="k-rd-hub__header">
@@ -246,16 +246,6 @@ export function RemoteDesktopHub() {
               >
                 {t('hub.refresh')}
               </Button>
-              {!isWeb && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  icon={<Icon icon={Add01Icon} size={14} />}
-                  onClick={() => setAddingHost(true)}
-                >
-                  {t('hub.addComputer')}
-                </Button>
-              )}
             </div>
           </header>
 
@@ -294,7 +284,7 @@ export function RemoteDesktopHub() {
               )}
             </div>
 
-            <div className="k-rd-hub__card">
+            <div ref={glideRows} className="k-rd-hub__card">
               {isWeb ? (
                 webHost ? (
                   <WebHostRow
@@ -319,14 +309,6 @@ export function RemoteDesktopHub() {
                   </span>
                   <h3>{t('hub.hosts.emptyTitle')}</h3>
                   <p>{t('hub.hosts.emptyDesc')}</p>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    icon={<Icon icon={Add01Icon} size={14} />}
-                    onClick={() => setAddingHost(true)}
-                  >
-                    {t('hub.addComputer')}
-                  </Button>
                 </div>
               ) : (
                 desktopHosts.map((host) => (
@@ -350,7 +332,7 @@ export function RemoteDesktopHub() {
                 <h2 className="k-rd-hub__sec-title">{t('hub.local.title')}</h2>
               </div>
 
-              <div className="k-rd-hub__card">
+              <div ref={glideRows} className="k-rd-hub__card">
                 <div
                   role="button"
                   tabIndex={0}
@@ -485,8 +467,6 @@ export function RemoteDesktopHub() {
           )}
         </div>
       </div>
-
-      {!isWeb && <AddHostDialog open={addingHost} onOpenChange={setAddingHost} />}
     </div>
   )
 }

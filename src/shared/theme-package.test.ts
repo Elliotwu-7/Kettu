@@ -7,12 +7,16 @@ import {
 } from './theme-package'
 import type { ThemeTokenSpec } from './theme-tokens'
 import {
+  parseStandaloneThemeFile,
   parseThemeFile,
   THEME_ASSET_MAX_BYTES,
   THEME_FORMAT,
   THEME_PACKAGE_MAX_BYTES,
   THEME_PACKAGE_MAX_FILES,
+  themeHasAssetRefs,
+  themeNeedsPackageExport,
   themePinnedMode,
+  themePreviewAsset,
   themeVariant,
 } from './themes'
 
@@ -371,6 +375,128 @@ describe('whole-package validation security boundaries', () => {
     expect(err?.file).toBe('assets/icon.svg')
   })
 
+  it('allows static SVG text, tspan, and local-fragment textPath elements in theme packages', () => {
+    const textSvg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 240 80">
+  <defs>
+    <path id="arc" d="M 10 60 Q 120 10 230 60"/>
+    <linearGradient id="ink" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#e5e7eb"/>
+      <stop offset="100%" stop-color="#9ca3af"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="80" rx="8" fill="#18181b"/>
+  <text id="heading" x="16" y="28" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="url(#ink)" text-anchor="start">
+    Usage &amp; Limits <tspan fill="#a1a1aa" font-weight="400">(&gt; 80%)</tspan>
+  </text>
+  <text font-size="11" fill="#d4d4d8">
+    <textPath href="#arc" startOffset="10%">Curved label</textPath>
+  </text>
+  <text font-size="11" fill="#d4d4d8">
+    <textPath xlink:href="#arc">Legacy xlink label</textPath>
+  </text>
+</svg>`
+
+    const inspected = inspectSvgAsset('assets/usage-panel-dark.svg', Buffer.from(textSvg, 'utf8'))
+    expect(inspected.ok).toBe(true)
+    if (!inspected.ok) return
+    expect([...inspected.info.filterIds]).toEqual([])
+    expect([...inspected.info.referencedAssets]).toEqual([])
+    expect(validateSvgAsset('assets/usage-panel-dark.svg', Buffer.from(textSvg, 'utf8'))).toBeNull()
+
+    const manifest = {
+      kettuTheme: 2,
+      name: 'Text SVG Pack',
+      dark: {
+        backgrounds: { thread: { src: 'assets/usage-panel-dark.svg', fit: 'contain' } },
+        colors: { 'bg-app': '#18181b', 'text-primary': '#f4f4f5' },
+      },
+    }
+    const pkgRes = validateThemePackage([
+      file('theme.json', manifest),
+      file('assets/usage-panel-dark.svg', textSvg),
+    ])
+    expect(pkgRes.ok).toBe(true)
+  })
+
+  it.each([
+    [
+      'textPath with https href',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><textPath href="https://evil.test/path.svg#arc">hi</textPath></text></svg>',
+    ],
+    [
+      'textPath with external xlink:href',
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><text><textPath xlink:href="https://evil.test/path.svg#arc">hi</textPath></text></svg>',
+    ],
+    [
+      'textPath with javascript href',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><textPath href="javascript:alert(1)">hi</textPath></text></svg>',
+    ],
+    [
+      'textPath with javascript xlink:href',
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><text><textPath xlink:href="javascript:alert(1)">hi</textPath></text></svg>',
+    ],
+    [
+      'textPath with entity-encoded javascript href',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><textPath href="&#x6a;avascript:alert(1)">hi</textPath></text></svg>',
+    ],
+    [
+      'textPath with data uri href',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><textPath href="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">hi</textPath></text></svg>',
+    ],
+    [
+      'textPath pointing to another package file',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><textPath href="other.svg#arc">hi</textPath></text></svg>',
+    ],
+    [
+      'textPath with valid href and external xlink:href',
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><text><textPath href="#arc" xlink:href="https://evil.test/p.svg#arc">hi</textPath></text></svg>',
+    ],
+    [
+      'text with href attribute',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text href="#arc">hi</text></svg>',
+    ],
+    [
+      'tspan with href attribute',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><tspan href="#arc">hi</tspan></text></svg>',
+    ],
+    [
+      'text with onload event handler',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text onload="alert(1)">hi</text></svg>',
+    ],
+    [
+      'tspan with onclick event handler',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><tspan onclick="alert(1)">hi</tspan></text></svg>',
+    ],
+    [
+      'textPath with onclick event handler',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><textPath href="#arc" onclick="alert(1)">hi</textPath></text></svg>',
+    ],
+    [
+      'text containing script element',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><script>alert(1)</script></text></svg>',
+    ],
+    [
+      'text containing foreignObject element',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><foreignObject><div>x</div></foreignObject></text></svg>',
+    ],
+    [
+      'text containing anchor element',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text><a href="https://evil.test">click</a></text></svg>',
+    ],
+    [
+      'text with unsafe style url()',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text style="fill: url(https://evil.test/x)">hi</text></svg>',
+    ],
+    [
+      'text with unknown XML entity',
+      '<svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>',
+    ],
+  ])('rejects unsafe SVG text construct: %s', (_, markup) => {
+    const err = validateSvgAsset('assets/usage-panel-dark.svg', Buffer.from(markup, 'utf8'))
+    expect(err).not.toBeNull()
+    expect(err?.code).toBe('unsafe-svg')
+  })
+
   it('enforces package total cap, file count cap, and per-type file size caps', () => {
     const manifest = { kettuTheme: 2, name: 'Caps', dark: { colors: {} } }
 
@@ -451,6 +577,77 @@ describe('whole-package validation security boundaries', () => {
       expect(wrongRes.error.code).toBe('invalid-font')
       expect(wrongRes.error.file).toBe('theme.json')
     }
+  })
+
+  it('checks light and dark preview images and names the file that fails', () => {
+    const manifest = {
+      kettuTheme: 2,
+      name: 'Two Previews',
+      previews: { light: 'assets/light.png', dark: 'assets/dark.webp' },
+      light: { colors: {} },
+      dark: { colors: {} },
+    }
+    const ok = validateThemePackage([
+      file('theme.json', manifest),
+      file('assets/light.png', PNG_BYTES),
+      file('assets/dark.webp', WEBP_BYTES),
+    ])
+    expect(ok.ok).toBe(true)
+    if (ok.ok) {
+      expect(ok.pkg.theme.previews).toEqual({ light: 'assets/light.png', dark: 'assets/dark.webp' })
+      expect(themePreviewAsset(ok.pkg.theme, 'dark')).toBe('assets/dark.webp')
+      expect(themePreviewAsset(ok.pkg.theme, 'light')).toBe('assets/light.png')
+    }
+
+    const missing = validateThemePackage([
+      file('theme.json', manifest),
+      file('assets/light.png', PNG_BYTES),
+    ])
+    expect(missing.ok).toBe(false)
+    if (!missing.ok) {
+      expect(missing.error).toMatchObject({ code: 'missing-asset', asset: 'assets/dark.webp' })
+    }
+
+    const big = new Uint8Array(THEME_ASSET_MAX_BYTES.image + 1)
+    big.set(PNG_BYTES, 0)
+    const tooBig = validateThemePackage([
+      file('theme.json', manifest),
+      file('assets/light.png', big),
+      file('assets/dark.webp', WEBP_BYTES),
+    ])
+    expect(tooBig.ok).toBe(false)
+    if (!tooBig.ok) expect(tooBig.error.file).toBe('assets/light.png')
+
+    const outside = parseThemeFile(
+      JSON.stringify({ ...manifest, previews: { light: '../light.png' } }),
+    )
+    expect(outside.ok).toBe(false)
+  })
+
+  it('reads the single preview as the image of a theme without per-mode previews', () => {
+    const darkOnly = parseThemeFile(
+      JSON.stringify({
+        kettuTheme: 2,
+        name: 'Dark Only',
+        previews: { dark: 'assets/dark.png' },
+        dark: { colors: {} },
+      }),
+    )
+    expect(darkOnly.ok).toBe(true)
+    if (darkOnly.ok) expect(themePreviewAsset(darkOnly.theme, 'light')).toBe('assets/dark.png')
+
+    const single = parseThemeFile(
+      JSON.stringify({
+        kettuTheme: 2,
+        name: 'Single',
+        preview: 'assets/preview.png',
+        light: { colors: {} },
+        dark: { colors: {} },
+      }),
+    )
+    expect(single.ok).toBe(true)
+    if (single.ok) expect(themePreviewAsset(single.theme, 'dark')).toBe('assets/preview.png')
+    expect(themePreviewAsset(null, 'light')).toBeNull()
   })
 
   it('checks theme.css against package assets and reports CSS file and line on failure', () => {
@@ -698,5 +895,161 @@ describe('whole-package validation security boundaries', () => {
       ok: false,
       error: { code: 'unsafe-svg', file: 'assets/lens.svg', line: 1 },
     })
+  })
+})
+
+describe('standalone single-file validation and package export routing (#8069)', () => {
+  it('accepts plain themes with built-in code schemes and bundled fonts', () => {
+    const manifest = JSON.stringify(
+      {
+        kettuTheme: THEME_FORMAT,
+        name: 'Plain Daylight',
+        author: 'Tester',
+        version: '1.0.0',
+        fonts: { ui: 'inter', prose: 'source-serif-4', code: 'jetbrains-mono' },
+        light: {
+          code: 'github-light',
+          colors: { 'bg-app': '#ffffff', 'text-primary': '#111111' },
+        },
+        dark: {
+          code: 'github-dark',
+          colors: { 'bg-app': '#111111', 'text-primary': '#f4f4f4' },
+        },
+      },
+      null,
+      2,
+    )
+    const parsed = parseStandaloneThemeFile(manifest, { file: 'plain.json' })
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    expect(parsed.assetRefs).toEqual([])
+    expect(themeHasAssetRefs(parsed.theme)).toBe(false)
+    expect(themeNeedsPackageExport({ theme: parsed.theme })).toBe(false)
+  })
+
+  it.each([
+    [
+      'variant code theme file',
+      {
+        kettuTheme: 2,
+        name: 'Paper Code',
+        light: { code: 'assets/code-paper-light.json', colors: { 'bg-app': '#faf4e8' } },
+      },
+      'assets/code-paper-light.json',
+    ],
+    [
+      'dot-slash variant code theme file',
+      {
+        kettuTheme: 2,
+        name: 'Paper Code Dot',
+        dark: { code: './assets/code-paper-dark.json', colors: { 'bg-app': '#1c1612' } },
+      },
+      'assets/code-paper-dark.json',
+    ],
+    [
+      'custom font face',
+      {
+        kettuTheme: 2,
+        name: 'Custom Font',
+        fonts: { ui: 'Pack Font', faces: [{ family: 'Pack Font', src: 'assets/font.woff2' }] },
+        dark: { colors: { 'bg-app': '#111111' } },
+      },
+      'assets/font.woff2',
+    ],
+    [
+      'background asset',
+      {
+        kettuTheme: 2,
+        name: 'Paper Grain',
+        light: {
+          backgrounds: { thread: { src: 'assets/paper-grain-light.svg', fit: 'tile' } },
+          colors: { 'bg-app': '#faf4e8' },
+        },
+      },
+      'assets/paper-grain-light.svg',
+    ],
+    [
+      'icon asset',
+      {
+        kettuTheme: 2,
+        name: 'Icon Pack',
+        icons: { app: 'assets/app-icon.png' },
+        dark: { colors: { 'bg-app': '#111111' } },
+      },
+      'assets/app-icon.png',
+    ],
+    [
+      'sound asset',
+      {
+        kettuTheme: 2,
+        name: 'Sound Pack',
+        sounds: { turnEnded: 'assets/beep.wav' },
+        dark: { colors: { 'bg-app': '#111111' } },
+      },
+      'assets/beep.wav',
+    ],
+    [
+      'preview asset',
+      {
+        kettuTheme: 2,
+        name: 'Preview Pack',
+        preview: 'assets/preview.png',
+        dark: { colors: { 'bg-app': '#111111' } },
+      },
+      'assets/preview.png',
+    ],
+    [
+      'option patch code asset',
+      {
+        kettuTheme: 2,
+        name: 'Option Code Pack',
+        options: [
+          {
+            id: 'syntax',
+            type: 'toggle',
+            label: 'Custom syntax',
+            default: false,
+            whenTrue: { light: { code: 'assets/alt-code.json' } },
+          },
+        ],
+        light: { code: 'github-light', colors: { 'bg-app': '#ffffff' } },
+      },
+      'assets/alt-code.json',
+    ],
+  ])('rejects standalone JSON with external %s as missing-asset', (_, raw, expectedAsset) => {
+    const text = `${JSON.stringify(raw, null, 2)}\n`
+    const fullParsed = parseThemeFile(text, { file: 'exported.json' })
+    expect(fullParsed.ok).toBe(true)
+    if (!fullParsed.ok) return
+
+    const standalone = parseStandaloneThemeFile(text, { file: 'exported.json' })
+    expect(standalone.ok).toBe(false)
+    if (standalone.ok) return
+    expect(standalone.error.code).toBe('missing-asset')
+    if (standalone.error.code === 'missing-asset') {
+      expect(standalone.error.asset).toBe(expectedAsset)
+      expect(standalone.error.file).toBe('exported.json')
+      expect(standalone.error.line).toBeGreaterThan(1)
+    }
+
+    expect(themeHasAssetRefs(fullParsed.theme)).toBe(true)
+    expect(themeNeedsPackageExport({ theme: fullParsed.theme })).toBe(true)
+  })
+
+  it('requires package export when an installed theme has theme.css or package assets', () => {
+    const parsed = parseStandaloneThemeFile(
+      JSON.stringify({
+        kettuTheme: 2,
+        name: 'CSS Only',
+        light: { code: 'github-light', colors: { 'bg-app': '#ffffff' } },
+      }),
+    )
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    expect(themeNeedsPackageExport({ theme: parsed.theme })).toBe(false)
+    expect(themeNeedsPackageExport({ theme: parsed.theme, hasCss: true })).toBe(true)
+    expect(
+      themeNeedsPackageExport({ theme: parsed.theme, assets: ['assets/paper-grain-light.svg'] }),
+    ).toBe(true)
   })
 })

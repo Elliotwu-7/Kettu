@@ -2,7 +2,13 @@ import { join } from 'node:path'
 import { BaseWindow, BrowserWindow, nativeTheme, screen, shell, type WebContents } from 'electron'
 import type { AppCommand } from '@shared/ipc'
 import type { Locale } from '@shared/locale'
-import { DEFAULT_SETTINGS, type SettingsFile, type ZoomLevel } from '@shared/settings'
+import { PAGE_RECOVERY_HASH } from '@shared/page-recovery'
+import {
+  DEFAULT_SETTINGS,
+  type SettingsFile,
+  type SidebarStyle,
+  type ZoomLevel,
+} from '@shared/settings'
 import { themeVariant, type Theme } from '@shared/themes'
 import { mayOpenWindow } from './artifacts/guards'
 import { applyWindowAppIcon, currentWindowIcon } from './app-icon'
@@ -29,6 +35,7 @@ import {
 } from './window-bounds'
 import {
   buildTitleBarOverlay,
+  syncTrafficLightPositions,
   trafficLightPosition,
   type TitleBarOverlayOptions,
 } from './window-controls'
@@ -61,14 +68,40 @@ const DEFAULT_SIZE = DEFAULT_WINDOW_SIZE
 const MIN_SIZE = MIN_WINDOW_SIZE
 
 let zoom: ZoomLevel = DEFAULT_SETTINGS.appearance.zoom
+let sidebarStyle: SidebarStyle = DEFAULT_SETTINGS.appearance.sidebarStyle
 let alwaysOnTop: boolean = DEFAULT_SETTINGS.appearance.alwaysOnTop
 
 // The menu bar panel's window: never the one to talk to, transparent over the system's material,
 // and sized for the menu bar rather than the app's zoom.
 const panels = new WeakSet<BrowserWindow>()
+const trayPanels = new WeakSet<BrowserWindow>()
+let creatingPanel = false
 
 export function markPanel(window: BrowserWindow): void {
+  trayPanels.add(window)
   panels.add(window)
+}
+
+/**
+ * Creates the menu bar panel's window. Tracked while under construction so `browser-window-created`
+ * skips it before `new BrowserWindow(...)` returns.
+ */
+export function createPanelWindow(
+  options: Electron.BrowserWindowConstructorOptions,
+): BrowserWindow {
+  creatingPanel = true
+  try {
+    const window = new BrowserWindow(options)
+    markPanel(window)
+    return window
+  } finally {
+    creatingPanel = false
+  }
+}
+
+/** Whether `window` is the menu bar panel's window, or one being created. */
+export function isPanelWindow(window: BrowserWindow): boolean {
+  return creatingPanel || trayPanels.has(window)
 }
 
 /** Whether `contents` is the menu bar panel's page. */
@@ -188,6 +221,21 @@ export function isDevToolsWindow(window: BaseWindow): boolean {
 export function isDevToolsContents(contents: WebContents): boolean {
   const window = BrowserWindow.fromWebContents(contents)
   return window !== null && devtoolsWindows.has(window)
+}
+
+/**
+ * Whether `window` is a secondary helper window (menu bar tray panel, computer-use overlay, hidden
+ * browser host, detached DevTools, or offscreen renderer) rather than an interactive main window.
+ */
+export function isAuxiliaryWindow(window: BrowserWindow): boolean {
+  return (
+    window.isDestroyed() ||
+    isPanelWindow(window) ||
+    isOverlayWindow(window) ||
+    isHiddenBrowserHostWindow(window) ||
+    isDevToolsWindow(window) ||
+    window.webContents?.isOffscreen?.() === true
+  )
 }
 
 /** Whether one of the app's own windows, not a panel or overlay, has the focus. */
@@ -336,9 +384,19 @@ export function applyZoom(factor: ZoomLevel): void {
   zoom = factor
   for (const window of appWindows()) {
     window.webContents.setZoomFactor(zoom)
-    if (process.platform === 'darwin') window.setWindowButtonPosition(trafficLightPosition(zoom))
-    else window.setTitleBarOverlay(titleBarOverlay(windowModeForUpdate(window)))
+    if (process.platform === 'darwin') {
+      window.setWindowButtonPosition(trafficLightPosition(zoom, sidebarStyle))
+    } else {
+      window.setTitleBarOverlay(titleBarOverlay(windowModeForUpdate(window)))
+    }
   }
+}
+
+/** Moves macOS traffic lights immediately when the sidebar style switches between Classic and Activity bar. */
+export function applySidebarStyle(style: SidebarStyle): void {
+  if (style === sidebarStyle) return
+  sidebarStyle = style
+  syncTrafficLightPositions(appWindows(), zoom, sidebarStyle)
 }
 
 /** 将指定主窗口的置顶状态同步到系统层级（开启时使用 floating 级，避免压盖托盘面板与系统弹窗）。 */
@@ -558,6 +616,7 @@ export class WindowStateStore {
 export interface WindowOptions {
   state: WindowStateStore
   systemLocale: Locale
+  consumeInitialPageRecovery?: () => boolean
   onThemeSafeShortcut?: () => void
   onWindowThemeIncident?: (kind: 'crash' | 'hang', window: BrowserWindow) => void
   onWindowThemeLoaded?: (window: BrowserWindow) => void
@@ -596,7 +655,7 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
     ...(icon ? { icon } : {}),
     titleBarStyle: 'hidden',
     ...(isMac
-      ? { trafficLightPosition: trafficLightPosition(zoom) }
+      ? { trafficLightPosition: trafficLightPosition(zoom, sidebarStyle) }
       : { titleBarOverlay: titleBarOverlay(initialMode) }),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -641,7 +700,12 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
       }
     }
     window.on('enter-full-screen', () => syncFullScreen(true))
-    window.on('leave-full-screen', () => syncFullScreen(false))
+    window.on('leave-full-screen', () => {
+      syncFullScreen(false)
+      if (!window.isDestroyed()) {
+        window.setWindowButtonPosition(trafficLightPosition(zoom, sidebarStyle))
+      }
+    })
     window.webContents.on('did-finish-load', () => syncFullScreen(window.isFullScreen()))
   }
   // 统一同步主窗口的隐藏/最小化/恢复态到渲染进程，确保 ⌘+M、⌘+H 与红叉关闭隐藏行为一致。
@@ -740,7 +804,8 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
 
   attachContextMenu(window.webContents)
 
-  void loadRenderer(window).catch((error: unknown) =>
+  const recoveryHash = options.consumeInitialPageRecovery?.() ? PAGE_RECOVERY_HASH : undefined
+  void loadRenderer(window, 'index', recoveryHash).catch((error: unknown) =>
     log.error('Could not load the renderer', error),
   )
   return window
@@ -933,8 +998,8 @@ export function reloadMainWindow(
   if (rendererPage(url) === 'index' && !crashed) {
     window.webContents.reload()
   } else {
-    void loadRenderer(window).catch((error: unknown) =>
-      log.error('Could not reload the renderer', error),
+    void loadRenderer(window, 'index', crashed ? PAGE_RECOVERY_HASH : undefined).catch(
+      (error: unknown) => log.error('Could not reload the renderer', error),
     )
   }
   return true

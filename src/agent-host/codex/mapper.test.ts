@@ -490,7 +490,7 @@ describe('diffs', () => {
       }),
     ])
     expect(entries[0]).toMatchObject({
-      locations: [{ path: '/p/b' }, { path: '/p/c' }],
+      locations: [{ path: '/p/a' }, { path: '/p/b' }, { path: '/p/c' }],
       content: [
         { type: 'diff', path: '/p/b', oldStart: 1, newStart: 1, oldText: '1', newText: '2' },
         { type: 'diff', path: '/p/c', oldText: 'gone\n', newText: '' },
@@ -1316,6 +1316,17 @@ describe('imageGeneration', () => {
       content: [
         { type: 'ref', ref: { kind: 'unsupported', label: 'Generated image data is invalid' } },
       ],
+    })
+  })
+
+  it('rejects stray padding and characters outside the Base64 alphabet', () => {
+    const png = Buffer.concat([PNG_HEAD, Buffer.alloc(16)]).toString('base64')
+    for (const bad of ['=', '==', `${png}===`, `${png.slice(0, 8)}=${png.slice(8)}`, `${png}-`]) {
+      expect(parseImageGenerationResult(bad)).toEqual({ ok: false, reason: 'invalid' })
+    }
+    expect(parseImageGenerationResult(`${png.slice(0, 30)}==`)).toMatchObject({
+      ok: true,
+      mimeType: 'image/png',
     })
   })
 

@@ -9,15 +9,18 @@ import {
   failedAfterTurnEnd,
   failedTurnRetryContent,
   hasTrailingRetryableNotice,
+  isAttachment,
   isDiffHunk,
   isKettuDividerEvent,
   isLatestLimitContinueNotice,
   isMemoryProposal,
   isMemoryStep,
+  isOptimisticSendingId,
   isThreadEntry,
   isToolAutoReview,
   isToolContent,
   lastVisibleEntry,
+  kettuEventFrom,
   latestErrorNotice,
   outOfCreditTurn,
   parseAgyInlineWarning,
@@ -1829,6 +1832,9 @@ describe('entryMessageId', () => {
     expect(entryMessageId('e:12')).toBeNull()
     expect(entryMessageId('t:call_1')).toBeNull()
     expect(entryMessageId('sm:msg_1')).toBeNull()
+    expect(entryMessageId('')).toBeNull()
+    expect(entryMessageId(null)).toBeNull()
+    expect(entryMessageId(undefined)).toBeNull()
   })
 })
 
@@ -2008,6 +2014,45 @@ describe("a Bot's message origin", () => {
 })
 
 describe("Kettu's event on a message origin", () => {
+  it('keeps a work stall event with whole minutes only (#8518)', () => {
+    expect(parseFromKettuEvent({ kind: 'work_stall', minutes: 5, extra: 1 })).toEqual({
+      kind: 'work_stall',
+      minutes: 5,
+    })
+    for (const minutes of [0, -1, 1.5, Number.NaN, '5', undefined]) {
+      expect(parseFromKettuEvent({ kind: 'work_stall', minutes })).toBeUndefined()
+    }
+  })
+
+  it('reads a stall notice stored before it carried an event (#8518)', () => {
+    const from = { sessionId: 'work-1', title: 'Render', report: false as const }
+    const notice = (sessionId: string, silence: string) => [
+      {
+        type: 'text' as const,
+        text: [
+          '[Bot work stall notice \u2014 sub-session still running with no activity]',
+          `- [req-1] "Render" on Mac / app (sessionId=${sessionId}, running)`,
+          `Emitted a final assistant reply, then produced no output or tool activity for ${silence}.`,
+          '',
+          'This notice is non-destructive: the sub-session has NOT been stopped.',
+        ].join('\n'),
+      },
+    ]
+    expect(kettuEventFrom({ from, content: notice('work-1', '7 minutes') })).toEqual({
+      kind: 'work_stall',
+      minutes: 7,
+    })
+    expect(kettuEventFrom({ from, content: notice('work-1', '30 seconds') })).toEqual({
+      kind: 'work_stall',
+      minutes: 1,
+    })
+    // Text the user typed, or another session's message that only quotes a notice, stays a message.
+    expect(kettuEventFrom({ content: notice('work-1', '7 minutes') })).toBeUndefined()
+    expect(kettuEventFrom({ from, content: notice('work-2', '7 minutes') })).toBeUndefined()
+    const event = { kind: 'work_stall' as const, minutes: 9 }
+    expect(kettuEventFrom({ from: { ...from, event }, content: [] })).toEqual(event)
+  })
+
   it('keeps a known event and caps its label', () => {
     expect(
       parseFromSession({
@@ -2783,6 +2828,13 @@ describe('pendingInterSession read-only task projection (#5015)', () => {
           },
         },
         {
+          id: 'r-stall',
+          content: [{ type: 'text', text: 'Passive stall notice' }],
+          at: 150,
+          from: { sessionId: 'child-2', title: 'Child 2', report: false },
+          interSessionKind: 'notification',
+        },
+        {
           id: 't-1',
           content: [
             {
@@ -2792,6 +2844,7 @@ describe('pendingInterSession read-only task projection (#5015)', () => {
           ],
           at: 200,
           from: { sessionId: 'main-1', title: 'Main Session', hostName: 'Mac Studio' },
+          interSessionKind: 'directive',
         },
         {
           id: 'r-event',
@@ -2957,6 +3010,178 @@ describe('isUsageExemptWorkflowContainer (#6560)', () => {
         null,
         children,
       ),
+    ).toBe(false)
+  })
+})
+
+describe('isAttachment animated flag validation (#6688)', () => {
+  const base = {
+    id: 'att-1',
+    type: 'image' as const,
+    name: 'demo.gif',
+    uri: 'file:///tmp/demo.gif',
+    mimeType: 'image/gif',
+    size: 4096,
+    sent: 'linked' as const,
+    thumb: 'data:image/webp;base64,AAAA',
+    blob: 'a'.repeat(64),
+  }
+
+  it('accepts omitted animated or animated: true and rejects invalid values', () => {
+    expect(isAttachment(base)).toBe(true)
+    expect(isAttachment({ ...base, animated: true })).toBe(true)
+    expect(isAttachment({ ...base, animated: false })).toBe(false)
+    expect(isAttachment({ ...base, animated: 'true' })).toBe(false)
+  })
+})
+
+describe('null or empty entry ID guards (#8539)', () => {
+  it('rejects null, missing, and empty entry IDs in isThreadEntry', () => {
+    expect(
+      isThreadEntry({ kind: 'agent', id: null, markdown: 'hi', attachments: [], streaming: false }),
+    ).toBe(false)
+    expect(
+      isThreadEntry({ kind: 'agent', id: '', markdown: 'hi', attachments: [], streaming: false }),
+    ).toBe(false)
+  })
+
+  it('guards optimistic sending id checks against null, undefined, and non-strings', () => {
+    expect(isOptimisticSendingId('sending-1')).toBe(true)
+    expect(isOptimisticSendingId('m:msg_1')).toBe(false)
+    expect(isOptimisticSendingId('')).toBe(false)
+    expect(isOptimisticSendingId(null)).toBe(false)
+    expect(isOptimisticSendingId(undefined)).toBe(false)
+    expect(isOptimisticSendingId(42)).toBe(false)
+  })
+
+  it('drops entries and patches with null or empty IDs across snapshot and patch reducers', () => {
+    const valid = {
+      kind: 'agent' as const,
+      id: 'm:ok',
+      markdown: 'ok',
+      attachments: [],
+      streaming: false,
+    }
+    const nullEntry = {
+      kind: 'agent' as const,
+      id: null as unknown as string,
+      markdown: 'broken',
+      attachments: [],
+      streaming: false,
+    }
+    const emptyEntry = {
+      kind: 'agent' as const,
+      id: '',
+      markdown: 'empty',
+      attachments: [],
+      streaming: false,
+    }
+
+    const fromSnap = threadFromSnapshot({
+      session,
+      entries: [valid, nullEntry, emptyEntry],
+      seq: 1,
+    })
+    expect(fromSnap.order).toEqual(['m:ok'])
+    expect(Object.keys(fromSnap.byId)).toEqual(['m:ok'])
+
+    const patched = applyPatches(fromSnap, [
+      { op: 'entry.add', entry: nullEntry },
+      { op: 'entry.add', entry: emptyEntry },
+      { op: 'entry.appendText', id: null as unknown as string, text: 'x' },
+      { op: 'entry.update', id: null as unknown as string, changes: { streaming: false } },
+    ])
+    expect(patched).toBe(fromSnap)
+
+    const owned = threadFromSnapshot({ session, entries: [valid], seq: 1 })
+    applyPatchInPlace(owned, { op: 'entry.add', entry: nullEntry })
+    applyPatchInPlace(owned, { op: 'entry.appendText', id: null as unknown as string, text: 'x' })
+    expect(owned.order).toEqual(['m:ok'])
+    expect(Object.keys(owned.byId)).toEqual(['m:ok'])
+
+    expect(prependEntries(fromSnap, [nullEntry, emptyEntry])).toBe(fromSnap)
+    expect(insertEntriesBefore(fromSnap, 'm:ok', [nullEntry, emptyEntry])).toBe(fromSnap)
+    expect(replacePrefixBefore(fromSnap, 'm:ok', [nullEntry, emptyEntry])).toBe(fromSnap)
+  })
+})
+
+describe('PendingPermission mcpTool validation (#8541)', () => {
+  const baseTool = {
+    kind: 'tool' as const,
+    id: 't1',
+    title: 'Run mcp_localops_query_status',
+    toolKind: 'execute' as const,
+    status: 'pending' as const,
+    locations: [],
+    content: [],
+    permissionResult: null,
+  }
+
+  it('accepts valid permission.mcpTool and rejects malformed values on tool and bot_work_request entries', () => {
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        permission: {
+          requestId: 'req-1',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: { server: 'localops', tool: 'query_status' },
+        },
+      }),
+    ).toBe(true)
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        permission: {
+          requestId: 'req-1',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: { server: '', tool: 'query_status' },
+        },
+      }),
+    ).toBe(false)
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        permission: {
+          requestId: 'req-1',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: { server: 'localops', tool: 123 },
+        },
+      }),
+    ).toBe(false)
+
+    const baseWorkReq = {
+      kind: 'bot_work_request' as const,
+      id: 'bwr-1',
+      workSessionId: 'ws-1',
+      workSessionTitle: 'Task',
+      workAgentId: 'claude-code' as const,
+      workHostId: null,
+      workHostName: null,
+      toolTitle: 'Run mcp_localops_query_status',
+      toolKind: 'execute' as const,
+      locations: [],
+      permissionResult: null,
+      after: null,
+    }
+    expect(
+      isThreadEntry({
+        ...baseWorkReq,
+        permission: {
+          requestId: 'req-2',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: { server: 'localops', tool: 'query_status' },
+        },
+      }),
+    ).toBe(true)
+    expect(
+      isThreadEntry({
+        ...baseWorkReq,
+        permission: {
+          requestId: 'req-2',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: 'localops:query_status',
+        },
+      }),
     ).toBe(false)
   })
 })

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { isReadmeFile, LISTING_FILE } from '@shared/listing-manifest'
 import { THEME_PACKAGE_MAX_BYTES, THEME_PACKAGE_MAX_FILES } from '@shared/themes'
 import { HostError } from '../errors'
 import { safePackagePath } from '../plugins/package'
@@ -28,6 +29,12 @@ export interface PublishStagingOptions {
   baseDir?: string
   ttlMs?: number
   now?: () => number
+}
+
+export interface StagedFile {
+  path: string
+  data: Buffer
+  mode?: number
 }
 
 function inside(root: string, candidate: string): boolean {
@@ -75,7 +82,7 @@ export class PublishStaging {
   }
 
   /** Writes validated relative files strictly inside a fresh staging directory. */
-  private async writeFiles(files: readonly { path: string; data: Buffer }[]): Promise<string> {
+  private async writeFiles(files: readonly StagedFile[]): Promise<string> {
     const dir = await this.allocate()
     try {
       for (const file of files) {
@@ -87,13 +94,22 @@ export class PublishStaging {
           throw new HostError('invalid_params', `Path escapes staging root: ${file.path}`)
         }
         await mkdir(path.dirname(dest), { recursive: true })
-        await writeFile(dest, file.data)
+        await writeFile(
+          dest,
+          file.data,
+          file.mode === undefined ? undefined : { mode: file.mode & 0o777 },
+        )
       }
       return dir
     } catch (error) {
       await this.discard(dir)
       throw error
     }
+  }
+
+  /** Writes validated relative package files into a fresh managed staging directory. */
+  async stageFiles(files: readonly StagedFile[]): Promise<string> {
+    return this.writeFiles(files)
   }
 
   /** Extracts one folder of a GitHub tarball into managed staging, rejecting symlinks and traversal. */
@@ -113,7 +129,9 @@ export class PublishStaging {
           (file) =>
             file.path === 'theme.json' ||
             file.path === 'theme.css' ||
-            file.path.startsWith('assets/'),
+            file.path.startsWith('assets/') ||
+            file.path === LISTING_FILE ||
+            isReadmeFile(file.path),
         )
       : extracted
     return this.writeFiles(filtered.map((file) => ({ path: file.path, data: file.data })))

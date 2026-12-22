@@ -23,6 +23,7 @@ import {
   type ScanContext,
   type UsageRow,
 } from '../model'
+import { logPathKey, ompSessionsFolder, opensWithOmpTitleSlot, peerListing } from './omp'
 
 const AGENT_ID = 'pi'
 const STATE_VERSION = 1
@@ -336,18 +337,23 @@ export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
         const resolved = resolveExtraPiRoot(extra, context.home, context.platform)
         if (resolved && !roots.includes(resolved)) roots.push(resolved)
       }
+      const ompPrimary = ompSessionsFolder(context.env, context.home, context.platform)
+      const listedByOmp = await peerListing(context, ompPrimary)
       let foundAny = false
       const seenFiles = new Set<string>()
       const files: string[] = []
-      const keyOf = (file: string): string =>
-        context.platform === 'win32' ? file.toLowerCase() : file
+      const keyOf = (file: string): string => logPathKey(file, context.platform)
       for (const root of roots) {
         const listed = await listLogs(root, context.log)
         if (!listed) continue
         foundAny = true
+        const rootReal = await realpath(root).catch(() => path.resolve(root))
         for (const file of listed) {
           const real = await realpath(file).catch(() => path.resolve(file))
           const key = keyOf(real)
+          const listedKey = keyOf(path.join(rootReal, path.relative(root, file)))
+          // Where a folder is shared with Oh My Pi, title-slot files are left to it.
+          if ((listedByOmp(key) || listedByOmp(listedKey)) && opensWithOmpTitleSlot(file)) continue
           if (seenFiles.has(key)) continue
           seenFiles.add(key)
           files.push(file)

@@ -3,7 +3,12 @@ import { BubbleChatIcon, File01Icon, Link01Icon } from '@hugeicons/core-free-ico
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { readTextThumb } from '@shared/attachments'
-import { splitSessionMentionsPrompt, type ParsedSessionMention } from '@shared/bot-session-mentions'
+import { ATTACHMENT_IMAGE_TILE_LAYOUT } from '@shared/attachment-tile-layout'
+import {
+  restoreSessionMentionTokens,
+  splitSessionMentionsPrompt,
+  type SessionMentionRef,
+} from '@shared/bot-session-mentions'
 import { githubReferenceFromLink, type GitHubRepository, type GitStatus } from '@shared/git'
 import {
   formatModelMentionInlineMarker,
@@ -28,12 +33,13 @@ import { relativeToRoot } from '@renderer/features/files/file-location'
 import { AgentFileLink, FileLink } from '@renderer/features/files/file-link'
 import { ProjectPathContext, useAgentFileRef, useFileRef } from '@renderer/features/files/file-refs'
 import { ReferenceHoverCard } from '@renderer/features/git/gh-reference'
-import { host } from '@renderer/lib/host'
-import { onHost } from '@renderer/lib/host-paths'
+import { host, sessionHost } from '@renderer/lib/host'
+import { hostOfPath, onHost } from '@renderer/lib/host-paths'
 import { hostPlatform, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { ensureFiles, openFile, useFilesStore } from '@renderer/stores/files'
 import { useGitStore } from '@renderer/stores/git'
+import { useHostsStore } from '@renderer/stores/hosts'
 import {
   findProjectForRepoPath,
   isPathWithinRepo,
@@ -146,6 +152,14 @@ export function UserContentView({
   markdown?: boolean
 }) {
   const { t } = useTranslation('composer')
+  const projectPath = useContext(ProjectPathContext)
+  const sessionPath = useSessionsStore((s) =>
+    sessionId ? s.byId[sessionId]?.projectPath : undefined,
+  )
+  const selfHostId = useHostsStore((s) => s.status?.self.hostId ?? null)
+  const contentPath = sessionPath ?? projectPath
+  const composerHostId =
+    contentPath !== null ? hostOfPath(contentPath) : sessionId ? sessionHost(sessionId) : null
   const rawText = textOf(content)
   const parsedArtifacts = splitAttachedArtifactsPrompt(rawText)
   const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : rawText
@@ -154,10 +168,15 @@ export function UserContentView({
   const parsedSessions = splitSessionMentionsPrompt(afterBrowser)
   const afterSessions = parsedSessions ? parsedSessions.text : afterBrowser
   const parsedModels = splitModelMentionsPrompt(afterSessions)
-  const text = parsedModels ? parsedModels.text : afterSessions
+  const rawBody = parsedModels ? parsedModels.text : afterSessions
+  const restoredSessions = parsedSessions
+    ? restoreSessionMentionTokens(rawBody, parsedSessions.sessions, { composerHostId, selfHostId })
+    : null
+  const text = restoredSessions ? restoredSessions.text : rawBody
   const attachedArtifacts = parsedArtifacts?.artifacts ?? []
   const browserAnnotations = parsedBrowser?.annotations ?? []
-  const mentionedSessions: ParsedSessionMention[] = parsedSessions?.sessions ?? []
+  const inlineSessionRefs: SessionMentionRef[] = restoredSessions?.refs ?? []
+  const unplacedSessions: SessionMentionRef[] = restoredSessions?.unplaced ?? []
   const mentionedModels: ModelMentionRef[] = parsedModels?.models ?? []
   const hasAttachedArtifacts = attachedArtifacts.length > 0
   const hiddenArtifacts = useArtifactsStore((s) => (hasAttachedArtifacts ? s.hidden : undefined))
@@ -191,6 +210,7 @@ export function UserContentView({
               entryId={entryId}
               markdown={markdown}
               models={mentionedModels}
+              sessions={inlineSessionRefs}
             />
           </Clamp>
         </div>
@@ -219,21 +239,22 @@ export function UserContentView({
       {browserAnnotations.length > 0 && (
         <SentBrowserAnnotationChips annotations={browserAnnotations} />
       )}
-      {mentionedSessions.length > 0 && (
+      {unplacedSessions.length > 0 && (
         <div
           role="list"
           aria-label={t('chips.sessionLabel')}
           className="flex flex-wrap items-center gap-1.5"
         >
-          {mentionedSessions.map((item) => (
+          {unplacedSessions.map((item) => (
             <button
               key={item.sessionId}
               type="button"
               role="listitem"
-              title={`${item.title}\n${item.projectPath}${item.hostName ? ` · ${item.hostName}` : ''}\n${item.sessionId}`}
+              title={`${item.title}${item.projectPath ? `\n${item.projectPath}` : ''}${item.hostName ? ` · ${item.hostName}` : ''}`}
               onClick={() => {
                 const summary = useSessionsStore.getState().byId[item.sessionId]
-                const targetPath = summary?.projectPath ?? onHost(item.hostId, item.projectPath)
+                const targetPath =
+                  summary?.projectPath ?? onHost(item.clientHostId ?? null, item.projectPath)
                 openSession(item.sessionId, targetPath)
               }}
               className="inline-flex h-6 max-w-72 cursor-pointer items-center gap-1.5 overflow-hidden rounded-md bg-background/60 px-2 text-xs text-secondary shadow-card outline-none transition-colors duration-(--duration-fast) hover:text-primary focus-ring"
@@ -245,9 +266,11 @@ export function UserContentView({
                 className="size-3 shrink-0 text-control-on"
               />
               <span className="min-w-0 truncate font-medium text-primary">{item.title}</span>
-              <span className="max-w-24 shrink-0 truncate text-caption text-tertiary">
-                {item.projectName}
-              </span>
+              {item.projectName && (
+                <span className="max-w-24 shrink-0 truncate text-caption text-tertiary">
+                  {item.projectName}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -486,6 +509,7 @@ function ChipText({
   entryId,
   markdown,
   models,
+  sessions,
 }: {
   text: string
   /** The name of a command of Kettu's the text starts with. */
@@ -494,6 +518,7 @@ function ChipText({
   entryId?: string
   markdown: boolean
   models: readonly ModelMentionRef[]
+  sessions: readonly SessionMentionRef[]
 }) {
   const projectPath = useContext(ProjectPathContext)
   const ownerProject = useProjectsStore((s) =>
@@ -609,6 +634,13 @@ function ChipText({
       models.length > 0 ? (id: string) => models.find((item) => item.id === id) ?? null : undefined,
     [models],
   )
+  const resolveSession = useMemo(
+    () =>
+      sessions.length > 0
+        ? (id: string) => sessions.find((item) => item.id === id) ?? null
+        : undefined,
+    [sessions],
+  )
   const context = useMemo(
     () => ({
       commands: [
@@ -618,20 +650,23 @@ function ChipText({
       skills: commands?.filter(isSkillCommand).map((c) => c.name) ?? [],
       resolve,
       ...(resolveModel ? { resolveModel } : {}),
+      ...(resolveSession ? { resolveSession } : {}),
       githubRepo,
       githubRepos,
     }),
-    [commands, command, resolve, resolveModel, githubRepo, githubRepos],
+    [commands, command, resolve, resolveModel, resolveSession, githubRepo, githubRepos],
   )
   const links = useLinkOpener(sessionId)
   const opener = (chip: Chip): ((from: HTMLElement) => void) | null => {
-    if (
-      chip.kind === 'command' ||
-      chip.kind === 'quote' ||
-      chip.kind === 'session' ||
-      chip.kind === 'model'
-    )
-      return null
+    if (chip.kind === 'command' || chip.kind === 'quote' || chip.kind === 'model') return null
+    if (chip.kind === 'session') {
+      return () => {
+        const summary = useSessionsStore.getState().byId[chip.session.sessionId]
+        const targetPath =
+          summary?.projectPath ?? onHost(chip.session.hostId, chip.session.projectPath)
+        openSession(chip.session.sessionId, targetPath)
+      }
+    }
     if (chip.kind === 'skill') {
       return sessionId
         ? () =>
@@ -759,6 +794,29 @@ function ChipText({
             <ChipView chip={chip} surface />
           </span>
           <span className="sr-only">{formatModelMentionInlineMarker(m)}</span>
+        </>
+      )
+    }
+    if (chip.kind === 'session' && open) {
+      const tooltipLines = [
+        chip.session.title,
+        chip.session.projectPath || null,
+        chip.session.hostName || null,
+      ].filter(Boolean)
+      return (
+        <>
+          <button
+            type="button"
+            aria-label={chip.session.title}
+            title={tooltipLines.join('\n')}
+            onClick={(event) => open(event.currentTarget)}
+            className={SENT_CHIP_BUTTON}
+          >
+            <ChipView chip={chip} surface className="mx-0 mb-0 min-w-0" />
+          </button>
+          <span aria-hidden className="sr-only">
+            {chip.session.title}
+          </span>
         </>
       )
     }
@@ -989,7 +1047,11 @@ export function SentAttachments({
       className="ks-user__attachments flex max-w-[85%] flex-wrap justify-end gap-1.5"
     >
       {shown.map((attachment) => (
-        <div key={attachment.id} role="listitem" className="max-w-full min-w-0">
+        <div
+          key={attachment.id}
+          role="listitem"
+          className={ATTACHMENT_IMAGE_TILE_LAYOUT.large.wrapperClass}
+        >
           <SentAttachment
             sessionId={sessionId}
             attachment={attachment}
@@ -1098,6 +1160,6 @@ function sentView(
     status: failed ? 'failed' : pendingThumb ? 'adding' : 'ready',
     detail: failed ? t('attachments.cannotRead') : (lines ?? size),
     tooltip: note ? `${facts}\n${note}` : facts,
-    warn: attachment.type === 'image' && attachment.sent === 'linked',
+    warn: attachment.type === 'image' && attachment.sent === 'linked' && !attachment.animated,
   }
 }

@@ -215,7 +215,7 @@ export interface RemoteHostDeps {
   /** 可选覆盖：实时返回主机流式文件收件箱配置。 */
   inboxConfig?(): RemoteInboxSettings
   /** 可选钩子：当收件箱开启 `requireConfirm` 时请求本机主人显式确认。 */
-  confirmInboxOffer?(offer: InboxOffer, device: PairedDevice): Promise<boolean>
+  confirmInboxOffer?(offer: InboxOffer, device: PairedDevice, signal: AbortSignal): Promise<boolean>
   /** 可选钩子：在经 Noise 数据面交接同步主密钥前请求源主机主人显式确认。 */
   confirmSyncKeyHandoff?(request: SyncKeyHandoffConfirmRequest): Promise<boolean>
   /** 可选钩子：读取当前账号已初始化的同步主密钥（仅在主人显式确认后调用）。 */
@@ -284,6 +284,18 @@ interface Serving {
   notifications: DeviceNotifications | null
   /** Requests from devices of the account to be added. */
   discovery: DiscoveryRequests
+  /** What this serving instance's switches were configured for, and its serialized relay moves. */
+  officialFor: string
+  communityFor: string
+  ownFor: string
+  policyFor: string
+  relayMoves: Promise<void>
+  /** Aborted synchronously when `stopServing` starts to cancel in-flight relay move flushes. */
+  stopController: AbortController
+  /** True once `stopServing` has started for this instance. */
+  readonly stopped: boolean
+  /** Marks this instance permanently stopped and aborts in-flight relay move waits. */
+  markStopped(): void
   /** This computer as a host another one keeps, while it serves through the Kettu relay. */
   ownHost(): ReverseHost | null
   /** Sends the first status and every change after it. */
@@ -466,12 +478,6 @@ export function startRemoteHost(
       ownRelays.map((entry) => ({ id: entry.id, url: entry.url, pin: entry.pin, key: entry.key })),
     )
   const policyTarget = (): string => JSON.stringify({ mode: relayMode, order: relayOrder })
-  // What the running relays were configured for, and serialized moves one after another.
-  let officialFor = ''
-  let communityFor = ''
-  let ownFor = ''
-  let policyFor = ''
-  let relayMoves: Promise<void> = Promise.resolve()
   /** One own relay entry as main sent it, null when invalid. */
   const ownOf = (value: unknown, fallbackId = 'default'): OwnRelayInit | null => {
     const { id, name, url, pin, key } = (value ?? {}) as Record<string, unknown>
@@ -558,6 +564,7 @@ export function startRemoteHost(
   let regions: RemoteRegions | null = null
   // What serves devices now, for the regions to reach.
   let live: Serving | null = null
+  const isLiveServing = (current: Serving): boolean => !current.stopped && live === current
   let hostRelayId: string | null = null
   // Serialized snapshot last sent in `remote-host:hosts`, to skip no-op relay-node broadcasts.
   let lastRelayNodesKey = ''
@@ -1069,6 +1076,7 @@ export function startRemoteHost(
         plainTextKey: options.plainTextKey,
         devices: devices.list(),
         online: server.online(),
+        sessions: server.sessionReports(),
         refused: server.refused,
         direct: direct.status,
         ...(loopback ? { sshPort: loopback.port } : {}),
@@ -1084,8 +1092,10 @@ export function startRemoteHost(
       }
     }
     let ready = false
+    let stopped = false
+    const stopController = new AbortController()
     const changed = (): void => {
-      if (ready) send({ type: 'remote-host:status', status: status() })
+      if (ready && !stopped) send({ type: 'remote-host:status', status: status() })
     }
     const server: RemoteServer = new RemoteServer({
       staticKey,
@@ -1202,7 +1212,7 @@ export function startRemoteHost(
     if (liveActivity) notifications?.setActivity(liveActivity)
     if (present !== null) notifications?.setPresent(present)
     const officialSwitch = new RelaySwitch(() => {
-      if (!relayKey || !relayId || !relayUrl) return null
+      if (stopped || !relayKey || !relayId || !relayUrl) return null
       const mainRelayOrigin = relayOrigin(relayUrl)
       const host = new RelayHost({
         main: relayUrl,
@@ -1212,6 +1222,10 @@ export function startRemoteHost(
         openSocket: openRelaySocket,
         fetchInfo: fetchRelayInfo,
         accepted: (socket, origin) => {
+          if (stopped) {
+            socket.close()
+            return
+          }
           const normalized = relayOrigin(origin) ?? origin
           const verifiedGroup = regions?.regionGroup(normalized)
           const acceptedVia =
@@ -1221,7 +1235,10 @@ export function startRemoteHost(
                 ? 'main-relay'
                 : 'community-relay'
           void webSocketTransport(socket, true).then(
-            (transport) => server.accept(transport, acceptedVia),
+            (transport) => {
+              if (stopped) transport.close()
+              else server.accept(transport, acceptedVia, { relay: normalized })
+            },
             () => {},
           )
         },
@@ -1249,7 +1266,7 @@ export function startRemoteHost(
       return host
     })
     const communitySwitch = new RelaySwitch(() => {
-      if (!relayKey || !relayId || !relayUrl) return null
+      if (stopped || !relayKey || !relayId || !relayUrl) return null
       const mainRelayOrigin = relayOrigin(relayUrl)
       const host = new RelayHost({
         main: relayUrl,
@@ -1258,13 +1275,20 @@ export function startRemoteHost(
         openSocket: openRelaySocket,
         fetchInfo: fetchRelayInfo,
         accepted: (socket, origin) => {
+          if (stopped) {
+            socket.close()
+            return
+          }
           const normalized = relayOrigin(origin) ?? origin
           const acceptedVia =
             mainRelayOrigin !== null && normalized === mainRelayOrigin
               ? 'main-relay'
               : 'community-relay'
           void webSocketTransport(socket, true).then(
-            (transport) => server.accept(transport, acceptedVia),
+            (transport) => {
+              if (stopped) transport.close()
+              else server.accept(transport, acceptedVia, { relay: normalized })
+            },
             () => {},
           )
         },
@@ -1294,10 +1318,11 @@ export function startRemoteHost(
     const ownSwitches = new Map<string, { target: string; switch: RelaySwitch }>()
     const createOwnSwitch = (own: OwnRelayInit): RelaySwitch =>
       new RelaySwitch(() => {
-        if (!relayKey || !relayId) return null
+        if (stopped || !relayKey || !relayId) return null
         let signedIn = false
         let ownHostInstance: RelayHost | null = null
         const ownChanged = (): void => {
+          if (stopped) return
           const connected = ownHostInstance?.status[0]?.connection.state === 'connected'
           if (connected && !signedIn) void readOwnInfo(own, changed)
           signedIn = connected
@@ -1311,11 +1336,19 @@ export function startRemoteHost(
           key: relayKey,
           openSocket: openRelaySocket,
           fetchInfo: fetchRelayInfo,
-          accepted: (socket) =>
+          accepted: (socket) => {
+            if (stopped) {
+              socket.close()
+              return
+            }
             void webSocketTransport(socket, true).then(
-              (transport) => server.accept(transport, 'own-relay'),
+              (transport) => {
+                if (stopped) transport.close()
+                else server.accept(transport, 'own-relay', { relay: own.url })
+              },
               () => {},
-            ),
+            )
+          },
           profile: () =>
             discovery.on
               ? hostProfile(staticKey.publicKey, server.options.host.name, platform)
@@ -1330,6 +1363,7 @@ export function startRemoteHost(
         return ownHostInstance
       })
     const syncOwnSwitches = (): void => {
+      if (stopped) return
       const desired = new Map<string, OwnRelayInit>()
       for (const entry of orderedOwnRelays()) {
         desired.set(entry.id ?? 'default', entry)
@@ -1367,10 +1401,10 @@ export function startRemoteHost(
     officialSwitch.set(officialPoolActive(), relayCredential())
     communitySwitch.set(communityPoolActive(), relayCredential())
     syncOwnSwitches()
-    officialFor = officialTarget()
-    communityFor = communityTarget()
-    ownFor = ownTargets()
-    policyFor = policyTarget()
+    const officialFor = officialTarget()
+    const communityFor = communityTarget()
+    const ownFor = ownTargets()
+    const policyFor = policyTarget()
     const report = (): void => {
       ready = true
       changed()
@@ -1409,6 +1443,19 @@ export function startRemoteHost(
       loopback,
       notifications,
       discovery,
+      officialFor,
+      communityFor,
+      ownFor,
+      policyFor,
+      relayMoves: Promise.resolve(),
+      stopController,
+      get stopped() {
+        return stopped
+      },
+      markStopped() {
+        stopped = true
+        stopController.abort()
+      },
       ownHost,
       report,
     }
@@ -1459,24 +1506,30 @@ export function startRemoteHost(
    * change, online devices receive the updated relay configuration before affected sockets close.
    */
   function applyRelay(current: Serving): Promise<void> {
-    relayMoves = relayMoves
+    current.relayMoves = current.relayMoves
       .then(async () => {
+        if (!isLiveServing(current)) return
         const nextOfficial = officialTarget()
         const nextCommunity = communityTarget()
         const nextOwn = ownTargets()
         const nextPolicy = policyTarget()
         if (
-          nextOfficial !== officialFor ||
-          nextCommunity !== communityFor ||
-          nextOwn !== ownFor ||
-          nextPolicy !== policyFor
+          nextOfficial !== current.officialFor ||
+          nextCommunity !== current.communityFor ||
+          nextOwn !== current.ownFor ||
+          nextPolicy !== current.policyFor
         ) {
           let targetOfficial = nextOfficial
           let targetCommunity = nextCommunity
           let targetOwn = nextOwn
           let targetPolicy = nextPolicy
           for (;;) {
-            await within(current.server.relayMoved(nextRelay(current)), RELAY_MOVE_FLUSH_MS)
+            await within(
+              current.server.relayMoved(nextRelay(current)),
+              RELAY_MOVE_FLUSH_MS,
+              current.stopController.signal,
+            )
+            if (!isLiveServing(current)) return
             const latestOfficial = officialTarget()
             const latestCommunity = communityTarget()
             const latestOwn = ownTargets()
@@ -1494,23 +1547,24 @@ export function startRemoteHost(
             targetOwn = latestOwn
             targetPolicy = latestPolicy
           }
-          if (targetOfficial !== officialFor) current.officialSwitch.stop()
-          if (targetCommunity !== communityFor) current.communitySwitch.stop()
+          if (targetOfficial !== current.officialFor) current.officialSwitch.stop()
+          if (targetCommunity !== current.communityFor) current.communitySwitch.stop()
         }
+        if (!isLiveServing(current)) return
         current.officialSwitch.set(officialPoolActive(), relayCredential())
         current.communitySwitch.set(communityPoolActive(), relayCredential())
         current.syncOwnSwitches()
-        officialFor = officialTarget()
-        communityFor = communityTarget()
-        ownFor = ownTargets()
-        policyFor = policyTarget()
+        current.officialFor = officialTarget()
+        current.communityFor = communityTarget()
+        current.ownFor = ownTargets()
+        current.policyFor = policyTarget()
         applyDiscovery(current)
         current.server.ownRelayChanged()
         current.server.options.changed()
         notifyRelayNodes()
       })
       .catch((error: unknown) => log('error', `Cannot move the relay: ${(error as Error).message}`))
-    return relayMoves
+    return current.relayMoves
   }
 
   /** What an own relay says of itself: its version, features, and whether it serves the web client. */
@@ -1533,12 +1587,9 @@ export function startRemoteHost(
   }
 
   /** Enable host discovery whenever any cloud pool (signed in) or enabled self-hosted relay is ready. */
-  function applyDiscovery({
-    discovery,
-    officialSwitch,
-    communitySwitch,
-    ownSwitches,
-  }: Serving): void {
+  function applyDiscovery(current: Serving): void {
+    if (!isLiveServing(current)) return
+    const { discovery, officialSwitch, communitySwitch, ownSwitches } = current
     const cloudReady =
       (officialSwitch.current !== null && officialPoolActive()) ||
       (communitySwitch.current !== null && communityPoolActive())
@@ -1563,6 +1614,7 @@ export function startRemoteHost(
   ): Promise<null> {
     liveActivity = null
     if (!current) return null
+    current.markStopped()
     if (live === current) live = null
     userForwards.dropActive('Remote access stopped')
     current.notifications?.stop()
@@ -1573,7 +1625,7 @@ export function startRemoteHost(
     current.ownSwitches.clear()
     current.direct.stop()
     current.loopback?.stop()
-    await current.server.stop(reason)
+    await Promise.all([current.server.stop(reason), current.relayMoves])
     notifyRelayNodes()
     return null
   }
@@ -1836,7 +1888,7 @@ export function startRemoteHost(
   function withServing(run: (serving: Serving) => unknown, otherwise?: () => void): boolean {
     return withRunning(async () => {
       const current = await serving.catch(() => null)
-      if (current) await run(current)
+      if (current && isLiveServing(current)) await run(current)
       else otherwise?.()
     })
   }
@@ -2148,8 +2200,8 @@ export function startRemoteHost(
           const communityActive = communityPoolActive()
           current.officialSwitch.set(officialActive, credential)
           current.communitySwitch.set(communityActive, credential)
-          officialFor = officialTarget()
-          communityFor = communityTarget()
+          current.officialFor = officialTarget()
+          current.communityFor = communityTarget()
           applyDiscovery(current)
           if (cloudAvailabilityChanged) {
             current.server.ownRelayChanged()
@@ -2187,6 +2239,8 @@ export function startRemoteHost(
         const { requestId } = message
         if (!Number.isSafeInteger(requestId)) break
         const done = (): void => send({ type: 'remote-host:relay-measured', requestId })
+        // Test all times the devices' connections as well as the relays.
+        withServing(({ server: s }) => s.probeSessions())
         const started = withRunning(async () => {
           try {
             await regions?.measureNow()
@@ -2385,6 +2439,7 @@ export function startRemoteHost(
         const startedAt = Date.now()
         const direction = op.kind === 'push-file' ? 'upload' : 'download'
         const kind = op.kind === 'pull-archive' ? 'archive' : 'file'
+        const transferName = typeof op.name === 'string' && op.name.trim().length > 0 ? op.name : ''
         const controller = new AbortController()
         activeTransfers.set(transferId, controller)
         let lastProgressEmit = 0
@@ -2406,7 +2461,7 @@ export function startRemoteHost(
               hostId,
               direction,
               kind,
-              name: patch.name ?? op.name,
+              name: patch.name ?? transferName,
               bytesDone: patch.bytesDone,
               bytesTotal: patch.bytesTotal,
               state: patch.state,
@@ -2418,7 +2473,7 @@ export function startRemoteHost(
           })
         }
         emit({ bytesDone: 0, bytesTotal: null, state: 'running' })
-        void withRunning(async () => {
+        const started = withRunning(async () => {
           try {
             if (op.kind === 'pull-file') {
               const res = await pullRemoteFileToPath(
@@ -2440,7 +2495,7 @@ export function startRemoteHost(
                 },
               )
               emit({
-                name: res.filename,
+                name: transferName || res.filename,
                 bytesDone: res.bytesWritten,
                 bytesTotal: res.bytesWritten,
                 state: 'done',
@@ -2463,7 +2518,7 @@ export function startRemoteHost(
                 },
               )
               emit({
-                name: res.archiveName,
+                name: transferName || res.archiveName,
                 bytesDone: res.bytesWritten,
                 bytesTotal: res.bytesWritten,
                 state: 'done',
@@ -2487,7 +2542,7 @@ export function startRemoteHost(
                 },
               )
               emit({
-                name: res.savedName,
+                name: res.savedName || transferName,
                 bytesDone: res.bytesWritten,
                 bytesTotal: res.bytesWritten,
                 state: 'done',
@@ -2505,6 +2560,15 @@ export function startRemoteHost(
             activeTransfers.delete(transferId)
           }
         })
+        if (!started) {
+          activeTransfers.delete(transferId)
+          emit({
+            bytesDone: 0,
+            bytesTotal: null,
+            state: 'error',
+            error: 'Remote host is not running',
+          })
+        }
         break
       }
       case 'remote-host:list-ports': {
@@ -2744,7 +2808,8 @@ export function startRemoteHost(
         const { requestId } = message
         if (!Number.isSafeInteger(requestId)) break
         const done = (): void => send({ type: 'remote-host:events-flushed', requestId })
-        if (!withServing(({ server: s }) => void s.flushAdminEvents().then(done, done))) done()
+        if (!withServing(({ server: s }) => void s.flushAdminEvents().then(done, done), done))
+          done()
         break
       }
       case 'remote-host:attention': {
@@ -3043,7 +3108,9 @@ export function startRemoteHost(
       if (!running) return transport.close()
       void running
         .then(() => serving)
-        .then((current) => (current ? current.server.accept(transport) : transport.close()))
+        .then((current) =>
+          current && isLiveServing(current) ? current.server.accept(transport) : transport.close(),
+        )
     },
     connectWindow: (windowId, port) => {
       windowEvents.connectWindow(windowId, port)
@@ -3066,11 +3133,23 @@ export function startRemoteHost(
   }
 }
 
-/** Settles with `promise`, or after `ms` when it takes longer. */
-function within(promise: Promise<unknown>, ms: number): Promise<void> {
+/** Settles with `promise`, after `ms` when it takes longer, or immediately when `signal` aborts. */
+function within(promise: Promise<unknown>, ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    promise.catch(() => {})
+    return Promise.resolve()
+  }
   let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<void>((resolve) => {
+  let onAbort: (() => void) | undefined
+  const wait = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, ms)
+    if (signal) {
+      onAbort = () => resolve()
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
   })
-  return Promise.race([promise.then(() => {}), timeout]).finally(() => clearTimeout(timer))
+  return Promise.race([promise.then(() => {}), wait]).finally(() => {
+    clearTimeout(timer)
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+  })
 }

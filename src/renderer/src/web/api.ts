@@ -53,6 +53,7 @@ import { parseHostRenamed, type DirectAddress } from '@shared/remote/protocol'
 import {
   parseJoined,
   type DiagnosticsStatus,
+  type HostAdminArgs,
   type HostAdminEvent,
   type HostAdminMethod,
   type HostAdminParams,
@@ -97,6 +98,7 @@ import type { WebSettings } from './settings'
 import { followTabFront, noteTabAttention } from './tab-attention'
 import { webReports } from './report'
 import { pickThemeFile, webThemes, type AdminCall } from './themes'
+import { createWebUpdateController } from './update-restart'
 
 function unsupported(what: string): Promise<never> {
   const error: LinkError = {
@@ -301,7 +303,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
   }
   const admin: AdminCall = <M extends HostAdminMethod>(
     method: M,
-    ...params: HostAdminParams<M> extends undefined ? [] : [HostAdminParams<M>]
+    ...params: HostAdminArgs<M>
   ): Promise<HostAdminResult<M>> => link.request(method, params[0]) as Promise<HostAdminResult<M>>
   const adminEvent = <T extends HostAdminEvent['type']>(
     type: T,
@@ -405,6 +407,16 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
   })
   adminEvent('diagnostics.changed', ({ status }) => {
     void syncWebDiagnostics(status)
+  })
+  const webUpdates = createWebUpdateController({
+    admin,
+    onAdminChanged: (listener) => adminEvent('updates.changed', (event) => listener(event.status)),
+    getHostInfo: () => hostInfo().catch(() => null),
+    getCachedHostInfo: () => useWebHostStore.getState().info,
+    getSelfDeviceId: () =>
+      link.state.kind === 'connected'
+        ? link.state.welcome.device.id
+        : (useWebHostStore.getState().host?.device.id ?? null),
   })
   const themesApi = webThemes({
     admin,
@@ -587,10 +599,18 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       refresh: () => admin('sharing.refresh'),
       connect: (token, accountId) => admin('sharing.connect', { token, accountId }),
       remove: () => admin('sharing.remove'),
-      publish: (id, version, target, access) =>
-        admin('sharing.publish', { id, version, target, access }),
+      publish: (id, version, target, access, code) =>
+        admin('sharing.publish', {
+          id,
+          version,
+          target,
+          access,
+          ...(code ? { code } : {}),
+        }),
       update: (id, version) => admin('sharing.update', { id, version }),
-      setAccess: (id, access) => admin('sharing.setAccess', { id, access }),
+      setAccess: (id, access, code) =>
+        admin('sharing.setAccess', { id, access, ...(code ? { code } : {}) }),
+      setCode: (id, code) => admin('sharing.setCode', { id, code }),
       newCode: (id) => admin('sharing.newCode', { id }),
       openLink: (id) => admin('sharing.openLink', { id }),
       visitors: (id) => admin('sharing.visitors', { id }),
@@ -729,6 +749,9 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         }),
       chooseInboxDir: () => unsupported('open a native folder dialog on the host'),
       openInboxDir: () => unsupported('open the host file manager'),
+      // Only the windows of the receiving computer itself are asked.
+      pendingInboxAsks: () => Promise.resolve([]),
+      answerInboxAsk: () => Promise.reject(new Error('Answered on the host itself')),
       listHostPorts: () => admin('forwards.listPorts').catch(() => []),
       downloadFile: (input) => downloadRemoteFileWeb(link, input, emitWebTransfer),
       downloadArchive: (input) => downloadRemoteArchiveWeb(link, input, emitWebTransfer),
@@ -747,6 +770,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       onUserForwardsChanged: (listener) =>
         adminEvent('forwards.changed', (event) => listener(event.status)),
       onInboxChanged: (listener) => adminEvent('inbox.changed', (event) => listener(event.status)),
+      onInboxAsks: () => () => {},
       onTransferEvent: (listener) => {
         webTransferListeners.add(listener)
         return () => {
@@ -849,7 +873,14 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         return admin('avatars.load', { url }).catch(() => null)
       },
     },
-    loginItem: { getStatus: async () => ({ available: false, requiresApproval: false }) },
+    loginItem: {
+      getStatus: async () => ({
+        available: false,
+        enabled: null,
+        requiresApproval: false,
+        error: null,
+      }),
+    },
     // A browser has no system dialog for the host's files, so the path is typed in the page.
     dialogs: {
       // Beside the project opened last, as projects tend to share a folder.
@@ -866,6 +897,8 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       chooseMcpbFile: () => Promise.resolve(null),
       chooseExtensionFile: () => Promise.resolve(null),
       choosePublishZip: () => Promise.resolve(null),
+      chooseMigrationFolder: (defaultPath = null) => askPath('agentFolder', defaultPath ?? null),
+      chooseMigrationPackage: () => askPath('agentFolder', null),
       chooseAgentBinary: (harnessId) =>
         askPath(
           'agentProgram',
@@ -1034,16 +1067,16 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       onChanged: never,
     },
     updates: {
-      getStatus: () => admin('updates.status'),
-      check: () => admin('updates.check'),
-      download: () => done(admin('updates.download')),
-      cancel: () => done(admin('updates.cancel')),
-      restart: () => done(admin('updates.restart')),
+      getStatus: () => webUpdates.getStatus(),
+      check: () => webUpdates.check(),
+      download: () => webUpdates.download(),
+      cancel: () => webUpdates.cancel(),
+      restart: () => webUpdates.restart(),
       runningWork: () =>
         admin('updates.runningWork').catch(() => ({ sessions: [], terminals: [] })),
-      restartConfirmed: () => done(admin('updates.restart')),
-      restartWhenIdle: () => unsupported('restart the computer once its sessions finish'),
-      cancelRestartWhenIdle: () => done(admin('updates.cancel')),
+      restartConfirmed: () => webUpdates.restartConfirmed(),
+      restartWhenIdle: () => webUpdates.restartWhenIdle(),
+      cancelRestartWhenIdle: () => webUpdates.cancelRestartWhenIdle(),
       dismiss: () => done(admin('updates.dismiss')),
       releaseNotes: (version, options) =>
         admin(
@@ -1126,7 +1159,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         cloudEnabled: false,
         status: null,
       }),
-      onChanged: (listener) => adminEvent('updates.changed', (event) => listener(event.status)),
+      onChanged: (listener) => webUpdates.onChanged(listener),
       onBetaChanged: () => () => {},
     },
     // Computer use drives the apps of the host; paired devices can only read its status.
@@ -1146,6 +1179,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       hide: async () => {},
       close: async () => {},
       newTab: () => unsupported('show the browser'),
+      restoreTab: () => unsupported('show the browser'),
       selectTab: () => unsupported('show the browser'),
       closeTab: () => unsupported('show the browser'),
       revokeTab: () => unsupported('show the browser'),
@@ -1177,6 +1211,9 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       transfer: async () => false,
       answerAsk: () => unsupported('show the browser'),
       answerOrigin: () => unsupported('show the browser'),
+      answerDialog: () => unsupported('show the browser'),
+      acceptCertError: () => unsupported('show the browser'),
+      revokeCertException: () => unsupported('show the browser'),
       allowedSites: async () => [],
       removeAllowedSite: () => unsupported('show the browser'),
       clearData: () => unsupported('show the browser'),

@@ -6,6 +6,7 @@
 import { randomBytes } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
+import type { ContinuePausedInfo } from '@shared/agent-host'
 import {
   DEFAULT_EXTEND_DURATION_MINUTES,
   DEFAULT_EXTEND_ROUNDS,
@@ -16,9 +17,11 @@ import {
   MAX_TASK_STEPS,
   isBackArrow,
   isInAutoModelPool,
+  matchesStepAllowedPath,
   normalizeAutoModelPool,
   stepIndex,
   stepModeOf,
+  stepPermissionCapMode,
   stepPrefixOf,
   workflowShortName,
   type AutoModelCandidate,
@@ -26,6 +29,7 @@ import {
   type BlockedReason,
   type CheckLine,
   type CheckNext,
+  type CheckNextWait,
   type CircuitBreakerKind,
   type PickCheck,
   type PickedBy,
@@ -68,6 +72,7 @@ import {
   CODEX_COLLABORATION_OPTION_ID,
   explicitTaskPermission,
   modeOptionIdFor,
+  narrowTaskPermissionPolicy,
   resolveStepPermissionPolicy,
   type TaskPermissionPolicy,
   type WorkflowPermissionMode,
@@ -89,6 +94,7 @@ import {
   TASK_ID,
   type HeldPick,
   type LaneRecord,
+  type PathBase,
   type RoundRecord,
   type TaskRecord,
   type WaitingRecord,
@@ -167,6 +173,8 @@ export interface TaskStepStart {
   task: SessionTaskRef
   /** The step's role, by its reference; its session is given the role's instructions. */
   role?: string
+  /** Optional relative file/folder allowlist constraining edits inside this step session. */
+  allowedPaths?: string[]
 }
 
 /** How a Kettu-originated prompt to a step session was handled. */
@@ -450,6 +458,8 @@ export interface PickResult {
 /** A used-up plan limit stopped the session's last turn; it carries on at `continuesAt`, if ever. */
 export interface StepLimit {
   continuesAt: number | null
+  continuePaused?: ContinuePausedInfo
+  limitResetsAt?: number | null
 }
 
 /** How a step session's hooks reach the engine; set once it exists. */
@@ -547,9 +557,17 @@ interface PrecheckedReport {
     left: string[]
     error: string | null
   }
+  outside?: OutsideFiles
+}
+
+/** The files a step changed outside its `allowed_paths`, or why they could not be told. */
+interface OutsideFiles {
+  files: string[]
+  error: string | null
 }
 
 const MAX_UNCOMMITTED_LISTED = 50
+const MAX_OUTSIDE_LISTED = 50
 
 type MultiRepoWorktree = WorktreeRecord & {
   repositories: NonNullable<WorktreeRecord['repositories']>
@@ -2760,6 +2778,8 @@ export class TaskEngine implements TaskSessionHooks {
       createdLaneWorktree = lanePrep.created
       const merged = await this.mergeArrivalsForLaunch(taskId, roundId, task, round)
       if (!merged) return
+      // A retried round keeps its first record, so what it changed before the retry still counts.
+      const pathBase = round.pathBase ?? (await this.recordPathBase(task, round))
       const localResolveAttachment = await this.resolveLocalPromptAttachments(
         taskId,
         roundId,
@@ -2793,6 +2813,10 @@ export class TaskEngine implements TaskSessionHooks {
           }
           // Before the prompt goes, so what the agent writes counts as this round's.
           round.startedAt = this.now()
+          if (pathBase && !round.pathBase) {
+            round.pathBase = pathBase
+            this.save(task)
+          }
           const existingSessionId = round.sessionId
           if (existingSessionId && this.deps.sessions.has(existingSessionId)) {
             this.bySession.set(existingSessionId, { taskId, roundId })
@@ -2886,6 +2910,9 @@ export class TaskEngine implements TaskSessionHooks {
               title: round.generatedTitle ?? this.stepFallbackTitle(task, round),
               task: this.buildStepTaskRef(task, round),
               ...(step.role === undefined ? {} : { role: step.role }),
+              ...(step.allowedPaths && step.allowedPaths.length > 0
+                ? { allowedPaths: [...step.allowedPaths] }
+                : {}),
             },
           }
         },
@@ -3196,6 +3223,118 @@ export class TaskEngine implements TaskSessionHooks {
       }
     }
     return { left, error: null }
+  }
+
+  /** The repositories in the folder a round works in, or the one that folder is part of. */
+  private async pathRoots(
+    folder: string,
+    worktree: WorktreeRecord | null,
+  ): Promise<{ cwd: string; prefix: string }[]> {
+    if (!isMultiRepoWorktree(worktree)) {
+      return (await this.deps.git.isRepo(folder)) ? [{ cwd: folder, prefix: '' }] : []
+    }
+    const platform = pathPlatformFor(folder)
+    const roots: { cwd: string; prefix: string }[] = []
+    for (const { path: repo } of worktree.repositories) {
+      if (samePath(repo, folder, platform) || isInside(folder, repo, platform)) {
+        roots.push({ cwd: folder, prefix: '' })
+      } else if (isInside(repo, folder, platform)) {
+        roots.push({ cwd: repo, prefix: repoLabel(folder, repo) })
+      }
+    }
+    return roots
+  }
+
+  /** Records the files before a step with `allowed_paths` works; undefined where nothing can be. */
+  private async recordPathBase(
+    task: TaskRecord,
+    round: RoundRecord,
+  ): Promise<PathBase[] | undefined> {
+    if (!stepOf(task.workflow, round.stepId)?.allowedPaths?.length) return undefined
+    const worktree = task.lanes.find((l) => l.id === round.lane)?.worktree ?? null
+    const folder = worktree ? worktreeWorkDir(worktree) : task.projectPath
+    const roots = await this.pathRoots(folder, worktree)
+    if (roots.length === 0) {
+      this.deps.log(
+        'warn',
+        `Changed files are not checked against allowed_paths outside Git: task=${task.id} step=${round.stepId}`,
+      )
+      return undefined
+    }
+    try {
+      return await Promise.all(
+        roots.map(async (root) => ({ ...root, tree: await this.deps.git.snapshot(root.cwd) })),
+      )
+    } catch (error) {
+      throw new Error(
+        `Could not record the files to check allowed_paths against: ${(error as Error).message}`,
+        { cause: error },
+      )
+    }
+  }
+
+  /** The files the round changed that its `allowed_paths` do not cover. */
+  private async outsideFiles(
+    task: TaskRecord,
+    round: RoundRecord,
+    signal?: AbortSignal,
+  ): Promise<OutsideFiles> {
+    const allowed = stepOf(task.workflow, round.stepId)?.allowedPaths ?? []
+    const bases = round.pathBase
+    if (!bases || allowed.length === 0) return { files: [], error: null }
+    const worktree = task.lanes.find((l) => l.id === round.lane)?.worktree ?? null
+    const entries = [...allowed]
+    if (!worktree) {
+      // Parallel steps share the project folder here, so another's own paths are not held against it.
+      const since = round.startedAt ?? round.queuedAt
+      for (const other of task.rounds) {
+        if (other.id === round.id || other.startedAt === null || other.hostId) continue
+        if (other.endedAt !== null && other.endedAt < since) continue
+        entries.push(...(stepOf(task.workflow, other.stepId)?.allowedPaths ?? []))
+      }
+    }
+    const fold = (value: string, cwd: string) =>
+      pathPlatformFor(cwd) === 'win32' ? value.toLowerCase() : value
+    // Kettu asked the step to resolve these.
+    const folder = worktree ? worktreeWorkDir(worktree) : task.projectPath
+    const conflicts = new Set(
+      (round.merge?.conflicts ?? []).map((file) =>
+        path.relative(folder, path.join(worktree?.path ?? folder, file)).replace(/\\/g, '/'),
+      ),
+    )
+    const prefixes = new Set(bases.map((base) => base.prefix))
+    const files: string[] = []
+    try {
+      for (const base of bases) {
+        const changed = await this.deps.git.changedSince(
+          base.cwd,
+          base.tree,
+          signal ? { signal } : undefined,
+        )
+        for (const name of changed) {
+          const file = base.prefix ? `${base.prefix}/${name}` : name
+          // A repository inside another shows up there as one entry; its own files are checked.
+          if (prefixes.has(file) || conflicts.has(file)) continue
+          const target = fold(file, base.cwd)
+          if (!entries.some((entry) => matchesStepAllowedPath(fold(entry, base.cwd), target))) {
+            files.push(file)
+          }
+        }
+      }
+    } catch (error) {
+      return { files: [], error: (error as Error).message || 'git failed' }
+    }
+    return { files, error: null }
+  }
+
+  /** Stops the workflow at a step that changed files outside its `allowed_paths`, naming them. */
+  private stickOutside(task: TaskRecord, round: RoundRecord, files: readonly string[]): string {
+    const more = files.length - MAX_OUTSIDE_LISTED
+    const listed = [...files.slice(0, MAX_OUTSIDE_LISTED), ...(more > 0 ? [`+${more}`] : [])]
+    this.stick(round, 'paths_outside', listed.join('\n'))
+    this.save(task)
+    this.pump()
+    return listed.join(', ')
   }
 
   /** Checks whether any real git repo in a worktree has an unfinished merge and lists remaining conflicts. */
@@ -3718,7 +3857,7 @@ export class TaskEngine implements TaskSessionHooks {
   }
 
   private resumeStuck(round: RoundRecord, byUser: boolean): boolean {
-    if (isReportStuck(round)) {
+    if (isReportStuck(round) || (byUser && isPathsStuck(round))) {
       const prev = round.stuck!
       round.state = 'working'
       round.stuck = null
@@ -3859,11 +3998,19 @@ export class TaskEngine implements TaskSessionHooks {
         return
       }
       const interactiveWorking = round.state === 'working' && isInteractiveStep(task, round.stepId)
-      if (interactiveWorking && turn.error) {
-        // 交互式步骤出现异常报错/崩溃时直接收敛为 stuck，保留错误详情且不误当正常等待用户态。
+      const structured = round.structuredReport === true || turn.structuredReport === true
+      // A reply that already holds the whole report still counts when its turn failed after it.
+      const reported =
+        structured &&
+        round.state === 'working' &&
+        !interactiveWorking &&
+        parseRemoteStepReport(turn.output ?? '').ok
+      if (turn.error && !reported) {
+        // The model call failed, so the agent did not forget to report: no reminder is sent or used
+        // up, and the step waits for Retry with the error itself.
         this.pausedByQuestion.delete(round.id)
         this.resumedFromStuck.delete(round.id)
-        this.stick(round, 'no_report', turn.error)
+        this.stick(round, round.state === 'picking' ? 'no_pick' : 'no_report', turn.error)
         this.save(task)
         this.pump()
         return
@@ -3875,7 +4022,6 @@ export class TaskEngine implements TaskSessionHooks {
         return
       }
       this.pausedByQuestion.delete(round.id)
-      const structured = round.structuredReport === true || turn.structuredReport === true
       if (structured && round.state === 'working') {
         round.structuredReport = true
         if (interactiveWorking) {
@@ -4010,7 +4156,7 @@ export class TaskEngine implements TaskSessionHooks {
           prechecked: precheckedDeliverables ? { deliverables: precheckedDeliverables } : undefined,
         },
       )
-      if (!reportResult.accepted) {
+      if (!reportResult.accepted && reportResult.next.kind !== 'stuck') {
         const failures = reportResult.checks.filter((c) => !c.ok).map((c) => c.detail ?? c.check)
         sendStructuredReminder(failures, failures.join('; ') || null)
       }
@@ -4071,7 +4217,15 @@ export class TaskEngine implements TaskSessionHooks {
     this.resumedFromStuck.delete(round.id)
     delete round.awaitingUser
     round.reminded = false
-    round.limited = { kind: 'limit', agentId: round.by.agentId, resetsAt: limit.continuesAt }
+    round.limited = {
+      kind: 'limit',
+      agentId: round.by.agentId,
+      resetsAt: limit.continuesAt,
+      ...(limit.continuePaused ? { continuePaused: { ...limit.continuePaused } } : {}),
+      ...(limit.continuePaused && typeof limit.limitResetsAt === 'number'
+        ? { limitResetsAt: limit.limitResetsAt }
+        : {}),
+    }
     return true
   }
 
@@ -4602,6 +4756,9 @@ export class TaskEngine implements TaskSessionHooks {
             projectPath: round.projectPath ?? null,
             options,
             ...(stepPermission?.level ? { permissionMode: stepPermission.level } : {}),
+            ...(step.allowedPaths && step.allowedPaths.length > 0
+              ? { allowedPaths: [...step.allowedPaths] }
+              : {}),
             prompt: [
               {
                 type: 'text' as const,
@@ -4939,10 +5096,10 @@ export class TaskEngine implements TaskSessionHooks {
 
         const remoteInteractive = isInteractiveStep(task, round.stepId)
         if (
-          remoteInteractive &&
+          (remoteInteractive || !parsed.ok) &&
           (summary.status === 'failed' || summary.lastTurn?.reason === 'failed')
         ) {
-          // 远端交互式步骤异常报错时不吞错，直接收敛为 stuck。
+          // As for a local step, a failed turn is no missing report: it waits with its error.
           const detail = summary.lastTurn?.error ?? 'Remote step failed'
           this.stick(round, 'no_report', detail)
           this.save(task)
@@ -5318,6 +5475,16 @@ export class TaskEngine implements TaskSessionHooks {
               error: checked.error,
             }
           }
+
+          if (snapRound.pathBase && !snapRound.merge) {
+            deadline.throwIfAborted('verify_deliverables')
+            const gitStart = Date.now()
+            prechecked.outside = await deadline.race(
+              this.outsideFiles(snapTask, snapRound, deadline.signal),
+              'verify_deliverables',
+            )
+            metrics.gitVerifyMs += Date.now() - gitStart
+          }
         }
 
         // 阶段 3：带取消/超时感知地进入全局锁，复核轮次一致性并原子提交。
@@ -5460,6 +5627,23 @@ export class TaskEngine implements TaskSessionHooks {
     const closed = this.closedReportResult(task, round)
     if (closed) return closed
     line('step_open', true)
+    const checkPaths = async (known?: OutsideFiles): Promise<ReportResult | null> => {
+      if (!round.pathBase) return null
+      const outside = known ?? (await this.outsideFiles(task, round, deadline?.signal))
+      deadline?.throwIfAborted('commit')
+      if (outside.error !== null) {
+        line(
+          'allowed_paths',
+          false,
+          `Could not check the changed files against allowed_paths (${outside.error}). Resolve the Git error and report again.`,
+        )
+        return refused()
+      }
+      if (outside.files.length === 0) return null
+      const listed = this.stickOutside(task, round, outside.files)
+      line('allowed_paths', false, `This step changed files outside its allowed_paths: ${listed}.`)
+      return { accepted: false, checks, next: { kind: 'stuck' }, facts: null }
+    }
     if (round.asking) {
       // Reconcile against live pending requests in memory so already-settled or empty-answer
       // questions never deadlock report_step, and include actionable details when a real one blocks.
@@ -5597,9 +5781,18 @@ export class TaskEngine implements TaskSessionHooks {
           `The merge is not committed yet${conflicts.length > 0 ? `; these files still conflict: ${conflicts.join(', ')}` : ''}. Resolve and commit it.`,
         )
       } else if (round.merge.lanes.length > 0) {
+        // The step's own changes are told apart before Kettu merges the other branches' into them.
+        const refusal = await checkPaths()
+        if (refusal) return refusal
         // Verify resolved branches via ancestry and merge any remaining arrival branches.
         const firstLaneBefore = round.merge.lanes[0]
         const ok = await this.mergeArrivals(task, round, commitSignal)
+        if (round.pathBase) {
+          // A merge that failed runs again when the step is retried, which records the files anew.
+          if (ok) round.pathBase = await this.recordPathBase(task, round)
+          else if (round.state === 'stuck') delete round.pathBase
+          this.save(task)
+        }
         deadline?.throwIfAborted('commit')
         const left = round.merge as RoundRecord['merge']
         if (!ok) {
@@ -5648,6 +5841,9 @@ export class TaskEngine implements TaskSessionHooks {
       }
     }
     if (checks.some((c) => !c.ok) || !outcome) return refused()
+    const pathsRefusal = await checkPaths(hadMerge ? undefined : mode.prechecked?.outside)
+    if (pathsRefusal) return pathsRefusal
+    if (round.pathBase) line('allowed_paths', true)
 
     // Final abort check before mutating task/round state.
     deadline?.throwIfAborted('commit')
@@ -5974,16 +6170,94 @@ export class TaskEngine implements TaskSessionHooks {
     return next
   }
 
-  /** Says whether the steps an arrow reached start, wait for a join or wait for the user. */
+  /**
+   * Classifies reached targets into started, waiting (join/blocker/breaker), or person steps,
+   * preserving uniform kinds and emitting `mixed` when parallel targets diverge.
+   */
   private nextOf(task: TaskRecord, next: CheckNext): CheckNext {
-    if (next.kind !== 'start') return next
-    const waiting = next.steps.filter((id) => task.waiting.some((w) => w.stepId === id))
-    if (waiting.length === next.steps.length) return { kind: 'wait', steps: next.steps }
-    const person = next.steps.filter((id) =>
-      task.rounds.some((r) => r.stepId === id && r.state === 'person'),
+    if (next.kind !== 'start' || next.steps.length === 0) return next
+    const targets = [...new Set(next.steps)]
+    const breakerTripped = task.circuitBreaker?.tripped != null
+    const started: string[] = []
+    const waitingSteps: string[] = []
+    const waitingRecords: WaitingRecord[] = []
+    const person: string[] = []
+
+    for (const id of targets) {
+      const waiting = task.waiting.find((w) => w.stepId === id)
+      if (waiting) {
+        waitingSteps.push(id)
+        waitingRecords.push(waiting)
+        continue
+      }
+      const latest = task.rounds.findLast((r) => r.stepId === id)
+      if (latest?.state === 'person') {
+        person.push(id)
+        continue
+      }
+      // If a sibling target tripped the round breaker mid-advance, pump() skips the whole task,
+      // so an already-queued agent round will not start until the user extends the breaker.
+      if (breakerTripped && latest?.state === 'queued') {
+        waitingSteps.push(id)
+        continue
+      }
+      started.push(id)
+    }
+
+    const categories =
+      (started.length > 0 ? 1 : 0) + (waitingSteps.length > 0 ? 1 : 0) + (person.length > 0 ? 1 : 0)
+
+    if (categories <= 1) {
+      if (waitingSteps.length > 0) {
+        return { kind: 'wait', ...this.waitDetailsOf(task, waitingSteps, waitingRecords) }
+      }
+      if (person.length > 0) return { kind: 'person', steps: person }
+      return { kind: 'start', steps: started }
+    }
+
+    return {
+      kind: 'mixed',
+      ...(started.length > 0 ? { started } : {}),
+      ...(waitingSteps.length > 0
+        ? { waiting: this.waitDetailsOf(task, waitingSteps, waitingRecords) }
+        : {}),
+      ...(person.length > 0 ? { person } : {}),
+    }
+  }
+
+  private waitDetailsOf(
+    task: TaskRecord,
+    steps: string[],
+    waitingRecords: readonly WaitingRecord[],
+  ): CheckNextWait {
+    const tripped = task.circuitBreaker?.tripped ?? null
+    if (tripped) {
+      const reason =
+        tripped.kind === 'max_rounds'
+          ? `task reached its round limit (${tripped.limit}) and is paused for the user to extend or stop it`
+          : `task reached its duration limit (${tripped.limit}m) and is paused for the user to extend or stop it`
+      return { steps, reason, needsUser: true }
+    }
+    const blockedEntries = waitingRecords.filter(
+      (w): w is WaitingRecord & { blocked: BlockedReason } => w.blocked !== null,
     )
-    if (person.length === next.steps.length) return { kind: 'person', steps: next.steps }
-    return next
+    if (blockedEntries.length === 0) {
+      return { steps }
+    }
+    const needsUser = blockedEntries.some((w) => w.blocked.kind !== 'picking')
+    const reasons =
+      waitingRecords.length === 1
+        ? [formatBlockedWaitReason(blockedEntries[0]!.blocked)]
+        : waitingRecords.map((w) =>
+            w.blocked !== null
+              ? `${w.stepId}: ${formatBlockedWaitReason(w.blocked)}`
+              : `${w.stepId}: waiting for other parallel branches to finish`,
+          )
+    return {
+      steps,
+      reason: reasons.join('; '),
+      needsUser,
+    }
   }
 
   /**
@@ -6623,6 +6897,16 @@ export class TaskEngine implements TaskSessionHooks {
             : t('tasks.outcomeRequired', { step: step.name }),
         )
       }
+      // Completing a step already stopped for its paths means the user has seen the files listed.
+      if (!isPathsStuck(round)) {
+        const outside = await this.outsideFiles(task, round, this.closeController.signal)
+        if (outside.error !== null) throw new HostError('conflict', outside.error)
+        if (outside.files.length > 0) {
+          this.stickOutside(task, round, outside.files)
+          if (round.sessionId) void this.deps.sessions.cancel(round.sessionId).catch(() => {})
+          return this.view(task)
+        }
+      }
       this.leaveWorking(round)
       if (round.sessionId) {
         if (round.hostId) {
@@ -6681,9 +6965,25 @@ export class TaskEngine implements TaskSessionHooks {
       ) {
         throw invalidParams(t('tasks.attachmentsNotAllowed'))
       }
+      const hasInput = Boolean(text || choice || rawAttachments.length > 0)
+      let personOutcome: WorkflowOutcome | undefined
+      if (step.by === 'you' && (hasInput || params.outcome !== undefined)) {
+        if (params.outcome !== undefined) {
+          personOutcome = outcomeOf(step, params.outcome)
+          if (!personOutcome) {
+            throw invalidParams(t('tasks.noOutcome', { step: step.name, outcome: params.outcome }))
+          }
+        } else if (choice && outcomeOf(step, choice)) {
+          personOutcome = outcomeOf(step, choice)
+        } else if (step.outcomes.length === 1) {
+          personOutcome = step.outcomes[0]
+        }
+        if (personOutcome && step.input?.required === true && !hasInput) {
+          throw invalidParams(t('tasks.inputRequired'))
+        }
+      }
       const { materialized: attachments, releaseIds } =
         await this.materializeInputAttachments(rawAttachments)
-      const hasInput = Boolean(text || choice || attachments.length > 0)
       const userInput: StepUserInput | null = hasInput
         ? {
             text: text || null,
@@ -6729,38 +7029,26 @@ export class TaskEngine implements TaskSessionHooks {
       }
       this.advance(task)
 
-      if (step.by === 'you' && (hasInput || params.outcome !== undefined)) {
+      if (personOutcome) {
         const fresh = task.rounds.findLast((r) => r.stepId === step.id && r.state === 'person')
         if (fresh) {
-          const outcome = params.outcome
-            ? outcomeOf(step, params.outcome)
-            : choice && outcomeOf(step, choice)
-              ? outcomeOf(step, choice)
-              : step.outcomes.length === 1
-                ? step.outcomes[0]
-                : undefined
-          if (outcome) {
-            if (step.input?.required === true && !hasInput) {
-              throw invalidParams(t('tasks.inputRequired'))
-            }
-            fresh.userInput = userInput ?? { text: null, at: this.now() }
-            const noteParts = [
-              choice && choice !== outcome.name ? choice : null,
-              text || null,
-            ].filter(Boolean)
-            fresh.outcome = outcome.name
-            fresh.note = noteParts.length > 0 ? noteParts.join('\n\n') : null
-            fresh.startedAt ??= fresh.queuedAt
-            const summary = [choice, text].filter(Boolean).join(' · ')
-            if (summary) {
-              this.maybeGenerateStepTitle(task, fresh, summary, {
-                directTitle: firstLine(summary).slice(0, 48),
-              })
-            }
-            await this.follow(task, fresh)
-            await this.releaseInputAttachments(releaseIds)
-            return this.view(task)
+          fresh.userInput = userInput ?? { text: null, at: this.now() }
+          const noteParts = [
+            choice && choice !== personOutcome.name ? choice : null,
+            text || null,
+          ].filter(Boolean)
+          fresh.outcome = personOutcome.name
+          fresh.note = noteParts.length > 0 ? noteParts.join('\n\n') : null
+          fresh.startedAt ??= fresh.queuedAt
+          const summary = [choice, text].filter(Boolean).join(' · ')
+          if (summary) {
+            this.maybeGenerateStepTitle(task, fresh, summary, {
+              directTitle: firstLine(summary).slice(0, 48),
+            })
           }
+          await this.follow(task, fresh)
+          await this.releaseInputAttachments(releaseIds)
+          return this.view(task)
         }
       }
 
@@ -6851,7 +7139,11 @@ export class TaskEngine implements TaskSessionHooks {
         }
       }
     } else if (round?.stuck) {
-      const reason = round.stuck.reason
+      const { reason, detail } = round.stuck
+      const outsideText =
+        reason === 'paths_outside'
+          ? `This step changed files outside its allowed_paths:\n${detail ?? ''}\n\nUndo those changes before you report the step again; Kettu checks the files once more.`
+          : null
       round.stuck = null
       delete round.awaitingUser
       round.retryNote = text
@@ -6876,7 +7168,12 @@ export class TaskEngine implements TaskSessionHooks {
           round.picks = { needed, made: [], refusals: 0 }
           if (round.sessionId) void this.message(round.sessionId, reminderPrompt(true))
         } else await this.afterReport(task, round)
-      } else if (reason === 'no_report' || reason === 'no_pick' || reason === 'picks_refused') {
+      } else if (
+        reason === 'no_report' ||
+        reason === 'no_pick' ||
+        reason === 'picks_refused' ||
+        reason === 'paths_outside'
+      ) {
         round.state = round.picks ? 'picking' : 'working'
         round.reminded = false
         if (round.picks) round.picks.refusals = 0
@@ -6885,6 +7182,7 @@ export class TaskEngine implements TaskSessionHooks {
           const step = stepOf(task.workflow, stepId)!
           const message = [
             text,
+            outsideText,
             interactive ? structuredCarryOnPrompt(true) : remoteReminderPrompt(step, []),
           ]
             .filter(Boolean)
@@ -6902,6 +7200,7 @@ export class TaskEngine implements TaskSessionHooks {
           const step = stepOf(task.workflow, stepId)!
           const message = [
             text,
+            outsideText,
             interactive ? structuredCarryOnPrompt(true) : remoteReminderPrompt(step, []),
           ]
             .filter(Boolean)
@@ -6910,6 +7209,7 @@ export class TaskEngine implements TaskSessionHooks {
         } else {
           const message = [
             text,
+            outsideText,
             interactive ? carryOnPrompt(false, true) : reminderPrompt(round.state === 'picking'),
           ]
             .filter(Boolean)
@@ -7827,7 +8127,8 @@ export class TaskEngine implements TaskSessionHooks {
 
   /**
    * Resolves the effective permission policy for one step:
-   * task pin override > workflow pin override > task-level permission policy.
+   * task pin override > workflow pin override > task-level permission policy narrowed by any
+   * step-declared `options.permission` ceiling (which narrows only and never widens).
    */
   private stepPermissionOf(task: TaskRecord, stepId: string): TaskPermissionPolicy | null {
     const taskPin = task.pins[stepId]
@@ -7838,7 +8139,17 @@ export class TaskEngine implements TaskSessionHooks {
         : wfPin?.permissionMode !== undefined
           ? wfPin.permissionMode
           : null
-    return resolveStepPermissionPolicy(task.permission ?? null, override)
+    if (override !== null) {
+      return resolveStepPermissionPolicy(task.permission ?? null, override)
+    }
+    const step = stepOf(task.workflow, stepId)
+    if (step?.permission) {
+      return narrowTaskPermissionPolicy(task.permission ?? null, {
+        level: stepPermissionCapMode(step.permission),
+        ...(step.permission === 'read-only' ? { readOnly: true } : {}),
+      })
+    }
+    return resolveStepPermissionPolicy(task.permission ?? null, null)
   }
 
   private async factsFor(task: TaskRecord, stepIds: string[]): Promise<PickFacts> {
@@ -8119,6 +8430,11 @@ function isReportStuck(round: RoundRecord): boolean {
   return round.state === 'stuck' && round.stuck?.reason === 'no_report' && round.picks === null
 }
 
+/** Unlike a missing report, this waits for the user: the agent cannot report again by itself. */
+function isPathsStuck(round: RoundRecord): boolean {
+  return round.state === 'stuck' && round.stuck?.reason === 'paths_outside'
+}
+
 function isPickStuck(round: RoundRecord): boolean {
   return (
     round.state === 'stuck' &&
@@ -8142,4 +8458,69 @@ function formatAskingRejection(items: readonly PendingSessionRequest[]): string 
   const listed = items.slice(0, 3).map(formatPendingRequest).join('; ')
   const more = items.length > 3 ? ` (+${items.length - 3} more)` : ''
   return `A question or request is still waiting for the user (${listed}${more}). End your turn and wait for their reply before calling report_step.`
+}
+
+function formatBlockedWaitReason(blocked: BlockedReason): string {
+  switch (blocked.kind) {
+    case 'limit':
+      if (blocked.continuePaused?.reason === 'cold_cache') {
+        const suffix =
+          typeof blocked.limitResetsAt === 'number'
+            ? ` (resets at ${new Date(blocked.limitResetsAt).toISOString()}; automatic continue paused because prompt cache will expire)`
+            : ' (automatic continue paused because prompt cache will expire)'
+        return `agent ${blocked.agentId} hit its plan limit${suffix}`
+      }
+      return blocked.resetsAt !== null
+        ? `agent ${blocked.agentId} hit its plan limit (resets at ${new Date(blocked.resetsAt).toISOString()})`
+        : `agent ${blocked.agentId} hit its plan limit`
+    case 'unusable':
+      switch (blocked.why) {
+        case 'disabled':
+          return `agent ${blocked.agentId} is disabled`
+        case 'removed':
+          return `agent ${blocked.agentId} is not installed or was removed`
+        case 'harness':
+          return `agent ${blocked.agentId} cannot run workflow steps`
+        case 'model':
+          return `the selected model for agent ${blocked.agentId} is unavailable`
+        case 'effort':
+          return `the selected effort for agent ${blocked.agentId} is unavailable`
+        case 'no_kettu':
+          return `agent ${blocked.agentId} does not have Kettu MCP enabled`
+        case 'not_ready':
+          return `agent ${blocked.agentId} is not ready`
+        default: {
+          const exhaustiveWhy: never = blocked.why
+          return `agent ${blocked.agentId} is unavailable (${String(exhaustiveWhy)})`
+        }
+      }
+    case 'tools':
+      return `required tools are missing (${blocked.missing.join(', ')})`
+    case 'no_agent':
+      return 'no eligible agent is available'
+    case 'no_picker':
+      return 'no agent is pinned or picked'
+    case 'picking':
+      return 'another step is still picking who runs it'
+    case 'host_offline':
+      return `target host "${blocked.host}" is offline`
+    case 'host_unknown':
+      return `target host "${blocked.host}" was not found or is not paired`
+    case 'project_unknown':
+      return `project "${blocked.project}" was not found on host "${blocked.host}"`
+    case 'pool_unavailable':
+      if (blocked.empty) return 'the Auto model pool is empty'
+      if (blocked.issues.length > 0 && blocked.issues.every((issue) => issue.why === 'limit')) {
+        return 'all candidates in the Auto model pool hit plan limits'
+      }
+      return 'no candidate in the Auto model pool is currently available'
+    case 'pool_conflict':
+      return blocked.conflict === 'review'
+        ? 'no eligible Auto pool candidate is available without sharing a model with the reviewed step'
+        : "the pinned model is outside the task's Auto model pool"
+    default: {
+      const exhaustive: never = blocked
+      return String(exhaustive)
+    }
+  }
 }

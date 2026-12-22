@@ -2,9 +2,9 @@
 // connected, followed through its events and written there. The rest is this browser's own and
 // stays in its localStorage, as a window's would stay with that window.
 
+import { sanitizeHostWorkspaces } from '@shared/host-workspaces'
 import { isNotificationSoundTiming, normalizeNotificationSounds } from '@shared/notification-sounds'
 import { readProjectSortMode } from '@shared/project-sort'
-import { readSidebarPinsMode } from '@shared/sidebar-pins'
 import {
   HOST_SETTING_KEYS,
   READ_ONLY_HOST_SETTING_KEYS,
@@ -16,16 +16,21 @@ import {
 } from '@shared/remote/host-admin'
 import {
   DEFAULT_SETTINGS,
-  isCodeSize,
   isConversationWidth,
   isEffortStyle,
+  isTerminalFontSize,
   isTokenUnit,
+  migrateCodeSize,
   normalizeAppIcon,
+  normalizeTextSize,
   normalizeTrayIconColor,
   normalizeTrayIconStyle,
   normalizeToolbarSettings,
+  normalizeZoom,
   readSidebarOrder,
+  readSidebarArrangement,
   readSidebarPages,
+  readSidebarStyle,
   readUsageIndicators,
   type SettingsFile,
   type SettingsPatch,
@@ -48,7 +53,11 @@ export interface SettingsLink {
 
 type Section = Exclude<
   keyof SettingsFile,
-  'version' | 'agentRegistrationVersion' | 'remoteDirectVersion' | 'startedSessionsLimitsVersion'
+  | 'version'
+  | 'agentRegistrationVersion'
+  | 'remoteDirectVersion'
+  | 'startedSessionsLimitsVersion'
+  | 'usageLogsVersion'
 >
 
 /** The keys this browser keeps, by section: every key the host does not take. */
@@ -58,7 +67,9 @@ const CLIENT_KEYS: Partial<Record<Section, readonly string[]>> = Object.fromEntr
       section === 'version' ||
       section === 'agentRegistrationVersion' ||
       section === 'remoteDirectVersion' ||
-      section === 'startedSessionsLimitsVersion'
+      section === 'startedSessionsLimitsVersion' ||
+      section === 'usageLogsVersion' ||
+      section === 'hostWorkspaces'
     ) {
       return []
     }
@@ -203,16 +214,19 @@ function read(storage: Pick<Storage, 'getItem'> | null): SettingsPatch {
 }
 
 /** What this browser stores: its own keys of each section. */
-function clientPart(settings: SettingsFile): Record<string, Record<string, unknown>> {
-  return Object.fromEntries(
-    Object.entries(CLIENT_KEYS).map(([section, keys]) => {
-      const values = settings[section as Section] as Record<string, unknown>
-      return [
-        section,
-        Object.fromEntries(keys.filter((k) => k in values).map((k) => [k, values[k]])),
-      ]
-    }),
-  )
+function clientPart(settings: SettingsFile): Record<string, unknown> {
+  return {
+    ...Object.fromEntries(
+      Object.entries(CLIENT_KEYS).map(([section, keys]) => {
+        const values = settings[section as Section] as Record<string, unknown>
+        return [
+          section,
+          Object.fromEntries(keys.filter((k) => k in values).map((k) => [k, values[k]])),
+        ]
+      }),
+    ),
+    hostWorkspaces: settings.hostWorkspaces,
+  }
 }
 
 /**
@@ -278,18 +292,38 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     effortStyle: isEffortStyle(next.appearance.effortStyle)
       ? next.appearance.effortStyle
       : DEFAULT_SETTINGS.appearance.effortStyle,
-    codeSize: isCodeSize(next.appearance.codeSize)
-      ? next.appearance.codeSize
-      : DEFAULT_SETTINGS.appearance.codeSize,
+    textSize:
+      normalizeTextSize(
+        rawAppearance && 'textSize' in rawAppearance
+          ? rawAppearance.textSize
+          : next.appearance.textSize,
+      ) ?? DEFAULT_SETTINGS.appearance.textSize,
+    codeSize:
+      migrateCodeSize(
+        rawAppearance && 'codeSize' in rawAppearance
+          ? rawAppearance.codeSize
+          : next.appearance.codeSize,
+      ) ?? DEFAULT_SETTINGS.appearance.codeSize,
+    zoom:
+      normalizeZoom(
+        rawAppearance && 'zoom' in rawAppearance ? rawAppearance.zoom : next.appearance.zoom,
+      ) ?? DEFAULT_SETTINGS.appearance.zoom,
     conversationWidth: isConversationWidth(next.appearance.conversationWidth)
       ? next.appearance.conversationWidth
       : DEFAULT_SETTINGS.appearance.conversationWidth,
-    sidebarPins: readSidebarPinsMode(next.appearance.sidebarPins),
+    sidebarStyle: readSidebarStyle(next.appearance.sidebarStyle),
+    sidebarArrangement: readSidebarArrangement(next.appearance.sidebarArrangement),
     projectSort: readProjectSortMode(next.appearance.projectSort),
     sidebarOrder: readSidebarOrder(next.appearance.sidebarOrder),
     sidebarHidden: readSidebarPages(next.appearance.sidebarHidden),
     ...toolbar,
     trayWidgets: readTrayWidgets(next.appearance.trayWidgets),
+  }
+  next.terminal = {
+    ...next.terminal,
+    fontSize: isTerminalFontSize(next.terminal.fontSize)
+      ? next.terminal.fontSize
+      : DEFAULT_SETTINGS.terminal.fontSize,
   }
   next.usage = {
     ...next.usage,
@@ -329,5 +363,8 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     overrides: sanitizeShortcutOverrides(givenOverrides),
     toggleWindow: sanitizeToggleWindowShortcut(givenToggleWindow),
   }
+  next.hostWorkspaces = sanitizeHostWorkspaces(
+    patch.hostWorkspaces !== undefined ? patch.hostWorkspaces : settings.hostWorkspaces,
+  )
   return next
 }

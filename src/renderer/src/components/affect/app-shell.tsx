@@ -71,6 +71,7 @@ import {
   resolvePopoverAnchor,
 } from "../../lib/affect-popover";
 import { useBackLayer } from "@renderer/stores/back-layers";
+import { useOverlayPresence } from "@renderer/stores/overlays";
 import { ThemeRegionBackground } from "@renderer/components/theme-region-background";
 import { armStopGuard } from "@renderer/features/session/composer/stop-guard";
 import { attachGlideFill, supportsFineHover } from "@renderer/lib/glide-fill";
@@ -260,6 +261,10 @@ export type AppShellProps = {
   userTools?: ReactNode;
   /** Your own list under the menu in place of Projects and the chats, e.g. one that groups them by host */
   list?: ReactNode;
+  /** Custom sidebar body under the head (used by Activity bar layout to replace switcher, nav, list and foot) */
+  sidebarBody?: ReactNode;
+  /** Sidebar layout style: classic (default) or activity bar (keeps a 52 px icon column when collapsed/narrow) */
+  sidebarStyle?: "classic" | "activity";
   /** Cards at the bottom of the sidebar, over the account row, e.g. notices */
   footCards?: ReactNode;
   /** Collapsed state, controlled; with onCollapsedChange the shell asks instead of folding on its own. On a narrow screen a change opens or closes the drawer */
@@ -337,6 +342,8 @@ export function AppShell({
   userAction,
   userTools,
   list,
+  sidebarBody,
+  sidebarStyle = "classic",
   footCards,
   collapsed: collapsedProp,
   onCollapsedChange,
@@ -380,6 +387,15 @@ export function AppShell({
   const pane = { default: 360, min: 280, max: 560, ...panelWidth };
   const [sideW, setSideWOwn] = useState(side.initial ?? side.default);
   const liveSideW = useRef(sideW);
+  const lastSidebarStyle = useRef(sidebarStyle);
+  useLayoutEffect(() => {
+    if (lastSidebarStyle.current === sidebarStyle) return;
+    lastSidebarStyle.current = sidebarStyle;
+    const next = clamp(side.initial ?? side.default, side.min, side.max);
+    liveSideW.current = next;
+    root.current?.style.setProperty("--side-w", `${next}px`);
+    setSideWOwn(next);
+  }, [sidebarStyle, side.initial, side.default, side.min, side.max]);
   const [paneW, setPaneWOwn] = useState(pane.default);
   const livePaneW = useRef(paneW);
   const [paneOpen, setPaneOpen] = useState(defaultPanelOpen);
@@ -456,6 +472,7 @@ export function AppShell({
   // Narrow: an open drawer is modal – the focus moves into it, the rest of the app waits (inert) behind the scrim,
   // and when it closes the focus goes back to the button that opened it
   const overlay = narrow ? (drawer ? "side" : panel && paneOpen ? "panel" : null) : null;
+  const sideInert = sidebarStyle === "activity" ? overlay === "panel" : sideHidden || overlay === "panel";
   // Keep main inert and the scrim intercepting until the 380ms drawer slide-out finishes so
   // stray or double taps during dismissal cannot pass through onto controls behind the drawer.
   const [overlayLock, setOverlayLock] = useState<{ prev: typeof overlay; closing: boolean }>({
@@ -702,6 +719,7 @@ export function AppShell({
       style={{ "--side-w": `${liveSideW.current}px`, "--panel-w": `${livePaneW.current}px` } as CSSProperties}
       data-collapsed={(collapsed && !narrow && !peek) || undefined}
       data-peek={(collapsed && !narrow && peek) || undefined}
+      data-sidebar-style={sidebarStyle === "activity" ? "activity" : undefined}
       data-chrome={chrome}
       data-drawer={(narrow && drawer) || undefined}
       data-overlay={overlay ?? undefined}
@@ -819,14 +837,14 @@ export function AppShell({
           </span>}
         </div>
       )}
-      <aside ref={sideRef} data-kettu-region="sidebar" className="ui-as-side" data-rail={(collapsed && !narrow && !peek) || undefined} data-protected-suppressed={collapsed && !narrow && peekClosing ? "" : undefined} inert={sideHidden || overlay === "panel"}>
+      <aside ref={sideRef} data-kettu-region="sidebar" className="ui-as-side" data-rail={(collapsed && !narrow && !peek) || undefined} data-protected-suppressed={collapsed && !narrow && peekClosing ? "" : undefined} inert={sideInert}>
         <ThemeRegionBackground region="sidebar" />
         {chrome === "mac" ? (
           <>
             <header className="ui-as-side__head" data-chrome="mac" data-has-actions={sidebarActions ? "" : undefined}>
               {sidebarActions}
             </header>
-            {(backLink || switcher) && <div className="ui-as-side__ws">{backLink || switcher}</div>}
+            {!sidebarBody && (backLink || switcher) && <div className="ui-as-side__ws">{backLink || switcher}</div>}
           </>
         ) : (
           <header className="ui-as-side__head" data-has-actions={sidebarActions ? "" : undefined}>
@@ -840,6 +858,8 @@ export function AppShell({
           </header>
         )}
 
+        {sidebarBody ? sidebarBody : (
+        <>
         {/* Search, like the affectUI library's: a field with its shortcut; omitted when sidebarActions supplies a compact trigger */}
         {!sidebarActions && (
           <button ref={searchBtn} className="ui-as-side__search" type="button" title={rail ? `${labels?.search ?? "Search…"} ${labels?.searchKey ?? "⌘K"}` : undefined} aria-keyshortcuts={labels?.searchKey === "Ctrl+K" ? "Control+K" : "Meta+K"} aria-haspopup="dialog" aria-expanded={onSearch ? undefined : search} onClick={() => setSearch(true)}>
@@ -1013,6 +1033,7 @@ export function AppShell({
                 <button
                   className="ui-as-icon-btn ui-as-user-action"
                   type="button"
+                  data-kettu-slot="user-action"
                   aria-label={userAction.label}
                   aria-keyshortcuts={userAction.shortcut}
                   title={userAction.shortcut ? `${userAction.label} ${userAction.shortcut}` : userAction.label}
@@ -1078,6 +1099,8 @@ export function AppShell({
           />
           )}
         </div>
+        </>
+        )}
       </aside>
       {/* Drag handles on the edges of the main area – wide screens only; in the tab order after the sidebar and before the work area */}
       {!sideHidden && !narrow && !rail && (
@@ -1249,11 +1272,11 @@ function Resizer({
           (el.dataset.layout !== "inset" && el.closest('[data-shell="flat"]'))),
     );
     const measuredOther = edge === "left" ? otherCol : (sideRef.current?.offsetWidth ?? otherCol);
-    // Match the medium-window cap in affect.css (`min(--side-w, max(220px, 100cqi - 440px))`) so
+    // Match the medium-window cap in affect.css (`min(--side-w, max(min, 100cqi - 440px))`) so
     // dragging starts from the visible edge without a dead zone on medium-width windows.
     const cap =
       edge === "left" && isKettuFrame && appWidth > NARROW
-        ? Math.max(220, appWidth - 440)
+        ? Math.max(min, appWidth - 440)
         : max;
     const startWidth = edge === "left" ? Math.min(value, cap) : value;
 
@@ -1563,6 +1586,7 @@ export function Popover({
   const [layerId] = useState(() => nextTopLayerId("as-popover"));
   const [place, setPlace] = useState({ side, align });
   useBackLayer(open, onClose);
+  useOverlayPresence(open, { dismissible: true });
 
   // Promote into the controlled host Top Layer while open so popovers stack cleanly above
   // inline protected surfaces and inside modals stay above their owning dialog.
@@ -1916,6 +1940,7 @@ export function MenuList({
                 <button
                   type="button"
                   role="menuitem"
+                  data-kettu-slot="menu-item"
                   aria-haspopup="menu"
                   tabIndex={-1}
                   className="ui-as-menu__item"
@@ -1937,6 +1962,7 @@ export function MenuList({
               <button
                 type="button"
                 role={item.checked === undefined ? "menuitem" : "menuitemradio"}
+                data-kettu-slot="menu-item"
                 aria-checked={item.checked}
                 tabIndex={-1}
                 className="ui-as-menu__item"
@@ -3151,11 +3177,12 @@ export const css = /* css */ `
    so a toggle restyles the sidebar alone instead of the whole window */
 .ui-as-app > .ui-as-side[data-rail] > * { flex-shrink: 0; width: calc(var(--side-w, 272px) - 20px); }
 .ui-as-app > .ui-as-side[data-rail] :is(.ui-as-side__name, .ui-as-side__workspace > svg, .ui-as-side__text, .ui-as-side__count, .ui-as-user__name, .ui-as-user > svg, .ui-as-side__search > span, .ui-as-side__search > kbd) { display: none; }
-.ui-as-app[data-collapsed] :is(.ui-as-side__item, .ui-as-side__search, .ui-as-side__workspace, .ui-as-user-menu > .ui-as-user) { flex: none; width: fit-content; }
-.ui-as-app[data-collapsed] .ui-as-side__search { padding-right: 8px; }
+.ui-as-app > .ui-as-side[data-rail] :is(.ui-as-side__item, .ui-as-side__search, .ui-as-side__workspace, .ui-as-user-menu > .ui-as-user),
+.ui-as-app[data-collapsed] > .ui-as-bar--side .ui-as-side__workspace { flex: none; width: fit-content; }
+.ui-as-app > .ui-as-side[data-rail] .ui-as-side__search { padding-right: 8px; }
 /* Group titles keep their room; a short hairline stands in for the words */
-.ui-as-app[data-collapsed] .ui-as-side__label { color: transparent; white-space: nowrap; overflow: hidden; background: linear-gradient(var(--line-strong), var(--line-strong)) 0 50% / 28px 0.5px no-repeat; }
-.ui-as-app[data-collapsed] .ui-as-side__empty { visibility: hidden; }
+.ui-as-app > .ui-as-side[data-rail] .ui-as-side__label { color: transparent; white-space: nowrap; overflow: hidden; background: linear-gradient(var(--line-strong), var(--line-strong)) 0 50% / 28px 0.5px no-repeat; }
+.ui-as-app > .ui-as-side[data-rail] .ui-as-side__empty { visibility: hidden; }
 .ui-as-app > .ui-as-side[data-rail] .ui-as-side__foot > :not(.ui-as-user-menu) { display: none; }
 /* The toggle lies over the workspace logo and takes its place while the pointer is on the sidebar; a settings sidebar drops its way back and shows the toggle */
 .ui-as-app[data-collapsed] :is(.ui-as-side__head, .ui-as-bar--side) { position: relative; }

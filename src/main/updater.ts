@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { access, constants, rm } from 'node:fs/promises'
+import { access, constants, rm, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { app, autoUpdater as squirrel, BrowserWindow, dialog, shell } from 'electron'
 import type { AppUpdater, CancellationToken, ProgressInfo, UpdateFileInfo } from 'electron-updater'
@@ -84,6 +84,7 @@ import {
   dismissTarget,
   errorMessage,
   installOnQuit,
+  offSystemVolume,
   moveCancelled,
   nextState,
   offReason,
@@ -120,7 +121,12 @@ function waitBusyOf(busy: UpdateBusySummary): { sessions: number; terminals?: nu
 }
 
 function hasBusySummaryWork(busy: UpdateBusySummary): boolean {
-  return busy.sessions > 0 || busy.terminals > 0 || busy.unsavedFiles > 0
+  return (
+    busy.sessions > 0 ||
+    busy.terminals > 0 ||
+    busy.unsavedFiles > 0 ||
+    busy.probeIncomplete === true
+  )
 }
 
 function sameBusySummary(a: UpdateBusySummary, b: UpdateBusySummary): boolean {
@@ -129,6 +135,7 @@ function sameBusySummary(a: UpdateBusySummary, b: UpdateBusySummary): boolean {
     a.waitableSessions === b.waitableSessions &&
     a.terminals === b.terminals &&
     (a.backgroundTerminals ?? 0) === (b.backgroundTerminals ?? 0) &&
+    (a.probeIncomplete === true) === (b.probeIncomplete === true) &&
     a.unsavedFiles === b.unsavedFiles &&
     JSON.stringify(a.terminalDetails ?? []) === JSON.stringify(b.terminalDetails ?? [])
   )
@@ -284,7 +291,7 @@ interface NsisUpdaterInternals {
 
 /** Subset of electron-updater's AppUpdater internals cleared only if a cancelled download hangs. */
 interface AppUpdaterInternals {
-  downloadPromise?: Promise<string[]> | null
+  downloadPromise?: Promise<unknown> | null
   closeServerIfExists?: () => void
 }
 
@@ -361,7 +368,14 @@ type DownloadAttemptResult =
 
 type BaseUpdateStatus = Pick<
   UpdateStatus,
-  'state' | 'mode' | 'readOnly' | 'current' | 'updatedFrom' | 'dismissed' | 'restartWhenIdle'
+  | 'state'
+  | 'mode'
+  | 'readOnly'
+  | 'offSystemVolume'
+  | 'current'
+  | 'updatedFrom'
+  | 'dismissed'
+  | 'restartWhenIdle'
 >
 
 export interface UpdaterDeps {
@@ -436,6 +450,8 @@ export interface UpdaterDeps {
   arch?: string
   /** Test seam for macOS bundle writability check; defaults to `fs/promises.access(W_OK)`. */
   checkBundleWritable?: (bundlePath: string) => Promise<void>
+  /** Test seam for the device number of a path's volume; defaults to `fs/promises.stat`. */
+  deviceOf?: (path: string) => Promise<number>
   /** The status changed, which the windows hear too. */
   changed?(status: UpdateStatus): void
 }
@@ -477,13 +493,13 @@ export class Updater {
   private nextAttemptId = 0
   private activeAttemptId: number | null = null
   private activeAttemptCancelled = false
-  private activeUpdaterDownloadPromise: Promise<string[]> | null = null
+  private activeUpdaterDownloadPromise: Promise<unknown> | null = null
   private readonly abandonedDownloads = new Set<Promise<string[]>>()
   private ignoreLateDownloadEvents = false
   /** Stops the download the user started with Update. */
   private cancellation: CancellationToken | null = null
   private shuttingDown = false
-  /** Set once the app is known to run from a read-only volume, where Update moves it first. */
+  /** Set once the app is known to run where updates are not installed, so Update moves it first. */
   private readOnly = false
   private readonly located: Promise<void>
   /** The version of an Update that moved the app, which this launch carries on with. */
@@ -922,7 +938,7 @@ export class Updater {
   }
 
   /**
-   * The first step of Update on a read-only volume, once the quit flow has asked: moves the app
+   * The first step of Update with `readOnly` set, once the quit flow has asked: moves the app
    * to /Applications, after which the flow quits and Electron opens the copy. False when the app
    * stays where it is, with the update on offer or the failure in the state.
    */
@@ -931,10 +947,18 @@ export class Updater {
     if (state.kind !== 'available') return false
     // Electron would return true without moving or quitting, and the flow would quit for nothing.
     if (app.isInApplicationsFolder()) {
-      this.moveFailed(
-        t('updater.readOnlyVolume'),
-        'The app is in an Applications folder on a read-only volume',
-      )
+      // It takes any folder named Applications for one, on another disk too.
+      if (this.status.offSystemVolume) {
+        this.moveFailed(
+          t('updater.moveByHand'),
+          'The app is in an Applications folder off the system volume',
+        )
+      } else {
+        this.moveFailed(
+          t('updater.readOnlyVolume'),
+          'The app is in an Applications folder on a read-only volume',
+        )
+      }
       return false
     }
     this.acceptedPhase = false
@@ -2703,7 +2727,8 @@ export class Updater {
 
   private autoDownload(settings: SettingsFile): boolean {
     const { automatic } = settings.updates
-    // A read-only volume could not install it, and the launch after a move downloads as Update.
+    // Where it is not installed, Squirrel.Mac must not even prepare it, as it installs what it
+    // prepared on any quit, and the launch after a move downloads as Update.
     return (
       this.mode === 'install' &&
       !this.readOnly &&
@@ -2731,7 +2756,8 @@ export class Updater {
   /**
    * Squirrel.Mac installs nothing into an app on a read-only volume, so this tests what it tests:
    * the volume, not whether the app sits in an Applications folder. An AppImage always runs from
-   * a read-only mount, so Linux is never tested.
+   * a read-only mount, so Linux is never tested. A volume other than the system's counts too,
+   * because a failed install there may leave no app.
    */
   private async locate(): Promise<void> {
     if (this.platform !== 'darwin' || this.mode !== 'install') return
@@ -2743,18 +2769,30 @@ export class Updater {
         ? this.deps.checkBundleWritable(bundle)
         : access(bundle, constants.W_OK))
     } catch (error) {
-      if (!readOnlyVolume(error)) return
-      log.info(`${bundle} is on a read-only volume, so Update moves it to /Applications first`)
-      this.readOnly = true
-      this.publish({ ...this.status, readOnly: true })
+      if (readOnlyVolume(error)) {
+        log.info(`${bundle} is on a read-only volume, so Update moves it to /Applications first`)
+        this.readOnly = true
+        this.publish({ ...this.status, readOnly: true })
+        return
+      }
     }
+    const deviceOf = this.deps.deviceOf ?? (async (path: string) => (await stat(path)).dev)
+    try {
+      if (!(await offSystemVolume(bundle, deviceOf))) return
+    } catch (error) {
+      log.warn(`Could not tell which volume ${bundle} is on: ${errorMessage(error)}`)
+      return
+    }
+    log.info(`${bundle} is not on the system volume, so Update moves it to /Applications first`)
+    this.readOnly = true
+    this.publish({ ...this.status, readOnly: true, offSystemVolume: true })
   }
 
   /** The first launch after Update moved the app: carries on with that Update at once. */
   private async continueAfterMove(): Promise<void> {
     await this.located
     if (this.readOnly) {
-      log.warn('Still on a read-only volume after moving to /Applications')
+      log.warn('Still where updates are not installed after moving to /Applications')
       this.afterMove = null
       return
     }
@@ -3278,6 +3316,7 @@ export class Updater {
 
     let forceReject: ((error: Error) => void) | null = null
     let pendingDownload: Promise<string[]> | null = null
+    let pendingInternalDownload: Promise<unknown> | null = null
 
     const startCancelGrace = (reason: () => Error): void => {
       if (settled || cancelGraceTimer !== undefined) return
@@ -3292,15 +3331,25 @@ export class Updater {
         const internals = updater as unknown as AppUpdaterInternals
         if (pendingDownload) {
           const abandonedPromise = pendingDownload
+          const abandonedInternalPromise = pendingInternalDownload ?? pendingDownload
           this.abandonedDownloads.add(abandonedPromise)
-          const onAbandonedSettle = (): void => {
-            this.abandonedDownloads.delete(abandonedPromise)
+          const restoreActiveDownloadPromise = (): void => {
             if (this.activeUpdaterDownloadPromise && internals.downloadPromise === null) {
               internals.downloadPromise = this.activeUpdaterDownloadPromise
             }
           }
+          const onAbandonedSettle = (): void => {
+            this.abandonedDownloads.delete(abandonedPromise)
+            restoreActiveDownloadPromise()
+          }
+          if (abandonedInternalPromise !== abandonedPromise) {
+            void abandonedInternalPromise.then(
+              restoreActiveDownloadPromise,
+              restoreActiveDownloadPromise,
+            )
+          }
           void abandonedPromise.then(onAbandonedSettle, onAbandonedSettle)
-          if (internals.downloadPromise === abandonedPromise) {
+          if (internals.downloadPromise === abandonedInternalPromise) {
             internals.downloadPromise = null
           }
         }
@@ -3408,8 +3457,11 @@ export class Updater {
           finishReject(error)
           return
         }
+        const internals = updater as unknown as AppUpdaterInternals
+        const internalDownload: Promise<unknown> = internals.downloadPromise ?? download
         pendingDownload = download
-        this.activeUpdaterDownloadPromise = download
+        pendingInternalDownload = internalDownload
+        this.activeUpdaterDownloadPromise = internalDownload
         download.then(
           () => finishResolve(),
           (error: unknown) => finishReject(error),
@@ -3425,7 +3477,7 @@ export class Updater {
       if (this.activeAttemptId === attemptId) {
         this.activeAttemptId = null
       }
-      if (this.activeUpdaterDownloadPromise === pendingDownload) {
+      if (this.activeUpdaterDownloadPromise === pendingInternalDownload) {
         this.activeUpdaterDownloadPromise = null
       }
       clearTimers()
@@ -3642,6 +3694,7 @@ export class Updater {
       state: base.state,
       mode: base.mode,
       readOnly: base.readOnly,
+      ...(base.offSystemVolume ? { offSystemVolume: true } : {}),
       current: base.current,
       updatedFrom: base.updatedFrom,
       dismissed: base.dismissed,

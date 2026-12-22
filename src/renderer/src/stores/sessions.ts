@@ -11,6 +11,14 @@ import {
 import { botWorkBotId, botWorkGroupKey, botWorkGroups } from '@shared/bot-work-groups'
 import { projectGroupCollapseKey } from '@shared/project-groups'
 import {
+  getProjectOwnershipIndex,
+  normalizeProjectPathKey,
+  ownedProjectFolders,
+  sameProjectPath,
+  sessionBelongsToProject,
+  type ProjectOwnershipIndex,
+} from '@shared/project-ownership'
+import {
   orderHostSidebarItems,
   summarizeProjectActivity,
   type HostSidebarEntry,
@@ -26,6 +34,13 @@ import {
 } from '@shared/session-pin'
 import { collectVisibleSidebarOrder } from '@shared/sidebar-collapsed'
 import { prioritizeDraftRows } from '@shared/sidebar-drafts'
+import {
+  filterSidebarRowsByStatus,
+  hasMatchingSidebarRow,
+  matchesSidebarStatusFilters,
+  orderSidebarRowsActiveFirst,
+  type SidebarStatusFilter,
+} from '@shared/sidebar-view'
 import { hasMultiHostHeadings, pinsUnderHostHeadings } from '@shared/sidebar-pins'
 import type { TaskSummary } from '@shared/workflow'
 import { buildWorkflowStepRows } from '@shared/workflow-step-rows'
@@ -42,6 +57,7 @@ import {
 import {
   activeProjects,
   findProjectForPath,
+  findProjectForSession,
   hostProjectGroups,
   isProjectArchived,
   isSessionInArchivedProject,
@@ -53,8 +69,8 @@ import {
   pinnedSessionOrder,
   pinnedSessionSort,
   projectFolders,
-  projectOwnsPath,
   projectSessionSort,
+  useProjectsStore,
 } from './projects'
 import { listedTasks, needingTasks, pinnedTasks, taskExpanded } from './tasks'
 import { NO_PROJECT_GROUP, PINNED_GROUP, THIS_COMPUTER, type MainView } from './view'
@@ -689,13 +705,15 @@ function indexOf(byId: Record<string, SessionSummary>): SessionIndex {
   }
 
   for (const s of Object.values(byId)) {
-    let list = byProject.get(s.projectPath)
-    if (!list) byProject.set(s.projectPath, (list = []))
+    const projectKey = normalizeProjectPathKey(s.projectPath)
+    let list = byProject.get(projectKey)
+    if (!list) byProject.set(projectKey, (list = []))
     list.push(s)
 
     if (s.projectOwner) {
-      let owned = byOwner.get(s.projectOwner)
-      if (!owned) byOwner.set(s.projectOwner, (owned = []))
+      const ownerKey = normalizeProjectPathKey(s.projectOwner)
+      let owned = byOwner.get(ownerKey)
+      if (!owned) byOwner.set(ownerKey, (owned = []))
       owned.push(s)
     }
 
@@ -841,13 +859,13 @@ export function projectSummaries(
   const index = indexOf(byId)
   return projectPath === null
     ? (index.scratchByHost.get(hostId) ?? EMPTY_SUMMARIES)
-    : (index.byProject.get(projectPath) ?? EMPTY_SUMMARIES)
+    : (index.byProject.get(normalizeProjectPathKey(projectPath)) ?? EMPTY_SUMMARIES)
 }
 
 /**
- * Sessions belonging to a project group: across its primary path, any additional source folders,
- * and historical sessions owned by it whose secondary folder was later removed (unless another
- * project now directly owns that folder).
+ * Sessions belonging to a project group: across its primary path, any additional source folders
+ * not owned by another project under primary-path precedence, and historical sessions owned by it
+ * whose secondary folder was later removed (unless another project now directly owns that folder).
  */
 export function projectGroupSummaries(
   byId: Record<string, SessionSummary>,
@@ -858,25 +876,28 @@ export function projectGroupSummaries(
   const index = indexOf(byId)
   if (project === null) return index.scratchByHost.get(hostId) ?? EMPTY_SUMMARIES
   const folders = projectFolders(project)
-  const owned = index.byOwner.get(project.path)
+  const primaryKey = normalizeProjectPathKey(project.path)
+  const owned = index.byOwner.get(primaryKey)
+  const ownership = allProjects ? getProjectOwnershipIndex(allProjects) : null
   if (folders.length === 1 && (!owned || owned.length === 0)) {
-    return index.byProject.get(project.path) ?? EMPTY_SUMMARIES
+    const direct = index.byProject.get(primaryKey) ?? EMPTY_SUMMARIES
+    // A registered primary path owns every non-scratch session in it, so the cached list stands.
+    const ownsPrimary = !ownership || ownership.byPrimary.has(primaryKey)
+    if (ownsPrimary && !direct.some((s) => s.scratch)) return direct
   }
   const seen = new Set<string>()
   const out: SessionSummary[] = []
   for (const folder of folders) {
-    for (const s of index.byProject.get(folder) ?? EMPTY_SUMMARIES) {
-      if (seen.has(s.id)) continue
+    for (const s of index.byProject.get(normalizeProjectPathKey(folder)) ?? EMPTY_SUMMARIES) {
+      if (seen.has(s.id) || s.scratch) continue
+      if (ownership && !ownership.sessionBelongsToProject(s, project)) continue
       seen.add(s.id)
       out.push(s)
     }
   }
   for (const s of owned ?? EMPTY_SUMMARIES) {
     if (seen.has(s.id) || s.scratch) continue
-    if (allProjects) {
-      const direct = findProjectForPath(allProjects, s.projectPath)
-      if (direct && direct.path !== project.path) continue
-    }
+    if (ownership && !ownership.sessionBelongsToProject(s, project)) continue
     seen.add(s.id)
     out.push(s)
   }
@@ -1217,10 +1238,18 @@ function applyIndexChanges(
     }
   }
 
-  const byProject = updateGroupedMap(prevIndex.byProject, (s) => s.projectPath, changes)
+  const byProject = updateGroupedMap(
+    prevIndex.byProject,
+    (s) => normalizeProjectPathKey(s.projectPath),
+    changes,
+  )
   if (!byProject) return null
 
-  const byOwner = updateGroupedMap(prevIndex.byOwner, (s) => s.projectOwner || undefined, changes)
+  const byOwner = updateGroupedMap(
+    prevIndex.byOwner,
+    (s) => (s.projectOwner ? normalizeProjectPathKey(s.projectOwner) : undefined),
+    changes,
+  )
   if (!byOwner) return null
 
   const byParent = updateGroupedMap(prevIndex.byParent, (s) => s.parentId || undefined, changes)
@@ -1230,10 +1259,10 @@ function applyIndexChanges(
   // Always detach from `prevIndex.projectTrees` on an affecting change so later lazy fills never
   // leak between `prevIndex` and `nextIndex`.
   let projectTrees = prevIndex.projectTrees
-  const invalidateProjectTree = (key: string | undefined) => {
-    if (!key) return
+  const invalidateProjectTree = (folderPath: string | undefined) => {
+    if (!folderPath) return
     if (projectTrees === prevIndex.projectTrees) projectTrees = new Map(prevIndex.projectTrees)
-    projectTrees.delete(key)
+    projectTrees.delete(normalizeProjectPathKey(folderPath))
   }
   for (const { prev, next } of updated) {
     if (canAffectProjectTree(prev) || canAffectProjectTree(next)) {
@@ -2678,8 +2707,8 @@ export async function resumeInterruptedSessions(sessionIds: readonly string[]): 
 
 /** Whether a folder is the scratch folder of a session started with No project. */
 export function isScratchFolder(byId: Record<string, SessionSummary>, path: string): boolean {
-  const list = indexOf(byId).byProject.get(path)
-  return list ? list.some((s) => s.scratch) : false
+  const list = indexOf(byId).byProject.get(normalizeProjectPathKey(path))
+  return list ? list.length > 0 && list.every((s) => s.scratch) : false
 }
 
 export interface SessionNode {
@@ -2749,30 +2778,38 @@ export function sessionTree(
     }
     return cached
   }
+  const projectKey = normalizeProjectPathKey(projectPath)
   if (!shownBotIds || shownBotIds.size === 0) {
-    let cached = index.projectTrees.get(projectPath)
+    let cached = index.projectTrees.get(projectKey)
     if (!cached) {
       cached = buildTree(
         byId,
-        index.byProject.get(projectPath) ?? EMPTY_SUMMARIES,
-        (s) => projectListedSession(s) && s.projectPath === projectPath,
+        index.byProject.get(projectKey) ?? EMPTY_SUMMARIES,
+        (s) =>
+          projectListedSession(s) &&
+          !s.scratch &&
+          normalizeProjectPathKey(s.projectPath) === projectKey,
         (s) => !isGloballyPinned(s) && !s.archivedAt,
       ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
-      index.projectTrees.set(projectPath, cached)
+      index.projectTrees.set(projectKey, cached)
     }
     return cached
   }
   return buildTree(
     byId,
-    index.byProject.get(projectPath) ?? EMPTY_SUMMARIES,
-    (s) => projectListedSession(s, shownBotIds) && s.projectPath === projectPath,
+    index.byProject.get(projectKey) ?? EMPTY_SUMMARIES,
+    (s) =>
+      projectListedSession(s, shownBotIds) &&
+      !s.scratch &&
+      normalizeProjectPathKey(s.projectPath) === projectKey,
     (s) => !isGloballyPinned(s) && !s.archivedAt,
   ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
 }
 
 /**
  * Session tree for a sidebar project group, combining its primary folder, additional source
- * folders, and historical sessions owned by it whose secondary folder was later removed.
+ * folders not owned by another project, and historical sessions owned by it whose secondary
+ * folder was later removed.
  */
 export function projectSessionTree(
   byId: Record<string, SessionSummary>,
@@ -2782,7 +2819,7 @@ export function projectSessionTree(
 ): SessionNode[] {
   const index = indexOf(byId)
   const folders = projectFolders(project)
-  const owned = index.byOwner.get(project.path)
+  const owned = index.byOwner.get(normalizeProjectPathKey(project.path))
   if (folders.length === 1 && (!owned || owned.length === 0)) {
     return sessionTree(byId, project.path, null, shownBotIds)
   }
@@ -2793,11 +2830,7 @@ export function projectSessionTree(
     (s) =>
       projectListedSession(s, shownBotIds) &&
       !s.scratch &&
-      (projectOwnsPath(project, s.projectPath) ||
-        (s.projectOwner === project.path &&
-          (!allProjects ||
-            (findProjectForPath(allProjects, s.projectPath)?.path ?? project.path) ===
-              project.path))),
+      sessionBelongsToProject(s, project, allProjects),
     (s) => !isGloballyPinned(s) && !s.archivedAt,
   ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
 }
@@ -2816,7 +2849,10 @@ export function groupSessionTree(
 ): SessionNode[] {
   if (
     project &&
-    (projectFolders(project).length !== 1 || summaries.some((s) => s.projectOwner === project.path))
+    (projectFolders(project).length !== 1 ||
+      summaries.some(
+        (s) => s.projectOwner !== undefined && sameProjectPath(s.projectOwner, project.path),
+      ))
   ) {
     return projectSessionTree(
       Object.fromEntries(summaries.map((s) => [s.id, s])),
@@ -2827,12 +2863,16 @@ export function groupSessionTree(
   }
   const ids = new Set(summaries.map((s) => s.id))
   const path = project?.path ?? null
+  const projectKey = path === null ? null : normalizeProjectPathKey(path)
   return buildTree(
     ids,
     summaries,
-    path === null
+    projectKey === null
       ? (s) => listedOrigin(s) && s.scratch && hostOfSession(s) === hostId
-      : (s) => projectListedSession(s, shownBotIds) && s.projectPath === path,
+      : (s) =>
+          projectListedSession(s, shownBotIds) &&
+          !s.scratch &&
+          normalizeProjectPathKey(s.projectPath) === projectKey,
     (s) => !isGloballyPinned(s) && !s.archivedAt,
   ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
 }
@@ -3353,8 +3393,8 @@ export function compareSidebarRows(
 
 /**
  * Builds a sidebar group's combined session and task rows sorted by `mode` and optional
- * `customOrder`. With a project's key, as that project's group lists them, the Bot work sessions
- * of each Bot with two or more fold into one row.
+ * `customOrder`. With a project's key, the Bot work sessions of each Bot with two or more fold
+ * into one row.
  */
 export function sortedSidebarRows(
   nodes: readonly SessionNode[],
@@ -3429,12 +3469,16 @@ export interface SidebarView {
   away?: readonly string[]
   /** How each host's non-pinned projects and No project group are ordered. */
   projectSort?: ProjectSortMode
+  /** Whether active sessions (waiting, running, starting) float to the top inside projects and No project. */
+  activeSessionsFirst?: boolean
+  /** Active multi-select OR status filters in the sidebar. */
+  sessionStatusFilters?: readonly SidebarStatusFilter[]
   /** Session IDs holding unsent composer drafts; defaults to live `draftedIds()` when omitted. */
   draftedIds?: ReadonlySet<string>
   /** Bot IDs whose project work sessions default to shown in the project sidebar. */
   shownBotIds?: ReadonlySet<string>
-  /** Collect pinned items from all shown hosts into one top-level Pinned group. */
-  globalPins?: boolean
+  /** Flat arrangement: no host headings; every shown host's pins sit together above the projects. */
+  flat?: boolean
 }
 
 /** The key of a host's No project group; this computer's is `NO_PROJECT_GROUP`. */
@@ -3449,49 +3493,24 @@ export function hostGroup(hostId: string | null): string {
 
 /** Render collapsible host headings only in multi-host views (2 or more shown hosts). */
 function hasHostHeadings(view: SidebarView): boolean {
-  return hasMultiHostHeadings(view.hosts)
+  return hasMultiHostHeadings(view.hosts, view.flat)
 }
 
 function pinsUnderHost(view: SidebarView): boolean {
-  return pinsUnderHostHeadings(view.hosts, view.globalPins)
+  return pinsUnderHostHeadings(view.hosts, view.flat)
 }
 
-interface SessionProjectPathIndex {
-  byPrimaryPath: Map<string, Project>
-  byAnyPath: Map<string, Project>
-}
-
-const sessionProjectPathIndexes = new WeakMap<readonly Project[], SessionProjectPathIndex>()
+type SessionProjectPathIndex = ProjectOwnershipIndex<Project>
 
 function sessionProjectPathIndexOf(projects: readonly Project[]): SessionProjectPathIndex {
-  let index = sessionProjectPathIndexes.get(projects)
-  if (index) return index
-  const byPrimaryPath = new Map<string, Project>()
-  const byAnyPath = new Map<string, Project>()
-  for (const project of projects) {
-    if (!byPrimaryPath.has(project.path)) byPrimaryPath.set(project.path, project)
-    if (!byAnyPath.has(project.path)) byAnyPath.set(project.path, project)
-  }
-  for (const project of projects) {
-    const folders = project.folders
-    if (!folders) continue
-    for (const folder of folders) {
-      if (!byAnyPath.has(folder)) byAnyPath.set(folder, project)
-    }
-  }
-  index = { byPrimaryPath, byAnyPath }
-  sessionProjectPathIndexes.set(projects, index)
-  return index
+  return getProjectOwnershipIndex(projects)
 }
 
 function lookupProjectForSessionIndexed(
   index: SessionProjectPathIndex,
-  session: Pick<SessionSummary, 'projectPath' | 'projectOwner'>,
+  session: Pick<SessionSummary, 'projectPath' | 'projectOwner'> & { scratch?: boolean },
 ): Project | undefined {
-  return (
-    index.byAnyPath.get(session.projectPath) ??
-    (session.projectOwner ? index.byPrimaryPath.get(session.projectOwner) : undefined)
-  )
+  return index.ownerForSession(session)
 }
 
 function isSessionInArchivedProjectIndexed(
@@ -3499,7 +3518,7 @@ function isSessionInArchivedProjectIndexed(
   index: SessionProjectPathIndex,
 ): boolean {
   if (session.scratch) return false
-  const owner = lookupProjectForSessionIndexed(index, session)
+  const owner = index.ownerForSession(session)
   return owner !== undefined && isProjectArchived(owner)
 }
 
@@ -3513,8 +3532,9 @@ function archivedTaskActivityByPath(tasks: Record<string, TaskSummary>): Map<str
     const task = tasks[key]
     if (!task || task.archivedAt == null) continue
     const candidate = task.updatedAt || 0
-    const prev = cached.get(task.projectPath) ?? 0
-    if (candidate > prev) cached.set(task.projectPath, candidate)
+    const pathKey = normalizeProjectPathKey(task.projectPath)
+    const prev = cached.get(pathKey) ?? 0
+    if (candidate > prev) cached.set(pathKey, candidate)
   }
   archivedTaskActivityCache.set(tasks, cached)
   return cached
@@ -3544,11 +3564,22 @@ function recordEvictedArchivedActivity(summary: SessionSummary): void {
     }
     return
   }
+  const owner = findProjectForSession(useProjectsStore.getState().projects, summary)
+  if (owner) {
+    const key = normalizeProjectPathKey(owner.path)
+    const prev = evictedArchivedProjectActivity.get(key) ?? 0
+    if (activityAt > prev) {
+      evictedArchivedProjectActivity.set(key, activityAt)
+      evictedActivityVersion++
+    }
+    return
+  }
   for (const target of [summary.projectPath, summary.projectOwner]) {
     if (!target) continue
-    const prev = evictedArchivedProjectActivity.get(target) ?? 0
+    const key = normalizeProjectPathKey(target)
+    const prev = evictedArchivedProjectActivity.get(key) ?? 0
     if (activityAt > prev) {
-      evictedArchivedProjectActivity.set(target, activityAt)
+      evictedArchivedProjectActivity.set(key, activityAt)
       evictedActivityVersion++
     }
   }
@@ -3567,7 +3598,7 @@ function projectArchivedActivityAt(
   shownBotIds?: ReadonlySet<string>,
 ): number {
   const index = indexOf(byId)
-  const folders = projectFolders(project)
+  const ownedFolders = ownedProjectFolders(project, allProjects)
   const cached = index.archivedProjectActivity.get(project.path)
   let latest: number
   if (
@@ -3581,8 +3612,8 @@ function projectArchivedActivityAt(
   } else {
     latest = project.lastActivityAt ?? 0
     if (project.lastActivityAt === undefined) {
-      for (const folder of folders) {
-        const evicted = evictedArchivedProjectActivity.get(folder) ?? 0
+      for (const folder of ownedFolders) {
+        const evicted = evictedArchivedProjectActivity.get(normalizeProjectPathKey(folder)) ?? 0
         if (evicted > latest) latest = evicted
       }
     }
@@ -3592,15 +3623,7 @@ function projectArchivedActivityAt(
       if (summary.parentId === null) {
         if (summary.archivedAt == null) continue
         if (!projectListedSession(summary, shownBotIds) || summary.scratch) continue
-        if (
-          !projectOwnsPath(project, summary.projectPath) &&
-          !(
-            summary.projectOwner === project.path &&
-            (projectIndex.byAnyPath.get(summary.projectPath)?.path ?? project.path) === project.path
-          )
-        ) {
-          continue
-        }
+        if (!projectIndex.sessionBelongsToProject(summary, project)) continue
         const candidate = Math.max(summary.updatedAt || 0, summary.interrupted?.at ?? 0)
         if (candidate > latest) latest = candidate
         continue
@@ -3622,15 +3645,7 @@ function projectArchivedActivityAt(
         continue
       }
       if (!projectListedSession(root, shownBotIds) || root.scratch) continue
-      if (
-        !projectOwnsPath(project, root.projectPath) &&
-        !(
-          root.projectOwner === project.path &&
-          (projectIndex.byAnyPath.get(root.projectPath)?.path ?? project.path) === project.path
-        )
-      ) {
-        continue
-      }
+      if (!projectIndex.sessionBelongsToProject(root, project)) continue
       const candidate = Math.max(summary.updatedAt || 0, summary.interrupted?.at ?? 0)
       if (candidate > latest) latest = candidate
     }
@@ -3643,8 +3658,8 @@ function projectArchivedActivityAt(
     })
   }
   const taskActivity = archivedTaskActivityByPath(tasks)
-  for (const folder of folders) {
-    const candidate = taskActivity.get(folder) ?? 0
+  for (const folder of ownedFolders) {
+    const candidate = taskActivity.get(normalizeProjectPathKey(folder)) ?? 0
     if (candidate > latest) latest = candidate
   }
   return latest
@@ -3738,7 +3753,7 @@ export function hostOrderedSidebarEntries(params: {
         ? (project) =>
             summarizeProjectActivity(
               projectSessionTree(byId, project, allProjects, shownBotIds),
-              listedTasks(tasks, projectFolders(project)),
+              listedTasks(tasks, ownedProjectFolders(project, allProjects)),
               {
                 away,
                 baselineActivityAt: projectArchivedActivityAt(
@@ -3778,6 +3793,20 @@ export function visibleOrder(
 ): string[] {
   const hosts = view.hosts ?? [null]
   const activeDraftedIds = view.draftedIds ?? getDraftedIds()
+  const activeFirst = view.activeSessionsFirst === true
+  const statusFilters = view.sessionStatusFilters ?? []
+  const hasFilters = statusFilters.length > 0
+  const awaySet = new Set(view.away ?? [])
+  const isHostAway = (hostId: string | null) => hostId !== null && awaySet.has(hostId)
+  const isRowAway = (row: SidebarRow) => {
+    if (row.kind === 'session') return isHostAway(hostOfSession(row.node.summary))
+    if (row.kind === 'task') return isHostAway(hostOfPath(row.task.projectPath))
+    if (row.kind === 'bot-work') {
+      const first = row.nodes[0]
+      return first ? isHostAway(hostOfSession(first.summary)) : false
+    }
+    return false
+  }
   const visibleProjects = activeProjects(projects)
   const isArchivedPath = (path: string) => {
     const owner = findProjectForPath(projects, path)
@@ -3788,21 +3817,55 @@ export function visibleOrder(
     !isSessionInArchivedProject(node.summary, projects)
   const shownTask = (task: TaskSummary) =>
     hosts.includes(hostOfPath(task.projectPath)) && !isArchivedPath(task.projectPath)
-  const reachable = (path: string) => {
-    const hostId = hostOfPath(path)
-    return !(hostId !== null && view.away?.includes(hostId))
+  const computeProjectRows = (project: Project): SidebarRow[] => {
+    const sortMode = projectSessionSort(project)
+    const away = isHostAway(hostOfPath(project.path))
+    const prioritized = prioritizeDraftRows(
+      sortedSidebarRows(
+        projectSessionTree(byId, project, projects, view.shownBotIds),
+        listedTasks(tasks, ownedProjectFolders(project, projects)),
+        sortMode,
+        project.sessionOrder,
+        'top',
+        undefined,
+        project.path,
+      ),
+      activeDraftedIds,
+      { sortMode },
+    )
+    const ordered = orderSidebarRowsActiveFirst(prioritized, { enabled: activeFirst, away }).rows
+    return hasFilters ? filterSidebarRowsByStatus(ordered, statusFilters, { away }) : ordered
+  }
+  const computeNoProjectRows = (hostId: string | null): SidebarRow[] => {
+    const sortMode = noProjectSessionSort(noProjects, hostId)
+    const away = isHostAway(hostId)
+    const prioritized = prioritizeDraftRows(
+      sortedSidebarRows(
+        sessionTree(byId, null, hostId),
+        [],
+        sortMode,
+        noProjectSessionOrder(noProjects, hostId),
+        'top',
+      ),
+      activeDraftedIds,
+      { sortMode },
+    )
+    const ordered = orderSidebarRowsActiveFirst(prioritized, { enabled: activeFirst, away }).rows
+    return hasFilters ? filterSidebarRowsByStatus(ordered, statusFilters, { away }) : ordered
   }
 
   return collectVisibleSidebarOrder<Project, SessionNode, SidebarRow>(view, {
-    needsYouRows: () =>
-      sidebarRows(
-        needsYouTree(byId).filter((n) => shown(n) && reachable(n.summary.projectPath)),
-        needingTasks(tasks).filter((t) => shownTask(t) && reachable(t.projectPath)),
-        byActivity,
-      ),
-    pinnedFolders: () => pinnedFolders(visibleProjects, noProjects, hosts),
-    pinnedRows: (hostId) =>
-      sortedSidebarRows(
+    pinnedFolders: () => {
+      const folders = pinnedFolders(visibleProjects, noProjects, hosts)
+      if (!hasFilters) return folders
+      return folders.filter((folder) =>
+        folder.project
+          ? computeProjectRows(folder.project).length > 0
+          : computeNoProjectRows(folder.hostId).length > 0,
+      )
+    },
+    pinnedRows: (hostId) => {
+      const rows = sortedSidebarRows(
         pinnedTree(byId).filter(
           (node) => shown(node) && (hostId === undefined || hostOfSession(node.summary) === hostId),
         ),
@@ -3813,11 +3876,13 @@ export function visibleOrder(
         pinnedSessionSort(noProjects),
         pinnedSessionOrder(noProjects),
         'bottom',
-      ),
+      )
+      return hasFilters ? filterSidebarRowsByStatus(rows, statusFilters, { away: isRowAway }) : rows
+    },
     hostEntries: (hostId) => {
       const own = visibleProjects.filter((p) => p.pinnedAt == null && hostOfPath(p.path) === hostId)
       const groups = hostProjectGroups(projectGroups, hostId)
-      return hostOrderedSidebarEntries({
+      const entries = hostOrderedSidebarEntries({
         mode: view.projectSort ?? 'manual',
         hostId,
         projects: own,
@@ -3825,42 +3890,29 @@ export function visibleOrder(
         groups,
         noProjectPinned: noProjectPinned(noProjects, hostId),
         noProjectLastActivityAt: noProjects[noProjectKey(hostId)]?.lastActivityAt,
-        away: hostId !== null && (view.away?.includes(hostId) ?? false),
+        away: isHostAway(hostId),
         byId,
         tasks,
         shownBotIds: view.shownBotIds,
       })
+      if (!hasFilters) return entries
+      const filtered: HostSidebarEntry<Project>[] = []
+      for (const entry of entries) {
+        if (entry.kind === 'no-project') {
+          if (computeNoProjectRows(hostId).length > 0) filtered.push(entry)
+        } else if (entry.kind === 'project') {
+          if (computeProjectRows(entry.project).length > 0) filtered.push(entry)
+        } else {
+          const matchingProjects = entry.projects.filter((p) => computeProjectRows(p).length > 0)
+          if (matchingProjects.length > 0) {
+            filtered.push({ ...entry, projects: matchingProjects })
+          }
+        }
+      }
+      return filtered
     },
-    projectRows: (project) => {
-      const sortMode = projectSessionSort(project)
-      return prioritizeDraftRows(
-        sortedSidebarRows(
-          projectSessionTree(byId, project, projects, view.shownBotIds),
-          listedTasks(tasks, projectFolders(project)),
-          sortMode,
-          project.sessionOrder,
-          'top',
-          undefined,
-          project.path,
-        ),
-        activeDraftedIds,
-        { sortMode },
-      )
-    },
-    noProjectRows: (hostId) => {
-      const sortMode = noProjectSessionSort(noProjects, hostId)
-      return prioritizeDraftRows(
-        sortedSidebarRows(
-          sessionTree(byId, null, hostId),
-          [],
-          sortMode,
-          noProjectSessionOrder(noProjects, hostId),
-          'top',
-        ),
-        activeDraftedIds,
-        { sortMode },
-      )
-    },
+    projectRows: computeProjectRows,
+    noProjectRows: computeNoProjectRows,
     isTaskExpanded: (row) => taskExpanded(view, row.id, byId, row.origin?.summary.id),
     hostOfPath,
     keys: {
@@ -3935,6 +3987,7 @@ function isFastVisibleSession(
   sessionId: string,
   projectGroups: Readonly<Record<string, ProjectGroup[]>> = {},
 ): boolean {
+  if (view.sessionStatusFilters && view.sessionStatusFilters.length > 0) return false
   const s = byId[sessionId]
   if (
     !s ||
@@ -3954,8 +4007,8 @@ function isFastVisibleSession(
   for (const key in tasks) {
     if (tasks[key]?.from?.sessionId === sessionId) return false
   }
-  // With host headings and per-host pins, pins sit under their host's heading; with globalPins on,
-  // pins collect into the top-level Pinned group above the hosts.
+  // With host headings and per-host pins, pins sit under their host's heading; with flat on,
+  // pins sit together above the projects.
   const hostHidden = hasHostHeadings(view) && !!view.collapsedProjects[hostGroup(hostId)]
   const pinsHidden = pinsUnderHost(view) ? hostHidden : !!view.collapsedProjects[PINNED_GROUP]
   if (isGloballyPinned(s)) {
@@ -3986,8 +4039,14 @@ function isFrontVisibleInSidebar(
   front: string,
 ): boolean {
   const hosts = view.hosts ?? [null]
+  const statusFilters = view.sessionStatusFilters ?? []
+  const hasFilters = statusFilters.length > 0
+  const isHostAway = (hostId: string | null) =>
+    hostId !== null && Boolean(view.away?.includes(hostId))
+  const rowMatches = (row: SidebarRow, hostId: string | null) =>
+    !hasFilters || matchesSidebarStatusFilters(row, statusFilters, { away: isHostAway(hostId) })
   const isArchivedPath = (path: string) => {
-    const owner = projectIndex.byAnyPath.get(path)
+    const owner = projectIndex.ownerForPath(path)
     return owner !== undefined && isProjectArchived(owner)
   }
   const shownNode = (node: SessionNode) =>
@@ -4003,6 +4062,30 @@ function isFrontVisibleInSidebar(
     hasHostHeadings(view) && !!view.collapsedProjects[hostGroup(hostId)]
   const pinsHiddenFor = (hostId: string | null) =>
     pinsUnderHost(view) ? hostHiddenFor(hostId) : !!view.collapsedProjects[PINNED_GROUP]
+  /** The session whose row `task` took in its group, as `buildSidebarRows` joins them. */
+  const originOf = (task: TaskSummary): SessionNode | undefined => {
+    const originId = task.from?.sessionId
+    if (!originId) return undefined
+    if (task.pinnedAt != null) {
+      const hostId = hostOfPath(task.projectPath)
+      const inGroup = (host: string | null) => !pinsUnderHost(view) || host === hostId
+      const groupTasks = pinnedTasks(tasks).filter(
+        (t) => shownTask(t) && inGroup(hostOfPath(t.projectPath)),
+      )
+      if (latestAdoptingTask(groupTasks, originId)?.id !== task.id) return undefined
+      return pinnedTree(byId).find(
+        (node) =>
+          node.summary.id === originId && shownNode(node) && inGroup(hostOfSession(node.summary)),
+      )
+    }
+    const project = projectIndex.ownerForPath(task.projectPath)
+    if (!project) return undefined
+    const groupTasks = listedTasks(tasks, ownedProjectFolders(project, projects))
+    if (latestAdoptingTask(groupTasks, originId)?.id !== task.id) return undefined
+    return projectSessionTree(byId, project, projects, view.shownBotIds).find(
+      (node) => node.summary.id === originId,
+    )
+  }
 
   // 1. Needs you (multi-host only; top-level rows only, open = false).
   if (view.hosts) {
@@ -4035,8 +4118,11 @@ function isFrontVisibleInSidebar(
     const task = tasks[front]
     if (!task || task.archivedAt != null || !shownTask(task)) return false
     const hostId = hostOfPath(task.projectPath)
+    if (!rowMatches({ kind: 'task', id: task.id, task, origin: originOf(task) }, hostId)) {
+      return false
+    }
     if (task.pinnedAt != null) return !pinsHiddenFor(hostId)
-    const project = projectIndex.byAnyPath.get(task.projectPath)
+    const project = projectIndex.ownerForPath(task.projectPath)
     if (!project || isProjectArchived(project)) return false
     return isProjectFolderExpanded(view, project, hostId, projectGroups)
   }
@@ -4059,11 +4145,21 @@ function isFrontVisibleInSidebar(
               )
               const adopting = latestAdoptingTask(groupTasks, root.id)
               if (adopting) {
-                if (front === root.id && taskExpanded(view, adopting.id, byId, root.id)) return true
+                if (
+                  rowMatches(
+                    { kind: 'task', id: adopting.id, task: adopting, origin: rootNode },
+                    hostId,
+                  ) &&
+                  front === root.id &&
+                  taskExpanded(view, adopting.id, byId, root.id)
+                ) {
+                  return true
+                }
               } else if (
-                front === root.id ||
-                (Boolean(view.expandedParents[root.id]) &&
-                  rootNode.children.some((child) => child.summary.id === front))
+                rowMatches({ kind: 'session', id: rootNode.summary.id, node: rootNode }, hostId) &&
+                (front === root.id ||
+                  (Boolean(view.expandedParents[root.id]) &&
+                    rootNode.children.some((child) => child.summary.id === front)))
               ) {
                 return true
               }
@@ -4080,6 +4176,7 @@ function isFrontVisibleInSidebar(
             )
             if (
               rootNode &&
+              rowMatches({ kind: 'session', id: rootNode.summary.id, node: rootNode }, hostId) &&
               (front === root.id ||
                 (Boolean(view.expandedParents[root.id]) &&
                   rootNode.children.some((child) => child.summary.id === front)))
@@ -4097,18 +4194,37 @@ function isFrontVisibleInSidebar(
             const projectTree = projectSessionTree(byId, project, projects, view.shownBotIds)
             const rootNode = projectTree.find((node) => node.summary.id === root.id)
             if (rootNode) {
-              const groupTasks = listedTasks(tasks, projectFolders(project))
+              const groupTasks = listedTasks(tasks, ownedProjectFolders(project, projects))
               const adopting = latestAdoptingTask(groupTasks, root.id)
               // A Bot's work folded into its row shows no session until the row opens.
               const folded = botWorkRowOf(projectTree, groupTasks, project.path, root.id)
-              const hiddenInFold = folded !== undefined && !view.expandedParents[folded.id]
+              const filteredFolded =
+                folded && hasFilters
+                  ? filterSidebarRowsByStatus([folded], statusFilters, {
+                      away: isHostAway(hostId),
+                    })[0]
+                  : folded
+              const hiddenInFold =
+                filteredFolded !== undefined &&
+                filteredFolded.kind === 'bot-work' &&
+                !view.expandedParents[filteredFolded.id]
               if (hiddenInFold) return false
               if (adopting) {
-                if (front === root.id && taskExpanded(view, adopting.id, byId, root.id)) return true
+                if (
+                  rowMatches(
+                    { kind: 'task', id: adopting.id, task: adopting, origin: rootNode },
+                    hostId,
+                  ) &&
+                  front === root.id &&
+                  taskExpanded(view, adopting.id, byId, root.id)
+                ) {
+                  return true
+                }
               } else if (
-                front === root.id ||
-                (Boolean(view.expandedParents[root.id]) &&
-                  rootNode.children.some((child) => child.summary.id === front))
+                rowMatches({ kind: 'session', id: rootNode.summary.id, node: rootNode }, hostId) &&
+                (front === root.id ||
+                  (Boolean(view.expandedParents[root.id]) &&
+                    rootNode.children.some((child) => child.summary.id === front)))
               ) {
                 return true
               }
@@ -4123,44 +4239,16 @@ function isFrontVisibleInSidebar(
   const isStepVisibleOnTask = (task: TaskSummary): boolean => {
     if (task.archivedAt != null || !shownTask(task)) return false
     const hostId = hostOfPath(task.projectPath)
-    let originId: string | undefined
     if (task.pinnedAt != null) {
       if (pinsHiddenFor(hostId)) return false
-      if (task.from?.sessionId) {
-        const candidateOrigin = task.from.sessionId
-        const groupTasks = pinnedTasks(tasks).filter(
-          (t) => shownTask(t) && (!pinsUnderHost(view) || hostOfPath(t.projectPath) === hostId),
-        )
-        if (
-          latestAdoptingTask(groupTasks, candidateOrigin)?.id === task.id &&
-          pinnedTree(byId).some(
-            (node) =>
-              node.summary.id === candidateOrigin &&
-              shownNode(node) &&
-              (!pinsUnderHost(view) || hostOfSession(node.summary) === hostId),
-          )
-        ) {
-          originId = candidateOrigin
-        }
-      }
     } else {
-      const project = projectIndex.byAnyPath.get(task.projectPath)
+      const project = projectIndex.ownerForPath(task.projectPath)
       if (!project || isProjectArchived(project)) return false
       if (!isProjectFolderExpanded(view, project, hostId, projectGroups)) return false
-      if (task.from?.sessionId) {
-        const candidateOrigin = task.from.sessionId
-        const groupTasks = listedTasks(tasks, projectFolders(project))
-        if (
-          latestAdoptingTask(groupTasks, candidateOrigin)?.id === task.id &&
-          projectSessionTree(byId, project, projects, view.shownBotIds).some(
-            (node) => node.summary.id === candidateOrigin,
-          )
-        ) {
-          originId = candidateOrigin
-        }
-      }
     }
-    if (!taskExpanded(view, task.id, byId, originId)) return false
+    const origin = originOf(task)
+    if (!rowMatches({ kind: 'task', id: task.id, task, origin }, hostId)) return false
+    if (!taskExpanded(view, task.id, byId, origin?.summary.id)) return false
     return buildWorkflowStepRows(task).some((step) => step.id === front)
   }
 
@@ -4226,9 +4314,13 @@ export function sidebarTabStop(
     return { kind: 'session', id: front }
   }
   const hosts = view.hosts ?? [null]
+  const statusFilters = view.sessionStatusFilters ?? []
+  const hasFilters = statusFilters.length > 0
+  const isHostAway = (hostId: string | null) =>
+    hostId !== null && Boolean(view.away?.includes(hostId))
   const visibleProjects = activeProjects(projects)
   const isArchivedPath = (path: string) => {
-    const owner = projectIndex.byAnyPath.get(path)
+    const owner = projectIndex.ownerForPath(path)
     return owner !== undefined && isProjectArchived(owner)
   }
   const shown = (node: SessionNode) =>
@@ -4236,22 +4328,67 @@ export function sidebarTabStop(
     !isSessionInArchivedProjectIndexed(node.summary, projectIndex)
   const shownTask = (task: TaskSummary) =>
     hosts.includes(hostOfPath(task.projectPath)) && !isArchivedPath(task.projectPath)
-  // A pinned No project shows only while it has sessions; a pinned project shows without.
+  const projectHasRows = (project: Project): boolean => {
+    const tree = projectSessionTree(byId, project, projects, view.shownBotIds)
+    const projectTasks = listedTasks(tasks, ownedProjectFolders(project, projects))
+    if (!hasFilters) return tree.length > 0 || projectTasks.length > 0
+    return hasMatchingSidebarRow(buildSidebarRows(tree, projectTasks), statusFilters, {
+      away: isHostAway(hostOfPath(project.path)),
+    })
+  }
+  const noProjectHasRows = (hostId: string | null): boolean => {
+    const tree = sessionTree(byId, null, hostId)
+    if (!hasFilters) return tree.length > 0
+    return hasMatchingSidebarRow(buildSidebarRows(tree, []), statusFilters, {
+      away: isHostAway(hostId),
+    })
+  }
+  // A pinned No project shows only while it has sessions; a pinned project shows without (unless filtered).
   const hasPins = (on: readonly (string | null)[]) =>
-    pinnedFolders(visibleProjects, noProjects, on).some(
-      (folder) => folder.project || sessionTree(byId, null, folder.hostId).length > 0,
+    pinnedFolders(visibleProjects, noProjects, on).some((folder) =>
+      folder.project
+        ? !hasFilters || projectHasRows(folder.project)
+        : noProjectHasRows(folder.hostId),
     ) ||
-    pinnedTree(byId).some((node) => shown(node) && on.includes(hostOfSession(node.summary))) ||
-    pinnedTasks(tasks).some((task) => shownTask(task) && on.includes(hostOfPath(task.projectPath)))
-  // With per-host pins under host headings, each host's heading takes the stop for its pins.
-  if (!pinsUnderHost(view) && hasPins(hosts)) return { kind: 'group', key: PINNED_GROUP }
+    pinnedTree(byId).some(
+      (node) =>
+        shown(node) &&
+        on.includes(hostOfSession(node.summary)) &&
+        (!hasFilters ||
+          matchesSidebarStatusFilters(
+            { kind: 'session', id: node.summary.id, node },
+            statusFilters,
+            { away: isHostAway(hostOfSession(node.summary)) },
+          )),
+    ) ||
+    pinnedTasks(tasks).some(
+      (task) =>
+        shownTask(task) &&
+        on.includes(hostOfPath(task.projectPath)) &&
+        (!hasFilters ||
+          matchesSidebarStatusFilters({ kind: 'task', id: task.id, task }, statusFilters, {
+            away: isHostAway(hostOfPath(task.projectPath)),
+          })),
+    )
+  // With per-host pins under host headings, each host's heading takes the stop for its pins;
+  // otherwise the pins have no heading, so their first folder takes it.
+  if (!pinsUnderHost(view) && hasPins(hosts)) {
+    const folder = pinnedFolders(visibleProjects, noProjects, hosts).find((entry) =>
+      entry.project ? !hasFilters || projectHasRows(entry.project) : noProjectHasRows(entry.hostId),
+    )
+    if (folder) {
+      return { kind: 'group', key: folder.project?.path ?? noProjectGroup(folder.hostId) }
+    }
+  }
   let firstStopKey: string | undefined
   for (const hostId of hosts) {
     if (
       hasHostHeadings(view) &&
       (view.collapsedProjects[hostGroup(hostId)] || (pinsUnderHost(view) && hasPins([hostId])))
     ) {
-      return { kind: 'group', key: hostGroup(hostId) }
+      if (!hasFilters || (pinsUnderHost(view) && hasPins([hostId]))) {
+        return { kind: 'group', key: hostGroup(hostId) }
+      }
     }
     const own = visibleProjects.filter((p) => p.pinnedAt == null && hostOfPath(p.path) === hostId)
     const groups = hostProjectGroups(projectGroups, hostId)
@@ -4263,40 +4400,31 @@ export function sidebarTabStop(
       groups,
       noProjectPinned: noProjectPinned(noProjects, hostId),
       noProjectLastActivityAt: noProjects[noProjectKey(hostId)]?.lastActivityAt,
-      away: hostId !== null && (view.away?.includes(hostId) ?? false),
+      away: isHostAway(hostId),
       byId,
       tasks,
       shownBotIds: view.shownBotIds,
     })
     for (const entry of entries) {
       if (entry.kind === 'no-project') {
-        return { kind: 'group', key: entry.key }
-      }
-      if (entry.kind === 'project') {
-        firstStopKey ??= entry.key
-        if (
-          projectSessionTree(byId, entry.project, projects, view.shownBotIds).length > 0 ||
-          listedTasks(tasks, projectFolders(entry.project)).length > 0
-        ) {
-          return { kind: 'group', key: entry.key }
-        }
+        if (noProjectHasRows(hostId)) return { kind: 'group', key: entry.key }
         continue
       }
+      if (entry.kind === 'project') {
+        if (hasFilters && !projectHasRows(entry.project)) continue
+        firstStopKey ??= entry.key
+        if (projectHasRows(entry.project)) return { kind: 'group', key: entry.key }
+        continue
+      }
+      const matchingInGroup = hasFilters ? entry.projects.filter(projectHasRows) : entry.projects
+      if (hasFilters && matchingInGroup.length === 0) continue
       firstStopKey ??= entry.key
       if (view.collapsedProjects[entry.key]) {
-        const hasActivity = entry.projects.some(
-          (p) =>
-            projectSessionTree(byId, p, projects, view.shownBotIds).length > 0 ||
-            listedTasks(tasks, projectFolders(p)).length > 0,
-        )
+        const hasActivity = matchingInGroup.some(projectHasRows)
         if (hasActivity) return { kind: 'group', key: entry.key }
         continue
       }
-      const project = entry.projects.find(
-        (p) =>
-          projectSessionTree(byId, p, projects, view.shownBotIds).length > 0 ||
-          listedTasks(tasks, projectFolders(p)).length > 0,
-      )
+      const project = matchingInGroup.find(projectHasRows)
       if (project) return { kind: 'group', key: project.path }
     }
   }

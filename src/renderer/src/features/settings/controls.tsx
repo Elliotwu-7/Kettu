@@ -35,9 +35,6 @@ import { LoadingDots } from './loading'
 
 export { LoadingDots, Skel, type SkelShape } from './loading'
 
-/** The width of Settings' confirmations, whose sentences run longer than most. */
-export const CONFIRM = 'data-[size=default]:sm:max-w-105'
-
 /** A field's label above it, as the Cloudflare account and a custom proxy take them. */
 export const FIELD_LABEL = 'k-field'
 
@@ -114,6 +111,7 @@ export function SettingSwitch({
       <button
         type="button"
         role="switch"
+        data-kettu-slot="switch"
         aria-checked={checked}
         aria-label={label}
         disabled={disabled}
@@ -248,7 +246,7 @@ export function Pill({
           ? undefined
           : 'warn'
   return (
-    <span className={cn('ui-ss-badge', className)} data-tone={dataTone}>
+    <span data-kettu-slot="badge" className={cn('ui-ss-badge', className)} data-tone={dataTone}>
       {children}
     </span>
   )
@@ -275,6 +273,7 @@ export function Meter({
     <span className="k-meter">
       <span
         role="progressbar"
+        data-kettu-slot="progress"
         aria-label={label}
         aria-valuenow={Math.round(value)}
         aria-valuemin={0}
@@ -305,7 +304,9 @@ export function CommandLine({ command, label }: { command: string; label?: strin
 
 /** A field in a row, in the settings' look. */
 export function SetInput({ className, ...props }: ComponentProps<'input'>) {
-  return <input className={cn('ui-sg-input k-input', className)} {...props} />
+  return (
+    <input data-kettu-slot="input" className={cn('ui-sg-input k-input', className)} {...props} />
+  )
 }
 
 function isComposingInput(event: Event): boolean {
@@ -351,6 +352,7 @@ export function FindField({
       <input
         ref={ref}
         type="text"
+        data-kettu-slot="input"
         value={shown}
         autoFocus={autoFocus}
         autoComplete="off"
@@ -416,6 +418,7 @@ export function SettingSelect<T extends string>({
   label,
   value,
   options,
+  selected,
   onChange,
   disabled,
   placeholder,
@@ -437,6 +440,13 @@ export function SettingSelect<T extends string>({
     /** Red, for a choice that removes a safeguard, as Full access does. */
     danger?: boolean
   }[]
+  /** Trigger display fallback when `value` is intentionally omitted from selectable `options`. */
+  selected?: {
+    label: string
+    icon?: ReactNode
+    meta?: string
+    danger?: boolean
+  }
   onChange: (value: T) => void
   disabled?: boolean
   /** 当前值未匹配到任何选项时展示的占位提示文案。 */
@@ -448,7 +458,8 @@ export function SettingSelect<T extends string>({
   align?: 'start' | 'end'
 }) {
   const chosen = options.find((o) => o.value === value)
-  const isPlaceholder = !chosen && Boolean(placeholder)
+  const shown = chosen ?? selected
+  const isPlaceholder = !shown && Boolean(placeholder)
   const isFull = fullWidth || !!className?.split(/\s+/).includes('k-select--full')
   return (
     <>
@@ -470,6 +481,7 @@ export function SettingSelect<T extends string>({
         trigger={({ open, toggle }) => (
           <button
             type="button"
+            data-kettu-slot="select"
             className={cn('ui-ss-select k-select', isFull && 'k-select--full', className)}
             aria-label={label}
             aria-haspopup="menu"
@@ -478,10 +490,10 @@ export function SettingSelect<T extends string>({
             onClick={toggle}
           >
             <SelectFace
-              mark={chosen?.icon}
-              value={chosen?.label ?? placeholder ?? ''}
-              meta={chosen?.meta}
-              danger={chosen?.danger}
+              mark={shown?.icon}
+              value={shown?.label ?? placeholder ?? ''}
+              meta={shown?.meta}
+              danger={shown?.danger}
               placeholder={isPlaceholder}
               chevrons={isFull}
             />

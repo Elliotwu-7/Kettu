@@ -63,6 +63,7 @@ import type {
   PluginRemoteInboxStatus,
 } from '@shared/plugin-remote'
 import { parsePluginSyncBackendId } from '@shared/plugin-sync'
+import { PortRequestError } from '@shared/port-rpc'
 import { protocolBridgeFile } from '@shared/protocol-bridge'
 import type { ComputerHold } from '@shared/computer-use'
 import type { SettingFacts } from '@shared/host-control'
@@ -154,6 +155,10 @@ import { bundledIslandHelperFile, spawnIslandHelper } from './island/helper'
 import { IslandHostPort } from './island/host-port'
 import { IslandSnapshotWriter, islandSnapshotPath } from './island/snapshot'
 import { ClientNativePluginHost, resolveRemoteDesktopDevBinary } from './native-plugins/host'
+import {
+  mirrorSourcesFromSignedList,
+  type NativePluginFetchResponse,
+} from './native-plugins/manifest'
 import { ensureProtocolBridge, registerProtocolBridge } from './native-plugins/protocol-bridge'
 import {
   RemoteDesktopHostService,
@@ -168,13 +173,19 @@ import {
   registerTrayIpc,
 } from './ipc'
 import { configurePageRecovery } from './page-recovery'
+import { hasPageRecoveryFlag } from '@shared/page-recovery'
 import { RELEASE_NOTES_CACHE_FILE } from './release-notes-cache'
 import { Reports } from './report'
 import { createStorageCleanupService } from './storage-cleanup'
 import { MediaGrants, mediaScheme, serveMedia } from './media'
 import { createLogger } from './log'
 import { installMenu, syncAlwaysOnTopMenu } from './menu'
-import { isOpenedAtLogin, startMode, syncLoginItem } from './login-item'
+import {
+  applyLoginItemChange,
+  isOpenedAtLogin,
+  startMode,
+  syncLoginItemOnStartup,
+} from './login-item'
 import {
   configureThemeSoundResolver,
   notifyAttention,
@@ -186,7 +197,7 @@ import {
   RepeatedNotices,
 } from './notifications'
 import { notificationSoundPlayer } from './notification-sound'
-import { IdleSleepBlocker } from './power-save'
+import { createPowerSaveBackend, IdleSleepBlocker } from './power-save'
 import {
   BrowserProxySync,
   CustomProxyAuthHandler,
@@ -223,6 +234,7 @@ import {
 import { checkRelayHere, createPinnedRelayFetch } from '../remote-host/relay-net'
 import { accessKeyEnd, relayComboInit } from '@shared/remote/own-relay'
 import { relayReport } from '@shared/remote/status'
+import { withSessions } from '@shared/remote/sessions'
 import { EXIT_FLUSH_OPTIONS, flushBeforeExit, readJsonFile } from './json-file'
 import { MarketKeys, marketKeysFile } from './market-keys'
 import { SshAuditLog, sshAuditFile } from './ssh-audit'
@@ -246,7 +258,15 @@ import { rendererPage } from './renderer'
 import { SettingsStore } from './settings'
 import { answerSettingsCall } from './settings-call'
 import { answerThemeCall } from './theme-call'
-import { effectiveDirect, hostSettings, reachesHost, terminalSettings } from './settings-schema'
+import {
+  assertSafeScratchSettingsOnDisk,
+  effectiveDirect,
+  hostSettings,
+  mergeSettings,
+  reachesHost,
+  terminalSettings,
+  validateSettingsPatch,
+} from './settings-schema'
 import { hasPendingFrame, isRevoked, watchSubframes } from './subframes'
 import { DeviceHost } from './device-host'
 import { PluginHost } from './plugin-host'
@@ -296,6 +316,7 @@ import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import {
   appFocused,
   applyAlwaysOnTop,
+  applySidebarStyle,
   applyTheme,
   applyWindowTheme,
   applyZoom,
@@ -306,10 +327,8 @@ import {
   createMainWindow,
   currentWindow,
   isAppHidden,
-  isDevToolsWindow,
-  isHiddenBrowserHostWindow,
+  isAuxiliaryWindow,
   isHiddenOnClose,
-  isOverlayWindow,
   reloadMainWindow,
   setBeforeShowWindow,
   setWindowHistoryHandler,
@@ -437,7 +456,6 @@ async function start(): Promise<void> {
       null,
     (id) => themeFolder.packageRoots?.get(id) ?? pluginThemes.packageRoots?.get(id) ?? null,
   )
-  syncLoginItem(settings.get().general.openAtLogin)
   const start = startMode(
     process.platform,
     isOpenedAtLogin(process.platform, process.argv, wasOpenedAtLogin),
@@ -449,6 +467,7 @@ async function start(): Promise<void> {
   const localeOf = (file: SettingsFile): Locale =>
     resolveLocale(file.general.language, systemLocale)
   setLocale(localeOf(settings.get()))
+  void syncLoginItemOnStartup(settings)
   initAppIcon(appWindows, {
     onWindowTaskbarChanged: applyBadgeTo,
     initialPinnedAppId: appState.get().windowsPinnedAppId,
@@ -461,6 +480,7 @@ async function start(): Promise<void> {
   })
   applyTheme(settings.get().appearance.theme)
   applyZoom(settings.get().appearance.zoom)
+  applySidebarStyle(settings.get().appearance.sidebarStyle)
   applyAlwaysOnTop(settings.get().appearance.alwaysOnTop)
   let browserSessionForProxyAuth: Electron.Session | null = null
   const proxyAuth = new CustomProxyAuthHandler({
@@ -508,6 +528,10 @@ async function start(): Promise<void> {
     cache: false,
   })
   let extensionUpdatesProxy = extensionUpdatesSession.setProxy(sessionProxy(settings.get().proxy))
+  // Tier 3 native component manifests and binaries (such as the protocol converter), honoring
+  // Kettu's proxy setting and OS system proxy without cookies or HTTP cache.
+  const nativePluginsSession = session.fromPartition('kettu-native-plugins', { cache: false })
+  let nativePluginsProxy = nativePluginsSession.setProxy(sessionProxy(settings.get().proxy))
   // Dedicated session pinned to OS system proxy mode so agent-host and plugins can query
   // Chromium's native Windows/macOS/Linux proxy stack (including PAC and bypass rules).
   const systemProxySession = session.fromPartition('kettu-system-proxy', { cache: false })
@@ -564,6 +588,7 @@ async function start(): Promise<void> {
     })
   // Made once sharing and the updater are, before remote access starts and a device can ask.
   let hostAdmin: HostAdmin | null = null
+  let agentFoldersRef: AgentFolders | null = null
   // The overlays follow the themes as the window does; they are made after them.
   const browserViewsRef: { current: BrowserViews | null } = { current: null }
   const computerOverlayRef: { current: ComputerOverlay | null } = { current: null }
@@ -707,9 +732,15 @@ async function start(): Promise<void> {
   applyWindowTheme(themes.chosenTheme())
   watchTheme()
   nativeTheme.on('updated', syncThemeDesktopIcons)
+  let pendingInitialPageRecovery = hasPageRecoveryFlag(process.argv)
   configureWindows({
     state: windowState,
     systemLocale,
+    consumeInitialPageRecovery: () => {
+      if (!pendingInitialPageRecovery) return false
+      pendingInitialPageRecovery = false
+      return true
+    },
     onThemeSafeShortcut: enterThemeSafeMode,
     onWindowThemeLoaded: () => scheduleThemeStabilityCheck(),
     onWindowThemeIncident: (kind) => {
@@ -792,7 +823,6 @@ async function start(): Promise<void> {
       checkForUpdates()
     },
     openDebugMode: () => sendCommand({ kind: 'open-settings', section: 'advanced' }),
-    setRemoteEnabled: (enabled) => void settings.update({ remote: { enabled } }),
     ...(trayPanel
       ? {
           togglePanel: (bounds: Electron.Rectangle) => {
@@ -1060,6 +1090,12 @@ async function start(): Promise<void> {
   }
   const initialRemote = settings.get().remote
   const idleSleepBlocker = new IdleSleepBlocker({
+    backend: createPowerSaveBackend({
+      electronBackend: powerSaveBlocker,
+      ozonePlatform: app.commandLine.getSwitchValue('ozone-platform') || undefined,
+      ozonePlatformHint: app.commandLine.getSwitchValue('ozone-platform-hint') || undefined,
+      log: createLogger('power-save'),
+    }),
     onBattery: readOnBattery(),
     remoteEnabled: initialRemote.enabled,
     remotePreventSleep: initialRemote.preventSleep,
@@ -1073,6 +1109,8 @@ async function start(): Promise<void> {
   const deviceHost = new DeviceHost({
     allowDevices: () => true,
     onHandedBack: (sessionId, ms) => hostRef.current?.deviceHandedBack(sessionId, ms),
+    reconcileLeases: (sessionIds) =>
+      hostRef.current?.reconcileDeviceLeases(sessionIds) ?? Promise.resolve(null),
   })
   const pluginHost = new PluginHost({
     handPort: (port) => hostRef.current?.pluginPort(port) ?? false,
@@ -1149,10 +1187,20 @@ async function start(): Promise<void> {
   const nativePlugins = new ClientNativePluginHost({
     baseDir: join(app.getPath('userData'), 'native-plugins'),
     appVersion: app.getVersion(),
-    route: () => ({
-      downloadSource: settings.get().updates.source,
-      cloudEnabled: settings.get().cloud.enabled,
-    }),
+    route: () => {
+      const mirrors = mirrorSourcesFromSignedList(appState.get().updateSources)
+      return {
+        downloadSource: settings.get().updates.source,
+        cloudEnabled: settings.get().cloud.enabled,
+        mirrorSources: mirrors.mirrorSources,
+        connectTimeoutMs: mirrors.connectTimeoutMs,
+        stallTimeoutMs: mirrors.stallTimeoutMs,
+      }
+    },
+    fetcher: async (url, init) => {
+      await nativePluginsProxy
+      return nativePluginsSession.fetch(url, init) as unknown as Promise<NativePluginFetchResponse>
+    },
     // A development run installs a bridge built by `pnpm build:bridge`; releases download it.
     bundledSource: (id) =>
       id === DYNAMIC_ISLAND_PLUGIN_ID
@@ -1188,6 +1236,7 @@ async function start(): Promise<void> {
         : settings.get().notifications[ATTENTION_SETTING[kind]],
     windowFocused: appFocused,
     colorMode,
+    reduceMotion: () => settings.get().appearance.reduceMotion,
     style: () => settings.get().notifications.islandStyle,
     version: app.getVersion(),
     locale: () => currentLocale(),
@@ -1324,6 +1373,8 @@ async function start(): Promise<void> {
       agentHost.computerControl(sessionId, 'take-over')
     },
     onIndicatorChange: (indicator) => computerOverlay.setRemoteDesktop(indicator),
+    onPointerInput: (event, onPrimaryDisplay) =>
+      computerOverlay.remotePointerInput(event, onPrimaryDisplay),
     displaySleepBlocker: {
       start: () => powerSaveBlocker.start('prevent-display-sleep'),
       stop: (id) => powerSaveBlocker.stop(id),
@@ -1507,7 +1558,7 @@ async function start(): Promise<void> {
       ),
     onFirstStart: (harnesses) => settings.firstStart(harnesses),
     onPluginThemes: () =>
-      void themes.refresh().catch((error: unknown) => {
+      void themes.refresh({ rescan: true }).catch((error: unknown) => {
         log.error('Could not read the themes plugins bring', error)
       }),
     onPluginStateChanged: () => {
@@ -1614,6 +1665,7 @@ async function start(): Promise<void> {
     onReady: () => {
       reconcileSharing?.()
       island.localHostReady()
+      deviceHost.flushDeferredReconcile()
     },
     onDown: () => {
       island.localHostDown()
@@ -1680,7 +1732,22 @@ async function start(): Promise<void> {
         settings,
         desktop: true,
         facts: () => settingsFacts(),
+        beforeChange: async (patch, options) => {
+          const validated = validateSettingsPatch(patch)
+          const merged = mergeSettings(settings.get(), validated, options)
+          await assertSafeScratchSettingsOnDisk(merged, validated, {
+            userDataPath: settings.dataPath,
+          })
+          if (validated.general?.openAtLogin !== undefined) {
+            await applyLoginItemChange(validated.general.openAtLogin, settings)
+          }
+        },
         changed: (patch) => actionLog.info('settings.update', { patch, by: 'agent' }),
+        addAgent: async (harnessId, name, configDir) => {
+          if (!agentFoldersRef) throw new Error('Agent registry is still starting.')
+          agentFoldersRef.remember(configDir)
+          return agentFoldersRef.add(harnessId, name, configDir, { readOnlyExisting: true })
+        },
       }),
     themeCall: (call) =>
       answerThemeCall(call, {
@@ -1780,6 +1847,10 @@ async function start(): Promise<void> {
     deviceName: hostName,
     proxyWarning: () =>
       detectUnsupportedSocksProxyAuth(settings.get().proxy) ? 'socks-proxy-auth' : null,
+    initialSignedOutReason: appState.get().lastSignedOut?.reason ?? null,
+    onSignedOutReasonChanged: (reason) => {
+      appState.update({ lastSignedOut: reason ? { reason, at: Date.now() } : null })
+    },
     locale: currentLocale,
     openBrowser: (url) => shell.openExternal(url),
     bringToFront: () => {
@@ -1897,6 +1968,7 @@ async function start(): Promise<void> {
       systemName: hostname(),
       devices: remoteHost.devices,
       online: status?.online ?? [],
+      ...withSessions(status?.sessions),
       plainTextKey: status?.plainTextKey ?? false,
       direct: status?.direct ?? { state: 'off' },
       relay: relayReport({
@@ -2181,7 +2253,9 @@ async function start(): Promise<void> {
   }
   /** An id a paired device names, which is this computer's alone: never another host's. */
   const ownArtifact = (id: unknown): unknown => {
-    if (typeof id !== 'string' || !ARTIFACT_ID.test(id)) throw new Error('Not an artifact id')
+    if (typeof id !== 'string' || !ARTIFACT_ID.test(id)) {
+      throw new PortRequestError({ code: 'invalid_params', message: 'Not an artifact id' })
+    }
     return id
   }
   let lastRemoteHostNames: Map<string, string> | null = null
@@ -2353,6 +2427,7 @@ async function start(): Promise<void> {
       ].slice(0, 10)
       void broadcastInboxChanged()
     },
+    inboxAsksChanged: (asks) => broadcast('remote:inbox-asks', asks),
     syncPeerNotified: (notification) => {
       configSyncRef?.handleIncomingPeerNotification(notification)
     },
@@ -2450,6 +2525,7 @@ async function start(): Promise<void> {
       isCustomDir: customDir !== null,
       freeBytes,
       requireConfirm: inbox.requireConfirm,
+      canAsk: true,
       minFreeBytes: inbox.minFreeBytes,
       activeTransfers: 0,
       recent: [...recentInboxItems],
@@ -2722,6 +2798,7 @@ async function start(): Promise<void> {
     session.defaultSession,
     {
       allowedThemeIds,
+      isPreviewAsset: (id, asset) => themes.isPreviewAsset(id, asset),
       resolveAssetPath: (id, asset) => themes.resolvePackageAssetPath(id, asset),
     },
     (url) => rendererPage(url) === 'index',
@@ -2854,6 +2931,7 @@ async function start(): Promise<void> {
       relayToken.stop()
       // Devices hear that Kettu is stopping before their sessions' agent host goes.
       await Promise.all([
+        account.flush(),
         remoteHost.stop().then(() => agentHost.stop()),
         terminalHost.stop(),
         deviceHost.stop(),
@@ -2912,9 +2990,10 @@ async function start(): Promise<void> {
   const quitFlow = quit
   isAppQuitting = () => quitFlow.quitting
   configurePageRecovery({
-    restart: () => quitFlow.restart(() => prepareRelaunch(isDebugRun())),
+    restart: () => quitFlow.restart(() => prepareRelaunch(isDebugRun(), { pageRecovery: true })),
     quit: () => app.quit(),
     quitting: () => quitFlow.quitting,
+    beforeReload: (target) => browserViews.hideWindow(target),
   })
   checkForUpdates = () => void updater.check()
   const agentFolders = new AgentFolders(
@@ -2923,6 +3002,7 @@ async function start(): Promise<void> {
     (folder) => shell.trashItem(folder),
     (message) => log.warn(message),
   )
+  agentFoldersRef = agentFolders
   await agentFolders.moveCreatedAgents(join(userDataPath, 'agent-config'))
   await agentFolders.retireBareDefaultAntigravity()
   const reportsFolder = join(userDataPath, 'reports')
@@ -3072,6 +3152,8 @@ async function start(): Promise<void> {
         thumbnails: true,
         partThumbnails: true,
         pinnedModels: true,
+        sessionImportV2: true,
+        migration: true,
         drives: true,
         mkdir: true,
         folderAttachments: true,
@@ -3225,7 +3307,8 @@ async function start(): Promise<void> {
     island.settingsChanged()
     // The agent host reads `general.sessionTitles`, `general.lightModel`,
     // `general.localizeUpstreamTitles`, `general.sessionTitleConstraints`,
-    // `general.thinkingTranslationModel` and `general.scratchRoot`, which `reachesHost` cannot single out.
+    // `general.thinkingTranslationModel`, `general.scratchRoot`, and
+    // `general.scratchSessionSubdirs`, which `reachesHost` cannot single out.
     if (
       reachesHost(changed) ||
       localeChanged ||
@@ -3296,6 +3379,7 @@ async function start(): Promise<void> {
       tray.setAppearance(next.appearance)
       applyTheme(next.appearance.theme)
       applyZoom(next.appearance.zoom)
+      applySidebarStyle(next.appearance.sidebarStyle)
       applyAlwaysOnTop(next.appearance.alwaysOnTop)
       syncAlwaysOnTopMenu(next.appearance.alwaysOnTop)
       themes.choose(next.appearance.colorTheme)
@@ -3303,7 +3387,6 @@ async function start(): Promise<void> {
     }
     if (changed.has('notifications')) setBadgeEnabled(next.notifications.badge)
     if (changed.has('general')) {
-      syncLoginItem(next.general.openAtLogin)
       tray.setVisible(next.general.trayIcon)
     }
     if (changed.has('proxy')) {
@@ -3322,6 +3405,7 @@ async function start(): Promise<void> {
       avatarsProxy = applySessionProxy(avatarsSession)
       releaseNotesProxy = applySessionProxy(releaseNotesSession)
       extensionUpdatesProxy = applySessionProxy(extensionUpdatesSession)
+      nativePluginsProxy = applySessionProxy(nativePluginsSession)
       accountProxy = applySessionProxy(accountSession)
       marketPublicProxy = applySessionProxy(marketPublicSession)
       // 代理切换后清空旧失败/miss 缓存并中止挂起请求，待新代理生效后立即重试账号头像、登录态刷新与中继凭证。
@@ -3381,8 +3465,12 @@ async function start(): Promise<void> {
     browserViews,
     externalBrowser,
     onLocalBrowserBound: (sessionId) => {
-      if (!isDraftBrowserSession(sessionId) && browserSessionHostOf(sessionId) === null) {
+      if (isDraftBrowserSession(sessionId)) return
+      const hostId = browserSessionHostOf(sessionId)
+      if (hostId === null) {
         hostRef.current?.browserBound([sessionId])
+      } else {
+        hostSessions.request(hostId, 'browser.bind', { sessionId })
       }
     },
     browserExtensionUpdater,
@@ -3519,13 +3607,9 @@ async function start(): Promise<void> {
   })
 
   app.on('browser-window-created', (_, window) => {
-    // 跳过离屏缩略图窗口、Computer use 悬浮覆盖层及后台内置浏览器隐藏宿主窗口
-    if (
-      window.webContents.isOffscreen() ||
-      isOverlayWindow(window) ||
-      isHiddenBrowserHostWindow(window) ||
-      isDevToolsWindow(window)
-    ) {
+    // Skip offscreen windows, the menu bar tray panel, computer-use overlays, hidden browser hosts,
+    // and detached DevTools windows.
+    if (isAuxiliaryWindow(window)) {
       return
     }
     // 真实主窗口打开后，将后台隐藏宿主窗口中存活的内置浏览器视图平滑迁回可见窗口
@@ -3642,6 +3726,7 @@ async function start(): Promise<void> {
     account.retryAvatar()
     relayToken.resume()
     remoteHost.resume()
+    externalBrowser.probeExtensionsOnResume()
   }
   clockJump = watchClockJump((jumpMs) => {
     log.info(`Wall clock jumped forward by ${Math.round(jumpMs / 1000)}s; resuming connections`)

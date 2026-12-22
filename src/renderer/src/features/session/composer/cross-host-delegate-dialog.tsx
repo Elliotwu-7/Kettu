@@ -24,6 +24,11 @@ import { ProjectMark } from '@renderer/features/shell/project-icon'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import { hostPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
+import {
+  hostProviderStateOf,
+  loadHostModelProviders,
+  useAgentProvidersStore,
+} from '@renderer/stores/agent-providers'
 import { agentsOn, NO_AGENTS, readHostAgents, useAgentsStore } from '@renderer/stores/agents'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { openSession } from '@renderer/stores/view'
@@ -54,6 +59,7 @@ const defaultLoadHostData: TargetHostDataLoader = async (targetHostId) => {
   const [projects] = await Promise.all([
     hostAt(targetHostId, 'projects.list', undefined),
     targetHostId === null ? useAgentsStore.getState().refresh() : readHostAgents(targetHostId),
+    loadHostModelProviders(targetHostId),
   ])
   useProjectsStore.getState().setAll(projects, targetHostId)
 }
@@ -182,9 +188,12 @@ export function CrossHostDelegateDialog({
     [projects, projectQuery],
   )
   const hostAgents = useAgentsStore((s) => (selectedHost ? agentsOn(s, activeHostId) : NO_AGENTS))
+  const hostProviders = useAgentProvidersStore((s) =>
+    selectedHost ? hostProviderStateOf(s.byHost, activeHostId) : undefined,
+  )
   const agents = useMemo<RemoteTargetAgent[]>(
-    () => selectDelegatableHostAgents(hostAgents),
-    [hostAgents],
+    () => selectDelegatableHostAgents(hostAgents, hostProviders),
+    [hostAgents, hostProviders],
   )
 
   // Refresh the chosen target computer's projects and installed agents whenever it changes.
@@ -286,6 +295,9 @@ export function CrossHostDelegateDialog({
     if (agent.state === 'needs_sign_in') {
       return { text: t('delegation.statusSignIn'), tone: 'text-warning' }
     }
+    if (agent.state === 'no_model_source') {
+      return { text: t('delegation.statusNoModelSource'), tone: 'text-warning' }
+    }
     if (agent.state === 'installing') {
       return { text: t('delegation.statusInstalling'), tone: 'text-tertiary' }
     }
@@ -362,15 +374,16 @@ export function CrossHostDelegateDialog({
       }}
     >
       <DialogContent
+        showCloseButton={false}
         data-cross-host-delegate-dialog=""
-        className="flex max-h-[min(86dvh,720px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-lg"
+        className="flex max-h-[min(86dvh,720px)] flex-col overflow-hidden"
       >
-        <DialogHeader className="px-5 pt-5 pb-3">
+        <DialogHeader>
           <DialogTitle>{t('crossHostDelegation.dialogTitle')}</DialogTitle>
           <DialogDescription>{t('crossHostDelegation.dialogDescription')}</DialogDescription>
         </DialogHeader>
 
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 pb-4">
+        <div className="-mx-1 flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-1">
           {/* 1. Target paired computer */}
           <section
             className="flex flex-col gap-1.5"
@@ -849,10 +862,11 @@ export function CrossHostDelegateDialog({
           )}
         </div>
 
-        <DialogFooter className="border-t border-subtle px-5 py-3.5">
+        <DialogFooter>
           <Button
             type="button"
             variant="outline"
+            size="md"
             disabled={submitting}
             onClick={() => onOpenChange(false)}
           >
@@ -860,6 +874,7 @@ export function CrossHostDelegateDialog({
           </Button>
           <Button
             type="button"
+            size="md"
             disabled={!canConfirm}
             onClick={() => void handleConfirm()}
             data-cross-host-confirm=""

@@ -1,16 +1,12 @@
-// Marketplace section rail, page header, narrow/hidden rail responsive shell, and Add menu.
-// Reuses the Settings navigation styling (ui-as-side__item rows, badges, and search card)
-// with compact icon-only mode below 1320 px and an overlay drawer below 900 px.
+// Marketplace section rail (Discover, the five kinds, then Installed and Publish), page header,
+// narrow/hidden rail responsive shell, and the + that opens the Add dialog. Reuses the Settings
+// navigation styling (ui-as-side__item rows, badges, and search card) with compact icon-only mode
+// below 1320 px and an overlay drawer below 900 px.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import {
-  ArrowReloadHorizontalIcon,
   Cancel01Icon,
   Compass01Icon,
-  FileImportIcon,
-  Folder01Icon,
-  Github01Icon,
-  Layers01Icon,
   Menu01Icon,
   PackageIcon,
   PaintBoardIcon,
@@ -19,14 +15,12 @@ import {
   PuzzleIcon,
   Search01Icon,
   SparklesIcon,
-  Store01Icon,
   Upload04Icon,
   WorkflowSquare03Icon,
 } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '@renderer/components/affect/app-shell'
-import { BrandIcon } from '@renderer/components/brand'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import {
   Tooltip,
@@ -34,12 +28,9 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@renderer/components/ui/tooltip'
-import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { attachGlideFill, supportsFineHover, type GlideFillOptions } from '@renderer/lib/glide-fill'
 import { formatShortcut, isMod } from '@renderer/lib/platform'
-import { useHostScope } from '@renderer/stores/host-scope'
 import { useViewStore, type MarketplaceTab } from '@renderer/stores/view'
-import { useComputerFacts, useMarketplaceScopeInfo } from './multi-host'
 import { useMarketRailContext } from './market-rail-context'
 
 const RAIL_GLIDE: GlideFillOptions = {
@@ -77,44 +68,15 @@ export function MarketRailToggleButton() {
   )
 }
 
-/** Beside the title: which computers the Marketplace acts on, unless it is just this one. */
-export function ScopeChip() {
-  const { t } = useTranslation('marketplace')
-  const { isMultiHost } = useMarketplaceScopeInfo()
-  const { hostId } = useHostScope()
-  const computers = useComputerFacts()
-  if (isMultiHost) {
-    return (
-      <span className="mx-where">
-        <Icon icon={Layers01Icon} size={14} />
-        {t('computers.title.all')}
-        <small>
-          · {t('computers.title.online', { count: computers.filter((c) => c.online).length })}
-        </small>
-      </span>
-    )
-  }
-  const computer = computers.find((candidate) => candidate.id === hostId)
-  if (hostId === null || !computer) return null
-  return (
-    <span className="mx-where">
-      <HostIcon platform={computer.platform} className="size-[14px]" />
-      {t('computers.title.on', { name: computer.name })}
-    </span>
-  )
-}
-
 /** Shared top header for each Marketplace rail page: title, subtitle line, and right-side actions. */
 export function MarketPageHead({
   title,
   subtitle,
   end,
-  showScope = false,
 }: {
   title: ReactNode
   subtitle?: ReactNode
   end?: ReactNode
-  showScope?: boolean
 }) {
   return (
     <header className="mk4-head">
@@ -122,7 +84,6 @@ export function MarketPageHead({
         <div className="mk4-head__title-row">
           <MarketRailToggleButton />
           <h1 className="ui-as-page-title">{title}</h1>
-          {showScope && <ScopeChip />}
         </div>
         {subtitle && <p className="ui-as-page-sub">{subtitle}</p>}
       </div>
@@ -131,32 +92,18 @@ export function MarketPageHead({
   )
 }
 
-/** The rail's + button menu: GitHub repo, local folder/file, MCP URL/command, and agent import. */
-function RailAddMenu({
+/** The rail's + button: opens the Add dialog (GitHub, folder or file, MCP server) directly. */
+function RailAddButton({
   compact,
   disabled,
-  importCount,
-  onAddGithub,
-  onAddLocal,
-  onAddMcp,
-  onImportAgents,
+  onAdd,
 }: {
   compact: boolean
   disabled: boolean
-  importCount: number
-  onAddGithub: () => void
-  onAddLocal: () => void
-  onAddMcp: () => void
-  onImportAgents: () => void
+  onAdd: () => void
 }) {
   const { t } = useTranslation('marketplace')
-  const [open, setOpen] = useState(false)
-  const choose = (fn: () => void) => {
-    setOpen(false)
-    fn()
-  }
-
-  const triggerBtn = (
+  const button = (
     <button
       type="button"
       className={
@@ -165,87 +112,20 @@ function RailAddMenu({
           : 'ui-as-icon-btn mk4-rail__add app-region-no-drag'
       }
       disabled={disabled}
-      data-open={open || undefined}
       aria-label={t('add.button')}
-      aria-expanded={open}
+      onClick={onAdd}
     >
       <Icon icon={PlusSignIcon} size={compact ? 17 : 16} />
     </button>
   )
-
+  if (!compact) return button
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      {compact ? (
-        <Tooltip>
-          <TooltipTrigger render={<PopoverTrigger render={triggerBtn} />} />
-          <TooltipContent side="right" sideOffset={8}>
-            {t('add.button')}
-          </TooltipContent>
-        </Tooltip>
-      ) : (
-        <PopoverTrigger render={triggerBtn} />
-      )}
-      <PopoverContent
-        side={compact ? 'right' : 'bottom'}
-        align={compact ? 'start' : 'start'}
-        sideOffset={6}
-        className="mx-menu"
-      >
-        <div role="menu" aria-label={t('add.button')}>
-          <button
-            type="button"
-            role="menuitem"
-            className="mx-mi mx-mi--two"
-            onClick={() => choose(onAddGithub)}
-          >
-            <Icon icon={Github01Icon} size={16} />
-            <span className="mx-mi__body">
-              <b>{t('addMenu.githubTitle')}</b>
-              <small>{t('addMenu.githubDesc')}</small>
-            </span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="mx-mi mx-mi--two"
-            onClick={() => choose(onAddLocal)}
-          >
-            <Icon icon={Folder01Icon} size={16} />
-            <span className="mx-mi__body">
-              <b>{t('addMenu.localTitle')}</b>
-              <small>{t('addMenu.localDesc')}</small>
-            </span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="mx-mi mx-mi--two"
-            onClick={() => choose(onAddMcp)}
-          >
-            <Icon icon={PlugSocketIcon} size={16} />
-            <span className="mx-mi__body">
-              <b>{t('addMenu.mcpTitle')}</b>
-              <small>{t('addMenu.mcpDesc')}</small>
-            </span>
-          </button>
-          <hr className="mx-menu__sep" />
-          <button
-            type="button"
-            role="menuitem"
-            className="mx-mi"
-            onClick={() => choose(onImportAgents)}
-          >
-            <Icon icon={FileImportIcon} size={16} />
-            <span>{t('addMenu.importTitle')}</span>
-            {importCount > 0 && (
-              <span className="mx-mi__badge">
-                {t('addMenu.importFound', { count: importCount })}
-              </span>
-            )}
-          </button>
-        </div>
-      </PopoverContent>
-    </Popover>
+    <Tooltip>
+      <TooltipTrigger render={button} />
+      <TooltipContent side="right" sideOffset={8}>
+        {t('add.button')}
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -310,49 +190,38 @@ function RailSearchField({
 interface RailRowDef {
   id: string
   label: string
-  icon?: IconSvgElement
-  customIcon?: ReactNode
+  icon: IconSvgElement
   selected: boolean
   badge?: number
   badgeTone?: 'info' | 'attention'
-  mutedCount?: number
   onSelect: () => void
   onPrefetch?: () => void
 }
 
 function RailRow({ row, compact }: { row: RailRowDef; compact: boolean }) {
-  const tooltipCount = row.badge && row.badge > 0 ? row.badge : row.mutedCount
-  const tooltipText =
-    tooltipCount && tooltipCount > 0 ? `${row.label} · ${tooltipCount}` : row.label
+  const tooltipText = row.badge && row.badge > 0 ? `${row.label} · ${row.badge}` : row.label
 
   const button = (
     <button
       type="button"
       className="ui-as-side__item app-region-no-drag"
+      data-market-tab={row.id}
       aria-current={row.selected ? 'page' : undefined}
       aria-label={compact ? tooltipText : undefined}
       onClick={row.onSelect}
       onMouseEnter={row.onPrefetch}
       onFocus={row.onPrefetch}
     >
-      {row.customIcon ? (
-        <span className="mk4-rail__ic" aria-hidden="true">
-          {row.customIcon}
-        </span>
-      ) : (
-        row.icon && <Icon icon={row.icon} size={15} />
-      )}
+      <Icon icon={row.icon} size={15} />
       <span className="ui-as-side__text">{row.label}</span>
-      {row.badge !== undefined && row.badge > 0 ? (
+      {row.badge !== undefined && row.badge > 0 && (
         <span
           className="mk4-badge"
           data-tone={row.badgeTone === 'attention' ? 'attention' : undefined}
         >
           {row.badge}
         </span>
-      ) : row.mutedCount !== undefined && row.mutedCount > 0 ? (
-        <span className="mk4-count">{row.mutedCount}</span>
-      ) : null}
+      )}
     </button>
   )
 
@@ -374,18 +243,14 @@ export interface MarketRailProps {
   searchQuery: string
   onSearchChange: (next: string) => void
   onSelectTab: (tab: MarketplaceTab) => void
-  onPublish: () => void
   showPublishing: boolean
   disabled: boolean
-  importCount: number
+  /** Fixes and updates the Installed strip lists; `installedNeedsBlocking` of them are fixes. */
   installedNeeds: number
-  installedCount: number
-  updatesReady: number
+  installedNeedsBlocking?: number
+  /** Listings sent back or drafts waiting, shown as a dot on Publish. */
   listingsNeeds: number
-  onAddGithub: () => void
-  onAddLocal: () => void
-  onAddMcp: () => void
-  onImportAgents: () => void
+  onAdd: () => void
   onPrefetchInstalled?: () => void
   onPrefetchListings?: () => void
   /** Renders inside the < 900 px overlay drawer at full 224 px width. */
@@ -401,18 +266,12 @@ export function MarketRail({
   searchQuery,
   onSearchChange,
   onSelectTab,
-  onPublish,
   showPublishing,
   disabled,
-  importCount,
   installedNeeds,
-  installedCount,
-  updatesReady,
+  installedNeedsBlocking = 0,
   listingsNeeds,
-  onAddGithub,
-  onAddLocal,
-  onAddMcp,
-  onImportAgents,
+  onAdd,
   onPrefetchInstalled,
   onPrefetchListings,
   overlay = false,
@@ -534,50 +393,24 @@ export function MarketRail({
       icon: PackageIcon,
       selected: !searching && activeTab === 'installed',
       badge: installedNeeds > 0 ? installedNeeds : undefined,
-      badgeTone: installedNeeds > 0 ? 'attention' : undefined,
-      mutedCount: installedNeeds === 0 && installedCount > 0 ? installedCount : undefined,
+      badgeTone: installedNeedsBlocking > 0 ? 'attention' : 'info',
       onSelect: () => pickTab('installed'),
       onPrefetch: onPrefetchInstalled,
     },
-    {
-      id: 'updates',
-      label: t('rail.updates'),
-      icon: ArrowReloadHorizontalIcon,
-      selected: !searching && activeTab === 'updates',
-      badge: updatesReady > 0 ? updatesReady : undefined,
-      badgeTone: 'info',
-      onSelect: () => pickTab('updates'),
-    },
-    {
-      id: 'builtin',
-      label: t('redesign.installed.builtIntoKettu'),
-      customIcon: <BrandIcon size={16} icon="kettu" className="mk4-rail__fox" />,
-      selected: !searching && activeTab === 'builtin',
-      onSelect: () => pickTab('builtin'),
-    },
-  ]
-
-  const publishingRows: RailRowDef[] = [
-    {
-      id: 'published',
-      label: t('redesign.you.yourListings'),
-      icon: Store01Icon,
-      selected: !searching && activeTab === 'published',
-      badge: listingsNeeds > 0 ? listingsNeeds : undefined,
-      badgeTone: listingsNeeds > 0 ? 'attention' : undefined,
-      onSelect: () => pickTab('published'),
-      onPrefetch: onPrefetchListings,
-    },
-    {
-      id: 'publish',
-      label: t('published.publish'),
-      icon: Upload04Icon,
-      selected: false,
-      onSelect: () => {
-        onCloseOverlay?.()
-        onPublish()
-      },
-    },
+    ...(showPublishing
+      ? [
+          {
+            id: 'published',
+            label: t('v5.rail.publish'),
+            icon: Upload04Icon,
+            selected: !searching && activeTab === 'published',
+            badge: listingsNeeds > 0 ? listingsNeeds : undefined,
+            badgeTone: 'attention' as const,
+            onSelect: () => pickTab('published'),
+            onPrefetch: onPrefetchListings,
+          },
+        ]
+      : []),
   ]
 
   if (!overlay && mode === 'hidden') return null
@@ -591,15 +424,7 @@ export function MarketRail({
     >
       {compact ? (
         <div className="mk4-rail__compact-top">
-          <RailAddMenu
-            compact
-            disabled={disabled}
-            importCount={importCount}
-            onAddGithub={onAddGithub}
-            onAddLocal={onAddLocal}
-            onAddMcp={onAddMcp}
-            onImportAgents={onImportAgents}
-          />
+          <RailAddButton compact disabled={disabled} onAdd={onAdd} />
           <Popover open={compactSearchOpen} onOpenChange={setCompactSearchOpen}>
             <Tooltip>
               <TooltipTrigger
@@ -641,25 +466,12 @@ export function MarketRail({
         <>
           <div className="mk4-rail__head">
             <span className="mk4-rail__title">{t('page.title')}</span>
-            <RailAddMenu
+            <RailAddButton
               compact={false}
               disabled={disabled}
-              importCount={importCount}
-              onAddGithub={() => {
+              onAdd={() => {
                 onCloseOverlay?.()
-                onAddGithub()
-              }}
-              onAddLocal={() => {
-                onCloseOverlay?.()
-                onAddLocal()
-              }}
-              onAddMcp={() => {
-                onCloseOverlay?.()
-                onAddMcp()
-              }}
-              onImportAgents={() => {
-                onCloseOverlay?.()
-                onImportAgents()
+                onAdd()
               }}
             />
             {overlay && onCloseOverlay && (
@@ -694,13 +506,6 @@ export function MarketRail({
               <RailRow key={row.id} row={row} compact={compact} />
             ))}
           </div>
-          {showPublishing && (
-            <div className="mk4-group">
-              {publishingRows.map((row) => (
-                <RailRow key={row.id} row={row} compact={compact} />
-              ))}
-            </div>
-          )}
         </div>
       </div>
     </nav>

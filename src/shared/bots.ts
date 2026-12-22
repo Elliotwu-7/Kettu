@@ -111,6 +111,10 @@ export type BotAvatar =
       file: string
       /** Optional per-state image files copied inside the Bot folder. */
       stateFiles?: Partial<Record<BotAvatarExpressionState, string>>
+      /** Optional self-contained declarative motion rig JSON copied inside the Bot folder. */
+      rigFile?: string
+      /** Optional sprite image files copied inside the Bot folder for `rigFile` layers. */
+      rigAssets?: string[]
     }
 
 /** Bot status ordered by visual priority: needs_you > running > paused > idle. */
@@ -399,6 +403,27 @@ export type BotTargetAccessOutcome =
 export const BOT_GRANT_LEVELS = ['read', 'write', 'commands', 'full'] as const
 export type BotGrantLevel = (typeof BOT_GRANT_LEVELS)[number]
 
+/**
+ * The two ways a project, folder or computer is granted: Read (look, search, answer; change
+ * nothing) or Write (edit, run commands, push), which is stored as `full`.
+ */
+export type BotAccess = 'read' | 'write'
+
+/** The access a stored level shows as: anything above read is Write. */
+export function botAccessOfLevel(level: BotGrantLevel): BotAccess {
+  return level === 'read' ? 'read' : 'write'
+}
+
+/** The level an access is stored at. */
+export function botLevelOfAccess(access: BotAccess): BotGrantLevel {
+  return access === 'read' ? 'read' : 'full'
+}
+
+/** A stored level moved onto Read or Write: edit and commands, from before, become full. */
+export function upgradeBotGrantLevel(level: BotGrantLevel): BotGrantLevel {
+  return botLevelOfAccess(botAccessOfLevel(level))
+}
+
 /** How far a Bot may go on a granted Kettu-managed SSH server. */
 export const BOT_SSH_GRANT_LEVELS = ['read', 'exec'] as const
 export type BotSshGrantLevel = (typeof BOT_SSH_GRANT_LEVELS)[number]
@@ -644,7 +669,7 @@ export function normalizeBotWebhooks(raw: unknown): BotWebhook[] {
       id: o.id,
       name,
       instruction,
-      maxLevel: isWebhookLevel(o.maxLevel) ? o.maxLevel : 'read',
+      maxLevel: isWebhookLevel(o.maxLevel) ? upgradeBotGrantLevel(o.maxLevel) : 'read',
       callbackUrl: cleanBotWebhookUrl(o.callbackUrl),
       // Entries saved before the switch were always on.
       enabled: o.enabled !== false,
@@ -1305,21 +1330,58 @@ export function botChats(
 
 /** The chat whose session is `sessionId`, archived ones included. */
 export function botChatOfSession(
-  bot: Pick<Bot, 'chats' | 'mainSessionId' | 'createdAt'>,
+  bot: Pick<Bot, 'chats' | 'mainSessionId' | 'defaultChatId' | 'createdAt'>,
   sessionId: string | null | undefined,
 ): BotChat | null {
   if (!sessionId) return null
+  const stored = bot.chats?.find((chat) => chat.sessionId === sessionId)
+  if (stored) return { ...stored }
   return botChats(bot).find((chat) => chat.sessionId === sessionId) ?? null
+}
+
+/**
+ * The originating chat of a request for historical source labels and search (archived chats
+ * included). Only falls back to `botRequestChatSession` when the originating chat record is absent.
+ */
+export function botRequestSourceChat(
+  bot: Pick<Bot, 'chats' | 'mainSessionId' | 'defaultChatId' | 'createdAt'>,
+  request: Pick<BotRequest, 'source'>,
+): BotChat | null {
+  if (request.source.kind === 'handoff') return null
+  if (request.source.kind === 'main' && request.source.sessionId) {
+    const origin = botChatOfSession(bot, request.source.sessionId)
+    if (origin) return origin
+  }
+  const fallbackSessionId = botRequestChatSession(bot, request)
+  return botChatOfSession(bot, fallbackSessionId)
+}
+
+/** Resolves the session ID of the chat shown on `bot`'s page, matching `BotWorkbench`. */
+export function resolveShownBotChatSession(
+  bot: Pick<Bot, 'id' | 'chats' | 'mainSessionId' | 'defaultChatId' | 'createdAt'> | undefined,
+  chatShown: Readonly<Record<string, string>> | undefined,
+): string | null {
+  if (!bot) return null
+  const openChats = botChats(bot).filter((item) => !item.archived)
+  const shownId = chatShown?.[bot.id]
+  if (shownId) {
+    const matched = openChats.find((item) => item.id === shownId)
+    if (matched) return matched.sessionId
+  }
+  return (openChats[0] ? openChats[0].sessionId : bot.mainSessionId) ?? null
 }
 
 /**
  * The chat session a request reports back to, asks in and delivers to: the open chat that handed
  * it out, or else the main chat (work from elsewhere, and work of a chat since archived).
+ * Cross-session handoff work answers the calling session through its handoff rather than any chat
+ * of the target Bot, so it returns `null`.
  */
 export function botRequestChatSession(
   bot: Pick<Bot, 'chats' | 'mainSessionId' | 'createdAt'>,
   request: Pick<BotRequest, 'source'>,
 ): string | null {
+  if (request.source.kind === 'handoff') return null
   const from = request.source.kind === 'main' ? request.source.sessionId : undefined
   const chat = botChatOfSession(bot, from)
   return chat && !chat.archived ? chat.sessionId : bot.mainSessionId
@@ -1983,6 +2045,52 @@ export interface BotRequestSource {
   repliedAt?: number | null
 }
 
+/** Maximum number of authorized root paths enforced on a single remote Bot dispatch. */
+export const BOT_MAX_AUTHORIZED_ROOTS = 32
+
+/** Maximum number of excluded prior remote session IDs retained on a single Bot request. */
+export const BOT_MAX_IGNORED_REMOTE_SESSIONS = 64
+
+const BOT_IGNORED_REMOTE_SESSION_ID_MAX_CHARS = 256
+
+/**
+ * Normalizes excluded prior remote session IDs from storage or runtime input: trims entries,
+ * drops non-strings, blanks, and oversized values, deduplicates keeping the latest occurrence
+ * order, and caps at `BOT_MAX_IGNORED_REMOTE_SESSIONS` (retaining the newest entries). Returns
+ * `undefined` when empty so requests with no ignored sessions omit the field.
+ */
+export function normalizeIgnoredRemoteSessionIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const kept: string[] = []
+  const seen = new Set<string>()
+  for (let i = raw.length - 1; i >= 0; i -= 1) {
+    const item = raw[i]
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed || trimmed.length > BOT_IGNORED_REMOTE_SESSION_ID_MAX_CHARS || seen.has(trimmed)) {
+      continue
+    }
+    seen.add(trimmed)
+    kept.push(trimmed)
+    if (kept.length >= BOT_MAX_IGNORED_REMOTE_SESSIONS) break
+  }
+  if (kept.length === 0) return undefined
+  kept.reverse()
+  return kept
+}
+
+/** Appends a replaced remote session ID to a request's excluded list, deduplicated and bounded. */
+export function appendIgnoredRemoteSessionId(
+  existing: readonly string[] | undefined,
+  sessionId: string,
+): string[] | undefined {
+  const clean = sessionId.trim()
+  if (!clean || clean.length > BOT_IGNORED_REMOTE_SESSION_ID_MAX_CHARS) {
+    return normalizeIgnoredRemoteSessionIds(existing)
+  }
+  return normalizeIgnoredRemoteSessionIds([...(existing ?? []), clean])
+}
+
 /** Single work dispatch / offline pending item recorded in the Home Host ledger. */
 /** 多机负载均衡批次中的单设备候选快照（展示在 Bot 审批弹窗上供用户勾选）。 */
 export interface BotFleetHostCandidate {
@@ -2075,6 +2183,11 @@ export interface BotRequest {
   extraFolder?: boolean
   /** Access level of the extra folder when `extraFolder` is true. */
   folderAccess?: BotFolderAccess
+  /**
+   * Authorized remote grant roots whose realpath must contain `projectPath` on the target host
+   * when dispatching to a remote subdirectory of a granted project or folder.
+   */
+  authorizedRoots?: string[]
   /** True when the work runs in the Bot's own folder on its home computer, not in a project. */
   workspace?: true
   /** The work in the Bot's own folder that started this work; its outcome goes back there. */
@@ -2116,6 +2229,11 @@ export interface BotRequest {
   fleet?: BotFleetRequestMeta
   /** Real session ID created on the target host once dispatched. */
   sessionId: string | null
+  /**
+   * Previously bound remote session IDs replaced by an explicit retry/restart so startup and
+   * waiting-host reconciliation never re-adopt an abandoned remote attempt after a restart.
+   */
+  ignoredRemoteSessionIds?: string[]
   status: BotRequestStatus
   /** Latest outcome summary or completion snippet. */
   summary: string | null
@@ -2691,6 +2809,11 @@ export type BotRemoteCall =
       baseBranch?: string
       /** True when dispatching to a Bot-only extra folder (must not be added to sidebar projects). */
       extraFolder?: boolean
+      /**
+       * Authorized remote grant roots that must contain the resolved `projectPath` on the target
+       * host (enforced via realpath containment for remote project/folder subdirectories).
+       */
+      authorizedRoots?: string[]
       bot: BotSessionRef
       /** Origin attribution for the work session's opening prompt (Bot avatar and source chat). */
       from?: FromSession
@@ -2723,6 +2846,13 @@ export type BotRemoteCall =
     }
   | { kind: 'copy_work_session'; hostId: string; sessionId: string }
   | { kind: 'session_state'; hostId: string; sessionId: string }
+  | {
+      kind: 'find_request_session'
+      hostId: string
+      botId: string
+      requestId: string
+      excludeSessionIds?: string[]
+    }
   | { kind: 'move_bot'; hostId: string; bundle: BotMoveBundle }
   | {
       kind: 'prepare_fleet_repo'
@@ -2780,7 +2910,7 @@ export interface BotAccountContextData {
 /** Result returned by the main/remote-host bridge. */
 export type BotRemoteAnswer =
   | { ok: true; data: unknown }
-  | { ok: false; code: 'offline' | 'not_found' | 'failed'; message: string }
+  | { ok: false; code: 'offline' | 'timeout' | 'not_found' | 'failed'; message: string }
 
 /**
  * 从 `account_context` 桥接结果中提取主机标识、访问令牌与可选的 Webhook 路由目标。
@@ -2867,6 +2997,16 @@ export type BotRemoteEvent =
       interrupted?: SessionInterrupted | null
       /** When the work session last reported its change ready to deliver. */
       deliveryAt?: number | null
+      /** Owning Bot id when this summary belongs to a Bot work session. */
+      botId?: string
+      /** Owning Bot request id when this summary belongs to a Bot work session. */
+      botRequestId?: string
+      /** Session creation timestamp (ms) reported by the remote host. */
+      createdAt?: number
+      /** Whether the remote work session runs in an active git worktree. */
+      worktree?: boolean
+      /** Base branch/ref of the remote worktree, when applicable. */
+      baseBranch?: string | null
     }
   | { kind: 'session_removed'; hostId: string; sessionId: string }
 
@@ -2881,6 +3021,17 @@ export interface BotWorkSessionState {
   archivedAt?: number | null
   pinnedAt?: number | null
   interrupted?: SessionInterrupted | null
+}
+
+/** Remote Bot work session matched by `(botId, requestId)` during dispatch reconciliation. */
+export interface BotRemoteRequestSessionMatch {
+  sessionId: string
+  branch: string | null
+  worktree?: boolean
+  baseBranch?: string | null
+  createdAt: number
+  state: BotWorkSessionState
+  deliveryAt?: number | null
 }
 
 /** A file of a Bot's folder or memory carried to its new home computer. */
@@ -3046,6 +3197,17 @@ export function isBotAvatar(value: unknown): value is BotAvatar {
       for (const [key, val] of Object.entries(o.stateFiles as Record<string, unknown>)) {
         if (!(BOT_AVATAR_STATES as readonly string[]).includes(key)) return false
         if (typeof val !== 'string' || !/^[a-z0-9._-]+$/i.test(val)) return false
+      }
+    }
+    if (o.rigFile !== undefined) {
+      if (typeof o.rigFile !== 'string' || !/^[a-z0-9._-]+\.json$/i.test(o.rigFile)) return false
+    }
+    if (o.rigAssets !== undefined) {
+      if (!Array.isArray(o.rigAssets) || o.rigAssets.length > 16) return false
+      for (const item of o.rigAssets) {
+        if (typeof item !== 'string' || !/^[a-z0-9._-]+\.(?:png|webp|svg)$/i.test(item)) {
+          return false
+        }
       }
     }
     return true
@@ -4375,6 +4537,9 @@ export function resolveAuthorizedTarget(
     }
   }
 
+  const hasParentTraversalSegment = (rawPath: string): boolean =>
+    /(?:^|[\\/])\.\.(?:$|[\\/])/.test(rawPath)
+
   const matchExtraFolder = (): AuthorizedBotTargetResult | null => {
     const exact = rule.extraFolders.find(
       (item) => normalizeBotProjectPath(item.path, hostInfo.platform) === wantKey,
@@ -4395,6 +4560,14 @@ export function resolveAuthorizedTarget(
       }
     }
     if (!folder) return null
+    if (hasParentTraversalSegment(cleanPath)) {
+      return {
+        ok: false,
+        code: 'invalid_path',
+        reason: `Folder path "${cleanPath}" must not contain ".." traversal segments.`,
+        host: hostInfo,
+      }
+    }
     const targetPath = exact ? folder.path : cleanPath
     const rootSafety = checkBotExtraFolderSafety(folder.path, hostInfo.platform)
     if (!rootSafety.ok) {
@@ -4429,9 +4602,6 @@ export function resolveAuthorizedTarget(
       folderAccess: folder.access,
     }
   }
-
-  const hasParentTraversalSegment = (rawPath: string): boolean =>
-    /(?:^|[\\/])\.\.(?:$|[\\/])/.test(rawPath)
 
   const findDeepestStrictEnclosing = <T extends { path: string; name?: string }>(
     items: readonly T[],
@@ -4808,7 +4978,7 @@ export function normalizeBotChannels(raw: unknown): BotChannelsConfig {
     const scope = cleanStringList(o.scope, 200)
     if (scope.length > 0) binding.scope = scope
     if (isBotGrantLevel(o.maxLevel)) {
-      binding.maxLevel = o.maxLevel
+      binding.maxLevel = upgradeBotGrantLevel(o.maxLevel)
     }
     const start = parseBotChatStart(o.start)
     if (start) binding.start = start

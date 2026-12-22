@@ -1,12 +1,10 @@
 import { memo, useMemo, useRef, useState } from 'react'
-import { useShallow } from 'zustand/react/shallow'
 import { ArrowLeft01Icon, ArrowRight01Icon, BubbleChatIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
 import { countSwarmActivity } from '@shared/swarm'
 import type { SessionView } from '@shared/thread'
 import { useBotWorkReadOnly } from '@renderer/stores/bots'
-import { backTo } from '@renderer/app/history'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { GlideHighlight } from '@renderer/components/glide-highlight'
 import { useGlideRows } from '@renderer/components/glide-rows'
@@ -27,13 +25,10 @@ import { useStepTitleParts } from '@renderer/features/tasks/use-step-title'
 import { BranchNavigator } from './branch-navigator'
 import { PlanChip } from './plan-chip'
 import { SessionFamilyMenu } from './session-family-menu'
-import {
-  buildSessionFamily,
-  selectSessionFamilyMembers,
-  summarizeFamilyTrigger,
-} from './session-family-model'
+import { summarizeFamilyTrigger } from './session-family-model'
 import {
   useBranchNavigatorState,
+  useSessionFamily,
   useSessionPlanState,
   useSessionWorkspaceModel,
 } from './session-header-hooks'
@@ -53,10 +48,13 @@ import { useSessionView } from './use-thread'
 import { useSessionViewers } from './use-session-viewers'
 import { ViewersChip } from './viewers-chip'
 import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { RemoteHostPill } from '@renderer/features/sidebar/host-pill'
+import type { RemoteHostPillData } from '@renderer/features/sidebar/host-pill-model'
 import { SessionTitleField } from '@renderer/features/sidebar/session-menu'
 import { useRenaming } from '@renderer/features/sidebar/use-renaming'
 import { agentName } from '@renderer/stores/agents'
 import { useGitStore } from '@renderer/stores/git'
+import { isAway, useLocalHostLabel, useOtherHost } from '@renderer/stores/hosts'
 import { isSessionInArchivedProject, useProjectsStore } from '@renderer/stores/projects'
 import { useRoutinesStore } from '@renderer/stores/routines'
 import { taskFrom, useTasksStore } from '@renderer/stores/tasks'
@@ -67,8 +65,11 @@ import {
   useSessionsStore,
 } from '@renderer/stores/sessions'
 import { useBotsStore } from '@renderer/stores/bots'
-import { openBot, openRoutine, openSession } from '@renderer/stores/view'
+import { openBot, openRoutine } from '@renderer/stores/view'
+import { useActiveHostWorkspace, useWindowHosts } from '@renderer/stores/window-host'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
+import { backToSession } from '@renderer/features/bots/open-bot-chat'
+import { platform } from '@renderer/lib/platform'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import { cn } from '@renderer/lib/utils'
 
@@ -93,11 +94,7 @@ export function ParentLink({ parent }: { parent: SessionSummary }) {
               size="compact"
               aria-label={label}
               className="ks-crumb h-6.5 min-w-16 shrink-1000 justify-start gap-1.5 pr-2 pl-1 font-normal"
-              onClick={() =>
-                backTo({ kind: 'session', sessionId: parent.id }, () =>
-                  openSession(parent.id, parent.projectPath),
-                )
-              }
+              onClick={() => backToSession(parent)}
             />
           }
         >
@@ -175,6 +172,22 @@ export const SessionHeader = memo(function SessionHeader({
   const { t: ts } = useTranslation('session')
   const { t: tt } = useTranslation('tasks')
   const sessionHostId = hostOfSession(summary)
+  const activeWorkspace = useActiveHostWorkspace()
+  const windowHostList = useWindowHosts()
+  const sessionRemoteHost = useOtherHost(sessionHostId)
+  const localHostName = useLocalHostLabel(ts('newSession.thisComputer'))
+  const outOfWorkspacePill = useMemo<RemoteHostPillData | null>(() => {
+    if (!activeWorkspace || windowHostList.includes(sessionHostId)) return null
+    if (sessionHostId === null) {
+      return { name: localHostName, platform, away: false }
+    }
+    if (!sessionRemoteHost) return null
+    return {
+      name: sessionRemoteHost.name,
+      platform: sessionRemoteHost.platform,
+      away: isAway(sessionRemoteHost.connection),
+    }
+  }, [activeWorkspace, windowHostList, sessionHostId, localHostName, sessionRemoteHost])
   const subagentDot = useAgentDot(
     summary.origin === 'subagent' ? summary.agentId : null,
     sessionHostId,
@@ -194,13 +207,7 @@ export const SessionHeader = memo(function SessionHeader({
   const titleDescription = [agentName(summary.agentId, sessionHostId), subagentModel]
     .filter(Boolean)
     .join(' · ')
-  const familyMembers = useSessionsStore(
-    useShallow((s) => selectSessionFamilyMembers(s.byId, summary.id)),
-  )
-  const family = useMemo(
-    () => buildSessionFamily(familyMembers, summary.id),
-    [familyMembers, summary.id],
-  )
+  const family = useSessionFamily(summary.id)
   const routine = useRoutinesStore((s) =>
     summary.routine ? s.byId[summary.routine.routineId] : undefined,
   )
@@ -497,6 +504,16 @@ export const SessionHeader = memo(function SessionHeader({
           onNewSubSession={rename.menu.onLeave}
           menu={rename.menu}
         />
+        {outOfWorkspacePill && activeWorkspace && (
+          <RemoteHostPill
+            host={outOfWorkspacePill}
+            title={ts('workspace.outsideSessionHint', {
+              host: outOfWorkspacePill.name,
+              workspace: activeWorkspace.name,
+            })}
+            className="ml-0.5 max-w-36"
+          />
+        )}
       </NoDrag>
       <span className="flex-1" />
       {/* What is happening in it, quiet icons and counts; what does not fit folds into +N. */}

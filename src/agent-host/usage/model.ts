@@ -60,6 +60,10 @@ export interface ScanContext {
   readonly signal: AbortSignal
   /** Optional user-configured custom log directories or files to scan alongside default paths. */
   readonly extraPaths?: readonly string[]
+  /** Canonical or raw paths owned by sibling instances of the same harness, skipped by auto-discovery. */
+  readonly excludePaths?: readonly string[]
+  /** Log folders of the harness that shares this one's format, whose files are split by owner. */
+  readonly peerPaths?: readonly string[]
   cursor(id: string): FileCursor | null
   /** Stores a file's new rows and its cursor in one transaction. */
   commit(rows: UsageRow[], cursor: FileCursor): void
@@ -78,6 +82,7 @@ export interface LogReader {
     home: string,
     platform?: Platform,
     extraPaths?: readonly string[],
+    excludePaths?: readonly string[],
   ): string[]
   /** Reads what changed since the cursors; resolves false when the agent's logs were not found. */
   scan(context: ScanContext): Promise<boolean>
@@ -110,9 +115,22 @@ const TRAILING_TAG =
   /(?:\s*\[[^\]]*\]|\s*\((?:extra-high|x-high|minimal|low|medium|high|xhigh|max|persistent|thinking|tiered|none|off)\))$/
 
 /**
+ * `gemini-4-helium` is the name some agents log for `gemini-helium`, the one the price list has.
+ * Only effort and routing suffixes may follow, so a model with an entry of its own, such as
+ * `gemini-4-helium-eap`, keeps its name.
+ */
+const HELIUM_ALIAS =
+  /^gemini-4-helium(?=(?:[-:](?:extra-high|x-high|minimal|low|medium|high|xhigh|max|persistent|thinking|tiered|none|off))*$)/
+
+/** The one name a stored model counts under, for rows written before its aliases were merged. */
+export function canonicalModel(model: string): string {
+  return model.replace(HELIUM_ALIAS, 'gemini-helium')
+}
+
+/**
  * One name per model across agents: lower-cased, without a provider prefix (`openai/`), a
  * reasoning effort (`/high`, `(persistent)`), a context tag (`[1m]`) or a date suffix
- * (`-20250929`, `-2026-03-05`).
+ * (`-20250929`, `-2026-03-05`), and with aliases merged.
  */
 export function normalizeModel(name: string | null | undefined): string {
   let model = (name ?? '').trim().toLowerCase()
@@ -124,7 +142,7 @@ export function normalizeModel(name: string | null | undefined): string {
   const parts = model.split('/').filter(Boolean)
   if (parts.length > 1 && EFFORTS.has(parts[parts.length - 1]!)) parts.pop()
   model = parts[parts.length - 1] ?? ''
-  return model.replace(/-\d{8}$/, '').replace(/-\d{4}-\d{2}-\d{2}$/, '')
+  return canonicalModel(model.replace(/-\d{8}$/, '').replace(/-\d{4}-\d{2}-\d{2}$/, ''))
 }
 
 /** One model's prices, in dollars per token. */

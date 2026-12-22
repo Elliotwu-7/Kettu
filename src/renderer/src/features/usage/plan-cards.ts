@@ -1,4 +1,5 @@
-import type { AgentStatus, PlanLimit, ProviderBalance } from '@shared/agent-host'
+import type { AgentStatus, LimitsErrorAction, PlanLimit, ProviderBalance } from '@shared/agent-host'
+import type { MergedQuotaProvenance, ReconciledExternalCard } from '@shared/external-quotas'
 import type { AgentId, HarnessId } from '@shared/thread'
 import {
   collectAccountPlaces,
@@ -6,10 +7,20 @@ import {
   type PlanAccountPlace,
 } from '@shared/plan-accounts'
 import { windowParts } from '@shared/plan-limits'
-import { windowLength, windowPace, type WindowPace } from '@shared/plan-quota'
+import {
+  PLAN_CARD_DETAIL_WINDOW_LIMIT,
+  planCardResetPlan,
+  windowLength,
+  windowPace,
+  type CardRing,
+  type FooterResetSlot,
+  type PlanCardResetPlan,
+  type WindowPace,
+  type WindowResetSlot,
+} from '@shared/plan-quota'
 import { joinPlanTier, planTier } from '@renderer/lib/plan-tier'
 import { planName } from '@shared/session-groups'
-import { limitLevel, orderPlanWindows, type LimitLevel } from '@renderer/lib/plan-limit'
+import { limitLevel, orderPlanWindows } from '@renderer/lib/plan-limit'
 import {
   accountCardKey,
   accountKey,
@@ -23,20 +34,21 @@ import {
   type PlanReading,
 } from '@renderer/lib/plan-readings'
 
-export { windowLength, windowPace, type WindowPace }
+export {
+  PLAN_CARD_DETAIL_WINDOW_LIMIT,
+  planCardResetPlan,
+  windowLength,
+  windowPace,
+  type CardRing,
+  type FooterResetSlot,
+  type PlanCardResetPlan,
+  type WindowPace,
+  type WindowResetSlot,
+}
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
-
-export interface CardRing {
-  limit: PlanLimit
-  /** The whole percentage used; 0 once its reset has passed, since the window starts again. */
-  percent: number
-  level: LimitLevel
-  /** Used up: the window shows when it comes back instead of its percentage. */
-  reached: boolean
-}
 
 /**
  * The windows with a percentage in display order (outermost ring first). Cards composed of
@@ -66,10 +78,7 @@ export function cardRings(limits: readonly PlanLimit[], now: number): CardRing[]
       limit,
       percent: stale ? 0 : Math.round(limit.usedPercent!),
       level,
-      reached:
-        !stale &&
-        limit.resetsAt !== null &&
-        (limit.state === 'reached' || Math.round(limit.usedPercent!) >= 100),
+      reached: !stale && (limit.state === 'reached' || Math.round(limit.usedPercent!) >= 100),
     }
   })
 }
@@ -119,6 +128,64 @@ export interface UsageCard {
    * explicitly.
    */
   showHostLabel: boolean
+  /** Canonical brand token for external quota cards (used for brand mark rendering). */
+  externalBrand?: string | null
+  /** External quota source metadata when this card originates from a plugin or HTTP provider. */
+  externalSource?: {
+    sourceKey: string
+    kind: 'plugin' | 'provider'
+    title: string
+    pooledCount: number | null
+    activeRoute: boolean
+    error: string | null
+  }
+  /** Last failed plan-limits error string for this card; cleared once a read succeeds. */
+  limitsError?: string | null
+  /** Structured recovery details paired with `limitsError` (e.g. account verification). */
+  limitsErrorAction?: LimitsErrorAction | null
+  /** Contributing sources recorded by global N-to-1 deduplication. */
+  provenance?: readonly MergedQuotaProvenance[]
+  /** Number of external cards absorbed into this card by global deduplication. */
+  mergedExternalCount?: number
+}
+
+/** Converts one reconciled external quota card into the unified `UsageCard` presentation model. */
+export function externalUsageCard(entry: ReconciledExternalCard, now: number): UsageCard {
+  const { hostId, card, provenance } = entry
+  const rings = cardRings(card.limits, now)
+  const unmeasured = card.limits.filter((l) => l.usedPercent === null && l.amount !== undefined)
+  const hasData = rings.length > 0 || unmeasured.length > 0 || card.balances.length > 0
+  const state: CardState = card.state === 'error' ? 'failed' : hasData ? 'ready' : 'notYet'
+  const mergedExternalCount = Math.max(0, provenance.length - 1)
+  return {
+    key: `${hostId ?? ''}\0${card.key}`,
+    agentId: (card.brand ?? 'custom') as AgentId,
+    harnessId: (card.brand ?? 'custom') as HarnessId,
+    hostId,
+    name: card.title,
+    email: null,
+    plan: card.tier,
+    tier: card.tier,
+    rings,
+    ...(unmeasured.length > 0 ? { unmeasured } : {}),
+    balances: card.balances,
+    state,
+    readAt: card.observedAt,
+    places: [],
+    resets: null,
+    showHostLabel: false,
+    externalBrand: card.brand,
+    externalSource: {
+      sourceKey: card.sourceKey,
+      kind: card.sourceKind,
+      title: card.sourceTitle,
+      pooledCount: card.pooled?.count ?? null,
+      activeRoute: card.route?.active === true,
+      error: card.error,
+    },
+    ...(state === 'failed' && card.error ? { limitsError: card.error } : {}),
+    ...(provenance.length > 1 ? { provenance, mergedExternalCount } : {}),
+  }
 }
 
 /** How the page's own read of a card's limits went, by the card's key. */
@@ -177,6 +244,7 @@ export function usageCards(
   used: Readonly<Record<string, readonly AgentId[]>>,
   reads: Readonly<Partial<Record<string, LimitRead>>>,
   now: number,
+  readErrors: Readonly<Partial<Record<string, string>>> = {},
 ): { cards: UsageCard[]; unreported: AgentStatus[]; limitsOff: AgentStatus[] } {
   const cards: UsageCard[] = []
   const unreportedCandidates: AgentStatus[] = []
@@ -233,6 +301,9 @@ export function usageCards(
             places: [place],
             resets: null,
             showHostLabel: false,
+            ...(provider.usage!.state === 'error' && provider.usage!.error
+              ? { limitsError: provider.usage!.error }
+              : {}),
           }
           cards.push(card)
           unidentifiedGroups.push({ card, group: `${agent.harnessId}:${provider.id}` })
@@ -271,6 +342,24 @@ export function usageCards(
       const rings = cardRings(limits, now)
       const unmeasured = limits.filter((l) => l.usedPercent === null && l.amount !== undefined)
       const read = reads[key]
+      const localError = read === 'failed' ? (readErrors[key] ?? null) : null
+      const state: CardState =
+        read === 'reading'
+          ? rings.length > 0 || unmeasured.length > 0 || balances.length > 0
+            ? 'ready'
+            : 'reading'
+          : read === 'failed' || Boolean(agent.limitsError)
+            ? 'failed'
+            : rings.length > 0 || unmeasured.length > 0 || balances.length > 0
+              ? 'ready'
+              : 'notYet'
+      const limitsError = state === 'failed' ? (localError ?? agent.limitsError ?? null) : null
+      const limitsErrorAction =
+        state === 'failed' &&
+        agent.limitsErrorAction &&
+        (!localError || agent.limitsError === localError)
+          ? agent.limitsErrorAction
+          : null
       const signedIn = agent.account?.kind === 'account' ? agent.account : null
       const card: UsageCard = {
         key,
@@ -284,20 +373,13 @@ export function usageCards(
         rings,
         ...(unmeasured.length > 0 ? { unmeasured } : {}),
         balances,
-        state:
-          read === 'reading'
-            ? rings.length > 0 || unmeasured.length > 0 || balances.length > 0
-              ? 'ready'
-              : 'reading'
-            : read === 'failed' || Boolean(agent.limitsError)
-              ? 'failed'
-              : rings.length > 0 || unmeasured.length > 0 || balances.length > 0
-                ? 'ready'
-                : 'notYet',
+        state,
         readAt: readAtOf(limits),
         places: [place],
         resets: resetsOf(agent, hostId),
         showHostLabel: false,
+        ...(limitsError ? { limitsError } : {}),
+        ...(limitsErrorAction ? { limitsErrorAction } : {}),
       }
       cards.push(card)
       if (account === null) unidentifiedGroups.push({ card, group: agent.harnessId })
@@ -313,6 +395,20 @@ export function usageCards(
         card.resets = newerResets(card.resets, resetsOf(sibling.agent, sibling.hostId))
         if ((card.balances?.length ?? 0) === 0 && (sibling.agent.balances?.length ?? 0) > 0) {
           card.balances = sibling.agent.balances
+        }
+        if (card.state === 'failed') {
+          if (!card.limitsError && sibling.agent.limitsError) {
+            card.limitsError = sibling.agent.limitsError
+            if (sibling.agent.limitsErrorAction) {
+              card.limitsErrorAction = sibling.agent.limitsErrorAction
+            }
+          } else if (
+            !card.limitsErrorAction &&
+            sibling.agent.limitsErrorAction &&
+            (!card.limitsError || sibling.agent.limitsError === card.limitsError)
+          ) {
+            card.limitsErrorAction = sibling.agent.limitsErrorAction
+          }
         }
       }
     }
@@ -376,106 +472,6 @@ export function ringStroke(count: number, size: number): { stroke: number; gap: 
     if (inner >= stroke) return { stroke, gap }
   }
   return { stroke: 2, gap: 1 }
-}
-
-/** 卡片内默认逐行展示重置时间的窗口数上限；超过时仅对已用完或预计提前用完的窗口常驻次行。 */
-export const PLAN_CARD_DETAIL_WINDOW_LIMIT = 2
-
-/** 单个窗口在套餐限额卡片正面的展示规划，确保每个窗口的实际重置时间整卡只出现一次。 */
-export interface WindowResetSlot {
-  ring: CardRing
-  /** 主行右侧显示已用完状态还是百分比数值；已用完不再把倒计时塞入主行。 */
-  primaryKind: 'reached' | 'percent'
-  /** 窗口当前的消耗速率估算；已用完或不可估算时为 null。 */
-  pace: WindowPace | null
-  /** 按当前速率预计提前用完的时间戳；仅用于与实际重置分离展示预测提示。 */
-  projectedOutAt: number | null
-  /** 实际重置时间的展示归宿：常驻次行、仅宽卡行尾显示、或不显示（无未来重置）。 */
-  resetPlacement: 'below' | 'inline-wide' | 'none'
-}
-
-/** 套餐限额卡片底栏的重置摘要规划，只在最早重置窗口尚未于上方窗口行展示时才出现。 */
-export type FooterResetSlot =
-  { kind: 'none' } | { kind: 'not-started' } | { kind: 'compact-next'; ring: CardRing }
-
-/** 单张套餐限额卡片的窗口与底栏重置去重规划结果。 */
-export interface PlanCardResetPlan {
-  windows: WindowResetSlot[]
-  footerReset: FooterResetSlot
-}
-
-/** Whether two future resets format to the same countdown bucket, deduplicating batch windows. */
-function sameResetBucket(a: number, b: number, now: number): boolean {
-  if (a === b) return true
-  const leftA = a - now
-  const leftB = b - now
-  if (leftA < DAY && leftB < DAY) {
-    return Math.max(1, Math.floor(leftA / MINUTE)) === Math.max(1, Math.floor(leftB / MINUTE))
-  }
-  if (leftA >= DAY && leftB >= DAY) {
-    return Math.floor(leftA / HOUR) === Math.floor(leftB / HOUR)
-  }
-  return false
-}
-
-/**
- * 统一规划单张套餐限额卡片内各窗口与底栏的重置时间展示位置：
- * - 单/双窗口：每个未来窗口只在各自次行展示 1 次重置时间，底栏不再重复最早重置；
- * - 已用完窗口：主行显示“已用完”状态，次行展示唯一重置时间；
- * - 预计提前用完窗口：次行分离展示“预计用完（预测）”与“实际重置时间”；
- * - 多窗口（> 2）：普通未超速窗口在窄卡省略次行，仅当最早重置窗口尚未在上方行内展示时，
- *   由底栏在窄卡下兜底展示 1 次，并在宽卡行尾展开时隐藏底栏以保持零重复。
- */
-export function planCardResetPlan(rings: readonly CardRing[], now: number): PlanCardResetPlan {
-  const showAllBelow = rings.length <= PLAN_CARD_DETAIL_WINDOW_LIMIT
-  const windows: WindowResetSlot[] = rings.map((ring) => {
-    const resetsAt = ring.limit.resetsAt
-    const hasFutureReset = resetsAt !== null && resetsAt > now
-    const pace = ring.reached ? null : windowPace(ring.limit, now)
-    const projectedOutAt =
-      !ring.reached && hasFutureReset && pace?.outAt != null ? pace.outAt : null
-    const resetPlacement: WindowResetSlot['resetPlacement'] = !hasFutureReset
-      ? 'none'
-      : showAllBelow || ring.reached || projectedOutAt !== null
-        ? 'below'
-        : 'inline-wide'
-    return {
-      ring,
-      primaryKind: ring.reached && hasFutureReset ? 'reached' : 'percent',
-      pace,
-      projectedOutAt,
-      resetPlacement,
-    }
-  })
-
-  if (windows.length === 0) {
-    return { windows, footerReset: { kind: 'none' } }
-  }
-
-  const upcoming = windows
-    .filter((slot) => slot.ring.limit.resetsAt !== null && slot.ring.limit.resetsAt > now)
-    .sort((a, b) => a.ring.limit.resetsAt! - b.ring.limit.resetsAt!)
-
-  if (upcoming.length === 0) {
-    const allUntimed = windows.every((slot) => windowLength(slot.ring.limit) === null)
-    return { windows, footerReset: allUntimed ? { kind: 'none' } : { kind: 'not-started' } }
-  }
-
-  const earliest = upcoming[0]!
-  const earliestAt = earliest.ring.limit.resetsAt!
-  const earliestAlreadyShownBelow = windows.some(
-    (slot) =>
-      slot.resetPlacement === 'below' &&
-      slot.ring.limit.resetsAt !== null &&
-      sameResetBucket(slot.ring.limit.resetsAt, earliestAt, now),
-  )
-
-  return {
-    windows,
-    footerReset: earliestAlreadyShownBelow
-      ? { kind: 'none' }
-      : { kind: 'compact-next', ring: earliest.ring },
-  }
 }
 
 /** A window of a card that resets soon, for the list after the cards. */

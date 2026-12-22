@@ -7,7 +7,9 @@ import {
   agentOptionsFile,
   AgentOptionsStore,
   mergeStartValues,
+  parseAgentOptionsFile,
   preValidateStartValues,
+  sanitizeAgentOptionsEntry,
   wantedStartOptions,
 } from './agent-options'
 import { lostValues } from './config-notice'
@@ -594,5 +596,321 @@ describe('start option normalization, wanted deduplication, and pre-start valida
     })
     expect(kept).toEqual([])
     expect(store.rememberedOf('codex')).toEqual({ 'fast-mode': false })
+  })
+
+  it('drops stale remembered mode when externalConfigChanged updates the observed default mode (#7378)', async () => {
+    const root = await tempFolder('kettu-codex-mode-refresh-')
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(root, () => {}),
+      changed: () => {},
+    })
+    const codexMode = (value: string): ConfigOption => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value,
+      choices: [
+        { value: 'read-only', name: 'Read-only' },
+        { value: 'workspace-write', name: 'Workspace' },
+        { value: 'agent', name: 'Auto review' },
+        { value: 'agent-full-access', name: 'Full access' },
+      ],
+    })
+
+    store.started('codex', [codexMode('agent')], '/repo')
+    store.chose('codex', codexMode('agent'), 'read-only', [codexMode('read-only')])
+    expect(store.rememberedOf('codex')).toEqual({ mode: 'read-only' })
+
+    // Without externalConfigChanged, the user's remembered mode stays intact.
+    expect(store.started('codex', [codexMode('agent-full-access')], '/repo')).toEqual([])
+    expect(store.rememberedOf('codex')).toEqual({ mode: 'read-only' })
+
+    // When config.toml changes externally and shifts the observed default mode, stale remembered mode drops.
+    store.started('codex', [codexMode('agent')], '/repo')
+    store.chose('codex', codexMode('agent'), 'read-only', [codexMode('read-only')])
+    const replaced = store.started(
+      'codex',
+      [codexMode('agent-full-access')],
+      '/repo',
+      undefined,
+      undefined,
+      { externalConfigChanged: true },
+    )
+    expect(store.rememberedOf('codex')).toEqual({})
+    expect(replaced).toEqual([
+      {
+        option: codexMode('agent-full-access'),
+        wanted: 'read-only',
+      },
+    ])
+  })
+
+  it('persists featured flags on model choices across store reloads (#7207)', async () => {
+    const root = await tempFolder('kettu-pi-featured-')
+    const file = agentOptionsFile(root, () => {})
+    const store = new AgentOptionsStore({ file, changed: () => {} })
+    const piModels: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'deepseek/deepseek-chat',
+      choices: [
+        {
+          value: 'deepseek/deepseek-chat',
+          name: 'deepseek/DeepSeek Chat',
+          modelId: 'deepseek-chat',
+          group: 'deepseek',
+          featured: true,
+        },
+        {
+          value: 'anthropic/claude-opus-4-6',
+          name: 'anthropic/Claude Opus 4.6',
+          modelId: 'claude-opus-4-6',
+          group: 'anthropic',
+        },
+      ],
+    }
+    store.started('pi', [piModels], '/repo')
+    await store.flush()
+
+    const reloaded = new AgentOptionsStore({
+      file: agentOptionsFile(root, () => {}),
+      changed: () => {},
+    })
+    await reloaded.load()
+    const loadedModels = reloaded.get('pi')?.config.find((o) => o.id === 'model')
+    expect(loadedModels?.choices).toEqual(piModels.choices)
+  })
+
+  it('sanitizes legacy custom:kettu:* and group: "kettu" entries on load and blocks synthetic writes (#8383)', async () => {
+    const pollutedEffort: ConfigOption = {
+      id: 'reasoning_effort',
+      name: 'Reasoning effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'default' },
+        { value: 'none', name: 'none' },
+        { value: 'low', name: 'low' },
+        { value: 'medium', name: 'medium' },
+        { value: 'high', name: 'high' },
+      ],
+    }
+    const hermesMode: ConfigOption = {
+      id: 'edit_approval_policy',
+      name: 'Edits',
+      category: 'mode',
+      type: 'select',
+      value: 'ask',
+      choices: [
+        { value: 'ask', name: 'Ask' },
+        { value: 'auto', name: 'Auto' },
+      ],
+    }
+    const pollutedHermesModels: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'custom:kettu:gemini-4-hydrogen',
+      choices: [
+        { value: 'custom:kettu:gemini-4-hydrogen', name: 'kettu · gemini-4-hydrogen' },
+        { value: 'custom:kettu:models/gemma-3-27b-it', name: 'kettu · models/gemma-3-27b-it' },
+        { value: 'gemini-4-hydrogen', name: 'gemini-4-hydrogen', group: 'kettu' },
+      ],
+    }
+
+    // 1. Pre-existing polluted agent-options.json from older versions is sanitized on parse.
+    const parsed = parseAgentOptionsFile({
+      version: 1,
+      agents: {
+        hermes: {
+          agentId: 'hermes',
+          config: [hermesMode, pollutedHermesModels, pollutedEffort],
+          levels: {
+            'custom:kettu:gemini-4-hydrogen': pollutedEffort,
+            'gemini-4-hydrogen': pollutedEffort,
+          },
+          noLevels: ['custom:kettu:models/gemma-3-27b-it'],
+          remembered: {
+            edit_approval_policy: 'auto',
+            model: 'custom:kettu:gemini-4-hydrogen',
+          },
+          defaults: {
+            '/repo': {
+              model: 'custom:kettu:gemini-4-hydrogen',
+              reasoning_effort: 'high',
+            },
+          },
+          pinned: ['custom:kettu:gemini-4-hydrogen'],
+          recent: ['custom:kettu:gemini-4-hydrogen', 'gemini-4-hydrogen'],
+          observedAt: 100,
+        },
+      },
+    })
+    expect(typeof parsed).toBe('object')
+    if (typeof parsed !== 'string') {
+      expect(parsed.agents.hermes).toEqual({
+        agentId: 'hermes',
+        config: [hermesMode],
+        levels: {},
+        remembered: { edit_approval_policy: 'auto' },
+        defaults: { '/repo': { reasoning_effort: 'high' } },
+        observedAt: 100,
+        provisional: true,
+      })
+    }
+
+    // 2. Mixed native + synthetic cache retains native models and removes only synthetic entries.
+    const mixed = sanitizeAgentOptionsEntry({
+      agentId: 'hermes',
+      config: [
+        hermesMode,
+        {
+          ...pollutedHermesModels,
+          choices: [
+            { value: 'native-model', name: 'Native Model', group: 'OpenRouter' },
+            ...pollutedHermesModels.choices!,
+          ],
+        },
+      ],
+      levels: {
+        'native-model': pollutedEffort,
+        'custom:kettu:gemini-4-hydrogen': pollutedEffort,
+      },
+      remembered: { model: 'custom:kettu:gemini-4-hydrogen' },
+      observedAt: 100,
+    })
+    expect(mixed.changed).toBe(true)
+    expect(mixed.entry?.provisional).toBeUndefined()
+    expect(mixed.entry?.config.find((o) => o.id === 'model')).toEqual({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'native-model',
+      choices: [{ value: 'native-model', name: 'Native Model', group: 'OpenRouter' }],
+    })
+    expect(Object.keys(mixed.entry?.levels ?? {})).toEqual(['native-model'])
+    expect(mixed.entry?.remembered).toEqual({})
+
+    // 3. AgentOptionsStore refuses synthetic-only started/opened/chose/seen/used writes.
+    const root = await tempFolder('kettu-hermes-options-guard-')
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(root, () => {}),
+      changed: () => {},
+    })
+    const nativeConfig: ConfigOption[] = [
+      hermesMode,
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'native-model',
+        choices: [{ value: 'native-model', name: 'Native Model', group: 'OpenRouter' }],
+      },
+    ]
+    store.started('hermes', nativeConfig, '/repo')
+    expect(
+      store.started('hermes', [hermesMode, pollutedHermesModels, pollutedEffort], '/repo'),
+    ).toEqual([])
+    store.opened('hermes', [hermesMode, pollutedHermesModels, pollutedEffort])
+    store.chose('hermes', pollutedHermesModels, 'custom:kettu:gemini-4-hydrogen', [
+      hermesMode,
+      pollutedHermesModels,
+      pollutedEffort,
+    ])
+    store.seen('hermes', [hermesMode, pollutedHermesModels, pollutedEffort])
+    store.used('hermes', [hermesMode, pollutedHermesModels, pollutedEffort])
+
+    const kept = store.get('hermes')
+    expect(kept?.config.find((o) => o.id === 'model')?.choices).toEqual([
+      { value: 'native-model', name: 'Native Model', group: 'OpenRouter' },
+    ])
+    expect(Object.keys(kept?.levels ?? {})).toEqual([])
+    expect(kept?.recent).toBeUndefined()
+    expect(kept?.remembered).toEqual({})
+  })
+
+  it('keeps the cache of a native model that shares its value with a synthetic one (#8461)', async () => {
+    const native = { value: 'gpt-5', name: 'GPT-5', group: 'openai' }
+    const leaked = { value: 'gpt-5', name: 'gpt-5', group: 'kettu' }
+    const model = (choices: NonNullable<ConfigOption['choices']>): ConfigOption => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gpt-5',
+      choices,
+    })
+    const effort: ConfigOption = {
+      id: 'effort',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [{ value: 'high', name: 'High' }],
+    }
+    const cached = {
+      agentId: 'hermes' as const,
+      levels: { 'gpt-5': effort },
+      speeds: { 'gpt-5': effort },
+      remembered: { model: 'gpt-5' },
+      defaults: { '/repo': { model: 'gpt-5' } },
+      pinned: ['gpt-5'],
+      recent: ['gpt-5'],
+      observedAt: 100,
+    }
+    expect(sanitizeAgentOptionsEntry({ ...cached, config: [model([leaked, native])] })).toEqual({
+      entry: { ...cached, config: [model([native])] },
+      changed: true,
+    })
+
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(await tempFolder('kettu-shared-model-value-'), () => {}),
+      changed: () => {},
+    })
+    store.started('hermes', [model([leaked, native]), effort], '/repo')
+    store.chose('hermes', model([leaked, native]), 'gpt-5', [model([leaked, native]), effort])
+    expect(store.get('hermes')).toMatchObject({
+      levels: { 'gpt-5': effort },
+      remembered: { model: 'gpt-5' },
+      recent: ['gpt-5'],
+    })
+  })
+
+  it("keeps Kimi Code's own models when a session runs on a model provider (#8499)", async () => {
+    const models = (...values: string[]): ConfigOption => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: values[0]!,
+      choices: values.map((value) => ({ value, name: value })),
+    })
+    const own = models('kimi-code/k3.1-pro', 'kimi-code/k3')
+
+    // A cache an older version overwrote is read again from the agent instead of staying as it is.
+    const healed = sanitizeAgentOptionsEntry({
+      agentId: 'kimi',
+      config: [models('kettu-model')],
+      levels: {},
+      remembered: { model: 'kettu-model' },
+      observedAt: 100,
+    })
+    expect(healed).toEqual({ entry: null, changed: true })
+
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(await tempFolder('kettu-kimi-options-'), () => {}),
+      changed: () => {},
+    })
+    store.started('kimi', [own], '/repo')
+    store.started('kimi', [models('kettu-model')], '/repo')
+    store.opened('kimi', [models('kettu-model')])
+    expect(store.get('kimi')?.config).toEqual([own])
   })
 })

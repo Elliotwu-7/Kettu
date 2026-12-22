@@ -12,14 +12,11 @@ import {
 import type { PageErrorMessage, SelectMessage } from '@shared/artifact-runtime/page-messages'
 import { type ArtifactImportResult, parseArtifactRef, parseThumbnailPart } from '@shared/artifacts'
 import type { RuntimeAnswer } from '@shared/artifact-capabilities'
-import {
-  type ArtifactExportFormat,
-  type ExportedFile,
-  isExportFormat,
-} from '@shared/artifact-types'
+import { type ArtifactExportFormat, type ExportedFile } from '@shared/artifact-types'
 import { safeName } from '@shared/file-name'
 import type { ArtifactContentResult, ArtifactExportResult } from '@shared/host-control'
 import type { ArtifactOpenResult } from '@shared/ipc'
+import { PortRequestError } from '@shared/port-rpc'
 import type { CustomShortcutOverrides } from '@shared/shortcuts'
 import { sendEvent } from '../events'
 import { writeExportFileAtomic } from '../export-write'
@@ -174,7 +171,8 @@ export class Artifacts {
 
   /** A page's pick, for the windows that opened its origin; the page's data is checked already. */
   private selected(host: string, message: SelectMessage): void {
-    const limiter = message.anchor !== undefined ? this.anchors : this.picks
+    const limiter =
+      message.anchor !== undefined || message.scroll !== undefined ? this.anchors : this.picks
     if (!limiter.allow(host)) return
     const origin = `${ARTIFACT_SCHEME}://${host}`
     for (const contents of this.windows) {
@@ -318,6 +316,12 @@ export class Artifacts {
           { path: 'slides.pdf', bytes: await this.thumbnails.print(wanted.id, wanted.version) },
         ]
       }
+      if (!type) {
+        throw new PortRequestError({
+          code: 'unsupported',
+          message: 'Not a format this type exports to',
+        })
+      }
       return this.converted(
         wanted.id,
         wanted.version,
@@ -328,13 +332,9 @@ export class Artifacts {
     })
   }
 
-  /** A typed version's PDF, for a paired device to save. */
+  /** A version's PDF, for a paired device to save: typed PDF-capable versions and HTML pages. */
   async printPdf(id: unknown, version: unknown): Promise<Buffer> {
     const wanted = parseVersion(id, version)
-    const found = await this.deps.content(wanted.id, wanted.version)
-    if (found.kind !== 'found' || !found.type) throw new Error(t('artifacts.notFound'))
-    if (!isExportFormat(found.type.name, 'pdf'))
-      throw new Error('Not a format this type exports to')
     return this.thumbnails.print(wanted.id, wanted.version)
   }
 

@@ -2,12 +2,12 @@
 // Dynamic Island update bar and OS update notifications) so clicking "View" never silently no-ops.
 
 import type { AgentStatus, AgentTask } from './agent-host'
-import { updateOffer } from './agent-update-offer'
+import { listsUpdate, updateOffer } from './agent-update-offer'
 import {
   deriveBrowserExtensionUpdateOffer,
   type BrowserExtensionUpdateStatus,
 } from './browser-extension-updates'
-import { FLEET_UPDATE_ROW } from './fleet-harness-updates'
+import { FLEET_UPDATE_ROW, fleetHarnessRowId } from './fleet-harness-updates'
 import type { AgentId, HarnessId } from './thread'
 import type { UpdateStatus } from './updates'
 
@@ -86,6 +86,7 @@ export function collectLocalPendingUpdates(
       (status.task?.kind === 'update' && status.task.state === 'failed') ||
       (!status.task && taskErrors[status.id]?.kind === 'update')
     const isQueuedOrWaiting = waitingSet.has(status.id) || queuedSet.has(status.id)
+    if (!listsUpdate(status, isRunning || isQueuedOrWaiting)) continue
     const hasOffer = updateOffer(status) !== null || Boolean(status.cli?.newerVersion)
 
     if (isRunning || isFailed || isQueuedOrWaiting || (hasOffer && !status.updateSkipped)) {
@@ -222,9 +223,12 @@ export function resolveOpenUpdatesPlan(input: OpenUpdatesPlanInput): OpenUpdates
   if (input.local.activeHarnessIds.length > 0) {
     return {
       kind: 'open-settings',
-      section: 'harnesses',
-      item: input.local.activeHarnessIds.length === 1 ? input.local.activeHarnessIds[0]! : null,
-      row: null,
+      section: 'updates',
+      item: null,
+      row:
+        input.local.activeHarnessIds.length === 1
+          ? fleetHarnessRowId(null, input.local.activeHarnessIds[0]!)
+          : FLEET_UPDATE_ROW,
       hostId: null,
       closeModals: input.modalOpen,
     }
@@ -244,9 +248,12 @@ export function resolveOpenUpdatesPlan(input: OpenUpdatesPlanInput): OpenUpdates
   if (!input.local.hasAppUpdate && input.local.skippedHarnessIds.length > 0) {
     return {
       kind: 'open-settings',
-      section: 'harnesses',
-      item: input.local.skippedHarnessIds.length === 1 ? input.local.skippedHarnessIds[0]! : null,
-      row: null,
+      section: 'updates',
+      item: null,
+      row:
+        input.local.skippedHarnessIds.length === 1
+          ? fleetHarnessRowId(null, input.local.skippedHarnessIds[0]!)
+          : FLEET_UPDATE_ROW,
       hostId: null,
       closeModals: input.modalOpen,
     }

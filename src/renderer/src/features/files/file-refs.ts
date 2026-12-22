@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
 import type { AgentId } from '@shared/agents'
+import { mediaKindOfName } from '@shared/media'
 import type { Platform } from '@shared/platform'
 import {
   classifyReplyProjectRef,
@@ -117,7 +118,8 @@ function platformForRoot(root: string): Platform | undefined {
 /** The path a `file:` URI names on this computer; null for another host's or a malformed one. */
 function fileUriPath(uri: string): string | null {
   const url = URL.parse(uri)
-  if (!url || (url.host !== '' && url.host.toLowerCase() !== 'localhost')) return null
+  if (!url || url.protocol !== 'file:') return null
+  if (url.host !== '' && url.host.toLowerCase() !== 'localhost') return null
   const decoded = safeDecodePercent(url.pathname)
   return ROOTED_DRIVE.test(decoded) ? decoded.slice(1) : decoded
 }
@@ -150,28 +152,50 @@ export const PreviewFileContext = createContext<PreviewFile | null>(null)
 /**
  * The project file an image of the Markdown file `file` names, relative to the project's root with
  * `/`: a path relative to the Markdown file's folder, with `/` or `\` between segments, or an
- * absolute path or a `file:` URI inside the project. Null for anything else, such as a path that
- * climbs above the project's root; the host checks where the file really is.
+ * absolute path or a `file:` URI inside the project. Separates URL query (`?...`) and fragment
+ * (`#...`) suffixes before percent-decoding so encoded `#` (`%23`) or `?` (`%3F`) in filenames
+ * remain intact. Null for anything else, such as external URLs or a path that climbs above the
+ * project's root; the host checks where the file really is.
  */
 export function previewImagePath(written: string, file: PreviewFile): string | null {
   let value = written.trim()
+  if (
+    !value ||
+    value.includes('\0') ||
+    value.startsWith('#') ||
+    value.startsWith('?') ||
+    value.startsWith('//')
+  ) {
+    return null
+  }
+  // Reject mixed-slash network-path forms such as `/\host/a.png` or `\/host/a.png`.
+  if (/^[/\\]{2}/.test(value) && !value.startsWith('\\\\')) return null
   if (FILE_URI.test(value)) {
     const path = fileUriPath(value)
     if (path === null) return null
     value = path
   } else {
     if (SCHEME.test(value) && !DRIVE.test(value)) return null
+    // Strip fragment first, then query, before percent-decoding so `%23` and `%3F` survive.
+    const hashIdx = value.indexOf('#')
+    if (hashIdx >= 0) value = value.slice(0, hashIdx)
+    const queryIdx = value.indexOf('?')
+    if (queryIdx >= 0) value = value.slice(0, queryIdx)
+    if (!value) return null
     value = safeDecodePercent(value)
     if (ROOTED_DRIVE.test(value)) value = value.slice(1)
   }
-  if (/^~[\\/]/.test(value)) return null
+  if (!value || value.includes('\0') || /^~(?:[\\/]|$)/.test(value)) return null
+  const rawSegments = value.split(/[\\/]/)
+  const tail = rawSegments[rawSegments.length - 1]
+  if (tail === '' || tail === '.' || tail === '..') return null
   let segments: string[]
   if (value.startsWith('/') || value.startsWith('\\') || DRIVE.test(value)) {
     const inside = insideProjectRoot(value, file.projectPath, platformForRoot(file.projectPath))
     if (inside === null) return null
     segments = inside.split(/[\\/]/)
   } else {
-    segments = [...file.path.split('/').slice(0, -1), ...value.split(/[\\/]/)]
+    segments = [...file.path.split('/').slice(0, -1), ...rawSegments]
   }
   const resolved: string[] = []
   for (const segment of segments) {
@@ -180,6 +204,26 @@ export function previewImagePath(written: string, file: PreviewFile): string | n
     else if (resolved.pop() === undefined) return null
   }
   return resolved.length > 0 ? resolved.join('/') : null
+}
+
+/**
+ * Resolves unique readable project image paths for the written image URLs collected from a
+ * Markdown preview, grouping distinct raw `written` strings (such as `./cat.png?v=2` and
+ * `./cat.png#cover`) that resolve to the same project file path so each file is read once.
+ */
+export function previewImageReadTargets(
+  sources: readonly string[],
+  preview: PreviewFile,
+): ReadonlyMap<string, readonly string[]> {
+  const targets = new Map<string, string[]>()
+  for (const written of new Set(sources)) {
+    const path = previewImagePath(written, preview)
+    if (path === null || mediaKindOfName(path) !== 'image') continue
+    const list = targets.get(path)
+    if (list) list.push(written)
+    else targets.set(path, [written])
+  }
+  return targets
 }
 
 /**
@@ -259,8 +303,10 @@ export function useFileRef(
         })
       : []
 
-  // Return a primitive token so Zustand compares by `===` without allocating objects per store tick.
-  const matched = useFilesStore((s): string | null => {
+  // Single primitive-tagged selector covering match resolution, unindexed inline-code root loads,
+  // and on-demand link verification (mutually exclusive states) to keep Zustand subscriptions at 1.
+  const resolution = useFilesStore((s): string | null => {
+    if (candidates.length === 0) return null
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i]!
       const allowUnindexed =
@@ -274,37 +320,18 @@ export function useFileRef(
         candidate.platform,
         s.linkChecks[candidate.root],
       )
-      if (result !== null) return `${i}\0${result.kind}\0${result.path}`
+      if (result !== null) return `m\0${i}\0${result.kind}\0${result.path}`
     }
-    return null
-  })
-
-  // When an inline code candidate misses only because its project index has never loaded yet (such
-  // as in Overview or Task views outside SessionView), trigger one initial index load.
-  const unindexedInlineRoots = useFilesStore((s): string => {
-    if (matched !== null || link || candidates.length === 0) return ''
-    let out = ''
-    for (const candidate of candidates) {
-      if (candidate.source !== 'workspace') continue
-      if (!s.byProject[candidate.root]) {
-        out = out ? `${out}\0${candidate.root}` : candidate.root
+    if (!link) {
+      let out = ''
+      for (const candidate of candidates) {
+        if (candidate.source !== 'workspace') continue
+        if (!s.byProject[candidate.root]) {
+          out = out ? `${out}\0${candidate.root}` : candidate.root
+        }
       }
+      return out ? `u\0${out}` : null
     }
-    return out
-  })
-
-  useEffect(() => {
-    if (!unindexedInlineRoots) return
-    for (const root of unindexedInlineRoots.split('\0')) {
-      if (root) ensureFiles(root)
-    }
-  }, [unindexedInlineRoots])
-
-  // When a local Markdown link is not in the cached index yet (for example a file just generated
-  // during a turn while the Files pane is closed or before `files.list` refreshes), verify its
-  // existence on demand within project boundaries so real targets upgrade without false positives.
-  const pendingLinkChecks = useFilesStore((s): string => {
-    if (matched !== null || !link || candidates.length === 0) return ''
     let out = ''
     for (const candidate of candidates) {
       if (candidate.source !== 'workspace') continue
@@ -317,8 +344,22 @@ export function useFileRef(
       const entry = `${candidate.root}\x01${candidate.ref.path}\x01${candidate.platform ?? ''}`
       out = out ? `${out}\0${entry}` : entry
     }
-    return out
+    return out ? `p\0${out}` : null
   })
+
+  const matched = resolution !== null && resolution.startsWith('m\0') ? resolution.slice(2) : null
+  const unindexedInlineRoots =
+    resolution !== null && resolution.startsWith('u\0') ? resolution.slice(2) : ''
+  const pendingLinkChecks =
+    resolution !== null && resolution.startsWith('p\0') ? resolution.slice(2) : ''
+
+  useEffect(() => {
+    if (!unindexedInlineRoots) return
+    for (const root of unindexedInlineRoots.split('\0')) {
+      if (root) ensureFiles(root)
+    }
+  }, [unindexedInlineRoots])
+
   useEffect(() => {
     if (!pendingLinkChecks) return
     for (const entry of pendingLinkChecks.split('\0')) {

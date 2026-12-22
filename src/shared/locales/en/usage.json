@@ -211,6 +211,8 @@
     "extraUsage": "Extra usage",
     "balance": "Balance",
     "addOnCredits": "Add-on credits",
+    "orgResourcePack": "Org resource pack",
+    "dedicatedCredits": "Dedicated credits",
     "workspaceAiCredits": "Workspace AI Credits",
     "rechargeBalance": "Recharge balance",
     "bonusBalance": "Bonus balance",
@@ -255,10 +257,11 @@
     "readingTime": "Reading…",
     "allModels": "All models",
     "thisMonth": "Month",
-    "hoverHint": "Hover a row to see how much of the window has passed",
+    "tickHint": "The line on a bar shows how much of the window has passed",
     "viewAccountUsage": "View account usage",
     "usingCredits": "Using credits",
     "usingExtraUsage": "Using extra usage",
+    "usingResourcePack": "Using resource pack",
     "creditsNote": "Used-up windows draw from credits first",
     "creditsOutWaiting": "Credits ran out too; waiting for reset",
     "failedLastReadKept": "Last read {{ago}}; figures above are from then",
@@ -295,9 +298,21 @@
       "windowLeft": "Window left",
       "atPace": "At this pace",
       "runsOutAt": "Runs out ~{{time}}",
-      "projectedAtReset": "~{{percent}}% at reset",
+      "projectedUsedAtReset": "~{{percent}}% used at reset",
+      "projectedLeftAtReset": "~{{percent}}% left at reset",
       "status": "Status",
       "resets": "Resets"
+    },
+    "failure": {
+      "networkHost": "Network or proxy error reaching {{host}}",
+      "network": "Network or proxy error",
+      "proxyHint": "Set a per-agent proxy in <link>Settings › Agents</link>",
+      "verifyAccount": "Account verification required",
+      "verifyAction": "Verify account",
+      "learnMore": "Learn more",
+      "auth": "Sign-in expired; sign in again",
+      "openAgentSettings": "Open Settings › Agents",
+      "detail": "Couldn’t read plan usage: {{detail}}"
     },
     "empty": {
       "title": "No subscription agents signed in yet",
@@ -308,6 +323,33 @@
       "withUnreported_one": "{{name}} doesn’t report plan quota; API-key and custom-provider agents have no plan and show only under Usage statistics.",
       "withUnreported_other": "{{name}} don’t report plan quota; API-key and custom-provider agents have no plan and show only under Usage statistics.",
       "apiKeyOnly": "API-key and custom-provider agents have no plan quota and show only under Usage statistics."
+    },
+    "sections": {
+      "native": "Subscription accounts"
+    },
+    "external": {
+      "kindNative": "Subscription",
+      "kindPlugin": "Plugin",
+      "kindProvider": "Model API",
+      "mergedCount_one": "{{count}} merged into existing card",
+      "mergedCount_other": "{{count}} merged into existing cards",
+      "includeInRing": "Include in main ring",
+      "includeInRingAria": "Include {{source}} in sidebar plan ring and summary",
+      "inRingAuto": "Shown in main ring",
+      "ringShort": "Ring",
+      "manage": "Manage",
+      "needsSetup": "Finish setup in plugin or provider settings to read plan quotas.",
+      "configure": "Configure",
+      "noCards": "Connected, but no quota accounts were returned.",
+      "pooled_one": "{{count}} account",
+      "pooled_other": "{{count}} accounts",
+      "activeRoute": "Active",
+      "mergedBadge_one": "{{count}} source",
+      "mergedBadge_other": "Merged {{count}} sources",
+      "provenanceTitle": "Quota sources for this account",
+      "provenanceLatest": "Latest",
+      "hiddenMergedNote_one": "All accounts from {{sources}} matched existing cards and were merged automatically.",
+      "hiddenMergedNote_other": "All accounts from {{sources}} matched existing cards and were merged automatically."
     }
   },
   "activity": {
@@ -425,6 +467,7 @@
     "description_web": "Kettu counts the tokens of every turn it runs from now on. To include what the agents used before, and in a terminal, count from their logs on {{host}}.",
     "fromComputer": "Count usage on this computer",
     "fromComputer_web": "Count usage on {{host}}",
+    "openSettings": "Open Settings",
     "waiting": "Kettu counts the tokens of every turn it runs from now on."
   },
   "error": {
@@ -475,8 +518,8 @@
     "fromComputer": {
       "name": "Usage on this computer",
       "name_web": "Usage on {{host}}",
-      "description": "Also count Claude Code, Codex, opencode, Pi, Google Antigravity, Grok, and ZCode logs from outside Kettu. Token counts, models and times only, never content.",
-      "description_web": "Also count Claude Code, Codex, opencode, Pi, Google Antigravity, Grok, and ZCode logs on {{host}} from outside Kettu. Token counts, models and times only, never content.",
+      "description": "Also count local CLI logs from outside Kettu (Claude Code, Codex, opencode, Pi, Oh My Pi, Google Antigravity, Gemini CLI, GitHub Copilot, CodeBuddy, DeepSeek, Kimi Code, MiniMax, Grok, Qoder, Qoder CN, ZCode, Cline, Qwen Code, Kilo Code, goose, Hermes Agent, Mistral Vibe, and Devin), including auto-discovered profile folders. Token counts, models and times only, never content.",
+      "description_web": "Also count local CLI logs on {{host}} from outside Kettu (Claude Code, Codex, opencode, Pi, Oh My Pi, Google Antigravity, Gemini CLI, GitHub Copilot, CodeBuddy, DeepSeek, Kimi Code, MiniMax, Grok, Qoder, Qoder CN, ZCode, Cline, Qwen Code, Kilo Code, goose, Hermes Agent, Mistral Vibe, and Devin), including auto-discovered profile folders. Token counts, models and times only, never content.",
       "keywords": "logs history import tokens statistics"
     },
     "logToggle": "Scan local logs for {{agent}}",
@@ -497,7 +540,7 @@
     "reimport": {
       "button": "Re-import…",
       "title": "Re-import {{agent}}’s logs?",
-      "description": "Kettu forgets what it imported from {{agent}} and reads its logs again. History the agent has since deleted from its logs cannot come back.",
+      "description": "Kettu clears data imported from {{agent}} and reads its logs again. History already deleted from its logs cannot be recovered.",
       "confirm": "Re-import"
     },
     "sidebar": {
@@ -525,10 +568,10 @@
     },
     "clear": {
       "name": "Clear Kettu’s record",
-      "description": "Deletes what Kettu counted. Agents’ own logs stay.",
+      "description": "Deletes only what Kettu counted; agents’ own logs are not affected.",
       "button": "Clear…",
       "title": "Clear Kettu’s usage record?",
-      "confirm": "Clear record"
+      "confirm": "Clear"
     }
   },
   "timeOfDay": {
@@ -566,12 +609,12 @@
     },
     "confirm": {
       "title": "Use a rate-limit reset?",
-      "body": "This restarts the usage windows of {{account}} now. It can’t be undone.",
-      "one": "It uses the reset that runs out {{time}}.",
-      "oneNever": "It uses the reset you hold, which has no expiry.",
+      "body": "The usage window for {{account}} restarts immediately.",
+      "one": "Uses the card expiring {{time}} (cannot be undone).",
+      "oneNever": "Uses this non-expiring card (cannot be undone).",
       "which": "The reset to use",
       "soonest": "runs out first",
-      "use": "Use reset"
+      "use": "Use"
     },
     "result": {
       "reset": "Reset used: the usage windows of {{account}} started again.",

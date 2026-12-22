@@ -15,7 +15,7 @@ import {
 import { mediumAgo } from '@renderer/lib/format'
 import { isWeb } from '@renderer/lib/platform'
 import { useAccountStore } from '@renderer/stores/account'
-import { useHostScope } from '@renderer/stores/host-scope'
+import { loadHostThemes, LOCAL_SCOPE, useHostScope } from '@renderer/stores/host-scope'
 import {
   SEARCH_MAX,
   SEARCH_MIN,
@@ -24,7 +24,6 @@ import {
 } from '@renderer/stores/marketplace'
 import {
   setMarketplaceSubtab,
-  setMarketplaceTab,
   type MarketplaceInstalledTab,
   type MarketplaceTab,
 } from '@renderer/stores/view'
@@ -53,10 +52,10 @@ import {
   WorkflowsKindPage,
 } from './discover-views'
 import { MarketPageHead, MarketRailToggleButton } from './market-rail'
-import { useMarketplaceScopeInfo, useMultiHostUpdateCheck } from './multi-host'
+import { useMarketplaceScopeInfo } from './multi-host'
 import { useNativePlugins, useNativePluginsStore } from './native-plugin-hooks'
+import { notifyMarketUpdateCheckCompleted } from './needs-inbox-store'
 import { MarketAway } from './parts'
-import { openPublishFolder } from './publish-flow'
 import { QuietNote, SkeletonSection } from './rows'
 import { useInstalledSearchMatches, type InstalledSearchMatches } from './search-installed-hooks'
 import { ThemesGalleryView } from './theme-gallery'
@@ -64,7 +63,6 @@ import { retryWorkflows, useWorkflows } from './workflow-actions'
 
 const loadInstalledView = () => import('./installed')
 const loadYourListings = () => import('./your-listings')
-const loadUpdatesPage = () => import('./updates-page')
 
 const InstalledView = lazy(() =>
   loadInstalledView().then((module) => ({ default: module.InstalledView })),
@@ -97,25 +95,54 @@ const EMPTY_COMMUNITY_PAGES: DiscoverSources['communityPages'] = {}
 
 function useDiscoverSources(): DiscoverSources {
   const { hostId, useMarketplaceStore } = useHostScope()
+  const { hasMultipleComputers } = useMarketplaceScopeInfo()
   const catalogOff = useMarketplaceCatalogOffHere()
-  const catalog = useMarketplaceStore((s) => s.catalog)
-  const catalogPending = useMarketplaceStore((s) => !s.catalog && !s.catalogError)
-  const skills = useMarketplaceStore((s) => s.skills)
-  const skillsPending = useMarketplaceStore((s) => !s.skills && !s.skillsError)
-  const search = useMarketplaceStore((s) => s.search)
+  const scopedCatalog = useMarketplaceStore((s) => s.catalog)
+  const scopedCatalogError = useMarketplaceStore((s) => s.catalogError)
+  const localCatalog = LOCAL_SCOPE.useMarketplaceStore((s) => s.catalog)
+  const localCatalogError = LOCAL_SCOPE.useMarketplaceStore((s) => s.catalogError)
+  const catalog = scopedCatalog ?? (hostId !== null ? localCatalog : null)
+  const catalogPending = !catalog && !scopedCatalogError && (hostId === null || !localCatalogError)
+
+  const scopedSkills = useMarketplaceStore((s) => s.skills)
+  const scopedSkillsError = useMarketplaceStore((s) => s.skillsError)
+  const localSkills = LOCAL_SCOPE.useMarketplaceStore((s) => s.skills)
+  const localSkillsError = LOCAL_SCOPE.useMarketplaceStore((s) => s.skillsError)
+  const skills = scopedSkills ?? (hostId !== null ? localSkills : null)
+  const skillsPending = !skills && !scopedSkillsError && (hostId === null || !localSkillsError)
+
+  const scopedSearch = useMarketplaceStore((s) => s.search)
+  const localSearch = LOCAL_SCOPE.useMarketplaceStore((s) => s.search)
+  const search = scopedSearch ?? (hostId !== null ? localSearch : null)
+
   const { entries: workflows, loaded: workflowsLoaded } = useWorkflows()
   const workflowsPending = !workflowsLoaded
   const nativeAll = useNativePlugins()
   const nativePlugins = useMemo(
     // The protocol converter installs itself when a provider needs it, so it is never offered.
+    // With 2+ computers, keep desktop native plugins visible on remote targets so rows can show
+    // "Not on <platform>" or "Install on <name> itself" instead of disappearing.
     () =>
-      hostId === null && !isWeb
-        ? nativeAll.plugins.filter((p) => p.compatible && p.id !== PROTOCOL_BRIDGE_PLUGIN_ID)
+      !isWeb
+        ? hostId === null
+          ? nativeAll.plugins.filter((p) => p.compatible && p.id !== PROTOCOL_BRIDGE_PLUGIN_ID)
+          : hasMultipleComputers
+            ? nativeAll.plugins.filter((p) => p.id !== PROTOCOL_BRIDGE_PLUGIN_ID)
+            : []
         : [],
-    [hostId, nativeAll.plugins],
+    [hostId, hasMultipleComputers, nativeAll.plugins],
   )
+  const featuredPicks = useMarketplaceStore((s) => s.featuredPicks)
+  useEffect(() => {
+    if (!catalogOff) void useMarketplaceStore.getState().loadFeatured()
+  }, [catalogOff, useMarketplaceStore])
   const rawCommunityPages = useMarketplaceStore((s) => s.communityPages)
-  const communityPages = catalogOff ? EMPTY_COMMUNITY_PAGES : rawCommunityPages
+  const localCommunityPages = LOCAL_SCOPE.useMarketplaceStore((s) => s.communityPages)
+  const mergedCommunityPages = useMemo(() => {
+    if (catalogOff) return EMPTY_COMMUNITY_PAGES
+    if (hostId === null) return rawCommunityPages
+    return { ...localCommunityPages, ...rawCommunityPages }
+  }, [catalogOff, hostId, localCommunityPages, rawCommunityPages])
 
   return useMemo(
     () => ({
@@ -127,10 +154,12 @@ function useDiscoverSources(): DiscoverSources {
       workflowsPending,
       nativePlugins,
       search,
-      communityPages,
+      communityPages: mergedCommunityPages,
       catalogOff,
+      ...(featuredPicks && !catalogOff ? { featuredPicks } : {}),
     }),
     [
+      featuredPicks,
       catalog,
       catalogPending,
       skills,
@@ -139,7 +168,7 @@ function useDiscoverSources(): DiscoverSources {
       workflowsPending,
       nativePlugins,
       search,
-      communityPages,
+      mergedCommunityPages,
       catalogOff,
     ],
   )
@@ -150,21 +179,18 @@ export function Directory({
   subtab,
   forceSearch = false,
   onOpenAddGithub,
-  onOpenAddMcp,
   onOpenImport,
 }: {
   tab: MarketplaceTab
   subtab: MarketplaceInstalledTab
   forceSearch?: boolean
   onOpenAddGithub: () => void
-  onOpenAddMcp: () => void
-  onOpenImport: (targetHostId?: string | null) => void
+  onOpenImport?: (targetHostId?: string | null) => void
 }) {
   const { i18n } = useTranslation('marketplace')
   const scope = useHostScope()
-  const { isMultiHost } = useMarketplaceScopeInfo()
   const hostAway = useHostAway(scope.hostId)
-  const singleHostAway = !isMultiHost && hostAway !== null
+  const chosenOffline = hostAway !== null
   const { useMarketplaceStore } = scope
   const query = useMarketplaceStore((s) => s.query)
   const [expanded, setExpanded] = useState<{ scopeKey: string; id: string } | null>(null)
@@ -182,7 +208,6 @@ export function Directory({
     const prefetch = () => {
       void loadInstalledView()
       void loadYourListings()
-      void loadUpdatesPage()
     }
     if (typeof window.requestIdleCallback === 'function') {
       const id = window.requestIdleCallback(prefetch, { timeout: 600 })
@@ -261,6 +286,7 @@ export function Directory({
       const store = useMarketplaceStore.getState()
       useMarketplaceStore.setState({ communityPages: {} })
       void store.loadCommunity({}, true)
+      void store.loadFeatured(true)
       if (communityKey !== null && communityKey !== communityScopeKey({})) {
         void store.loadCommunity(
           communityScopeFor(isSearching ? 'all' : tab, activeSearchQuery),
@@ -302,12 +328,11 @@ export function Directory({
   )
   const installedMatches = useInstalledSearchMatches(isSearching ? activeSearchQuery : '')
 
-  const singleCheckingUpdates = useMarketplaceStore((s) => s.checkingUpdates)
+  const checkingUpdates = useMarketplaceStore((s) => s.checkingUpdates)
   const singleLastCheckedAt = useMarketplaceStore((s) => s.lastCheckedAt)
-  const multiUpdateCheck = useMultiHostUpdateCheck()
   const nativePlugins = useNativePluginsStore((s) => s.plugins)
   const localDesktop = scope.hostId === null && !isWeb
-  const singleLatestCheckedAt = useMemo(() => {
+  const latestCheckedAt = useMemo(() => {
     let latest = singleLastCheckedAt ?? 0
     if (localDesktop) {
       for (const np of nativePlugins) {
@@ -317,15 +342,11 @@ export function Directory({
     return latest > 0 ? latest : null
   }, [singleLastCheckedAt, localDesktop, nativePlugins])
 
-  const checkingUpdates = isMultiHost ? multiUpdateCheck.checkingUpdates : singleCheckingUpdates
-  const latestCheckedAt = isMultiHost ? multiUpdateCheck.latestCheckedAt : singleLatestCheckedAt
-
   const handleCheckAllUpdates = () => {
-    if (isMultiHost) {
-      multiUpdateCheck.checkAllOnline()
-      return
-    }
+    if (chosenOffline) return
+    notifyMarketUpdateCheckCompleted()
     const hasSkills = scope.useSettingsStore.getState().settings.marketplace.skills.length > 0
+    void loadHostThemes(scope.hostId, true)
     void useMarketplaceStore.getState().checkAllUpdates({
       hasSkills,
       checkNative: localDesktop ? () => useNativePluginsStore.getState().checkUpdates() : undefined,
@@ -341,15 +362,10 @@ export function Directory({
               query=""
               subtab={subtab}
               onSubtabChange={(next) => setMarketplaceSubtab(next)}
-              onOpenImport={onOpenImport}
-              onOpenAddMcp={onOpenAddMcp}
-              onOpenDiscover={() => setMarketplaceTab('all')}
-              onPublishPath={
-                cloudOff ? undefined : (path) => openPublishFolder({ path, draftId: null })
-              }
+              onOpenImport={onOpenImport ?? (() => {})}
               checkingUpdates={checkingUpdates}
               latestCheckedAt={latestCheckedAt}
-              checkUpdatesDisabled={singleHostAway}
+              checkUpdatesDisabled={chosenOffline}
               onCheckAllUpdates={handleCheckAllUpdates}
             />
           </Suspense>
@@ -384,29 +400,28 @@ function AppearanceKindPage({
   const [sort, setSort] = useState<CatalogSort>('popular')
   const [mode, setMode] = useState<ThemeModeFilter>('all')
 
-  const themesCount = useMemo(
-    () =>
-      buildThemesGalleryModel(
-        src,
-        { mode: 'all', sort, includeBuiltIn: scope.hostId === null },
-        i18n.language,
-      ).modeCounts.all,
-    [src, sort, scope.hostId, i18n.language],
-  )
+  const themesSummary = useMemo(() => {
+    const model = buildThemesGalleryModel(
+      src,
+      { mode: 'all', sort, includeBuiltIn: scope.hostId === null },
+      i18n.language,
+    )
+    return { count: model.modeCounts.all, isOpen: model.totalIsOpen }
+  }, [src, sort, scope.hostId, i18n.language])
 
   return (
     <>
       <MarketPageHead
         title={t('page.tabs.themes')}
         subtitle={t('kindIntro.themes')}
-        showScope
         end={filter !== 'avatars' ? <SortDropdown sort={sort} onChange={setSort} /> : undefined}
       />
       <AppearanceDiscoverView
         filter={filter}
         onFilterChange={setFilter}
         communityAvatarPacks={communityAvatarPacks}
-        themesCount={themesCount}
+        themesCount={themesSummary.count}
+        themesCountOpen={themesSummary.isOpen}
         themesContent={
           <ThemesGalleryView
             src={src}
@@ -471,7 +486,13 @@ function DiscoverBody({
 
   return (
     <>
-      <DiscoverNotes kind={kind} registry={registry} query={query} src={src} />
+      <DiscoverNotes
+        kind={kind}
+        registry={registry}
+        query={query}
+        communityScope={searchBuckets?.communityScope ?? undefined}
+        src={src}
+      />
 
       {isSearching && searchBuckets ? (
         <DiscoverSearchView
@@ -529,11 +550,7 @@ function DiscoverBody({
         </section>
       ) : (
         <>
-          <MarketPageHead
-            title={t('v2.spaces.discover')}
-            subtitle={t('rail.discoverSubtitle')}
-            showScope
-          />
+          <MarketPageHead title={t('v2.spaces.discover')} subtitle={t('rail.discoverSubtitle')} />
 
           {catalogOff && <LocalCatalogOffCard discover />}
 
@@ -542,14 +559,16 @@ function DiscoverBody({
               <EmptyState title={t('catalog.emptyTitle')} text={t('catalog.emptyText')} />
             </div>
           ) : (
-            sections.map((section) => (
-              <DiscoverSection
-                key={section.id}
-                section={section}
-                kind="all"
-                onSeeAll={() => onExpandSection(section.id)}
-              />
-            ))
+            <>
+              {sections.map((section) => (
+                <DiscoverSection
+                  key={section.id}
+                  section={section}
+                  kind="all"
+                  onSeeAll={() => onExpandSection(section.id)}
+                />
+              ))}
+            </>
           )}
         </>
       )}
@@ -628,11 +647,13 @@ function DiscoverNotes({
   kind,
   registry,
   query,
+  communityScope,
   src,
 }: {
   kind: DiscoverKind
   registry: string | null
   query: string
+  communityScope?: CommunityScope
   src: DiscoverSources
 }) {
   const { t } = useTranslation('marketplace')
@@ -680,7 +701,7 @@ function DiscoverNotes({
       </QuietNote>,
     )
   }
-  const community = communityScopeFor(kind, query)
+  const community = communityScope ?? communityScopeFor(kind, query)
   const communityFailure = src.communityPages[communityScopeKey(community)]?.error ?? null
   if (communityFailure) {
     notes.push(

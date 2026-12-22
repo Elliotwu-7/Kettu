@@ -46,6 +46,7 @@ import {
   openFileInDefaultApp,
   showFileInManager,
 } from '@renderer/features/files/operations'
+import { useLocalWslDistroForPath } from '@renderer/features/files/wsl-local'
 import { openGitPane } from '@renderer/features/git/pane/open-pane'
 import { findBotWorkSessionForRepo } from '@renderer/features/bots/bot-open-targets'
 import { useDeletedGitPaths } from '@renderer/features/git/use-git-data'
@@ -80,6 +81,13 @@ import { DiffBlock } from './diff-block'
 import { PANEL } from './helpers'
 import { TurnUndoDialog } from './turn-undo-dialog'
 import { cachedStats, diffsSettled, useDiffStats } from './use-diff-stats'
+import { rowGlide } from '../row-glide'
+
+// A file with a Preview button is one row with it.
+const glideFiles = rowGlide(
+  '.ks-file-row, .ks-file:not(.ks-file-row > *)',
+  '[data-panel-open], [data-popup-open], :has(> .ks-file[data-panel-open])',
+)
 
 /** Files listed before the rest are folded away. */
 const SHOWN = 3
@@ -384,6 +392,7 @@ export const ChangesCard = memo(function ChangesCard({
         aria-label={t('changes.label')}
         data-changes-grouped=""
         data-changes-collapsed={cardOpen ? undefined : ''}
+        ref={glideFiles}
         className={cn('ks-changes ks-changes--grouped', className)}
       >
         <div className="ks-changes__head">
@@ -503,6 +512,7 @@ export const ChangesCard = memo(function ChangesCard({
     <section
       aria-label={t('changes.label')}
       data-changes-collapsed={cardOpen ? undefined : ''}
+      ref={glideFiles}
       className={cn('ks-changes', className)}
     >
       {/* In a narrow column the buttons keep only their icons. */}
@@ -848,9 +858,10 @@ function ChangeRow({
   const stats = useDiffStats(change.diffs)
   const shown = displayPath ?? relativePath(change.path, projectPath)
   const cut = shown.lastIndexOf('/') + 1
+  const wslDistro = useLocalWslDistroForPath(projectPath)
   const menu = useMemo(
-    () => changeRowMenuModel({ projectPath, path: change.path, local, deleted }),
-    [projectPath, change.path, local, deleted],
+    () => changeRowMenuModel({ projectPath, path: change.path, local, wslDistro, deleted }),
+    [projectPath, change.path, local, wslDistro, deleted],
   )
   const fileOpenTarget = useMemo(
     () => (deleted ? null : resolveFileOpenTarget(change.path, panelProjectPath, groupRoot)),

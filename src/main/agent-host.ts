@@ -219,7 +219,7 @@ export interface AgentHostDeps {
   /** Relaunches Kettu to apply a newly granted macOS Full Disk Access permission. */
   reopenForFileAccess?: () => boolean
   /** An agent's settings tool reads or changes the settings. */
-  settingsCall?: (call: unknown) => SettingsCallAnswer
+  settingsCall?: (call: unknown) => SettingsCallAnswer | Promise<SettingsCallAnswer>
   /** An agent's extension tools list, install, or undo themes via ThemeStore. */
   themeCall?: (call: unknown) => Promise<ThemeCallAnswer>
   /** Keeps a plugin's secret in the key store, or clears it; null once the store holds it. */
@@ -518,6 +518,11 @@ export class AgentHost {
   private agentProcesses: ProcessId[] = []
   private readonly busyRequests = new Map<number, (result: BusyQueryResult<BusySession>) => void>()
   private nextBusyId = 1
+  private readonly deviceLeaseReconcileRequests = new Map<
+    number,
+    (endedSessionIds: string[] | null) => void
+  >()
+  private nextDeviceLeaseReconcileId = 1
   private readonly updateResumeRequests = new Map<
     number,
     (sessions: UpdateResumeSession[]) => void
@@ -822,6 +827,32 @@ export class AgentHost {
   async busy(timeoutMs: number): Promise<BusySession[]> {
     const result = await this.queryBusy(timeoutMs)
     return result.ok ? result.items : []
+  }
+
+  /**
+   * Asks the agent host which persisted device lease holders are archived, deleted, or ended.
+   * Returns null while the agent host is not ready or fails to answer in time.
+   */
+  reconcileDeviceLeases(sessionIds: string[], timeoutMs = 5_000): Promise<string[] | null> {
+    if (sessionIds.length === 0) return Promise.resolve([])
+    if (this.host.state !== 'ready') return Promise.resolve(null)
+    const requestId = this.nextDeviceLeaseReconcileId++
+    return new Promise((resolve) => {
+      const done = (result: string[] | null): void => {
+        clearTimeout(timer)
+        this.deviceLeaseReconcileRequests.delete(requestId)
+        resolve(result)
+      }
+      const timer = setTimeout(() => {
+        log.warn(`No device lease reconcile answer within ${timeoutMs} ms`)
+        done(null)
+      }, timeoutMs)
+      timer.unref?.()
+      this.deviceLeaseReconcileRequests.set(requestId, done)
+      if (!this.host.post({ type: 'host:reconcile-device-leases', requestId, sessionIds })) {
+        done(null)
+      }
+    })
   }
 
   /**
@@ -1685,11 +1716,13 @@ export class AgentHost {
         const { callId } = message
         if (!Number.isSafeInteger(callId)) break
         const run = this.deps.settingsCall
-        this.host.post({
-          type: 'settings-result',
-          callId,
-          answer: run ? run(message.call) : { error: 'This build keeps no settings for agents.' },
-        })
+        void Promise.resolve(
+          run ? run(message.call) : { error: 'This build keeps no settings for agents.' },
+        )
+          .catch((error: unknown): SettingsCallAnswer => ({
+            error: error instanceof Error ? error.message : String(error),
+          }))
+          .then((answer) => this.host.post({ type: 'settings-result', callId, answer }))
         break
       }
       case 'host:theme-call': {
@@ -1947,6 +1980,12 @@ export class AgentHost {
         }
         break
       }
+      case 'host:device-leases-reconciled': {
+        const resolve = this.deviceLeaseReconcileRequests.get(message.requestId)
+        if (!resolve) break
+        resolve(isStringList(message.endedSessionIds) ? message.endedSessionIds : [])
+        break
+      }
       case 'host:device-turn-ended':
         if (typeof message.sessionId === 'string') this.deps.onDeviceTurnEnded?.(message.sessionId)
         break
@@ -2074,6 +2113,8 @@ export class AgentHost {
       resolve({ ok: false, reason: 'unavailable' })
     }
     this.busyRequests.clear()
+    for (const resolve of this.deviceLeaseReconcileRequests.values()) resolve(null)
+    this.deviceLeaseReconcileRequests.clear()
     for (const resolve of this.updateResumeRequests.values()) resolve([])
     this.updateResumeRequests.clear()
     for (const resolve of this.syncSnapshotRequests.values()) resolve(null)

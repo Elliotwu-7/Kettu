@@ -217,7 +217,7 @@
     color: var(--code-inline);
     font-family: var(--font-mono);
     font-size: calc(0.8667em + var(--code-size-offset));
-    font-variant-ligatures: none;
+    font-variant-ligatures: var(--code-ligatures);
   }
 }
 .ks-run-chip__more {
@@ -361,7 +361,7 @@
   padding: 2px 12px 10px;
   font-family: var(--font-mono);
   font-size: calc(var(--prose-size) - 2.5px + var(--code-size-offset));
-  font-variant-ligatures: none;
+  font-variant-ligatures: var(--code-ligatures);
   line-height: 1.65;
   white-space: pre;
   overflow-wrap: normal;
@@ -1107,12 +1107,13 @@
 .ks-thread .ui-tcc-group[data-open][data-sticky] > .ui-tcc__body {
   --ui-tcc-sticky-top: var(--ui-tcc-group-head-h, 32px);
 }
-/* Room left of the rail, so the fold's clip leaves the running dot's pulse whole, while clip
-   avoids creating a scroll container that would break nested card sticky headers. */
+/* Room on both sides of the rail and expanded step cards, so the fold's clip leaves the running
+   dot's pulse and each card's outer hairline border and shadow whole, while clip avoids creating
+   a scroll container that would break nested card sticky headers. */
 .ks-thread .ui-tcc-group > .ui-tcc__body > .ui-tcc__clip {
   overflow: clip;
-  margin-left: -8px;
-  padding-left: 8px;
+  margin-inline: -10px;
+  padding-inline: 10px;
 }
 .ks-thread .ui-tcc-group__list {
   grid-template-columns: minmax(0, 1fr);
@@ -1150,20 +1151,17 @@
   }
 }
 
-/* A step: a row with no card. Its hover well, and its card once open, start at --ks-card-x. On its
-   own its chevron starts at the column's edge and its well 10 px before it; open, its card lies on
-   the column's edge in line with the cards around it, so the row moves 10 px in. On a run's rail
-   the tile starts under the run's tiles and the well and card 10 px before it, open or not: the
-   run's rule comes after the open one so it wins. */
+/* A step: a row with no card. Its open card and body sit at `--ks-card-x`, which stays constant
+   across open/close toggles so toggling `[data-open]` never cascades an inherited custom property
+   across long body subtrees or shifts `.ui-tcc__sections` inline width frame-by-frame. On its own,
+   the closed header hover well reaches 10 px left and slides to 0 px on open; on a run's rail the
+   tile, well, and card stay aligned at `calc(var(--ks-gutter) - 10px)`. */
 .ks-thread .ui-tcc {
-  --ks-card-x: -10px;
+  --ks-card-x: 0px;
   isolation: isolate;
   border-radius: 0;
   background: none;
   box-shadow: none;
-}
-.ks-thread .ui-tcc[data-open] {
-  --ks-card-x: 0px;
 }
 .ks-thread .ui-tcc-group__list > .ui-tcc {
   --ks-card-x: calc(var(--ks-gutter) - 10px);
@@ -1172,15 +1170,16 @@
   position: relative;
   /* Keep the step's dot above the rail (z-index: 1) even while ks-step-rise creates a stacking context. */
   z-index: 2;
-  margin-left: var(--ks-card-x);
-}
-.ks-thread .ui-tcc > .ui-tcc__top,
-.ks-thread .ui-tcc > .ui-tcc__body .ui-tcc__sections {
+  margin-left: -10px;
   transition: margin-left var(--duration-lg) var(--ease-out-quint) calc(40ms * var(--motion-scale));
 }
-.ks-thread .ui-tcc[data-open] > .ui-tcc__top,
-.ks-thread .ui-tcc[data-open] > .ui-tcc__body .ui-tcc__sections {
+.ks-thread .ui-tcc[data-open] > .ui-tcc__top {
+  margin-left: var(--ks-card-x);
   transition: margin-left var(--duration-open) var(--ease-out-quint);
+}
+.ks-thread .ui-tcc-group__list > .ui-tcc > .ui-tcc__top {
+  margin-left: var(--ks-card-x);
+  transition: none;
 }
 .ks-thread .ui-tcc__head,
 .ks-thread .ui-tcc[data-open] > .ui-tcc__top > .ui-tcc__head {
@@ -1199,6 +1198,12 @@
   transition:
     background-color var(--duration-md) ease,
     margin-left var(--duration-open) var(--ease-out-quint);
+}
+.ks-thread .ui-tcc[data-disclosure-large] > .ui-tcc__top,
+.ks-thread .ui-tcc[data-disclosure-large][data-open] > .ui-tcc__top,
+.ks-thread .ui-tcc[data-disclosure-large] > .ui-tcc__top[data-has-actions],
+.ks-thread .ui-tcc[data-disclosure-large][data-open] > .ui-tcc__top[data-has-actions] {
+  transition: background-color var(--duration-md) ease;
 }
 .ks-thread .ui-tcc__top[data-has-actions] > .ui-tcc__head {
   padding-right: 4px;
@@ -1262,6 +1267,9 @@
   font-family: inherit;
   font-size: var(--ui-size);
   font-weight: var(--weight-normal);
+}
+.ks-thread .ui-tcc__name:only-child {
+  max-width: 100%;
 }
 .ks-thread .ui-tcc__summary {
   color: var(--ui-tcc-muted);
@@ -1367,7 +1375,7 @@
   content: '';
   position: absolute;
   z-index: -1;
-  inset: 0 0 6px var(--ks-card-x);
+  inset: 0 0 6px -10px;
   border-radius: calc(var(--radius) * 5 / 3);
   background: var(--ui-tcc-card);
   box-shadow: var(--ui-tcc-shadow);
@@ -1381,12 +1389,21 @@
     left var(--duration-lg) var(--ease-out-quint) calc(40ms * var(--motion-scale));
 }
 .ks-thread .ui-tcc[data-open]::after {
+  left: var(--ks-card-x);
   opacity: 1;
   transform: none;
   transition:
     opacity var(--duration-frame-rise) ease,
     transform var(--duration-open) var(--ease-out-quint),
     left var(--duration-open) var(--ease-out-quint);
+}
+.ks-thread .ui-tcc-group__list > .ui-tcc::after {
+  left: var(--ks-card-x);
+}
+.ks-thread .ui-tcc[data-disclosure-large]::after,
+.ks-thread .ui-tcc[data-disclosure-large][data-open]::after {
+  transform: none;
+  transition: opacity var(--duration-fast) ease;
 }
 
 /* Its details are the card's sections under a hairline, starting at the row's tile, on the card
@@ -1411,10 +1428,6 @@
 .ks-thread .ui-tcc > .ui-tcc__body .ui-tcc__foot {
   margin: 0 0 6px var(--ks-card-x);
   border-top: var(--hairline) solid var(--ui-tcc-line);
-  transition: margin-left var(--duration-lg) var(--ease-out-quint) calc(40ms * var(--motion-scale));
-}
-.ks-thread .ui-tcc[data-open] > .ui-tcc__body .ui-tcc__foot {
-  transition: margin-left var(--duration-open) var(--ease-out-quint);
 }
 .ks-thread .ui-tcc__foot-btn {
   gap: calc(6px * var(--spacing-scale));
@@ -1464,7 +1477,7 @@
   color: var(--ui-tcc-text);
   font-family: var(--font-mono);
   font-size: var(--code-size);
-  font-variant-ligatures: none;
+  font-variant-ligatures: var(--code-ligatures);
   line-height: var(--code-line-height);
   white-space: pre;
   scrollbar-width: var(--scrollbar-width);
@@ -1563,6 +1576,14 @@
   & .diff {
     --diffs-light-bg: var(--ui-tcc-card);
     --diffs-dark-bg: var(--ui-tcc-card);
+  }
+}
+/* A diff that is all the card holds has no head: it starts right under the hairline, and its tints
+   end clear of the card's rounded corners. */
+.ks-thread .ui-tcc__sections > [data-diff-block]:only-child {
+  margin-block: -10px;
+  & .diff {
+    --diffs-gap-block: 6px;
   }
 }
 /* Code in a result has no frame of its own either: no ground, ring or header, the section's Copy
@@ -1715,9 +1736,34 @@
 .ks-thread :is(.ui-tcc, .ui-tcc-group)[data-open] > .ui-tcc__body {
   transition: grid-template-rows var(--duration-open) var(--ease-out-quint);
 }
+/* Tall expanded cards/groups skip multi-frame grid-row layout transitions and blur layers so
+   collapsing or re-expanding 100+ line thinking blocks stays responsive in a single frame. */
+.ks-thread :is(.ui-tcc, .ui-tcc-group)[data-disclosure-large] > .ui-tcc__body {
+  transition: none;
+}
+.ks-thread :is(.ui-tcc, .ui-tcc-group)[data-disclosure-large][data-open] > .ui-tcc__body {
+  transition: opacity var(--duration-fast) ease;
+}
+.ks-thread
+  :is(.ui-tcc, .ui-tcc-group):not([data-open])
+  > .ui-tcc__body[data-settled-closed]
+  > .ui-tcc__clip {
+  content-visibility: hidden;
+}
 .ks-thread .ks-step-opening > .ui-tcc__body .ui-tcc__sections > *,
 .ks-thread .ks-run-opening > .ui-tcc__body .ui-tcc-group__list > :not(.ks-step-late) {
   animation: ks-rise var(--duration-open) var(--ease-out-quint) backwards;
+}
+.ks-thread .ks-thought-card.ks-step-opening > .ui-tcc__body .ui-tcc__sections > * {
+  animation-name: ks-rise-plain;
+}
+.ks-thread .ui-tcc[data-disclosure-large].ks-step-opening > .ui-tcc__body .ui-tcc__sections > *,
+.ks-thread
+  .ui-tcc-group[data-disclosure-large].ks-run-opening
+  > .ui-tcc__body
+  .ui-tcc-group__list
+  > * {
+  animation: none;
 }
 .ks-thread .ks-step-opening > .ui-tcc__body .ui-tcc__sections > * {
   animation-delay: calc(40ms * var(--motion-scale));
@@ -2080,13 +2126,12 @@
     transition: none;
   }
   .ks-thread .ui-tcc::after,
+  .ks-thread .ui-tcc[data-disclosure-large]::after,
+  .ks-thread .ui-tcc[data-disclosure-large][data-open]::after,
   .ks-thread .ui-tcc > .ui-tcc__top,
-  .ks-thread .ui-tcc > .ui-tcc__body .ui-tcc__sections,
-  .ks-thread .ui-tcc > .ui-tcc__body .ui-tcc__foot,
   .ks-thread .ui-tcc[data-open] > .ui-tcc__top,
-  .ks-thread .ui-tcc[data-open] > .ui-tcc__body .ui-tcc__sections,
-  .ks-thread .ui-tcc[data-open] > .ui-tcc__body .ui-tcc__foot,
-  .ks-thread :is(.ui-tcc, .ui-tcc-group) > .ui-tcc__body {
+  .ks-thread :is(.ui-tcc, .ui-tcc-group) > .ui-tcc__body,
+  .ks-thread :is(.ui-tcc, .ui-tcc-group)[data-disclosure-large][data-open] > .ui-tcc__body {
     transition: none;
   }
 }
@@ -2109,11 +2154,12 @@
     transition: none;
   }
   & .ks-thread .ui-tcc::after,
+  & .ks-thread .ui-tcc[data-disclosure-large]::after,
+  & .ks-thread .ui-tcc[data-disclosure-large][data-open]::after,
   & .ks-thread .ui-tcc > .ui-tcc__top,
-  & .ks-thread .ui-tcc > .ui-tcc__body .ui-tcc__sections,
-  & .ks-thread .ui-tcc > .ui-tcc__body .ui-tcc__foot,
-  & .ks-thread .ui-tcc[data-open] > .ui-tcc__body .ui-tcc__foot,
-  & .ks-thread :is(.ui-tcc, .ui-tcc-group) > .ui-tcc__body {
+  & .ks-thread .ui-tcc[data-open] > .ui-tcc__top,
+  & .ks-thread :is(.ui-tcc, .ui-tcc-group) > .ui-tcc__body,
+  & .ks-thread :is(.ui-tcc, .ui-tcc-group)[data-disclosure-large][data-open] > .ui-tcc__body {
     transition: none;
   }
 }
@@ -2303,6 +2349,23 @@
 .ks-permission .ui-prc__more-body {
   grid-template-columns: minmax(0, 1fr);
   padding: 10px 14px 0;
+}
+/* A file another device offers: over the window's top right corner, clear of the composer. */
+.ks-inbox-ask-slot {
+  position: fixed;
+  top: calc(var(--top-bar) + var(--space-2));
+  right: var(--space-4);
+  z-index: 40;
+  width: min(360px, calc(100vw - 2 * var(--space-4)));
+}
+/* It never takes the focus, so the keys on its buttons would promise what they do not do. */
+.ks-inbox-ask .ui-prc__kbd {
+  display: none;
+}
+/* The whole name: a cut one could hide what the file really is. */
+.ks-inbox-ask .ui-prc__item-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .ks-permission__command {
   min-width: 0;
@@ -2901,6 +2964,9 @@
   box-shadow: none;
 }
 .ks-thread .ui-xcc.ks-question[data-kind='choice'] .ui-xcc__row[data-hot] {
+  background: none;
+}
+.ks-thread .ui-xcc.ks-question[data-kind='choice'] .ui-xcc__row[data-hot]:where(:focus-visible) {
   background: var(--thread-hover);
 }
 .ks-thread
@@ -2911,12 +2977,22 @@
 }
 
 /* Final review step on multi-question cards: each question over its full answer, clickable to edit. */
+.ks-question .ui-xcc__rows {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--thread-hover);
+}
 .ks-question-review {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--thread-hover);
   display: grid;
   gap: calc(2px * var(--spacing-scale));
   margin-top: 8px;
 }
 .ks-question-review__row {
+  position: relative;
+  isolation: isolate;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: start;
@@ -2932,16 +3008,15 @@
   color: inherit;
   text-align: start;
   cursor: pointer;
-  transition: background-color var(--duration-xs) ease-out;
 }
-.ks-question-review__row[data-answered] {
+/* The tint is a layer of its own, so the gliding hover fill shows under it. */
+.ks-question-review__row[data-answered]::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
   background: var(--control-on-tint);
-}
-.ks-question-review__row:not(:disabled):hover {
-  background: var(--thread-hover);
-}
-.ks-question-review__row[data-answered]:not(:disabled):hover {
-  background: color-mix(in srgb, var(--control-on-tint) 85%, var(--thread-hover));
 }
 .ks-question-review__row:disabled {
   cursor: default;
@@ -3107,6 +3182,12 @@
 }
 .ks-answered__end {
   height: 10px;
+}
+.ks-answered__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 10px 0 42px;
 }
 
 /* Approval Card (plan, elicitation, workflow suggestion, setup, Bot channel reply): drop the outer
@@ -4147,6 +4228,9 @@
   outline-offset: -1.5px;
 }
 .ks-workspace-open-list {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--bg-hover);
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
@@ -4193,10 +4277,6 @@
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
-  transition: background-color var(--duration-xs) ease;
-}
-.ks-workspace-open-item:hover {
-  background: var(--bg-hover);
 }
 .ks-workspace-open-item:focus-visible {
   outline: 1.5px solid var(--focus);
@@ -4598,12 +4678,9 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  padding: 6px;
-}
-/* Windows renders a non-overlay 10px scrollbar inside the stable gutter; trim right padding so
-   rows stay aligned with the header rollup while guaranteeing 0px shift on expand/collapse. */
-:root[data-platform='win32'] .ks-family__list {
-  padding-right: 2px;
+  /* The kept gutter stands in for most of the right padding, so rows line up with the header
+     rollup and never shift on expand or collapse. */
+  padding: 6px 2px 6px 6px;
 }
 .ks-family__group {
   display: flex;
@@ -5491,7 +5568,12 @@
   font-size: var(--text-small);
   color: var(--thread-muted);
 }
+/* The list's ground is already the hover gray, so a row takes the highlighted menu item's fill,
+   which still reads on it in the dark theme. */
 .ks-comments__list {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--bg-selected);
   display: flex;
   flex-direction: column;
   max-height: 220px;
@@ -5505,9 +5587,6 @@
   padding: 6px 4px 6px 8px;
   border-radius: calc(var(--radius) * 4 / 3);
 }
-/* The list's ground is already the hover gray, so a row takes the highlighted menu item's fill,
-   which still reads on it in the dark theme. */
-.ks-comments__row:hover,
 .ks-comments__row:has(:focus-visible) {
   background: var(--bg-selected);
 }
@@ -5575,6 +5654,9 @@
 /* A turn's changes: a quiet sunken container with ghost secondary actions and a restrained primary
    Commit action, followed by borderless file rows. */
 .ks-changes {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--thread-hover);
   display: flex;
   flex-direction: column;
   gap: calc(2px * var(--spacing-scale));
@@ -5900,7 +5982,6 @@
   color: var(--thread-muted);
   text-align: left;
 }
-.ks-file:hover,
 .ks-file[data-panel-open],
 .ks-file[data-popup-open] {
   background: var(--thread-hover);
@@ -5927,12 +6008,10 @@
   flex: 1;
   min-width: 0;
 }
-.ks-file-row:hover,
 .ks-file-row[data-popup-open],
 .ks-file-row:has(> .ks-file[data-panel-open]) {
   background: var(--thread-hover);
 }
-.ks-file-row > .ks-file:hover,
 .ks-file-row > .ks-file[data-panel-open] {
   background: none;
 }
@@ -5998,12 +6077,19 @@
 
 /* Turn undo preview dialog. */
 .ks-undo__body {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--bg-hover);
   display: flex;
   flex-direction: column;
   gap: calc(10px * var(--spacing-scale));
   max-height: 62vh;
   overflow-y: auto;
   padding-right: 2px;
+}
+/* These lists lie on the subtle ground, which most installed themes also hover in. */
+[data-installed-theme] :is(.ks-changes, .ks-undo__body, .ks-workspace-open-list) {
+  --glide-fill-bg: var(--bg-selected);
 }
 .ks-undo__banner {
   display: flex;
@@ -6076,15 +6162,25 @@
   color: var(--danger);
 }
 .ks-undo__file {
+  position: relative;
   border-radius: calc(var(--radius) * 5 / 3);
-  background: var(--bg-subtle);
   box-shadow: inset 0 0 0 var(--hairline) var(--border-subtle);
   overflow: hidden;
+}
+/* The card's ground lies under the gliding hover fill, which is at -1. */
+.ks-undo__file::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  border-radius: inherit;
+  background: var(--bg-subtle);
 }
 .ks-undo__file--blocked {
   box-shadow: inset 0 0 0 var(--hairline) var(--danger-border);
 }
 .ks-undo__file-head {
+  border-radius: inherit;
   display: flex;
   gap: var(--space-2);
   align-items: center;
@@ -6095,8 +6191,9 @@
   color: var(--thread-ink);
   text-align: left;
 }
-.ks-undo__file-head:hover {
-  background: var(--bg-hover);
+.ks-undo__file-head[data-panel-open] {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
 }
 .ks-undo__chevron {
   color: var(--thread-muted);
@@ -6521,6 +6618,45 @@
   font-size: var(--ui-size);
   line-height: 1.55;
   color: var(--thread-ink);
+}
+/* An agent's publish, filled in: the card only opens the publish page. */
+.ks-pub-ready {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: 12px 14px;
+  border-radius: var(--radius-code);
+  background: var(--bg-code-block);
+  box-shadow: var(--code-block-ring);
+  font-size: var(--ui-size);
+  line-height: 20px;
+}
+.ks-pub-ready__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--thread-ink);
+}
+.ks-pub-ready__title {
+  font-weight: 500;
+}
+.ks-pub-ready__by {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--thread-muted);
+}
+.ks-pub-ready__text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--thread-muted);
+}
+.ks-pub-ready__acts {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 .ks-pub-line {
   display: flex;

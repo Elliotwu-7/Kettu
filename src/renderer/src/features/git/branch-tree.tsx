@@ -13,6 +13,7 @@ import {
   type CommitSummary,
   type GitStatus,
 } from '@shared/git'
+import { resolveCommitListSummary } from '@shared/git-counts'
 import { Button } from '@renderer/components/ui/button'
 import {
   ContextMenu,
@@ -99,6 +100,7 @@ export function TreeLine({
       type="button"
       tabIndex={-1}
       data-git-row=""
+      data-git-line=""
       className={cn(frame, 'text-placeholder')}
       onClick={onClick}
     >
@@ -119,9 +121,16 @@ export function BranchTree({ status, onClose }: { status: GitStatus; onClose: ()
   const cards = useCommitCards()
   const [all, setAll] = useState(false)
   const behind = status.upstream?.behind ?? 0
-  const local = status.commits.filter((commit) => !commit.pushed)
-  const pushed = status.commits.filter((commit) => commit.pushed)
-  if (status.commits.length === 0 && behind === 0) return null
+  const {
+    local,
+    pushed,
+    unpushedCount,
+    hiddenLocalCount,
+    hiddenPushedCount,
+    recentLimitReached,
+    totalBranchCommits,
+  } = resolveCommitListSummary(status)
+  if (status.commits.length === 0 && behind === 0 && unpushedCount === 0) return null
 
   const plan = planSync(status, gh)
   const { head, upstream, defaultBranch } = status
@@ -129,8 +138,10 @@ export function BranchTree({ status, onClose }: { status: GitStatus; onClose: ()
   const published = upstream !== null
   const showLocal = all ? local : local.slice(0, LOCAL_SHOWN)
   const showPushed = all ? pushed : pushed.slice(0, PUSHED_SHOWN)
-  const hiddenLocal = local.length - showLocal.length
-  const hiddenPushed = pushed.length - showPushed.length
+  const expandableLocal = local.length - showLocal.length
+  const expandablePushed = pushed.length - showPushed.length
+  const hiddenLocal = expandableLocal + hiddenLocalCount
+  const hiddenPushed = expandablePushed + hiddenPushedCount
   const onDefault = head.branch !== null && head.branch === defaultBranch
   // Nothing to push to from a diverged branch, a stopped operation or without a way to push.
   const pushKind = plan.push.kind
@@ -140,13 +151,13 @@ export function BranchTree({ status, onClose }: { status: GitStatus; onClose: ()
     (pushKind === 'push' || pushKind === 'publishBranch' || pushKind === 'publishRepo')
       ? pushKind
       : null
-  const attention = (local.length > 0 || !published) && behind === 0
+  const attention = (unpushedCount > 0 || !published) && behind === 0
 
   return (
     <section className="mt-4">
       <PartHead>
         <span>{t('popover.onBranch')}</span>
-        <Count>{status.commits.length}</Count>
+        <Count>{totalBranchCommits}</Count>
         <span className="flex-1" />
         <span className="font-normal text-placeholder">{t('tree.newestFirst')}</span>
       </PartHead>
@@ -172,7 +183,15 @@ export function BranchTree({ status, onClose }: { status: GitStatus; onClose: ()
           />
         ))}
         {hiddenLocal > 0 && (
-          <TreeLine kind="gap" onClick={() => setAll(true)}>
+          <TreeLine
+            kind="gap"
+            end={
+              expandableLocal === 0 && recentLimitReached
+                ? t('pane.commits.recentLimit', { count: status.commits.length })
+                : undefined
+            }
+            onClick={expandableLocal > 0 ? () => setAll(true) : undefined}
+          >
             {t('tree.moreLocal', { count: hiddenLocal })}
           </TreeLine>
         )}
@@ -180,7 +199,7 @@ export function BranchTree({ status, onClose }: { status: GitStatus; onClose: ()
           <PushLine
             status={status}
             remote={remote}
-            localCount={local.length}
+            localCount={unpushedCount}
             behind={behind}
             published={published}
             attention={attention}
@@ -200,7 +219,15 @@ export function BranchTree({ status, onClose }: { status: GitStatus; onClose: ()
           />
         ))}
         {hiddenPushed > 0 && (
-          <TreeLine kind="gap" onClick={() => setAll(true)}>
+          <TreeLine
+            kind="gap"
+            end={
+              expandablePushed === 0 && recentLimitReached
+                ? t('pane.commits.recentLimit', { count: status.commits.length })
+                : undefined
+            }
+            onClick={expandablePushed > 0 ? () => setAll(true) : undefined}
+          >
             {t('tree.morePushed', { count: hiddenPushed })}
           </TreeLine>
         )}
@@ -369,7 +396,12 @@ export function CommitRow({
                   type="button"
                   tabIndex={-1}
                   data-git-row=""
-                  className={cn(ROW, TREE_GRID, pane ? 'items-start py-1.25' : 'min-h-7')}
+                  data-git-line=""
+                  className={cn(
+                    ROW,
+                    TREE_GRID,
+                    pane ? 'items-start py-1.25 focus:bg-hover' : 'min-h-7',
+                  )}
                   aria-expanded={open}
                   onClick={toggle}
                   onKeyDown={(event) => {

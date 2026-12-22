@@ -11,20 +11,20 @@ import {
   type ReactNode,
 } from 'react'
 import {
+  Archive01Icon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   BubbleChatIcon,
   Copy01Icon,
   LinkSquare02Icon,
   MoreHorizontalIcon,
-  PinIcon,
-  PinOffIcon,
   UserIcon,
 } from '@hugeicons/core-free-icons'
 import { AnimatePresence, motion, useReducedMotionConfig } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionPullRequest, SessionSummary } from '@shared/agent-host'
+import { isGloballyPinned } from '@shared/session-pin'
 import { nodeHasDraft } from '@shared/sidebar-drafts'
 import type { TaskSummary, TaskView } from '@shared/workflow'
 import { allTaskStepSessionIds } from '@shared/workflow-step-rows'
@@ -53,14 +53,15 @@ import { StepTitleDisplay } from '@renderer/features/tasks/step-title'
 import { useStepTitleParts } from '@renderer/features/tasks/use-step-title'
 import { TaskCard } from '@renderer/features/tasks/task-card'
 import { badgeInUse } from './row-badges'
+import { RowToolTooltip } from './row-tool-tooltip'
 import { hasSessionIndicator, joinBackground, rowStatus, type RowStatus } from './row-status'
+import { archiveTask } from '@renderer/features/tasks/actions'
 import {
   CancelTaskDialog,
   DeleteTaskDialog,
   TaskMenuItems,
   TaskTitleField,
 } from '@renderer/features/tasks/task-menu'
-import { updateTask } from '@renderer/features/tasks/actions'
 import { TaskRing } from '@renderer/features/tasks/task-ring'
 import { useTaskSessions, useTaskView } from '@renderer/features/tasks/use-task'
 import { errorMessage } from '@renderer/lib/host'
@@ -78,6 +79,8 @@ import {
 } from '@renderer/features/split/sidebar-reorder'
 import { openSession, openTask, useViewStore } from '@renderer/stores/view'
 import { useDraftedSelector, useHasSessionDraft } from '@renderer/features/session/composer/drafts'
+import { CompletedPickBox } from './completed-pick'
+import { useCompletedPick, type CompletedPickKey } from './completed-pick-model'
 import { RemoteHostPill } from './host-pill'
 import { resolveRemoteHostPill } from './host-pill-model'
 import { RenameHints } from './rename-hints'
@@ -88,6 +91,7 @@ import { SessionRow } from './session-row'
 import { cacheGone, useGoneLabel, useSessionCache, type SessionCache } from './session-cache'
 import { RowBody, RowEnd, SessionIndicator } from './session-indicator'
 import { DeleteSessionDialog, SessionMenuItems } from './session-menu'
+import { MenuWhat } from './sidebar-menu-parts'
 import { runSessionMenuAccelerator } from './session-menu-model'
 import { sessionPullRequests } from './session-prs'
 import { INDENT_PAD, NESTED_STEP, ROW_PAD, TREE_LINE_OFFSET } from '@shared/sidebar-tree'
@@ -96,6 +100,7 @@ import { PullRequestsBadge } from './pr-badge'
 import { useIsSessionTabStop } from './tab-stop-store'
 import { useHoverOutputsPrefetch } from './use-hover-prefetch'
 import { useRenaming } from './use-renaming'
+import { RowHostName } from './row-host-name'
 
 const NOOP = () => {}
 const openNestedSession = (session: SessionSummary) => openSession(session.id, session.projectPath)
@@ -132,6 +137,7 @@ export const TaskRow = memo(function TaskRow({
   flat = false,
   sortGroupKey,
   pastLimit = false,
+  pickKey,
 }: {
   task: TaskSummary
   origin?: SessionNode
@@ -150,8 +156,11 @@ export const TaskRow = memo(function TaskRow({
   sortGroupKey?: string
   /** True when rendered past a collapsed group's 5-row limit (excluded from drag shifts). */
   pastLimit?: boolean
+  /** The row's key in Completed's selection, where a click checks it while selecting. */
+  pickKey?: CompletedPickKey
 }) {
   const { t } = useTranslation(['tasks', 'sidebar'])
+  const { selecting, checkable, checked, pick } = useCompletedPick(pickKey)
   const hostId = hostOfPath(task.projectPath)
   const otherHost = useOtherHost(hostId)
   const away = isAway(otherHost?.connection ?? null)
@@ -239,7 +248,8 @@ export const TaskRow = memo(function TaskRow({
       ? { at: task.at, total: task.steps.length }
       : null
   const tabStop = useIsSessionTabStop(task.id, !tabStopDisabled)
-  const pinned = !!task.pinnedAt
+  // Archive is the second tool where the menu offers it, never on a computer that is away.
+  const archiveTool = task.status !== 'running' && task.archivedAt == null && !away && !selecting
 
   // 无项目文件夹缩进的顶层任务行（paddingLeft 仅 6px，如置顶分组与活动视图）左伸的折角箭头会被侧栏滚动盒裁切，
   // 与 SessionRow 保持一致，改为标题右侧的轻折叠标。
@@ -274,6 +284,7 @@ export const TaskRow = memo(function TaskRow({
       <span className="ui-as-side__text" dir="auto">
         {task.title}
       </span>
+      <RowHostName hostId={hostId} />
       {hasBadges && (
         <PullRequestsBadge
           prs={prs}
@@ -318,6 +329,7 @@ export const TaskRow = memo(function TaskRow({
       <RowEnd empty={!hasEndContent}>
         {hasDraft && (
           <span
+            data-kettu-slot="row-badge"
             data-session-draft-tag=""
             data-surface={current ? '' : undefined}
             title={t('sidebar:row.draftTooltip')}
@@ -337,20 +349,25 @@ export const TaskRow = memo(function TaskRow({
       ref={reorderGroup ? drag.ref : undefined}
       type="button"
       className={cn(
-        'ui-as-side__item ui-as-chat-row__link',
+        'ui-as-side__item ui-as-chat-row__link data-multi-selected:bg-(--row-picked)!',
         context && 'kettu-activity-row__link',
         away && 'text-(--faint)!',
       )}
+      data-kettu-slot="sidebar-item"
       data-sidebar-row=""
       data-task-id={task.id}
       tabIndex={tabStop ? 0 : -1}
+      role={checkable ? 'checkbox' : undefined}
+      aria-checked={checkable ? checked : undefined}
+      data-multi-selected={checked ? '' : undefined}
       aria-current={current ? 'page' : undefined}
       aria-expanded={hasSteps ? expanded : undefined}
-      onClick={() => {
+      onClick={(event) => {
+        if (pick(event)) return
         openTask(task.id)
         onOpen?.(task)
       }}
-      onDoubleClick={rename.start}
+      onDoubleClick={selecting ? undefined : rename.start}
       onKeyDown={(event) => {
         if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
           event.preventDefault()
@@ -373,6 +390,7 @@ export const TaskRow = memo(function TaskRow({
       }}
       style={{ paddingLeft: base }}
     >
+      {selecting && <CompletedPickBox checkable={checkable} checked={checked} />}
       {context ? (
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex min-w-0 items-center gap-2">
@@ -397,12 +415,15 @@ export const TaskRow = memo(function TaskRow({
 
   const menuItems =
     menuMounted || moreMounted ? (
-      <TaskMenuItems
-        task={task}
-        onRename={rename.menu.onRename}
-        onCancel={() => setCancelling(true)}
-        onDelete={() => setDeleting(true)}
-      />
+      <>
+        <MenuWhat name={task.title} hostId={hostId} />
+        <TaskMenuItems
+          task={task}
+          onRename={rename.menu.onRename}
+          onCancel={() => setCancelling(true)}
+          onDelete={() => setDeleting(true)}
+        />
+      </>
     ) : null
 
   const layoutActive =
@@ -438,10 +459,12 @@ export const TaskRow = memo(function TaskRow({
     >
       <div
         ref={row}
+        data-kettu-slot="session-row"
         className="ui-as-chat-row"
         data-indent={indent || undefined}
         data-menu={menuOpen || moreOpen || undefined}
-        data-has-tools={!rename.renaming ? '2' : undefined}
+        data-selecting={selecting ? '' : undefined}
+        data-has-tools={!rename.renaming && !selecting ? (archiveTool ? '2' : '1') : undefined}
         data-has-badges={hasBadges || inlineStepsToggle ? '' : undefined}
         data-badge-open={activeBadgeOpen ? '' : undefined}
       >
@@ -511,36 +534,42 @@ export const TaskRow = memo(function TaskRow({
                   rename.menu.onOpenChangeComplete(open)
                 }}
               >
-                <DropdownMenuTrigger
-                  render={
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      aria-label={t('sidebar:row.moreFor', { title: task.title })}
-                      title={t('sidebar:row.more')}
-                      className="ui-as-chat-row__tool"
-                    />
-                  }
-                >
-                  <Glyph icon={MoreHorizontalIcon} size={15} />
-                </DropdownMenuTrigger>
+                <RowToolTooltip label={t('sidebar:row.more')}>
+                  <DropdownMenuTrigger
+                    render={
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-label={t('sidebar:row.moreFor', { title: task.title })}
+                        className="ui-as-chat-row__tool"
+                      />
+                    }
+                  >
+                    <Glyph icon={MoreHorizontalIcon} size={15} />
+                  </DropdownMenuTrigger>
+                </RowToolTooltip>
                 {moreMounted && (
                   <DropdownMenuContent align="start" finalFocus={rename.menu.finalFocus}>
                     {menuItems}
                   </DropdownMenuContent>
                 )}
               </DropdownMenu>
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label={pinned ? t('sidebar:row.unpin') : t('sidebar:row.pin')}
-                aria-pressed={pinned}
-                title={pinned ? t('sidebar:row.unpin') : t('sidebar:row.pin')}
-                onClick={() => void updateTask(task.id, { pinned: !pinned }).catch(() => {})}
-                className="ui-as-chat-row__tool ui-as-chat-row__pin"
-              >
-                <Glyph icon={pinned ? PinOffIcon : PinIcon} size={14} />
-              </button>
+              {archiveTool && (
+                <RowToolTooltip label={t('sidebar:row.archive')}>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={t('sidebar:row.archive')}
+                    onClick={() => {
+                      setCardOpen(false)
+                      archiveTask(task)
+                    }}
+                    className="ui-as-chat-row__tool ui-as-chat-row__archive"
+                  >
+                    <Glyph icon={Archive01Icon} size={14} />
+                  </button>
+                </RowToolTooltip>
+              )}
             </span>
           </>
         )}
@@ -553,7 +582,7 @@ export const TaskRow = memo(function TaskRow({
               <OriginRowItem
                 key={originId}
                 node={origin}
-                tabStopDisabled={tabStopDisabled}
+                tabStopDisabled={tabStopDisabled || (indent && isGloballyPinned(origin.summary))}
                 base={base}
                 indent={indent}
                 last={steps.length === 0}
@@ -975,6 +1004,7 @@ function NestedSessionRow({
       summary ? (
         <SessionMenuItems
           summary={summary}
+          what
           onNewSubSession={NOOP}
           onDelete={() => setDeleting(true)}
           subagents={subagents}
@@ -1034,19 +1064,20 @@ function NestedSessionRow({
               if (!open) setMoreMounted(false)
             }}
           >
-            <DropdownMenuTrigger
-              render={
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label={t('row.moreFor', { title: label })}
-                  title={t('row.more')}
-                  className="ui-as-chat-row__tool"
-                />
-              }
-            >
-              <Glyph icon={MoreHorizontalIcon} size={15} />
-            </DropdownMenuTrigger>
+            <RowToolTooltip label={t('row.more')}>
+              <DropdownMenuTrigger
+                render={
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={t('row.moreFor', { title: label })}
+                    className="ui-as-chat-row__tool"
+                  />
+                }
+              >
+                <Glyph icon={MoreHorizontalIcon} size={15} />
+              </DropdownMenuTrigger>
+            </RowToolTooltip>
             {moreMounted && (
               <DropdownMenuContent align="start" onKeyDown={onMenuKeyDown}>
                 {menuItems}

@@ -3,7 +3,13 @@
 // and determines whether switching to another agent is available from the card.
 
 import type { LastTurn, PlanLimit, SessionSummary } from './agent-host'
-import { limitsForModel, modelOptionForValue, resetTimeText } from './plan-limits'
+import {
+  compareReachedLimits,
+  isResourcePackLimit,
+  limitsForModel,
+  modelOptionForValue,
+  resetTimeText,
+} from './plan-limits'
 import type {
   AgentId,
   ConfigOption,
@@ -99,6 +105,50 @@ export type SwitchAgentAvailability =
   | { available: true; alternativeCount: number }
   | { available: false; reason: SwitchAgentBlockedReason; alternativeCount: 0 }
 
+/** Resolved display state for the error-card auto-continue status line (`LimitContinueLine`). */
+export type LimitContinueDisplayState =
+  | { kind: 'planned'; continuesAt: number }
+  | {
+      kind: 'cold_cache'
+      phase: 'waiting' | 'reset' | 'unknown'
+      resetsAt: number | null
+      contextTokens: number | null
+    }
+  | { kind: 'off' }
+
+/**
+ * Resolves what the failed-turn card's auto-continue status line should display for `lastTurn`.
+ * Surfaces an upfront cold-cache pause warning (automatically transitioning to the post-reset
+ * state once `now >= resetsAt`) instead of falsely showing a scheduled continuation.
+ */
+export function resolveLimitContinueDisplay(
+  lastTurn:
+    Pick<LastTurn, 'reason' | 'continuesAt' | 'continuePaused' | 'limit'> | null | undefined,
+  now: number,
+  fallbackContextTokens?: number | null,
+): LimitContinueDisplayState | null {
+  if (lastTurn?.reason !== 'limit') return null
+  if (typeof lastTurn.continuesAt === 'number' && Number.isFinite(lastTurn.continuesAt)) {
+    return { kind: 'planned', continuesAt: lastTurn.continuesAt }
+  }
+  if (lastTurn.continuePaused?.reason === 'cold_cache') {
+    const rawResetsAt = lastTurn.limit?.resetsAt
+    const resetsAt =
+      typeof rawResetsAt === 'number' && Number.isFinite(rawResetsAt) ? rawResetsAt : null
+    const phase = resetsAt === null ? 'unknown' : now >= resetsAt ? 'reset' : 'waiting'
+    const rawTokens = lastTurn.continuePaused.contextTokens ?? fallbackContextTokens
+    const contextTokens =
+      typeof rawTokens === 'number' && Number.isFinite(rawTokens) && rawTokens > 0
+        ? Math.round(rawTokens)
+        : null
+    return { kind: 'cold_cache', phase, resetsAt, contextTokens }
+  }
+  if (lastTurn.continuesAt === null) {
+    return { kind: 'off' }
+  }
+  return null
+}
+
 function validFutureTime(at: number | null | undefined, now: number): number | null {
   return typeof at === 'number' && Number.isFinite(at) && at > now ? at : null
 }
@@ -162,10 +212,20 @@ export function resolveLimitReachedNotice(
   const liveLimits = input.limits ?? []
   const modelLiveLimits = limitsForModel(liveLimits, model)
 
-  const resetsOrder = (limit: PlanLimit): number => limit.resetsAt ?? Infinity
+  const anyHasCapacity = modelLiveLimits.some(
+    (limit) =>
+      !limit.extraUsage &&
+      (limit.resetsAt === null ||
+        (Number.isFinite(limit.resetsAt) && limit.resetsAt > input.now)) &&
+      limit.state !== 'reached' &&
+      (limit.usedPercent === null || Math.round(limit.usedPercent) < 100),
+  )
   const liveReached = modelLiveLimits
-    .filter((limit) => isActiveReachedLimit(limit, input.now))
-    .sort((a, b) => resetsOrder(b) - resetsOrder(a))[0]
+    .filter(
+      (limit) =>
+        isActiveReachedLimit(limit, input.now) && (!isResourcePackLimit(limit) || !anyHasCapacity),
+    )
+    .sort(compareReachedLimits)[0]
 
   const continuesAt =
     input.lastTurn?.reason === 'limit'

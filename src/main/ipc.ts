@@ -59,6 +59,7 @@ import type { RemoteStatus } from '@shared/remote/status'
 import type { HostInboxStatus } from '@shared/remote/inbox'
 import type { UserForwardsStatus } from '@shared/remote/user-forwards'
 import {
+  BROWSER_DIALOG_LIMITS,
   BROWSER_FIND_TEXT_MAX_CHARS,
   DRAFT_BROWSER_SESSION_MAX_CHARS,
   isBrowserDevToolsMode,
@@ -139,12 +140,12 @@ import {
   type AdminStorage,
 } from './host-admin'
 import { t } from './i18n'
-import { loginItemStatus } from './login-item'
+import { applyLoginItemChange, loginItemStatus } from './login-item'
 import { createLogger } from './log'
 import { parseActionBatch } from './action-records'
 import { clearVerboseRecords, dismissUnexpectedExit, unexpectedExitNotice } from './app-log'
-import { grantedPath, type MediaGrants } from './media'
-import { copyImage, onHostText, revealMedia, saveMediaAs } from './media-actions'
+import type { MediaGrants } from './media'
+import { copyImage, openExternalMedia, revealMedia, saveMediaAs } from './media-actions'
 import { requestQuitByShortcut } from './menu'
 import type { IslandBridge } from './island/bridge'
 import { registerNativePluginIpc, type NativePluginIpcHost } from './native-plugins/ipc'
@@ -154,7 +155,11 @@ import { openLocalFile, showLocalItem } from './open-file'
 import type { QuitFlow } from './quit'
 import type { HostMedia } from './host-media'
 import type { HostSessions } from './host-sessions'
-import { assertSafeScratchRootOnDisk } from './settings-schema'
+import {
+  assertSafeScratchSettingsOnDisk,
+  mergeSettings,
+  validateSettingsPatch,
+} from './settings-schema'
 import type { HostPairingListener, RemoteHost } from './remote-host'
 import type { RemoteOffers } from './remote-offer'
 import { isRendererUrl, rendererPage } from './renderer'
@@ -730,6 +735,33 @@ function originDecision(value: unknown): BrowserOriginDecision {
   return value
 }
 
+/** Positive integer dialog id issued by main for a pending JavaScript dialog. */
+export function browserDialogId(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1) {
+    throw new Error('A browser dialog id must be a positive integer')
+  }
+  return value as number
+}
+
+/** Positive integer id issued by main for a pending TLS certificate error. */
+export function browserCertErrorId(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1) {
+    throw new Error('A browser certificate error id must be a positive integer')
+  }
+  return value as number
+}
+
+/** Optional prompt text submitted by the user for a `window.prompt()` dialog. */
+export function browserDialogPromptText(value: unknown): string | undefined {
+  if (value === null || value === undefined) return undefined
+  if (typeof value !== 'string' || value.length > BROWSER_DIALOG_LIMITS.promptText) {
+    throw new Error(
+      `A browser dialog prompt must be a string of at most ${BROWSER_DIALOG_LIMITS.promptText} characters`,
+    )
+  }
+  return value
+}
+
 /** A path to reveal in the file manager: untrusted input from the renderer. */
 export function absolutePath(
   value: unknown,
@@ -805,20 +837,57 @@ export function unsavedGuardNames(value: unknown): string[] | null {
   return names
 }
 
-async function chooseProgram(window: BrowserWindow | null, title: string): Promise<string | null> {
-  const options: Electron.OpenDialogOptions = {
+export interface ChooseProgramOptions {
+  /** Allow Node.js CLI entry scripts (`.cjs`, `.js`, `.mjs`) and an "All Files" fallback filter on Windows. */
+  allowNodeScripts?: boolean
+}
+
+const WINDOWS_PROGRAM_EXTENSIONS = ['exe', 'cmd', 'bat', 'com'] as const
+const WINDOWS_AGENT_PROGRAM_EXTENSIONS = [
+  ...WINDOWS_PROGRAM_EXTENSIONS,
+  'cjs',
+  'js',
+  'mjs',
+] as const
+
+/** Builds open-dialog options for picking a runnable program or Node-based agent CLI script. */
+export function chooseProgramDialogOptions(
+  title: string,
+  platform: Platform = process.platform,
+  options: ChooseProgramOptions = {},
+): Electron.OpenDialogOptions {
+  if (platform !== 'win32') {
+    return {
+      title,
+      properties: ['openFile', 'dontAddToRecent'],
+    }
+  }
+  const extensions = options.allowNodeScripts
+    ? [...WINDOWS_AGENT_PROGRAM_EXTENSIONS]
+    : [...WINDOWS_PROGRAM_EXTENSIONS]
+  const filters: Electron.FileFilter[] = [{ name: t('dialogs.programs'), extensions }]
+  if (options.allowNodeScripts) {
+    filters.push({ name: t('dialogs.allFiles'), extensions: ['*'] })
+  }
+  return {
     title,
     properties: ['openFile', 'dontAddToRecent'],
-    ...(process.platform === 'win32'
-      ? { filters: [{ name: t('dialogs.programs'), extensions: ['exe', 'cmd', 'bat', 'com'] }] }
-      : {}),
+    filters,
   }
+}
+
+async function chooseProgram(
+  window: BrowserWindow | null,
+  title: string,
+  options: ChooseProgramOptions = {},
+): Promise<string | null> {
+  const dialogOptions = chooseProgramDialogOptions(title, process.platform, options)
   const result = window
-    ? await dialog.showOpenDialog(window, options)
-    : await dialog.showOpenDialog(options)
+    ? await dialog.showOpenDialog(window, dialogOptions)
+    : await dialog.showOpenDialog(dialogOptions)
   const [path] = result.filePaths
   if (result.canceled || !path) return null
-  return runnableProgram(path, process.platform)
+  return runnableProgram(path, process.platform, options)
 }
 
 /** `app:get-info`, which a device's `host.info` carries too. */
@@ -1002,17 +1071,13 @@ export function registerIpcHandlers({
 
   handle('settings:get', 0, () => settings.get())
   handle('settings:update', 1, async (_, patch) => {
-    const scratchRoot =
-      typeof patch === 'object' &&
-      patch !== null &&
-      !Array.isArray(patch) &&
-      typeof (patch as Record<string, unknown>).general === 'object' &&
-      (patch as Record<string, unknown>).general !== null &&
-      !Array.isArray((patch as Record<string, unknown>).general)
-        ? ((patch as Record<string, unknown>).general as Record<string, unknown>).scratchRoot
-        : undefined
-    if (typeof scratchRoot === 'string') {
-      await assertSafeScratchRootOnDisk(scratchRoot)
+    const validated = validateSettingsPatch(patch)
+    const merged = mergeSettings(settings.get(), validated)
+    await assertSafeScratchSettingsOnDisk(merged, validated, {
+      userDataPath: settings.dataPath,
+    })
+    if (validated.general?.openAtLogin !== undefined) {
+      await applyLoginItemChange(validated.general.openAtLogin, settings)
     }
     const next = settings.update(patch)
     actionLog.info('settings.update', { patch })
@@ -1033,6 +1098,7 @@ export function registerIpcHandlers({
   handle('login-item:status', 0, () => loginItemStatus())
 
   handle('themes:get', 0, () => themes.refresh())
+  handle('themes:refresh', 0, () => themes.refresh({ force: true }))
   handle('themes:install', 0, ({ window }) => installThemeFile(themes, window))
   handle('themes:install-folder', 0, ({ window }) => installThemeFolder(themes, window))
   handle('themes:replace', 1, (_, token) => themes.replace(token))
@@ -1161,7 +1227,9 @@ export function registerIpcHandlers({
 
   handle('dialog:choose-agent-binary', 1, async ({ window }, id) => {
     const harness = harnessId(id)
-    const path = await chooseProgram(window, t('dialogs.chooseAgentProgram'))
+    const path = await chooseProgram(window, t('dialogs.chooseAgentProgram'), {
+      allowNodeScripts: true,
+    })
     if (path) settings.setAgentBinary(harness, path)
     return path
   })
@@ -1213,6 +1281,53 @@ export function registerIpcHandlers({
       title: t('dialogs.choosePublishZip'),
       filters: [{ name: 'Archive (.zip)', extensions: ['zip'] }],
       properties: ['openFile', 'dontAddToRecent'],
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+
+  handle('dialog:choose-migration-folder', 1, async ({ window }, defaultPath) => {
+    if (defaultPath !== null && typeof defaultPath !== 'string') {
+      throw new Error('defaultPath must be a string or null')
+    }
+    const options: Electron.OpenDialogOptions = {
+      title: t('dialogs.chooseMigrationFolder'),
+      ...(defaultPath ? { defaultPath } : {}),
+      properties: ['openDirectory', 'showHiddenFiles', 'dontAddToRecent'],
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+
+  handle('dialog:choose-migration-package', 1, async ({ window }, mode) => {
+    if (mode !== 'auto' && mode !== 'file' && mode !== 'folder') {
+      throw new Error('mode must be auto, file, or folder')
+    }
+    const properties: NonNullable<Electron.OpenDialogOptions['properties']> =
+      mode === 'folder'
+        ? ['openDirectory', 'showHiddenFiles', 'dontAddToRecent']
+        : mode === 'file'
+          ? ['openFile', 'showHiddenFiles', 'dontAddToRecent']
+          : process.platform === 'darwin'
+            ? ['openFile', 'openDirectory', 'showHiddenFiles', 'dontAddToRecent']
+            : ['openFile', 'showHiddenFiles', 'dontAddToRecent']
+    const options: Electron.OpenDialogOptions = {
+      title: t('dialogs.chooseMigrationPackage'),
+      ...(mode !== 'folder'
+        ? {
+            filters: [
+              {
+                name: 'Kettu Migration / Bot Export (.zip, .json, .md)',
+                extensions: ['zip', 'json', 'md'],
+              },
+            ],
+          }
+        : {}),
+      properties,
     }
     const result = window
       ? await dialog.showOpenDialog(window, options)
@@ -1335,14 +1450,33 @@ export function registerIpcHandlers({
     if (error) throw new Error(error)
   })
 
+  const wslDistroForHost = (hostId: string): string | null => {
+    if (process.platform !== 'win32') return null
+    const found = (remoteHost.hosts ?? []).find((entry) => entry.id === hostId)
+    return found?.wsl?.distro ?? null
+  }
+  const allowedWslDistros = (): ReadonlySet<string> | undefined => {
+    if (process.platform !== 'win32') return undefined
+    const distros = new Set<string>()
+    for (const entry of remoteHost.hosts ?? []) {
+      if (entry.wsl?.distro) distros.add(entry.wsl.distro.toLowerCase())
+    }
+    return distros.size > 0 ? distros : undefined
+  }
+
   // Revealing selects the item in the file manager and never runs it, unlike shell.openPath.
   handle('shell:show-item', 2, (_, target, withinRoot) => {
-    if (withinRoot !== undefined) return showLocalItem(target, { withinRoot })
+    if (withinRoot !== undefined) {
+      return showLocalItem(target, { withinRoot, allowedWslDistros: allowedWslDistros() })
+    }
     shell.showItemInFolder(absolutePath(target))
   })
   // Opens an existing local regular file in its default app after validating it is not a folder or executable.
   handle('shell:open-file', 2, (_, target, withinRoot) =>
-    openLocalFile(target, withinRoot !== undefined ? { withinRoot } : undefined),
+    openLocalFile(target, {
+      ...(withinRoot !== undefined ? { withinRoot } : {}),
+      allowedWslDistros: allowedWslDistros(),
+    }),
   )
 
   const editors = new Editors({ file: join(app.getPath('userData'), 'editors.json') })
@@ -1357,13 +1491,13 @@ export function registerIpcHandlers({
   handle('media:save-as', 1, ({ window }, source) =>
     saveMediaAs(window, source, mediaGrants, hostMedia),
   )
-  handle('media:reveal', 1, (_, url) => revealMedia(url, mediaGrants, hostMedia))
+  handle('media:reveal', 1, (_, url) =>
+    revealMedia(url, mediaGrants, hostMedia, { wslDistroForHost }),
+  )
 
-  handle('media:open-external', 1, async (_, url) => {
-    if (hostMedia.byUrl(url)) throw new Error(onHostText())
-    const error = await shell.openPath(await grantedPath(url, mediaGrants))
-    if (error) throw new Error(error)
-  })
+  handle('media:open-external', 1, (_, url) =>
+    openExternalMedia(url, mediaGrants, hostMedia, { wslDistroForHost }),
+  )
 
   handle('notifications:test', 0, () => notifyTest(settings.get()))
   handle('notifications:preview-sound', 2, (_, sound, scenario) =>
@@ -1463,11 +1597,12 @@ export function registerIpcHandlers({
   handle('sharing:refresh', 0, () => sharing.refresh())
   handle('sharing:connect', 2, (_, token, accountId) => sharing.connect(token, accountId))
   handle('sharing:remove', 0, () => sharing.remove())
-  handle('sharing:publish', 4, (_, id, version, target, access) =>
-    sharing.publish(id, version, target, access),
+  handle('sharing:publish', 5, (_, id, version, target, access, code) =>
+    sharing.publish(id, version, target, access, code),
   )
   handle('sharing:update', 2, (_, id, version) => sharing.update(id, version))
-  handle('sharing:set-access', 2, (_, id, access) => sharing.setAccess(id, access))
+  handle('sharing:set-access', 3, (_, id, access, code) => sharing.setAccess(id, access, code))
+  handle('sharing:set-code', 2, (_, id, code) => sharing.setCode(id, code))
   handle('sharing:new-code', 1, (_, id) => sharing.newCode(id))
   handle('sharing:open-link', 1, (_, id) => sharing.openLink(id))
   handle('sharing:visitors', 1, (_, id) => sharing.visitors(id))
@@ -1767,6 +1902,13 @@ export function registerIpcHandlers({
   handle('remote:inbox-status', 0, () => inboxStatus())
   handle('remote:inbox-choose-dir', 0, ({ window }) => chooseInboxDir(window))
   handle('remote:inbox-open-dir', 0, () => openInboxDir())
+  handle('remote:inbox-asks-pending', 0, () => remoteHost.pendingInboxAsks())
+  handle('remote:inbox-answer', 2, (_, askId, receive) => {
+    if (typeof askId !== 'string' || typeof receive !== 'boolean') {
+      throw new Error('"remote:inbox-answer" takes a request and whether to receive it')
+    }
+    remoteHost.answerInboxAsk(askId, receive)
+  })
   handle('remote:list-host-ports', 0, () => remoteHost.listListeningPorts())
   const remotePathBasename = (remotePath: string): string => {
     const trimmed = remotePath.trim().replace(/[\\/]+$/, '')
@@ -2120,6 +2262,12 @@ export function registerIpcHandlers({
     if (browserViews.isReadOnly(page)) return null
     return browserViews.newTab(page)
   })
+  handle('browser:restore-tab', 2, (_, id, url) => {
+    const page = sessionId(id)
+    const address = browserUrl(url)
+    if (browserViews.isReadOnly(page)) return null
+    return browserViews.restoreTab(page, address)
+  })
   handle('browser:select-tab', 2, (_, id, tab) =>
     browserViews.selectTab(sessionId(id), browserTabId(tab)),
   )
@@ -2134,7 +2282,7 @@ export function registerIpcHandlers({
     browserViews.allowTab(page, browserTabId(tab), false)
   })
   handle('browser:bounds', 2, (_, id, bounds) =>
-    browserViews.setBounds(sessionId(id), browserBounds(bounds)),
+    browserViews.setBounds(sessionId(id), bounds === null ? null : browserBounds(bounds)),
   )
   // The pane's own controls act for the user, except while the agent has the page: they are held
   // back as a click on it is, and only Take over takes it.
@@ -2232,6 +2380,28 @@ export function registerIpcHandlers({
     const page = sessionId(id)
     if (browserViews.isReadOnly(page)) return
     browserViews.answerOrigin(page, originRequestId(requestId), originDecision(decision))
+  })
+  handle('browser:answer-dialog', 4, (_, id, dialogId, accept, promptText) => {
+    const page = sessionId(id)
+    if (typeof accept !== 'boolean') {
+      throw new Error('"browser:answer-dialog" takes whether the dialog was accepted')
+    }
+    const idNum = browserDialogId(dialogId)
+    const text = browserDialogPromptText(promptText)
+    if (browserViews.isReadOnly(page)) return
+    browserViews.answerDialog(page, idNum, accept, text)
+  })
+  handle('browser:accept-cert-error', 2, (_, id, certErrorId) => {
+    const page = sessionId(id)
+    const errorId = browserCertErrorId(certErrorId)
+    if (browserViews.isReadOnly(page)) return false
+    return browserViews.acceptCertError(page, errorId)
+  })
+  handle('browser:revoke-cert-exception', 2, (_, id, origin) => {
+    const page = sessionId(id)
+    const target = browserOrigin(origin)
+    if (browserViews.isReadOnly(page)) return false
+    return browserViews.revokeCertException(page, target)
   })
   handle('computer:status', 0, () => computerUseStatus())
   handle('shortcuts:global-status', 0, () => globalShortcut.status())

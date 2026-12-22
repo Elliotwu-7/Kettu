@@ -102,6 +102,7 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'browser.answerOrigin',
   'browser.tabs',
   'browser.reportTabs',
+  'browser.bind',
   'devices.answerAccess',
   'surfaces.answerAccess',
   'computer.answerApp',
@@ -128,6 +129,7 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'sessions.answerSshRollout',
   'ssh.revokeLease',
   'ssh.stopForward',
+  'ssh.cancelDraftProbe',
 ])
 
 /** Reads that tell the host something of the port, which each request must reach. */

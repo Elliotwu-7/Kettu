@@ -1,0 +1,1093 @@
+// Agent-host orchestration service for external tool migration (#3451).
+// Coordinates fast directory detection, on-demand verified migrator execution, offline bundle
+// inspection, preview deduplication, and idempotent writes into Projects, Sessions, Bots,
+// Memory, Routines, and ProjectScripts — without ever mutating external tool directories or
+// executing repo init scripts.
+
+import { randomUUID } from 'node:crypto'
+import { realpath, stat } from 'node:fs/promises'
+import path from 'node:path'
+import { HARNESS_IDS, isHarnessId, type AgentId, type HarnessId } from '@shared/agents'
+import {
+  normalizeBotAvatar,
+  slugifyBotHandle,
+  type BotDraft,
+  type BotGrant,
+  type BotMoveFile,
+  type BotView,
+} from '@shared/bots'
+import type { MemoryDraft, MemoryScope, MemorySource } from '@shared/memory'
+import {
+  MIGRATION_SOURCE_LABELS,
+  validateMigrationPlanV1,
+  type MigrationApplyOptions,
+  type MigrationApplyParams,
+  type MigrationApplyResult,
+  type MigrationCacheStatus,
+  type MigrationDetectResult,
+  type MigrationInspectOfflineParams,
+  type MigrationPlanPreview,
+  type MigrationPlanV1,
+  type MigrationPreviewSummary,
+  type MigrationProgressEvent,
+  type MigrationScanParams,
+  type MigratedBot,
+  type MigratedSession,
+  type SkippedItem,
+} from '@shared/migration-contract'
+import type { Platform } from '@shared/platform'
+import {
+  createProjectScriptId,
+  validateProjectScript,
+  type ProjectScript,
+} from '@shared/project-scripts'
+import type { RoutineDraft, RoutineView } from '@shared/routines'
+import type {
+  ImportReplicaTurn,
+  SessionImportParams,
+  SessionImportTier,
+} from '@shared/session-import'
+import type { Project, SessionSummary } from '@shared/agent-host'
+import { configLocations } from '../agent-details'
+import { notFound } from '../errors'
+import { getEnv } from '../find-command'
+import { t } from '../i18n'
+import { pathKey } from '../paths'
+import { canonicalizeConfigDir, primaryConfigDirFor } from '../session-import/config-dirs'
+import { detectExternalWorkbenches } from './detect'
+import { MigratorRunner } from './migrator-runner'
+import {
+  extractBotWorkspaceFilesFromTarget,
+  inspectOfflineMigrationTarget,
+  type OfflineBotSource,
+} from './offline-import'
+import { sanitizeMigrationPlanSecrets, scanMigrationTextForSecrets } from './secret-scan'
+
+/** How long a chosen package may wait in a dialog before it has to be chosen again. */
+export const OFFLINE_HANDLE_TTL_MS = 30 * 60_000
+const MAX_OFFLINE_HANDLES = 32
+
+export interface MigrationServiceAgentInfo {
+  id: AgentId
+  harnessId: HarnessId
+  disabled: boolean
+  configDir: string | null
+}
+
+export interface MigrationServiceDeps {
+  platform: Platform
+  homeDir: string
+  env: () => NodeJS.ProcessEnv
+  runner: MigratorRunner
+  listProjects: () => Project[]
+  addProject: (folderPath: string) => Promise<Project>
+  updateProjectScripts: (projectPath: string, scripts: ProjectScript[]) => Promise<Project>
+  listAgents: () => MigrationServiceAgentInfo[]
+  defaultAgentId: () => AgentId | null
+  findImportedSession: (lookup: {
+    harnessId: HarnessId
+    agentId: AgentId | null
+    canonicalConfigDir: string
+    nativeSessionId: string
+    remoteSessionId?: string | null
+  }) => { sessionId: string; projectPath: string } | null
+  importSession: (params: SessionImportParams) => Promise<SessionSummary>
+  /** Reads a session's turns, read-only, from the files its harness keeps in `configDir`. */
+  readSessionTurns?: (source: {
+    harnessId: HarnessId
+    configDir: string | null
+    nativeSessionId: string
+  }) => Promise<ImportReplicaTurn[]>
+  listBots: () => Promise<BotView[]>
+  createBot: (draft: BotDraft) => Promise<BotView>
+  writeBotWorkspaceFiles?: (botId: string, files: readonly BotMoveFile[]) => Promise<void>
+  saveBotMemory: (
+    scope: MemoryScope,
+    id: string | null,
+    draft: MemoryDraft,
+    by: MemorySource,
+  ) => Promise<unknown>
+  createRoutine: (draft: RoutineDraft) => Promise<RoutineView>
+  onProgress?: (event: MigrationProgressEvent) => void
+  now?: () => number
+  log?: (level: 'info' | 'warn' | 'error', message: string) => void
+}
+
+async function dirExists(folderPath: string): Promise<boolean> {
+  try {
+    return (await stat(folderPath)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+async function canonicalPath(folderPath: string): Promise<string> {
+  try {
+    return await realpath(folderPath)
+  } catch {
+    return folderPath
+  }
+}
+
+/** Normalizes an external harness string from `MigrationPlanV1` to a known Kettu `HarnessId` or null. */
+function resolveHarnessId(raw: string): HarnessId | null {
+  const normalized = raw.trim().toLowerCase()
+  if (isHarnessId(normalized)) return normalized
+  if (normalized === 'claude' || normalized === 'claude_code') return 'claude-code'
+  if (normalized === 'codex-cli' || normalized === 'openai-codex') return 'codex'
+  if (normalized === 'gemini-cli') return 'gemini'
+  if (normalized === 'github-copilot') return 'copilot'
+  if (normalized === 'cursor-agent') return 'cursor'
+  return null
+}
+
+function mapTier(tier: MigratedSession['tier']): SessionImportTier {
+  if (tier === 'A') return 'native'
+  if (tier === 'B') return 'resumable'
+  return 'replica'
+}
+
+/** Checks whether a 5-field cron expression looks structurally valid before passing to RoutinesManager. */
+function isFiveFieldCron(expr: string): boolean {
+  const parts = expr.trim().split(/\s+/)
+  return parts.length === 5 && parts.every((part) => /^[\d*,/-]+$/.test(part))
+}
+
+function buildRoleWithSkills(bot: MigratedBot): string {
+  const base = bot.roleMarkdown.trim()
+  if (bot.skillRefs.length === 0) return base
+  const existingLower = base.toLowerCase()
+  const missing = bot.skillRefs.filter((ref) => !existingLower.includes(ref.toLowerCase()))
+  if (missing.length === 0) return base
+  const section = `## Imported Skill Hints\n\n${missing.map((ref) => `- ${ref}`).join('\n')}`
+  return base ? `${base}\n\n${section}\n` : `${section}\n`
+}
+
+function memoryDraftFromFile(filename: string, content: string): MemoryDraft {
+  const base = path.basename(filename, path.extname(filename)) || 'Memory'
+  const headingMatch = /^#\s+(.+)$/m.exec(content)
+  const title = (headingMatch?.[1]?.trim() || base).slice(0, 120)
+  const firstLine =
+    content
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0 && !line.startsWith('#')) ?? `Imported from ${filename}`
+  return {
+    title,
+    description: firstLine.slice(0, 200),
+    body: content.trim().slice(0, 8_000),
+  }
+}
+
+/** Whether a Bot has `space/` files that only the package it was read from can give back. */
+function needsOfflinePackage(bot: MigratedBot): boolean {
+  return (
+    (bot.origin === 'kettu-zip' || bot.origin === 'folder') && (bot.workspaceFileCount ?? 0) > 0
+  )
+}
+
+/** Takes back the workspace files a plan claims for Bots the host read no package of. */
+function withoutUnreadWorkspaces(
+  plan: MigrationPlanV1,
+  source: OfflineBotSource | null,
+): MigrationPlanV1 {
+  const unread = plan.bots.filter((bot) => needsOfflinePackage(bot) && bot.id !== source?.botId)
+  if (unread.length === 0) return plan
+  return {
+    ...plan,
+    bots: plan.bots.map((bot) =>
+      unread.includes(bot) ? { ...bot, workspaceFileCount: 0, workspaceMarkdownCount: 0 } : bot,
+    ),
+    warnings: [
+      ...plan.warnings,
+      ...unread.map((bot) => ({
+        source: bot.source,
+        code: 'bot_workspace_unavailable',
+        message: `Workspace files of ${bot.name} are not part of this package; import its own folder or .zip to bring them`,
+      })),
+    ],
+  }
+}
+
+interface OfflineHandle extends OfflineBotSource {
+  expiresAt: number
+}
+
+interface SessionTarget {
+  agentId: AgentId | null
+  sourceHarness: HarnessId | null
+  /** The source harness when Kettu knows it, and not just the harness standing in for it. */
+  knownHarness: HarnessId | null
+  forceReplica: boolean
+  /** The agent whose own folder the session is in, disabled ones included; null when none is. */
+  ownerId: AgentId | null
+  /** The canonical key of the session's folder, which an import keeps and a later run looks up. */
+  sourceDir: string
+  /** The folder to import from; null for the agent's own default one, which the import resolves. */
+  configDir: string | null
+  /** The harness has agents, but none of them uses the session's folder. */
+  isolated: boolean
+  /** The ID kept with the imported session, which a later run finds it by. */
+  importId: string
+}
+
+type SessionTargetResolver = (session: MigratedSession) => Promise<SessionTarget>
+
+export class MigrationService {
+  private readonly offlineHandles = new Map<string, OfflineHandle>()
+
+  constructor(private readonly deps: MigrationServiceDeps) {}
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now()
+  }
+
+  private rememberOfflineSource(source: OfflineBotSource): string {
+    const now = this.now()
+    for (const [handle, kept] of this.offlineHandles) {
+      if (kept.expiresAt <= now || this.offlineHandles.size >= MAX_OFFLINE_HANDLES) {
+        this.offlineHandles.delete(handle)
+      }
+    }
+    const handle = randomUUID()
+    this.offlineHandles.set(handle, { ...source, expiresAt: now + OFFLINE_HANDLE_TTL_MS })
+    return handle
+  }
+
+  /** Takes the package out, so that no second apply can use it; null when it is not there. */
+  private takeOfflineSource(handle: string | undefined): OfflineHandle | null {
+    const kept = handle === undefined ? undefined : this.offlineHandles.get(handle)
+    if (handle === undefined || !kept) return null
+    this.offlineHandles.delete(handle)
+    return kept.expiresAt > this.now() ? kept : null
+  }
+
+  /** Millisecond-level directory existence check + cache status. Zero SQLite or child processes. */
+  async detect(): Promise<MigrationDetectResult> {
+    const [sources, cache] = await Promise.all([
+      detectExternalWorkbenches({
+        homeDir: this.deps.homeDir,
+        platform: this.deps.platform,
+        env: this.deps.env(),
+      }),
+      this.deps.runner.getCacheStatus(),
+    ])
+    return { sources, cache }
+  }
+
+  cacheStatus(): Promise<MigrationCacheStatus> {
+    return this.deps.runner.getCacheStatus()
+  }
+
+  async clearCache(): Promise<{ cleared: boolean }> {
+    const cleared = await this.deps.runner.clearCache()
+    return { cleared }
+  }
+
+  cancelScan(scanId: string): { cancelled: boolean } {
+    return { cancelled: this.deps.runner.cancelScan(scanId) }
+  }
+
+  dispose(): void {
+    this.deps.runner.dispose()
+  }
+
+  /**
+   * Downloads (on demand), SHA-256 verifies, and runs `kettu-migrate.mjs` in an isolated read-only
+   * child process, returning a deduplicated review preview.
+   */
+  async scan(params: MigrationScanParams): Promise<MigrationPlanPreview> {
+    const result = await this.deps.runner.scan({
+      scanId: params.scanId,
+      source: params.source,
+      ...(params.sourceDir ? { sourceDir: params.sourceDir } : {}),
+      onProgress: (event) => this.deps.onProgress?.(event),
+    })
+
+    const plan = withoutUnreadWorkspaces(result.plan, null)
+    const summary = await this.buildSummary(plan)
+    return {
+      plan,
+      migrator: {
+        version: result.manifest.version,
+        sizeBytes: result.manifest.bundle.sizeBytes,
+        sha256: result.manifest.bundle.sha256,
+        verified: true,
+      },
+      sourceKind: params.source,
+      sourceLabel: MIGRATION_SOURCE_LABELS[params.source],
+      summary,
+    }
+  }
+
+  /** Inspects an offline standard migration folder, Bot `.zip`, or `ROLE.md`/`SOUL.md` folder. */
+  async inspectOffline(params: MigrationInspectOfflineParams): Promise<MigrationPlanPreview> {
+    this.deps.onProgress?.({
+      scanId: params.scanId,
+      source: 'offline',
+      stage: 'scanning',
+      percent: 50,
+    })
+    try {
+      const inspected = await inspectOfflineMigrationTarget(params.targetPath)
+      const source = inspected.botSource
+      const plan = withoutUnreadWorkspaces(inspected.plan, source)
+      const summary = await this.buildSummary(plan)
+      const offlineHandle =
+        source && plan.bots.some(needsOfflinePackage) ? this.rememberOfflineSource(source) : null
+      this.deps.onProgress?.({
+        scanId: params.scanId,
+        source: 'offline',
+        stage: 'done',
+        percent: 100,
+      })
+      return {
+        plan,
+        migrator: null,
+        sourceKind: 'offline',
+        sourceLabel: inspected.sourceLabel,
+        summary,
+        ...(offlineHandle ? { offlineHandle } : {}),
+      }
+    } catch (error) {
+      this.deps.onProgress?.({
+        scanId: params.scanId,
+        source: 'offline',
+        stage: 'error',
+        percent: 0,
+        message: error instanceof Error ? error.message : String(error),
+      })
+      throw error
+    }
+  }
+
+  /**
+   * Matches sessions to agents by the folder each works in, reading the agents and resolving every
+   * folder once for a whole plan. A session whose folder no agent uses only ever becomes a
+   * replica: resuming it natively would open it under another account.
+   */
+  private sessionTargets(): SessionTargetResolver {
+    const { homeDir, platform } = this.deps
+    const env = this.deps.env()
+    const allAgents = this.deps.listAgents()
+    const agents = allAgents.filter((a) => !a.disabled)
+    const preferredDefault = this.deps.defaultAgentId()
+    const fallback = agents.find((a) => a.id === preferredDefault) ?? agents[0] ?? null
+
+    const canonical = new Map<string, Promise<string>>()
+    const canonicalKey = (named: string, harnessId?: HarnessId): Promise<string> => {
+      // ZCode's folder is written with and without its trailing `.zcode`.
+      const dir =
+        harnessId === 'zcode'
+          ? primaryConfigDirFor(harnessId, env, homeDir, platform, named)
+          : named
+      const known = canonical.get(dir)
+      if (known) return known
+      const key = canonicalizeConfigDir(dir, homeDir, platform)
+      canonical.set(dir, key)
+      return key
+    }
+
+    /** Named as a harness's folder is by default; only a key, since nothing reads it. */
+    const unknownHarnessDir = (raw: string): string => {
+      const p = platform === 'win32' ? path.win32 : path.posix
+      const name = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')
+      return p.join(homeDir, `.${name}`)
+    }
+
+    interface HarnessFolders {
+      /** The folder the harness keeps its sessions in unless told otherwise. */
+      primary: string
+      defaults: Set<string>
+      agents: { id: AgentId; disabled: boolean; keys: Set<string> }[]
+    }
+    const byHarness = new Map<HarnessId, Promise<HarnessFolders>>()
+    const readFolders = async (harnessId: HarnessId): Promise<HarnessFolders> => {
+      // A harness may keep its sessions beside its settings folder, so both name its default.
+      const settingsFolder = configLocations(
+        harnessId,
+        (name) => getEnv(env, name, platform),
+        homeDir,
+        platform,
+      ).find((location) => location.id === 'folder')?.candidates[0]
+      const primary = await canonicalKey(primaryConfigDirFor(harnessId, env, homeDir, platform))
+      const defaults = new Set([
+        primary,
+        ...(settingsFolder ? [await canonicalKey(settingsFolder, harnessId)] : []),
+      ])
+      const matching = await Promise.all(
+        allAgents
+          .filter((a) => a.harnessId === harnessId)
+          .map(async (a) => {
+            const key = a.configDir ? await canonicalKey(a.configDir, harnessId) : null
+            return {
+              id: a.id,
+              disabled: a.disabled,
+              keys: key === null || defaults.has(key) ? defaults : new Set([key]),
+            }
+          }),
+      )
+      return { primary, defaults, agents: matching }
+    }
+    const foldersOf = (harnessId: HarnessId): Promise<HarnessFolders> => {
+      const known = byHarness.get(harnessId)
+      if (known) return known
+      const folders = readFolders(harnessId)
+      byHarness.set(harnessId, folders)
+      return folders
+    }
+
+    return async (session) => {
+      const knownHarness = resolveHarnessId(session.harnessId)
+      const named = session.canonicalConfigDir?.trim()
+        ? await canonicalKey(session.canonicalConfigDir, knownHarness ?? undefined)
+        : null
+      const nativeId = session.nativeSessionId?.trim() || null
+      if (!knownHarness) {
+        // Without a folder of its own the import would keep that of today's default agent, and its
+        // own ID could be one the stand-in harness uses too. Neither would find it again.
+        const sourceDir = named ?? (await canonicalKey(unknownHarnessDir(session.harnessId)))
+        return {
+          agentId: fallback?.id ?? null,
+          sourceHarness: fallback?.harnessId ?? null,
+          knownHarness,
+          forceReplica: true,
+          ownerId: null,
+          sourceDir,
+          configDir: sourceDir,
+          isolated: false,
+          importId: session.dedupeKey,
+        }
+      }
+
+      const folders = await foldersOf(knownHarness)
+      const inDefault = named === null || folders.defaults.has(named)
+      const owners = folders.agents.filter((agent) =>
+        inDefault ? agent.keys === folders.defaults : agent.keys.has(named),
+      )
+      const enabled = folders.agents.filter((agent) => !agent.disabled)
+      const exact = owners.find((agent) => !agent.disabled)
+      const sourceDir = inDefault ? folders.primary : named
+      return {
+        agentId: exact?.id ?? enabled[0]?.id ?? fallback?.id ?? null,
+        sourceHarness: knownHarness,
+        knownHarness,
+        forceReplica: !exact || nativeId === null,
+        ownerId: exact?.id ?? owners[0]?.id ?? null,
+        sourceDir,
+        configDir: exact && inDefault ? null : sourceDir,
+        isolated: !exact && enabled.length > 0,
+        importId: nativeId ?? session.dedupeKey,
+      }
+    }
+  }
+
+  private isSessionAlreadyImported(target: SessionTarget): boolean {
+    // The harness stored for an unknown one is the default agent's of that run, which may have
+    // changed since; the key names the session whichever it was.
+    const harnesses = target.knownHarness ? [target.knownHarness] : HARNESS_IDS
+    return harnesses.some(
+      (harnessId) =>
+        this.deps.findImportedSession({
+          harnessId,
+          agentId: target.ownerId,
+          canonicalConfigDir: target.sourceDir,
+          nativeSessionId: target.importId,
+        }) !== null,
+    )
+  }
+
+  /** Computes deduplicated review summary counts against current Kettu projects and sessions. */
+  async buildSummary(plan: MigrationPlanV1): Promise<MigrationPreviewSummary> {
+    // Deduplicate against existing Kettu projects (comparing both raw & realpath keys).
+    const existingProjectKeys = new Set<string>()
+    for (const p of this.deps.listProjects()) {
+      existingProjectKeys.add(pathKey(p.path, this.deps.platform))
+      existingProjectKeys.add(pathKey(await canonicalPath(p.path), this.deps.platform))
+    }
+
+    let projectsAlreadyAdded = 0
+    const worktreeSet = new Set<string>()
+    for (const project of plan.projects) {
+      const rawKey = pathKey(project.path, this.deps.platform)
+      const realKey = pathKey(await canonicalPath(project.path), this.deps.platform)
+      if (existingProjectKeys.has(rawKey) || existingProjectKeys.has(realKey)) {
+        projectsAlreadyAdded += 1
+      }
+      for (const wt of project.worktreePaths) {
+        worktreeSet.add(pathKey(wt, this.deps.platform))
+      }
+    }
+    for (const session of plan.sessions) {
+      if (session.externalWorktree) {
+        worktreeSet.add(pathKey(session.cwd, this.deps.platform))
+      }
+    }
+
+    let sessionsAlreadyImported = 0
+    let sessionsNativeCount = 0
+    let sessionsReplicaCount = 0
+    const targetOf = this.sessionTargets()
+    for (const session of plan.sessions) {
+      const target = await targetOf(session)
+      if (this.isSessionAlreadyImported(target)) {
+        sessionsAlreadyImported += 1
+        continue
+      }
+      const effectiveTier = target.forceReplica ? 'replica' : mapTier(session.tier)
+      if (effectiveTier === 'replica') sessionsReplicaCount += 1
+      else sessionsNativeCount += 1
+    }
+
+    const botMemoriesCount = plan.bots.reduce((sum, bot) => sum + bot.memories.length, 0)
+    const botSkillRefsCount = plan.bots.reduce((sum, bot) => sum + bot.skillRefs.length, 0)
+    const botPausedRoutinesCount = plan.bots.reduce((sum, bot) => sum + bot.routines.length, 0)
+
+    return {
+      projectsTotal: plan.projects.length,
+      projectsNew: Math.max(0, plan.projects.length - projectsAlreadyAdded),
+      projectsAlreadyAdded,
+      projectNames: plan.projects.map((p) => p.name),
+      externalWorktreesCount: worktreeSet.size,
+      sessionsTotal: plan.sessions.length,
+      sessionsNew: Math.max(0, plan.sessions.length - sessionsAlreadyImported),
+      sessionsAlreadyImported,
+      sessionsNativeCount,
+      sessionsReplicaCount,
+      botsTotal: plan.bots.length,
+      botNames: plan.bots.map((b) => b.name),
+      botMemoriesCount,
+      botSkillRefsCount,
+      botPausedRoutinesCount,
+      repoInitScriptsCount: plan.repoInitScripts.length,
+      repoInitScriptFilenames: Array.from(new Set(plan.repoInitScripts.map((s) => s.filename))),
+      repoInitScriptPreviews: plan.repoInitScripts
+        .map((s) => s.preview.trim())
+        .filter((p) => p.length > 0),
+      skippedCount: plan.skipped.length,
+      skippedItems: plan.skipped,
+    }
+  }
+
+  /**
+   * Idempotently writes user-approved migration categories into Kettu.
+   * Never mutates source directories, never executes repo init scripts, always marks external
+   * worktrees with `externalWorktree: true`, creates standalone Bots with zero silent project
+   * access and paused routines, and clears the migrator cache automatically on completion.
+   */
+  async apply(params: MigrationApplyParams): Promise<MigrationApplyResult> {
+    const validated = validateMigrationPlanV1(params.plan)
+    if (!validated.ok) {
+      throw new Error(`Invalid migration plan: ${validated.error}`)
+    }
+    const plan = sanitizeMigrationPlanSecrets(validated.plan)
+    const { options } = params
+
+    // Refused before anything is written, so the user can choose the package again and retry.
+    const chosenIds = options.botOverrides?.length
+      ? new Set(options.botOverrides.map((entry) => entry.botId))
+      : null
+    const waiting = options.importBots
+      ? plan.bots.filter((bot) => needsOfflinePackage(bot) && (chosenIds?.has(bot.id) ?? true))
+      : []
+    if (waiting.length === 0) return this.applyPlan(plan, options, null)
+    const source = this.takeOfflineSource(params.offlineHandle)
+    if (!source || waiting.some((bot) => bot.id !== source.botId)) {
+      throw notFound(t('migration.packageGone'))
+    }
+    let restored = false
+    try {
+      return await this.applyPlan(plan, options, {
+        path: source.path,
+        onRestored: () => {
+          restored = true
+        },
+      })
+    } finally {
+      // The Bot was not made, so the same choice may be tried again.
+      if (!restored) this.offlineHandles.set(params.offlineHandle!, source)
+    }
+  }
+
+  private async applyPlan(
+    plan: MigrationPlanV1,
+    options: MigrationApplyOptions,
+    offlinePackage: { path: string; onRestored: () => void } | null,
+  ): Promise<MigrationApplyResult> {
+    let projectsAdded = 0
+    let projectsSkipped = 0
+    let sessionsImported = 0
+    let sessionsNativeImported = 0
+    let sessionsReplicaImported = 0
+    let sessionsSkipped = 0
+    let sessionsFailed = 0
+    let botsCreated = 0
+    let botMemoriesImported = 0
+    let botRoutinesCreatedPaused = 0
+    let repoInitScriptsSaved = 0
+    const createdBotIds: string[] = []
+    const skippedItems: SkippedItem[] = [...plan.skipped]
+    const warnings = [...plan.warnings]
+    const errors: string[] = []
+
+    // 1. Projects (deduplicated against existing Kettu projects, honoring symlink realpaths)
+    const registeredKeys = new Set<string>()
+    for (const existing of this.deps.listProjects()) {
+      registeredKeys.add(pathKey(existing.path, this.deps.platform))
+      registeredKeys.add(pathKey(await canonicalPath(existing.path), this.deps.platform))
+    }
+    if (options.importProjects) {
+      for (const project of plan.projects) {
+        const rawKey = pathKey(project.path, this.deps.platform)
+        const realKey = pathKey(await canonicalPath(project.path), this.deps.platform)
+        if (registeredKeys.has(rawKey) || registeredKeys.has(realKey)) {
+          projectsSkipped += 1
+          continue
+        }
+        if (!(await dirExists(project.path))) {
+          warnings.push({
+            source: project.source,
+            code: 'project_dir_missing',
+            message: `Skipped missing project directory: ${project.path}`,
+            path: project.path,
+          })
+          projectsSkipped += 1
+          continue
+        }
+        try {
+          const added = await this.deps.addProject(project.path)
+          registeredKeys.add(pathKey(added.path, this.deps.platform))
+          registeredKeys.add(rawKey)
+          registeredKeys.add(realKey)
+          projectsAdded += 1
+        } catch (error) {
+          errors.push(
+            `Project "${project.name}": ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+    }
+
+    // 2. Sessions (reuses Session Import 2.0 deduplication, Tier A/B/C & externalWorktree: true)
+    if (options.importSessions) {
+      const seenBatchKeys = new Set<string>()
+      const targetOf = this.sessionTargets()
+      for (const session of plan.sessions) {
+        const batchDedupeKey = session.dedupeKey
+        const target = await targetOf(session)
+        if (seenBatchKeys.has(batchDedupeKey) || this.isSessionAlreadyImported(target)) {
+          sessionsSkipped += 1
+          continue
+        }
+        seenBatchKeys.add(batchDedupeKey)
+
+        if (!target.agentId) {
+          sessionsFailed += 1
+          errors.push(
+            `Session "${session.title || session.dedupeKey}": no enabled Kettu agent available`,
+          )
+          continue
+        }
+
+        const effectiveTier: SessionImportTier = target.forceReplica
+          ? 'replica'
+          : mapTier(session.tier)
+
+        let turns: ImportReplicaTurn[] = (session.transcript ?? []).map((turn) => {
+          const parsedTs = turn.timestamp ? Date.parse(turn.timestamp) : NaN
+          return {
+            role: turn.role,
+            text: turn.text,
+            ...(Number.isFinite(parsedTs) ? { at: parsedTs } : {}),
+          }
+        })
+
+        const createdMs = session.createdAt ? Date.parse(session.createdAt) : NaN
+        const updatedMs = session.updatedAt ? Date.parse(session.updatedAt) : NaN
+
+        const cwdExists = await dirExists(session.cwd)
+        const rootExists = await dirExists(session.projectRoot)
+        if (!cwdExists && !rootExists) {
+          warnings.push({
+            source: session.source,
+            code: 'session_cwd_missing',
+            message: `Skipped session "${session.title || session.dedupeKey}" because directory is missing: ${session.cwd}`,
+            path: session.cwd,
+          })
+          sessionsFailed += 1
+          continue
+        }
+
+        // Only sessions with no native history come with a transcript; the others' is on disk.
+        if (target.isolated && turns.length === 0) {
+          const nativeSessionId = session.nativeSessionId?.trim()
+          const stored =
+            nativeSessionId && target.knownHarness
+              ? await this.deps
+                  .readSessionTurns?.({
+                    harnessId: target.knownHarness,
+                    configDir: target.configDir,
+                    nativeSessionId,
+                  })
+                  .catch(() => [])
+              : undefined
+          turns = (stored ?? []).filter((turn) => !scanMigrationTextForSecrets(turn.text))
+          if (turns.length === 0) {
+            // An empty copy would only keep a later run from bringing the real session.
+            sessionsFailed += 1
+            errors.push(
+              `"${session.title || session.dedupeKey}": ${t('migration.isolatedHistoryMissing', {
+                path: target.sourceDir,
+              })}`,
+            )
+            continue
+          }
+        }
+
+        const importParams: SessionImportParams = {
+          agentId: target.agentId,
+          acpSessionId: target.importId,
+          projectPath: rootExists ? session.projectRoot : session.cwd,
+          overrideCwd: cwdExists ? session.cwd : session.projectRoot,
+          ...(target.sourceHarness ? { sourceHarnessId: target.sourceHarness } : {}),
+          ...(target.configDir !== null ? { configDir: target.configDir } : {}),
+          tier: effectiveTier,
+          autoAddProject: options.importProjects,
+          ...(session.externalWorktree ? { externalWorktree: true } : {}),
+          ...(effectiveTier === 'replica'
+            ? {
+                replica: {
+                  title: session.title || null,
+                  model: session.model ?? null,
+                  ...(Number.isFinite(createdMs) ? { createdAt: createdMs } : {}),
+                  ...(Number.isFinite(updatedMs) ? { updatedAt: updatedMs } : {}),
+                  turns,
+                },
+              }
+            : {}),
+        }
+
+        try {
+          await this.deps.importSession(importParams)
+          sessionsImported += 1
+          if (effectiveTier === 'replica') sessionsReplicaImported += 1
+          else sessionsNativeImported += 1
+        } catch (error) {
+          // If native/resumable failed (e.g. session not listed in upstream CLI) and we have
+          // transcript turns, fall back cleanly to Tier C replica so history isn't lost.
+          if (effectiveTier !== 'replica' && turns.length > 0) {
+            try {
+              await this.deps.importSession({
+                ...importParams,
+                tier: 'replica',
+                replica: {
+                  title: session.title || null,
+                  model: session.model ?? null,
+                  ...(Number.isFinite(createdMs) ? { createdAt: createdMs } : {}),
+                  ...(Number.isFinite(updatedMs) ? { updatedAt: updatedMs } : {}),
+                  turns,
+                },
+              })
+              sessionsImported += 1
+              sessionsReplicaImported += 1
+              continue
+            } catch (fallbackError) {
+              errors.push(
+                `Session "${session.title || session.dedupeKey}": ${
+                  fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
+                }`,
+              )
+              sessionsFailed += 1
+              continue
+            }
+          }
+          errors.push(
+            `Session "${session.title || session.dedupeKey}": ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          )
+          sessionsFailed += 1
+        }
+      }
+    }
+
+    // 3. Bots (always standalone new Bots, zero silent project grants, paused routines)
+    if (options.importBots && plan.bots.length > 0) {
+      const enabledAgents = this.deps.listAgents().filter((a) => !a.disabled)
+      const preferred = this.deps.defaultAgentId()
+      const botAgentId =
+        (preferred ? enabledAgents.find((a) => a.id === preferred)?.id : undefined) ??
+        enabledAgents[0]?.id ??
+        null
+
+      if (!botAgentId) {
+        errors.push('Skipped Bot import: no enabled Kettu agent is available')
+      } else {
+        const existingBots = await this.deps.listBots()
+        const usedHandles = new Set(existingBots.map((b) => b.handle.toLowerCase()))
+        const overridesByBotId = new Map(
+          (options.botOverrides ?? []).map((entry) => [entry.botId, entry]),
+        )
+        const onlyOverrideIds =
+          options.botOverrides && options.botOverrides.length > 0
+            ? new Set(options.botOverrides.map((entry) => entry.botId))
+            : null
+
+        for (const bot of plan.bots) {
+          if (onlyOverrideIds && !onlyOverrideIds.has(bot.id)) continue
+          const override = overridesByBotId.get(bot.id)
+          const requestedHandle = override?.handle?.trim() || bot.handle || bot.name
+          const baseHandle = slugifyBotHandle(requestedHandle)
+          let handle = baseHandle
+          let suffix = 2
+          while (usedHandles.has(handle)) {
+            const candidate = `${baseHandle.slice(0, Math.max(1, 32 - String(suffix).length - 1))}-${suffix}`
+            handle = candidate
+            suffix += 1
+          }
+          usedHandles.add(handle)
+
+          const rawName = (override?.name ?? bot.name).trim()
+          const chosenName = rawName.slice(0, 60) || handle
+          const candidateAvatar = override?.avatar ?? bot.avatar
+          const normalizedAvatar = candidateAvatar ? normalizeBotAvatar(candidateAvatar) : null
+          const safeAvatar =
+            normalizedAvatar &&
+            (normalizedAvatar.kind === 'preset' || normalizedAvatar.kind === 'monogram')
+              ? normalizedAvatar
+              : undefined
+
+          // Security invariant: NEVER silently inherit project access on migrated Bots.
+          // Only explicit user-approved project grants from Import Bot overrides are applied.
+          const explicitGrants: BotGrant[] = (override?.grants ?? []).filter(
+            (g): g is Extract<BotGrant, { kind: 'project' }> => g.kind === 'project',
+          )
+
+          const originLabel =
+            bot.origin === 'kettu-zip'
+              ? 'Kettu export'
+              : bot.origin === 'folder'
+                ? 'local folder'
+                : MIGRATION_SOURCE_LABELS[bot.source]
+          const roleMarkdown = buildRoleWithSkills(bot)
+          try {
+            // Read first, so a package that is gone by now leaves no half-imported Bot.
+            const workspace =
+              offlinePackage && needsOfflinePackage(bot)
+                ? await extractBotWorkspaceFilesFromTarget(offlinePackage.path, chosenName).catch(
+                    (error: unknown) => {
+                      this.deps.log?.('warn', `Could not read a Bot package: ${String(error)}`)
+                      throw notFound(t('migration.packageGone'))
+                    },
+                  )
+                : null
+            const created = await this.deps.createBot({
+              name: chosenName,
+              handle,
+              description: bot.description?.trim() || `Migrated from ${originLabel}`,
+              ...(safeAvatar ? { avatar: safeAvatar } : {}),
+              agentId: botAgentId,
+              grants: explicitGrants,
+              roleMarkdown,
+            })
+            botsCreated += 1
+            createdBotIds.push(created.id)
+            if (workspace) {
+              offlinePackage?.onRestored()
+              skippedItems.push(...workspace.skipped)
+            }
+
+            if (workspace && workspace.files.length > 0) {
+              try {
+                await this.deps.writeBotWorkspaceFiles?.(created.id, workspace.files)
+              } catch (spaceError) {
+                warnings.push({
+                  source: bot.source,
+                  code: 'bot_workspace_partial',
+                  message: `Could not restore workspace files for ${chosenName}: ${
+                    spaceError instanceof Error ? spaceError.message : String(spaceError)
+                  }`,
+                })
+              }
+            }
+
+            // Import clean Bot memories (defense-in-depth secret scan per entry).
+            for (const mem of bot.memories) {
+              const secret = scanMigrationTextForSecrets(mem.content)
+              if (secret) {
+                skippedItems.push({
+                  source: bot.source,
+                  category: 'secret-memory',
+                  label: `${bot.name}/${mem.filename}`,
+                  reason: `Skipped memory containing suspected secret (${secret})`,
+                  path: mem.filename,
+                })
+                continue
+              }
+              if (!mem.content.trim()) continue
+              try {
+                await this.deps.saveBotMemory(
+                  { layer: 'bot', botId: created.id },
+                  null,
+                  memoryDraftFromFile(mem.filename, mem.content),
+                  { agentId: botAgentId, sessionId: null },
+                )
+                botMemoriesImported += 1
+              } catch (memError) {
+                warnings.push({
+                  source: bot.source,
+                  code: 'bot_memory_skipped',
+                  message: `Could not import memory ${mem.filename} for ${bot.name}: ${
+                    memError instanceof Error ? memError.message : String(memError)
+                  }`,
+                })
+              }
+            }
+
+            // Create migrated Bot routines strictly PAUSED (`enabled: false`).
+            for (const routine of bot.routines) {
+              if (!isFiveFieldCron(routine.schedule)) {
+                warnings.push({
+                  source: bot.source,
+                  code: 'routine_schedule_unsupported',
+                  message: `Skipped routine "${routine.name}" with unsupported cron expression: ${routine.schedule}`,
+                })
+                continue
+              }
+              try {
+                await this.deps.createRoutine({
+                  name: routine.name,
+                  prompt: routine.prompt?.trim() || routine.name,
+                  agentId: botAgentId,
+                  projectPath: null,
+                  botId: created.id,
+                  inheritBotAgent: true,
+                  options: [],
+                  trigger: {
+                    kind: 'schedule',
+                    schedule: { kind: 'cron', expression: routine.schedule.trim() },
+                  },
+                  scope: { level: 'read', web: false },
+                  timeLimitMinutes: 30,
+                  keptRunSessions: 25,
+                  enabled: false,
+                })
+                botRoutinesCreatedPaused += 1
+              } catch (routineError) {
+                warnings.push({
+                  source: bot.source,
+                  code: 'routine_import_failed',
+                  message: `Could not import routine "${routine.name}": ${
+                    routineError instanceof Error ? routineError.message : String(routineError)
+                  }`,
+                })
+              }
+            }
+          } catch (botError) {
+            errors.push(
+              `Bot "${bot.name}": ${botError instanceof Error ? botError.message : String(botError)}`,
+            )
+          }
+        }
+      }
+    }
+
+    // 4. Repo init scripts — strictly opt-in; ONLY saves config, NEVER executes any command!
+    if (options.importRepoInitScripts && plan.repoInitScripts.length > 0) {
+      const projectsByKey = new Map<string, Project>()
+      for (const existing of this.deps.listProjects()) {
+        projectsByKey.set(pathKey(existing.path, this.deps.platform), existing)
+        projectsByKey.set(pathKey(await canonicalPath(existing.path), this.deps.platform), existing)
+      }
+      for (const script of plan.repoInitScripts) {
+        const rawKey = pathKey(script.projectPath, this.deps.platform)
+        const realKey = pathKey(await canonicalPath(script.projectPath), this.deps.platform)
+        const project = projectsByKey.get(rawKey) ?? projectsByKey.get(realKey)
+        if (!project) {
+          warnings.push({
+            source: script.source,
+            code: 'init_script_project_unregistered',
+            message: `Skipped init script "${script.filename}" because project is not added in Kettu`,
+            path: script.filePath,
+          })
+          continue
+        }
+        const command = script.preview.trim()
+        if (!command) continue
+        const existingScripts = project.scripts ?? []
+        const scriptName = `Init (${script.filename})`.slice(0, 80)
+        if (
+          existingScripts.some(
+            (existing) => existing.name === scriptName && existing.command === command,
+          )
+        ) {
+          continue
+        }
+        const candidate: ProjectScript = {
+          id: createProjectScriptId(),
+          name: scriptName,
+          command,
+          icon: 'wrench',
+        }
+        const check = validateProjectScript(candidate)
+        if (!check.ok) {
+          warnings.push({
+            source: script.source,
+            code: 'init_script_invalid',
+            message: `Skipped init script "${script.filename}": ${check.reason}`,
+            path: script.filePath,
+          })
+          continue
+        }
+        try {
+          const updated = await this.deps.updateProjectScripts(project.path, [
+            ...existingScripts,
+            check.script,
+          ])
+          projectsByKey.set(rawKey, updated)
+          projectsByKey.set(realKey, updated)
+          repoInitScriptsSaved += 1
+        } catch (scriptError) {
+          warnings.push({
+            source: script.source,
+            code: 'init_script_save_failed',
+            message: `Could not save init script "${script.filename}": ${
+              scriptError instanceof Error ? scriptError.message : String(scriptError)
+            }`,
+            path: script.filePath,
+          })
+        }
+      }
+    }
+
+    // 5. Automatic cache cleanup after finishing migration (unless explicitly opted out).
+    let cacheCleared = false
+    if (options.clearCacheAfter !== false) {
+      cacheCleared = await this.deps.runner.clearCache().catch(() => false)
+    }
+
+    this.deps.log?.(
+      'info',
+      `External migration applied: +${projectsAdded} projects, +${sessionsImported} sessions, +${botsCreated} bots, +${repoInitScriptsSaved} init scripts, cacheCleared=${String(cacheCleared)}`,
+    )
+
+    return {
+      projectsAdded,
+      projectsSkipped,
+      sessionsImported,
+      sessionsNativeImported,
+      sessionsReplicaImported,
+      sessionsSkipped,
+      sessionsFailed,
+      botsCreated,
+      botMemoriesImported,
+      botRoutinesCreatedPaused,
+      repoInitScriptsSaved,
+      skippedItems,
+      warnings,
+      cacheCleared,
+      errors,
+      ...(createdBotIds.length > 0 ? { createdBotIds } : {}),
+    }
+  }
+}

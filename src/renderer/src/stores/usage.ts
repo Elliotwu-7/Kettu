@@ -52,6 +52,7 @@ export {
   type UsagePageFreshnessInput,
 }
 import { isAway, otherHosts, shownHosts, useHostsStore, type OtherHost } from './hosts'
+import { useSettingsStore } from './settings'
 import { THIS_COMPUTER, useViewStore } from './view'
 import type { WindowHost } from './window-host'
 
@@ -350,6 +351,7 @@ export function spendReset(
 /** What reads every plan limit this window knows of, by card key, each account once. */
 export function planLimitWays(
   isReachable: (hostId: string | null) => boolean = reachable,
+  options?: { force?: boolean },
 ): Map<string, LimitWay[]> {
   const state = useAgentsStore.getState()
   const providersByHost = useAgentProvidersStore.getState().byHost
@@ -364,6 +366,7 @@ export function planLimitWays(
       ),
     })),
     isReachable,
+    options,
   )
 }
 
@@ -551,6 +554,21 @@ const lastSyncedAt = new Map<string, number>()
 /** Hosts whose usage changed while the whole page was read, read again once it is. */
 const changedMeanwhile = new Set<string | null>()
 
+/** 触发一次受节流窗口保护的后台日志扫描，用于切入用量页或窗口重新聚焦时补拉外部 CLI 写入。 */
+export function triggerUsageFocusSync(): void {
+  if (!pageOpen) return
+  const now = Date.now()
+  const targets = usageHosts().filter(reachable)
+  for (const hostId of targets) {
+    const hostKey = hostId ?? ''
+    if (!shouldAutoSyncHost(lastSyncedAt.get(hostKey), now)) continue
+    lastSyncedAt.set(hostKey, now)
+    void hostAt(hostId, 'usage.sync', undefined).catch(() => {
+      if (lastSyncedAt.get(hostKey) === now) lastSyncedAt.delete(hostKey)
+    })
+  }
+}
+
 /** The page came into view or left it; while it shows, a change in the figures reads them again. */
 export function usagePageShown(shown: boolean): void {
   pageOpen = shown
@@ -577,14 +595,7 @@ export function usagePageShown(shown: boolean): void {
   // 数据仍在新鲜期内或已有整页读取在途时，直接复用缓存，避免切页瞬间重复打出多路 SQL 查询。
   if (!fresh && !reading) readPage()
   // 进入用量页时按节流窗口触发后台日志扫描，短时间内反复切页不重复扫盘。
-  for (const hostId of targets) {
-    const hostKey = hostId ?? ''
-    if (!shouldAutoSyncHost(lastSyncedAt.get(hostKey), now)) continue
-    lastSyncedAt.set(hostKey, now)
-    void hostAt(hostId, 'usage.sync', undefined).catch(() => {
-      if (lastSyncedAt.get(hostKey) === now) lastSyncedAt.delete(hostKey)
-    })
-  }
+  triggerUsageFocusSync()
 }
 
 export function setUsageFilters(patch: Partial<UsageFilters>): void {
@@ -1021,7 +1032,7 @@ export function followUsageHosts(): () => void {
 
   const followSidebar = (): void => {
     const hosts = sidebarUsageHosts()
-    const key = usageKey(hosts)
+    const key = hosts.map((hostId) => hostId ?? '').join('\n')
     const reach = hosts
       .filter(reachable)
       .map((hostId) => hostId ?? '')
@@ -1081,6 +1092,11 @@ export function followUsageHosts(): () => void {
       followPage()
     }
   })
+  const offSettings = useSettingsStore.subscribe((state, previous) => {
+    if (state.settings.hostWorkspaces !== previous.settings.hostWorkspaces) {
+      followSidebar()
+    }
+  })
   followSidebar()
   followPage()
 
@@ -1088,6 +1104,7 @@ export function followUsageHosts(): () => void {
     offView()
     offUsage()
     offHosts()
+    offSettings()
     if (stopFollowing === stop) stopFollowing = null
   }
   stopFollowing = stop
@@ -1102,6 +1119,16 @@ export function receiveUsageStatus(status: UsageStatus): void {
 export function syncUsage(hostId: string | null = null): Promise<void> {
   lastSyncedAt.set(hostId ?? '', Date.now())
   return hostAt(hostId, 'usage.sync', undefined)
+}
+
+/**
+ * Reads logs across multiple hosts in parallel; rejects only when every reachable host fails so
+ * a transient failure on one host does not block syncing the others.
+ */
+export async function syncUsageHosts(hosts: readonly (string | null)[]): Promise<void> {
+  const targets = hosts.filter(reachable)
+  if (targets.length === 0) return
+  await readEach(targets, (hostId) => syncUsage(hostId))
 }
 
 export function reimportUsage(agentId: AgentId): Promise<void> {

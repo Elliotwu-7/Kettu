@@ -32,12 +32,15 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
+import { decodeProviderModelChoice } from '@shared/agent-providers'
 import { highestGrantLevel } from '@shared/bot-grants'
 import { resolveBotHomeHostId } from '@shared/bot-memory-access'
 import { shouldAnchorBotToastToChatColumn } from '@shared/bot-open-targets'
 import {
+  botAccessOfLevel,
   BOT_WORKING_STATUSES,
   botChatCeiling,
+  botChatLevel,
   botChats,
   botDefaultChat,
   botRequestChatSession,
@@ -47,8 +50,10 @@ import {
   isBotPrivate,
   resolveBotEmptyPermissionMode,
   type BotChat,
+  type BotStatus,
   type BotView,
 } from '@shared/bots'
+import { saveBotChatRename } from '@shared/bot-chat-rename'
 import { activeBrowserControl } from '@shared/browser'
 import { botModeAllowedByCeiling } from '@shared/permission-modes'
 import { pluginText } from '@shared/plugins'
@@ -58,17 +63,8 @@ import { botDraftSlashCommands } from '@shared/slash'
 import type { UserContent } from '@shared/thread'
 import { onAppEvent } from '@renderer/app/events'
 import { ChatComposer } from '@renderer/components/affect/chat-composer'
+import { GlideList } from '@renderer/components/glide-list'
 import { ThemeRegionBackground } from '@renderer/components/theme-region-background'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@renderer/components/ui/alert-dialog'
 import { Button } from '@renderer/components/ui/button'
 import {
   ContextMenu,
@@ -79,13 +75,6 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@renderer/components/ui/dialog'
 import { ErrorBoundary, ErrorBoundaryFallback } from '@renderer/components/ui/error-boundary'
 import {
   DropdownMenu,
@@ -99,10 +88,9 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
-import { Input } from '@renderer/components/ui/input'
 import { toast, useToastArea } from '@renderer/components/ui/toast'
+import { BotChatDeleteDialog, BotChatRenameDialog } from './bot-chat-dialogs'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
-import { CONFIRM } from '@renderer/features/settings/controls'
 import { DropOverlay } from '@renderer/features/session/attachments/drop-overlay'
 import { useFileDrop } from '@renderer/features/session/attachments/use-file-drop'
 import { useAddMenu } from '@renderer/features/session/composer/add-menu'
@@ -125,7 +113,15 @@ import { SendButton } from '@renderer/features/session/composer/send-button'
 import { useBlockedEnter } from '@renderer/features/session/composer/use-blocked-enter'
 import { useBoxText, usePromptBox } from '@renderer/features/session/composer/use-prompt-box'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
-import { agentNeed } from '@renderer/features/session/new-session/start-options'
+import {
+  botChatSessionStarted,
+  claimBotPreparedForSend,
+  enterBotEmptyComposer,
+  leaveBotEmptyComposer,
+  noteBotPreparedActivity,
+  prepareBotChatFor,
+  useBotPreparedOpening,
+} from './bot-prepared'
 import { useStartConfig } from '@renderer/features/session/new-session/use-start-config'
 import {
   ColumnScroller,
@@ -133,6 +129,8 @@ import {
   StartingComposer,
   ThreadSkeleton,
 } from '@renderer/features/session/session-states'
+import { SessionFamilyMenu } from '@renderer/features/session/session-family-menu'
+import { useSessionFamily } from '@renderer/features/session/session-header-hooks'
 import { SessionView } from '@renderer/features/session/session-view'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
@@ -151,6 +149,8 @@ import { isMod, isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
+import { resolveAgentSourceStatus } from '@shared/agent-availability'
+import { hostProviderStateOf, useAgentProvidersStore } from '@renderer/stores/agent-providers'
 import { agentName, agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import { loadBotCommands, useBotCommands } from '@renderer/stores/bot-commands'
 import { loadKettuCommands, useKettuCommands } from '@renderer/stores/kettu-commands'
@@ -200,7 +200,9 @@ import {
   createTerminal,
   finishTerminalLoad,
   loadTerminals,
+  terminalPanel,
   trackTerminalOpen,
+  useTerminalsStore,
 } from '@renderer/stores/terminals'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import { guardMainNavigation } from '@renderer/stores/unsaved-guard'
@@ -224,7 +226,7 @@ import { BotMemoryDocPage } from './bot-memory-doc'
 import { useBotChannels } from './bot-page-model'
 import { BotProfileColumn } from './bot-panel'
 import { BotColumnResizer } from './bot-panel-resizer'
-import { useBotColumnCounts } from './bot-task-extras'
+import { useBotColumnCounts, useBotOpenChatSummaries } from './bot-task-extras'
 import { BotWorkRecord } from './bot-work-record'
 import { BotLockedComposer, BotStateBanner } from './bot-state-banner'
 import { ChannelMark } from './channel-mark'
@@ -285,14 +287,11 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   const hasChatSummary = useSessionsStore((s) =>
     chatSessionId ? Boolean(s.byId[chatSessionId]) : false,
   )
-  const hasPlaceSummary = useSessionsStore((s) =>
-    Boolean((chatSessionId && s.byId[chatSessionId]) || (mainSessionId && s.byId[mainSessionId])),
-  )
   const placeProjectPath = useSessionsStore((s) => {
     const summary =
       (chatSessionId ? s.byId[chatSessionId] : undefined) ??
       (mainSessionId ? s.byId[mainSessionId] : undefined)
-    return summary?.projectPath ?? null
+    return summary?.projectPath || null
   })
   const chatIdle = useSessionsStore((s) => {
     const status = chatSessionId ? s.byId[chatSessionId]?.status : undefined
@@ -562,7 +561,16 @@ export default function BotWorkbench({ botId }: { botId: string }) {
     setBotPagePanel(botId, panel)
   }, [botId, panel])
 
-  const needsFolder = !!bot && !hasPlaceSummary && !offline
+  const terminalProjectPath = useTerminalsStore((s) => {
+    for (const terminal of Object.values(s.byId)) {
+      if (terminalPanel(terminal) === panel && terminal.projectPath) {
+        return terminal.projectPath
+      }
+    }
+    return null
+  })
+
+  const needsFolder = !!bot && !placeProjectPath && !offline
   useEffect(() => {
     if (!needsFolder) return
     let stale = false
@@ -577,7 +585,8 @@ export default function BotWorkbench({ botId }: { botId: string }) {
       stale = true
     }
   }, [botId, homeHostId, needsFolder, listWorkspace])
-  const projectPath = placeProjectPath ?? (folder?.botId === botId ? folder.path : null) ?? null
+  const projectPath =
+    placeProjectPath ?? (folder?.botId === botId ? folder.path : null) ?? terminalProjectPath
 
   // Bottom-docked terminal support inside the Bot chat column.
   const terminalAllowed = useTerminalAllowed(projectPath ?? '')
@@ -658,6 +667,7 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   if (!bot || !chat) {
     return (
       <div
+        data-kettu-region="bot"
         className={cn(
           'flex h-full flex-col items-center justify-center gap-3 p-6 text-center',
           SHEET,
@@ -821,6 +831,7 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   return (
     <div
       ref={sheetRef}
+      data-kettu-region="bot"
       className={cn(
         'kbw-chat-sheet',
         SHEET,
@@ -985,6 +996,12 @@ export function BotTopBar({
 }) {
   const { t } = useTranslation('bots')
   const newChat = useNewChat(bot.id)
+  const waitingChats = useBotOpenChatSummaries(bot)
+  const avatarStatus: BotStatus = bot.paused
+    ? 'paused'
+    : Object.keys(waitingChats).length > 0
+      ? 'needs_you'
+      : bot.status
 
   const toggleSettings = () => {
     guardMainNavigation(() => {
@@ -1015,7 +1032,7 @@ export function BotTopBar({
             name={bot.name}
             botId={bot.id}
             size={22}
-            status={bot.status}
+            status={avatarStatus}
           />
           <h1 className="kbw-ident__name">{bot.name}</h1>
           {isBotPrivate(bot) && (
@@ -1037,6 +1054,7 @@ export function BotTopBar({
                 onToggle={onToggleSwarm}
               />
             )}
+            {chatSessionId && <BotTopBarFamilyMenu sessionId={chatSessionId} />}
             {!isWeb && chatSessionId && onToggleBrowser && (
               <BotTopBarBrowserButton
                 sessionId={chatSessionId}
@@ -1104,6 +1122,22 @@ export function BotTopBar({
         )}
       </NoDrag>
     </TopBar>
+  )
+}
+
+/** The shown chat's sub-sessions, as the session header lists them; nothing while it has none. */
+function BotTopBarFamilyMenu({ sessionId }: { sessionId: string }) {
+  const family = useSessionFamily(sessionId)
+  if (!family || family.parent) return null
+  return (
+    <GlideList
+      rows=".ks-chip"
+      // A narrow bar keeps the icon and its dot, as its other buttons drop their labels.
+      className="ks-glide-zone ks-header-chips @max-[520px]/top-bar:[&_.ks-chip\\_\\_dim]:hidden @max-[520px]/top-bar:[&_.ks-chip\\_\\_text]:hidden"
+      glideClassName="rounded-[7px]"
+    >
+      <SessionFamilyMenu family={family} variant="chip" />
+    </GlideList>
   )
 }
 
@@ -1270,7 +1304,7 @@ function useChatStates(bot: BotView, chats: readonly BotChat[]): Record<string, 
           summary?.status === 'running' ||
           summary?.status === 'starting' ||
           summary?.status === 'awaiting_permission',
-        waiting: (summary?.permissionCount ?? 0) > 0,
+        waiting: summary?.status === 'awaiting_permission' || (summary?.permissionCount ?? 0) > 0,
         unread: summary?.attention === 'unread',
         waitingTitle: null,
         working: 0,
@@ -1283,7 +1317,10 @@ function useChatStates(bot: BotView, chats: readonly BotChat[]): Record<string, 
       if (state) state.waiting = true
     }
     for (const request of requests) {
-      const sessionId = botRequestChatSession(bot, request)
+      const sessionId =
+        request.status === 'waiting_user'
+          ? (request.escalatedSessionId ?? botRequestChatSession(bot, request))
+          : botRequestChatSession(bot, request)
       const chat = chats.find((item) => item.sessionId !== null && item.sessionId === sessionId)
       const state = chat ? states[chat.id] : undefined
       if (!state) continue
@@ -1340,7 +1377,6 @@ function TopBarHistoryMenu({
   const restoreChat = useBotsStore((s) => s.restoreChat)
   const states = useChatStates(bot, openChats)
   const [deleteTarget, setDeleteTarget] = useState<BotChat | null>(null)
-  const [deleting, setDeleting] = useState(false)
   const defaultChat = botDefaultChat(bot)
   const fail = (error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' })
   const titleOf = (target: BotChat): string => {
@@ -1367,19 +1403,13 @@ function TopBarHistoryMenu({
       fail(error)
     }
   }
-  const confirmDelete = async () => {
-    if (!deleteTarget || deleting) return
-    const target = deleteTarget
+  const confirmDelete = async (target: BotChat) => {
     const title = titleOf(target)
-    setDeleting(true)
     try {
       await deleteChat(bot.id, target.id)
-      setDeleteTarget(null)
       toast(t('chats.deletedToast', { title }))
     } catch (error) {
       fail(error)
-    } finally {
-      setDeleting(false)
     }
   }
 
@@ -1395,33 +1425,14 @@ function TopBarHistoryMenu({
         onArchive={(target) => void handleArchive(target)}
         onRequestDelete={(target) => setDeleteTarget(target)}
       />
-      <AlertDialog
-        open={deleteTarget !== null}
-        onOpenChange={(open) => {
-          if (!open && !deleting) setDeleteTarget(null)
-        }}
-      >
-        <AlertDialogContent className={CONFIRM}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {deleteTarget ? t('chats.deleteTitle', { title: titleOf(deleteTarget) }) : ''}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('chats.deleteBody', { name: bot.name })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>{t('chats.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={deleting}
-              onClick={() => void confirmDelete()}
-            >
-              {t('chats.deleteConfirm')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <BotChatDeleteDialog
+        botName={bot.name}
+        target={deleteTarget}
+        title={deleteTarget ? titleOf(deleteTarget) : ''}
+        onClose={() => setDeleteTarget(null)}
+        onArchive={(target) => void handleArchive(target)}
+        onDelete={(target) => void confirmDelete(target)}
+      />
     </>
   )
 }
@@ -1456,10 +1467,7 @@ function ChatStripRow({
   const states = useChatStates(bot, chats)
 
   const [renameTarget, setRenameTarget] = useState<BotChat | null>(null)
-  const [renameDraft, setRenameDraft] = useState('')
-  const [renaming, setRenaming] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<BotChat | null>(null)
-  const [deleting, setDeleting] = useState(false)
   const stripRef = useRef<HTMLDivElement>(null)
   const [stripWidth, setStripWidth] = useState<number | null>(() => lastMeasuredChatStripWidth)
 
@@ -1564,33 +1572,22 @@ function ChatStripRow({
 
   const openRename = (target: BotChat) => {
     setRenameTarget(target)
-    setRenameDraft(titleOf(target))
   }
 
-  const submitRename = async () => {
-    if (!renameTarget || renaming) return
-    const nextTitle = renameDraft.trim()
-    if (!nextTitle) return
-    setRenaming(true)
-    try {
-      await renameChat(bot.id, renameTarget.id, nextTitle)
-      setRenameTarget(null)
-    } catch (error) {
-      fail(error)
-    } finally {
-      setRenaming(false)
-    }
-  }
+  const submitRename = (target: BotChat, nextTitle: string): Promise<boolean> =>
+    saveBotChatRename({
+      botId: bot.id,
+      chatId: target.id,
+      nextTitle,
+      renameChat,
+      onError: fail,
+    })
 
-  const confirmDelete = async () => {
-    if (!deleteTarget || deleting) return
-    const target = deleteTarget
+  const confirmDelete = async (target: BotChat) => {
     const wasDefault = !target.archived && isBotDefaultChat(bot, target)
     const title = titleOf(target)
-    setDeleting(true)
     try {
       const updated = await deleteChat(bot.id, target.id)
-      setDeleteTarget(null)
       const nextDefault = wasDefault ? botDefaultChat(updated) : null
       const message =
         wasDefault && nextDefault && nextDefault.sessionId !== null
@@ -1599,8 +1596,6 @@ function ChatStripRow({
       toast(message)
     } catch (error) {
       fail(error)
-    } finally {
-      setDeleting(false)
     }
   }
 
@@ -1676,97 +1671,21 @@ function ChatStripRow({
         />
       </div>
 
-      {/* 重命名对话弹窗 */}
-      <Dialog
-        open={renameTarget !== null}
-        onOpenChange={(open) => {
-          if (!open && !renaming) setRenameTarget(null)
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t('chats.renameTitle')}</DialogTitle>
-          </DialogHeader>
-          <form
-            className="flex flex-col gap-3"
-            onSubmit={(event) => {
-              event.preventDefault()
-              void submitRename()
-            }}
-          >
-            <Input
-              autoFocus
-              value={renameDraft}
-              placeholder={t('chats.renamePlaceholder')}
-              maxLength={120}
-              disabled={renaming}
-              onChange={(event) => setRenameDraft(event.target.value)}
-            />
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                size="dialog"
-                disabled={renaming}
-                onClick={() => setRenameTarget(null)}
-              >
-                {t('chats.cancel')}
-              </Button>
-              <Button
-                type="submit"
-                size="dialog"
-                disabled={renaming || renameDraft.trim().length === 0}
-              >
-                {t('chats.renameSave')}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <BotChatRenameDialog
+        target={renameTarget}
+        initialTitle={renameTarget ? titleOf(renameTarget) : ''}
+        onClose={() => setRenameTarget(null)}
+        onSave={submitRename}
+      />
 
-      {/* 永久删除对话确认弹窗（提供「改为归档」安全降级选项） */}
-      <AlertDialog
-        open={deleteTarget !== null}
-        onOpenChange={(open) => {
-          if (!open && !deleting) setDeleteTarget(null)
-        }}
-      >
-        <AlertDialogContent className={CONFIRM}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {deleteTarget ? t('chats.deleteTitle', { title: titleOf(deleteTarget) }) : ''}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('chats.deleteBody', { name: bot.name })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>{t('chats.cancel')}</AlertDialogCancel>
-            {deleteTarget && !deleteTarget.archived && (
-              <Button
-                type="button"
-                variant="outline"
-                size="dialog"
-                disabled={deleting}
-                onClick={() => {
-                  const target = deleteTarget
-                  setDeleteTarget(null)
-                  void handleArchive(target)
-                }}
-              >
-                {t('chats.deleteInsteadArchive')}
-              </Button>
-            )}
-            <AlertDialogAction
-              variant="destructive"
-              disabled={deleting}
-              onClick={() => void confirmDelete()}
-            >
-              {t('chats.deleteConfirm')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <BotChatDeleteDialog
+        botName={bot.name}
+        target={deleteTarget}
+        title={deleteTarget ? titleOf(deleteTarget) : ''}
+        onClose={() => setDeleteTarget(null)}
+        onArchive={(target) => void handleArchive(target)}
+        onDelete={(target) => void confirmDelete(target)}
+      />
     </>
   )
 }
@@ -2285,6 +2204,7 @@ export function BotEmptyComposer({
     [bot, savedStart],
   )
   const updateStart = (updater: (current: BotEmptyComposerStart) => BotEmptyComposerStart) => {
+    noteBotPreparedActivity()
     const next = updater(start)
     if (isDefaultBotEmptyStart(bot, next)) clearEmptyStart(chatKey)
     else setEmptyStart(chatKey, next)
@@ -2370,25 +2290,102 @@ export function BotEmptyComposer({
     noProject: true,
     hostId,
     disabled,
+    onActivity: noteBotPreparedActivity,
   })
   const { attachments, artifacts, editor } = box
+  const agentsRead = useAgentsStore((s) => hostId !== null || s.loaded)
   const agentStatus = useAgentsStore((s) => agentsOn(s, hostId).byId[start.agentId])
-  const agentSignIn = !!agentStatus && agentNeed(agentStatus) === 'sign-in'
+  const hostProviders = useAgentProvidersStore((s) => hostProviderStateOf(s.byHost, hostId))
+  const agentSourceStatus = agentStatus
+    ? resolveAgentSourceStatus(agentStatus, hostProviders)
+    : 'ready'
+  const agentUnusable =
+    !!agentStatus &&
+    (agentStatus.disabled ||
+      agentStatus.state === 'not-installed' ||
+      agentStatus.state === 'node-missing' ||
+      agentStatus.state === 'node-outdated')
+  const hasProviderModel =
+    typeof start.model === 'string' && decodeProviderModelChoice(start.model) !== null
+  const agentNeedsOfficialSignIn =
+    agentSourceStatus === 'no_model_source' ||
+    (agentSourceStatus === 'needs_sign_in' && !hasProviderModel)
+  const chatLevel = botChatLevel(bot, shownChat)
+  const canPrepare =
+    !offline &&
+    !bot.paused &&
+    !shownChat.archived &&
+    shownChat.sessionId === null &&
+    agentsRead &&
+    !agentUnusable &&
+    !agentNeedsOfficialSignIn
+  const prepareTarget = useMemo(
+    () =>
+      canPrepare
+        ? {
+            hostId,
+            botId: composerTarget.botId,
+            chatId: shownChat.id,
+            agentId: start.agentId,
+            model: start.model,
+            effort: start.effort,
+            mode: start.mode,
+            level: chatLevel,
+          }
+        : null,
+    [
+      canPrepare,
+      hostId,
+      composerTarget.botId,
+      shownChat.id,
+      start.agentId,
+      start.model,
+      start.effort,
+      start.mode,
+      chatLevel,
+    ],
+  )
   const botCommands = useBotCommands(hostId, composerTarget.botId, start.agentId)
+  const preparedOpening = useBotPreparedOpening(hostId, composerTarget.botId, start.agentId)
   const kettuCommands = useKettuCommands(hostId)
   useEffect(() => {
-    if (offline) return
+    enterBotEmptyComposer()
+    return () => leaveBotEmptyComposer()
+  }, [])
+  useEffect(() => {
+    const botsState = useBotsStore.getState()
+    const pendingInStore = isMain
+      ? Boolean(botsState.pendingMain?.[bot.id] ?? botsState.pendingChat?.[shownChat.id])
+      : Boolean(botsState.pendingChat?.[shownChat.id])
+    if (sendingRef.current || pendingInStore) return
+    if (offline) {
+      prepareBotChatFor(null)
+      return
+    }
     void loadKettuCommands(hostId)
-    void loadBotCommands(hostId, composerTarget.botId, start.agentId, start.model)
-  }, [offline, hostId, composerTarget.botId, start.agentId, start.model, agentSignIn])
+    prepareBotChatFor(prepareTarget)
+    if (!prepareTarget) {
+      void loadBotCommands(hostId, composerTarget.botId, start.agentId, start.model)
+    }
+  }, [
+    offline,
+    hostId,
+    bot.id,
+    shownChat.id,
+    isMain,
+    composerTarget.botId,
+    start.agentId,
+    start.model,
+    prepareTarget,
+  ])
   const commands = useMemo(
     () => botDraftSlashCommands({ kettu: kettuCommands, agent: botCommands.commands }),
     [kettuCommands, botCommands.commands],
   )
   const commandsNote: SlashNote | null =
-    offline || bot.paused || agentSignIn
+    offline || bot.paused || agentNeedsOfficialSignIn
       ? null
-      : botCommands.loading && !botCommands.loaded
+      : (botCommands.loading || preparedOpening) && !botCommands.loaded
         ? 'loading'
         : null
   const stash = usePromptStash({ box, hostId, disabled })
@@ -2413,10 +2410,11 @@ export function BotEmptyComposer({
     const taken = box.take()
     const { text, content } = buildBotFirstPromptContent(taken)
     if (content.length === 0) return
+    const claimedPreparedId = claimBotPreparedForSend(hostId, composerTarget.botId)
     sendingRef.current = true
     setSending(true)
     setPendingPrompt({ key: chatKey, content, startedAt: Date.now() })
-    // 仅发送相对 Bot 默认配置发生变化的项（含用户手动切换的原生权限模式）。
+    // Only send overrides that differ from the Bot's defaults (including explicit native mode).
     const picked =
       start.agentId !== bot.agentId ||
       start.model !== bot.model ||
@@ -2431,10 +2429,15 @@ export function BotEmptyComposer({
         : undefined
     try {
       const res = isMain
-        ? await sendMain(bot.id, text, { content, ...(picked ? { start: picked } : {}) })
+        ? await sendMain(bot.id, text, {
+            content,
+            ...(picked ? { start: picked } : {}),
+            ...(claimedPreparedId ? { preparedId: claimedPreparedId } : {}),
+          })
         : await sendChat(bot.id, shownChat.id, text, {
             content,
             ...(picked ? { start: picked } : {}),
+            ...(claimedPreparedId ? { preparedId: claimedPreparedId } : {}),
           })
       const createdSessionId = resolveBotChatSessionId(
         { mainSessionId: res.bot.mainSessionId, chats: botChats(res.bot) },
@@ -2442,12 +2445,14 @@ export function BotEmptyComposer({
         res.sessionId,
       )
       if (createdSessionId) {
+        botChatSessionStarted(hostId, composerTarget.botId, createdSessionId, claimedPreparedId)
         migrateStashedPromptsScope(draft, createdSessionId)
       }
     } catch (error) {
       setPendingPrompt(null)
       box.restore(taken)(error)
       toast(errorMessage(error), undefined, { tone: 'warning' })
+      if (prepareTarget) prepareBotChatFor(prepareTarget)
     } finally {
       sendingRef.current = false
       setSending(false)
@@ -2745,7 +2750,7 @@ export function BotEmptyComposer({
                     <Glyph icon={Shield01Icon} size={13} />
                     <span>
                       {t('workbench.maxGrantLevel', {
-                        level: t(`grants.levels.${highestGrant}`),
+                        level: t(`grants.access.${botAccessOfLevel(highestGrant)}`),
                       })}
                     </span>
                   </span>

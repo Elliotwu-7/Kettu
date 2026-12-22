@@ -124,10 +124,12 @@ export const HOST_SETTING_KEYS = {
     'sessionTitleConstraints',
     'thinkingTranslationModel',
     'scratchRoot',
+    'scratchSessionSubdirs',
   ],
   agents: 'all',
   addedAgents: 'all',
   disabledAgents: 'all',
+  agentOrder: 'all',
   proxy: 'all',
   agentProxies: 'all',
   terminal: ['shellPath'],
@@ -217,8 +219,10 @@ export interface HostSettingsPart {
     sessionTitleConstraints?: SettingsFile['general']['sessionTitleConstraints']
     /** Dedicated model override for thinking translations; absent from older hosts, which follow lightModel. */
     thinkingTranslationModel?: SettingsFile['general']['thinkingTranslationModel']
-    /** 无项目（Scratch）会话默认根目录；旧版主机缺省时按默认目录处理。 */
+    /** Custom default root directory for no-project sessions; absent from older hosts (defaults to null). */
     scratchRoot?: SettingsFile['general']['scratchRoot']
+    /** Whether new no-project sessions create isolated `scratch-*` subfolders under a custom root; absent from older hosts (defaults to true). */
+    scratchSessionSubdirs?: SettingsFile['general']['scratchSessionSubdirs']
     /** Whether to auto-resume interrupted sessions after an update restart; absent from older hosts. */
     autoResumeAfterUpdate?: SettingsFile['general']['autoResumeAfterUpdate']
     /** 遇限额时自动切换至同 Harness 同模型就绪备用账号；旧版主机缺省时关闭。 */
@@ -231,6 +235,8 @@ export interface HostSettingsPart {
   agents: SettingsFile['agents']
   addedAgents: SettingsFile['addedAgents']
   disabledAgents: SettingsFile['disabledAgents']
+  /** User-defined display order of agents on this host; absent from older hosts (defaults to []). */
+  agentOrder?: SettingsFile['agentOrder']
   proxy: SettingsFile['proxy']
   /** Per-agent proxy overrides; absent from older hosts, which follow global. */
   agentProxies?: SettingsFile['agentProxies']
@@ -695,6 +701,8 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
           hostGeneral.scratchRoot !== undefined
             ? hostGeneral.scratchRoot
             : DEFAULT_SETTINGS.general.scratchRoot,
+        scratchSessionSubdirs:
+          hostGeneral.scratchSessionSubdirs ?? DEFAULT_SETTINGS.general.scratchSessionSubdirs,
       }
       continue
     }
@@ -896,6 +904,13 @@ export interface HostInfo extends AppInfo {
    * before it.
    */
   pinnedModels?: boolean
+  /**
+   * Session Import 2.0 host engine (`sessions.discoverImportable`, `sessions.previewImportable`,
+   * `sessions.importBatch`, `sessions.registerImportConfigDir`); absent from older hosts.
+   */
+  sessionImportV2?: boolean
+  /** External workbench migration engine (`migration.*`); absent from older hosts. */
+  migration?: boolean
   /** Listing a Windows host's drives, with `paths.drives`; absent from hosts before it. */
   drives?: boolean
   /** Creating a folder on the host with `paths.mkdir`; absent from hosts before it. */
@@ -1108,11 +1123,21 @@ export interface HostAdminContract {
   }
   'sharing.remove': { params: undefined; result: SharingStatus }
   'sharing.publish': {
-    params: { id: string; version: number; target: SharingTarget; access: ShareAccess }
+    params: {
+      id: string
+      version: number
+      target: SharingTarget
+      access: ShareAccess
+      code?: string | null
+    }
     result: SharingResult
   }
   'sharing.update': { params: { id: string; version: number }; result: SharingResult }
-  'sharing.setAccess': { params: { id: string; access: ShareAccess }; result: SharingResult }
+  'sharing.setAccess': {
+    params: { id: string; access: ShareAccess; code?: string | null }
+    result: SharingResult
+  }
+  'sharing.setCode': { params: { id: string; code: string }; result: SharingResult }
   'sharing.newCode': { params: { id: string }; result: SharingResult }
   'sharing.openLink': { params: { id: string }; result: SharingOpenResult }
   /** How many people look at the artifact's page on Kettu now; null when nobody can say. */
@@ -1163,7 +1188,7 @@ export interface HostAdminContract {
    * debug mode.
    */
   'diagnostics.restartNormally': { params: undefined; result: null }
-  'themes.get': { params: undefined; result: HostThemes }
+  'themes.get': { params: { force?: boolean } | undefined; result: HostThemes }
   /** Installs a theme file or zip package the device read, named `file`, or names what it replaces. */
   'themes.add': {
     params: { file: string; text?: string; zipBase64?: string }
@@ -1305,6 +1330,12 @@ export interface HostAdminContract {
 
 export type HostAdminMethod = keyof HostAdminContract
 export type HostAdminParams<M extends HostAdminMethod> = HostAdminContract[M]['params']
+export type HostAdminArgs<M extends HostAdminMethod> =
+  HostAdminParams<M> extends undefined
+    ? []
+    : undefined extends HostAdminParams<M>
+      ? [params?: HostAdminParams<M>]
+      : [params: HostAdminParams<M>]
 export type HostAdminResult<M extends HostAdminMethod> = HostAdminContract[M]['result']
 
 const METHODS: Record<HostAdminMethod, true> = {
@@ -1350,6 +1381,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'sharing.unpublish': true,
   'sharing.setAuto': true,
   'sharing.setAccess': true,
+  'sharing.setCode': true,
   'sharing.newCode': true,
   'sharing.openLink': true,
   'sharing.visitors': true,

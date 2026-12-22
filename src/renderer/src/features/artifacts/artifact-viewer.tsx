@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import {
   ArrowLeft01Icon,
   ArrowRight01Icon,
@@ -19,11 +27,19 @@ import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
 import { DOCUMENT_ENTRY } from '@shared/artifact-document-anchors'
 import type { DocWriting } from '@shared/artifact-runtime/document-sheet'
-import { ARTIFACT_ENTRY, isHtmlPath } from '@shared/artifact-files'
+import { ARTIFACT_ENTRY, isWebPageFile } from '@shared/artifact-files'
 import { headingSlug } from '@shared/artifact-links'
 import { MIN_TOC_HEADINGS } from '@shared/markdown-toc'
 import { shouldShowViewerBackButton } from '@shared/artifact-switcher'
+import {
+  exitCompareMode,
+  resolveArtifactCompareView,
+  returnToLatestVersion,
+  shouldClearStaleCompare,
+  toggleCompareMode,
+} from '@shared/artifact-compare'
 import type { ArtifactPosition } from '@shared/artifact-positions'
+import type { ArtifactScrollTarget } from '@shared/artifact-scroll'
 import { NO_SESSION } from '@shared/artifacts'
 import { CANVAS_SPLIT_NOTE } from '@shared/artifact-canvas'
 import { emitAppEvent } from '@renderer/app/events'
@@ -56,6 +72,7 @@ import { basename, longAgo } from '@renderer/lib/format'
 import { isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import {
+  hasSavedArtifactScroll,
   savedCamera,
   setViewerState,
   useViewerState,
@@ -77,6 +94,7 @@ import { useRoutinesStore } from '@renderer/stores/routines'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { resetTocWidth, setTocWidth, useTocWidth } from '@renderer/stores/toc-width'
+import { getUnsavedGuardSnapshot } from '@renderer/stores/unsaved-guard'
 import { currentComposerTarget } from '@renderer/features/files/mention-lines'
 import {
   artifactPageShown,
@@ -97,7 +115,12 @@ import { anchorOf, anchorsOfGroup } from './anchors'
 import { useArtifactHostConnected, useArtifactHostName, useArtifactShares } from './artifact-host'
 import { useArtifactWalk } from '@renderer/stores/artifact-walk'
 import { useChangeWalk } from './use-change-walk'
-import { landingPlace, type PlaceAsk } from './change-walk'
+import {
+  landingPlace,
+  normalizeWebPageFile,
+  resolveWebPageFile,
+  type PlaceAsk,
+} from './change-walk'
 import { keepPosition } from './positions'
 import { ChangePill } from './change-pill'
 import { atMaxZoom, atMinZoom } from './camera'
@@ -117,7 +140,7 @@ import { AgentFollowLayer } from './agent-follow'
 import type { AgentFollow, AgentSight } from './agent-follow-model'
 import { isEditable, modeKey } from './keys'
 import { artifactKind, daysLeft } from './model'
-import { mayLeave } from './unsaved'
+import { guardArtifactLeave, useArtifactTitle } from './unsaved'
 import { HeldCard } from './edit-panel'
 import { handOffPageErrors, handOffRepair } from './page-error-handoff'
 import { Waiting } from './page-frame'
@@ -198,7 +221,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
 
   const opened = useRef(place.where === 'main' && place.history === true)
   useEffect(() => {
-    if (opened.current) setViewerState(id, { right: 'history' })
+    if (opened.current) setViewerState(id, { right: 'history', ...exitCompareMode() })
     opened.current = false
   }, [id])
 
@@ -222,6 +245,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
   const hostName = useArtifactHostName(id)
   const earlier = picked !== null && head !== null && picked < head ? picked : null
   const title = summary?.title ?? shown?.title ?? ''
+  useArtifactTitle(id, title)
   const kind = summary ? artifactKind(summary) : null
   // A web page: one page of its own, neither a canvas nor a typed document or deck.
   const webPage = !!shown && !shown.canvas && !summary?.type
@@ -261,18 +285,30 @@ export default function ArtifactViewer(place: ViewerPlace) {
         (isDeck &&
           pageChanges.kind === 'slides' &&
           pageChanges.slides.some((s) => s.number === deckSlide))
-        ? compareRange
+        ? { before: compareRange.before, after: compareRange.after }
         : null
       : null
-  const comparing = pageCompare !== null && earlier === pageCompare.before
-  // The slide "before" was asked on: turning to another goes back to the latest, as leaving a
-  // compared frame does.
-  const comparedSlide = useRef<number | null>(null)
+  const compareView = resolveArtifactCompareView({
+    compare: state.compare,
+    pageCompare,
+    earlier,
+    head,
+    hasShown: !!shown,
+    isDeck,
+    deckSlide,
+  })
+  const comparing = compareView.comparing
+  // Turning to another slide leaves slide comparison and returns to latest; stale compare state
+  // (for example after a newer version arrives) clears without discarding the viewed version.
   useEffect(() => {
-    if (comparedSlide.current === null || comparedSlide.current === deckSlide) return
-    comparedSlide.current = null
-    setViewerState(id, { version: null })
-  }, [id, deckSlide])
+    if (compareView.resettingComparedSlide) {
+      setViewerState(id, returnToLatestVersion())
+      return
+    }
+    if (shouldClearStaleCompare(state.compare, head, picked)) {
+      setViewerState(id, exitCompareMode())
+    }
+  }, [id, compareView.resettingComparedSlide, state.compare, head, picked])
   // Publishing takes the account the host keeps, which the daemon has none of.
   const shares = useArtifactShares(id)
   // Only a desktop host renders a page apart from the window.
@@ -297,19 +333,59 @@ export default function ArtifactViewer(place: ViewerPlace) {
   const { threads, error: commentsError } = useComments(id)
   // A version just written counts as the latest while it loads, so editing goes on across it.
   const latest = !!shown && earlier === null && !states.inTrash && !states.gone
+  const viewerPanel = panel?.panel ?? MAIN_ARTIFACT_PANEL
   const pageAsked = useViewStore((s) => {
-    const asked = s.sideArtifactPage[panel?.panel ?? MAIN_ARTIFACT_PANEL]
+    const asked = s.sideArtifactPage[viewerPanel]
     return asked?.artifactId === id ? asked : null
   })
+  const activeScrollTarget = useMemo<ArtifactScrollTarget | null>(() => {
+    if (!shown) return null
+    if (isDocument) {
+      return { panel: viewerPanel, artifactId: id, version: shown.version, page: DOCUMENT_ENTRY }
+    }
+    if (webPage) {
+      return {
+        panel: viewerPanel,
+        artifactId: id,
+        version: shown.version,
+        page: resolveWebPageFile(state.file, shown.paths),
+      }
+    }
+    if (shown.doc && state.opened) {
+      return {
+        panel: viewerPanel,
+        artifactId: id,
+        version: shown.version,
+        page: `frame:${state.opened}`,
+      }
+    }
+    if (!shown.canvas && summary?.type && !isDeck && !isBook) {
+      return { panel: viewerPanel, artifactId: id, version: shown.version, page: ARTIFACT_ENTRY }
+    }
+    return null
+  }, [
+    shown,
+    isDocument,
+    webPage,
+    state.file,
+    state.opened,
+    summary?.type,
+    isDeck,
+    isBook,
+    viewerPanel,
+    id,
+  ])
+  const hasSavedScroll = activeScrollTarget !== null && hasSavedArtifactScroll(activeScrollTarget)
   // What changed, walked by the one pill every kind shares, and where the viewer lands.
   const changeWalk = useChangeWalk({
     id,
-    panel: panel?.panel ?? MAIN_ARTIFACT_PANEL,
+    panel: viewerPanel,
     summary: summary ?? null,
     versions,
     ready: !!shown && (latest || comparing) && !states.error,
     positioned: pageAsked !== null,
     latest: !states.inTrash && (earlier === null || comparing),
+    hasSavedScroll,
   })
   const walk = changeWalk.walk
   const doneAsk = changeWalk.done
@@ -336,8 +412,8 @@ export default function ArtifactViewer(place: ViewerPlace) {
     if (docShownNow && (walkAsk.page !== undefined || walkAsk.start)) {
       setViewerState(id, { page: walkAsk.page ?? null, opened: null, selection: [] })
     } else if (webPage && (walkAsk.file !== undefined || walkAsk.start)) {
-      const file = walkAsk.file === ARTIFACT_ENTRY ? undefined : walkAsk.file
-      setViewerState(id, { file: file ?? null })
+      const file = walkAsk.start ? null : normalizeWebPageFile(walkAsk.file)
+      setViewerState(id, { file })
     } else return
     doneAsk(walkAsk.seq)
   }, [walkAsk, docShownNow, webPage, id, doneAsk])
@@ -420,6 +496,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
     (place: ArtifactPosition['place'] | null) => setDocHere({ id, place }),
     [id],
   )
+  const webFile = webPage && shown ? resolveWebPageFile(state.file, shown.paths) : null
   const here = useMemo((): ArtifactPosition['place'] | null => {
     if (!latest || !landed) return null
     if (canvasPage !== null) {
@@ -432,7 +509,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
         slug: (slideTitle && headingSlug(slideTitle)) || null,
       }
     }
-    if (webPage) return { kind: 'file', path: state.file ?? ARTIFACT_ENTRY }
+    if (webFile !== null) return { kind: 'file', path: webFile }
     if (isDocument && docHereKey) return JSON.parse(docHereKey) as ArtifactPosition['place']
     return null
   }, [
@@ -446,8 +523,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
     deckRead,
     deckSlide,
     slideTitle,
-    webPage,
-    state.file,
+    webFile,
   ])
   // The camera moves without a render: what it is when the place changes, zooms or the viewer
   // closes is kept.
@@ -805,17 +881,36 @@ export default function ArtifactViewer(place: ViewerPlace) {
     },
     [id, tools],
   )
-  // Read when called, from a key or the Outline opening in its place.
+  // Read when called, from a key, a card close button, or the Outline opening in its place.
   const rightNow = useRef(right)
-  useEffect(() => {
+  useLayoutEffect(() => {
     rightNow.current = right
   })
-  const closeRight = useCallback(() => {
-    if (mayLeave(id)) rightNow.current?.onClose()
-  }, [id])
+  const closeRight = useCallback(
+    (after?: () => void) => {
+      const key = rightNow.current?.key ?? null
+      if (key === null) {
+        after?.()
+        return
+      }
+      const finish = () => {
+        if (rightNow.current?.key === key) rightNow.current.onClose()
+        after?.()
+      }
+      if (key === 'tweaks' || key.startsWith('props:')) {
+        guardArtifactLeave(id, finish)
+      } else {
+        finish()
+      }
+    },
+    [id],
+  )
+  const shellRight: RightContent | null = right ? { ...right, onClose: () => closeRight() } : null
   const toggleHistory = () =>
     setViewerState(id, (s) =>
-      s.right === 'history' ? { right: null, version: null } : { right: 'history' },
+      s.right === 'history'
+        ? { right: null, ...returnToLatestVersion() }
+        : { right: 'history', ...exitCompareMode() },
     )
 
   const maximized = panel?.maximized ?? false
@@ -826,6 +921,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.defaultPrevented || isEditable(event.target)) return
+      if (getUnsavedGuardSnapshot().pending !== null) return
       const root = frame.current
       const active = document.activeElement
       const mine =
@@ -906,7 +1002,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
         walk={{
           ...walk,
           dismiss: () => {
-            if (comparing) setViewerState(id, { version: null })
+            if (comparing) setViewerState(id, returnToLatestVersion())
             walk.dismiss()
           },
         }}
@@ -916,7 +1012,11 @@ export default function ArtifactViewer(place: ViewerPlace) {
             : undefined
         }
         onStep={(direction) => changeWalk.step(direction, state.opened !== null)}
-        onSeeThen={earlier === walk.range.to ? null : (version) => setViewerState(id, { version })}
+        onSeeThen={
+          earlier === walk.range.to
+            ? null
+            : (version) => setViewerState(id, { version, ...exitCompareMode() })
+        }
       />
     ) : null
   const remoteHost = artifactHost(id)
@@ -966,7 +1066,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
         ]}
       />
     )
-  } else if (shown && earlier !== null && head !== null && !comparing) {
+  } else if (compareView.showEarlierBanner && shown && earlier !== null && head !== null) {
     const record = versions?.find((v) => v.version === earlier)
     pill = (
       <Pill
@@ -985,7 +1085,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
                   version: earlier,
                   baseVersion: head,
                 })
-                setViewerState(id, { version: null })
+                setViewerState(id, returnToLatestVersion())
                 toast(
                   t('history.restored', { version: earlier, made }),
                   {
@@ -999,7 +1099,10 @@ export default function ArtifactViewer(place: ViewerPlace) {
                 )
               }),
           },
-          { label: t('viewer.backToLatest'), run: () => setViewerState(id, { version: null }) },
+          {
+            label: t('viewer.backToLatest'),
+            run: () => setViewerState(id, returnToLatestVersion()),
+          },
         ]}
       />
     )
@@ -1109,7 +1212,10 @@ export default function ArtifactViewer(place: ViewerPlace) {
     [writerAgentId, writerHost],
   )
   const writerSession = writer?.sessionId ?? null
-  const onPageFile = useCallback((file: string | null) => setViewerState(id, { file }), [id])
+  const onPageFile = useCallback(
+    (file: string | null) => setViewerState(id, { file: normalizeWebPageFile(file) }),
+    [id],
+  )
   const agentFollow = useMemo((): AgentFollow | null => {
     if (!writer || !writing || !latest || !writerMark) return null
     return {
@@ -1272,6 +1378,18 @@ export default function ArtifactViewer(place: ViewerPlace) {
     }
   }, [hasDoc, writer, latest, waitingFor, target, summary, targetName, askWhole, repair])
 
+  // Explicit open requests, change landings, or thread focus take precedence over restoring an
+  // older saved scroll offset on mount.
+  const skipInitialScrollRestore = Boolean(
+    walkAsk !== null ||
+    docFocus !== null ||
+    pageAsked !== null ||
+    (changeWalk.request !== null &&
+      (changeWalk.request.place !== null ||
+        changeWalk.request.source === 'created' ||
+        changeWalk.request.source === 'updated')),
+  )
+
   let body: React.ReactNode
   let layout: 'float' | 'beside' = 'beside'
   let ground: 'dots' | 'plain' = 'plain'
@@ -1325,7 +1443,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => setViewerState(id, { right: 'history' })}
+              onClick={() => setViewerState(id, { right: 'history', ...exitCompareMode() })}
             >
               {t('menu.versionHistory')}
             </Button>
@@ -1346,7 +1464,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
             size="sm"
             onClick={() => {
               artifact.retry()
-              setViewerState(id, { version: previous })
+              setViewerState(id, { version: previous, ...exitCompareMode() })
             }}
           >
             {t('viewer.openVersion', { version: previous })}
@@ -1375,6 +1493,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
         {docShown ? (
           <CanvasEditor
             artifactId={id}
+            panel={viewerPanel}
             url={url}
             version={shown.version}
             loadFrom={shown.loadFrom}
@@ -1457,15 +1576,13 @@ export default function ArtifactViewer(place: ViewerPlace) {
             }
             follow={agentFollow}
             compare={
-              pageCompare && (earlier === null || comparing)
+              pageCompare && compareView.showCompareSwitch
                 ? {
                     from: pageCompare.before,
                     to: pageCompare.after,
                     showingBefore: comparing,
-                    onChange: (before) => {
-                      comparedSlide.current = before ? deckSlide : null
-                      setViewerState(id, { version: before ? pageCompare.before : null })
-                    },
+                    onChange: (before) =>
+                      setViewerState(id, toggleCompareMode(before, pageCompare, deckSlide)),
                   }
                 : null
             }
@@ -1502,6 +1619,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
         ) : isDocument ? (
           <DocumentSheet
             id={id}
+            panel={viewerPanel}
             url={url}
             shown={shown}
             title={title}
@@ -1538,6 +1656,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
               if (besidePanel) keepDoc(besidePanel, `artifact:${id}`)
             }}
             onHere={onDocHere}
+            skipInitialRestore={skipInitialScrollRestore}
           />
         ) : typed ? (
           <div className="avs-paper avs-paper--typed">
@@ -1550,11 +1669,19 @@ export default function ArtifactViewer(place: ViewerPlace) {
               controls={controls}
               top={0}
               editor={latest ? (editor ?? undefined) : undefined}
+              scrollTarget={{
+                panel: viewerPanel,
+                artifactId: id,
+                version: shown.version,
+                page: ARTIFACT_ENTRY,
+              }}
+              skipInitialRestore={skipInitialScrollRestore}
             />
           </div>
         ) : (
           <PageSheet
             id={id}
+            panel={viewerPanel}
             url={url}
             shown={shown}
             title={title}
@@ -1574,22 +1701,23 @@ export default function ArtifactViewer(place: ViewerPlace) {
                       .catch((error: unknown) => console.error(`Could not open ${id}`, error))
             }
             compare={
-              pageCompare && (earlier === null || comparing)
+              pageCompare && compareView.showCompareSwitch
                 ? {
                     from: pageCompare.before,
                     to: pageCompare.after,
                     showingBefore: comparing,
                     onChange: (before) =>
-                      setViewerState(id, { version: before ? pageCompare.before : null }),
+                      setViewerState(id, toggleCompareMode(before, pageCompare)),
                   }
                 : null
             }
             agent={sheetAgent}
             writer={writer && latest && writerMark ? { name: writer.name, mark: writerMark } : null}
-            file={state.file}
+            file={normalizeWebPageFile(state.file)}
             onFile={onPageFile}
             onScale={panel ? setWebScale : undefined}
             follow={agentFollow}
+            skipInitialRestore={skipInitialScrollRestore}
           />
         )}
         {legacyCanvas && pageName && <LegacyCanvasDock controls={controls} />}
@@ -1728,7 +1856,10 @@ export default function ArtifactViewer(place: ViewerPlace) {
               open: rightKey !== null ? false : state.left,
               onOpenChange: (open: boolean) => {
                 // The Outline comes back in place of a right card at every width.
-                if (open && rightKey !== null) closeRight()
+                if (open && rightKey !== null) {
+                  closeRight(() => setViewerState(id, { left: true }))
+                  return
+                }
                 setViewerState(id, { left: open })
               },
             }
@@ -1804,13 +1935,12 @@ export default function ArtifactViewer(place: ViewerPlace) {
   const htmlFiles =
     showing && kind === 'web' && shown
       ? [...shown.paths]
-          .filter(isHtmlPath)
+          .filter(isWebPageFile)
           .sort((a, b) =>
             a === ARTIFACT_ENTRY ? -1 : b === ARTIFACT_ENTRY ? 1 : a.localeCompare(b),
           )
       : []
-  const currentFile =
-    state.file !== null && shown?.paths.has(state.file) ? state.file : ARTIFACT_ENTRY
+  const currentFile = shown ? resolveWebPageFile(state.file, shown.paths) : ARTIFACT_ENTRY
   const files: BarFiles | null =
     htmlFiles.length > 1
       ? {
@@ -1823,7 +1953,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
                 ? t('viewer.writing.row')
                 : undefined,
             checked: file === currentFile,
-            onSelect: () => setViewerState(id, { file: file === ARTIFACT_ENTRY ? null : file }),
+            onSelect: () => setViewerState(id, { file: normalizeWebPageFile(file) }),
           })),
         }
       : null
@@ -1888,7 +2018,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
     if (botId === null) return true
     if (botId in s.byId) return true
     const home = hostOfBotKey(botId)
-    return home === null ? !s.loaded : !(home in s.syncedAt)
+    return home === null ? !s.loaded : !(home in s.loadedHosts)
   })
   const backRoutineOk = useRoutinesStore(
     (s) =>
@@ -2070,7 +2200,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
       layout={layout}
       ground={ground}
       left={leftCard}
-      right={right}
+      right={shellRight}
       expanded={maximized}
       corner={<ViewerCorner {...barProps} />}
       start={panel ? null : (chip ?? (page ? <PageCrumb page={page} /> : null))}
@@ -2137,7 +2267,9 @@ export default function ArtifactViewer(place: ViewerPlace) {
           {shell}
         </PaneBody>
       ) : (
-        <div className="avs-main">{shell}</div>
+        <div data-kettu-region="artifact" className="avs-main">
+          {shell}
+        </div>
       )}
       {presenting !== null && url && isDeck && deck && (
         <DeckPresent

@@ -1255,11 +1255,13 @@ export function BoardContent({
     ) : null
 
   if (layout === 'floating') {
-    if ((!summary && empty) || summary?.origin === 'bot_main') return null
+    const hasProjectCard = Boolean(summary || workFolder)
+    if ((!hasProjectCard && empty) || summary?.origin === 'bot_main') return null
     return (
       <>
         <aside
           ref={railRef}
+          data-kettu-pane="board"
           className="kb-floating-rail"
           aria-label={t('title')}
           data-overflow-scroll={floatScrollState.overflow ? 'true' : undefined}
@@ -1268,7 +1270,9 @@ export function BoardContent({
           <FloatingBoardWidthGrip />
           <div ref={floatScrollRef} className="kb-floating-scroll" onScroll={syncFloatScrollState}>
             <div ref={floatStackRef} className="kb-float-stack">
-              {summary && <ProjectCard sessionId={sessionId} summary={summary} />}
+              {hasProjectCard && (
+                <ProjectCard sessionId={sessionId} summary={summary} projectPath={workFolder} />
+              )}
               {!empty && (
                 <SortableList className="kb-float-sections" onMove={handleMove}>
                   {visibleSections.map((id, index) => renderSection(id, index))}
@@ -1323,12 +1327,21 @@ export default function BoardPane({
 /** Independent multi-card rail mounted beside or over the thread when `boardPlacement === 'floating'`. */
 export function FloatingBoardRail({
   sessionId,
+  projectPath = null,
   overlay = false,
 }: {
   sessionId: string
+  projectPath?: string | null
   overlay?: boolean
 }) {
-  return <BoardContent sessionId={sessionId} layout="floating" overlay={overlay} />
+  return (
+    <BoardContent
+      sessionId={sessionId}
+      projectPath={projectPath}
+      layout="floating"
+      overlay={overlay}
+    />
+  )
 }
 
 function queryBoardStageTargets(): BoardStageTarget[] {

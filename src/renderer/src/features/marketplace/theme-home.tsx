@@ -82,7 +82,7 @@ import {
 import { Textarea } from '@renderer/components/ui/textarea'
 import { toast } from '@renderer/components/ui/toast'
 import { isCodeTheme } from '@renderer/features/session/markdown/code-themes'
-import { CONFIRM, SettingSelect, SettingSwitch } from '@renderer/features/settings/controls'
+import { SettingSelect, SettingSwitch } from '@renderer/features/settings/controls'
 import {
   BUILTIN_COLORS,
   themeColors,
@@ -100,7 +100,13 @@ import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { isPackageCodeThemeAsset } from '@renderer/lib/theme-code-registry'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useSettingsStore } from '@renderer/stores/settings'
-import { receiveThemes, useThemesStore } from '@renderer/stores/themes'
+import {
+  loadLocalThemes,
+  localThemesPushVersion,
+  receiveThemes,
+  syncLocalThemesAfterMutation,
+  useThemesStore,
+} from '@renderer/stores/themes'
 import { openMarketplace, type MarketplaceTab } from '@renderer/stores/view'
 import { formatPublisherLabel } from './discover-model'
 import { backLabelForTab } from './item-page-model'
@@ -112,6 +118,7 @@ import { openPluginPage } from './plugin-landing'
 import { openPublishSource, type PublishSource } from './publish-flow'
 import { askAgent } from './published-model'
 import { SaveThemeDialog } from './save-theme-dialog'
+import { uninstallMarketplaceTheme } from './theme-hooks'
 import { ThemeTweakPreview } from './theme-tweak-preview'
 
 function cloneTweak(tweak: ThemeTweak): ThemeTweak {
@@ -157,20 +164,25 @@ export function ThemeHome({
 }) {
   const { t } = useTranslation('marketplace')
   const themesState = useThemesStore((s) => s.state)
+  const themesLoaded = useThemesStore((s) => s.loaded)
   const revision = useThemesStore((s) => s.revision)
   const appDark = useDark()
-  const [loadedOnce, setLoadedOnce] = useState(() => themesState.installed.length > 0)
+  const [checkedMissingId, setCheckedMissingId] = useState<string | null>(null)
 
   useEffect(() => {
+    const current = useThemesStore.getState()
+    const present =
+      id === BUILTIN_THEME_ID || current.state.installed.some((item) => item.id === id)
+    if (current.loaded && present) {
+      void loadLocalThemes().catch(() => {})
+      return
+    }
     let active = true
-    void window.kettu.themes
-      .get()
-      .then((next) => {
-        receiveThemes(next)
-        if (active) setLoadedOnce(true)
-      })
-      .catch(() => {
-        if (active) setLoadedOnce(true)
+    const request = loadLocalThemes({ bypassFreshness: current.loaded })
+    void request
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) setCheckedMissingId(id)
       })
     return () => {
       active = false
@@ -182,6 +194,8 @@ export function ThemeHome({
     () => (isBuiltIn ? null : (themesState.installed.find((item) => item.id === id) ?? null)),
     [id, isBuiltIn, themesState.installed],
   )
+  const loadedOnce =
+    (themesLoaded && (isBuiltIn || baseInstalled !== null)) || checkedMissingId === id
   const backLabel = backLabelForTab(tab, t)
   const themeName = isBuiltIn ? 'Kettu' : (baseInstalled?.theme.name ?? null)
 
@@ -792,11 +806,12 @@ function ThemeHomeInner({
     const listingId = baseInstalled?.marketplace?.listingId
     if (!listingId || updating) return
     setUpdating(true)
+    const pushVersion = localThemesPushVersion()
     void window.kettu.themes
       .installMarketplace(listingId, { update: true })
       .then(async (result) => {
         if (result.status === 'installed') {
-          receiveThemes(await window.kettu.themes.get())
+          await syncLocalThemesAfterMutation(pushVersion)
           void scope.useMarketplaceStore.getState().loadCommunityInstalled(true)
           toast(t('marketplace:themes.toast.updated', { name: themeName }), undefined, {
             tone: 'success',
@@ -960,12 +975,27 @@ function ThemeHomeInner({
       icon: isWeb ? Copy01Icon : FolderOpenIcon,
       onSelect: revealInFiles,
     })
+    const marketplaceListingId = baseInstalled?.marketplace?.listingId
     overflowItems.push({
-      label: t('settings:appearance.theme.remove'),
+      label: marketplaceListingId
+        ? t('settings:appearance.theme.removeImmediate')
+        : t('settings:appearance.theme.remove'),
       icon: Delete02Icon,
       danger: true,
       divider: true,
-      onSelect: () => setRemoveOpen(true),
+      onSelect: () => {
+        if (marketplaceListingId) {
+          void uninstallMarketplaceTheme({
+            id,
+            name: themeName,
+            listingId: marketplaceListingId,
+            formatReason: reason,
+            onRemoved: back,
+          })
+          return
+        }
+        setRemoveOpen(true)
+      },
     })
   }
 
@@ -1799,8 +1829,8 @@ function ThemeHomeInner({
       />
 
       {!isBuiltIn && !baseInstalled?.plugin && (
-        <AlertDialog surface="confirm" open={removeOpen} onOpenChange={setRemoveOpen}>
-          <AlertDialogContent className={CONFIRM}>
+        <AlertDialog protected surface="confirm" open={removeOpen} onOpenChange={setRemoveOpen}>
+          <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>
                 {t('settings:appearance.theme.removeTitle', { name: themeName })}
@@ -1815,10 +1845,11 @@ function ThemeHomeInner({
                 variant="destructive"
                 onClick={() => {
                   setRemoveOpen(false)
+                  const pushVersion = localThemesPushVersion()
                   void window.kettu.themes
                     .remove(id)
                     .then(async () => {
-                      receiveThemes(await window.kettu.themes.get())
+                      await syncLocalThemesAfterMutation(pushVersion)
                       toast(t('settings:appearance.theme.removed', { name: themeName }))
                       back()
                     })

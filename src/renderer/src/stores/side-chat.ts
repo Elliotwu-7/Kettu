@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { create } from 'zustand'
-import { SIDE_IMAGE_LIMIT } from '@shared/attachments'
-import type { AgentId, SideChatImage, SideChatView } from '@shared/thread'
+import { SIDE_IMAGE_LIMIT, SIDE_QUOTE_CHARS } from '@shared/attachments'
+import type { AgentId, SideChatImage, SideChatQueuedItem, SideChatView } from '@shared/thread'
 import type { SideChatAskResult, SideChatImageInput } from '@shared/agent-host'
 import { prepareImage } from '@renderer/features/session/composer/image-work'
 import { errorMessage, host } from '@renderer/lib/host'
@@ -33,6 +33,21 @@ export interface SideDraft {
   images: SideDraftImage[]
 }
 
+/** Monotonic per-field edit versions for a session's side-chat draft. */
+export interface SideDraftVersion {
+  text: number
+  quote: number
+}
+
+/** Snapshot captured on submit so resolution only clears the draft content that was actually sent. */
+export interface SubmittedSideDraft {
+  text: string
+  textVersion: number
+  quote: string | null
+  quoteVersion: number
+  imageKeys: readonly string[]
+}
+
 /** Per-session overrides for side-chat questions; null fields follow the current session. */
 export interface SideConfigOverride {
   agentId: AgentId | null
@@ -58,6 +73,8 @@ export const FOLLOW_SESSION_OVERRIDE: SideConfigOverride = {
 interface SideChatStore {
   /** By session id. */
   drafts: Record<string, SideDraft>
+  /** By session id: monotonic per-field draft edit versions for in-flight send guards. */
+  draftVersions: Record<string, SideDraftVersion>
   /** By session id: side-chat agent/model/effort/fast overrides (all null = follow current session). */
   overrides: Record<string, SideConfigOverride>
   /** Bumped to move the focus into a session's side chat input once it shows. */
@@ -69,6 +86,7 @@ interface SideChatStore {
 
 export const useSideChatStore = create<SideChatStore>(() => ({
   drafts: {},
+  draftVersions: {},
   overrides: {},
   focus: {},
   seen: {},
@@ -78,10 +96,16 @@ export const useSideChatStore = create<SideChatStore>(() => ({
 }))
 
 const EMPTY: SideDraft = { text: '', quote: null, images: [] }
+const INITIAL_DRAFT_VERSION: SideDraftVersion = { text: 0, quote: 0 }
 const IMAGE_NAME_RE = /\.(png|jpe?g|gif|webp|bmp|avif|heic|heif|tiff?)$/i
 const GENERIC_PASTE_NAME_RE = /^image\.[a-z0-9]+$/i
 
+/** By session id: draft image slots held for queued questions being taken back for editing. */
+const reservedSideImages = new Map<string, number>()
+const sideEditsInFlight = new Set<string>()
+
 let nextSideImageKey = 1
+let nextSideDraftVersion = 1
 
 function revokeObjectUrlIfBlob(url: string | null | undefined): void {
   if (
@@ -99,6 +123,12 @@ function hasSideDraftImage(sessionId: string, key: string): boolean {
   return draft !== undefined && draft.images.some((img) => img.key === key)
 }
 
+/** How many more images a session's side-chat draft takes, apart from the slots held for edits. */
+function sideImageRoom(sessionId: string): number {
+  const held = reservedSideImages.get(sessionId) ?? 0
+  return Math.max(0, SIDE_IMAGE_LIMIT - sideDraft(sessionId).images.length - held)
+}
+
 export function sideDraft(sessionId: string): SideDraft {
   return useSideChatStore.getState().drafts[sessionId] ?? EMPTY
 }
@@ -107,21 +137,137 @@ export function setSideDraft(sessionId: string, changes: Partial<SideDraft>): vo
   const toRevoke = new Set<string>()
   useSideChatStore.setState((s) => {
     const prev = s.drafts[sessionId]
-    const next: SideDraft = { ...(prev ?? EMPTY), ...changes }
-    if (prev && changes.images !== undefined) {
+    const prevDraft = prev ?? EMPTY
+    const next: SideDraft = { ...prevDraft, ...changes }
+    const textChanged = changes.text !== undefined && changes.text !== prevDraft.text
+    const quoteChanged = changes.quote !== undefined && changes.quote !== prevDraft.quote
+    const imagesProvided = changes.images !== undefined
+    if (!textChanged && !quoteChanged && !imagesProvided) return s
+    if (prev && imagesProvided) {
       const kept = new Set(next.images.map((img) => img.thumb).filter(Boolean))
       for (const img of prev.images) {
         if (img.thumb && !kept.has(img.thumb)) toRevoke.add(img.thumb)
       }
     }
+    const prevVersion = s.draftVersions[sessionId] ?? INITIAL_DRAFT_VERSION
+    const nextVersion =
+      textChanged || quoteChanged
+        ? {
+            text: textChanged ? nextSideDraftVersion++ : prevVersion.text,
+            quote: quoteChanged ? nextSideDraftVersion++ : prevVersion.quote,
+          }
+        : null
+    const versionPatch = nextVersion
+      ? { draftVersions: { ...s.draftVersions, [sessionId]: nextVersion } }
+      : {}
     const isEmpty = next.text === '' && next.quote === null && next.images.length === 0
     if (isEmpty) {
-      if (!prev) return s
+      if (!prev) return nextVersion ? versionPatch : s
       const drafts = { ...s.drafts }
       delete drafts[sessionId]
-      return { drafts }
+      return { drafts, ...versionPatch }
     }
-    return { drafts: { ...s.drafts, [sessionId]: next } }
+    return { drafts: { ...s.drafts, [sessionId]: next }, ...versionPatch }
+  })
+  for (const url of toRevoke) revokeObjectUrlIfBlob(url)
+}
+
+/** Captures a session's current draft, wire image inputs, and version snapshot before sending. */
+export function captureSideDraft(sessionId: string): {
+  draft: SideDraft
+  images: SideChatImageInput[]
+  submitted: SubmittedSideDraft
+} {
+  const state = useSideChatStore.getState()
+  const draft = state.drafts[sessionId] ?? EMPTY
+  const version = state.draftVersions[sessionId] ?? INITIAL_DRAFT_VERSION
+  const images: SideChatImageInput[] = []
+  const imageKeys: string[] = []
+  for (const img of draft.images) {
+    if (img.status !== 'ready' || !img.mimeType) continue
+    if (img.data !== null) {
+      images.push({
+        mimeType: img.mimeType,
+        data: img.data,
+        name: img.name,
+        thumb: img.thumb,
+      })
+      imageKeys.push(img.key)
+    } else if (img.blob !== null) {
+      images.push({
+        blob: img.blob,
+        mimeType: img.mimeType,
+        name: img.name,
+        thumb: img.thumb,
+      })
+      imageKeys.push(img.key)
+    }
+  }
+  return {
+    draft,
+    images,
+    submitted: {
+      text: draft.text,
+      textVersion: version.text,
+      quote: draft.quote,
+      quoteVersion: version.quote,
+      imageKeys,
+    },
+  }
+}
+
+/**
+ * Clears only the parts of a session's side-chat draft that still match `submitted`, preserving
+ * any newer text, quote, or images edited while the request was in flight.
+ */
+export function clearSubmittedSideDraft(sessionId: string, submitted: SubmittedSideDraft): void {
+  const toRevoke = new Set<string>()
+  const submittedImageKeys = submitted.imageKeys.length > 0 ? new Set(submitted.imageKeys) : null
+  useSideChatStore.setState((s) => {
+    const prev = s.drafts[sessionId]
+    if (!prev) return s
+    const currentVersion = s.draftVersions[sessionId] ?? INITIAL_DRAFT_VERSION
+    const clearText = currentVersion.text === submitted.textVersion && prev.text === submitted.text
+    const clearQuote =
+      currentVersion.quote === submitted.quoteVersion && prev.quote === submitted.quote
+    const nextText = clearText ? '' : prev.text
+    const nextQuote = clearQuote ? null : prev.quote
+    const nextImages = submittedImageKeys
+      ? prev.images.filter((img) => !submittedImageKeys.has(img.key))
+      : prev.images
+    const textCleared = nextText !== prev.text
+    const quoteCleared = nextQuote !== prev.quote
+    const imagesCleared = nextImages.length !== prev.images.length
+    if (!textCleared && !quoteCleared && !imagesCleared) return s
+    if (imagesCleared) {
+      const kept = new Set(nextImages.map((img) => img.thumb).filter(Boolean))
+      for (const img of prev.images) {
+        if (img.thumb && !kept.has(img.thumb)) toRevoke.add(img.thumb)
+      }
+    }
+    const nextVersion =
+      textCleared || quoteCleared
+        ? {
+            text: textCleared ? nextSideDraftVersion++ : currentVersion.text,
+            quote: quoteCleared ? nextSideDraftVersion++ : currentVersion.quote,
+          }
+        : null
+    const versionPatch = nextVersion
+      ? { draftVersions: { ...s.draftVersions, [sessionId]: nextVersion } }
+      : {}
+    const isEmpty = nextText === '' && nextQuote === null && nextImages.length === 0
+    if (isEmpty) {
+      const drafts = { ...s.drafts }
+      delete drafts[sessionId]
+      return { drafts, ...versionPatch }
+    }
+    return {
+      drafts: {
+        ...s.drafts,
+        [sessionId]: { text: nextText, quote: nextQuote, images: nextImages },
+      },
+      ...versionPatch,
+    }
   })
   for (const url of toRevoke) revokeObjectUrlIfBlob(url)
 }
@@ -132,10 +278,11 @@ export function clearSideChatSession(sessionId: string): void {
   useSideChatStore.setState((s) => {
     const prevDraft = s.drafts[sessionId]
     const hasDraft = prevDraft !== undefined
+    const hasDraftVersion = sessionId in s.draftVersions
     const hasOverride = sessionId in s.overrides
     const hasFocus = sessionId in s.focus
     const hasSeen = sessionId in s.seen
-    if (!hasDraft && !hasOverride && !hasFocus && !hasSeen) return s
+    if (!hasDraft && !hasDraftVersion && !hasOverride && !hasFocus && !hasSeen) return s
     if (prevDraft) {
       for (const img of prevDraft.images) {
         if (img.thumb) toRevoke.add(img.thumb)
@@ -146,6 +293,11 @@ export function clearSideChatSession(sessionId: string): void {
       const drafts = { ...s.drafts }
       delete drafts[sessionId]
       next.drafts = drafts
+    }
+    if (hasDraftVersion) {
+      const draftVersions = { ...s.draftVersions }
+      delete draftVersions[sessionId]
+      next.draftVersions = draftVersions
     }
     if (hasOverride) {
       const overrides = { ...s.overrides }
@@ -261,8 +413,7 @@ export function attachSideImages(
     return { added: 0, skippedNonImages, overflow: 0 }
   }
   const current = sideDraft(sessionId).images
-  const room = Math.max(0, SIDE_IMAGE_LIMIT - current.length)
-  const taken = imageFiles.slice(0, room)
+  const taken = imageFiles.slice(0, sideImageRoom(sessionId))
   const overflow = imageFiles.length - taken.length
   if (taken.length === 0) {
     return { added: 0, skippedNonImages, overflow }
@@ -290,7 +441,7 @@ export function attachSideImages(
   setSideDraft(sessionId, { images: [...current, ...added] })
   added.forEach((item, index) => {
     const file = taken[index]!
-    void prepareImage(file).then(
+    void prepareImage(file, { preserveAnimated: false }).then(
       (prepared) => {
         if (!hasSideDraftImage(sessionId, item.key)) {
           revokeObjectUrlIfBlob(prepared.thumb)
@@ -326,17 +477,36 @@ export function removeSideImage(sessionId: string, key: string): void {
   setSideDraft(sessionId, { images: draft.images.filter((img) => img.key !== key) })
 }
 
-/** Restores stored side-chat images (e.g. from an unqueued item) back into the draft. */
-export function restoreSideImages(
+/** The queued question's quote ahead of the draft's, a blank line between; equal ones once. */
+function joinSideQuotes(queued: string | null, draft: string | null): string | null {
+  if (!queued || !draft || queued === draft) return queued || draft
+  return `${queued}\n\n${draft}`
+}
+
+/** Why a queued question does not fit the draft as it is now; null when it does. */
+export function queuedSideBlock(
   sessionId: string,
-  images: readonly SideChatImage[] | undefined,
-): number {
-  if (!images || images.length === 0) return 0
-  const current = sideDraft(sessionId).images
-  const room = Math.max(0, SIDE_IMAGE_LIMIT - current.length)
-  const taken = images.slice(0, room)
-  if (taken.length === 0) return images.length
-  const restored: SideDraftImage[] = taken.map((img) => ({
+  item: SideChatQueuedItem,
+): 'full' | 'quoteTooLong' | null {
+  if ((item.images?.length ?? 0) > sideImageRoom(sessionId)) return 'full'
+  const { quote } = sideDraft(sessionId)
+  const joined = joinSideQuotes(item.quote, quote)
+  // A quote left as it was is not this restore's to refuse.
+  if (joined !== quote && joined !== item.quote && joined!.length > SIDE_QUOTE_CHARS) {
+    return 'quoteTooLong'
+  }
+  return null
+}
+
+/**
+ * Puts a question taken off the side queue back into the draft, ahead of what is written there.
+ * Leaves the draft untouched and returns false when its images or the joined quotes do not fit.
+ */
+export function restoreQueuedSide(sessionId: string, item: SideChatQueuedItem): boolean {
+  if (queuedSideBlock(sessionId, item) !== null) return false
+  const images = item.images ?? []
+  const current = sideDraft(sessionId)
+  const restored: SideDraftImage[] = images.map((img) => ({
     key: `si${nextSideImageKey++}`,
     name: img.name,
     status: 'ready',
@@ -349,8 +519,45 @@ export function restoreSideImages(
     blob: img.blob,
     error: null,
   }))
-  setSideDraft(sessionId, { images: [...current, ...restored] })
-  return images.length - taken.length
+  setSideDraft(sessionId, {
+    text:
+      item.question && current.text.trim()
+        ? `${item.question}\n${current.text}`
+        : item.question || current.text,
+    quote: joinSideQuotes(item.quote, current.quote),
+    ...(restored.length > 0 ? { images: [...current.images, ...restored] } : {}),
+  })
+  return true
+}
+
+/**
+ * Takes a queued question back into the draft for editing. Its images' slots and the joined quotes'
+ * length are checked before it leaves the queue, so it stays queued when the draft has no room. The
+ * slots are held meanwhile; a passage quoted meanwhile can still leave no room, and then `displaced`
+ * tells the caller to offer the question back, since it is in neither place.
+ */
+export async function editQueuedSide(
+  sessionId: string,
+  item: SideChatQueuedItem,
+): Promise<'restored' | 'full' | 'quoteTooLong' | 'displaced' | 'gone'> {
+  const editKey = `${sessionId}\0${item.id}`
+  if (sideEditsInFlight.has(editKey)) return 'gone'
+  const count = item.images?.length ?? 0
+  const blocked = queuedSideBlock(sessionId, item)
+  if (blocked !== null) return blocked
+  sideEditsInFlight.add(editKey)
+  reservedSideImages.set(sessionId, (reservedSideImages.get(sessionId) ?? 0) + count)
+  let removed: boolean
+  try {
+    removed = (await unqueueSide(sessionId, item.id)).removed
+  } finally {
+    sideEditsInFlight.delete(editKey)
+    const held = (reservedSideImages.get(sessionId) ?? 0) - count
+    if (held > 0) reservedSideImages.set(sessionId, held)
+    else reservedSideImages.delete(sessionId)
+  }
+  if (!removed) return 'gone'
+  return restoreQueuedSide(sessionId, item) ? 'restored' : 'displaced'
 }
 
 /** Converts ready draft images into wire `SideChatImageInput` payloads. */
@@ -393,17 +600,22 @@ export function storedImageInputs(
 /** Selects a session's side chat tab with the focus in its input, a passage quoted when given. */
 export function openSideChat(sessionId: string, quote?: string): void {
   toggleSideChat(sessionId, true)
-  useSideChatStore.setState((s) => ({
-    ...(quote === undefined
-      ? {}
-      : {
-          drafts: {
-            ...s.drafts,
-            [sessionId]: { ...(s.drafts[sessionId] ?? EMPTY), quote },
-          },
-        }),
-    focus: { ...s.focus, [sessionId]: (s.focus[sessionId] ?? 0) + 1 },
-  }))
+  useSideChatStore.setState((s) => {
+    const focus = { ...s.focus, [sessionId]: (s.focus[sessionId] ?? 0) + 1 }
+    if (quote === undefined) return { focus }
+    const prevVersion = s.draftVersions[sessionId] ?? INITIAL_DRAFT_VERSION
+    return {
+      drafts: {
+        ...s.drafts,
+        [sessionId]: { ...(s.drafts[sessionId] ?? EMPTY), quote },
+      },
+      draftVersions: {
+        ...s.draftVersions,
+        [sessionId]: { ...prevVersion, quote: nextSideDraftVersion++ },
+      },
+      focus,
+    }
+  })
 }
 
 /**

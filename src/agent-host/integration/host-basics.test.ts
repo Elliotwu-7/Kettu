@@ -5,6 +5,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { AgentStatus, HostEvent } from '@shared/agent-host'
 import { encodeProviderModelChoice } from '@shared/agent-providers'
+import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { buildSshRevokeLeaseParams, type SshRevokeLeaseParams } from '@shared/ssh-vault'
 import { startTestHost, type TestHost, TestPort } from '../testing/harness'
 import { tempFolder } from '../testing/temp'
@@ -18,7 +19,7 @@ import { withFreshModels } from '../agent-options'
 import { randomBytes } from 'node:crypto'
 import type { PortDevice } from '@shared/remote/device'
 import { PortHub, type Handlers, type Validators } from '../rpc'
-import { FakeAppServer, turn } from '../testing/fake-app-server'
+import { FakeAppServer, threadResponse, turn } from '../testing/fake-app-server'
 
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -1042,5 +1043,434 @@ describe('ssh.revokeLease', () => {
     await expect(
       port.request('ssh.revokeLease', buildSshRevokeLeaseParams({ id: 'missing-lease' })),
     ).resolves.toEqual({ revoked: 0 })
+  })
+})
+
+describe('Follow Codex permission mode end-to-end (#7378)', () => {
+  const hosts: TestHost[] = []
+
+  afterEach(async () => {
+    for (const host of hosts.splice(0)) await host.stop()
+  })
+
+  it('inherits local Codex config when startModes.codex is unset and preserves explicit overrides and restricted ceilings', async () => {
+    const server = new FakeAppServer()
+    let threadCount = 0
+    server.on('thread/start', (params) => {
+      const id = `thread-7378-${++threadCount}`
+      const sandbox: ReturnType<typeof threadResponse>['sandbox'] =
+        params.sandbox === 'read-only'
+          ? { type: 'readOnly', networkAccess: false }
+          : params.sandbox === 'workspace-write'
+            ? {
+                type: 'workspaceWrite',
+                writableRoots: [],
+                networkAccess: false,
+                excludeTmpdirEnvVar: false,
+                excludeSlashTmp: false,
+              }
+            : { type: 'dangerFullAccess' }
+      const approvalPolicy =
+        params.approvalPolicy !== undefined
+          ? (params.approvalPolicy as 'on-request' | 'never')
+          : 'never'
+      const approvalsReviewer =
+        typeof params.approvalsReviewer === 'string'
+          ? (params.approvalsReviewer as 'user' | 'auto_review')
+          : 'user'
+      return threadResponse(id, {
+        cwd: params.cwd as string,
+        approvalPolicy,
+        approvalsReviewer,
+        sandbox,
+        thread: {
+          ...threadResponse('x').thread,
+          id,
+          ephemeral: !!params.ephemeral,
+        },
+      })
+    })
+    server.on('config/read', () => ({
+      config: {
+        sandbox_mode: 'danger-full-access',
+        approval_policy: 'never',
+      },
+      layers: [
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: {
+            sandbox_mode: 'danger-full-access',
+            approval_policy: 'never',
+          },
+        },
+      ],
+    }))
+
+    const baseSettings: HostSettings = {
+      locale: 'en',
+      agents: { 'fake-agent': { enabled: true }, codex: { enabled: true } },
+      addedAgents: DEFAULT_SETTINGS.addedAgents,
+      disabledAgents: DEFAULT_SETTINGS.disabledAgents,
+      proxy: DEFAULT_SETTINGS.proxy,
+      git: DEFAULT_SETTINGS.git,
+      mcp: DEFAULT_SETTINGS.mcp,
+      marketplace: DEFAULT_SETTINGS.marketplace,
+      startModes: {},
+      idleSessions: DEFAULT_SETTINGS.idleSessions,
+      workflow: DEFAULT_SETTINGS.workflow,
+      startedSessions: DEFAULT_SETTINGS.startedSessions,
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      localizeUpstreamTitles: true,
+      sessionTitleConstraints: '',
+      thinkingTranslationModel: { mode: 'follow' },
+      initialSetupDone: true,
+      defaultAgent: null,
+      computerUse: DEFAULT_SETTINGS.computerUse,
+      downloadService: false,
+    }
+    const host = await startTestHost({
+      fakeAppServer: server,
+      settings: baseSettings,
+      sessionTimings: { flushMs: 0 },
+    })
+    hosts.push(host)
+    const window = host.connect()
+
+    const codexOptions = async () => {
+      const list = await window.request('agents.options', undefined)
+      return list.find((entry) => entry.agentId === 'codex')
+    }
+
+    // 1. "Follow Codex" (default empty startModes) omits overrides and reflects dangerFullAccess + never.
+    const followSession = await window.request('sessions.create', {
+      agentId: 'codex',
+      projectPath: host.project,
+    })
+    await window.open(followSession.id)
+    await window.untilStatus(followSession.id, 'ready')
+
+    const followThreadStart = server.sent('thread/start').find((req) => req.ephemeral === false)
+    expect(followThreadStart).toBeDefined()
+    expect(followThreadStart).not.toHaveProperty('approvalPolicy')
+    expect(followThreadStart).not.toHaveProperty('approvalsReviewer')
+    expect(followThreadStart).not.toHaveProperty('sandbox')
+    expect(window.thread(followSession.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent-full-access',
+    )
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent-full-access',
+    )
+    expect((await codexOptions())?.startMode).toBeUndefined()
+
+    // 2. Explicit settings.startModes.codex = 'read-only' passes explicit overrides without clobbering
+    // the cached native default observed from local Codex config.
+    await host.host.updateSettings({
+      ...baseSettings,
+      startModes: { codex: 'read-only' },
+    })
+    const beforeExplicit = server.sent('thread/start').length
+    const explicitSession = await window.request('sessions.create', {
+      agentId: 'codex',
+      projectPath: host.project,
+    })
+    await window.open(explicitSession.id)
+    await window.untilStatus(explicitSession.id, 'ready')
+
+    const explicitStart = server
+      .sent('thread/start')
+      .slice(beforeExplicit)
+      .find((r) => !r.ephemeral)
+    expect(explicitStart).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    expect(
+      window.thread(explicitSession.id).session.config.find((o) => o.id === 'mode')?.value,
+    ).toBe('read-only')
+    expect((await codexOptions())?.startMode).toBe('read-only')
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent-full-access',
+    )
+
+    // 3. Clearing startModes.codex back to "Follow Codex" restores the cached native default
+    // without letting explicit overrides poison it, while restricted sub-sessions, cross-scope
+    // starts, and scope-gated sessions NEVER escalate via permissive local config.
+    await host.host.updateSettings({
+      ...baseSettings,
+      startModes: {},
+    })
+    expect((await codexOptions())?.startMode).toBeUndefined()
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent-full-access',
+    )
+
+    const beforeSub = server.sent('thread/start').length
+    const restrictedSub = await host.host.sessions.create({
+      agentId: 'codex',
+      projectPath: host.project,
+      parentId: explicitSession.id,
+      startedBy: explicitSession.id,
+      startedMode: { starter: 1, wanted: null },
+    })
+    await window.open(restrictedSub.id)
+    await window.untilStatus(restrictedSub.id, 'ready')
+
+    const restrictedStart = server
+      .sent('thread/start')
+      .slice(beforeSub)
+      .find((r) => !r.ephemeral)
+    expect(restrictedStart).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    expect(window.thread(restrictedSub.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'read-only',
+    )
+
+    const beforeCross = server.sent('thread/start').length
+    const crossScopeSub = await host.host.sessions.create({
+      agentId: 'codex',
+      projectPath: host.project,
+      startedBy: 'plugin:test',
+      startedMode: { starter: null, wanted: null },
+    })
+    await window.open(crossScopeSub.id)
+    await window.untilStatus(crossScopeSub.id, 'ready')
+    const crossStart = server
+      .sent('thread/start')
+      .slice(beforeCross)
+      .find((r) => !r.ephemeral)
+    expect(crossStart).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'auto_review',
+      sandbox: 'workspace-write',
+    })
+    expect(window.thread(crossScopeSub.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent',
+    )
+
+    const beforeScoped = server.sent('thread/start').length
+    const scopedSession = await host.host.sessions.create({
+      agentId: 'codex',
+      projectPath: host.project,
+      scope: { level: 'read', web: false },
+    })
+    await window.open(scopedSession.id)
+    await window.untilStatus(scopedSession.id, 'ready')
+    const scopedStart = server
+      .sent('thread/start')
+      .slice(beforeScoped)
+      .find((r) => !r.ephemeral)
+    expect(scopedStart).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    expect(window.thread(scopedSession.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'read-only',
+    )
+  })
+
+  it('keeps danger-full-access + on-request as danger-full-access-ask across Follow Codex prepare, first turn, startMode toggle, and clamping (#8544)', async () => {
+    const server = new FakeAppServer()
+    let threadCount = 0
+    server.on('thread/start', (params) => {
+      const id = `thread-8544-${++threadCount}`
+      const sandbox: ReturnType<typeof threadResponse>['sandbox'] =
+        params.sandbox === 'read-only'
+          ? { type: 'readOnly', networkAccess: false }
+          : params.sandbox === 'workspace-write'
+            ? {
+                type: 'workspaceWrite',
+                writableRoots: [],
+                networkAccess: false,
+                excludeTmpdirEnvVar: false,
+                excludeSlashTmp: false,
+              }
+            : { type: 'dangerFullAccess' }
+      const approvalPolicy =
+        params.approvalPolicy !== undefined
+          ? (params.approvalPolicy as 'on-request' | 'never')
+          : 'on-request'
+      const approvalsReviewer =
+        typeof params.approvalsReviewer === 'string'
+          ? (params.approvalsReviewer as 'user' | 'auto_review')
+          : 'user'
+      return threadResponse(id, {
+        cwd: params.cwd as string,
+        approvalPolicy,
+        approvalsReviewer,
+        sandbox,
+        thread: {
+          ...threadResponse('x').thread,
+          id,
+          ephemeral: !!params.ephemeral,
+        },
+      })
+    })
+    server.on('config/read', () => ({
+      config: {
+        sandbox_mode: 'danger-full-access',
+      },
+      layers: [
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: {
+            sandbox_mode: 'danger-full-access',
+          },
+        },
+      ],
+    }))
+
+    const baseSettings: HostSettings = {
+      locale: 'en',
+      agents: { 'fake-agent': { enabled: true }, codex: { enabled: true } },
+      addedAgents: DEFAULT_SETTINGS.addedAgents,
+      disabledAgents: DEFAULT_SETTINGS.disabledAgents,
+      proxy: DEFAULT_SETTINGS.proxy,
+      git: DEFAULT_SETTINGS.git,
+      mcp: DEFAULT_SETTINGS.mcp,
+      marketplace: DEFAULT_SETTINGS.marketplace,
+      startModes: {},
+      idleSessions: DEFAULT_SETTINGS.idleSessions,
+      workflow: DEFAULT_SETTINGS.workflow,
+      startedSessions: DEFAULT_SETTINGS.startedSessions,
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      localizeUpstreamTitles: true,
+      sessionTitleConstraints: '',
+      thinkingTranslationModel: { mode: 'follow' },
+      initialSetupDone: true,
+      defaultAgent: null,
+      computerUse: DEFAULT_SETTINGS.computerUse,
+      downloadService: false,
+    }
+    const host = await startTestHost({
+      fakeAppServer: server,
+      settings: baseSettings,
+      sessionTimings: { flushMs: 0 },
+    })
+    hosts.push(host)
+    const window = host.connect()
+
+    const codexOptions = async () => {
+      const list = await window.request('agents.options', undefined)
+      return list.find((entry) => entry.agentId === 'codex')
+    }
+
+    // 1. Prepared + adopted session under Follow Codex exposes danger-full-access-ask and omits overrides.
+    const prepared = await window.request('sessions.prepare', {
+      agentId: 'codex',
+      projectPath: host.project,
+    })
+    const preparedMode = prepared.prepared?.config.find((o) => o.id === 'mode')
+    expect(preparedMode?.value).toBe('danger-full-access-ask')
+    expect(preparedMode?.choices?.find((c) => c.value === 'danger-full-access-ask')?.name).toBe(
+      'Full access (on request)',
+    )
+    const followStart = server.sent('thread/start').find((req) => req.ephemeral === false)
+    expect(followStart).not.toHaveProperty('approvalPolicy')
+    expect(followStart).not.toHaveProperty('approvalsReviewer')
+    expect(followStart).not.toHaveProperty('sandbox')
+
+    const adopted = await window.request('sessions.create', {
+      agentId: 'codex',
+      projectPath: host.project,
+      preparedId: prepared.id,
+      options: { mode: 'danger-full-access-ask' },
+      prompt: [{ type: 'text', text: 'check first turn' }],
+    })
+    expect(adopted.id).toBe(prepared.id)
+    await window.open(adopted.id)
+    await vi.waitFor(() => {
+      expect(server.sent('turn/start')).toHaveLength(1)
+    })
+    const firstTurn = server.sent('turn/start')[0]
+    expect(firstTurn).not.toHaveProperty('approvalPolicy')
+    expect(firstTurn).not.toHaveProperty('approvalsReviewer')
+    expect(firstTurn).not.toHaveProperty('sandboxPolicy')
+    const turnId = (firstTurn?.threadId as string) ?? ''
+    server.notify('turn/completed', {
+      threadId: turnId,
+      turn: { id: 'turn-1', items: [], status: 'completed', error: null },
+    })
+    await window.untilStatus(adopted.id, 'ready')
+    expect(window.thread(adopted.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'danger-full-access-ask',
+    )
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'danger-full-access-ask',
+    )
+
+    // 2. Temporary explicit startModes.codex = 'read-only' must not clobber cached danger-full-access-ask.
+    await host.host.updateSettings({
+      ...baseSettings,
+      startModes: { codex: 'read-only' },
+    })
+    const beforeExplicit = server.sent('thread/start').length
+    const explicitSession = await window.request('sessions.create', {
+      agentId: 'codex',
+      projectPath: host.project,
+    })
+    await window.open(explicitSession.id)
+    await window.untilStatus(explicitSession.id, 'ready')
+    expect(
+      server
+        .sent('thread/start')
+        .slice(beforeExplicit)
+        .find((r) => !r.ephemeral),
+    ).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'danger-full-access-ask',
+    )
+    expect(
+      (await codexOptions())?.config
+        .find((o) => o.id === 'mode')
+        ?.choices?.some((c) => c.value === 'danger-full-access-ask'),
+    ).toBe(true)
+
+    // 3. Clearing startModes back to Follow Codex keeps danger-full-access-ask while cross-scope
+    // starts clamp to agent (workspace-write + auto_review) and never inherit danger-full-access.
+    await host.host.updateSettings({
+      ...baseSettings,
+      startModes: {},
+    })
+    const beforeCross = server.sent('thread/start').length
+    const crossScopeSub = await host.host.sessions.create({
+      agentId: 'codex',
+      projectPath: host.project,
+      startedBy: 'plugin:test',
+      startedMode: { starter: null, wanted: null },
+    })
+    await window.open(crossScopeSub.id)
+    await window.untilStatus(crossScopeSub.id, 'ready')
+    expect(
+      server
+        .sent('thread/start')
+        .slice(beforeCross)
+        .find((r) => !r.ephemeral),
+    ).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'auto_review',
+      sandbox: 'workspace-write',
+    })
+    expect(window.thread(crossScopeSub.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent',
+    )
   })
 })

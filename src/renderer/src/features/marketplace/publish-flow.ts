@@ -108,12 +108,37 @@ function clearStaleLastMarketplaceView(id: string): void {
   })
 }
 
-/** Starts a publish under review, and opens its page. */
-export function openPublishReview(init: PublishFlowInit): string {
+/**
+ * Starts a publish under review, and opens its page; `hostId` names the computer the folder is on
+ * when it is not the one the Marketplace shows now.
+ */
+export function openPublishReview(init: PublishFlowInit, hostId?: string | null): string {
+  // An agent's card opened twice shows the page it already has.
+  const asked = init.agentAsk
+  if (asked) {
+    const open = Object.values(useFlows.getState().flows).find(
+      (flow) =>
+        !flow.published &&
+        flow.agentAsk?.sessionId === asked.sessionId &&
+        flow.agentAsk.entryId === asked.entryId,
+    )
+    if (open) {
+      openMarketplace({
+        item: publishItem(open.id),
+        tab: 'published',
+        ...(hostId !== undefined ? { hostId } : {}),
+      })
+      return open.id
+    }
+  }
   sequence += 1
   const id = `${Date.now().toString(36)}${sequence}`
   useFlows.setState((state) => ({ flows: createPublishFlow(state.flows, id, init).flows }))
-  openMarketplace({ item: publishItem(id), tab: 'published' })
+  openMarketplace({
+    item: publishItem(id),
+    tab: 'published',
+    ...(hostId !== undefined ? { hostId } : {}),
+  })
   return id
 }
 
@@ -173,16 +198,17 @@ export function pickPublishCandidate(id: string, pick: PublishFlowCandidatePick)
   })
 }
 
-/** Updates a flow after plugin conversion, discarding prior staging only when replaced outside it. */
+/** Updates a flow after plugin conversion, preserving staged ownership and discarding superseded staging. */
 export function applyConvertedPublishFlow(
   id: string,
   convertedPath: string,
   localLabel: string,
   discardStaged?: (folder: string) => void,
+  staged = false,
 ): void {
   let discardFolder: string | null = null
   useFlows.setState((state) => {
-    const result = adoptConvertedPublishFlow(state.flows, id, convertedPath, localLabel)
+    const result = adoptConvertedPublishFlow(state.flows, id, convertedPath, localLabel, staged)
     discardFolder = result.discardFolder
     return result.flows === state.flows ? state : { flows: result.flows }
   })

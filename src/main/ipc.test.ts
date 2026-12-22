@@ -43,10 +43,14 @@ vi.stubEnv('ELECTRON_RENDERER_URL', 'http://localhost:5173')
 const {
   absolutePath,
   browserDevToolsMode,
+  browserCertErrorId,
+  browserDialogId,
+  browserDialogPromptText,
   browserFindOptions,
   browserFindText,
   browserTabId,
   canReloadWindow,
+  chooseProgramDialogOptions,
   isTrusted,
   isValidBrowserSessionId,
   mayUse,
@@ -61,6 +65,7 @@ const {
 } = await import('./ipc')
 const { isRevoked, watchSubframes } = await import('./subframes')
 const { createDevToolsWindow, markOverlay, markPanel, reloadMainWindow } = await import('./window')
+const { rendererLoadUrl } = await import('./renderer')
 
 const ARTIFACT = 'kettu-artifact://0123456789abcdef0123456789/'
 const GENUI = 'kettu-genui://0123456789abcdef0123456789abcdef/'
@@ -327,7 +332,31 @@ describe('app:reload-window recovery boundary', () => {
       },
     }
     expect(reloadMainWindow(crashedWindow as never, beforeReload)).toBe(true)
+    expect(loadUrlSpy).toHaveBeenCalledWith('http://localhost:5173/#page-recovery')
+
+    loadUrlSpy.mockClear()
+    const offPageWindow = {
+      isDestroyed: () => false,
+      loadURL: loadUrlSpy,
+      webContents: {
+        isDestroyed: () => false,
+        getURL: () => 'about:blank',
+        isCrashed: () => false,
+        reload: reloadSpy,
+      },
+    }
+    expect(reloadMainWindow(offPageWindow as never, beforeReload)).toBe(true)
     expect(loadUrlSpy).toHaveBeenCalledWith('http://localhost:5173')
+
+    expect(rendererLoadUrl('http://localhost:5173', 'page-recovery')).toBe(
+      'http://localhost:5173/#page-recovery',
+    )
+    expect(rendererLoadUrl('http://localhost:5173/#old', '#page-recovery')).toBe(
+      'http://localhost:5173/#page-recovery',
+    )
+    expect(rendererLoadUrl('http://localhost:5173/?v=1', 'page-recovery')).toBe(
+      'http://localhost:5173/?v=1#page-recovery',
+    )
 
     const panelWindow = {
       isDestroyed: () => false,
@@ -596,6 +625,8 @@ describe('browser find and DevTools IPC validation', () => {
     expect(mayUse(eventFrom(contents), 'browser:set-devtools')).toBe(false)
     expect(mayUse(eventFrom(contents), 'browser:freeze-devtools')).toBe(false)
     expect(mayUse(eventFrom(contents), 'browser:thaw-devtools')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'browser:accept-cert-error')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'browser:revoke-cert-exception')).toBe(false)
     expect(mayUse(eventFrom(contents), 'window:color-mode')).toBe(false)
     expect(mayUse(eventFrom(contents), 'app:quit-shortcut')).toBe(false)
     expect(mayUse(eventFrom(contents), 'app:set-unsaved-guards')).toBe(false)
@@ -905,6 +936,67 @@ describe('openSshConfigFile', () => {
       expect(showItemInFolder).not.toHaveBeenCalled()
     } finally {
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('browser dialog IPC validation (#7241)', () => {
+  it('validates positive integer dialog ids and bounded optional prompt text', () => {
+    expect(browserDialogId(1)).toBe(1)
+    expect(browserDialogId(42)).toBe(42)
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '1', null, undefined]) {
+      expect(() => browserDialogId(bad)).toThrow(/positive integer/i)
+    }
+
+    expect(browserDialogPromptText(null)).toBeUndefined()
+    expect(browserDialogPromptText(undefined)).toBeUndefined()
+    expect(browserDialogPromptText('')).toBe('')
+    expect(browserDialogPromptText('hello')).toBe('hello')
+    expect(browserDialogPromptText('a'.repeat(10_000))).toBe('a'.repeat(10_000))
+    for (const bad of [123, true, {}, [], 'a'.repeat(10_001)]) {
+      expect(() => browserDialogPromptText(bad)).toThrow(/browser dialog prompt/i)
+    }
+
+    expect(browserCertErrorId(1)).toBe(1)
+    expect(browserCertErrorId(99)).toBe(99)
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '1', null, undefined]) {
+      expect(() => browserCertErrorId(bad)).toThrow(/positive integer/i)
+    }
+  })
+})
+
+describe('chooseProgramDialogOptions (#7495)', () => {
+  it('allows .cjs/.js/.mjs and an All Files fallback on Windows for agent programs', () => {
+    const agentOpts = chooseProgramDialogOptions('Choose Agent Program', 'win32', {
+      allowNodeScripts: true,
+    })
+    expect(agentOpts.properties).toEqual(['openFile', 'dontAddToRecent'])
+    expect(agentOpts.filters).toHaveLength(2)
+    expect(agentOpts.filters?.[0]?.extensions).toEqual([
+      'exe',
+      'cmd',
+      'bat',
+      'com',
+      'cjs',
+      'js',
+      'mjs',
+    ])
+    expect(agentOpts.filters?.[1]?.extensions).toEqual(['*'])
+  })
+
+  it('keeps shell picker filters restricted to native Windows program extensions', () => {
+    const shellOpts = chooseProgramDialogOptions('Choose Shell', 'win32')
+    expect(shellOpts.filters).toHaveLength(1)
+    expect(shellOpts.filters?.[0]?.extensions).toEqual(['exe', 'cmd', 'bat', 'com'])
+  })
+
+  it('omits extension filters on macOS and Linux', () => {
+    for (const platform of ['darwin', 'linux'] as const) {
+      const opts = chooseProgramDialogOptions('Choose Agent Program', platform, {
+        allowNodeScripts: true,
+      })
+      expect(opts.filters).toBeUndefined()
+      expect(opts.properties).toEqual(['openFile', 'dontAddToRecent'])
     }
   })
 })

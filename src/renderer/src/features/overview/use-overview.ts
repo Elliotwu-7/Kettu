@@ -58,7 +58,7 @@ export interface PanoramaLiveJob {
   startedAt: number
   state: 'needs-you' | 'running' | 'paused'
   canStop: boolean
-  canPause: boolean
+  canCancel: boolean
   canResume: boolean
 }
 
@@ -233,6 +233,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
         pausedStep: t('home.runningNow.paused'),
         waitingBgStep: t('now.waitingBackground'),
         untitledRoutine: tr('routine.untitled'),
+        subSessionsRunning: (count) => t('now.subSessionsRunning', { count }),
       },
     })
 
@@ -272,7 +273,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
         startedAt: req.startedAt ?? req.updatedAt,
         state: 'running',
         canStop: Boolean(req.sessionId),
-        canPause: false,
+        canCancel: false,
         canResume: false,
       })
     }
@@ -308,7 +309,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
           startedAt: task?.createdAt ?? item.updatedAt,
           state: item.state === 'done' ? 'running' : item.state,
           canStop: false,
-          canPause: item.canPause,
+          canCancel: item.canCancel,
           canResume: false,
         })
         continue
@@ -338,7 +339,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
           startedAt: run?.startedAt ?? item.updatedAt,
           state: 'running',
           canStop: Boolean(item.runId),
-          canPause: false,
+          canCancel: false,
           canResume: false,
         })
         continue
@@ -375,7 +376,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
         startedAt: summary?.turnStartedAt ?? summary?.updatedAt ?? item.updatedAt,
         state: item.state === 'done' ? 'running' : item.state,
         canStop: item.canPause,
-        canPause: false,
+        canCancel: false,
         canResume: item.canResume,
       })
     }

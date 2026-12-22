@@ -12,6 +12,7 @@ import {
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import { useClock } from '@renderer/lib/use-now'
 import { tokens, usd, usdAxis } from '@renderer/lib/format'
+import { useHostScope } from '@renderer/stores/host-scope'
 import { ChartTip, TipRow } from './chart'
 import {
   activeAverage,
@@ -104,14 +105,19 @@ export function TrendCard({
   const format = kind === 'cost' ? usd : (value: number) => tokens(value, tokenUnit)
   const axisFormat = kind === 'cost' ? usdAxis : (value: number) => tokens(value, tokenUnit)
   const labels = usePeriodText(unit, bars, zoned)
+  const { useSettingsStore } = useHostScope()
+  const agentOrder = useSettingsStore((s) => s.settings.agentOrder)
   const [plot, size] = useSize<HTMLDivElement>()
   const series = useMemo(
     () =>
       seriesOf(
         bars,
-        sortAgentIds(new Set(bars.flatMap((bar) => Object.keys(bar.byAgent))) as Set<AgentId>),
+        sortAgentIds(
+          new Set(bars.flatMap((bar) => Object.keys(bar.byAgent))) as Set<AgentId>,
+          agentOrder,
+        ),
       ),
-    [bars],
+    [bars, agentOrder],
   )
   // What the legend hides, until the agents drawn change.
   const drawn = series.join(' ')
@@ -277,7 +283,11 @@ export function TrendCard({
   const chosenBar = chosen === null ? null : bars[chosen]
 
   return (
-    <section className={`k-u-card k-u-trend ${className ?? ''}`} aria-label={title}>
+    <section
+      data-kettu-slot="usage-chart"
+      className={`k-u-card k-u-trend ${className ?? ''}`}
+      aria-label={title}
+    >
       <header className="k-u-card__head">
         <h3>{title}</h3>
         <span role="group" aria-label={t('trend.legend')} className="k-u-legend">

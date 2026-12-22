@@ -105,7 +105,8 @@
     "copyCommand": "Copy command",
     "showAll": "Show all",
     "showFullDiff": "Show full diff",
-    "mcp": "{{server}}: {{tool}}"
+    "mcp": "{{server}}: {{tool}}",
+    "hookFailed": "Hook failed"
   },
   "kettuTool": {
     "read_kettu_guide": "Read Kettu guide",
@@ -136,6 +137,7 @@
     "start_session": "Start session",
     "read_session_history": "Read session history",
     "send_message": "Send message",
+    "switch_session_agent": "Switch session agent",
     "stop_session": "Stop session",
     "request_decision": "Ask to pick an option",
     "post_inbox": "Post to Overview",
@@ -217,6 +219,9 @@
     "install_extension": "Install extension",
     "switch_extension": "Switch extensions",
     "list_workflows": "List workflows",
+    "get_workflow": "Inspect workflow",
+    "list_tasks": "List workflow tasks",
+    "get_task": "Inspect workflow task",
     "suggest_workflow": "Suggest workflow",
     "revoke_workflow_suggestion": "Revoke workflow suggestion",
     "create_workflow": "Create workflow",
@@ -458,6 +463,7 @@
   "projectMcp": {
     "where": "Declared in the project’s .mcp.json. Once used, they run on this computer as you.",
     "whereFiles": "From the project’s {{files}}. Once used, they run on this computer as you; until then this session works without them.",
+    "selfRunSingle": "{{agent}} runs {{names}} itself once used, so Kettu shows no calls or tool changes for it.",
     "selfRun_one": "{{agent}} runs {{names}} itself once used, so Kettu shows no calls or tool changes for it.",
     "selfRun_other": "{{agent}} runs {{names}} itself once used, so Kettu shows no calls or tool changes for them.",
     "everything": "What this project runs or changes",
@@ -897,6 +903,8 @@
       "elicitationBare": "waits for an answer",
       "open": "Open {{title}}"
     },
+    "workStall_one": "is still running, with no activity for {{count}} minute",
+    "workStall_other": "is still running, with no activity for {{count}} minutes",
     "resumed": {
       "cut": "The computer was cut off; Kettu asked this work to continue from where it stopped",
       "background": "The computer was cut off while background work ran; Kettu asked this work to check it and continue",
@@ -1135,6 +1143,7 @@
     "notGranted": "Not granted",
     "cwdOnlyHint": "{{agent}} can only access the primary working directory (cwd). Additional external folders are not granted to its sandbox.",
     "acpDependsHint": "Additional folder access depends on whether {{agent}}’s ACP adapter declares support.",
+    "outsideSessionHint": "Running on {{host}} (outside {{workspace}})",
     "openIn": {
       "fileManagerAction": "Open in {{name}}",
       "appAction": "Open in {{name}}",
@@ -1180,8 +1189,8 @@
   },
   "undoTurn": {
     "title": "Undo turn changes",
-    "description": "Review the affected files and the reverse changes to be applied. If any file conflicts with later edits, nothing will be written.",
-    "confirm": "Undo changes",
+    "description": "Review the affected files and reverse changes. If anything conflicts with later edits, no files are changed.",
+    "confirm": "Undo",
     "applying": "Undoing…",
     "recheck": "Re-check",
     "applied_one": "Undid changes in {{count}} file",
@@ -1246,24 +1255,8 @@
     "undo": "Undo",
     "comments_one": "{{count}} comment · {{text}}",
     "comments_other": "{{count}} comments · {{text}}",
-    "more_one": "{{count}} more",
-    "more_other": "{{count}} more",
-    "header_one": "{{count}} queued",
-    "header_other": "{{count}} queued",
-    "headerNote": "Sent top to bottom after this turn",
-    "headerPaused": "Paused · resume to send them top to bottom",
-    "next": "Next",
-    "hide": "Hide",
-    "removeAll": "Remove all",
-    "removeAllAsk_one": "Remove {{count}} queued message?",
-    "removeAllAsk_other": "Remove all {{count}} queued messages?",
-    "removeAllNote": "This can't be undone",
-    "above_one": "{{count}} more above",
-    "above_other": "{{count}} more above",
-    "below_one": "{{count}} more below",
-    "below_other": "{{count}} more below",
-    "commentsTag_one": "{{count}} comment",
-    "commentsTag_other": "{{count}} comments"
+    "count_one": "{{count}} queued",
+    "count_other": "{{count}} queued"
   },
   "interSessionQueue": {
     "label": "Waiting tasks: {{count}}",
@@ -1328,8 +1321,16 @@
     "noProject": "No project",
     "searchProjects": "Search projects…",
     "searchProjectsLabel": "Search projects",
+    "searchProjectsOrBots": "Search projects or Bots…",
+    "searchProjectsOrBotsLabel": "Search projects or Bots",
+    "botsGroup": "Bots",
+    "moreBots": "More Bots…",
+    "botTarget": "Bot: {{name}}",
+    "botOnHost": "Bot: {{name}} on {{host}}",
+    "pinned": "Pinned",
     "recent": "Recent",
     "noMatchingProjects": "No matching projects",
+    "noMatchingTargets": "No matching projects or Bots",
     "greeting": {
       "hello": {
         "morning": "Good morning",
@@ -1614,7 +1615,7 @@
       "viewList": "List",
       "expandBlueprint": "Expand full blueprint",
       "expandShort": "Expand",
-      "expandedSubtitle": "{{steps}} steps · {{agents}} agents · {{pauses}} manual gates — click any agent step to pin its model or host",
+      "expandedSubtitle": "{{steps}} steps · {{agents}} agents · {{pauses}} manual gates. Click any step to pin its model or computer.",
       "selectStepToConfigure": "Select an agent step on the canvas to configure its model or host.",
       "humanPauseDesc": "Workflow pauses here for your review & confirmation",
       "parallelBadge": "Parallel",
@@ -1656,14 +1657,9 @@
       "aiPrefParallel": "Allow parallel & cross-host steps",
       "libraryGroup": "My workflows",
       "libraryMeta": "My workflow · {{count}} steps",
-      "marketGroup": "Marketplace workflows",
-      "marketGroupHint": "Click to preview blueprint",
-      "marketAutoAddMeta": "Marketplace · {{handle}} · Auto-adds on start",
-      "marketSignedOut": "Sign in to your Kettu account to browse and pick Marketplace templates.",
-      "marketEmpty": "No more matching Marketplace workflow templates.",
-      "pickerSearch": "Search my workflows or Marketplace templates…",
+      "pickerSearch": "Search approved workflows",
       "pickerFooter": "Select any template to preview its execution blueprint",
-      "browseMarketplace": "Marketplace →",
+      "browseMarketplace": "Find in Marketplace",
       "editSchema": "Edit",
       "reviewBadge": "Review",
       "crossReviewBadge": "Cross-check",
@@ -1671,7 +1667,7 @@
       "autoNode": "Auto model",
       "nodeClickHint": "Click any agent step to pin a specific model or computer",
       "toolsLabel": "Tools",
-      "needsApprovalHint": "This workflow is pending approval or changed. Approve it to start.",
+      "needsApprovalHint": "This workflow isn’t approved, or a new version is waiting for approval. Review its flow on its page and approve it there.",
       "approveNow": "Approve",
       "approvedToast": "Approved \"{{name}}\"",
       "stepStrategyLabel": "Step \"{{step}}\" model:",
@@ -1685,8 +1681,6 @@
       "executionSettingsHint": "Optional overrides for this run — defaults work out of the box.",
       "autoTrayLabel": "Auto",
       "autoTrayHint": "Agents pick the best model for each step automatically. Click to adjust.",
-      "autoApproveNotice": "Approves automatically when started",
-      "autoInstallNotice": "Installs & approves automatically when started",
       "aiPlanTitle": "Plan a workflow in place",
       "aiPlanInputPlaceholder": "Describe the steps you want (e.g. brief input, collaborative design, parallel build & test, final review)…",
       "aiPlanButton": "Plan workflow",
@@ -1703,7 +1697,8 @@
         "input": "Input",
         "collab": "Collab",
         "review": "Review"
-      }
+      },
+      "approveOnPage": "Review and approve"
     },
     "cloneProject": "Clone from GitHub, Gitee, or device…"
   },
@@ -1807,7 +1802,16 @@
     "plannedWithLimit": "Will continue automatically at {{time}} after limit resets · {{limit}} limit",
     "off": "Won't continue automatically",
     "cancel": "Cancel auto-continue",
-    "cancelFailed": "Couldn't cancel auto-continue"
+    "cancelFailed": "Couldn't cancel auto-continue",
+    "coldCacheTitle": "Resets at {{time}}, but won’t continue automatically",
+    "coldCacheTitleWithLimit": "Resets at {{time}} · {{limit}} limit, but won’t continue automatically",
+    "coldCacheTitleReset": "Limit reset time has passed — auto-continue was paused",
+    "coldCacheTitleResetWithLimit": "{{limit}} limit reset time has passed — auto-continue was paused",
+    "coldCacheTitleNoTime": "Auto-continue paused (prompt cache will expire)",
+    "coldCacheDetail": "Context is ~{{tokens}} tokens and the prompt cache will expire before then, so auto-continue is paused to avoid a costly cold-cache rewrite. Continue manually after reset, or switch agents, compact context, or start a new session.",
+    "coldCacheDetailNoTokens": "Context is large and the prompt cache will expire before then, so auto-continue is paused to avoid a costly cold-cache rewrite. Continue manually after reset, or switch agents, compact context, or start a new session.",
+    "coldCacheDetailReset": "Context is ~{{tokens}} tokens and the prompt cache expired while waiting, so auto-continue was paused to avoid a costly cold-cache rewrite. Continue manually now, or switch agents, compact context, or start a new session.",
+    "coldCacheDetailResetNoTokens": "Context is large and the prompt cache expired while waiting, so auto-continue was paused to avoid a costly cold-cache rewrite. Continue manually now, or switch agents, compact context, or start a new session."
   },
   "protocolConversion": {
     "useAnotherProvider": "Use another provider"
@@ -1933,13 +1937,34 @@
       "labelWith": "Jump to latest, {{state}}",
       "tooltipWith": "{{state}} · Jump to latest",
       "failed": "Stopped with an error"
-    }
+    },
+    "openWorkflow": "Open workflow",
+    "undoWorkflow": "Undo",
+    "workflowRemoved": "Removed from your library."
   },
   "routine": {
     "link": "Open the routine {{name}}",
     "sent": "Sent by {{name}} · Run now",
     "due": "Sent by {{name}} · due {{when}}",
     "catchUp": "Sent by {{name}} · Catch-up for {{when}}"
+  },
+  "threadRef": {
+    "copyId": "Copy ID",
+    "copied": "Copied the ID",
+    "copiedLink": "Copied the link",
+    "archived": "Archived",
+    "offline": "Computer offline",
+    "gone": "Not in this window’s list; it may be archived or deleted.",
+    "state": {
+      "waiting": "Waiting for you",
+      "queued": "Queued",
+      "running": "Running",
+      "background": "Still running in background",
+      "interrupted": "Interrupted by restart",
+      "failed": "Failed",
+      "done": "Done",
+      "idle": "Idle"
+    }
   },
   "link": {
     "title": "Open link?",
@@ -1999,6 +2024,7 @@
     "copyMarkdown": "Copy as Markdown",
     "downloadCsv": "Download CSV",
     "expandTable": "Expand table",
+    "foldedColumns": "Folded below each row",
     "tableDialogTitle": "Table",
     "filterTable": "Filter rows…",
     "tableFilteredCount": "{{shown}} / {{total}}",
@@ -2154,6 +2180,7 @@
     "keepPlanning": "Keep planning, and tell {{agent}} what to change…",
     "sendNote": "Send note",
     "keepPlanningButton": "Keep planning",
+    "stop": "Stop",
     "startBuilding": "Start building",
     "implement": "Implement",
     "approved": "Plan approved",
@@ -2219,7 +2246,8 @@
       "output": "Output",
       "content": "Content",
       "result": "Result",
-      "changes": "Changes"
+      "changes": "Changes",
+      "details": "Details"
     },
     "exitCode": "Exit code {{code}}",
     "earlierLines_one": "{{count}} earlier line",
@@ -2248,6 +2276,9 @@
     "local": "Local",
     "new": "New worktree",
     "newTrigger": "Worktree · <name>{{branch}}</name>",
+    "existingTrigger": "Worktree · <name>{{branch}}</name>",
+    "existingBadge": "Existing",
+    "existingHint": "This new session shares the selected worktree with its existing sessions. Any agent and model can be chosen.",
     "newMultiTrigger_one": "New worktree · {{count}} repo",
     "newMultiTrigger_other": "New worktree · {{count}} repos",
     "reposHeading": "Worktree repositories",
@@ -2276,6 +2307,8 @@
     "showLog": "Show log",
     "localRunningWarning_one": "1 session is running in this folder. Switching branches changes its files.",
     "localRunningWarning_other": "{{count}} sessions are running in this folder. Switching branches changes their files.",
+    "folderRunningWarning_one": "1 session is running in this folder. Working together edits the same files.",
+    "folderRunningWarning_other": "{{count}} sessions are running in this folder. Working together edits the same files.",
     "basedOn": "Based on",
     "auto": "Auto",
     "autoHint": "named from your message",
@@ -2384,7 +2417,7 @@
       "modeAll": "All allowed models",
       "modePool": "Selected models",
       "modePoolCount": "Selected ({{count}})",
-      "allHint": "Auto may pick any model from agents allowed in Settings › Agents.",
+      "allHint": "Auto may pick any model from agents allowed in Settings › Workflows.",
       "removeCandidate": "Remove {{agent}} · {{model}}",
       "emptyWarning": "No models selected. Auto steps will pause until at least one candidate is added or you switch back to all allowed models.",
       "noneUsableWarning": "None of the selected candidates are currently usable. Enable an agent or allow Auto in Settings, or adjust this pool.",
@@ -2576,6 +2609,7 @@
           "document": "It wrote the document it hands in during this step",
           "deliverables": "The files it hands over are there",
           "committed": "Its changes are committed",
+          "allowed_paths": "Its changes stay within the allowed paths",
           "merged": "The merge is committed",
           "picks": "Its picks hold"
         },
@@ -2627,6 +2661,20 @@
     }
   },
   "marketPublish": {
+    "auto": {
+      "note": "Full access, done without asking",
+      "handle": "Publisher name set to @{{handle}}, which cannot be changed later",
+      "item": "Open the listing",
+      "page": "Open the publish page",
+      "published": "Open Publish"
+    },
+    "ready": {
+      "title": "Ready — take a look",
+      "version": "{{name}} {{version}} is ready — take a look",
+      "text": "The agent filled in the listing. Open its publish page to see it as everyone will, change what you like, and publish it from there.",
+      "old": "This card is from an older version of Kettu. Find it in Marketplace › Publish.",
+      "look": "Take a look"
+    },
     "kind": {
       "skill": "Skill",
       "plugin": "Plugin",
@@ -2637,6 +2685,7 @@
       "avatar-pack": "Bot avatar pack"
     },
     "visibility": {
+      "link": "Anyone with the link",
       "public": "Everyone",
       "private": "Only me",
       "unlisted": "Unlisted"
@@ -2866,7 +2915,7 @@
       "keys": "{{send}} asks · Esc back to the conversation",
       "runningQueue": "{{queue}} queues · Esc back to the conversation",
       "runningSteer": "{{queue}} queues · {{steer}} guides",
-      "close": "{{keys}} hides"
+      "close": "{{keys}} focuses, or hides if focused"
     },
     "queue": {
       "label": "Queued side questions: {{count}}",
@@ -2883,6 +2932,7 @@
     "send": "Ask",
     "quoted": "Quoted passage",
     "removeQuote": "Remove the quote",
+    "quoteTooLong": "The two quotes together are over {{max}} characters. Remove the one in the draft first.",
     "images": {
       "add": "Add image",
       "list": "Attached images",

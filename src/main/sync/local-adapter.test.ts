@@ -3095,6 +3095,168 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     expect(memoriesA.get(projectA.path)?.get('m-one')?.body).toBe('Saved project detail')
     expect(projectA.scripts).toEqual([{ id: 'test', name: 'Test', command: 'pnpm test' }])
   })
+
+  it('propagates removed custom project icons across devices via E2EE sync without resurrecting old icons (#7106)', async () => {
+    const vault = new FakeSyncVaultServer()
+    const keyStore = new InMemorySyncKeyStore()
+    const accountId = 'acct-7106'
+    await keyStore.saveKey(accountId, new Uint8Array(32).fill(23))
+
+    interface TestProject {
+      path: string
+      name: string
+      icon?:
+        | { kind: 'emoji'; value: string }
+        | { kind: 'icon'; value: 'rocket'; color?: 'blue' }
+        | { kind: 'image'; value: string; dataUrl?: string }
+      scripts?: Array<{ id: string; name: string; command: string }>
+      pinnedAt?: number | null
+      groupId?: string
+      archivedAt?: number
+    }
+
+    const makeHostDevice = async (name: string, projects: TestProject[]) => {
+      const bridge = new AgentHostSyncBridge({
+        plugins: {
+          listForSync: async () => [],
+          syncUpsert: async () => ({ status: 'updated' }),
+          syncRemove: async () => ({ removed: false }),
+        },
+        marketSkills: {
+          exportCustomSkillsForSync: async () => [],
+          syncUpsertCustomSkill: async () => {
+            throw new Error('unused')
+          },
+          syncDeleteCustomSkill: async () => false,
+          sync: async () => {},
+        },
+        bots: {
+          exportPersonasForSync: async () => [],
+          syncUpsertPersona: async () => ({ status: 'updated' }),
+          syncDeletePersona: async () => false,
+        },
+        routines: {
+          listRawForSync: async () => [],
+          syncUpsertTemplate: async () => ({ status: 'updated' }),
+          syncDeleteTemplate: async () => false,
+        },
+        providers: {
+          list: () => [],
+          syncUpsertStructure: async () => ({ status: 'updated' }),
+          syncRemoveStructure: async () => false,
+        },
+        listProjects: () => projects,
+        listProjectGroups: () => [],
+        applyProjectMeta: async (projectPath, patch) => {
+          const target = projects.find((p) => p.path === projectPath)
+          if (!target) return
+          if (typeof patch.name === 'string') target.name = patch.name
+          if (patch.icon !== undefined) {
+            if (patch.icon === null) delete target.icon
+            else target.icon = structuredClone(patch.icon) as TestProject['icon']
+          }
+          if (patch.scripts !== undefined) target.scripts = structuredClone(patch.scripts)
+          if (patch.pinnedAt !== undefined) target.pinnedAt = patch.pinnedAt
+        },
+      })
+
+      const deviceDir = path.join(root, `icon-sync-${name}`)
+      await mkdir(deviceDir, { recursive: true })
+      const settings = await SettingsStore.load(deviceDir)
+      const adapter = new DesktopLocalSyncAdapter({
+        userDataPath: deviceDir,
+        settings,
+        agentHost: bridge,
+      })
+      const manager = new ConfigSyncManager({
+        accountId,
+        deviceId: name,
+        dataDir: path.join(deviceDir, 'sync'),
+        keyStore,
+        backend: vault,
+        adapter,
+        enabledDomains: ['tasks-board'],
+        requireExecutableGate: false,
+      })
+      return { manager, projects }
+    }
+
+    const projectA: TestProject = {
+      path: '/users/alice/Kettu',
+      name: 'Kettu',
+      icon: { kind: 'emoji', value: '🦊' },
+      scripts: [],
+      pinnedAt: null,
+    }
+    const projectB: TestProject = {
+      path: '/home/bob/Kettu',
+      name: 'Kettu',
+      scripts: [],
+      pinnedAt: null,
+    }
+
+    const devA = await makeHostDevice('device-a', [projectA])
+    const devB = await makeHostDevice('device-b', [projectB])
+
+    // 1. Initial sync pushes A's custom emoji icon and applies it on B.
+    expect(await devA.manager.sync()).toMatchObject({ status: 'ok', pushed: 1, deleted: 0 })
+    expect(await devB.manager.sync()).toMatchObject({
+      status: 'ok',
+      pulled: 1,
+      pushed: 0,
+      deleted: 0,
+    })
+    expect(projectB.icon).toEqual({ kind: 'emoji', value: '🦊' })
+
+    // 2. Removing the custom icon on A detects the `icon: null` change, pushes it, and clears B.
+    delete projectA.icon
+    expect(await devA.manager.sync()).toMatchObject({ status: 'ok', pushed: 1, deleted: 0 })
+    expect(await devB.manager.sync()).toMatchObject({
+      status: 'ok',
+      pulled: 1,
+      pushed: 0,
+      deleted: 0,
+    })
+    expect(projectB.icon).toBeUndefined()
+
+    // 3. Subsequent syncs converge cleanly without resurrecting the removed icon on either device.
+    expect(await devB.manager.sync()).toMatchObject({
+      status: 'ok',
+      pulled: 0,
+      pushed: 0,
+      deleted: 0,
+    })
+    expect(await devA.manager.sync()).toMatchObject({ status: 'ok', pushed: 0, deleted: 0 })
+    expect(await devA.manager.sync()).toMatchObject({
+      status: 'ok',
+      pulled: 0,
+      pushed: 0,
+      deleted: 0,
+    })
+    expect(projectA.icon).toBeUndefined()
+    expect(projectB.icon).toBeUndefined()
+
+    // 4. Setting an icon again syncs to B, and an unhydrated image icon on A leaves B's icon intact.
+    projectA.icon = { kind: 'emoji', value: '🚀' }
+    expect(await devA.manager.sync()).toMatchObject({ status: 'ok', pushed: 1, deleted: 0 })
+    expect(await devB.manager.sync()).toMatchObject({
+      status: 'ok',
+      pulled: 1,
+      pushed: 0,
+      deleted: 0,
+    })
+    expect(projectB.icon).toEqual({ kind: 'emoji', value: '🚀' })
+
+    projectA.icon = { kind: 'image', value: '0123456789abcdef.png' }
+    expect(await devA.manager.sync()).toMatchObject({ status: 'ok', pushed: 1, deleted: 0 })
+    expect(await devB.manager.sync()).toMatchObject({
+      status: 'ok',
+      pulled: 1,
+      pushed: 0,
+      deleted: 0,
+    })
+    expect(projectB.icon).toEqual({ kind: 'emoji', value: '🚀' })
+  })
 })
 
 describe('Single-host cross-device Bot sync (#6194)', () => {
@@ -3509,6 +3671,19 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
         groups: srvManagedPass.groups,
         tier: srvManagedPass.tier,
         note: srvManagedPass.note,
+        signIn: 'credential',
+        credentialId: null,
+      })
+      // A login still in use cannot be deleted, so unbind it first.
+      await devA.sshVault.upsertServer({
+        id: srvManagedKey.id,
+        alias: srvManagedKey.alias,
+        host: srvManagedKey.host,
+        port: srvManagedKey.port,
+        username: srvManagedKey.username,
+        groups: srvManagedKey.groups,
+        tier: srvManagedKey.tier,
+        note: srvManagedKey.note,
         signIn: 'credential',
         credentialId: null,
       })
@@ -5646,8 +5821,8 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
         themeMix: {},
         effortStyle: 'morph',
         effortGlow: false,
-        textSize: 'default',
-        codeSize: 'default',
+        textSize: 15,
+        codeSize: 12,
         conversationWidth: 'standard',
         zoom: 1,
         reduceMotion: 'system',
@@ -5711,8 +5886,8 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     expect(updated.appearance.themeMix).toEqual({ code: BUILTIN_THEME_ID })
     expect(updated.appearance.effortStyle).toBe('vernier')
     expect(updated.appearance.effortGlow).toBe(true)
-    expect(updated.appearance.textSize).toBe('large')
-    expect(updated.appearance.codeSize).toBe('small')
+    expect(updated.appearance.textSize).toBe(16)
+    expect(updated.appearance.codeSize).toBe(11)
     expect(updated.appearance.conversationWidth).toBe('wide')
     expect(updated.appearance.zoom).toBe(1.1)
     expect(updated.appearance.reduceMotion).toBe('always')
@@ -5734,7 +5909,7 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
       appearance: {
         theme: 'system',
         themeMix: { code: BUILTIN_THEME_ID },
-        textSize: 'default',
+        textSize: 15,
         zoom: 1,
         sidebarHover: true,
       },
@@ -5777,8 +5952,8 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     expect(updated.appearance.themeMix).toEqual({})
     // Top-level atomic portable key in batch.settings is not merged with client-prefs keys.
     expect(updated.startModes).toEqual({ 'claude-code': 'acceptEdits' })
-    // Non-overlapping and undefined-omitted keys still apply from client-prefs.
-    expect(updated.appearance.textSize).toBe('large')
+    // Non-overlapping and undefined-omitted keys still apply from client-prefs (legacy strings migrate).
+    expect(updated.appearance.textSize).toBe(16)
     expect(updated.appearance.zoom).toBe(1.25)
   })
 
@@ -5798,7 +5973,7 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     const baseline = {
       appearance: {
         theme: 'light' as const,
-        textSize: 'default' as const,
+        textSize: 15,
         zoom: 1 as const,
         sidebarHover: true,
       },
@@ -5872,7 +6047,7 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
 
     // Concurrently, Web/Mobile client updates cross-client prefs in the same three groups.
     settingsW.update({
-      appearance: { theme: 'dark', textSize: 'large', zoom: 1.1 },
+      appearance: { theme: 'dark', textSize: 16, zoom: 1.1 },
       general: { language: 'zh-CN', sendKey: 'mod-enter' },
       usage: { tokenUnit: 'kmb' },
     })
@@ -5890,7 +6065,7 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     expect(pullB.status).toBe('ok')
     expect(settingsB.get().appearance.sidebarHover).toBe(false)
     expect(settingsB.get().appearance.theme).toBe('dark')
-    expect(settingsB.get().appearance.textSize).toBe('large')
+    expect(settingsB.get().appearance.textSize).toBe(16)
     expect(settingsB.get().appearance.zoom).toBe(1.1)
     expect(settingsB.get().general.sessionTitles).toBe(false)
     expect(settingsB.get().general.language).toBe('zh-CN')
@@ -5908,7 +6083,7 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     // Web client and Desktop A converge with all changes intact.
     expect((await managerW.sync()).status).toBe('ok')
     expect(settingsW.get().appearance.theme).toBe('dark')
-    expect(settingsW.get().appearance.textSize).toBe('large')
+    expect(settingsW.get().appearance.textSize).toBe(16)
     expect(settingsW.get().appearance.zoom).toBe(1.1)
     expect(settingsW.get().general.language).toBe('zh-CN')
     expect(settingsW.get().general.sendKey).toBe('mod-enter')
@@ -5917,7 +6092,7 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     expect((await managerA.sync()).status).toBe('ok')
     expect(settingsA.get().appearance.sidebarHover).toBe(false)
     expect(settingsA.get().appearance.theme).toBe('dark')
-    expect(settingsA.get().appearance.textSize).toBe('large')
+    expect(settingsA.get().appearance.textSize).toBe(16)
     expect(settingsA.get().appearance.zoom).toBe(1.1)
     expect(settingsA.get().general.sessionTitles).toBe(false)
     expect(settingsA.get().general.language).toBe('zh-CN')

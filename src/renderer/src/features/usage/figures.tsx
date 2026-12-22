@@ -14,7 +14,7 @@ import type { UsageScope } from '@shared/usage'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
-import { clockTime, percent, tokens, usd } from '@renderer/lib/format'
+import { clockTime, exactTurnCost, percent, tokens, usd } from '@renderer/lib/format'
 import type { UsagePage as PageData } from '@renderer/stores/usage'
 import { ChartTip, TipRow } from './chart'
 import { Count } from './count'
@@ -159,7 +159,11 @@ export function FigureCards({
   const average = perPeriod(facts.tokens)
   const requestAverage = perPeriod(requests)
   return (
-    <section className="k-u-card k-u-figs k-u-span-12" aria-label={t('figures.label')}>
+    <section
+      data-kettu-slot="usage-chart"
+      className="k-u-card k-u-figs k-u-span-12"
+      aria-label={t('figures.label')}
+    >
       <Figure
         icon={Activity01Icon}
         label={t('figures.tokens')}
@@ -229,7 +233,16 @@ export function FigureCards({
         caption={caption}
         selected={metric === 'cost'}
         onSelect={() => onMetricChange('cost')}
-        value={cost === null ? null : usd(cost)}
+        value={
+          cost === null ? null : (
+            <Tooltip>
+              <TooltipTrigger render={<span className="tabular-nums" />}>
+                {usd(cost)}
+              </TooltipTrigger>
+              <TooltipContent>{exactTurnCost(cost)}</TooltipContent>
+            </Tooltip>
+          )
+        }
         side={<MiniBars values={periods.cost.map((p) => p.total)} labels={labels} format={usd} />}
         change={costChange}
         second={
@@ -396,21 +409,25 @@ function MiniBars({
   }
   const point = (event: PointerEvent<SVGSVGElement>) => {
     const box = event.currentTarget.getBoundingClientRect()
+    if (box.width <= 0) return
+    const scaleX = box.width / BARS_WIDTH
     const index = Math.min(
       n - 1,
       Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * n)),
     )
     const { x, y } = bar(index)
-    setTip({ index, at: rectIn(event.currentTarget, x, Math.min(y, BARS_HEIGHT - 2), width, 0) })
+    setTip({
+      index,
+      at: rectIn(event.currentTarget, x * scaleX, Math.min(y, BARS_HEIGHT - 2), width * scaleX, 0),
+    })
   }
   return (
     <>
       <svg
         aria-hidden
         className="k-u-minibars"
-        width={BARS_WIDTH}
-        height={BARS_HEIGHT}
         viewBox={`0 0 ${BARS_WIDTH} ${BARS_HEIGHT}`}
+        preserveAspectRatio="none"
         onPointerMove={point}
         onPointerLeave={() => setTip(null)}
       >

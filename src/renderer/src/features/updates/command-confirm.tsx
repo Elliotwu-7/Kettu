@@ -44,14 +44,12 @@ export function CommandConfirmDialog() {
   const showPerEntryHost = hasRemote && !sharedRemoteHost
   return (
     <AlertDialog
+      protected
       surface="command-approval"
       open={!!question}
       onOpenChange={(open) => !open && answer(false)}
     >
-      <AlertDialogContent
-        initialFocus={cancel}
-        className="gap-0 px-5.5 pt-5 pb-4.5 data-[size=default]:sm:max-w-[460px]"
-      >
+      <AlertDialogContent initialFocus={cancel}>
         <AlertDialogHeader>
           <AlertDialogTitle>
             {one
@@ -74,7 +72,7 @@ export function CommandConfirmDialog() {
                   : t('command.body')}
           </AlertDialogDescription>
         </AlertDialogHeader>
-        <ul className="mt-3.5 flex max-h-72 flex-col gap-2.5 overflow-y-auto">
+        <ul className="flex max-h-72 flex-col gap-2.5 overflow-y-auto">
           {commands.map((entry) => {
             const hostLabel = showPerEntryHost
               ? entry.hostId == null
@@ -105,7 +103,7 @@ export function CommandConfirmDialog() {
             )
           })}
         </ul>
-        <AlertDialogFooter className="mt-4.5">
+        <AlertDialogFooter>
           <AlertDialogCancel ref={cancel}>{t('common:actions.cancel')}</AlertDialogCancel>
           <AlertDialogAction onClick={() => answer(true)}>{t('command.run')}</AlertDialogAction>
         </AlertDialogFooter>

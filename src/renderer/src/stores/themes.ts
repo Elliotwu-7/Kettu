@@ -21,6 +21,10 @@ import { useSettingsStore } from './settings'
 
 interface ThemesStore {
   state: ThemesState
+  /** Whether a validated theme list has been received from main or the connected host. */
+  loaded: boolean
+  /** Timestamp (ms) when `state` was last synchronized with main or the connected host. */
+  syncedAt: number
   /** The theme that shows: the chosen one, or null while the built-in one or safe mode does. */
   shown: Theme | null
   /** Installed id of the shown theme, or null for the built-in theme / safe mode. */
@@ -33,16 +37,26 @@ interface ThemesStore {
 
 export const useThemesStore = create<ThemesStore>()(() => ({
   state: { installed: [], chosen: BUILTIN_THEME_ID, failed: null },
+  loaded: false,
+  syncedAt: 0,
   shown: null,
   shownId: null,
   revision: 0,
   codeThemes: DEFAULT_CODE_THEMES,
 }))
 
+/** Short freshness window (ms) so rapid navigation reuses an already-validated local theme list. */
+export const LOCAL_THEMES_FRESH_MS = 30_000
+
 let syncGeneration = 0
 let runtimeWatchersInstalled = false
 let lastMixKey = ''
 let lastActiveTweakKey = ''
+let lastActivePackageKey = ''
+let appliedCssThemeId: string | null = null
+let themesPushVersion = 0
+let localThemesInFlight: { promise: Promise<ThemesState>; force: boolean } | null = null
+let localThemesPendingForce: Promise<ThemesState> | null = null
 
 async function syncActivePackageRuntime(
   state: ThemesState,
@@ -57,10 +71,10 @@ async function syncActivePackageRuntime(
   const installedIds = state.installed.map((entry) => entry.id)
   const tweakedIds = Object.keys(state.tweaks ?? {})
   const allowed = collectAllowedThemeIds(state.chosen, mix, installedIds, safeMode, tweakedIds)
-  pruneThemeAssetCache(allowed, revision)
 
   const cssPromise = (async () => {
     if (safeMode || !shownId || !shown) {
+      appliedCssThemeId = null
       applyCustomThemeStyle('')
       return
     }
@@ -68,6 +82,7 @@ async function syncActivePackageRuntime(
       const rawCss = await window.kettu?.themes?.readCss?.(shownId)
       if (generation !== syncGeneration) return
       if (!rawCss) {
+        appliedCssThemeId = shownId
         applyCustomThemeStyle('')
         return
       }
@@ -81,9 +96,14 @@ async function syncActivePackageRuntime(
       )
       if (generation !== syncGeneration) return
       const rewritten = rewriteThemeCssUrls(rawCss, (asset) => resolvedMap.get(asset) ?? null)
+      appliedCssThemeId = shownId
       applyCustomThemeStyle(rewritten)
     } catch {
-      if (generation === syncGeneration) applyCustomThemeStyle('')
+      // Keep already-applied CSS intact on a transient read error for the same active theme.
+      if (generation === syncGeneration && appliedCssThemeId !== shownId) {
+        appliedCssThemeId = null
+        applyCustomThemeStyle('')
+      }
     }
   })()
 
@@ -100,6 +120,9 @@ async function syncActivePackageRuntime(
   )
 
   await Promise.all([cssPromise, fontsPromise, codePromise])
+  if (generation === syncGeneration) {
+    pruneThemeAssetCache(allowed, revision, safeMode ? [] : state.installed)
+  }
 }
 
 /** Takes main's answer; the shown theme's tokens are written before anyone is told. */
@@ -121,18 +144,33 @@ export function receiveThemes(
         : (activeInstalled?.id ?? null)
   const previous = useThemesStore.getState()
   const activeTweakKey = JSON.stringify(nextId ? (state.tweaks?.[nextId] ?? null) : null)
+  const activePackageKey = activeInstalled
+    ? JSON.stringify({
+        id: activeInstalled.id,
+        hasCss: activeInstalled.hasCss === true,
+        assets: activeInstalled.assets ?? null,
+        marketVersion: activeInstalled.marketplace?.version ?? null,
+        githubCommit: activeInstalled.github?.commit ?? null,
+      })
+    : ''
   // Main's answers are new objects each time; a theme that stays the same keeps its own.
   const sameTheme =
     nextId === previous.shownId && JSON.stringify(next) === JSON.stringify(previous.shown)
+  const sameState = previous.loaded && JSON.stringify(state) === JSON.stringify(previous.state)
   const tweakMetaChanged = activeTweakKey !== lastActiveTweakKey || options.forceCssResync === true
+  const packageMetaChanged = activePackageKey !== lastActivePackageKey
   const safeChanged = Boolean(state.safeMode?.active) !== Boolean(previous.state.safeMode?.active)
   const nextRevision =
-    sameTheme && !safeChanged && !tweakMetaChanged ? previous.revision : previous.revision + 1
+    sameTheme && !safeChanged && !tweakMetaChanged && !packageMetaChanged
+      ? previous.revision
+      : previous.revision + 1
   if (!sameTheme || safeChanged) {
-    applyThemeStyle(next)
+    applyThemeStyle(nextId, next)
   }
   useThemesStore.setState({
-    state,
+    state: sameState ? previous.state : state,
+    loaded: true,
+    syncedAt: Date.now(),
     shown: sameTheme ? previous.shown : next,
     shownId: nextId,
     revision: nextRevision,
@@ -141,9 +179,15 @@ export function receiveThemes(
   const appearance = useSettingsStore.getState().settings.appearance
   const mixKey = JSON.stringify(readThemeMix(appearance))
   const shouldResyncRuntime =
-    !sameTheme || safeChanged || tweakMetaChanged || mixKey !== lastMixKey || nextRevision === 1
+    !previous.loaded ||
+    !sameTheme ||
+    safeChanged ||
+    tweakMetaChanged ||
+    packageMetaChanged ||
+    mixKey !== lastMixKey
   lastMixKey = mixKey
   lastActiveTweakKey = activeTweakKey
+  lastActivePackageKey = activePackageKey
   if (shouldResyncRuntime) {
     void syncActivePackageRuntime(state, nextId, next, nextRevision, appearance)
   }
@@ -208,11 +252,93 @@ export function followUninstalledPluginThemes(): void {
   })
 }
 
+function runLocalThemesLoad(force: boolean): Promise<ThemesState> {
+  const versionAtStart = themesPushVersion
+  const promise = (force ? window.kettu.themes.get({ force: true }) : window.kettu.themes.get())
+    .then((next) => {
+      if (themesPushVersion === versionAtStart || !useThemesStore.getState().loaded) {
+        receiveThemes(next)
+        return next
+      }
+      // A newer themes:changed push arrived while themes.get() was in flight; never revert.
+      return useThemesStore.getState().state
+    })
+    .finally(() => {
+      if (localThemesInFlight?.promise === promise) {
+        localThemesInFlight = null
+      }
+    })
+  localThemesInFlight = { promise, force }
+  return promise
+}
+
+/** Monotonic count of `themes:changed` pushes received from main or the connected web host. */
+export function localThemesPushVersion(): number {
+  return themesPushVersion
+}
+
+/**
+ * Loads the local host's themes once, reusing a recently synced snapshot during passive navigation
+ * and coalescing concurrent reads. Pass `force: true` for explicit user-triggered refreshes.
+ */
+export function loadLocalThemes(options?: {
+  force?: boolean
+  bypassFreshness?: boolean
+}): Promise<ThemesState> {
+  const force = options?.force === true
+  if (!force) {
+    const store = useThemesStore.getState()
+    if (
+      !options?.bypassFreshness &&
+      store.loaded &&
+      Date.now() - store.syncedAt < LOCAL_THEMES_FRESH_MS
+    ) {
+      return Promise.resolve(store.state)
+    }
+    if (localThemesInFlight) return localThemesInFlight.promise
+    if (localThemesPendingForce) return localThemesPendingForce
+    return runLocalThemesLoad(false)
+  }
+  if (localThemesInFlight) {
+    if (localThemesInFlight.force) return localThemesInFlight.promise
+    if (!localThemesPendingForce) {
+      const waitFor = localThemesInFlight.promise
+      const followUp = waitFor
+        .catch(() => undefined)
+        .then(() => {
+          if (localThemesPendingForce === followUp) {
+            localThemesPendingForce = null
+          }
+          return runLocalThemesLoad(true)
+        })
+      localThemesPendingForce = followUp
+    }
+    return localThemesPendingForce
+  }
+  if (localThemesPendingForce) return localThemesPendingForce
+  return runLocalThemesLoad(true)
+}
+
+/**
+ * Ensures local themes reflect a mutation without issuing a redundant `themes.get()` round-trip
+ * when `themes:changed` already delivered the updated snapshot while the mutation ran.
+ */
+export function syncLocalThemesAfterMutation(sinceVersion: number): Promise<ThemesState> {
+  const store = useThemesStore.getState()
+  if (store.loaded && themesPushVersion > sinceVersion) {
+    return Promise.resolve(store.state)
+  }
+  return loadLocalThemes({ force: false, bypassFreshness: true })
+}
+
 /** Loads the themes and follows every change; the first render waits for it. */
 export async function initThemes(): Promise<void> {
   installRuntimeWatchers()
-  window.kettu.themes.onChanged(receiveThemes)
-  receiveThemes(await window.kettu.themes.get())
+  window.kettu.themes.onChanged((next) => {
+    themesPushVersion += 1
+    receiveThemes(next)
+  })
+  await loadLocalThemes({ force: false })
 }
 
 /**

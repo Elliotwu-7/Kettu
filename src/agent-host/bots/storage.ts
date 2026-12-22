@@ -22,11 +22,13 @@ import {
   type AvatarPackImageMime,
   type AvatarPackState,
 } from '@shared/avatar-packs'
+import { AVATAR_RIG_MAX_BYTES, rewriteAvatarRigAssets, type AvatarRig } from '@shared/avatar-rig'
 import {
   BOT_AVATAR_MAX_BYTES,
   BOT_AVATAR_MIME_TYPES,
   BOT_DESCRIPTION_CHARS,
   BOT_HANDOFF_TITLE_CHARS,
+  BOT_MAX_AUTHORIZED_ROOTS,
   BOT_MOVE_MAX_BYTES,
   BOT_NAME_CHARS,
   BOT_ROLE_CHARS,
@@ -42,6 +44,7 @@ import {
   normalizeBotAvatar,
   isBotFolderAccess,
   isBotGrantLevel,
+  upgradeBotGrantLevel,
   isBotHandle,
   isBotLimits,
   isBotSyncMode,
@@ -58,6 +61,7 @@ import {
   normalizeBotRelocation,
   normalizeBotWebhookDeliveries,
   normalizeBotWebhooks,
+  normalizeIgnoredRemoteSessionIds,
   BOT_PAUSED_CALLS_KEPT,
   BOT_TERMINAL_STATUSES,
   type BotPausedCall,
@@ -113,12 +117,13 @@ const PACK_AVATAR_EXT: Record<AvatarPackImageMime, string> = {
   'image/svg+xml': 'svg',
 }
 
-const MIME_BY_EXT: Record<string, BotAvatarMimeType | 'image/svg+xml'> = {
+const MIME_BY_EXT: Record<string, BotAvatarMimeType | 'image/svg+xml' | 'application/json'> = {
   '.webp': 'image/webp',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.svg': 'image/svg+xml',
+  '.json': 'application/json',
 }
 
 /** Bot limits schema 版本：v2 起四项防跑飞限额默认全为 null（无限制），按需开启。 */
@@ -1224,7 +1229,7 @@ function parseBotJson(raw: unknown): Bot | null {
     palette: 'fox' as const,
   }
   const grants = safeGrants(
-    Array.isArray(o.grants) ? normalizeBotGrants(o.grants) : legacyGrants(o),
+    normalizeBotGrants(Array.isArray(o.grants) ? o.grants : legacyGrants(o)),
   )
   // 旧版未标记 limitsVersion: 2 的 bot.json 采用当时强制默认上限，升级后统一迁移为无限制。
   const limits =
@@ -1276,7 +1281,7 @@ function parseBotJson(raw: unknown): Bot | null {
     mainSessionId: resolvedDefault?.sessionId ?? mainSessionId,
     ...(defaultChatId ? { defaultChatId } : {}),
     chats,
-    ...(isBotGrantLevel(o.chatLevel) ? { chatLevel: o.chatLevel } : {}),
+    ...(isBotGrantLevel(o.chatLevel) ? { chatLevel: upgradeBotGrantLevel(o.chatLevel) } : {}),
     // Kept only once a switch is off, so a Bot with every one on stores none.
     ...(Object.values(notify).includes(false) ? { notify } : {}),
     // Kept only once it differs from a new Bot's, so a Bot saved before it loads unchanged.
@@ -1358,6 +1363,7 @@ function parseRequest(raw: unknown): BotRequest | null {
       : 'darwin'
   const scope = isPermissionScope(o.scope) ? o.scope : { level: 'edit' as const, web: true }
   const delivery = parseBotDelivery(o.delivery)
+  const ignoredRemoteSessionIds = normalizeIgnoredRemoteSessionIds(o.ignoredRemoteSessionIds)
   return {
     id: o.id,
     botId: o.botId,
@@ -1371,6 +1377,12 @@ function parseRequest(raw: unknown): BotRequest | null {
     projectName: o.projectName,
     ...(o.extraFolder === true ? { extraFolder: true } : {}),
     ...(isBotFolderAccess(o.folderAccess) ? { folderAccess: o.folderAccess } : {}),
+    ...(Array.isArray(o.authorizedRoots) &&
+    o.authorizedRoots.length > 0 &&
+    o.authorizedRoots.length <= BOT_MAX_AUTHORIZED_ROOTS &&
+    o.authorizedRoots.every((item) => typeof item === 'string' && item.trim() !== '')
+      ? { authorizedRoots: o.authorizedRoots.map((item) => item.trim()) }
+      : {}),
     ...(o.workspace === true ? { workspace: true as const } : {}),
     ...(typeof o.parentRequestId === 'string' && o.parentRequestId.length > 0
       ? { parentRequestId: o.parentRequestId }
@@ -1409,6 +1421,7 @@ function parseRequest(raw: unknown): BotRequest | null {
       : {}),
     branch: typeof o.branch === 'string' ? o.branch : null,
     sessionId: typeof o.sessionId === 'string' ? o.sessionId : null,
+    ...(ignoredRemoteSessionIds ? { ignoredRemoteSessionIds } : {}),
     status: o.status as BotRequest['status'],
     summary: typeof o.summary === 'string' ? o.summary : null,
     error: typeof o.error === 'string' ? o.error : null,
@@ -2438,7 +2451,16 @@ export class BotStorage {
   async savePackAvatarFiles(
     botId: string,
     files: Partial<Record<AvatarPackState, { mime: AvatarPackImageMime; bytes: Uint8Array }>>,
-  ): Promise<{ file: string; stateFiles: Partial<Record<AvatarPackState, string>> }> {
+    rigBundle?: {
+      rig: AvatarRig
+      assetFiles?: Record<string, { mime: AvatarPackImageMime; bytes: Uint8Array }>
+    },
+  ): Promise<{
+    file: string
+    stateFiles: Partial<Record<AvatarPackState, string>>
+    rigFile?: string
+    rigAssets?: string[]
+  }> {
     if (!files.idle || files.idle.bytes.byteLength === 0) {
       throw new Error('Avatar pack character is missing an idle image')
     }
@@ -2461,13 +2483,43 @@ export class BotStorage {
       written.add(fileName)
       stateFiles[st] = fileName
     }
+    let rigFile: string | undefined
+    const rigAssets: string[] = []
+    if (rigBundle?.rig) {
+      const assetMap: Record<string, string> = {}
+      let idx = 0
+      for (const [rel, entry] of Object.entries(rigBundle.assetFiles ?? {})) {
+        if (entry.bytes.byteLength === 0 || entry.bytes.byteLength > AVATAR_PACK_MAX_IMAGE_BYTES) {
+          throw new Error(`Avatar rig sprite ${rel} exceeds the byte limit`)
+        }
+        const ext = PACK_AVATAR_EXT[entry.mime]
+        if (!ext) throw new Error(`Unsupported avatar rig sprite format: ${entry.mime}`)
+        const localName = `avatar-rig-${idx++}.${ext}`
+        await writeFile(path.join(dir, localName), entry.bytes)
+        written.add(localName)
+        assetMap[rel] = localName
+        rigAssets.push(localName)
+      }
+      const rewritten = rewriteAvatarRigAssets(rigBundle.rig, assetMap)
+      const rigJson = Buffer.from(JSON.stringify(rewritten), 'utf8')
+      if (rigJson.byteLength <= AVATAR_RIG_MAX_BYTES) {
+        rigFile = 'avatar-rig.json'
+        await writeFile(path.join(dir, rigFile), rigJson)
+        written.add(rigFile)
+      }
+    }
     const existing = await readdir(dir).catch(() => [])
     for (const name of existing) {
       if ((name.startsWith('avatar.') || name.startsWith('avatar-')) && !written.has(name)) {
         await rm(path.join(dir, name), { force: true }).catch(() => {})
       }
     }
-    return { file: stateFiles.idle!, stateFiles }
+    return {
+      file: stateFiles.idle!,
+      stateFiles,
+      ...(rigFile ? { rigFile } : {}),
+      ...(rigAssets.length > 0 ? { rigAssets } : {}),
+    }
   }
 
   /** Reads a local custom or copied pack avatar image as a data URL for renderer display. */

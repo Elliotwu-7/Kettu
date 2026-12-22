@@ -3,6 +3,7 @@ import {
   applyRevealPlanToViewState,
   checkSessionRevealAvailability,
   computeSessionRevealPlan,
+  pickPreferredRevealRowIndex,
   type SidebarRevealAvailability,
   type SidebarRevealPlan,
   type SidebarRevealUnavailableReason,
@@ -13,10 +14,15 @@ import { draftedIds } from '@renderer/features/session/composer/drafts'
 import { isNarrowWindow, useNarrowWindow } from '@renderer/features/shell/narrow'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { i18n } from '@renderer/lib/i18n'
-import { shownHosts, sidebarHosts, useOtherHosts } from '@renderer/stores/hosts'
+import { awayHosts, isAway, shownHosts, sidebarHosts, useOtherHosts } from '@renderer/stores/hosts'
 import { shownProjectBotIdsKey, parseShownProjectBotIds, useBotsStore } from '@renderer/stores/bots'
 import { noProjectKey, useProjectsStore } from '@renderer/stores/projects'
-import { hostGroup, noProjectGroup, useSessionsStore } from '@renderer/stores/sessions'
+import {
+  childSummaries,
+  hostGroup,
+  noProjectGroup,
+  useSessionsStore,
+} from '@renderer/stores/sessions'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { PINNED_GROUP, useViewStore } from '@renderer/stores/view'
@@ -79,17 +85,19 @@ function findSidebarSessionRow(sessionId: string): HTMLElement | null {
     typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
       ? CSS.escape(sessionId)
       : sessionId.replace(/["\\]/g, '\\$&')
-  const matches = list.querySelectorAll<HTMLElement>(`[data-session-id="${escaped}"]`)
+  const matches = Array.from(list.querySelectorAll<HTMLElement>(`[data-session-id="${escaped}"]`))
   if (matches.length === 0) return null
-  // Prefer the canonical row under Pinned / Projects over the duplicate Needs you shortcut.
-  for (const match of matches) {
-    if (!match.closest('[data-needs-you-group]')) return match
-  }
-  return matches[0] ?? null
+  const index = pickPreferredRevealRowIndex(
+    matches.map((match) => ({
+      inPinnedRows: Boolean(match.closest('[data-pinned-rows]')),
+      inNeedsYou: Boolean(match.closest('[data-needs-you-group]')),
+    })),
+  )
+  return index >= 0 ? (matches[index] ?? null) : null
 }
 
 function scrollRowIntoSidebar(row: HTMLElement, reducedMotion: boolean): boolean {
-  const container = row.closest<HTMLElement>('.ui-as-side__nav')
+  const container = row.closest<HTMLElement>('.kettu-ab-view__body, .ui-as-side__nav')
   if (!container || container.clientHeight <= 0) return false
   const containerRect = container.getBoundingClientRect()
   const rowRect = row.getBoundingClientRect()
@@ -174,6 +182,7 @@ export function revealSession(
   const tasksState = useTasksStore.getState()
   const hosts = sidebarHosts()
 
+  const viewState = useViewStore.getState()
   const plan = computeSessionRevealPlan({
     sessionId,
     sessionsById: sessionsState.byId,
@@ -182,7 +191,9 @@ export function revealSession(
     noProjects: projectsState.noProjects,
     projectGroups: projectsState.projectGroups,
     hosts,
-    globalPins: useSettingsStore.getState().settings.appearance.sidebarPins === 'global',
+    away: awayHosts(),
+    sessionStatusFilters: viewState.sessionStatusFilters,
+    flat: useSettingsStore.getState().settings.appearance.sidebarArrangement === 'flat',
     draftedIds: draftedIds(),
     shownBotIds: parseShownProjectBotIds(shownProjectBotIdsKey(useBotsStore.getState().byId)),
     fallbackTitle: i18n.t('app:newSession'),
@@ -205,6 +216,13 @@ export function revealSession(
     if (viewPatch.collapsedProjects) next.collapsedProjects = viewPatch.collapsedProjects
     if (viewPatch.expandedParents) next.expandedParents = viewPatch.expandedParents
     if (viewPatch.allRowsShown) next.allRowsShown = viewPatch.allRowsShown
+
+    // Unfold the owning Activity bar explorer view when revealing a session inside it.
+    // Top-level Pinned opens via `collapsedProjects[PINNED_GROUP]` above.
+    if (!plan.expandCollapsedKeys.includes(PINNED_GROUP) && s.activityViewCollapsed.projects) {
+      next.activityViewCollapsed = { ...s.activityViewCollapsed, projects: false }
+      expanded = true
+    }
 
     if (source === 'manual') {
       if (s.sidebarView !== 'projects') {
@@ -242,6 +260,8 @@ export function locateUnavailableMessage(
       return i18n.t('sidebar:nav.locateSessionUnavailable.archivedProject')
     case 'host-filtered':
       return i18n.t('sidebar:nav.locateSessionUnavailable.hostFiltered')
+    case 'status-filtered':
+      return i18n.t('sidebar:nav.locateSessionUnavailable.statusFiltered')
     case 'unlisted':
       return i18n.t('sidebar:nav.locateSessionUnavailable.unlisted')
     case 'not-found':
@@ -278,9 +298,15 @@ export function useActiveSessionLocateState(): ActiveSessionLocateState {
   const others = useOtherHosts()
   const hostFilter = useViewStore((s) => s.hostFilter)
   const hostOrder = useViewStore((s) => s.hostOrder)
+  const hostWorkspaces = useSettingsStore((s) => s.settings.hostWorkspaces)
+  const sessionStatusFilters = useViewStore((s) => s.sessionStatusFilters)
   const hosts = useMemo(
-    () => (others.length > 0 ? shownHosts(others, hostFilter, hostOrder) : null),
-    [others, hostFilter, hostOrder],
+    () => (others.length > 0 ? shownHosts(others, hostFilter, hostOrder, hostWorkspaces) : null),
+    [others, hostFilter, hostOrder, hostWorkspaces],
+  )
+  const away = useMemo(
+    () => others.filter((host) => isAway(host.connection)).map((host) => host.id),
+    [others],
   )
   const shownBotKey = useBotsStore((s) => shownProjectBotIdsKey(s.byId))
   const shownBotIds = useMemo(() => parseShownProjectBotIds(shownBotKey), [shownBotKey])
@@ -289,9 +315,12 @@ export function useActiveSessionLocateState(): ActiveSessionLocateState {
     return checkSessionRevealAvailability({
       sessionId,
       sessionsById: s.byId,
+      childrenOf: (parentId) => childSummaries(s.byId, parentId),
       projects,
       tasks,
       hosts,
+      away,
+      sessionStatusFilters,
       shownBotIds,
       hostOfPath,
       keys: SIDEBAR_REVEAL_KEYS,

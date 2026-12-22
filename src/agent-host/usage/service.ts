@@ -149,6 +149,8 @@ export function startUsageService(
         const reader = resolveReader(agentId)
         if (!reader) continue
         const extraPaths = request.extraPaths?.[agentId]
+        const excludePaths = request.excludePaths?.[agentId]
+        const peerPaths = request.peerPaths?.[agentId]
         const ignoreCursor = ignoreCursors.has(agentId)
         const context: ScanContext = {
           env: request.envs[agentId] ?? {},
@@ -156,6 +158,8 @@ export function startUsageService(
           platform: request.platform,
           signal: controller.signal,
           ...(extraPaths && extraPaths.length > 0 ? { extraPaths } : {}),
+          ...(excludePaths && excludePaths.length > 0 ? { excludePaths } : {}),
+          ...(peerPaths && peerPaths.length > 0 ? { peerPaths } : {}),
           cursor: (id) => (ignoreCursor ? null : store.cursor(id)),
           commit: (rows, cursor) => {
             if (store.write(rows, cursor) > 0) changed.call()

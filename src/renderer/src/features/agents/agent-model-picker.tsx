@@ -4,6 +4,7 @@
 // Left rail lists roles (when provided) and agents. Clicking a rail slot only previews
 // that agent's card on the right; picking a model switches agent and model together.
 
+import { ChooseModelsRows } from '@renderer/components/providers/choose-models'
 import {
   prefersReducedMotion,
   usePrefersReducedMotion,
@@ -44,6 +45,7 @@ import {
   formatProviderBalance,
   hasUsableBoundProvider,
   hasUsableEffortChoices,
+  isKettuManagedModelChoice,
   isProviderKeyQuota,
   isProviderUnreachable,
   providerEffortOptionId,
@@ -58,7 +60,14 @@ import {
   type ProviderSwitchMode,
   type SessionProviderTarget,
 } from '@shared/agent-providers'
-import type { ModelProvider, ProviderProtocol } from '@shared/providers'
+import { resolveModelPickerFillList } from '@shared/model-picker-fill'
+import {
+  defaultProviderModelId,
+  offeredProviderModels,
+  providerModelsCleared,
+  type ModelProvider,
+  type ProviderProtocol,
+} from '@shared/providers'
 import {
   resolveModelDisambiguators,
   type ModelDisambiguationItem,
@@ -115,6 +124,7 @@ import {
   useSwitchLine,
 } from '@renderer/features/session/composer/switch-options'
 import {
+  pickScopeKey,
   useSelectPick,
   useSelectPicks,
   useSwitchPicks,
@@ -130,6 +140,7 @@ import {
   agentNeed,
   canStart,
   preparedConfig,
+  sameHarnessSwitchFallback,
   startConfig,
 } from '@renderer/features/session/new-session/start-options'
 import { peerSpeedOptionIds } from '@shared/speed-option'
@@ -165,6 +176,7 @@ import {
   useAgentOptionsStore,
 } from '@renderer/stores/agent-options'
 import {
+  clearedBoundProvidersFor,
   recordRecentMenuModel,
   refreshHostProviderModels,
   rememberAgentModelSelection,
@@ -261,6 +273,8 @@ export interface UnifiedModelPick {
 export interface AgentModelPickerProps {
   /** Host whose agents and options this picker shows; null for this computer. */
   hostId: string | null
+  /** Owning session id when `surface === 'session'`; isolates optimistic picks per session. */
+  sessionId?: string | null
   /** Currently active agent (or pending switch target); null when none is chosen yet. */
   agentId: AgentId | null
   /** Agents shown in the rail. */
@@ -332,7 +346,7 @@ export interface AgentModelPickerProps {
   /** Notified whenever the viewed agent slot in the rail changes. */
   onViewedAgentChange?: (agentId: AgentId) => void
   /** Additional setting rows rendered directly beneath Thinking Level (e.g. Permission mode row). */
-  extraSettings?: ReactNode
+  extraSettings?: ReactNode | ((side: 'left' | 'right') => ReactNode)
   /** Custom footer action (e.g. Insert / Update button). */
   footerAction?: ReactNode
   /** Side-docked panel beside the picker (mutually exclusive with More models). */
@@ -404,6 +418,7 @@ const POPUP_CLOSE_SETTLE_MS = 260
 
 export const AgentModelPicker = memo(function AgentModelPicker({
   hostId,
+  sessionId = null,
   agentId,
   agents,
   config,
@@ -766,14 +781,26 @@ export const AgentModelPicker = memo(function AgentModelPicker({
   const currentSelectOpts = currentConfig.filter(isModelConfigSelect)
   const currentSwitchOpts = currentConfig.filter((o) => o.type === 'boolean')
 
+  const currentPickScope = pickScopeKey([
+    surface,
+    hostId,
+    sessionId,
+    activeAgentId,
+    pendingSwitch,
+    effectiveActiveProvider?.providerId ?? null,
+    owner ?? null,
+  ])
   const noopSelect: Select = useCallback(() => Promise.resolve(true), [])
   const currentOptionHandler = onChangeOption ?? noopSelect
   const [curModelVal, pickCurModel] = useSelectPick(currentModelOpt, currentOptionHandler, {
     showPending: true,
+    scopeKey: currentPickScope,
   })
-  const [curEffortVal, pickCurEffort] = useSelectPick(currentEffortOpt, currentOptionHandler)
-  const curSelectPicks = useSelectPicks(currentOptionHandler)
-  const curSwitchPicks = useSwitchPicks(currentOptionHandler)
+  const [curEffortVal, pickCurEffort] = useSelectPick(currentEffortOpt, currentOptionHandler, {
+    scopeKey: currentPickScope,
+  })
+  const curSelectPicks = useSelectPicks(currentOptionHandler, currentPickScope)
+  const curSwitchPicks = useSwitchPicks(currentOptionHandler, currentPickScope)
 
   const botOwnLists = useMemo(
     () =>
@@ -959,7 +986,8 @@ export const AgentModelPicker = memo(function AgentModelPicker({
     }
     if (!shownOptions) return []
     const mergedPicks = { ...(shownStoredPicks ?? {}), ...(viewOverrides[shownId] ?? {}) }
-    return startConfig(shownOptions, mergedPicks, { startMode: true })
+    const fallback = sameHarnessSwitchFallback(originalAgentId, shownId, originalConfig)
+    return startConfig(shownOptions, mergedPicks, { startMode: true, fallback })
   }, [
     isRolesView,
     shownId,
@@ -1044,7 +1072,7 @@ export const AgentModelPicker = memo(function AgentModelPicker({
     }> = []
     for (const binding of shownProviderConfig.bindings) {
       const provider = providerById.get(binding.providerId)
-      if (!provider) continue
+      if (!provider || providerModelsCleared(provider)) continue
       const route = resolveProviderRoute(shownHarnessId, provider, binding)
       const protocol = routeUpstreamProtocol(route)
       if (!protocol) continue
@@ -1052,6 +1080,10 @@ export const AgentModelPicker = memo(function AgentModelPicker({
     }
     return items
   }, [providerCapable, shownHarnessId, shownProviderConfig.bindings, providerById])
+  const clearedProviders =
+    providerCapable && shownHarnessId
+      ? clearedBoundProvidersFor(shownHarnessId, shownProviderConfig, shownProviders)
+      : []
 
   const shownActiveProvider: SessionProviderView | null = viewingCurrent
     ? effectiveActiveProvider
@@ -1133,13 +1165,7 @@ export const AgentModelPicker = memo(function AgentModelPicker({
       (!hasUsableEffortChoices(rawShownEffortOpt) || shownOfficialDisabled)
     ) {
       const first = boundProviders[0]!
-      const available = first.provider.models.filter((m) => !m.missingUpstream)
-      const modelId =
-        first.mainModel ||
-        available.find((m) => m.enabled)?.id ||
-        available[0]?.id ||
-        first.provider.models[0]?.id ||
-        ''
+      const modelId = first.mainModel || defaultProviderModelId(first.provider)
       if (modelId) {
         return {
           view: { providerId: first.provider.id, protocol: first.protocol, model: modelId },
@@ -1239,19 +1265,23 @@ export const AgentModelPicker = memo(function AgentModelPicker({
     order?: readonly string[]
     hasFavorites?: boolean
   }>(() => {
+    const isNativeModel = (m: PickerModel): boolean =>
+      !isKettuManagedModelChoice(basePicker.byValue.get(m.id)?.choice ?? { value: m.id })
     if (!useGroupedMenu || !shownHarnessId || !shownId) {
-      return { direct: basePicker.models, more: basePicker.more, sources: new Map() }
+      return {
+        direct: basePicker.models.filter(isNativeModel),
+        more: basePicker.more.filter(isNativeModel),
+        sources: new Map(),
+      }
     }
     const allRows: PickerModel[] = []
     const disambiguationItems: ModelDisambiguationItem[] = []
     // Where each row's model comes from: told in the card head, not by headings in the list.
     const sources = new Map<string, RowSource>()
     const turnsApply = !isBotMode && viewingCurrent && hasTurns
-    // Exclude Kettu-managed `kettu_*` providers (including stale persisted option caches) from
-    // the native/official group so they never duplicate the Kettu Model Providers section below.
-    const officialAll = [...basePicker.models, ...basePicker.more].filter(
-      (m) => !m.id.startsWith('kettu_'),
-    )
+    // Exclude Kettu-managed synthetic providers (`kettu_*`, `custom:kettu:*`, `group: "kettu"`)
+    // from the native/official group so stale cached entries never leak or duplicate providers.
+    const officialAll = [...basePicker.models, ...basePicker.more].filter(isNativeModel)
     // When official source is disabled, hide all official models except the active model of an
     // existing official session that already has turns, so historical sessions stay identifiable.
     const keepLegacyOfficialCurrent =
@@ -1342,9 +1372,7 @@ export const AgentModelPicker = memo(function AgentModelPicker({
                 : null,
         warn: isDown,
       }
-      const available = provider.models.filter((m) => !m.missingUpstream)
-      const enabled = available.filter((m) => m.enabled)
-      const candidateModels = enabled.length > 0 ? [...enabled] : [...available]
+      const candidateModels = offeredProviderModels(provider)
       const ensureIds = [
         shownActiveProvider?.providerId === provider.id ? shownActiveProvider.model : '',
         candidateModels.length === 0 ? mainModel : '',
@@ -1767,6 +1795,15 @@ export const AgentModelPicker = memo(function AgentModelPicker({
         }
       })
 
+  const chooseModels = (
+    <ChooseModelsRows
+      providers={clearedProviders}
+      hostId={hostId}
+      onLeave={() => changeOpen(false)}
+      className="mx-0.5 my-1 self-stretch"
+    />
+  )
+
   // Non-ready or 0-model state card body.
   const hasCardSettings = Boolean(
     shownEfforts.length > 0 ||
@@ -1896,6 +1933,7 @@ export const AgentModelPicker = memo(function AgentModelPicker({
           <AgentMark agent={shownStatus.id} size={28} hostId={hostId} />
           <div className="kettu-agent-picker__state-title">{title}</div>
           <div className="kettu-agent-picker__state-desc">{desc}</div>
+          {chooseModels}
           {hostId === null && (
             <button
               type="button"
@@ -2005,8 +2043,13 @@ export const AgentModelPicker = memo(function AgentModelPicker({
             {t('agentPicker.noModelSourcesTitle', { agent: shownStatus.name })}
           </div>
           <div className="kettu-agent-picker__state-desc">
-            {t('agentPicker.noModelSourcesDesc')}
+            {t(
+              clearedProviders.length > 0
+                ? 'agentPicker.noModelsTickedDesc'
+                : 'agentPicker.noModelSourcesDesc',
+            )}
           </div>
+          {chooseModels}
           {hostId === null && (
             <button
               type="button"
@@ -2291,7 +2334,12 @@ export const AgentModelPicker = memo(function AgentModelPicker({
           cardKey={viewed}
           cardEnter={cardEnter}
           cardBody={cardBody}
-          fillList={!isRolesView}
+          fillList={resolveModelPickerFillList({
+            isRolesView,
+            useGroupedMenu,
+            groupedHasFavorites: groupedSplit.hasFavorites,
+            flatHasFavorites: shownLists.hasFavorites,
+          })}
           order={useGroupedMenu ? groupedSplit.order : undefined}
           allowReselect={isRolesView || !closeOnSelect}
           triggerMorphKey={triggerMorphKey}
@@ -2452,6 +2500,7 @@ export const AgentModelPicker = memo(function AgentModelPicker({
           more={
             isRolesView || reading || cardBody ? [] : useGroupedMenu ? groupedMore : basePicker.more
           }
+          listFooter={isRolesView ? undefined : chooseModels}
           moreFilter={(m, query) => {
             const words = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
             if (words.length === 0) return true

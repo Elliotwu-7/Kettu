@@ -9,7 +9,7 @@ import {
 } from '@shared/marketplace'
 import type { McpServerInsight, McpToolChanges } from '@shared/mcp-insight'
 import type { AgentId } from '@shared/thread'
-import { agentName, menuAgents, usableAgents } from '@renderer/stores/agents'
+import { agentName, menuAgents } from '@renderer/stores/agents'
 import { isPageHidden, subscribePageVisibility } from '@renderer/lib/page-visibility'
 import { useHostScope, type HostScope } from '@renderer/stores/host-scope'
 import { busyKey } from '@renderer/stores/marketplace'
@@ -104,7 +104,6 @@ function useAttentionSummaryForScope(scope: HostScope): AttentionSummary {
   const skillUpdates = scope.useMarketplaceStore((s) => s.skillUpdates)
   const plugins = scope.useMarketplaceStore((s) => s.plugins)
   const communityInstalled = scope.useMarketplaceStore((s) => s.communityInstalled)
-  const workflowUpdateRisks = scope.useMarketplaceStore((s) => s.workflowUpdateRisks)
   const { entries: workflows } = useHostWorkflows(scope.hostId)
   const { plugins: nativePlugins } = useNativePlugins()
   const themesState = useThemesStore((s) => s.state)
@@ -136,7 +135,6 @@ function useAttentionSummaryForScope(scope: HostScope): AttentionSummary {
       nativePlugins,
       includeLocalNative,
       workflows,
-      workflowUpdateRisks,
       standings: communityInstalled?.standings ?? null,
       installedThemes,
       themeFailed: Boolean(scope.hostId === null && themesState.failed),
@@ -178,7 +176,6 @@ function useAttentionSummaryForScope(scope: HostScope): AttentionSummary {
     nativePlugins,
     includeLocalNative,
     workflows,
-    workflowUpdateRisks,
     communityInstalled,
     themesState.installed,
     themesState.failed,
@@ -205,7 +202,6 @@ export function useLocalMarketplaceSummary(): MarketplaceUpdateSummary {
   const skillUpdates = useMarketplaceStore((s) => s.skillUpdates)
   const plugins = useMarketplaceStore((s) => s.plugins)
   const communityInstalled = useMarketplaceStore((s) => s.communityInstalled)
-  const workflowUpdateRisks = useMarketplaceStore((s) => s.workflowUpdateRisks)
   const { entries: workflows } = useHostWorkflows(null)
   const { plugins: nativePlugins } = useNativePlugins()
   const themesState = useThemesStore((s) => s.state)
@@ -237,7 +233,6 @@ export function useLocalMarketplaceSummary(): MarketplaceUpdateSummary {
       nativePlugins,
       includeLocalNative,
       workflows,
-      workflowUpdateRisks,
       standings: communityInstalled?.standings ?? null,
       installedThemes,
       themeFailed: Boolean(themesState.failed),
@@ -256,7 +251,6 @@ export function useLocalMarketplaceSummary(): MarketplaceUpdateSummary {
     nativePlugins,
     includeLocalNative,
     workflows,
-    workflowUpdateRisks,
     communityInstalled,
     themesState.installed,
     themesState.failed,
@@ -334,7 +328,7 @@ export function useCommunityLine(id: string, installed: string | null): string |
 /** The agents that may get Kettu's tools, those turned off, and the switch that changes one. */
 export function useKettuSwitches() {
   const { useAgentsStore, useSettingsStore } = useHostScope()
-  const agents = useAgentsStore(useShallow((s) => usableAgents(s.order, s.byId)))
+  const agents = useAgentsStore(useShallow((s) => menuAgents(s.order, s.byId)))
   const off = useSettingsStore((s) => s.settings.mcp.kettu.off)
   const [error, setError] = useState<string | null>(null)
   const set = (agentId: AgentId, enabled: boolean) => {

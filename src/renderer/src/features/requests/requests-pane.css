@@ -210,6 +210,9 @@
 }
 
 .kr-table-wrap {
+  --glide-fill-bg: var(--bg-hover);
+  position: relative;
+  isolation: isolate;
   --kr-table-min-width: 436px;
   width: 100%;
   min-width: 0;
@@ -246,9 +249,6 @@
   font-size: calc(12.5px * var(--type-scale-small));
   text-align: left;
   color: var(--text-secondary);
-}
-.kr-row:hover {
-  background: var(--bg-hover);
 }
 .kr-row[data-open] {
   background: var(--bg-selected);
@@ -507,6 +507,24 @@
 }
 .kr-raw {
   margin: 0;
+}
+.kr-raw-error {
+  display: flex;
+  align-items: flex-start;
+  gap: calc(6px * var(--spacing-scale));
+  margin: 0;
+  padding: 7px calc(14px * var(--spacing-scale));
+  border-top: var(--hairline) solid var(--danger-border);
+  border-bottom: var(--hairline) solid var(--danger-border);
+  background: var(--danger-tint);
+  font-size: var(--text-small);
+  line-height: 17px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.kr-raw-error svg {
+  flex: none;
+  margin-top: 2px;
 }
 
 .kr-skel-card {

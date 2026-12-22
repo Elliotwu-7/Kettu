@@ -10,7 +10,10 @@ import { useTranslation } from 'react-i18next'
 import {
   deriveFleetCardGroups,
   FLEET_UPDATE_ROW,
+  fleetHarnessNowTargetOf,
+  resolveActiveWaitingHarnessTarget,
   type FleetHarnessItem,
+  type FleetHarnessNowTarget,
 } from '@shared/fleet-harness-updates'
 import {
   canAnswerUpdateConfirmation,
@@ -18,6 +21,7 @@ import {
   isActionableManualSkipReason,
   isManualDaemonSkipReason,
   type FleetNodeSnapshot,
+  type FleetSummary,
 } from '@shared/fleet-updates'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { CommandLine } from '@renderer/components/command-line'
@@ -31,6 +35,14 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
+import { Button } from '@renderer/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@renderer/components/ui/dialog'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { SetButton } from '@renderer/features/settings/controls'
@@ -74,9 +86,8 @@ import {
   skipFailedFleetHarness,
   skipFleetHarnessUpdates,
   stopFleetHarnessUpdate,
-  updateFleetHarnessNow,
 } from './harness-updates'
-import { UpdateMark } from './update-parts'
+import { UpdateMark, UpdateNowDialog } from './update-parts'
 
 const MINUTE = 60_000
 
@@ -119,7 +130,11 @@ function nodeTone(node: FleetNodeSnapshot): 'bad' | 'warn' | 'new' | null {
   return null
 }
 
-function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
+function nodeSubtext(
+  node: FleetNodeSnapshot,
+  t: TFunction<'updates'>,
+  summary: Pick<FleetSummary, 'shouldHoldSelfRestart' | 'selfRestartHoldHosts'>,
+): string {
   switch (node.phase) {
     case 'available':
       return t('fleet.nodeAvailable')
@@ -133,7 +148,15 @@ function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
     case 'ready':
       return t('fleet.nodeReady', { version: node.targetVersion ?? '' })
     case 'ready_self_hold':
-      return t('fleet.nodeReadySelfHold', { version: node.targetVersion ?? '' })
+      if (!summary.shouldHoldSelfRestart) {
+        return t('fleet.nodeReady', { version: node.targetVersion ?? '' })
+      }
+      return summary.selfRestartHoldHosts.length > 0
+        ? t('fleet.nodeReadySelfHoldHosts', {
+            version: node.targetVersion ?? '',
+            hosts: summary.selfRestartHoldHosts.join(t('fleet.hostSeparator')),
+          })
+        : t('fleet.nodeReadySelfHold', { version: node.targetVersion ?? '' })
     case 'waiting_idle':
       return t('fleet.nodeWaitingIdle')
     case 'awaiting_confirmation':
@@ -216,9 +239,21 @@ export function FleetUpdateCard() {
   const flash = useContext(FlashContext)
   const now = useClock((at) => Math.floor(at / MINUTE)) * MINUTE
   const [dialog, setDialog] = useState<ActiveFleetDialog | null>(null)
+  const [confirmNow, setConfirmNow] = useState<FleetHarnessNowTarget | null>(null)
+  const [shownConfirmNow, setShownConfirmNow] = useState<FleetHarnessNowTarget | null>(null)
   const [expandedCommands, setExpandedCommands] = useState<Record<string, boolean>>({})
 
   const hasRemoteHosts = fleet.summary.nodes.some((n) => !n.isSelf)
+  const activeConfirmNow =
+    !isWeb && hasRemoteHosts
+      ? resolveActiveWaitingHarnessTarget(fleet.harnesses.items, confirmNow)
+      : null
+  if (confirmNow && !activeConfirmNow) {
+    setConfirmNow(null)
+  } else if (activeConfirmNow && activeConfirmNow !== shownConfirmNow) {
+    setShownConfirmNow(activeConfirmNow)
+  }
+
   if (isWeb || !hasRemoteHosts) return null
 
   const view = deriveFleetViewModel(fleet, { now, t })
@@ -468,7 +503,7 @@ export function FleetUpdateCard() {
                             <span className="k-num">{node.progress ?? 0}%</span>
                           </span>
                         ) : (
-                          <small>{nodeSubtext(node, t)}</small>
+                          <small>{nodeSubtext(node, t, fleet.summary)}</small>
                         )}
                       </div>
                       <div className="ui-sg-control k-fleet-actions">
@@ -778,7 +813,7 @@ export function FleetUpdateCard() {
                         <SetButton
                           variant="secondary"
                           size="sm"
-                          onClick={() => void updateFleetHarnessNow(item.hostId, item.agentId)}
+                          onClick={() => setConfirmNow(fleetHarnessNowTargetOf(item))}
                         >
                           {t('harness.now')}
                         </SetButton>
@@ -817,6 +852,18 @@ export function FleetUpdateCard() {
         pendingActions={pendingActions}
         onClose={() => setDialog(null)}
       />
+      {shownConfirmNow && (
+        <UpdateNowDialog
+          agentId={shownConfirmNow.agentId}
+          name={shownConfirmNow.name}
+          hostId={shownConfirmNow.hostId}
+          hostName={shownConfirmNow.hostName}
+          open={activeConfirmNow !== null}
+          onOpenChange={(open) => {
+            if (!open) setConfirmNow(null)
+          }}
+        />
+      )}
     </>
   )
 }
@@ -866,30 +913,25 @@ export function FleetTaskDialog({
       node.manualCommand ??
       (variant === 'container' ? containerManualUpdateCommand(node.targetVersion) : 'kettu update')
     return (
-      <AlertDialog open={open} onOpenChange={(next) => !next && onClose()}>
-        <AlertDialogContent className="gap-0 px-5.5 pt-5 pb-4.5 data-[size=default]:sm:max-w-[460px]">
-          <AlertDialogHeader>
-            <AlertDialogTitle>
+      <Dialog protected surface="update" open={open} onOpenChange={(next) => !next && onClose()}>
+        <DialogContent size="confirm" showCloseButton>
+          <DialogHeader>
+            <DialogTitle>
               {variant === 'foreground'
                 ? t('fleet.dialogForegroundTitle', { host })
                 : t('fleet.taskOldDaemonTitle', { host })}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
+            </DialogTitle>
+            <DialogDescription>
               {variant === 'container'
                 ? t('fleet.dialogContainerBody', { host })
                 : variant === 'foreground'
                   ? t('fleet.dialogForegroundBody', { host })
                   : t('fleet.dialogOldDaemonBody', { host })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <div className="mt-3.5">
-            <CommandLine command={command} wrap />
-          </div>
-          <AlertDialogFooter className="mt-4.5">
-            <AlertDialogAction onClick={onClose}>{t('close')}</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+            </DialogDescription>
+          </DialogHeader>
+          <CommandLine command={command} wrap />
+        </DialogContent>
+      </Dialog>
     )
   }
 
@@ -898,19 +940,16 @@ export function FleetTaskDialog({
     const host = node.isSelf ? t('fleet.thisComputer') : node.name
     const version = node.targetVersion ?? ''
     return (
-      <AlertDialog open={open} onOpenChange={(next) => !next && onClose()}>
-        <AlertDialogContent className="gap-0 px-5.5 pt-5 pb-4.5 data-[size=default]:sm:max-w-[440px]">
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('fleet.taskLinkOnlyTitle', { host, version })}</AlertDialogTitle>
-            <AlertDialogDescription>
+      <Dialog protected surface="update" open={open} onOpenChange={(next) => !next && onClose()}>
+        <DialogContent size="confirm" showCloseButton>
+          <DialogHeader>
+            <DialogTitle>{t('fleet.taskLinkOnlyTitle', { host, version })}</DialogTitle>
+            <DialogDescription>
               {t('fleet.dialogLinkOnlyBody', { host, version })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter className="mt-4.5">
-            <AlertDialogAction onClick={onClose}>{t('close')}</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+            </DialogDescription>
+          </DialogHeader>
+        </DialogContent>
+      </Dialog>
     )
   }
 
@@ -928,9 +967,7 @@ export function FleetTaskDialog({
 
   const title = hasUnsaved
     ? t('fleet.taskUnsavedTitle', { host, count: node.unsavedFiles })
-    : hasBackground
-      ? t('fleet.taskBackgroundTitle', { host, count: node.backgroundTerminals })
-      : t('fleet.taskBusyTitle', { host })
+    : t('fleet.dialogConfirmTitle', { host })
 
   const body = hasUnsaved
     ? t('fleet.dialogUnsavedBody', { host, count: node.unsavedFiles })
@@ -954,16 +991,19 @@ export function FleetTaskDialog({
     if (skipped) onClose()
   }
 
+  const offersWhenIdle = !hasUnsaved && Boolean(conf?.choices.includes('whenIdle'))
+  const offersNow = Boolean(conf?.choices.includes('now'))
+
   return (
-    <AlertDialog open={open} onOpenChange={(next) => !next && onClose()}>
-      <AlertDialogContent className="gap-0 px-5.5 pt-5 pb-4.5 data-[size=default]:sm:max-w-[460px]">
+    <AlertDialog protected surface="update" open={open} onOpenChange={(next) => !next && onClose()}>
+      <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{body}</AlertDialogDescription>
         </AlertDialogHeader>
 
         {node.terminalDetails.length > 0 && (
-          <ul className="mt-3.5 flex max-h-56 flex-col gap-1.5 overflow-y-auto rounded-lg border border-border-subtle bg-subtle px-3 py-2 text-caption">
+          <ul className="flex max-h-56 flex-col divide-y divide-border-soft overflow-y-auto rounded-[8px] border border-border-soft bg-(--dialog-well) text-caption">
             {node.terminalDetails.map((detail, index) => {
               const project = detail.projectPath
                 ? detail.projectPath.split(/[\\/]/).filter(Boolean).at(-1)
@@ -971,29 +1011,23 @@ export function FleetTaskDialog({
               return (
                 <li
                   key={`${detail.pid ?? 'term'}-${index}-${detail.title}`}
-                  className="flex items-center gap-2 text-primary"
+                  className="flex min-h-8 items-center gap-2 px-3 py-1.5 text-primary"
                 >
-                  <Glyph
-                    icon={ComputerTerminal01Icon}
-                    size={12}
-                    className="shrink-0 text-tertiary"
-                  />
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
-                    {detail.title}
-                  </span>
+                  <Glyph icon={ComputerTerminal01Icon} size={13} className="shrink-0 text-icon" />
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.title}</span>
                   {project && (
-                    <span className="max-w-24 shrink-0 truncate text-[11px] text-tertiary">
+                    <span className="max-w-24 shrink-0 truncate text-small text-tertiary">
                       {project}
                     </span>
                   )}
                   {detail.pid && (
-                    <span className="shrink-0 font-mono text-[11px] text-tertiary tabular">
+                    <span className="shrink-0 font-mono text-small text-tertiary tabular">
                       PID {detail.pid}
                     </span>
                   )}
                   <span
                     className={cn(
-                      'shrink-0 text-[11px]',
+                      'shrink-0 text-small',
                       detail.background ? 'font-medium text-danger' : 'text-tertiary',
                     )}
                   >
@@ -1003,7 +1037,7 @@ export function FleetTaskDialog({
               )
             })}
             {remainingTerminals > 0 && (
-              <li className="pl-5 text-[11px] text-tertiary">
+              <li className="px-3 py-1.5 text-small text-tertiary">
                 {t('fleet.moreTerminals', { count: remainingTerminals })}
               </li>
             )}
@@ -1011,25 +1045,39 @@ export function FleetTaskDialog({
         )}
 
         {confirmError && (
-          <p role="alert" className="mt-3 text-caption text-danger">
+          <p role="alert" className="text-caption text-danger">
             {confirmError}
           </p>
         )}
 
-        <AlertDialogFooter className="mt-4.5">
-          <AlertDialogCancel disabled={busy}>{t('common:actions.cancel')}</AlertDialogCancel>
+        <AlertDialogFooter className="sm:flex-wrap">
           {node.id && (
-            <SetButton
-              variant="secondary"
+            <Button
+              variant="outline"
               size="md"
-              loading={pendingAction === 'confirm:cancel'}
+              className="sm:mr-auto"
               disabled={busy && pendingAction !== 'confirm:cancel'}
               onClick={() => void handleSkip()}
             >
+              {pendingAction === 'confirm:cancel' && (
+                <TurnDots phase="working" className="size-3" />
+              )}
               {t('fleet.skipHost')}
-            </SetButton>
+            </Button>
           )}
-          {!hasUnsaved && conf?.choices.includes('whenIdle') && (
+          <AlertDialogCancel disabled={busy}>{t('common:actions.cancel')}</AlertDialogCancel>
+          {offersNow && offersWhenIdle && (
+            <Button
+              variant="outline"
+              size="md"
+              disabled={busy}
+              onClick={() => void handleConfirm('now')}
+            >
+              {pendingAction === 'confirm:now' && <TurnDots phase="working" className="size-3" />}
+              {hasBackground ? t('fleet.stopAndRestart') : t('fleet.restartNow')}
+            </Button>
+          )}
+          {offersWhenIdle && (
             <AlertDialogAction disabled={busy} onClick={() => void handleConfirm('whenIdle')}>
               {pendingAction === 'confirm:whenIdle' && (
                 <TurnDots phase="working" className="size-3" />
@@ -1037,12 +1085,8 @@ export function FleetTaskDialog({
               {t('fleet.restartWhenIdle')}
             </AlertDialogAction>
           )}
-          {conf?.choices.includes('now') && (
-            <AlertDialogAction
-              variant={hasUnsaved || hasBackground ? 'destructive' : 'default'}
-              disabled={busy}
-              onClick={() => void handleConfirm('now')}
-            >
+          {offersNow && !offersWhenIdle && (
+            <AlertDialogAction disabled={busy} onClick={() => void handleConfirm('now')}>
               {pendingAction === 'confirm:now' && <TurnDots phase="working" className="size-3" />}
               {hasUnsaved
                 ? t('fleet.restartWithoutSaving')

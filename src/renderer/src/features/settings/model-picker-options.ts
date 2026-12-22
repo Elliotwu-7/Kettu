@@ -3,12 +3,13 @@ import { harnessOf } from '@shared/agents'
 import {
   decodeProviderModelChoice,
   encodeProviderModelChoice,
+  isKettuManagedModelChoice,
   protocolsForModel,
   resolveProviderRoute,
   supportsModelProviders,
   type AgentProvidersConfig,
 } from '@shared/agent-providers'
-import type { ModelProvider } from '@shared/providers'
+import { offeredProviderModels, providerModelsCleared, type ModelProvider } from '@shared/providers'
 import {
   resolveModelDisambiguators,
   type ModelDisambiguationItem,
@@ -77,26 +78,29 @@ export function modelGroups(
 
   const option = options?.config.find((o) => o.category === 'model' && o.type === 'select')
   const rawOfficialChoices = (option?.choices ?? []).filter(
-    (choice) => choice.shownAs === undefined && !choice.value.startsWith('kettu_'),
+    (choice) => choice.shownAs === undefined && !isKettuManagedModelChoice(choice),
   )
   const officialReads =
     rawOfficialChoices.length > 0 ? modelLists(rawOfficialChoices, undefined).all : undefined
 
   if (!officialDisabled) {
+    const byGroup = new Map<string | null, RawSettingsGroup>()
     for (const choice of rawOfficialChoices) {
       const group = choice.group ?? null
-      const last = rawGroups.at(-1)
+      const existing = byGroup.get(group)
       const entry = { choice, rawModelId: rawChoiceModelId(choice) }
-      if (last && last.group === group) {
-        last.models.push(entry)
+      if (existing) {
+        existing.models.push(entry)
       } else {
-        rawGroups.push({
+        const created: RawSettingsGroup = {
           key: `official:${rawGroups.length}:${group ?? ''}`,
           group,
           sourceId: group ? `official:${group}` : '',
           sourceName: group ?? officialLabel,
           models: [entry],
-        })
+        }
+        byGroup.set(group, created)
+        rawGroups.push(created)
       }
     }
   }
@@ -105,11 +109,9 @@ export function modelGroups(
     const byId = new Map(providerCtx.providers.map((p) => [p.id, p]))
     for (const binding of providerCtx.config.bindings) {
       const provider = byId.get(binding.providerId)
-      if (!provider) continue
+      if (!provider || providerModelsCleared(provider)) continue
       if (resolveProviderRoute(harnessId, provider, binding).kind === 'unavailable') continue
-      const available = provider.models.filter((m) => !m.missingUpstream)
-      const enabled = available.filter((m) => m.enabled)
-      const candidates = enabled.length > 0 ? enabled : available
+      const candidates = offeredProviderModels(provider)
       const list = (
         candidates.length > 0
           ? candidates

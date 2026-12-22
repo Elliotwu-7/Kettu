@@ -267,6 +267,7 @@ const onSshVaultChanged = subscribe('ssh-vault:changed')
 const onRemoteChanged = subscribe('remote:changed')
 const onRemoteUserForwardsChanged = subscribe('remote:user-forwards-changed')
 const onRemoteInboxChanged = subscribe('remote:inbox-changed')
+const onRemoteInboxAsks = subscribe('remote:inbox-asks')
 const onRemoteTransferEvent = subscribe('remote:transfer-event')
 const onConfigSyncChanged = subscribe('config-sync:changed')
 const onIslandChanged = subscribe('island:changed')
@@ -423,6 +424,8 @@ const api: KettuApi = {
     inboxStatus: () => invoke('remote:inbox-status'),
     chooseInboxDir: () => invoke('remote:inbox-choose-dir'),
     openInboxDir: () => invoke('remote:inbox-open-dir'),
+    pendingInboxAsks: () => invoke('remote:inbox-asks-pending'),
+    answerInboxAsk: (askId, receive) => invoke('remote:inbox-answer', askId, receive),
     listHostPorts: () => invoke('remote:list-host-ports'),
     downloadFile: (input) => invoke('remote:download-file', input),
     downloadArchive: (input) => invoke('remote:download-archive', input),
@@ -435,6 +438,7 @@ const api: KettuApi = {
     onChanged: onRemoteChanged,
     onUserForwardsChanged: onRemoteUserForwardsChanged,
     onInboxChanged: onRemoteInboxChanged,
+    onInboxAsks: onRemoteInboxAsks,
     onTransferEvent: onRemoteTransferEvent,
     onPairing: onRemotePairing,
   },
@@ -512,10 +516,11 @@ const api: KettuApi = {
     refresh: () => invoke('sharing:refresh'),
     connect: (token, accountId) => invoke('sharing:connect', token, accountId),
     remove: () => invoke('sharing:remove'),
-    publish: (id, version, target, access) =>
-      invoke('sharing:publish', id, version, target, access),
+    publish: (id, version, target, access, code) =>
+      invoke('sharing:publish', id, version, target, access, code ?? null),
     update: (id, version) => invoke('sharing:update', id, version),
-    setAccess: (id, access) => invoke('sharing:set-access', id, access),
+    setAccess: (id, access, code) => invoke('sharing:set-access', id, access, code ?? null),
+    setCode: (id, code) => invoke('sharing:set-code', id, code),
     newCode: (id) => invoke('sharing:new-code', id),
     openLink: (id) => invoke('sharing:open-link', id),
     visitors: (id) => invoke('sharing:visitors', id),
@@ -565,7 +570,7 @@ const api: KettuApi = {
     onGlobalStatusChanged: onGlobalShortcutStatusChanged,
   },
   themes: {
-    get: () => invoke('themes:get'),
+    get: (options) => (options?.force ? invoke('themes:refresh') : invoke('themes:get')),
     install: () => invoke('themes:install'),
     installFolder: () => invoke('themes:install-folder'),
     replace: (token) => invoke('themes:replace', token),
@@ -605,6 +610,9 @@ const api: KettuApi = {
     chooseMcpbFile: () => invoke('dialog:choose-mcpb-file'),
     chooseExtensionFile: () => invoke('dialog:choose-extension-file'),
     choosePublishZip: () => invoke('dialog:choose-publish-zip'),
+    chooseMigrationFolder: (defaultPath = null) =>
+      invoke('dialog:choose-migration-folder', defaultPath),
+    chooseMigrationPackage: (mode = 'auto') => invoke('dialog:choose-migration-package', mode),
     chooseShell: () => invoke('dialog:choose-shell'),
     exportConversation: (title, markdown) => invoke('dialog:export-conversation', title, markdown),
     exportUsage: (name, format, content) => invoke('dialog:export-usage', name, format, content),
@@ -696,6 +704,7 @@ const api: KettuApi = {
     hide: (id) => invoke('browser:hide', id),
     close: (id) => invoke('browser:close', id),
     newTab: (id) => invoke('browser:new-tab', id),
+    restoreTab: (id, url) => invoke('browser:restore-tab', id, url),
     selectTab: (id, tab) => invoke('browser:select-tab', id, tab),
     closeTab: (id, tab) => invoke('browser:close-tab', id, tab),
     revokeTab: (id, tab) => invoke('browser:revoke-tab', id, tab),
@@ -728,6 +737,10 @@ const api: KettuApi = {
     answerAsk: (id, outcome) => invoke('browser:answer-ask', id, outcome),
     answerOrigin: (id, requestId, decision) =>
       invoke('browser:answer-origin', id, requestId, decision),
+    answerDialog: (id, dialogId, accept, promptText = null) =>
+      invoke('browser:answer-dialog', id, dialogId, accept, promptText),
+    acceptCertError: (id, certErrorId) => invoke('browser:accept-cert-error', id, certErrorId),
+    revokeCertException: (id, origin) => invoke('browser:revoke-cert-exception', id, origin),
     allowedSites: () => invoke('browser:allowed-sites'),
     removeAllowedSite: (projectPath, origin) =>
       invoke('browser:remove-allowed-site', projectPath, origin),

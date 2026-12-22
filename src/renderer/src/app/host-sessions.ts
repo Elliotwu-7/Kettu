@@ -6,6 +6,7 @@
 // and its terminals' events go to the terminals, which attach again on each new connection.
 
 import type { HostEvent, Project, ProjectGroup, SessionSummary } from '@shared/agent-host'
+import type { HostSettingsPart } from '@shared/remote/host-admin'
 import type { HostStatus } from '@shared/remote/hosts'
 import type { TerminalEvent } from '@shared/terminal-host'
 import {
@@ -20,7 +21,13 @@ import {
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { readJson, removeKey, writeRaw } from '@renderer/lib/storage'
 import { forgetHostAgentOptions, readHostAgentOptions } from '@renderer/stores/agent-options'
-import { forgetHostAgents, readHostAgents, useAgentsStore } from '@renderer/stores/agents'
+import {
+  forgetHostAgents,
+  readHostAgents,
+  setHostAgentOrder,
+  useAgentsStore,
+} from '@renderer/stores/agents'
+import { forgetHostBotPrepared } from '@renderer/features/bots/bot-prepared'
 import { forgetHostBotCommands } from '@renderer/stores/bot-commands'
 import { clearHostFileClipboard } from '@renderer/stores/files'
 import { forgetHostGit } from '@renderer/stores/git'
@@ -98,6 +105,13 @@ export function goneHosts(lists: readonly string[], hosts: readonly HostStatus[]
 
 // The hosts whose lists were read since launch; a kept list may lack what a pane shows.
 const listed = new Set<string>()
+// Open hosts whose latest initial list sync failed before settling.
+const failedLists = new Set<string>()
+const hostListsListeners = new Set<(hostId: string) => void>()
+
+function notifyHostListsChanged(hostId: string): void {
+  for (const listener of [...hostListsListeners]) listener(hostId)
+}
 
 // Per-host monotonic connection epoch bumped on every open, closed, and teardown transition so
 // stale in-flight reads cannot overwrite newer state or resurrect closed hosts.
@@ -129,10 +143,24 @@ export function hostListed(hostId: string): boolean {
   return listed.has(hostId)
 }
 
+/** Whether the host's latest open-connection list sync failed. */
+export function hostListsFailed(hostId: string): boolean {
+  return failedLists.has(hostId)
+}
+
+/** Subscribes to per-host list sync state transitions (open, listed, failed, closed, forgotten). */
+export function subscribeHostLists(listener: (hostId: string) => void): () => void {
+  hostListsListeners.add(listener)
+  return () => {
+    hostListsListeners.delete(listener)
+  }
+}
+
 function forget(hostId: string): void {
   bumpHostEpoch(hostId)
   openHosts.delete(hostId)
   listed.delete(hostId)
+  failedLists.delete(hostId)
   forgetArchivedHost(hostId)
   useSessionsStore.getState().setAll([], hostId, { clearHydrated: true })
   useProjectsStore.getState().setAll([], hostId)
@@ -142,10 +170,12 @@ function forget(hostId: string): void {
   forgetHostAgents(hostId)
   forgetHostAgentOptions(hostId)
   forgetHostBotCommands(hostId)
+  forgetHostBotPrepared(hostId)
   forgetHostGit(hostId)
   clearHostSessionBrowserTabs(hostId)
   clearHostFileClipboard(hostId)
   markHostsDirty([hostId])
+  notifyHostListsChanged(hostId)
 }
 
 async function readLists(hostId: string, epoch: number): Promise<boolean> {
@@ -164,15 +194,25 @@ async function readLists(hostId: string, epoch: number): Promise<boolean> {
     useProjectsStore.getState().setAll(projects, hostId)
     useProjectsStore.getState().setNoProject(hostId, noProject)
     useProjectsStore.getState().setProjectGroups(hostId, projectGroups)
+    // Wait one microtask so `useSessionsStore.setAll`'s queued microtask flush commits `byId`
+    // before `hostListed(hostId)` flips to true and notifies list subscribers.
+    await Promise.resolve()
+    if (!isCurrent()) return false
     listed.add(hostId)
+    failedLists.delete(hostId)
+    notifyHostListsChanged(hostId)
     return true
   } catch (error) {
     console.warn(`Could not read the sessions of host ${hostId}`, error)
+    if (isCurrent()) {
+      failedLists.add(hostId)
+      notifyHostListsChanged(hostId)
+    }
     return false
   }
 }
 
-/** The host's agents and their options, for the menus of its projects. */
+/** The host's agents, cached options, and persisted agent order, for the menus of its projects. */
 function readAgents(hostId: string, epoch: number): void {
   const shouldApply = (): boolean => isCurrentOpenEpoch(hostId, epoch)
   readHostAgents(hostId, { shouldApply }).catch((error: unknown) =>
@@ -181,6 +221,22 @@ function readAgents(hostId: string, epoch: number): void {
   readHostAgentOptions(hostId, { shouldApply }).catch((error: unknown) =>
     console.warn(`Could not read the agent options of host ${hostId}`, error),
   )
+  readHostAgentOrder(hostId, { shouldApply }).catch((error: unknown) =>
+    console.warn(`Could not read the settings of host ${hostId}`, error),
+  )
+}
+
+async function readHostAgentOrder(
+  hostId: string,
+  options?: { shouldApply?: () => boolean },
+): Promise<void> {
+  if (!window.kettu.hosts?.request) return
+  const part = (await window.kettu.hosts.request(hostId, 'settings.get', undefined)) as
+    HostSettingsPart | undefined
+  if (options?.shouldApply && !options.shouldApply()) return
+  if (part && Array.isArray(part.agentOrder)) {
+    setHostAgentOrder(hostId, part.agentOrder)
+  }
 }
 
 /**
@@ -589,6 +645,8 @@ export function initHostSessions(handlers: HostSessionHandlers): void {
       case 'open': {
         const epoch = bumpHostEpoch(hostId)
         openHosts.add(hostId)
+        failedLists.delete(hostId)
+        notifyHostListsChanged(hostId)
         readAgents(hostId, epoch)
         void readLists(hostId, epoch).then((ok) => {
           if (ok && isCurrentOpenEpoch(hostId, epoch)) handlers.opened(hostId)
@@ -599,6 +657,8 @@ export function initHostSessions(handlers: HostSessionHandlers): void {
       case 'closed':
         bumpHostEpoch(hostId)
         openHosts.delete(hostId)
+        failedLists.delete(hostId)
+        notifyHostListsChanged(hostId)
         handlers.closed(hostId)
         break
       case 'resync':

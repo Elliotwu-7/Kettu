@@ -15,10 +15,10 @@ import { useTranslation } from 'react-i18next'
 import { mediaKindOfName, type CarriedMedia } from '@shared/media'
 import { Dialog, DialogPortal, DialogTitle } from '@renderer/components/ui/dialog'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { isLocallyOpenablePath } from '@renderer/features/files/wsl-local'
 import { PaneIcon, PanelButton } from '@renderer/features/shell/panel-button'
 import { bytes as formatBytes, fileUrlPath, relativePath } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
-import { hostOfPath } from '@renderer/lib/host-paths'
 import {
   fileManagerName,
   formatShortcut,
@@ -667,8 +667,8 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
     if (!path) return null
     const { projectPath } = request
     const inFiles = !!projectPath && relativePath(path, projectPath) !== path
-    // Neither a browser nor this computer has a file manager of another host's.
-    if (!inFiles && (isWeb || (!!projectPath && hostOfPath(projectPath) !== null))) return null
+    // Neither a browser nor this computer has a file manager of another host's (except local WSL 2 on Windows).
+    if (!inFiles && (isWeb || (!!projectPath && !isLocallyOpenablePath(projectPath)))) return null
     return {
       inFiles,
       show: () => openAttachmentPath({ type: 'file', uri }, projectPath),
@@ -804,17 +804,18 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
         onKeyDown={onKeyDown}
         className="fixed inset-0 z-50 flex flex-col text-foreground outline-none app-region-no-drag"
       >
+        {/* The band stays empty under the window controls, so their close is never beside the
+            viewer's own. */}
+        {hasBand && <div aria-hidden className="h-(--title-bar) shrink-0 app-region-drag" />}
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: closing ? 0 : 1 }}
           transition={fade}
-          // Level with the window controls: on macOS its controls sit below the gap above the
-          // sheets, as the sidebar header's do; elsewhere it is as tall as the band.
+          // On macOS level with the traffic lights: its controls sit below the gap above the
+          // sheets, as the sidebar header's do. Elsewhere it is a row of its own under the band.
           className={cn(
             'flex shrink-0 items-center gap-3 pr-2.5 pl-5 app-region-drag',
-            hasBand
-              ? 'h-(--title-bar) pr-[calc(100vw-env(titlebar-area-x,0px)-env(titlebar-area-width,100vw)+10px)]'
-              : 'h-top-bar pl-[calc(36px+var(--traffic-lights))]',
+            hasBand ? 'h-(--title-bar)' : 'h-top-bar pl-[calc(36px+var(--traffic-lights))]',
           )}
         >
           {/* The name gives way first and keeps its extension; the facts leave a narrow bar and

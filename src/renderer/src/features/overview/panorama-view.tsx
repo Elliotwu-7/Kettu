@@ -1,6 +1,6 @@
 // Overview View 2 · Panorama (1040px centered single column):
 // 1. Top 4 Pulse Cards (Needs review, Running in parallel, Computers/Local load via watchLoad, Plan quota ring)
-// 2. Live Work (direct flat list with type filters, shimmer status, live elapsed timer, Pause/Takeover/Stop/Open)
+// 2. Live Work (direct flat list with type filters, shimmer status, live elapsed timer, Cancel/Takeover/Stop/Resume/Open)
 // 3. Recent Delivery Wall (last 24h read-only: PRs & completed deliveries + recent Artifact paper thumbnails)
 // 4. Bots & Upcoming Routines (2-column footer; auto-hides empty column or whole section)
 
@@ -31,10 +31,12 @@ import { openBotChat } from '@renderer/features/bots/open-bot-chat'
 import { sessionLinkProps } from '@renderer/features/session/open-link'
 import { planResetShort } from '@renderer/features/sidebar/plan-usage'
 import { sessionPullRequests } from '@renderer/features/sidebar/session-prs'
+import { CancelTaskDialog } from '@renderer/features/tasks/task-menu'
 import { TaskRing } from '@renderer/features/tasks/task-ring'
 import { basename, clockTime, limitShort, longAgo, shortDuration } from '@renderer/lib/format'
 import { artifactHost, botHost, errorMessage, host, routineHost } from '@renderer/lib/host'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
+import { pageGlide } from '@renderer/lib/page-glide'
 import { accountAgents, tightestAccountOf } from '@renderer/lib/plan-readings'
 import { useNow } from '@renderer/lib/use-now'
 import {
@@ -62,6 +64,11 @@ import {
 } from '@renderer/stores/view'
 import { useHostName, useNamesHosts } from '@renderer/stores/window-host'
 import { matchesOverviewHostFilter, type LiveJobKind, type PanoramaLiveJob } from './use-overview'
+
+const glideLive = pageGlide('.k-ov-live-row')
+const glideDeliveries = pageGlide('.k-ov-pr-row')
+const glideBots = pageGlide('.k-ov-bot-row')
+const glideRoutines = pageGlide('.k-ov-routine-row')
 
 const DAY_MS = 24 * 60 * 60_000
 
@@ -113,8 +120,19 @@ export function PanoramaView({
 
   const [jobFilter, setJobFilter] = useState<LiveJobFilter>('all')
   const [tickNow, setTickNow] = useState(() => Date.now())
-  const [busyJobId, setBusyJobId] = useState<string | null>(null)
-  const [runningRoutineId, setRunningRoutineId] = useState<string | null>(null)
+  const [busyJobIds, setBusyJobIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [runningRoutineIds, setRunningRoutineIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [cancelTaskId, setCancelTaskId] = useState<string | null>(null)
+  const busyJobIdsRef = useRef<Set<string>>(new Set())
+  const runningRoutineIdsRef = useRef<Set<string>>(new Set())
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // Tick every second only when there are live jobs so elapsed durations advance smoothly.
   const hasRunningJobs = liveJobs.some((j) => j.state === 'running' || j.state === 'needs-you')
@@ -387,14 +405,83 @@ export function PanoramaView({
       .slice(0, 3)
   }, [routinesById, now, hostFilter])
 
-  const handleStopOrPauseJob = async (job: PanoramaLiveJob) => {
-    if (busyJobId) return
-    setBusyJobId(job.id)
+  const addBusyJob = (jobId: string): boolean => {
+    if (busyJobIdsRef.current.has(jobId)) return false
+    busyJobIdsRef.current.add(jobId)
+    setBusyJobIds((prev) => {
+      if (prev.has(jobId)) return prev
+      const next = new Set(prev)
+      next.add(jobId)
+      return next
+    })
+    return true
+  }
+
+  const removeBusyJob = (jobId: string): void => {
+    busyJobIdsRef.current.delete(jobId)
+    if (!mountedRef.current) return
+    setBusyJobIds((prev) => {
+      if (!prev.has(jobId)) return prev
+      const next = new Set(prev)
+      next.delete(jobId)
+      return next
+    })
+  }
+
+  const addRunningRoutine = (routineId: string): boolean => {
+    if (runningRoutineIdsRef.current.has(routineId)) return false
+    runningRoutineIdsRef.current.add(routineId)
+    setRunningRoutineIds((prev) => {
+      if (prev.has(routineId)) return prev
+      const next = new Set(prev)
+      next.add(routineId)
+      return next
+    })
+    return true
+  }
+
+  const removeRunningRoutine = (routineId: string): void => {
+    runningRoutineIdsRef.current.delete(routineId)
+    if (!mountedRef.current) return
+    setRunningRoutineIds((prev) => {
+      if (!prev.has(routineId)) return prev
+      const next = new Set(prev)
+      next.delete(routineId)
+      return next
+    })
+  }
+
+  const cancelTargetTask = useMemo(() => {
+    if (loading || !cancelTaskId) return null
+    const liveJob = liveJobs.find(
+      (job) => job.kind === 'workflow' && job.taskId === cancelTaskId && job.canCancel,
+    )
+    if (!liveJob || busyJobIds.has(liveJob.id)) return null
+    const summary = tasksById[cancelTaskId]
+    if (!summary || summary.archivedAt !== null || summary.status !== 'running') return null
+    return summary
+  }, [loading, cancelTaskId, liveJobs, busyJobIds, tasksById])
+
+  // Dismiss stale confirmation state immediately when the workflow finishes, leaves running,
+  // disappears, or starts cancelling, so a later return to running never reopens an old dialog.
+  if (cancelTaskId !== null && cancelTargetTask === null) {
+    setCancelTaskId(null)
+  }
+
+  const handleRequestCancelWorkflow = (job: PanoramaLiveJob) => {
+    if (job.kind !== 'workflow' || !job.canCancel || !job.taskId) return
+    if (busyJobIdsRef.current.has(job.id)) return
+    const task = tasksById[job.taskId]
+    if (!task || task.archivedAt !== null || task.status !== 'running') return
+    setCancelTaskId(task.id)
+  }
+
+  const handleStopJob = async (job: PanoramaLiveJob) => {
+    if (job.kind === 'workflow') return
+    if (!addBusyJob(job.id)) return
     try {
-      if (job.kind === 'workflow') {
-        await host('tasks.cancel', { taskId: job.targetId })
-      } else if (job.kind === 'routine' && job.runId) {
-        await host('routines.cancelRun', { runId: job.runId })
+      if (job.kind === 'routine' && job.runId) {
+        await useRoutinesStore.getState().cancelRun(job.targetId, job.runId)
       } else if (job.sessionId) {
         await host('sessions.cancel', { sessionId: job.sessionId })
       }
@@ -402,19 +489,18 @@ export function PanoramaView({
     } catch (caught) {
       toast(errorMessage(caught))
     } finally {
-      setBusyJobId(null)
+      removeBusyJob(job.id)
     }
   }
 
   const handleResumeJob = async (job: PanoramaLiveJob) => {
-    if (busyJobId || !job.sessionId) return
-    setBusyJobId(job.id)
+    if (!job.sessionId || !addBusyJob(job.id)) return
     try {
       await host('sessions.resumeInterrupted', { sessionId: job.sessionId })
     } catch (caught) {
       toast(errorMessage(caught))
     } finally {
-      setBusyJobId(null)
+      removeBusyJob(job.id)
     }
   }
 
@@ -437,15 +523,14 @@ export function PanoramaView({
   }
 
   const handleRunRoutineNow = async (routineId: string, name: string) => {
-    if (runningRoutineId) return
-    setRunningRoutineId(routineId)
+    if (!addRunningRoutine(routineId)) return
     try {
       await useRoutinesStore.getState().runNow(routineId)
       toast(t('workbench.panorama.routines.startedToast', { name }))
     } catch (caught) {
       toast(errorMessage(caught))
     } finally {
-      setRunningRoutineId(null)
+      removeRunningRoutine(routineId)
     }
   }
 
@@ -455,14 +540,21 @@ export function PanoramaView({
         <div className="k-ov-pano-inner" aria-busy="true">
           <div className="k-ov-pulse-grid">
             {Array.from({ length: 4 }).map((_, idx) => (
-              <div key={idx} className="k-ov-surface-card p-3.5 flex flex-col gap-2">
+              <div
+                key={idx}
+                data-kettu-slot="overview-card"
+                className="k-ov-surface-card p-3.5 flex flex-col gap-2"
+              >
                 <Skeleton className="h-3 w-20" />
                 <Skeleton className="h-6 w-24" />
                 <Skeleton className="h-3 w-36" />
               </div>
             ))}
           </div>
-          <div className="k-ov-surface-card p-3.5 flex flex-col gap-3">
+          <div
+            data-kettu-slot="overview-card"
+            className="k-ov-surface-card p-3.5 flex flex-col gap-3"
+          >
             {Array.from({ length: 3 }).map((_, idx) => (
               <Skeleton key={idx} className="h-10 w-full" />
             ))}
@@ -484,7 +576,12 @@ export function PanoramaView({
         {/* 1. Top 4-Tile Pulse Strip */}
         <div className="k-ov-pulse-grid">
           {/* Card 1: Needs review */}
-          <button type="button" className="k-ov-pulse-card" onClick={onGoToReview}>
+          <button
+            type="button"
+            data-kettu-slot="overview-card"
+            className="k-ov-pulse-card"
+            onClick={onGoToReview}
+          >
             <div className="k-ov-pulse-card__top">
               <span>{t('workbench.panorama.pulse.review')}</span>
               <span
@@ -513,6 +610,7 @@ export function PanoramaView({
           {/* Card 2: Running in parallel */}
           <button
             type="button"
+            data-kettu-slot="overview-card"
             className="k-ov-pulse-card"
             onClick={() => liveSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
           >
@@ -532,7 +630,7 @@ export function PanoramaView({
           </button>
 
           {/* Card 3: Computers / Local Load (live via watchLoad) */}
-          <div className="k-ov-pulse-card k-ov-pulse-card--static">
+          <div data-kettu-slot="overview-card" className="k-ov-pulse-card k-ov-pulse-card--static">
             <div className="k-ov-pulse-card__top">
               <span>
                 {hostMetrics.multiHost
@@ -591,7 +689,12 @@ export function PanoramaView({
           </div>
 
           {/* Card 4: Plan Quota */}
-          <button type="button" className="k-ov-pulse-card" onClick={openUsage}>
+          <button
+            type="button"
+            data-kettu-slot="overview-card"
+            className="k-ov-pulse-card"
+            onClick={openUsage}
+          >
             <div className="k-ov-pulse-card__top">
               <span>{t('workbench.panorama.pulse.quota')}</span>
               {quota && (
@@ -671,7 +774,7 @@ export function PanoramaView({
             )}
           </div>
 
-          <div className="k-ov-surface-card">
+          <div ref={glideLive} data-kettu-slot="overview-card" className="k-ov-surface-card">
             {filteredLiveJobs.length === 0 ? (
               <div className="k-ov-empty-inline">
                 <span>
@@ -690,7 +793,13 @@ export function PanoramaView({
                 const bot = job.botId ? botsById[job.botId] : undefined
                 const elapsedMs = Math.max(0, tickNow - job.startedAt)
                 const remoteLabel = namesHosts && hostFilter === null ? hostName(job.hostId) : null
-                const rowBusy = busyJobId === job.id
+                const rowBusy = busyJobIds.has(job.id)
+                const canCancelWorkflow =
+                  job.kind === 'workflow' &&
+                  job.canCancel &&
+                  task !== undefined &&
+                  task.archivedAt === null &&
+                  task.status === 'running'
 
                 return (
                   <div key={job.id} className="k-ov-live-row">
@@ -758,21 +867,24 @@ export function PanoramaView({
                           <Button variant="outline" size="xs" onClick={() => handleOpenJob(job)}>
                             {t('workbench.panorama.live.takeover')}
                           </Button>
-                        ) : job.canPause ? (
+                        ) : canCancelWorkflow ? (
                           <Button
-                            variant="outline"
+                            variant="destructive-tint"
                             size="xs"
                             disabled={rowBusy}
-                            onClick={() => void handleStopOrPauseJob(job)}
+                            aria-label={t('workbench.panorama.live.cancelWorkflowAria', {
+                              name: job.title,
+                            })}
+                            onClick={() => handleRequestCancelWorkflow(job)}
                           >
-                            {t('workbench.panorama.live.pause')}
+                            {t('workbench.panorama.live.cancel')}
                           </Button>
                         ) : job.canStop ? (
                           <Button
                             variant="destructive-tint"
                             size="xs"
                             disabled={rowBusy}
-                            onClick={() => void handleStopOrPauseJob(job)}
+                            onClick={() => void handleStopJob(job)}
                           >
                             {t('workbench.panorama.live.stop')}
                           </Button>
@@ -805,7 +917,7 @@ export function PanoramaView({
           </div>
 
           {!hasAnyDelivery ? (
-            <div className="k-ov-surface-card">
+            <div data-kettu-slot="overview-card" className="k-ov-surface-card">
               <div className="k-ov-empty-inline">
                 <span>{t('workbench.panorama.delivery.empty')}</span>
               </div>
@@ -813,7 +925,11 @@ export function PanoramaView({
           ) : (
             <div className="k-ov-delivery-grid">
               {/* Left column: PRs + Completed Tasks/Bot Deliveries */}
-              <div className="k-ov-surface-card">
+              <div
+                ref={glideDeliveries}
+                data-kettu-slot="overview-card"
+                className="k-ov-surface-card"
+              >
                 {recentDeliveries.length === 0 ? (
                   <div className="k-ov-empty-inline">
                     <span>{t('workbench.panorama.delivery.emptyPr')}</span>
@@ -925,7 +1041,7 @@ export function PanoramaView({
               </div>
 
               {/* Right column: Recent Artifacts paper thumbnails */}
-              <div className="k-ov-surface-card">
+              <div data-kettu-slot="overview-card" className="k-ov-surface-card">
                 {recentArtifacts.length === 0 ? (
                   <div className="k-ov-empty-inline">
                     <span>{t('workbench.panorama.delivery.emptyArtifacts')}</span>
@@ -987,7 +1103,7 @@ export function PanoramaView({
                     </span>
                   </div>
                 </div>
-                <div className="k-ov-surface-card">
+                <div ref={glideBots} data-kettu-slot="overview-card" className="k-ov-surface-card">
                   {enabledBots.map((bot) => {
                     const isBusy = bot.status === 'running' || bot.activeCount > 0
                     const isNeedsYou = bot.status === 'needs_you' || bot.needsYouCount > 0
@@ -1050,7 +1166,11 @@ export function PanoramaView({
                     <Icon icon={ArrowRight01Icon} size={13} />
                   </Button>
                 </div>
-                <div className="k-ov-surface-card">
+                <div
+                  ref={glideRoutines}
+                  data-kettu-slot="overview-card"
+                  className="k-ov-surface-card"
+                >
                   {upcomingRoutines.map((rt) => {
                     const nextAt = rt.nextRunAt!
                     const countdownText = planResetShort(nextAt, now)
@@ -1058,7 +1178,7 @@ export function PanoramaView({
                       ? basename(hostPath(rt.projectPath))
                       : ts('project.noProject')
                     const runningNow =
-                      runningRoutineId === rt.id ||
+                      runningRoutineIds.has(rt.id) ||
                       Boolean(rt.activeRun && isActiveRun(rt.activeRun.status))
 
                     return (
@@ -1103,6 +1223,20 @@ export function PanoramaView({
           </div>
         )}
       </div>
+      {cancelTargetTask && (
+        <CancelTaskDialog
+          task={cancelTargetTask}
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setCancelTaskId(null)
+          }}
+          onCancelStart={(task) => addBusyJob(`task:${task.id}`)}
+          onCancelled={(task) =>
+            toast(t('workbench.panorama.live.cancelledToast', { name: task.title }))
+          }
+          onCancelSettled={(task) => removeBusyJob(`task:${task.id}`)}
+        />
+      )}
     </div>
   )
 }

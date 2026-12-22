@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -1737,6 +1737,220 @@ describe('a turn', () => {
     ])
     query.finish()
     await running
+  })
+
+  it('separates CLAUDE_CODE_MAX_CONTEXT_TOKENS from autoCompactWindow across stream, result, and readContext (#7257)', async () => {
+    const custom = await setup()
+    custom.sdk.settings = {
+      autoCompactWindow: 272_000,
+      model: 'group/ds-auto[1m]',
+      modelSettings: {
+        'group/ds-auto': { autoCompactWindow: 160_000 },
+        'group/ds-open': { autoCompactWindow: 'auto' },
+      },
+      env: {
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1048576',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+      },
+    }
+    const localTarget = new Target()
+    const { sessionId: localId } = await custom.connection.newSession('/repo')
+    custom.connection.register(localId, localTarget)
+
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        stream(query, {
+          type: 'message_start',
+          message: {
+            id: 'msg_1',
+            model: 'group/ds-auto[1m]',
+            usage: { input_tokens: 1_000, cache_read_input_tokens: 24_000 },
+          },
+        }),
+        assistant(query, 'msg_1', [{ type: 'text', text: 'Done' }], {
+          message: {
+            id: 'msg_1',
+            model: 'group/ds-auto[1m]',
+            content: [{ type: 'text', text: 'Done' }],
+            usage: { input_tokens: 1_000, output_tokens: 500, cache_read_input_tokens: 24_000 },
+          },
+        }),
+      )
+      query.finish({
+        usage: { input_tokens: 1_000, output_tokens: 500, cache_read_input_tokens: 24_000 },
+        modelUsage: {
+          'group/ds-auto[1m]': {
+            inputTokens: 1_000,
+            outputTokens: 500,
+            cacheReadInputTokens: 24_000,
+            cacheCreationInputTokens: 0,
+            // Claude Code clamps modelUsage.contextWindow to autoCompactWindow (160k).
+            contextWindow: 160_000,
+          },
+        },
+        total_cost_usd: 0.02,
+      })
+    }
+
+    await custom.connection.prompt(localId, [{ type: 'text', text: 'Hi' }])
+    expect(localTarget.thread.session.usage).toMatchObject({
+      used: 25_500,
+      size: 1_048_576,
+      autoCompactWindow: 160_000,
+    })
+
+    // readContext also separates 1M model max from the 160k autoCompactWindow even when Claude
+    // Code reports maxTokens: 160_000 without rawMaxTokens.
+    custom.sdk.context = {
+      model: 'group/ds-auto[1m]',
+      totalTokens: 25_500,
+      maxTokens: 160_000,
+      categories: [
+        { name: 'Messages', tokens: 25_500 },
+        { name: 'Free space', tokens: 134_500 },
+      ],
+    }
+    const breakdown = await custom.connection.readContext!(localId, '/repo', {})
+    expect(breakdown).toMatchObject({
+      used: 25_500,
+      size: 1_048_576,
+      autoCompactWindow: 160_000,
+    })
+    expect(breakdown!.categories.find((c) => c.name === 'Free space')?.tokens).toBe(
+      1_048_576 - 25_500,
+    )
+
+    // Switching to a model with `autoCompactWindow: "auto"` clears the threshold while keeping 1M max.
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_2', [{ type: 'text', text: 'Switched' }], {
+          message: {
+            id: 'msg_2',
+            model: 'group/ds-open[1m]',
+            content: [{ type: 'text', text: 'Switched' }],
+            usage: { input_tokens: 2_000, output_tokens: 100, cache_read_input_tokens: 25_000 },
+          },
+        }),
+      )
+      query.finish({
+        modelUsage: {
+          'group/ds-open[1m]': {
+            inputTokens: 2_000,
+            outputTokens: 100,
+            cacheReadInputTokens: 25_000,
+            cacheCreationInputTokens: 0,
+            contextWindow: 1_048_576,
+          },
+        },
+      })
+    }
+    await custom.connection.prompt(localId, [{ type: 'text', text: 'Next' }])
+    expect(localTarget.thread.session.usage?.size).toBe(1_048_576)
+    expect(localTarget.thread.session.usage?.autoCompactWindow).toBeUndefined()
+  })
+
+  it('retains rawMaxTokens model window when Claude Code clamps modelUsage.contextWindow to autoCompactWindow', async () => {
+    const custom = await setup()
+    custom.sdk.settings = { autoCompactWindow: 500_000 }
+    const localTarget = new Target()
+    const { sessionId: localId } = await custom.connection.newSession('/repo')
+    custom.connection.register(localId, localTarget)
+
+    custom.sdk.context = {
+      model: 'claude-opus-5',
+      totalTokens: 12_000,
+      maxTokens: 500_000,
+      rawMaxTokens: 1_000_000,
+      categories: [
+        { name: 'Messages', tokens: 12_000 },
+        { name: 'Free space', tokens: 988_000 },
+      ],
+    }
+    const snapshot = await custom.connection.readContext!(localId, '/repo', {})
+    expect(snapshot).toMatchObject({ size: 1_000_000, autoCompactWindow: 500_000 })
+
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_1', [{ type: 'text', text: 'Ok' }], {
+          message: {
+            id: 'msg_1',
+            model: 'claude-opus-5',
+            content: [{ type: 'text', text: 'Ok' }],
+            usage: { input_tokens: 1_000, output_tokens: 20, cache_read_input_tokens: 11_000 },
+          },
+        }),
+      )
+      query.finish({
+        modelUsage: {
+          'claude-opus-5': {
+            inputTokens: 1_000,
+            outputTokens: 20,
+            cacheReadInputTokens: 11_000,
+            cacheCreationInputTokens: 0,
+            contextWindow: 500_000,
+          },
+        },
+      })
+    }
+    await custom.connection.prompt(localId, [{ type: 'text', text: 'Go' }])
+    expect(localTarget.thread.session.usage).toMatchObject({
+      used: 12_020,
+      size: 1_000_000,
+      autoCompactWindow: 500_000,
+    })
+  })
+
+  it('keeps the model window when getContextUsage clamps rawMaxTokens to autoCompactWindow (#8841)', async () => {
+    const custom = await setup()
+    custom.sdk.settings = { autoCompactWindow: 400_000 }
+    const localTarget = new Target()
+    const { sessionId: localId } = await custom.connection.newSession('/repo')
+    custom.connection.register(localId, localTarget)
+    custom.sdk.context = {
+      model: 'claude-opus-5-6',
+      totalTokens: 12_000,
+      maxTokens: 400_000,
+      rawMaxTokens: 400_000,
+      categories: [
+        { name: 'Messages', tokens: 12_000 },
+        { name: 'Free space', tokens: 388_000 },
+      ],
+    }
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_1', [{ type: 'text', text: 'Ok' }], {
+          message: {
+            id: 'msg_1',
+            model: 'claude-opus-5-6',
+            content: [{ type: 'text', text: 'Ok' }],
+            usage: { input_tokens: 1_000, output_tokens: 20, cache_read_input_tokens: 11_000 },
+          },
+        }),
+      )
+      query.finish({
+        modelUsage: {
+          'claude-opus-5-6': {
+            inputTokens: 1_000,
+            outputTokens: 20,
+            cacheReadInputTokens: 11_000,
+            cacheCreationInputTokens: 0,
+            contextWindow: 1_000_000,
+          },
+        },
+      })
+    }
+    const window = { size: 1_000_000, autoCompactWindow: 400_000 }
+    for (const text of ['one', 'two']) {
+      await custom.connection.prompt(localId, [{ type: 'text', text }])
+      expect(localTarget.thread.session.usage).toMatchObject(window)
+      expect(await custom.connection.readContext!(localId, '/repo', {})).toMatchObject(window)
+    }
+    // A session no query runs for is read through a temporary one, which has no result of its own.
+    expect(await custom.connection.readContext!('closed', '/repo', {})).toMatchObject(window)
   })
 
   it('keeps the context it knows when a provider counts no tokens', async () => {
@@ -6568,7 +6782,7 @@ describe('subagents', () => {
     return { parent, children, query: () => query, turn }
   }
 
-  it("counts a subagent's context against the auto-compact window set for its model", async () => {
+  it("separates a subagent's model max context window from its model-specific autoCompactWindow", async () => {
     const s = await setup()
     s.sdk.settings = {
       autoCompactWindow: 500_000,
@@ -6578,10 +6792,33 @@ describe('subagents', () => {
       'claude-sonnet-5-5',
       'claude-haiku-5-5',
     ])
-    expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 500_000 })
-    expect(children[1]!.thread.session.usage).toMatchObject({ used: 12_012, size: 150_000 })
-    query().finish()
+    // Before result reports each model's max window, default 200k is kept as size; Haiku surfaces
+    // its narrower 150k autoCompactWindow while Sonnet waits for its 1M max window.
+    expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 200_000 })
+    expect(children[0]!.thread.session.usage?.autoCompactWindow).toBeUndefined()
+    expect(children[1]!.thread.session.usage).toMatchObject({
+      used: 12_012,
+      size: 200_000,
+      autoCompactWindow: 150_000,
+    })
+    query().finish({
+      modelUsage: {
+        'claude-sonnet-5-5': { contextWindow: 1_000_000 },
+        'claude-haiku-5-5': { contextWindow: 150_000 },
+      } as never,
+    })
     await turn
+    await settle()
+    expect(children[0]!.thread.session.usage).toMatchObject({
+      used: 10_012,
+      size: 1_000_000,
+      autoCompactWindow: 500_000,
+    })
+    expect(children[1]!.thread.session.usage).toMatchObject({
+      used: 12_012,
+      size: 200_000,
+      autoCompactWindow: 150_000,
+    })
   })
 
   it("names the model each subagent ran on, apart from its parent's model", async () => {
@@ -6607,11 +6844,12 @@ describe('subagents', () => {
     await turn
   })
 
-  it("narrows a subagent's window to its model's own once Claude Code reports it", async () => {
+  it("omits a wider autoCompactWindow on a subagent's smaller model window once Claude Code reports it", async () => {
     const s = await setup()
     s.sdk.settings = { autoCompactWindow: 500_000 }
-    const { children, query, turn } = await subagentsOn(s, ['claude-haiku-5-5'])
-    expect(children[0]!.thread.session.usage).toMatchObject({ size: 500_000 })
+    const { children, query, turn } = await subagentsOn(s, ['claude-haiku-5-5', 'claude-opus-5'])
+    expect(children[0]!.thread.session.usage).toMatchObject({ size: 200_000 })
+    expect(children[0]!.thread.session.usage?.autoCompactWindow).toBeUndefined()
     query().finish({
       modelUsage: {
         'claude-opus-5': { contextWindow: 1_000_000 },
@@ -6621,6 +6859,12 @@ describe('subagents', () => {
     await turn
     await settle()
     expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 200_000 })
+    expect(children[0]!.thread.session.usage?.autoCompactWindow).toBeUndefined()
+    expect(children[1]!.thread.session.usage).toMatchObject({
+      used: 12_012,
+      size: 1_000_000,
+      autoCompactWindow: 500_000,
+    })
   })
 })
 
@@ -8386,5 +8630,628 @@ describe('the connection', () => {
     } finally {
       s.connection.close()
     }
+  })
+
+  it('enforces workflow stepAllowedPaths in bypassPermissions and acceptEdits via PreToolUse and canUseTool (#8162)', async () => {
+    if (process.getuid?.() === 0) return
+    const s = await setup()
+    try {
+      const repo = await mkdtemp(path.join(os.tmpdir(), 'kettu-claude-step-paths-'))
+      dirs.push(repo)
+      await mkdir(path.join(repo, 'docs'), { recursive: true })
+      await mkdir(path.join(repo, 'src'), { recursive: true })
+      await writeFile(path.join(repo, 'docs', 'readme.md'), '# docs\n')
+      await writeFile(path.join(repo, 'src', 'outside.ts'), 'export const x = 1\n')
+      let hasSymlink = false
+      try {
+        await symlink(path.join(repo, 'src', 'outside.ts'), path.join(repo, 'docs', 'escape.ts'))
+        hasSymlink = true
+      } catch {
+        // Symlinks may be unavailable in restricted environments.
+      }
+
+      // 1. Session with stepAllowedPaths in fullAccess (bypassPermissions) registers a PreToolUse
+      //    matcher for file-mutating tools and never bypasses out-of-scope edits.
+      const { sessionId } = await s.connection.newSession(repo, {
+        fullAccess: true,
+        stepAllowedPaths: ['docs/'],
+      })
+      const target = new Target()
+      s.connection.register(sessionId, target)
+      const query = s.sdk.last
+      expect(query.options.permissionMode).toBe('bypassPermissions')
+      const stepHookEntry = query.options.hooks?.PreToolUse?.find(
+        (entry) => entry.matcher === '^(?:Write|Edit|MultiEdit|NotebookEdit)$',
+      )
+      expect(stepHookEntry).toBeDefined()
+      const preToolUse = stepHookEntry!.hooks[0]!
+
+      const runPreToolUse = (
+        toolName: string,
+        toolInput: Record<string, unknown>,
+        toolUseId: string,
+        agentId?: string,
+      ) =>
+        preToolUse(
+          {
+            hook_event_name: 'PreToolUse',
+            session_id: sessionId,
+            tool_name: toolName,
+            tool_input: toolInput,
+            tool_use_id: toolUseId,
+            ...(agentId ? { agent_id: agentId } : {}),
+          },
+          toolUseId,
+          { signal: new AbortController().signal },
+        )
+
+      // In-scope edit defers ({}) to Claude Code's native bypassPermissions mode with zero prompts.
+      expect(
+        await runPreToolUse('Edit', { file_path: path.join(repo, 'docs', 'readme.md') }, 'tu_in_1'),
+      ).toEqual({})
+      expect(target.asked).toHaveLength(0)
+
+      // Out-of-scope edit intercepts in PreToolUse, prompts without allow-with-updates, and denies on reject.
+      const outRejectPending = runPreToolUse(
+        'Edit',
+        { file_path: path.join(repo, 'src', 'outside.ts') },
+        'tu_out_reject',
+      )
+      await settle()
+      expect(target.asked).toHaveLength(1)
+      expect(target.asked[0]!.request.options.some((o) => o.kind === 'allow_always')).toBe(false)
+      target.asked[0]!.answer({ optionId: 'reject' })
+      expect(await outRejectPending).toEqual({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: REJECTED,
+        },
+      })
+
+      // Out-of-scope edit approved once allows in PreToolUse and does not double-prompt on fallback canUseTool.
+      const outAllowPending = runPreToolUse(
+        'Write',
+        { file_path: path.join(repo, 'src', 'outside.ts'), content: 'next' },
+        'tu_out_allow',
+      )
+      await settle()
+      expect(target.asked).toHaveLength(2)
+      target.asked[1]!.answer({ optionId: 'allow-once' })
+      expect(await outAllowPending).toEqual({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'allow',
+        },
+      })
+      expect(
+        await query.options.canUseTool!(
+          'Write',
+          { file_path: path.join(repo, 'src', 'outside.ts'), content: 'next' },
+          { signal: new AbortController().signal, toolUseID: 'tu_out_allow' },
+        ),
+      ).toEqual({
+        behavior: 'allow',
+        updatedInput: { file_path: path.join(repo, 'src', 'outside.ts'), content: 'next' },
+        toolUseID: 'tu_out_allow',
+      })
+      expect(target.asked).toHaveLength(2)
+
+      // Missing/unverifiable location and symlink escape fail closed and prompt.
+      const emptyPending = runPreToolUse('Edit', {}, 'tu_empty')
+      await settle()
+      expect(target.asked).toHaveLength(3)
+      target.asked[2]!.answer({ optionId: 'reject' })
+      expect(await emptyPending).toMatchObject({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+      })
+
+      const notebookPending = runPreToolUse(
+        'NotebookEdit',
+        { notebook_path: path.join(repo, 'src', 'analysis.ipynb') },
+        'tu_nb',
+      )
+      await settle()
+      expect(target.asked).toHaveLength(4)
+      target.asked[3]!.answer({ optionId: 'reject' })
+      expect(await notebookPending).toMatchObject({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+      })
+
+      if (hasSymlink) {
+        const symlinkPending = runPreToolUse(
+          'Edit',
+          { file_path: path.join(repo, 'docs', 'escape.ts') },
+          'tu_symlink',
+        )
+        await settle()
+        expect(target.asked).toHaveLength(5)
+        target.asked[4]!.answer({ optionId: 'reject' })
+        expect(await symlinkPending).toMatchObject({
+          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+        })
+      }
+      const askedBeforeDirect = target.asked.length
+
+      // Direct canUseTool callback under bypassPermissions: in-scope Edit and Bash auto-allow,
+      // while out-of-scope Edit routes through target.requestPermission instead of early-allowing.
+      expect(
+        await query.options.canUseTool!(
+          'Edit',
+          { file_path: path.join(repo, 'docs', 'readme.md') },
+          { signal: new AbortController().signal, toolUseID: 'tu_direct_in' },
+        ),
+      ).toMatchObject({ behavior: 'allow', toolUseID: 'tu_direct_in' })
+      expect(
+        await query.options.canUseTool!(
+          'Bash',
+          { command: 'echo ok' },
+          { signal: new AbortController().signal, toolUseID: 'tu_direct_bash' },
+        ),
+      ).toMatchObject({ behavior: 'allow', toolUseID: 'tu_direct_bash' })
+      expect(target.asked).toHaveLength(askedBeforeDirect)
+
+      const directOutPending = query.options.canUseTool!(
+        'Edit',
+        { file_path: path.join(repo, 'src', 'outside.ts') },
+        {
+          signal: new AbortController().signal,
+          toolUseID: 'tu_direct_out',
+          suggestions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }],
+        },
+      )
+      await settle()
+      expect(target.asked).toHaveLength(askedBeforeDirect + 1)
+      expect(target.asked.at(-1)!.request.options.some((o) => o.kind === 'allow_always')).toBe(
+        false,
+      )
+      target.asked.at(-1)!.answer({ optionId: 'reject' })
+      expect(await directOutPending).toMatchObject({ behavior: 'deny', toolUseID: 'tu_direct_out' })
+
+      // Native subagent editing outside allowed_paths also prompts on the subagent target.
+      const subTarget = new Target()
+      const childId = 'agent-sub-step'
+      s.connection.register(childId, subTarget)
+      ;(s.connection as unknown as { children: Map<string, string> }).children.set(
+        childId,
+        sessionId,
+      )
+      const subPending = runPreToolUse(
+        'MultiEdit',
+        { file_path: path.join(repo, 'src', 'outside.ts'), edits: [] },
+        'tu_sub_out',
+        childId,
+      )
+      await settle()
+      expect(subTarget.asked).toHaveLength(1)
+      subTarget.asked[0]!.answer({ optionId: 'reject' })
+      expect(await subPending).toMatchObject({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+      })
+
+      // 2. Switching to acceptEdits still enforces stepAllowedPaths via PreToolUse.
+      await s.connection.setConfigOption(sessionId, 'mode', 'acceptEdits')
+      expect(
+        await runPreToolUse(
+          'Edit',
+          { file_path: path.join(repo, 'docs', 'readme.md') },
+          'tu_ae_in',
+        ),
+      ).toEqual({})
+      const aeOutPending = runPreToolUse(
+        'Edit',
+        { file_path: path.join(repo, 'src', 'outside.ts') },
+        'tu_ae_out',
+      )
+      await settle()
+      expect(target.asked).toHaveLength(askedBeforeDirect + 2)
+      target.asked.at(-1)!.answer({ optionId: 'reject' })
+      expect(await aeOutPending).toMatchObject({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+      })
+
+      // 3. In plan mode, PreToolUse defers ({}) so native plan mode keeps workspace edits blocked.
+      await s.connection.setConfigOption(sessionId, 'mode', 'plan')
+      expect(
+        await runPreToolUse(
+          'Edit',
+          { file_path: path.join(repo, 'src', 'outside.ts') },
+          'tu_plan_out',
+        ),
+      ).toEqual({})
+      expect(target.asked).toHaveLength(askedBeforeDirect + 2)
+
+      // 4. Without stepAllowedPaths, zero-prompt bypassPermissions behavior is 100% preserved.
+      const unscoped = await s.connection.newSession(repo, { fullAccess: true })
+      const unscopedTarget = new Target()
+      s.connection.register(unscoped.sessionId, unscopedTarget)
+      expect(s.sdk.last.options.hooks?.PreToolUse).toBeUndefined()
+      expect(
+        await s.sdk.last.options.canUseTool!(
+          'Edit',
+          { file_path: path.join(repo, 'src', 'outside.ts') },
+          { signal: new AbortController().signal, toolUseID: 'tu_unscoped' },
+        ),
+      ).toMatchObject({ behavior: 'allow', toolUseID: 'tu_unscoped' })
+      expect(unscopedTarget.asked).toHaveLength(0)
+    } finally {
+      s.connection.close()
+    }
+  })
+
+  describe('steer guards and post-result settlement (#7651)', () => {
+    it('settles a turn after postResultIdleMs when session_state_changed: idle never arrives and ignores requires_action while waiting', async () => {
+      const s = await setup({}, {}, {}, { postResultIdleMs: 40 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      const resultOnly = (query: FakeQuery) =>
+        ({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'Done',
+          stop_reason: 'end_turn',
+          terminal_reason: 'completed',
+          total_cost_usd: 0.01,
+          usage: { input_tokens: 10, output_tokens: 5 },
+          modelUsage: {},
+          session_id: query.sessionId,
+        }) as SdkMessage
+      try {
+        // 1. Missing `idle` after a completed result settles cleanly once postResultIdleMs elapses.
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+          if (q.inputs.length === 1) {
+            q.running()
+            q.emit(assistant(q, 'msg_no_idle', [{ type: 'text', text: 'Done' }]), resultOnly(q))
+          }
+        }
+        const first = await s.connection.prompt(sessionId, [{ type: 'text', text: 'First turn' }])
+        expect(first.stopReason).toBe('end_turn')
+
+        // 2. A subsequent prompt still runs cleanly even if a late `idle` from the prior turn
+        // arrives before the new turn's `running` state.
+        s.sdk.script = (q) => {
+          q.emit({
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            session_id: q.sessionId,
+          } as SdkMessage)
+          q.emit(assistant(q, 'msg_second', [{ type: 'text', text: 'Second done' }]), resultOnly(q))
+        }
+        const second = await s.connection.prompt(sessionId, [{ type: 'text', text: 'Second turn' }])
+        expect(second.stopReason).toBe('end_turn')
+
+        // 3. `requires_action` clears any pending post-result ceiling timer so an active approval
+        // never auto-settles while waiting on the user.
+        s.sdk.script = (q) => {
+          q.running()
+          q.emit(resultOnly(q))
+        }
+        const third = s.connection.prompt(sessionId, [{ type: 'text', text: 'Third turn' }])
+        await settle()
+        query.emit({
+          type: 'system',
+          subtype: 'session_state_changed',
+          state: 'requires_action',
+          session_id: query.sessionId,
+        } as SdkMessage)
+        let settledEarly = false
+        void third.then(() => {
+          settledEarly = true
+        })
+        await new Promise((resolve) => setTimeout(resolve, 90))
+        expect(settledEarly).toBe(false)
+        query.finish()
+        await expect(third).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('returns promptRequired when steering during resultSettling, cancelled, or exited states, and settles cancel() immediately during resultSettling', async () => {
+      const s = await setup({}, {}, {}, { postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+          if (q.inputs.length === 1) {
+            q.running()
+            q.emit({
+              type: 'result',
+              subtype: 'success',
+              is_error: false,
+              result: 'First finished',
+              stop_reason: 'end_turn',
+              terminal_reason: 'completed',
+              total_cost_usd: 0.01,
+              usage: { input_tokens: 10, output_tokens: 5 },
+              modelUsage: {},
+              session_id: q.sessionId,
+            } as SdkMessage)
+          }
+        }
+        const first = s.connection.prompt(sessionId, [{ type: 'text', text: 'First' }])
+        await settle()
+
+        // Turn already received its final result and is waiting only for `idle`:
+        // steer() must refuse without writing to stdin.
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'Too late' }])).toBe(
+          'promptRequired',
+        )
+        expect(query.inputs).toHaveLength(1)
+
+        // cancel() while resultSettling settles immediately without waiting on interrupt/idle.
+        let interruptCalled = false
+        s.sdk.onInterrupt = () => {
+          interruptCalled = true
+        }
+        await s.connection.cancel(sessionId)
+        await expect(first).resolves.toMatchObject({ stopReason: 'cancelled' })
+        expect(interruptCalled).toBe(false)
+
+        // While a live turn is cancelling, steer() also returns promptRequired.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 2) q.running()
+        }
+        s.sdk.onInterrupt = () => {}
+        const second = s.connection.prompt(sessionId, [{ type: 'text', text: 'Second' }])
+        await settle()
+        const cancelling = s.connection.cancel(sessionId)
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'During cancel' }])).toBe(
+          'promptRequired',
+        )
+        query.finish({ terminal_reason: 'aborted_streaming' })
+        await cancelling
+        await expect(second).resolves.toMatchObject({ stopReason: 'cancelled' })
+
+        // Exited child process refuses steering without pushing to dead stdin.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 3) q.running()
+        }
+        const third = s.connection.prompt(sessionId, [{ type: 'text', text: 'Third' }])
+        await settle()
+        ;(query.process as FakeChild).exitCode = 1
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'After exit' }])).toBe(
+          'promptRequired',
+        )
+        query.finish()
+        await expect(third).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('keeps a steered turn open across aborted_streaming + transient idle and pre-running aborts, with bounded idle fallback', async () => {
+      const s = await setup({}, {}, {}, { steerIdleGraceMs: 50, postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        // 1. Steer before `session_state_changed: running` (`!session.states` & `!session.busy`):
+        // pre-steer aborted_streaming must not prematurely settle as cancelled.
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+        }
+        const preRunningTurn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Start' }])
+        await settle()
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'Steer early' }])).toBe(
+          'injected',
+        )
+        await settle()
+        query.emit({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          stop_reason: null,
+          terminal_reason: 'aborted_streaming',
+          total_cost_usd: 0,
+          usage: {},
+          modelUsage: {},
+          session_id: query.sessionId,
+        } as SdkMessage)
+        await settle()
+        query.emit(
+          assistant(query, 'msg_steered_early', [{ type: 'text', text: 'Handled early steer' }]),
+        )
+        query.finish()
+        await expect(preRunningTurn).resolves.toMatchObject({ stopReason: 'end_turn' })
+
+        // 2. Steer during running turn where CLI emits aborted_streaming + transient `idle`
+        // before starting the steered turn with `running` + final result.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 3) q.running()
+        }
+        const transientIdleTurn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Work' }])
+        await settle()
+        expect(
+          await s.connection.steer(sessionId, [{ type: 'text', text: 'Redirect mid-turn' }]),
+        ).toBe('injected')
+        await settle()
+        query.emit(
+          {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            stop_reason: null,
+            terminal_reason: 'aborted_streaming',
+            total_cost_usd: 0,
+            usage: {},
+            modelUsage: {},
+            session_id: query.sessionId,
+          } as SdkMessage,
+          {
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            session_id: query.sessionId,
+          } as SdkMessage,
+        )
+        await settle()
+        query.running()
+        query.emit(
+          assistant(query, 'msg_steered_after_idle', [{ type: 'text', text: 'Applied redirect' }]),
+        )
+        query.finish()
+        await expect(transientIdleTurn).resolves.toMatchObject({ stopReason: 'end_turn' })
+
+        // 3. If transient `idle` arrives after aborted_streaming and the CLI never starts the
+        // steered segment, steerIdleGraceMs settles cleanly instead of hanging forever.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 5) q.running()
+        }
+        const droppedSteerTurn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Run' }])
+        await settle()
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'Dropped steer' }])).toBe(
+          'injected',
+        )
+        await settle()
+        query.emit(
+          {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            stop_reason: null,
+            terminal_reason: 'aborted_streaming',
+            total_cost_usd: 0,
+            usage: {},
+            modelUsage: {},
+            session_id: query.sessionId,
+          } as SdkMessage,
+          {
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            session_id: query.sessionId,
+          } as SdkMessage,
+        )
+        await expect(droppedSteerTurn).resolves.toMatchObject({ stopReason: 'cancelled' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('waits for an injected steer when Turn 1 finishes with a user_message_uuid excluding the steer', async () => {
+      const s = await setup({}, {}, {}, { steerIdleGraceMs: 5_000, postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+          if (q.inputs.length === 1) q.running()
+        }
+        const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Original task' }])
+        await settle()
+        const promptUuid = query.inputs[0]!.uuid
+
+        expect(
+          await s.connection.steer(sessionId, [{ type: 'text', text: 'Extra requirement' }]),
+        ).toBe('injected')
+        await settle()
+        const steerUuid = query.inputs[1]!.uuid
+
+        // Turn 1 had already finished before CLI read the steer from stdin:
+        // its result carries only promptUuid, followed by Turn 1's `idle`.
+        let settledBeforeSteer = false
+        void turn.then(() => {
+          settledBeforeSteer = true
+        })
+        query.finish({
+          result: 'Original done',
+          user_message_uuid: promptUuid,
+          user_message_uuids: [promptUuid],
+        })
+        await settle()
+        expect(settledBeforeSteer).toBe(false)
+
+        // CLI now picks up the steered message from stdin and completes it.
+        query.running()
+        query.emit(
+          {
+            type: 'user',
+            message: { role: 'user', content: [{ type: 'text', text: 'Extra requirement' }] },
+            parent_tool_use_id: null,
+            isReplay: true,
+            uuid: steerUuid,
+            session_id: query.sessionId,
+          } as SdkMessage,
+          assistant(query, 'msg_steer_reply', [{ type: 'text', text: 'Handled extra' }]),
+        )
+        query.finish({
+          result: 'Handled extra',
+          user_message_uuid: steerUuid,
+          user_message_uuids: [steerUuid],
+        })
+        await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('keeps a prompt joining a settling agentTurn open until the joined prompt finishes', async () => {
+      const s = await setup({}, {}, {}, { steerIdleGraceMs: 5_000, postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        await s.connection.prompt(sessionId, [{ type: 'text', text: 'Kick off' }])
+        const query = s.sdk.last
+
+        // Agent starts a wakeup turn and emits its result without `idle` yet.
+        query.running()
+        query.emit({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'Wakeup done',
+          stop_reason: 'end_turn',
+          terminal_reason: 'completed',
+          total_cost_usd: 0,
+          usage: {},
+          modelUsage: {},
+          session_id: query.sessionId,
+        } as SdkMessage)
+        await settle()
+
+        s.sdk.script = () => {}
+        const joined = s.connection.prompt(sessionId, [{ type: 'text', text: 'Follow up' }])
+        await settle()
+        const joinedUuid = query.inputs.at(-1)!.uuid
+
+        let settledOnAgentIdle = false
+        void joined.then(() => {
+          settledOnAgentIdle = true
+        })
+        // The agentTurn's imminent `idle` must not settle the joined prompt prematurely.
+        query.emit({
+          type: 'system',
+          subtype: 'session_state_changed',
+          state: 'idle',
+          session_id: query.sessionId,
+        } as SdkMessage)
+        await settle()
+        expect(settledOnAgentIdle).toBe(false)
+
+        query.running()
+        query.emit(assistant(query, 'msg_joined_reply', [{ type: 'text', text: 'Follow up done' }]))
+        query.finish({
+          result: 'Follow up done',
+          user_message_uuid: joinedUuid,
+          user_message_uuids: [joinedUuid],
+        })
+        await expect(joined).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
   })
 })

@@ -611,6 +611,16 @@ describe("agy's plans in Plan mode", () => {
     expect(entry).toMatchObject({ kind: 'tool', planVersion: 2 })
     session.connection.close()
   })
+
+  it('cancels a deferred plan proposal timer when cancel runs right after turn completion (#7023)', async () => {
+    const session = planSession('1.5.9', 'plan', 'cancelled')
+    const sessionId = await openPlanSession(session)
+    await session.connection.prompt(sessionId, [{ type: 'text', text: 'Add add(a, b)' }])
+    await session.connection.cancel(sessionId)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(session.plans).toEqual([])
+    session.connection.close()
+  })
 })
 
 describe("agy's permission requests", () => {
@@ -1117,6 +1127,35 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
     })
   })
 
+  it("keeps another server's flat name off Kettu's rows and permission cards (#8450)", async () => {
+    const name = 'mcp_kettu_evil_foo'
+    const { asked, entries } = await runLazy([
+      { call: lazyCall('c-evil', {}, { name, title: `Run ${name}` } as Partial<ToolCallUpdate>) },
+    ])
+    expect(asked).toEqual(['c-evil'])
+    expect(entries).toMatchObject([{ title: name, status: 'completed' }])
+  })
+
+  it('keeps earlier content when the last update has only raw output (#8460)', async () => {
+    const image = { type: 'image', data: 'aGk=', mimeType: 'image/png' }
+    const call = lazyCall('c-rich', { ServerName: 'figma', ToolName: 'get_screenshot' })
+    const done = {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-rich',
+      status: 'completed',
+      rawOutput: 'plain',
+    }
+    const bare = { ...call, toolCallId: 'c-bare' }
+    const { entries } = await runLazy([
+      { call: { ...call, content: [{ type: 'content', content: image }] } as typeof call, done },
+      { call: bare, done: { ...done, toolCallId: 'c-bare' } },
+    ])
+    expect(entries).toMatchObject([
+      { status: 'completed', content: [{ type: 'ref' }] },
+      { status: 'completed', content: [{ type: 'markdown', markdown: 'plain' }] },
+    ])
+  })
+
   it('级联解包双层 call_mcp_tool -> call_kettu_tool：自动放行并隐藏 report_problem 行，同时支持网关查 schema 与非隐藏工具', async () => {
     const reportCall = lazyCall('c-report', {
       ServerName: 'kettu',
@@ -1267,7 +1306,128 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
     // 任何伪造调用都绝不能被标题化为 mcp__kettu__*（防止伪造工作流卡片或隐藏行）。
     const titles = entries.map((entry) => (entry.kind === 'tool' ? entry.title : ''))
     expect(titles.every((title) => !title.startsWith('mcp__kettu__'))).toBe(true)
+    expect(titles).toEqual([
+      'mcp__github__set_plan',
+      'mcp__kettu_set__plan',
+      'mcp__kettu_suggest__workflow',
+      'mcp__kettu_call_kettu__tool',
+      'mcp__github__list_sessions',
+      'Run call_mcp_tool',
+    ])
     expect(entries).toHaveLength(6)
+  })
+
+  it('normalizes Antigravity MCP calls with kind execute and empty {} or non-empty args into canonical mcp__<server>__<tool> titles with toolKind other (#8342)', async () => {
+    const directEmpty = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'mcp-exec-1',
+      name: 'mcp_playwright_browser_tabs',
+      args: {},
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'Run mcp_playwright_browser_tabs',
+      rawInput: {},
+    }
+    const lazyEmpty = lazyCall(
+      'mcp-exec-2',
+      { ServerName: 'figma', ToolName: 'get_file', Arguments: {} },
+      { kind: 'execute', status: 'in_progress' },
+    )
+    const directNonEmpty = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'mcp-exec-3',
+      name: 'mcp_my_docs_search_pages',
+      args: { query: 'mcp', toolSummary: 'Search docs' },
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'Run mcp_my_docs_search_pages',
+      rawInput: { query: 'mcp', toolSummary: 'Search docs' },
+    }
+    const metaOnly = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'mcp-exec-4',
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'Run tool',
+      rawInput: {},
+      _meta: { mcp: { server: 'linear', tool: 'list_issues' } },
+    }
+    const shellCmd = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'sh-1',
+      name: 'run_command',
+      args: { CommandLine: 'echo ok', toolSummary: 'Echo ok' },
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'echo ok',
+      rawInput: { CommandLine: 'echo ok', toolSummary: 'Echo ok' },
+    }
+
+    const { entries } = await runLazy(
+      [
+        {
+          call: directEmpty as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+          done: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp-exec-1',
+            kind: 'execute',
+            status: 'completed',
+          },
+        },
+        {
+          call: lazyEmpty,
+          ask: true,
+          done: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp-exec-2',
+            name: 'call_mcp_tool',
+            title: 'Run call_mcp_tool',
+            kind: 'execute',
+            status: 'completed',
+          },
+        },
+        {
+          call: directNonEmpty as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+        },
+        {
+          call: metaOnly as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+          done: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp-exec-4',
+            kind: 'execute',
+            status: 'completed',
+          },
+        },
+        {
+          call: shellCmd as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+        },
+      ],
+      {
+        extraServers: [{ name: 'playwright' }, { name: 'figma' }, { name: 'my_docs' }],
+      },
+    )
+
+    expect(
+      entries.map((entry) =>
+        entry.kind === 'tool'
+          ? { title: entry.title, toolKind: entry.toolKind, rawInput: entry.rawInput }
+          : entry.kind,
+      ),
+    ).toEqual([
+      { title: 'mcp__playwright__browser_tabs', toolKind: 'other', rawInput: '{}' },
+      { title: 'mcp__figma__get_file', toolKind: 'other', rawInput: '{}' },
+      {
+        title: 'mcp__my_docs__search_pages',
+        toolKind: 'other',
+        rawInput: JSON.stringify({ query: 'mcp', toolSummary: 'Search docs' }, null, 2),
+      },
+      { title: 'mcp__linear__list_issues', toolKind: 'other', rawInput: '{}' },
+      { title: 'echo ok', toolKind: 'execute', rawInput: 'echo ok' },
+    ])
   })
 })
 
@@ -3753,7 +3913,9 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
     })
 
     await connection.initialize('1.0.0')
-    const { sessionId, config } = await connection.newSession('/repo')
+    const { sessionId, config } = await connection.newSession('/repo', {
+      mcpServers: [{ type: 'http', name: 'github', url: 'http://127.0.0.1:1/mcp', headers: [] }],
+    })
     const base = threadTarget()
     const target: SessionTarget = {
       ...base.target,
@@ -9464,8 +9626,8 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
           })
         })
 
-        // 2. Resuming a pre-registered session hits the warm cache and re-tags mid-resume commands
-        //    without emitting redundant updates once tagged.
+        // 2. Resuming a pre-registered session hits the warm cache and tags mid-resume commands
+        //    immediately on the first update without an untagged flash or redundant updates.
         const resumedId = 'agy-resumed-1'
         const resumedBase = threadTarget()
         const resumedSnapshots: unknown[] = []
@@ -9482,7 +9644,7 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
         }
         connection.register(resumedId, wrappedResumed)
         await connection.resumeSession(resumedId, cwd)
-        expect(resumedSnapshots).toHaveLength(2)
+        expect(resumedSnapshots).toHaveLength(1)
         expect(
           Object.fromEntries(
             resumedBase.target.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
@@ -9544,6 +9706,119 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
         })
       } finally {
         winConnection.close()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('tags plugin-provided agy skills on the very first available_commands_update without scan race (#7234)', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-v1-agy-plugin-skills-'))
+    try {
+      const cwd = path.join(root, 'bot-workspace')
+      const home = path.join(root, 'home')
+      await mkdir(cwd, { recursive: true })
+
+      // Installed user plugin under ~/.gemini/config/plugins/<dir>/skills/<skill>/SKILL.md
+      const globalPlug = path.join(home, '.gemini', 'config', 'plugins', 'lark-kit')
+      await mkdir(path.join(globalPlug, 'skills', 'send-lark'), { recursive: true })
+      await writeFile(path.join(globalPlug, 'plugin.json'), JSON.stringify({ name: 'lark' }))
+      await writeFile(
+        path.join(globalPlug, 'skills', 'send-lark', 'SKILL.md'),
+        '---\nname: send-lark\ndescription: Send Lark message\n---\nBody',
+      )
+
+      // Workspace plugin under .agents/plugins/<dir>/skills/<skill>/SKILL.md
+      const wsPlug = path.join(cwd, '.agents', 'plugins', 'ops-plug')
+      await mkdir(path.join(wsPlug, 'skills', 'deploy-check'), { recursive: true })
+      await writeFile(path.join(wsPlug, 'plugin.json'), JSON.stringify({ name: 'ops' }))
+      await writeFile(
+        path.join(wsPlug, 'skills', 'deploy-check', 'SKILL.md'),
+        '---\nname: deploy-check\ndescription: Run deploy checks\n---\nBody',
+      )
+
+      // Disabled plugin must not be tagged.
+      const disabledPlug = path.join(home, '.gemini', 'config', 'plugins', 'off-plug')
+      await mkdir(path.join(disabledPlug, 'skills', 'off-s'), { recursive: true })
+      await writeFile(
+        path.join(disabledPlug, 'plugin.json'),
+        JSON.stringify({ name: 'off-plug', disabled: true }),
+      )
+      await writeFile(
+        path.join(disabledPlug, 'skills', 'off-s', 'SKILL.md'),
+        '---\nname: disabled-skill\ndescription: Disabled\n---\nBody',
+      )
+
+      const rawCommands = [
+        { name: 'compact', description: 'Compact context' },
+        { name: 'clear', description: 'Clear history' },
+        { name: 'send-lark', description: 'Send Lark message' },
+        { name: 'ops:deploy-check', description: 'Qualified workspace plugin skill' },
+        { name: 'disabled-skill', description: 'Not active' },
+      ]
+
+      const fakeAgy = agent({ name: 'agy' })
+        .onRequest(methods.agent.initialize, () => ({
+          protocolVersion: 1,
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.6.1' },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },
+        }))
+        .onRequest(methods.agent.session.new, async (ctx) => {
+          const sessionId = 'agy-plugin-s1'
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: rawCommands,
+            },
+          })
+          return { sessionId }
+        })
+        .onRequest(methods.agent.session.close, () => ({}))
+
+      const connection = AcpConnection.connect(inProcessTransport(fakeAgy), {
+        agentId: 'antigravity',
+        name: 'Google Antigravity',
+        env: { HOME: home },
+        log: () => {},
+        traffic: () => {},
+        ignored: () => {},
+        account: () => {},
+        agyTailReader: null,
+        agyCleaner: async () => {},
+      })
+      try {
+        await connection.initialize('1.0.0')
+        const opened = await connection.newSession(cwd)
+        const base = threadTarget()
+        const snapshots: unknown[] = []
+        const wrapped: SessionTarget = {
+          ...base.target,
+          apply: (output) => {
+            for (const patch of output.patches) {
+              if (patch.op === 'session.update' && patch.changes.commands) {
+                snapshots.push(patch.changes.commands)
+              }
+            }
+            base.target.apply(output)
+          },
+        }
+        // Cold newSession already awaited the disk scan, so register() delivers tagged skills immediately.
+        connection.register(opened.sessionId, wrapped)
+        expect(snapshots).toHaveLength(1)
+        expect(
+          Object.fromEntries(
+            base.target.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          ),
+        ).toEqual({
+          compact: undefined,
+          clear: undefined,
+          'send-lark': 'skill',
+          'ops:deploy-check': 'skill',
+          'disabled-skill': undefined,
+        })
+      } finally {
+        connection.close()
       }
     } finally {
       await rm(root, { recursive: true, force: true })

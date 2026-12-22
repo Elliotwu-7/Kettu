@@ -114,7 +114,9 @@ import {
   openFile,
   readAgain,
   renewOpenFile,
+  resolveFileTargetPlatform,
   revealFolder,
+  saveEditsAsCopy,
   saveFile,
   showMarkdownRendered,
   showSvgSource,
@@ -123,10 +125,12 @@ import {
 } from '@renderer/stores/files'
 import {
   addFileReview,
+  resolveFileReviewTarget,
   useFileReviews,
   useFileReviewsStore,
   type FileReviewItem,
 } from '@renderer/stores/file-reviews'
+import { sameRepoPath } from '@renderer/stores/project-repos'
 import { addPreviewChatContext, usePreviewFloatingChat } from '@renderer/stores/preview-chat'
 import { ChangeBadge } from './change-badge'
 import { OfficeOpenBar } from './office-open'
@@ -138,11 +142,13 @@ import { fileQuote, linesPassage, selectedPassage, type FilePassage } from './fi
 import { mentionPaths, quoteInComposer, useComposerTarget } from './mention-lines'
 import { sendFileSelectionNote, useNoteSendAvailability } from './file-note-send'
 import { resolveFilePath } from './file-location'
-import { copyPaths, isLocalProject } from './operations'
+import { rootFileDisplayPath } from './multi-root'
+import { copyPaths } from './operations'
 import { openInEditor } from './open-in-editor'
 import { nameOf } from './paths'
 import { PreviewSelectionToolbar } from './preview-selection-toolbar'
 import type { DocumentFailure } from './document-failure'
+import { toLocalDesktopPath, useIsLocallyOpenablePath } from './wsl-local'
 
 const CodeEditor = lazy(() => import('./code-editor'))
 const PdfStage = lazy(() => import('./pdf-viewer'))
@@ -202,10 +208,11 @@ export function FilePreview({
     [projectPath, file.path, file.root, file.relativePath, file.agent],
   )
   const { root: fileRoot, path: relPath } = fileTarget
-  const displayPath = displayPathOf(file)
+  const externalRoot = !file.agent && !sameRepoPath(fileRoot, projectPath) ? fileRoot : undefined
+  const displayPath = displayPathOf(projectPath, file)
   const markdown = isMarkdownPath(relPath) && file.content?.kind === 'text'
   const office = officeFormatOf(relPath)
-  const local = isLocalProject(fileRoot)
+  const local = useIsLocallyOpenablePath(fileRoot)
   const remoteDownloadable = canDownloadFromProject(fileRoot)
   const triggerDownload = (): void => downloadOpenFileTarget(fileTarget)
   const sessionId = panelSession(panel)
@@ -222,16 +229,25 @@ export function FilePreview({
     () =>
       allReviews
         .map((item, index) => ({ item, number: index + 1 }))
-        .filter(({ item }) => item.path === file.path),
-    [allReviews, file.path],
+        .filter(({ item }) => {
+          if (file.agent) return false
+          const target = resolveFileReviewTarget(item)
+          return (
+            sameRepoPath(target.root ?? target.projectPath, fileRoot) && target.path === relPath
+          )
+        }),
+    [allReviews, file.agent, fileRoot, relPath],
   )
   const [draftPop, setDraftPop] = useState<{
+    tabId: string
+    root?: string
     path: string
+    displayPath: string
     range: [number, number]
     text: string
     at: AnchorBox
   } | null>(null)
-  const activeDraftPop = draftPop?.path === file.path ? draftPop : null
+  const activeDraftPop = draftPop?.tabId === file.path ? draftPop : null
   const isCodeSelectionTrackable =
     floatingChat.active &&
     !!floatingChat.sessionId &&
@@ -425,9 +441,17 @@ export function FilePreview({
       if (!doc) return
       const passage = linesPassage(doc, range[0], range[1])
       if (!passage?.lines) return
-      setDraftPop({ path: file.path, range: passage.lines, text: passage.text, at })
+      setDraftPop({
+        tabId: file.path,
+        ...(externalRoot && { root: externalRoot }),
+        path: relPath,
+        displayPath,
+        range: passage.lines,
+        text: passage.text,
+        at,
+      })
     },
-    [projectPath, file.path],
+    [projectPath, file.path, externalRoot, relPath, displayPath],
   )
   const openSelectionReview = (): void => {
     const passage = passageIn(root.current, projectPath, file, source)
@@ -448,7 +472,15 @@ export function FilePreview({
             bottom: bodyRect.top + 48,
           }
         : { left: 200, right: 420, top: 160, bottom: 184 }
-    setDraftPop({ path: file.path, range: passage.lines, text: passage.text, at })
+    setDraftPop({
+      tabId: file.path,
+      ...(externalRoot && { root: externalRoot }),
+      path: relPath,
+      displayPath,
+      range: passage.lines,
+      text: passage.text,
+      at,
+    })
   }
   // With a passage selected, only that passage goes, not the whole file.
   const canReference =
@@ -699,9 +731,11 @@ export function FilePreview({
         )}
         {activeDraftPop && (
           <FileCommentPop
-            key={`${activeDraftPop.path}:${activeDraftPop.range[0]}-${activeDraftPop.range[1]}`}
+            key={`${activeDraftPop.tabId}:${activeDraftPop.range[0]}-${activeDraftPop.range[1]}`}
             panel={panel}
-            path={activeDraftPop.path}
+            projectPath={projectPath}
+            draftPath={activeDraftPop.tabId}
+            path={activeDraftPop.displayPath}
             range={activeDraftPop.range}
             text={activeDraftPop.text}
             at={activeDraftPop.at}
@@ -709,6 +743,7 @@ export function FilePreview({
             onSubmit={(comment) => {
               addFileReview(panel, {
                 projectPath,
+                ...(activeDraftPop.root && { root: activeDraftPop.root }),
                 path: activeDraftPop.path,
                 startLine: activeDraftPop.range[0],
                 endLine: activeDraftPop.range[1],
@@ -725,11 +760,10 @@ export function FilePreview({
 }
 
 /** The file as the bar and a quote name it: under its folder's name when outside the project. */
-function displayPathOf(file: OpenFile): string {
-  const relPath = file.relativePath ?? file.path
-  return file.root
-    ? `${nameOf(file.root.replace(/\\/g, '/').replace(/\/+$/, ''))}/${relPath}`
-    : relPath
+function displayPathOf(projectPath: string, file: OpenFile): string {
+  if (file.agent) return file.relativePath ?? file.path
+  const target = resolveOpenFileTarget(projectPath, file)
+  return rootFileDisplayPath(target.root, target.path, projectPath)
 }
 
 /**
@@ -870,32 +904,74 @@ function Notes({ projectPath, file }: { projectPath: string; file: OpenFile }) {
     )
   }
   if (file.changedOnDisk) {
+    const canKeepMine = file.diskVersion !== null
+    const isDirectory = file.diskKind === 'directory'
+    const notice = canKeepMine
+      ? file.diskKind === 'binary'
+        ? t('preview.changedOnDiskBinary')
+        : file.diskKind === 'too-large'
+          ? t('preview.changedOnDiskTooLarge')
+          : t('preview.changedOnDisk')
+      : isDirectory
+        ? t('preview.changedOnDiskDirectory')
+        : file.diskKind === 'binary'
+          ? t('preview.changedOnDiskBinaryUnverifiable')
+          : file.diskKind === 'too-large'
+            ? t('preview.changedOnDiskTooLargeUnverifiable')
+            : t('preview.changedOnDiskUnverifiable')
+    const extraSaveError = file.saveError && file.saveError !== notice ? file.saveError : null
     return (
-      <Bar tone="notice">
-        <span className="min-w-0 flex-1">{t('preview.changedOnDisk')}</span>
-        <button
-          type="button"
-          className="kp-btn kp-btn--sm"
-          data-skip-autosave=""
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={(event) => {
-            backToEditor(event.currentTarget)
-            discardEdits(projectPath, file.path)
-          }}
-        >
-          {t('preview.reload')}
-        </button>
-        <button
-          type="button"
-          className="kp-btn kp-btn--sm"
-          onClick={(event) => {
-            backToEditor(event.currentTarget)
-            keepEdits(projectPath, file.path)
-          }}
-        >
-          {t('preview.keepMine')}
-        </button>
-      </Bar>
+      <>
+        <Bar tone="notice">
+          <span className="min-w-0 flex-1">{notice}</span>
+          <button
+            type="button"
+            className="kp-btn kp-btn--sm"
+            data-skip-autosave=""
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => {
+              backToEditor(event.currentTarget)
+              discardEdits(projectPath, file.path)
+            }}
+          >
+            {isDirectory ? t('preview.discardEdits') : t('preview.reload')}
+          </button>
+          {canKeepMine ? (
+            <button
+              type="button"
+              className="kp-btn kp-btn--sm"
+              onClick={(event) => {
+                backToEditor(event.currentTarget)
+                keepEdits(projectPath, file.path)
+              }}
+            >
+              {t('preview.keepMine')}
+            </button>
+          ) : (
+            !file.agent && (
+              <button
+                type="button"
+                className="kp-btn kp-btn--sm"
+                data-skip-autosave=""
+                disabled={file.saving}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  void saveEditsAsCopy(projectPath, file.path)
+                }}
+              >
+                {t('preview.saveCopy')}
+              </button>
+            )
+          )}
+        </Bar>
+        {extraSaveError && (
+          <Bar tone="error">
+            <span className="min-w-0 flex-1">
+              {t('preview.saveFailed', { message: extraSaveError })}
+            </span>
+          </Bar>
+        )}
+      </>
     )
   }
   if (file.saveError) {
@@ -952,7 +1028,9 @@ function NextStep({
 
 /** Shows the file in the editor or the file manager; a failure says why in a toast. */
 function openOutside(open: (path: string) => Promise<void>, projectPath: string, path: string) {
-  const target = resolveFilePath(projectPath, path).absolutePath ?? path
+  const resolved = resolveFilePath(projectPath, path).absolutePath ?? path
+  const target = toLocalDesktopPath(resolved, projectPath)
+  if (!target) return
   open(target).catch((failure: unknown) => toast(errorMessage(failure)))
 }
 
@@ -1042,7 +1120,7 @@ function Body({
   const { content, error } = file
   const fileTarget = resolveOpenFileTarget(projectPath, file)
   const { root: fileRoot, path: relPath } = fileTarget
-  const local = isLocalProject(fileRoot)
+  const local = useIsLocallyOpenablePath(fileRoot)
   const downloadable = canDownloadFromProject(fileRoot)
   const onDownload = () => downloadOpenFileTarget(fileTarget)
   if (error && !content) {
@@ -1171,6 +1249,7 @@ function BinaryFile({
   const { t } = useTranslation('files')
   const fileTarget = resolveOpenFileTarget(projectPath, file)
   const { root: fileRoot, path: relPath } = fileTarget
+  const local = useIsLocallyOpenablePath(fileRoot)
   const host = useProjectHost(fileRoot)
   const old =
     host?.version != null &&
@@ -1201,7 +1280,7 @@ function BinaryFile({
       title={t('preview.binaryTitle')}
       description={t('preview.binaryDescription', { size: bytes(size) })}
     >
-      {isLocalProject(fileRoot) && (
+      {local && (
         <button
           type="button"
           className="kp-btn"
@@ -1272,7 +1351,13 @@ function FileReader({
         knownFolders: projectFiles?.knownFolders,
         ignored: projectFiles?.ignored,
         ignoredFolders: projectFiles?.ignoredFolders,
+        normalizedKnown: projectFiles?.normalizedKnown,
+        normalizedIgnored: projectFiles?.normalizedIgnored,
+        normalizedFolders: projectFiles?.normalizedFolders,
+        folderReads: state.folderReads[fileRoot],
         openPaths,
+        platform: resolveFileTargetPlatform(fileRoot),
+        projectPath: fileRoot,
       })
       if (target.kind === 'folder') {
         revealFolder(projectPath, target.path, { fromPanel: true, root: file.root })
@@ -1314,7 +1399,7 @@ function FileReader({
  */
 function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
   const { t } = useTranslation(['files', 'composer'])
-  const path = displayPathOf(file)
+  const path = displayPathOf(projectPath, file)
   const sessionId = panelSession(panel)
   const composerTarget = useComposerTarget(panel)
   const floatingChat = usePreviewFloatingChat()

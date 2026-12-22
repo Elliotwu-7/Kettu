@@ -7,31 +7,40 @@ import {
   ArrowRight01Icon,
   ArrowUpRight01Icon,
   CheckListIcon,
+  Clock01Icon,
   Folder01Icon,
   Globe02Icon,
   InformationCircleIcon,
+  Link01Icon,
   LockIcon,
   Message01Icon,
   Upload01Icon,
   Upload04Icon,
 } from '@hugeicons/core-free-icons'
+import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import {
+  isPublishedReadyForAccount,
+  marketAccountIdentity,
   reviewVersions,
   type MarketAccount,
-  type MarketPublished,
   type MineListing,
   type MineVersion,
   type PublishDraft,
+  type PublishKind,
+  type ReadyMarketPublished,
 } from '@shared/market-publish'
 import { displayTitle } from '@shared/marketplace'
 import { LEGACY_OFFICIAL } from '@shared/workflow'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { toast } from '@renderer/components/ui/toast'
 import { identityOf, type Identity } from '@renderer/features/account/model'
-import { bytes, count } from '@renderer/lib/format'
+import { bytes, count, monthDay } from '@renderer/lib/format'
+import { errorMessage } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
+import { pageGlide } from '@renderer/lib/page-glide'
 import { isWeb } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useAccountStore } from '@renderer/stores/account'
@@ -47,7 +56,7 @@ import { isPluginItem, pluginTitle } from './plugin-model'
 import { ListingDialogs, type ListingDialog } from './publish-dialogs'
 import { openPublishFolder, openPublishReview, openPublishSheet } from './publish-flow'
 import { usePublishedIcon, usePublishedStore } from './published-hooks'
-import { KETTU_ITEM, publishedItem } from './published-keys'
+import { publishedItem } from './published-keys'
 import { askAgent, folderShown, harnessName, isHarness, listingSubject } from './published-model'
 import { PublishedSignedOut, PublishedSkeleton, ReadFailed } from './published'
 import { kettuPluginSubject, skillSubject, workflowSubject } from './tile-art'
@@ -55,6 +64,9 @@ import { ItemTile } from './tiles'
 import { useWorkflows } from './workflow-actions'
 import { workflowName } from './workflow-model'
 import './publish-flow.css'
+import './publish-page.css'
+
+const glideRows = pageGlide('.mk4-r')
 
 function monthYear(at: string): string {
   const time = Date.parse(at)
@@ -62,18 +74,11 @@ function monthYear(at: string): string {
   return new Intl.DateTimeFormat(currentLocale(), { month: 'short', year: 'numeric' }).format(time)
 }
 
-function useIdentity(account: MarketAccount): Identity {
+function useIdentity(account: MarketAccount | null | undefined): Identity {
   const { hostId } = useHostScope()
   const local = useAccountStore((s) => s.status)
   if (hostId === null && local?.state === 'signed-in') return identityOf(local)
-  const name = account.name?.trim() || account.email
-  return {
-    signedIn: true,
-    name,
-    email: account.email,
-    initial: name.charAt(0).toUpperCase() || null,
-    avatar: null,
-  }
+  return marketAccountIdentity(account)
 }
 
 /** The last seven days of installs, summed over the listings, oldest first. */
@@ -220,6 +225,73 @@ function StatusLine({ listing, drafts }: { listing: MineListing; drafts: Publish
   )
 }
 
+/** A kind's word in a row's line. */
+function kindWord(kind: PublishKind, t: TFunction<'marketplace'>): string {
+  return kind === 'skill'
+    ? t('kind.skill')
+    : kind === 'workflow'
+      ? t('kind.workflow')
+      : kind === 'mcp-server'
+        ? t('kind.mcp')
+        : kind === 'theme'
+          ? t('kind.theme')
+          : t('kind.plugin')
+}
+
+/** One listing as a row of the Publish page: its tile and state, and the one thing to do next. */
+function ListingRow({
+  listing,
+  icon,
+  line,
+  end,
+}: {
+  listing: MineListing
+  icon: string | null
+  line: string
+  end: ReactNode
+}) {
+  const { t } = useTranslation('marketplace')
+  return (
+    <div className="mk4-r pp-row">
+      <button
+        type="button"
+        className="pp-row__main"
+        aria-label={t('mcp.openNamed', { name: listing.name })}
+        onClick={() => openMarketplace({ item: publishedItem(listing.id), tab: 'published' })}
+      >
+        <ItemTile subject={listingSubject(listing, icon)} />
+        <span className="mk4-r__body">
+          <span className="mk4-r__n">{listing.name}</span>
+          <span className="mk4-r__s">{line}</span>
+        </span>
+      </button>
+      <span className="mk4-r__end">{end}</span>
+    </div>
+  )
+}
+
+/** A group of rows under a heading that counts them. */
+function RowGroup({
+  title,
+  total,
+  children,
+}: {
+  title: string
+  total: number
+  children: ReactNode
+}) {
+  return (
+    <section className="pf-yl__sec">
+      <div className="pf-h">
+        <h2>
+          {title} <span>{total}</span>
+        </h2>
+      </div>
+      <div className="mk4-card">{children}</div>
+    </section>
+  )
+}
+
 /** What waits for the publisher: a version that was not approved, or one an agent prepared. */
 function NeedsCard({
   tile,
@@ -265,18 +337,12 @@ function RefusedVersionCard({
   originPath: string | null
 }) {
   const { t } = useTranslation('marketplace')
-  const { hostId } = useHostScope()
   const icon = usePublishedIcon(listing.id)
   const open = () => openMarketplace({ item: publishedItem(listing.id), tab: 'published' })
+  // The same publish page, from the folder it was published from; without one, its listing.
   const fix = () => {
-    const shown = originPath ? folderShown(hostId, originPath) : null
-    askAgent(
-      t('redesign.publish.fixWithAgentPrompt', {
-        source: shown?.path ?? `@${listing.handle}/${listing.slug}`,
-        problems: `- ${version.refusal?.reason ?? t('published.review.refusedBare', { version: version.version })}`,
-      }),
-      shown?.projectPath ?? null,
-    )
+    if (originPath && !isWeb) openPublishFolder({ path: originPath, draftId: null })
+    else open()
   }
   return (
     <NeedsCard
@@ -286,16 +352,24 @@ function RefusedVersionCard({
       status={
         <>
           <Icon icon={Alert02Icon} size={14} />
-          {t('publishFlow.listings.notApproved', { version: version.version })}
+          {t('publishPage.list.refused', {
+            kind: kindWord(listing.kind, t),
+            version: version.version,
+            date: version.refusal ? monthDay(Date.parse(version.refusal.at)) : '',
+          })}
         </>
       }
-      detail={version.refusal?.reason ?? null}
+      detail={
+        version.refusal?.reason
+          ? t('publishPage.list.reason', { reason: version.refusal.reason })
+          : null
+      }
       action={
         <Button size="sm" variant="primary" onClick={fix}>
-          {t('publishFlow.listings.fixWithAgent')}
+          {t('publishPage.left.fix')}
         </Button>
       }
-      onOpen={open}
+      onOpen={fix}
     />
   )
 }
@@ -311,14 +385,6 @@ function DraftCard({ draft, listing }: { draft: PublishDraft; listing: MineListi
   const shown = folderShown(hostId, draft.path)
   const review = () =>
     openPublishReview({ folder: draft.path, label: shown.path, draftId: draft.id })
-  const fix = () =>
-    askAgent(
-      t('redesign.publish.fixWithAgentPrompt', {
-        source: shown.path,
-        problems: `- ${draft.error ?? ''}`,
-      }),
-      shown.projectPath,
-    )
   const tile = (
     <ItemTile
       subject={listingSubject(
@@ -338,10 +404,16 @@ function DraftCard({ draft, listing }: { draft: PublishDraft; listing: MineListi
           {t('publishFlow.listings.notApproved', { version: manifest.version })}
         </>
       }
-      detail={draft.error || draft.problems[0]?.text || draft.problems[0]?.message || null}
+      detail={
+        draft.error || draft.problems[0]?.text || draft.problems[0]?.message
+          ? t('publishPage.list.reason', {
+              reason: draft.error || draft.problems[0]?.text || draft.problems[0]?.message,
+            })
+          : null
+      }
       action={
-        <Button size="sm" variant="primary" onClick={fix}>
-          {t('publishFlow.listings.fixWithAgent')}
+        <Button size="sm" variant="primary" onClick={review}>
+          {t('publishPage.left.fix')}
         </Button>
       }
       onOpen={review}
@@ -426,13 +498,17 @@ function Group({
 export function YourListingsPage() {
   const { t } = useTranslation('marketplace')
   const { hostId } = useHostScope()
-  const localAccountState = useAccountStore((s) => s.status?.state ?? null)
+  const localAccountKey = useAccountStore((s) =>
+    s.status?.state === 'signed-in'
+      ? `${s.status.state}:${s.status.account.id}:${s.status.account.email}`
+      : (s.status?.state ?? null),
+  )
   const store = usePublishedStore()
   const account = store((s) => s.account)
   const published = store((s) => s.published)
   const error = store((s) => s.error)
 
-  const reloadAccountKey = hostId === null ? localAccountState : null
+  const reloadAccountKey = hostId === null ? localAccountKey : null
   useEffect(() => {
     void store.getState().loadAccount()
   }, [store, reloadAccountKey])
@@ -440,24 +516,26 @@ export function YourListingsPage() {
     if (account) void store.getState().load()
   }, [store, account])
 
+  const readyPublished = isPublishedReadyForAccount(account, published) ? published : null
+
   return (
     <div className="ui-as-integrations k-mkt mx">
       <MarketAway>
         {account === null ? (
           <>
             <MarketPageHead
-              title={t('redesign.you.yourListings')}
+              title={t('publishPage.list.title')}
               subtitle={t('yourListings.signedOutSubtitle')}
             />
             <PublishedSignedOut />
           </>
-        ) : !published ? (
+        ) : !readyPublished ? (
           <>
-            <MarketPageHead title={t('redesign.you.yourListings')} />
+            <MarketPageHead title={t('publishPage.list.title')} />
             {error ? <ReadFailed error={error} store={store} /> : <PublishedSkeleton />}
           </>
         ) : (
-          <Listings published={published} error={error} />
+          <Listings published={readyPublished} error={error} />
         )}
       </MarketAway>
     </div>
@@ -604,12 +682,12 @@ function useLocalPublishCandidates(): LocalPublishCandidate[] {
   ])
 }
 
-function Listings({ published, error }: { published: MarketPublished; error: string | null }) {
+function Listings({ published, error }: { published: ReadyMarketPublished; error: string | null }) {
   const { t } = useTranslation('marketplace')
   const { hostId } = useHostScope()
   const store = usePublishedStore()
   const [editing, setEditing] = useState<ListingDialog | null>(null)
-  const identity = useIdentity(published.account!)
+  const identity = useIdentity(published.account)
   const signedInAt = useAccountStore((s) => s.signedInAt)
   const justSignedIn = hostId === null && signedInAt !== null
   const localCandidates = useLocalPublishCandidates()
@@ -625,8 +703,49 @@ function Listings({ published, error }: { published: MarketPublished; error: str
       .map((version) => ({ listing, version })),
   )
   const needs = refusedVersions.length + drafts.length
-  const everyone = listings.filter((listing) => listing.visibility === 'public')
-  const onlyMe = listings.filter((listing) => listing.visibility === 'private')
+  const inReview = listings.flatMap((listing) => {
+    const held = reviewVersions(listing).find((version) => version.status === 'held')
+    return held ? [{ listing, version: held }] : []
+  })
+  const reviewing = new Set(inReview.map(({ listing }) => listing.id))
+  const everyone = listings.filter(
+    (listing) => listing.visibility === 'public' && !reviewing.has(listing.id),
+  )
+  const withLink = listings.filter(
+    (listing) => listing.visibility === 'link' && !reviewing.has(listing.id),
+  )
+  const onlyMe = listings.filter(
+    (listing) => listing.visibility === 'private' && !reviewing.has(listing.id),
+  )
+
+  const scope = useHostScope()
+  const withdraw = async (listing: MineListing, version: string) => {
+    try {
+      await scope.request('market.withdrawVersion', { id: listing.id, version })
+      toast(t('publishPage.list.withdrawn', { name: listing.name, version }))
+      void store.getState().load()
+    } catch (error) {
+      toast(errorMessage(error), undefined, { tone: 'warning' })
+    }
+  }
+  const makePublic = async (listing: MineListing) => {
+    try {
+      await scope.request('market.updateListing', {
+        id: listing.id,
+        change: { visibility: 'public' },
+      })
+      toast(t('publishPage.list.madePublic', { name: listing.name }))
+      void store.getState().load()
+    } catch (error) {
+      toast(errorMessage(error), undefined, { tone: 'warning' })
+    }
+  }
+  // A new version opens the publish page of the folder it was last published from.
+  const newVersion = (listing: MineListing) => {
+    const origin = published.origins[listing.id]?.path
+    if (origin && !isWeb) openPublishFolder({ path: origin, draftId: null })
+    else openMarketplace({ item: publishedItem(listing.id), tab: 'published' })
+  }
   const unlisted = listings.filter((listing) => listing.visibility === 'unlisted')
 
   const counted = listings.filter((listing) => listing.visibility !== 'private')
@@ -655,7 +774,7 @@ function Listings({ published, error }: { published: MarketPublished; error: str
       {mine !== null && empty ? (
         <>
           <MarketPageHead
-            title={t('redesign.you.yourListings')}
+            title={t('publishPage.list.title')}
             end={
               <Button
                 size="md"
@@ -663,7 +782,7 @@ function Listings({ published, error }: { published: MarketPublished; error: str
                 icon={<Icon icon={Upload01Icon} size={15} />}
                 onClick={() => openPublishSheet()}
               >
-                {t('published.publish')}
+                {t('publishPage.list.publishNew')}
               </Button>
             }
           />
@@ -706,7 +825,7 @@ function Listings({ published, error }: { published: MarketPublished; error: str
                 <span className="mk4-gh__n">{localCandidates.length}</span>
                 <span className="mk4-gh__end">{t('yourListings.notPublishedYet')}</span>
               </div>
-              <div className="mk4-card">
+              <div ref={glideRows} className="mk4-card">
                 {localCandidates.map((item) => (
                   <div key={item.key} className="mk4-r">
                     {item.tile}
@@ -774,8 +893,9 @@ function Listings({ published, error }: { published: MarketPublished; error: str
             <div className="pf-yl__title">
               <div className="mk4-head__title-row">
                 <MarketRailToggleButton />
-                <h1 className="ui-as-page-title">{t('redesign.you.yourListings')}</h1>
+                <h1 className="ui-as-page-title">{t('publishPage.list.title')}</h1>
               </div>
+              <p className="pf-yl__sub">{t('publishPage.list.subtitle')}</p>
               <p className="pf-yl__by">
                 {publisher ? (
                   <>
@@ -829,7 +949,7 @@ function Listings({ published, error }: { published: MarketPublished; error: str
                   icon={<Icon icon={Upload01Icon} size={15} />}
                   onClick={() => openPublishSheet()}
                 >
-                  {t('published.publish')}
+                  {t('publishPage.list.publishNew')}
                 </Button>
               </div>
             )}
@@ -871,7 +991,7 @@ function Listings({ published, error }: { published: MarketPublished; error: str
                 <section className="pf-yl__sec">
                   <div className="pf-h" data-tone="attention">
                     <h2>
-                      {t('published.needs.title')} <span>{needs}</span>
+                      {t('publishPage.list.needs')} <span>{needs}</span>
                     </h2>
                   </div>
                   <div className="pf-lgrid">
@@ -883,34 +1003,139 @@ function Listings({ published, error }: { published: MarketPublished; error: str
                         originPath={published.origins[listing.id]?.path ?? null}
                       />
                     ))}
-                    {drafts.map((draft) => (
-                      <DraftCard
-                        key={draft.id}
-                        draft={draft}
-                        listing={listings.find((listing) => listing.id === draft.listingId) ?? null}
-                      />
-                    ))}
+                    {[...drafts]
+                      .sort((a, b) => Number(b.error !== null) - Number(a.error !== null))
+                      .map((draft) => (
+                        <DraftCard
+                          key={draft.id}
+                          draft={draft}
+                          listing={
+                            listings.find((listing) => listing.id === draft.listingId) ?? null
+                          }
+                        />
+                      ))}
                   </div>
                 </section>
               )}
 
+              {inReview.length > 0 && (
+                <RowGroup title={t('publishPage.list.inReview')} total={inReview.length}>
+                  {inReview.map(({ listing, version }) => (
+                    <ListingRow
+                      key={listing.id}
+                      listing={listing}
+                      icon={published.icons?.[listing.id] ?? null}
+                      line={[
+                        kindWord(listing.kind, t),
+                        version.version,
+                        listing.current
+                          ? t('publishFlow.listings.listed', { version: listing.current })
+                          : t('publishPage.panel.first'),
+                        t('publishPage.list.reviewWait'),
+                      ].join(' · ')}
+                      end={
+                        <>
+                          <span className="pp-rowstate">
+                            <Icon icon={Clock01Icon} size={13} />
+                            {t('publishPage.state.held')}
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => void withdraw(listing, version.version)}
+                          >
+                            {t('publishPage.list.withdraw')}
+                          </Button>
+                        </>
+                      }
+                    />
+                  ))}
+                </RowGroup>
+              )}
+
               {everyone.length > 0 && (
-                <Group
-                  title={t('published.visibility.public')}
-                  total={everyone.length}
-                  caption={t('publishFlow.listings.everyoneCaption')}
-                >
-                  {everyone.map((listing) => card(listing, true))}
-                </Group>
+                <RowGroup title={t('publishPage.list.everyone')} total={everyone.length}>
+                  {everyone.map((listing) => (
+                    <ListingRow
+                      key={listing.id}
+                      listing={listing}
+                      icon={published.icons?.[listing.id] ?? null}
+                      line={[
+                        kindWord(listing.kind, t),
+                        listing.current ?? t('publishFlow.listings.noVersion'),
+                        t('publishFlow.listings.installs', { count: listing.installs.total }),
+                        listing.installs.week > 0
+                          ? t('publishPage.list.week', { count: listing.installs.week })
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                      end={
+                        <Button size="sm" variant="ghost" onClick={() => newVersion(listing)}>
+                          {t('publishPage.list.newVersion')}
+                        </Button>
+                      }
+                    />
+                  ))}
+                </RowGroup>
+              )}
+              {withLink.length > 0 && (
+                <RowGroup title={t('publishPage.list.withLink')} total={withLink.length}>
+                  {withLink.map((listing) => (
+                    <ListingRow
+                      key={listing.id}
+                      listing={listing}
+                      icon={published.icons?.[listing.id] ?? null}
+                      line={[
+                        kindWord(listing.kind, t),
+                        listing.current ?? t('publishFlow.listings.noVersion'),
+                        t('publishFlow.listings.installs', { count: listing.installs.total }),
+                      ].join(' · ')}
+                      end={
+                        <>
+                          <span className="pp-rowstate">
+                            <Icon icon={Link01Icon} size={13} />
+                            {t('publishPage.panel.link')}
+                          </span>
+                          <Button size="sm" variant="ghost" onClick={() => newVersion(listing)}>
+                            {t('publishPage.list.newVersion')}
+                          </Button>
+                        </>
+                      }
+                    />
+                  ))}
+                </RowGroup>
               )}
               {onlyMe.length > 0 && (
-                <Group
-                  title={t('published.visibility.private')}
-                  total={onlyMe.length}
-                  caption={t('publishFlow.listings.onlyMeCaption')}
-                >
-                  {onlyMe.map((listing) => card(listing, false))}
-                </Group>
+                <RowGroup title={t('publishPage.list.onlyYou')} total={onlyMe.length}>
+                  {onlyMe.map((listing) => (
+                    <ListingRow
+                      key={listing.id}
+                      listing={listing}
+                      icon={published.icons?.[listing.id] ?? null}
+                      line={[
+                        kindWord(listing.kind, t),
+                        listing.current ?? t('publishFlow.listings.noVersion'),
+                        t('publishPage.list.onYourComputers'),
+                      ].join(' · ')}
+                      end={
+                        <>
+                          <span className="pp-rowstate">
+                            <Icon icon={LockIcon} size={13} />
+                            {t('publishPage.panel.private')}
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => void makePublic(listing)}
+                          >
+                            {t('publishPage.list.makePublic')}
+                          </Button>
+                        </>
+                      }
+                    />
+                  ))}
+                </RowGroup>
               )}
               {unlisted.length > 0 && (
                 <Group
@@ -935,7 +1160,7 @@ function Listings({ published, error }: { published: MarketPublished; error: str
           <button
             type="button"
             className="pf-link"
-            onClick={() => openMarketplace({ item: KETTU_ITEM, tab: 'published' })}
+            onClick={() => openMarketplace({ tab: 'installed', subtab: 'builtin' })}
           >
             {t('published.seeTools')}
             <Icon icon={ArrowUpRight01Icon} size={13} />

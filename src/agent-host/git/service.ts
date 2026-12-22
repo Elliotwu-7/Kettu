@@ -1355,9 +1355,10 @@ export function createGitService(
           logChange(state, 'watch', 'warn', `Watching the git dir failed: ${error.message}`),
       })
       .then((watcher) => {
-        if (isLive(state)) {
+        if (isLive(state) && watcher.alive) {
           state.watcher = watcher
           state.watcherGitDir = gitDir
+          logChange(state, 'watch', 'warn', null)
         } else {
           watcher.close()
         }
@@ -1911,7 +1912,8 @@ export function createGitService(
       if (!previous || !sameJson(previous, value)) referenceChanged.emit(url, value)
       return value
     }
-    const outcome = await viewIssueByUrl(exec, url, homedir())
+    // A transferred issue is read again where it lives now, without looking up the move each time.
+    const outcome = await viewIssueByUrl(exec, existing?.value.issue.url ?? url, homedir())
     if (!outcome.ok) throwReferenceFailure(outcome.kind, outcome.message, url)
     const value: IssueLookup =
       'pullRequestUrl' in outcome.value
@@ -2187,11 +2189,16 @@ export function createGitService(
     status: GitStatus,
     targets: readonly ChangeTarget[],
     options?: { lineCounts?: boolean },
-  ): Promise<{ files: ChangedFile[]; stagedDeletedWithUntracked: Set<string> }> {
+  ): Promise<{
+    files: ChangedFile[]
+    stagedDeletedWithUntracked: Set<string>
+    stagedDeletedUntrackedCandidates: Map<string, string[]>
+  }> {
     const {
       files: changes,
       submodules,
       stagedDeletedWithUntracked,
+      stagedDeletedUntrackedCandidates,
     } = await readChanges(exec, status.projectPath, status.head.oid === null, {
       limit: null,
       lineCounts: options?.lineCounts ?? false,
@@ -2199,6 +2206,7 @@ export function createGitService(
     return {
       files: resolveChangeTargets(changes, submodules, targets),
       stagedDeletedWithUntracked,
+      stagedDeletedUntrackedCandidates,
     }
   }
 
@@ -2646,8 +2654,12 @@ export function createGitService(
     discardChanges(projectPath, targets) {
       return exclusive(projectPath, async (status) => {
         const root = checkWorkingTree(status)
-        const { files, stagedDeletedWithUntracked } = await selectChanges(status, targets)
-        return discardFiles(exec, root, files, { stagedDeletedWithUntracked })
+        const { files, stagedDeletedWithUntracked, stagedDeletedUntrackedCandidates } =
+          await selectChanges(status, targets)
+        return discardFiles(exec, root, files, {
+          stagedDeletedWithUntracked,
+          stagedDeletedUntrackedCandidates,
+        })
       })
     },
 

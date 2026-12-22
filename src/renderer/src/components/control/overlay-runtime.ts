@@ -4,7 +4,13 @@
 
 import { useSyncExternalStore } from 'react'
 import type { LanguageSetting } from '@shared/locale'
-import type { SettingsFile } from '@shared/settings'
+import {
+  DEFAULT_CODE_SIZE,
+  DEFAULT_TEXT_SIZE,
+  migrateCodeSize,
+  normalizeTextSize,
+  type SettingsFile,
+} from '@shared/settings'
 import type { ThemeTweak } from '@shared/theme-tweaks'
 import {
   BUILTIN_THEME_ID,
@@ -40,6 +46,7 @@ type OverlayAppearance = Pick<
   | 'themeMix'
   | 'textSize'
   | 'codeSize'
+  | 'codeLigatures'
   | 'conversationWidth'
   | 'reduceMotion'
   | 'zoom'
@@ -55,8 +62,9 @@ const FALLBACK_APPEARANCE: OverlayAppearance = {
   theme: 'system',
   colorTheme: 'default',
   themeMix: {},
-  textSize: 'default',
-  codeSize: 'default',
+  textSize: DEFAULT_TEXT_SIZE,
+  codeSize: DEFAULT_CODE_SIZE,
+  codeLigatures: false,
   conversationWidth: 'standard',
   reduceMotion: 'system',
   zoom: 1,
@@ -93,11 +101,19 @@ export function useOverlaySettings<T>(selector: (settings: OverlaySettings) => T
 
 function applyOverlayAppearance(appearance: OverlayAppearance, fade = false): void {
   const root = document.documentElement
-  const { theme, textSize, codeSize, conversationWidth, reduceMotion, zoom, fonts } = appearance
+  const { theme, textSize, codeSize, codeLigatures, conversationWidth, reduceMotion, zoom, fonts } =
+    appearance
   const dark = theme === 'dark' || (theme === 'system' && (darkQuery?.matches ?? false))
   showColorMode(dark ? 'dark' : 'light', fade)
-  root.dataset.textSize = textSize
-  root.dataset.codeSize = codeSize
+  const textPx = normalizeTextSize(textSize) ?? DEFAULT_TEXT_SIZE
+  const codePx = migrateCodeSize(codeSize) ?? DEFAULT_CODE_SIZE
+  const codeOffset = codePx - DEFAULT_CODE_SIZE
+  root.dataset.textSize = String(textPx)
+  root.style.setProperty('--prose-size', `${textPx}px`)
+  root.dataset.codeSize = String(codePx)
+  root.style.setProperty('--code-size-offset', `${codeOffset}px`)
+  root.style.setProperty('--code-line-height-offset', `${Math.round(codeOffset * 1.7)}px`)
+  root.style.setProperty('--code-ligatures', codeLigatures ? 'normal' : 'none')
   root.dataset.conversationWidth = conversationWidth
   root.dataset.reduceMotion = reduceMotion
   syncReduceMotionStyles(reduceMotion)
@@ -180,7 +196,7 @@ function applyOverlayThemes(state: ThemesState): void {
   if (key === shownThemeKey) return
   shownThemeKey = key
   shownTheme = next
-  applyThemeStyle(next)
+  applyThemeStyle(state.chosen, next)
 }
 
 /**

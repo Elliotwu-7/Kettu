@@ -6,7 +6,16 @@ import type { PlanLimit, SessionSummary } from '@shared/agent-host'
 import { encodeProviderModelChoice } from '@shared/agent-providers'
 import type { LimitView } from '@shared/plan-limits'
 import type { Platform } from '@shared/platform'
-import type { Routine, RoutineRun, RoutineView } from '@shared/routines'
+import type { ConfigOption } from '@shared/thread'
+import {
+  FAILED_RUN_STATUSES,
+  RECENT_RUNS,
+  runDigest,
+  WORKING_RUNS,
+  type Routine,
+  type RoutineRun,
+  type RoutineView,
+} from '@shared/routines'
 import { nextRuns, validateSchedule } from '@shared/schedule'
 import type { AgentManager } from '../agents'
 import type { AgentConnection } from '../connection'
@@ -119,10 +128,12 @@ class FakeRuns {
         const stats: RoutineRunStats = {
           runs: runs.length,
           sessions: runs.filter((run) => run.sessionId !== null).length,
-          unseenFailed: runs.filter((run) => !run.seen && run.status === 'failed').length,
+          unseenFailed: runs.filter((run) => !run.seen && FAILED_RUN_STATUSES.includes(run.status))
+            .length,
           unseenEnded: runs.filter((run) => !run.seen && !ACTIVE.has(run.status)).length,
           last: runs.at(-1) ?? null,
           active: runs.find((run) => ACTIVE.has(run.status)) ?? null,
+          recent: runs.slice(-RECENT_RUNS).reverse().map(runDigest),
         }
         return stats
       }
@@ -161,6 +172,7 @@ function setup(overrides?: {
   timings?: { minuteMs: number }
   limits?: () => readonly PlanLimit[]
   limitView?: () => LimitView
+  modelOption?: (agentId: string) => ConfigOption | undefined
   isOfficialDisabled?: (agentId: string) => boolean
   readLimits?: (agentId: string) => Promise<void>
   onCancel?: (sessionId: string, manager: RoutinesManager) => Promise<void> | void
@@ -196,6 +208,7 @@ function setup(overrides?: {
   let creating: Promise<void> = Promise.resolve()
   let now = overrides?.now ?? NOW
   let timer: (() => void) | null = null
+  let timerDelay: number | null = null
   const createdRuns: Parameters<RoutineSessions['createRun']>[0][] = []
   const cancelledSessions: string[] = []
   const deletedSessions: string[] = []
@@ -238,7 +251,7 @@ function setup(overrides?: {
     sessions,
     agents: {
       limits: () => overrides?.limits?.() ?? [],
-      modelOption: () => undefined,
+      modelOption: (agentId) => overrides?.modelOption?.(agentId),
       readLimits: async (agentId) => {
         await overrides?.readLimits?.(agentId)
       },
@@ -273,8 +286,9 @@ function setup(overrides?: {
     },
     clock: {
       now: () => now,
-      setTimeout: (callback) => {
+      setTimeout: (callback, ms) => {
         timer = callback
+        timerDelay = ms
         return 1
       },
       clearTimeout: () => {
@@ -336,6 +350,7 @@ function setup(overrides?: {
     holdCreate,
     advance,
     setNow,
+    timerDelay: () => timerDelay,
     running,
   }
 }
@@ -998,6 +1013,138 @@ describe('RoutinesManager', () => {
     await settle()
     expect(readLimitsDisabled).not.toHaveBeenCalled()
     expect(hDisabled.createdRuns).toHaveLength(1)
+
+    // 3) Routine with empty options whose agent modelOption defaults to a kettu-provider:* choice
+    //    (from merged toolAgentOptions) also bypasses official plan-limit pauses, and routines
+    //    stored with encoded kettu-provider:* + effort pass both options through to createRun.
+    const readLimitsDefaultProvider = vi.fn(async () => {})
+    const encodedGateway = encodeProviderModelChoice('magpie', 'workbuddy/deepseek-v4.1-flash')
+    const hDefaultProvider = setup({
+      initialRoutines: [
+        ROUTINE,
+        {
+          ...ROUTINE,
+          id: 'r-836300000001',
+          agentId: 'opencode',
+          options: [
+            { id: 'model', value: encodedGateway },
+            { id: 'effort', value: 'high' },
+          ],
+        },
+      ],
+      limits: () => [reachedLimit],
+      modelOption: (agentId) =>
+        agentId === 'claude-code'
+          ? {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              value: encodedGateway,
+              choices: [{ value: encodedGateway, name: 'Magpie · DeepSeek V4.1 Flash' }],
+            }
+          : undefined,
+      readLimits: readLimitsDefaultProvider,
+    })
+    await hDefaultProvider.manager.load()
+    hDefaultProvider.manager.start()
+    hDefaultProvider.manager.limitsChanged('claude-code')
+    expect(hDefaultProvider.paused).toHaveLength(0)
+
+    await hDefaultProvider.manager.runNow('r-836300000001')
+    await settle()
+    expect(hDefaultProvider.createdRuns).toHaveLength(1)
+    expect(hDefaultProvider.createdRuns[0]).toMatchObject({
+      agentId: 'opencode',
+      options: { model: encodedGateway, effort: 'high' },
+    })
+  })
+
+  it('orders the changes of a routine even when the clock stands still or goes back (#8763)', async () => {
+    const h = setup()
+    await h.manager.load()
+    const first = await h.manager.update(ID, { name: 'First' })
+    const second = await h.manager.update(ID, { name: 'Second' })
+    h.setNow(NOW - 60_000)
+    const third = await h.manager.update(ID, { name: 'Third' })
+    expect(first.updatedAt).toBeGreaterThan(ROUTINE.updatedAt)
+    expect(second.updatedAt).toBeGreaterThan(first.updatedAt)
+    expect(third.updatedAt).toBeGreaterThan(second.updatedAt)
+  })
+
+  it('runs a due one-off at once when a refresh replaces its timer (#8760)', async () => {
+    const dueAt = NOW + 60_000
+    const onceRoutine: Routine = {
+      ...ROUTINE,
+      trigger: {
+        kind: 'schedule',
+        schedule: { kind: 'once', at: '2026-11-25T12:01', timeZone: 'UTC' },
+      },
+    }
+    const h = setup({
+      initialRoutines: [onceRoutine, { ...ROUTINE, id: 'r-876000000001' }],
+    })
+    await h.manager.load()
+    h.manager.start()
+    expect(h.timerDelay()).toBe(60_000)
+
+    // Each update refreshes the scheduler before the due timer had its turn.
+    for (const late of [1, 30_001]) {
+      h.setNow(dueAt + late)
+      await h.manager.update('r-876000000001', { name: `Renamed ${late}` })
+      expect(h.timerDelay()).toBe(0)
+    }
+
+    h.advance(dueAt + 30_002)
+    await settle()
+    expect(h.createdRuns).toHaveLength(1)
+    expect(h.timerDelay()).toBe(60_000)
+  })
+
+  it('skips a one-off due during a pause whichever of the limits and the wake comes first (#8762)', async () => {
+    const minute = 60_000
+    const near: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 95,
+      resetsAt: NOW + 2 * minute,
+      state: 'ok',
+      observedAt: NOW,
+    }
+    const wake = async (at: string, limitsFirst: boolean) => {
+      let limits: PlanLimit[] = [near]
+      const h = setup({
+        initialRoutines: [
+          {
+            ...ROUTINE,
+            trigger: { kind: 'schedule', schedule: { kind: 'once', at, timeZone: 'UTC' } },
+          },
+        ],
+        limits: () => limits,
+      })
+      await h.manager.load()
+      h.manager.start()
+      h.manager.limitsChanged('claude-code')
+      expect(h.paused).toHaveLength(1)
+      h.manager.power('suspend')
+      h.setNow(NOW + 3 * minute)
+      limits = []
+      if (limitsFirst) h.manager.limitsChanged('claude-code')
+      h.manager.power('resume')
+      await settle()
+      return h
+    }
+
+    for (const limitsFirst of [false, true]) {
+      const held = await wake('2026-11-25T12:01', limitsFirst)
+      expect(held.createdRuns).toHaveLength(0)
+      expect([...held.store.runs.values()]).toMatchObject([
+        { status: 'skipped', reason: 'plan_limit' },
+      ])
+      // The time at the reset itself still runs.
+      const atReset = await wake('2026-11-25T12:02', limitsFirst)
+      expect(atReset.createdRuns).toHaveLength(1)
+    }
   })
 
   it('keeps a newly rescheduled future one-off enabled when an older scheduled run finishes (#5977)', async () => {
@@ -1633,7 +1780,7 @@ describe('RoutinesManager', () => {
       },
     })
 
-    // 1) cancelRun: turnEnded settles the run as succeeded while sessions.cancel is pending, then cancel rejects.
+    // 1) cancelRun: turnEnded settles the run as cancelled while sessions.cancel is pending, then cancel rejects.
     const cancelEnded: RoutineRun[] = []
     let rejectCancel!: (error: Error) => void
     const hCancel = setup({
@@ -1657,13 +1804,14 @@ describe('RoutinesManager', () => {
     await cancelling
     await settle()
 
-    expect(hCancel.store.runs.get(cancelRunId)?.status).toBe('succeeded')
+    expect(hCancel.store.runs.get(cancelRunId)?.status).toBe('cancelled')
     expect(hCancel.store.runs.get(cancelRunId)?.output).toBe('Done')
     expect(
       hCancel.runEvents.filter((r) => r.id === cancelRunId && !ACTIVE.has(r.status)),
     ).toHaveLength(1)
-    expect(hCancel.attention).toHaveLength(1)
+    expect(hCancel.attention).toHaveLength(0)
     expect(cancelEnded).toHaveLength(1)
+    expect(cancelEnded[0]?.status).toBe('cancelled')
 
     // 2) reachLimit: turnEnded settles the timed-out run with output while cancel is pending, then cancel rejects.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -2089,5 +2237,589 @@ describe('RoutinesManager', () => {
     expect(h.manager.reportPolicyOf(syncedId)).toBe('always')
     const listed = (await h.manager.list()).routines.find((r) => r.id === syncedId)
     expect(listed?.reportPolicy).toBeUndefined()
+  })
+
+  it('disableForBot disables all bound routines, stops timers, flushes to disk, and keeps other routines active (#7773)', async () => {
+    const rMoved1: Routine = {
+      ...ROUTINE,
+      id: 'r-111111111111',
+      name: 'Moved 1',
+      botId: 'bot-moved',
+      trigger: { kind: 'schedule', schedule: { kind: 'every', minutes: 60, from: NOW } },
+    }
+    const rMoved2: Routine = {
+      ...ROUTINE,
+      id: 'r-222222222222',
+      name: 'Moved 2',
+      botId: 'bot-moved',
+      trigger: { kind: 'schedule', schedule: { kind: 'every', minutes: 60, from: NOW } },
+    }
+    const rMovedAlreadyOff: Routine = {
+      ...ROUTINE,
+      id: 'r-333333333333',
+      name: 'Moved Off',
+      botId: 'bot-moved',
+      enabled: false,
+      trigger: { kind: 'schedule', schedule: { kind: 'every', minutes: 60, from: NOW } },
+    }
+    const rOther: Routine = {
+      ...ROUTINE,
+      id: 'r-444444444444',
+      name: 'Other Bot',
+      botId: 'bot-other',
+      trigger: { kind: 'schedule', schedule: { kind: 'every', minutes: 60, from: NOW } },
+    }
+    const saved: RoutinesFile[] = []
+    let flushCount = 0
+    const file = {
+      status: 'ok',
+      backupPath: null,
+      load: async () => ({
+        version: 1,
+        routines: [rMoved1, rMoved2, rMovedAlreadyOff, rOther].map((r) => ({ ...r })),
+      }),
+      save: (data: RoutinesFile) => saved.push(structuredClone(data)),
+      flush: async () => {
+        flushCount += 1
+      },
+    } as unknown as JsonFile<RoutinesFile>
+    const preparedBots: string[] = []
+    const h = setup({
+      file,
+      bots: {
+        prepareRun: async (botId, routine) => {
+          preparedBots.push(botId)
+          if (botId === 'bot-moved') {
+            return {
+              ok: false,
+              reason: `Assigned Bot (${botId}) no longer exists.`,
+              skipReason: 'bot_unavailable',
+            }
+          }
+          return {
+            ok: true,
+            scope: routine.scope,
+            prompt: routine.prompt,
+            bot: { botId, botName: 'Other', botHandle: 'other', homeHostId: null, role: 'work' },
+          }
+        },
+        recordRun: async () => {},
+        notifyRunEnded: async () => {},
+      },
+    })
+    await h.manager.load()
+    h.manager.start()
+
+    await h.manager.disableForBot('bot-moved')
+    expect(flushCount).toBe(1)
+    expect(h.shown.get(rMoved1.id)?.enabled).toBe(false)
+    expect(h.shown.get(rMoved1.id)?.state).toBe('off')
+    expect(h.shown.get(rMoved1.id)?.nextRunAt).toBeNull()
+    expect(h.shown.get(rMoved2.id)?.enabled).toBe(false)
+    expect(h.shown.get(rMoved2.id)?.state).toBe('off')
+    expect(h.shown.get(rMoved2.id)?.nextRunAt).toBeNull()
+
+    const latestSaved = saved.at(-1)?.routines ?? []
+    expect(latestSaved.find((r) => r.id === rMoved1.id)?.enabled).toBe(false)
+    expect(latestSaved.find((r) => r.id === rMoved2.id)?.enabled).toBe(false)
+    expect(latestSaved.find((r) => r.id === rMovedAlreadyOff.id)?.enabled).toBe(false)
+    expect(latestSaved.find((r) => r.id === rOther.id)?.enabled).toBe(true)
+
+    const listed = (await h.manager.list()).routines
+    expect(listed.find((r) => r.id === rOther.id)?.nextRunAt).not.toBeNull()
+
+    // Advancing past the next scheduled tick triggers only rOther, never bot-moved.
+    h.advance(NOW + 60 * 60_000)
+    await settle()
+    expect(preparedBots).toEqual(['bot-other'])
+    expect(h.runEvents.filter((run) => run.reason === 'bot_unavailable')).toEqual([])
+    await h.manager.shutdown()
+  })
+
+  it('disableForBot cancels queued and pre-session starting runs before prepareRun executes (#7773)', async () => {
+    const busyIds = Array.from({ length: WORKING_RUNS }, (_, i) => `r-aaaa0000000${i + 1}`)
+    const busyRoutines: Routine[] = busyIds.map((id, i) => ({
+      ...ROUTINE,
+      id,
+      name: `Busy ${i + 1}`,
+      enabled: false,
+    }))
+    const queuedBotRoutine: Routine = {
+      ...ROUTINE,
+      id: 'r-bbbb00000001',
+      name: 'Queued Bot Routine',
+      botId: 'bot-moved',
+      trigger: { kind: 'schedule', schedule: { kind: 'every', minutes: 60, from: NOW } },
+    }
+    const startingBotRoutine: Routine = {
+      ...ROUTINE,
+      id: 'r-bbbb00000002',
+      name: 'Starting Bot Routine',
+      botId: 'bot-moved-2',
+      trigger: { kind: 'schedule', schedule: { kind: 'every', minutes: 60, from: NOW } },
+    }
+
+    // 1. Queued run behind WORKING_RUNS busy sessions is cancelled synchronously before startNext().
+    const preparedQueued: string[] = []
+    const hQueued = setup({
+      initialRoutines: [...busyRoutines, queuedBotRoutine],
+      bots: {
+        prepareRun: async (botId) => {
+          preparedQueued.push(botId)
+          return {
+            ok: false,
+            reason: `Assigned Bot (${botId}) no longer exists.`,
+            skipReason: 'bot_unavailable',
+          }
+        },
+        recordRun: async () => {},
+        notifyRunEnded: async () => {},
+      },
+    })
+    await hQueued.manager.load()
+    hQueued.manager.start()
+    for (const busyId of busyIds) {
+      await hQueued.manager.runNow(busyId)
+    }
+    await settle()
+    const busySessions = hQueued.createdRuns.map((_, i) => `s-${i + 1}`)
+    expect(busySessions).toHaveLength(WORKING_RUNS)
+
+    // Advance clock so queuedBotRoutine comes due while all WORKING_RUNS slots are occupied.
+    hQueued.advance(NOW + 60 * 60_000)
+    await settle()
+    const queuedRun = [...hQueued.store.runs.values()].find(
+      (run) => run.routineId === queuedBotRoutine.id,
+    )
+    expect(queuedRun?.status).toBe('queued')
+
+    // Disabling the Bot cancels the queued run immediately so freeing slots never invokes prepareRun.
+    await hQueued.manager.disableForBot('bot-moved')
+    for (const sid of busySessions) {
+      hQueued.manager.hooks.turnEnded(sid, ENDED)
+    }
+    await settle()
+    expect(preparedQueued).toEqual([])
+    expect(hQueued.store.runs.get(queuedRun!.id)?.status).toBe('cancelled')
+    expect(hQueued.runEvents.filter((run) => run.reason === 'bot_unavailable')).toEqual([])
+    await hQueued.manager.shutdown()
+
+    // 2. Pre-session starting run awaiting stale limit refresh aborts before prepareRun.
+    const limitGate = deferred()
+    const preparedStarting: string[] = []
+    const hStarting = setup({
+      initialRoutines: [startingBotRoutine],
+      readLimits: async () => {
+        await limitGate.promise
+      },
+      bots: {
+        prepareRun: async (botId) => {
+          preparedStarting.push(botId)
+          return {
+            ok: false,
+            reason: `Assigned Bot (${botId}) no longer exists.`,
+            skipReason: 'bot_unavailable',
+          }
+        },
+        recordRun: async () => {},
+        notifyRunEnded: async () => {},
+      },
+    })
+    await hStarting.manager.load()
+    hStarting.manager.start()
+
+    hStarting.advance(NOW + 60 * 60_000)
+    await settle()
+    const startingRun = [...hStarting.store.runs.values()].find(
+      (run) => run.routineId === startingBotRoutine.id,
+    )
+    expect(startingRun?.status).toBe('starting')
+
+    await hStarting.manager.disableForBot('bot-moved-2')
+    limitGate.resolve()
+    await settle()
+    expect(preparedStarting).toEqual([])
+    expect(hStarting.store.runs.get(startingRun!.id)?.status).toBe('cancelled')
+    expect(hStarting.runEvents.filter((run) => run.reason === 'bot_unavailable')).toEqual([])
+    await hStarting.manager.shutdown()
+  })
+
+  it('forwards Bot-approved permissionMode and level while keeping routine readRoots stripped (#6948)', async () => {
+    const recorded: Parameters<RoutineBotBridge['recordRun']>[0][] = []
+    const workspaceRoutine: Routine = {
+      ...ROUTINE,
+      id: 'r-bot-ws-full',
+      name: 'Workspace Full Access',
+      botId: 'bot-1',
+      projectPath: null,
+      readRoots: ['/outside/extra'],
+      scope: { level: 'commands', web: false },
+      permissionMode: 'full-access',
+    }
+    const cappedRoutine: Routine = {
+      ...ROUTINE,
+      id: 'r-bot-write-cap',
+      name: 'Write Grant Capped',
+      botId: 'bot-1',
+      projectPath: '/p',
+      readRoots: ['/outside/extra'],
+      scope: { level: 'commands', web: false },
+      permissionMode: 'full-access',
+    }
+    const bots: RoutineBotBridge = {
+      prepareRun: async (_botId, routine) => ({
+        ok: true,
+        scope:
+          routine.id === workspaceRoutine.id
+            ? { level: 'commands', web: false }
+            : { level: 'edit', web: false },
+        permissionMode: routine.id === workspaceRoutine.id ? 'full-access' : 'accept-edits',
+        level: routine.id === workspaceRoutine.id ? 'full' : 'write',
+        prompt: routine.prompt,
+        agentId: routine.agentId,
+        workspace: routine.projectPath === null,
+        workspaceDir: routine.projectPath === null ? '/bot-workspace' : undefined,
+        worktree: routine.projectPath !== null,
+        bot: {
+          botId: 'bot-1',
+          role: 'work',
+          requestId: `req-${routine.id}`,
+          homeHostId: null,
+          botName: 'Ops',
+          botHandle: 'ops',
+          sourceKind: 'routine',
+        },
+      }),
+      recordRun: async (params) => {
+        recorded.push(params)
+      },
+      notifyRunEnded: async () => {},
+    }
+
+    const h = setup({
+      initialRoutines: [workspaceRoutine, cappedRoutine],
+      bots,
+    })
+    await h.manager.load()
+
+    await h.manager.runNow(workspaceRoutine.id)
+    await h.manager.runNow(cappedRoutine.id)
+    await settle()
+
+    expect(h.createdRuns).toHaveLength(2)
+    expect(h.createdRuns[0]).toMatchObject({
+      projectPath: '/bot-workspace',
+      permissionMode: 'full-access',
+    })
+    expect(h.createdRuns[0]?.readRoots).toBeUndefined()
+
+    expect(h.createdRuns[1]).toMatchObject({
+      projectPath: '/p',
+      permissionMode: 'accept-edits',
+    })
+    expect(h.createdRuns[1]?.readRoots).toBeUndefined()
+
+    expect(recorded.find((r) => r.routine.id === workspaceRoutine.id)?.level).toBe('full')
+    expect(recorded.find((r) => r.routine.id === cappedRoutine.id)?.level).toBe('write')
+    await h.manager.shutdown()
+  })
+
+  it('honors live.intent cancelled in turnEnded regardless of error or stopReason (#8311)', async () => {
+    const botRoutine: Routine = { ...ROUTINE, botId: 'bot-1' }
+    const makeBot = (ended: RoutineRun[]): RoutineBotBridge => ({
+      prepareRun: async (_botId, routine) => ({
+        ok: true,
+        scope: routine.scope,
+        prompt: routine.prompt,
+        agentId: routine.agentId,
+        worktree: false,
+        bot: {
+          botId: 'bot-1',
+          role: 'work',
+          requestId: 'req-1',
+          homeHostId: null,
+          botName: 'Ops',
+          botHandle: 'ops',
+          sourceKind: 'routine',
+        },
+      }),
+      recordRun: async () => {},
+      notifyRunEnded: async (_botId, _routine, run) => {
+        ended.push(run)
+      },
+    })
+
+    const cases: { name: string; result: RunTurnResult }[] = [
+      {
+        name: 'error outcome (abort/kill error with null stopReason)',
+        result: {
+          stopReason: null,
+          error: { message: 'Process terminated by SIGTERM' },
+          output: 'Partial output',
+          usage: { total: 150, input: 120, output: 30, thought: null, cacheRead: 0, cacheWrite: 0 },
+          changedFiles: ['src/index.ts'],
+        },
+      },
+      {
+        name: 'failed outcome (non-cancelled stopReason)',
+        result: {
+          stopReason: 'max_tokens',
+          error: null,
+          output: 'Truncated',
+          usage: null,
+          changedFiles: [],
+        },
+      },
+      {
+        name: 'failed outcome (null stopReason without error)',
+        result: {
+          stopReason: null,
+          error: null,
+          output: null,
+          usage: null,
+          changedFiles: [],
+        },
+      },
+      {
+        name: 'cancelled outcome (stopReason cancelled)',
+        result: {
+          stopReason: 'cancelled',
+          error: null,
+          output: 'Stopped cleanly',
+          usage: null,
+          changedFiles: [],
+        },
+      },
+      {
+        name: 'cancelled outcome with error',
+        result: {
+          stopReason: 'cancelled',
+          error: { message: 'Request aborted' },
+          output: null,
+          usage: null,
+          changedFiles: [],
+        },
+      },
+      {
+        name: 'ended outcome (stopReason end_turn)',
+        result: {
+          stopReason: 'end_turn',
+          error: null,
+          output: 'Finished right as cancel fired',
+          usage: null,
+          changedFiles: [],
+        },
+      },
+    ]
+
+    for (const testCase of cases) {
+      const botEnded: RoutineRun[] = []
+      const h = setup({
+        initialRoutines: [botRoutine],
+        bots: makeBot(botEnded),
+        onCancel: (sessionId, manager) => {
+          manager.hooks.turnEnded(sessionId, testCase.result)
+        },
+      })
+      const sessionId = await h.running()
+      const runId = h.shown.get(ID)!.activeRun!.id
+
+      await h.manager.cancelRun(runId)
+      await settle()
+
+      const stored = h.store.runs.get(runId)
+      expect(stored?.status, testCase.name).toBe('cancelled')
+      expect(stored?.error, testCase.name).toBeNull()
+      expect(stored?.stopReason, testCase.name).toBe(testCase.result.stopReason)
+      expect(stored?.output, testCase.name).toBe(testCase.result.output)
+      expect(stored?.usage, testCase.name).toEqual(testCase.result.usage)
+      expect(stored?.changedFiles, testCase.name).toEqual(testCase.result.changedFiles)
+      expect(h.shown.get(ID)?.activeRun, testCase.name).toBeNull()
+      expect(h.shown.get(ID)?.lastRun?.status, testCase.name).toBe('cancelled')
+      expect(h.shown.get(ID)?.unseen.failed, testCase.name).toBe(0)
+      expect(h.attention, testCase.name).toEqual([])
+      expect(botEnded, testCase.name).toHaveLength(1)
+      expect(botEnded[0]?.status, testCase.name).toBe('cancelled')
+      expect(botEnded[0]?.error, testCase.name).toBeNull()
+      expect(h.cancelledSessions, testCase.name).toEqual([sessionId])
+      await h.manager.shutdown()
+    }
+
+    // Cancelling while waiting for permission approval also settles as cancelled when turnEnded reports an error.
+    const waitBotEnded: RoutineRun[] = []
+    const hWaiting = setup({
+      initialRoutines: [botRoutine],
+      bots: makeBot(waitBotEnded),
+      onCancel: (sessionId, manager) => {
+        manager.hooks.waiting(sessionId, false)
+        manager.hooks.turnEnded(sessionId, {
+          stopReason: null,
+          error: { message: 'Permission cancelled' },
+          output: null,
+          usage: null,
+          changedFiles: [],
+        })
+      },
+    })
+    const waitSession = await hWaiting.running()
+    hWaiting.manager.hooks.waiting(waitSession, true, 'Write file')
+    await settle()
+    expect(hWaiting.shown.get(ID)?.activeRun?.status).toBe('waiting')
+    const waitRunId = hWaiting.shown.get(ID)!.activeRun!.id
+    hWaiting.attention.length = 0
+
+    await hWaiting.manager.cancelRun(waitRunId)
+    await settle()
+    expect(hWaiting.store.runs.get(waitRunId)?.status).toBe('cancelled')
+    expect(hWaiting.store.runs.get(waitRunId)?.error).toBeNull()
+    expect(hWaiting.shown.get(ID)?.unseen.failed).toBe(0)
+    expect(hWaiting.attention).toEqual([])
+    expect(waitBotEnded).toHaveLength(1)
+    expect(waitBotEnded[0]?.status).toBe('cancelled')
+    await hWaiting.manager.shutdown()
+  })
+
+  it('preserves genuine failures, normal outcomes, and timed_out precedence in turnEnded (#8311)', async () => {
+    const botRoutine: Routine = { ...ROUTINE, botId: 'bot-1', timeLimitMinutes: 15 }
+    const makeBot = (ended: RoutineRun[]): RoutineBotBridge => ({
+      prepareRun: async (_botId, routine) => ({
+        ok: true,
+        scope: routine.scope,
+        prompt: routine.prompt,
+        agentId: routine.agentId,
+        worktree: false,
+        bot: {
+          botId: 'bot-1',
+          role: 'work',
+          requestId: 'req-1',
+          homeHostId: null,
+          botName: 'Ops',
+          botHandle: 'ops',
+          sourceKind: 'routine',
+        },
+      }),
+      recordRun: async () => {},
+      notifyRunEnded: async (_botId, _routine, run) => {
+        ended.push(run)
+      },
+    })
+
+    // 1) Genuine error without cancelRun records failed, preserves error, emits attention, and increments unseen.failed.
+    const errEnded: RoutineRun[] = []
+    const hErr = setup({ initialRoutines: [botRoutine], bots: makeBot(errEnded) })
+    const errSession = await hErr.running()
+    const errRunId = hErr.shown.get(ID)!.activeRun!.id
+    hErr.manager.hooks.turnEnded(errSession, {
+      stopReason: null,
+      error: { message: 'Upstream 500' },
+      output: null,
+      usage: null,
+      changedFiles: [],
+    })
+    await settle()
+    expect(hErr.store.runs.get(errRunId)?.status).toBe('failed')
+    expect(hErr.store.runs.get(errRunId)?.error).toEqual({ message: 'Upstream 500' })
+    expect(hErr.shown.get(ID)?.unseen.failed).toBe(1)
+    expect(hErr.attention).toEqual([`routine-ended ${errSession}`])
+    expect(errEnded).toHaveLength(1)
+    expect(errEnded[0]?.status).toBe('failed')
+    await hErr.manager.shutdown()
+
+    // 2) Non-end_turn / non-cancelled stopReason without cancelRun records failed.
+    const maxTokensEnded: RoutineRun[] = []
+    const hMaxTokens = setup({ initialRoutines: [botRoutine], bots: makeBot(maxTokensEnded) })
+    const maxTokensSession = await hMaxTokens.running()
+    const maxTokensRunId = hMaxTokens.shown.get(ID)!.activeRun!.id
+    hMaxTokens.manager.hooks.turnEnded(maxTokensSession, {
+      stopReason: 'max_tokens',
+      error: null,
+      output: 'Partial answer',
+      usage: null,
+      changedFiles: [],
+    })
+    await settle()
+    expect(hMaxTokens.store.runs.get(maxTokensRunId)?.status).toBe('failed')
+    expect(hMaxTokens.shown.get(ID)?.unseen.failed).toBe(1)
+    expect(hMaxTokens.attention).toEqual([`routine-ended ${maxTokensSession}`])
+    expect(maxTokensEnded[0]?.status).toBe('failed')
+    await hMaxTokens.manager.shutdown()
+
+    // 3) Normal end_turn without cancelRun records succeeded.
+    const okEnded: RoutineRun[] = []
+    const hOk = setup({ initialRoutines: [botRoutine], bots: makeBot(okEnded) })
+    const okSession = await hOk.running()
+    const okRunId = hOk.shown.get(ID)!.activeRun!.id
+    hOk.manager.hooks.turnEnded(okSession, ENDED)
+    await settle()
+    expect(hOk.store.runs.get(okRunId)?.status).toBe('succeeded')
+    expect(hOk.shown.get(ID)?.unseen.failed).toBe(0)
+    expect(hOk.attention).toEqual([`routine-ended ${okSession}`])
+    expect(okEnded[0]?.status).toBe('succeeded')
+    await hOk.manager.shutdown()
+
+    // 4) Direct session cancellation (stopReason: cancelled without cancelRun) still records cancelled.
+    const directCancelEnded: RoutineRun[] = []
+    const hDirect = setup({ initialRoutines: [botRoutine], bots: makeBot(directCancelEnded) })
+    const directSession = await hDirect.running()
+    const directRunId = hDirect.shown.get(ID)!.activeRun!.id
+    hDirect.manager.hooks.turnEnded(directSession, {
+      stopReason: 'cancelled',
+      error: null,
+      output: null,
+      usage: null,
+      changedFiles: [],
+    })
+    await settle()
+    expect(hDirect.store.runs.get(directRunId)?.status).toBe('cancelled')
+    expect(hDirect.shown.get(ID)?.unseen.failed).toBe(0)
+    expect(hDirect.attention).toEqual([])
+    expect(directCancelEnded[0]?.status).toBe('cancelled')
+    await hDirect.manager.shutdown()
+
+    // 5) Timeout precedence: timed_out holds even if turnEnded reports an error or cancelRun races after reachLimit.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const timeoutEnded: RoutineRun[] = []
+      const cancelGate = deferred()
+      const hTimeout = setup({
+        initialRoutines: [botRoutine],
+        bots: makeBot(timeoutEnded),
+        timings: { minuteMs: 2 },
+        onCancel: () => cancelGate.promise,
+      })
+      const timeoutSession = await hTimeout.running()
+      const timeoutRunId = hTimeout.shown.get(ID)!.activeRun!.id
+
+      await vi.advanceTimersByTimeAsync(15 * 2)
+      await vi.waitFor(() => expect(hTimeout.cancelledSessions).toEqual([timeoutSession]), {
+        timeout: 5_000,
+      })
+
+      // A concurrent user cancelRun while timeout cancellation is in flight must not overwrite timed_out.
+      const racingCancel = hTimeout.manager.cancelRun(timeoutRunId)
+      hTimeout.manager.hooks.turnEnded(timeoutSession, {
+        stopReason: null,
+        error: { message: 'Aborted on timeout' },
+        output: 'Partial output',
+        usage: null,
+        changedFiles: [],
+      })
+      cancelGate.resolve()
+      await racingCancel
+      await settle()
+
+      expect(hTimeout.store.runs.get(timeoutRunId)?.status).toBe('timed_out')
+      expect(hTimeout.store.runs.get(timeoutRunId)?.error).toEqual({
+        message: 'Aborted on timeout',
+      })
+      expect(hTimeout.shown.get(ID)?.unseen.failed).toBe(1)
+      expect(hTimeout.attention).toEqual([`routine-ended ${timeoutSession}`])
+      expect(timeoutEnded).toHaveLength(1)
+      expect(timeoutEnded[0]?.status).toBe('timed_out')
+      await hTimeout.manager.shutdown()
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
   })
 })

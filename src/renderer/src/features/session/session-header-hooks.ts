@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import type { ProjectScript, SessionBranchesResult, SessionSummary } from '@shared/agent-host'
 import { resolveHarnessCapabilities } from '@shared/harness-capabilities'
 import { useBotWorkReadOnly } from '@renderer/stores/bots'
@@ -10,7 +11,9 @@ import type {
   SessionView,
   ThreadState,
 } from '@shared/thread'
+import { mapWslPathToWindows } from '@shared/wsl-path'
 import { isLocalProject } from '@renderer/features/files/operations'
+import { useLocalWslDistroForHost } from '@renderer/features/files/wsl-local'
 import { hostPath } from '@renderer/lib/host-paths'
 import { isWeb } from '@renderer/lib/platform'
 import { sessionFolder } from '@renderer/lib/session-folder'
@@ -37,6 +40,11 @@ import {
   supportsNativeBranches,
   type BranchSwitchBlockReason,
 } from './branch-navigator-model'
+import {
+  buildSessionFamily,
+  selectSessionFamilyMembers,
+  type SessionFamily,
+} from './session-family-model'
 
 const READ_ONLY_MODES = new Set(['read-only', 'readonly', 'plan'])
 
@@ -45,6 +53,12 @@ function isReadOnlyConfig(config: readonly ConfigOption[] | undefined): boolean 
   const modeOption = config.find((opt) => opt.category === 'mode' || opt.id === 'mode')
   if (!modeOption || typeof modeOption.value !== 'string') return false
   return READ_ONLY_MODES.has(modeOption.value.toLowerCase())
+}
+
+/** The family a session belongs to, for `SessionFamilyMenu`; null for a session on its own. */
+export function useSessionFamily(sessionId: string): SessionFamily | null {
+  const members = useSessionsStore(useShallow((s) => selectSessionFamilyMembers(s.byId, sessionId)))
+  return useMemo(() => buildSessionFamily(members, sessionId), [members, sessionId])
 }
 
 export interface WorkspaceFolderRow {
@@ -59,6 +73,8 @@ export interface SessionWorkspaceModel {
   sessionId: string
   /** 当前会话实际工作目录（worktree 会话为其 worktree 目录）。 */
   targetFolder: string
+  /** Local desktop path for opening in the file manager or external editors (mapped for WSL 2 on Windows), or null. */
+  localExternalTarget: string | null
   /** 供界面展示的精简工作目录路径（已去 host 前缀）。 */
   cwdLocation: string
   cwdName: string
@@ -108,6 +124,7 @@ export function useSessionWorkspaceModel(
   const botWork = useBotWorkReadOnly(summary)
   const readOnly = isReadOnlyConfig(session?.config)
   const agentLabel = agentName(summary.agentId, hostId)
+  const wslDistro = useLocalWslDistroForHost(hostId)
 
   return useMemo(() => {
     if (summary.scratch || summary.origin === 'subagent' || summary.origin === 'bot_main') {
@@ -116,7 +133,12 @@ export function useSessionWorkspaceModel(
     const archived = sessionIsArchived || projectIsArchived
     const targetFolder = sessionFolder(summary)
     const displayFolder = hostPath(targetFolder)
-    const canOpenExternal = !isWeb && isLocalProject(targetFolder)
+    const localExternalTarget = isLocalProject(targetFolder)
+      ? targetFolder
+      : !isWeb && wslDistro
+        ? mapWslPathToWindows(displayFolder, wslDistro)
+        : null
+    const canOpenExternal = !isWeb && localExternalTarget !== null
     const ownerProjectPath = ownerProject?.path ?? null
     const scripts = ownerProject?.scripts ?? EMPTY_SCRIPTS
     const canEditScripts = ownerProjectPath !== null && !archived && !botWork
@@ -177,6 +199,7 @@ export function useSessionWorkspaceModel(
     return {
       sessionId: summary.id,
       targetFolder,
+      localExternalTarget,
       cwdLocation: compactDisplayPath(displayFolder),
       cwdName: repoPathBasename(displayFolder),
       worktreeBranch: summary.worktree?.branch ?? null,
@@ -204,6 +227,7 @@ export function useSessionWorkspaceModel(
     botWork,
     readOnly,
     agentLabel,
+    wslDistro,
   ])
 }
 

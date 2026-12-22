@@ -68,7 +68,7 @@ import type {
 } from '@shared/ssh-vault'
 import {
   BUILTIN_THEME_ID,
-  parseThemeFile,
+  parseStandaloneThemeFile,
   serializeThemeManifest,
   THEME_ID,
   THEME_PACKAGE_MAX_BYTES,
@@ -143,17 +143,19 @@ export const PORTABLE_SETTINGS_KEYS = [
   'appearance.effortGlow',
   'appearance.textSize',
   'appearance.codeSize',
+  'appearance.codeLigatures',
   'appearance.conversationWidth',
   'appearance.codeBlockWrap',
   'appearance.codeBlockExpand',
   'appearance.reduceMotion',
   'appearance.zoom',
   'appearance.alwaysOnTop',
+  'appearance.sidebarStyle',
   'appearance.sidebarHover',
   'appearance.sidebarAutoFollow',
   'appearance.sidebarActivityTime',
   'appearance.closeSidePanelWithLastTab',
-  'appearance.sidebarPins',
+  'appearance.sidebarArrangement',
   'appearance.projectSort',
   'appearance.thisComputerName',
   'appearance.sidebarOrder',
@@ -610,6 +612,8 @@ export interface PortableModelProviderItem {
   currency: string | null
   budget: ProviderBudget | null
   models: PortableProviderModel[]
+  /** True once the user has ticked or unticked a model (see `ModelProvider.modelsPicked`). */
+  modelsPicked?: boolean
   needsCredentials: boolean
 }
 
@@ -1219,8 +1223,8 @@ export function sanitizeThemeItem(
   }
   const rawSource = input.rawJson ?? (input.theme ? serializeThemeManifest(input.theme) : null)
   if (!rawSource) return null
-  const parsed = parseThemeFile(rawSource)
-  if (!parsed.ok || parsed.assetRefs.length > 0) return null
+  const parsed = parseStandaloneThemeFile(rawSource)
+  if (!parsed.ok) return null
   return {
     kind: 'custom',
     id: input.id,
@@ -1783,6 +1787,7 @@ export function sanitizeModelProviderStructure(provider: ModelProvider): Portabl
     currency: provider.currency,
     budget: provider.budget ? cloneJson(provider.budget) : null,
     models,
+    ...(provider.modelsPicked ? { modelsPicked: true } : {}),
     needsCredentials: provider.authKind !== 'none',
   }
 }

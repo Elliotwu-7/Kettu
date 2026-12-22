@@ -23,6 +23,7 @@ import {
   AtIcon,
   Attachment01Icon,
   Cancel01Icon,
+  Comment01Icon,
   Copy01Icon,
   CursorRectangleSelection01Icon,
   QuoteDownIcon,
@@ -49,6 +50,10 @@ import {
   type StashedPrompt,
 } from '@renderer/stores/prompt-stash'
 import { browserAnnotationLabel } from './browser-annotations'
+import { rowGlide } from '../row-glide'
+import { glideTrayRows } from '../tray-glide'
+
+const glideStash = rowGlide('.ks-stash-item')
 
 const COPY_FEEDBACK_MS = 1_500
 const MIN_LIST_HEIGHT = 112
@@ -69,6 +74,9 @@ function entryFallbackLabel(entry: StashedPrompt, t: Translate): string {
   }
   if (entry.artifacts.length > 0) {
     return t('stash.artifactsOnly', { count: entry.artifacts.length })
+  }
+  if ((entry.comments?.length ?? 0) > 0) {
+    return t('stash.commentsOnly', { count: entry.comments!.length })
   }
   return t('stash.elementsOnly', { count: entry.browserAnnotations.length })
 }
@@ -96,6 +104,13 @@ function entryTags(entry: StashedPrompt, t: Translate): StashMetaTag[] {
       key: 'quotes',
       icon: QuoteDownIcon,
       label: t('stash.tagQuotes', { count: entry.quotes.length }),
+    })
+  }
+  if ((entry.comments?.length ?? 0) > 0) {
+    tags.push({
+      key: 'comments',
+      icon: Comment01Icon,
+      label: t('stash.tagComments', { count: entry.comments!.length }),
     })
   }
   if (entry.artifacts.length > 0) {
@@ -431,6 +446,7 @@ function StashList({
     setFade((prev) => (prev === next ? prev : next))
   }
   useLayoutEffect(measureFade)
+  useLayoutEffect(() => glideStash(scroller.current), [])
 
   const rows = () =>
     Array.from(scroller.current?.querySelectorAll<HTMLElement>('.ks-stash-item') ?? [])
@@ -665,6 +681,7 @@ export function PromptStashTray({
   )
 
   useBackLayer(open, close)
+  useLayoutEffect(() => glideTrayRows(stack.current), [hasItems])
 
   // Listen for targeted Alt+Shift+S toggle or restore-close events scoped to this composer/pane.
   useEffect(

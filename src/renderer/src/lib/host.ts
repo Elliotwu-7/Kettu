@@ -39,6 +39,12 @@ const sessionHosts = new Map<string, string>()
  */
 const sessionBotHomeHosts = new Map<string, string | null>()
 
+/**
+ * The paired host behind the device ID that work sent to this computer keeps as `bot.homeHostId`.
+ * The record itself stays a device ID, since the session's host authorizes delivery calls by it.
+ */
+const deviceHomeHosts = new Map<string, string>()
+
 /** The other host an attachment was added on, for the requests that name it by id. */
 const attachmentHosts = new Map<string, string>()
 
@@ -155,14 +161,18 @@ export function botKey(hostId: string | null, botId: string): string {
  * Resolves the renderer-perspective home host of a `BotSessionRef` arriving from `sessionHostId`
  * (null for this computer): absent/null `botHomeHostId` means the session's own host, while a
  * remote session referencing a host not in this computer's paired remote hosts resolves to null
- * (this computer).
+ * (this computer). Work sent to this computer names its sender by device ID, which resolves to the
+ * sender's host ID once learned.
  */
 export function resolveBotHomeHost(
   sessionHostId: string | null,
   botHomeHostId: string | null | undefined,
 ): string | null {
   if (botHomeHostId === undefined || botHomeHostId === null) return sessionHostId
-  if (sessionHostId === null) return botHomeHostId
+  if (sessionHostId === null) {
+    const linked = deviceHomeHosts.get(botHomeHostId)
+    return linked !== undefined && knownRemoteHost(linked) ? linked : botHomeHostId
+  }
   return knownRemoteHost(botHomeHostId) ? botHomeHostId : null
 }
 
@@ -176,6 +186,18 @@ function normalizeWorkspacePath(rawPath: string): string {
     return slashed.toLowerCase()
   }
   return slashed
+}
+
+/**
+ * Learns which paired host the device that sent a local Bot work session is, from that host's own
+ * record of the Bot and the request. A name or a Bot ID alone, which synced hosts share, is not
+ * enough.
+ */
+function learnDeviceHomeHost(deviceId: string, botId: string, requestId: unknown): void {
+  if (typeof requestId !== 'string') return
+  const hostId = botRequestHosts.get(requestId)
+  if (hostId === undefined || hostId === deviceId || !knownRemoteHost(hostId)) return
+  if (remoteBotHosts.get(rawBotId(botId))?.has(hostId)) deviceHomeHosts.set(deviceId, hostId)
 }
 
 /** The other hosts that last heard which of their sessions the window shows. */
@@ -234,6 +256,7 @@ export function forgetHostSessions(hostId: string): void {
     if (hosts.size === 0) remoteBotHosts.delete(id)
   }
   for (const [id, on] of botRequestHosts) if (on === hostId) botRequestHosts.delete(id)
+  for (const [id, on] of deviceHomeHosts) if (on === hostId) deviceHomeHosts.delete(id)
   showing.delete(hostId)
 }
 
@@ -604,6 +627,9 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
     if (
       typeof value === 'string' &&
       (key === 'projectPath' ||
+        (key === 'overrideCwd' &&
+          (method === 'sessions.import' || method === 'sessions.importBatch')) ||
+        (key === 'cwd' && method === 'sessions.previewImportable') ||
         (key === 'project' && method.startsWith('memory.')) ||
         ((key === 'folderPath' || key === 'filePath') && method === 'attachments.add') ||
         ((key === 'path' || key === 'before') && isProjectCall(method)) ||
@@ -637,6 +663,18 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
       Array.isArray(value)
     ) {
       copy[key] = value.map((item) => (typeof item === 'string' ? hostPath(item) : item))
+    } else if (
+      key === 'worktree' &&
+      method === 'sessions.create' &&
+      typeof value === 'object' &&
+      value !== null &&
+      !Array.isArray(value)
+    ) {
+      const wt = value as Record<string, unknown>
+      copy[key] = {
+        ...(toHost(method, wt, depth + 1) as Record<string, unknown>),
+        ...(typeof wt.path === 'string' ? { path: hostPath(wt.path) } : {}),
+      }
     } else {
       copy[key] = toHost(method, value, depth + 1)
     }
@@ -671,6 +709,7 @@ export function fromHost(
     learnBots(hostId, result)
     return result
   }
+  if (method.startsWith('avatarPacks.')) return result
   if (
     method === 'projects.list' ||
     method === 'projects.add' ||
@@ -698,6 +737,14 @@ export function fromHost(
     }
   }
   if (method === 'git.repositories') qualifyRepositorySummaries(hostId, result)
+  if (method === 'sessions.importBatch' && result && typeof result === 'object') {
+    const batch = result as { addedProjects?: unknown }
+    if (Array.isArray(batch.addedProjects)) {
+      batch.addedProjects = batch.addedProjects.map((entry) =>
+        typeof entry === 'string' && hostOfPath(entry) === null ? onHost(hostId, entry) : entry,
+      )
+    }
+  }
   if (method === 'sessions.list') {
     qualifySessions(hostId, result)
     return result
@@ -905,13 +952,21 @@ export function qualifySessionBot(
   sessionIdOverride?: string,
 ): void {
   const record = value as { id?: unknown; origin?: unknown; bot?: unknown } | null
-  const bot = record?.bot as { botId?: unknown; role?: unknown; homeHostId?: unknown } | null
+  const bot = record?.bot as {
+    botId?: unknown
+    role?: unknown
+    requestId?: unknown
+    homeHostId?: unknown
+  } | null
   if (typeof bot?.botId !== 'string' || !bot.botId) return
   const homeHostId =
     bot.homeHostId === null || typeof bot.homeHostId === 'string' ? bot.homeHostId : undefined
   const sid = typeof record?.id === 'string' && record.id.length > 0 ? record.id : sessionIdOverride
   if (sid && (record?.origin === 'bot_work' || bot.role === 'work')) {
     sessionBotHomeHosts.set(sid, homeHostId ?? null)
+  }
+  if (sessionHostId === null && typeof homeHostId === 'string') {
+    learnDeviceHomeHost(homeHostId, bot.botId, bot.requestId)
   }
   const ownerHost = resolveBotHomeHost(sessionHostId, homeHostId)
   const scopedBotId = botKey(ownerHost, bot.botId)
@@ -920,6 +975,25 @@ export function qualifySessionBot(
     if (rawProjectPath) learnBotWorkspaceHost(scopedBotId, rawProjectPath, ownerHost)
     else learnBotHost(scopedBotId, ownerHost)
   }
+}
+
+/**
+ * The local work sessions whose Bot key changes now that their sender's host is known, re-keyed;
+ * a session often arrives before the list of the host that sent it.
+ */
+export function relinkBotWork(summaries: Iterable<SessionSummary>): SessionSummary[] {
+  const sent = [...summaries].filter(
+    (summary) =>
+      summary.origin === 'bot_work' &&
+      typeof summary.bot?.homeHostId === 'string' &&
+      sessionHost(summary.id) === null,
+  )
+  for (const { bot } of sent) learnDeviceHomeHost(bot!.homeHostId!, bot!.botId, bot!.requestId)
+  return sent.flatMap((summary) => {
+    const bot = summary.bot!
+    const botId = botKey(resolveBotHomeHost(null, bot.homeHostId), bot.botId)
+    return botId === bot.botId ? [] : [{ ...summary, bot: { ...bot, botId } }]
+  })
 }
 
 function sessionBotHomeHostOf(value: unknown): string | null | undefined {

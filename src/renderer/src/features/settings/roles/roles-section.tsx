@@ -31,7 +31,7 @@ import { agentName } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { loadKettuRoles } from '@renderer/stores/kettu-roles'
 import { openSettingsItem, useViewStore } from '@renderer/stores/view'
-import { CONFIRM, ControlError, IconAction, Pill, SetButton } from '../controls'
+import { ControlError, IconAction, Pill, SetButton } from '../controls'
 import type { GroupDef, RowDef, SectionDef } from '../model'
 import { PlaceAction } from '../places'
 import { EmptyRow, ItemLine, Notice, PageHeader, PendingCard, RowLine, Thing } from '../rows'
@@ -74,6 +74,7 @@ export type RolesHostState =
       status: 'ready'
       roles: EditableKettuRole[]
       rolesDir: string | null
+      occupiedSlugs?: string[]
       error: null
     }
   | {
@@ -88,6 +89,7 @@ export interface RolesViewState {
   status: 'loading' | 'ready' | 'error'
   roles: EditableKettuRole[]
   rolesDir: string | null
+  occupiedSlugs?: string[]
   error: string | null
 }
 
@@ -99,7 +101,13 @@ export function resolveRolesViewState(
 ): RolesViewState {
   if (state !== null && state.hostId === hostId) {
     return state.status === 'ready'
-      ? { status: 'ready', roles: state.roles, rolesDir: state.rolesDir, error: null }
+      ? {
+          status: 'ready',
+          roles: state.roles,
+          rolesDir: state.rolesDir,
+          ...(state.occupiedSlugs ? { occupiedSlugs: state.occupiedSlugs } : {}),
+          error: null,
+        }
       : { status: 'error', roles: [], rolesDir: null, error: state.error }
   }
   return {
@@ -152,6 +160,7 @@ export function useRolesSection(): SectionDef {
           status: 'ready',
           roles: result.roles,
           rolesDir: result.rolesDir,
+          ...(result.occupiedSlugs ? { occupiedSlugs: result.occupiedSlugs } : {}),
           error: null,
         })
         setActionError(null)
@@ -185,6 +194,7 @@ export function useRolesSection(): SectionDef {
           status: 'ready',
           roles: result.roles,
           rolesDir: result.rolesDir,
+          ...(result.occupiedSlugs ? { occupiedSlugs: result.occupiedSlugs } : {}),
           error: null,
         })
         setActionError(null)
@@ -275,18 +285,26 @@ export function useRolesSection(): SectionDef {
     icon: UserStar01Icon,
     hero,
     itemPage: (item: string) => (
-      <RoleEditorPage key={hostId ?? 'local'} item={item} roles={roles} onChanged={refresh} />
+      <RoleEditorPage
+        key={hostId ?? 'local'}
+        item={item}
+        roles={roles}
+        occupiedSlugs={view.occupiedSlugs}
+        onChanged={refresh}
+      />
     ),
   }
 
   const confirmDialog = (
     <AlertDialog
+      protected
+      surface="confirm"
       open={activeDeleteTarget !== null}
       onOpenChange={(open) => {
         if (!open) setDeleteTarget(null)
       }}
     >
-      <AlertDialogContent className={CONFIRM}>
+      <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>
             {t('roles.deleteConfirm.title', { title: activeDeleteTarget?.title ?? '' })}

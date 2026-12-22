@@ -1,7 +1,8 @@
-// Project session references mentioned from a Bot chat's `@` menu:
-// permission-scoped filtering against the Bot's grants, inline `[[session:<id>]]` token parsing,
-// and structured prompt serialization/parsing so Bots receive exact `sessionId` / `projectPath` /
-// `hostId` context for `get_session`, `read_session_history`, and `send_message`.
+// Session references mentioned from the composer's `@` menu, sidebar drag, or row context menu:
+// candidate filtering for regular chats (and permission-scoped filtering for Bot chats), inline
+// `[[session:<id>]]` token parsing, and structured prompt serialization/parsing so agents receive
+// exact `sessionId` / `projectPath` / `hostId` / `status` context for `get_session`,
+// `read_session_history`, and `send_message`.
 
 import { grantLevelForTarget, grantLevelRank } from './bot-grants'
 import {
@@ -9,26 +10,43 @@ import {
   type BotGrant,
   type BotGrantLevel,
   type BotTemporaryGrant,
+  type BotWorkVisibility,
 } from './bots'
 import type { Platform } from './platform'
+import type { AgentId } from './agents'
 import type { SessionSummary } from './agent-host'
+import {
+  resolveDelegatedTargetHostId,
+  resolveRemoteDispatchTargetHostId,
+} from './cross-host-delegation'
 
-/** Maximum number of distinct project sessions referenced in a single message. */
+/** Maximum number of distinct sessions referenced in a single message. */
 export const SESSION_MENTION_LIMIT = 12
 
-/** Inline token syntax representing a referenced project session inside the composer editor. */
+/** Inline token syntax representing a referenced session inside the composer editor. */
 const SESSION_TOKEN_RE = /\[\[session:([A-Za-z0-9_-]+)\]\]/g
 const SESSION_TOKEN_ID_RE = /^[A-Za-z0-9_-]+$/
 
-const SINGLE_HEADER =
+const GENERAL_HEADER =
+  'Referenced sessions (the user picked these; read them with get_session / read_session_history and message them with send_message, using the exact id):'
+const GENERAL_HEADER_BACKTICKED =
+  'Referenced sessions (the user picked these; read them with `get_session` / `read_session_history` and message them with `send_message`, using the exact id):'
+const LEGACY_SINGLE_HEADER =
   'Referenced project session (use `get_session`, `read_session_history`, or `send_message` with exact `id`):'
-const PLURAL_HEADER =
+const LEGACY_PLURAL_HEADER =
   'Referenced project sessions (use `get_session`, `read_session_history`, or `send_message` with exact `id`):'
 
-const SESSION_LINE_RE =
-  /^- \[(.+)\]\(kettu:\/\/session\/([^)\s]+)\) \(`sessionId`: `([^`\r\n]+)`, `project`: `([^`\r\n]+)`(?:, `host`: `([^`\r\n]+)`)?(?:, `hostName`: `([^`\r\n]+)`)?\)$/
+const KNOWN_HEADERS = new Set([
+  GENERAL_HEADER,
+  GENERAL_HEADER_BACKTICKED,
+  LEGACY_SINGLE_HEADER,
+  LEGACY_PLURAL_HEADER,
+])
 
-/** A project session bound to an inline Session Chip inside a Bot composer draft. */
+const SESSION_LINE_RE =
+  /^- \[(.+)\]\(kettu:\/\/session\/([^)\s]+)\) \(`sessionId`: `([^`\r\n]+)`, `project`: `([^`\r\n]+)`(?:, `host`: `([^`\r\n]+)`)?(?:, `hostName`: `([^`\r\n]+)`)?(?:, `status`: `([^`\r\n]+)`)?\)$/
+
+/** A session bound to an inline Session Chip inside a composer draft. */
 export interface SessionMentionRef {
   kind: 'session'
   /** Draft-local token id used inside `[[session:<id>]]`. */
@@ -36,7 +54,7 @@ export interface SessionMentionRef {
   /** Exact raw session id for `get_session` / `read_session_history` / `send_message`. */
   sessionId: string
   /**
-   * Target host id from the Bot's perspective: null when on the Bot's own computer,
+   * Target host id from the active composer's perspective: null when on the same computer,
    * or the paired host id when the session lives on another computer.
    */
   hostId: string | null
@@ -44,12 +62,14 @@ export interface SessionMentionRef {
   clientHostId?: string | null
   /** Human-readable host name when remote. */
   hostName?: string
-  /** Raw host project path (unqualified, e.g. `/Users/dev/kettu`). */
+  /** Raw host project path (unqualified, e.g. `/Users/dev/kettu`), or empty for no-project. */
   projectPath: string
   /** Friendly project name shown in chips and previews. */
   projectName: string
   /** Session title shown in chips and prompts. */
   title: string
+  /** Session status captured when referenced or updated from live store. */
+  status?: SessionSummary['status']
 }
 
 /** A session reference parsed back from a sent user prompt for thread chip rendering. */
@@ -61,6 +81,7 @@ export interface ParsedSessionMention {
   projectPath: string
   projectName: string
   title: string
+  status?: SessionSummary['status']
 }
 
 export interface MatchedSessionMentionToken {
@@ -70,11 +91,13 @@ export interface MatchedSessionMentionToken {
   label: string
 }
 
-/** Input candidate representing a known session before Bot grant filtering. */
+/** Input candidate representing a known session before regular or Bot grant filtering. */
 export interface BotSessionMentionCandidate {
   sessionId: string
   title: string | null
   origin: SessionSummary['origin']
+  parentId?: string | null
+  agentId?: AgentId
   status: SessionSummary['status']
   attention?: SessionSummary['attention']
   permissionCount?: number
@@ -93,27 +116,42 @@ export interface BotSessionMentionCandidate {
   projectName?: string | null
   /** Human-readable host name when remote. */
   hostName?: string | null
+  /** True when the remote computer hosting this session is currently offline. */
+  offline?: boolean
+  /** Visibility of a `bot_work` session (`bot_private` or `project`). */
+  botWorkVisibility?: BotWorkVisibility | null
   /** OS platform of `clientHostId` for path normalization. */
   platform: Platform
 }
 
-/** A granted project session row displayed in a Bot chat's `@` menu. */
+/** Unified session row displayed in the `@` menu for both regular chats and Bot chats. */
 export interface GrantedBotSessionRow {
   sessionId: string
   title: string
-  /** Host id from the Bot's perspective (null when local to the Bot). */
+  /** Host id from the active composer's perspective (null when local). */
   hostId: string | null
   /** Client-perspective host id (null when local to this window). */
   clientHostId: string | null
   hostName: string | null
   projectPath: string
   projectName: string
+  agentId?: AgentId
   status: SessionSummary['status']
   running: boolean
   needsApproval: boolean
+  archived?: boolean
+  offline?: boolean
+  scratch?: boolean
   updatedAt: number
   grantLevel: BotGrantLevel
 }
+
+/** Regular-session row (same shape as `GrantedBotSessionRow`, with `thisProject` flag). */
+export interface MentionableSessionRow extends GrantedBotSessionRow {
+  isThisProject: boolean
+}
+
+export type SessionBrowseScope = 'project' | 'all'
 
 export interface FilterGrantedBotSessionsOptions {
   grants: readonly BotGrant[]
@@ -150,9 +188,9 @@ export function isSessionMentionRef(value: unknown): value is SessionMentionRef 
       typeof value.clientHostId === 'string') &&
     (value.hostName === undefined || typeof value.hostName === 'string') &&
     typeof value.projectPath === 'string' &&
-    value.projectPath.trim().length > 0 &&
     typeof value.projectName === 'string' &&
-    typeof value.title === 'string'
+    typeof value.title === 'string' &&
+    (value.status === undefined || typeof value.status === 'string')
   )
 }
 
@@ -227,26 +265,30 @@ function inferProjectName(projectPath: string): string {
 function formatSessionMentionLine(ref: SessionMentionRef): string {
   const title = escapeLinkLabel(ref.title)
   const sessionId = sanitizeCodeValue(ref.sessionId)
-  const project = sanitizeCodeValue(ref.projectPath)
+  const project = sanitizeCodeValue(ref.projectPath) || 'none'
   const encodedId = encodeURIComponent(sessionId)
   const hostPart = ref.hostId !== null ? `, \`host\`: \`${sanitizeCodeValue(ref.hostId)}\`` : ''
   const hostNamePart =
     ref.hostId !== null && ref.hostName && singleLineText(ref.hostName)
       ? `, \`hostName\`: \`${sanitizeCodeValue(ref.hostName)}\``
       : ''
-  return `- [${title}](kettu://session/${encodedId}) (\`sessionId\`: \`${sessionId}\`, \`project\`: \`${project}\`${hostPart}${hostNamePart})`
+  const statusPart = ref.status ? `, \`status\`: \`${sanitizeCodeValue(ref.status)}\`` : ''
+  return `- [${title}](kettu://session/${encodedId}) (\`sessionId\`: \`${sessionId}\`, \`project\`: \`${project}\`${hostPart}${hostNamePart}${statusPart})`
 }
 
 /**
  * Expands inline `[[session:<id>]]` chips into readable inline titles and appends a structured
- * reference block carrying exact `sessionId`, `projectPath`, and optional remote `hostId` so the
- * Bot can call `get_session`, `read_session_history`, or `send_message` directly without guessing.
+ * reference block carrying exact `sessionId`, `projectPath`, optional remote `hostId`, and
+ * `status` so agents can call `get_session`, `read_session_history`, or `send_message` directly.
+ * Pass `omitSessionIds` to drop references whose sessions have been deleted.
  */
 export function serializeSessionMentionsPrompt(
   text: string,
   refs: readonly SessionMentionRef[],
+  options?: { omitSessionIds?: ReadonlySet<string> },
 ): string {
   if (refs.length === 0 || !text.includes('[[session:')) return text
+  const omitted = options?.omitSessionIds
   const byId = new Map(refs.map((ref) => [ref.id, ref]))
   const tokens = findSessionMentionTokens(text, (id) => byId.get(id) ?? null)
   if (tokens.length === 0) return text
@@ -257,6 +299,10 @@ export function serializeSessionMentionsPrompt(
   const seenSessions = new Set<string>()
   for (const token of tokens) {
     body += text.slice(cursor, token.from)
+    if (omitted?.has(token.session.sessionId)) {
+      cursor = token.to
+      continue
+    }
     body += `"${token.label}"`
     cursor = token.to
     if (!seenSessions.has(token.session.sessionId)) {
@@ -266,9 +312,9 @@ export function serializeSessionMentionsPrompt(
   }
   body += text.slice(cursor)
 
-  const header = unique.length === 1 ? SINGLE_HEADER : PLURAL_HEADER
-  const block = [header, ...unique.map(formatSessionMentionLine)].join('\n')
-  const trimmedBody = body.trimEnd()
+  const trimmedBody = body.replace(/[ \t]{2,}/g, ' ').trimEnd()
+  if (unique.length === 0) return trimmedBody
+  const block = [GENERAL_HEADER, ...unique.map(formatSessionMentionLine)].join('\n')
   return trimmedBody.trim().length > 0 ? `${trimmedBody}\n\n${block}` : block
 }
 
@@ -279,8 +325,8 @@ export interface ParsedSessionMentionsPrompt {
 
 /**
  * Splits a prompt produced by `serializeSessionMentionsPrompt` back into the user's message text
- * and structured session references for clean thread chip rendering. Returns null when the prompt
- * does not end with a valid referenced-session block.
+ * and structured session references for clean thread chip rendering. Accepts both the current
+ * general header and the legacy `Referenced project session(s)` headers.
  */
 export function splitSessionMentionsPrompt(text: string): ParsedSessionMentionsPrompt | null {
   const normalized = text.replace(/\r\n/g, '\n')
@@ -290,7 +336,7 @@ export function splitSessionMentionsPrompt(text: string): ParsedSessionMentionsP
   let headerIndex = -1
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!
-    if (line === SINGLE_HEADER || line === PLURAL_HEADER) {
+    if (KNOWN_HEADERS.has(line)) {
       headerIndex = i
       break
     }
@@ -306,7 +352,7 @@ export function splitSessionMentionsPrompt(text: string): ParsedSessionMentionsP
   for (const line of itemLines) {
     const match = SESSION_LINE_RE.exec(line)
     if (!match) return null
-    const [, rawTitle, encodedId, sessionId, projectPath, hostId, hostName] = match
+    const [, rawTitle, encodedId, sessionId, projectPath, hostId, hostName, status] = match
     let decodedId: string
     try {
       decodedId = decodeURIComponent(encodedId!)
@@ -324,6 +370,7 @@ export function splitSessionMentionsPrompt(text: string): ParsedSessionMentionsP
       projectPath: projectPath!,
       projectName: inferProjectName(projectPath!),
       title: unescapeLinkLabel(rawTitle!),
+      ...(status ? { status: status as SessionSummary['status'] } : {}),
     })
   }
   if (sessions.length === 0) return null
@@ -332,24 +379,140 @@ export function splitSessionMentionsPrompt(text: string): ParsedSessionMentionsP
   return { text: body, sessions }
 }
 
+/** The two host ids needed to translate between this window's and a composer host's perspective. */
+export interface ComposerHostPerspective {
+  /** Client-perspective id of the host the composer's session or Bot lives on (null for this computer). */
+  composerHostId: string | null
+  /** This computer's host id as paired hosts know it, or null while it is unknown. */
+  selfHostId: string | null
+}
+
 /**
- * Translates a session's client-perspective host id into the Bot's own host perspective so grant
- * checks match how the Bot host stores `bot.grants` (`null` means the Bot's own home machine).
- * Returns `undefined` when the mapping cannot be resolved (e.g. a remote Bot checking a local
- * session before `selfHostId` is known).
+ * Translates a client-perspective host id into the composer host's own perspective, where `null`
+ * means that host itself. Returns `undefined` when this computer's identity there is unknown, in
+ * which case the session must not be referenced.
  */
-export function toBotPerspectiveHostId(
+export function toComposerHostId(
   clientHostId: string | null,
-  botHomeHostId: string | null,
-  selfHostId?: string | null,
+  { composerHostId, selfHostId }: ComposerHostPerspective,
 ): string | null | undefined {
-  if (botHomeHostId === null) return clientHostId
-  if (clientHostId === botHomeHostId) return null
-  if (clientHostId === null) {
-    const trimmedSelf = selfHostId?.trim()
-    return trimmedSelf ? trimmedSelf : undefined
+  return resolveRemoteDispatchTargetHostId({
+    originHostId: composerHostId,
+    targetHostId: clientHostId,
+    selfHostId,
+  })
+}
+
+/** Inverse of `toComposerHostId`: a host id written on the composer's host, as this window names it. */
+export function toClientHostId(
+  hostId: string | null,
+  { composerHostId, selfHostId }: ComposerHostPerspective,
+): string | null {
+  return resolveDelegatedTargetHostId({
+    originHostId: composerHostId,
+    recordedTargetHostId: hostId,
+    selfHostId,
+  })
+}
+
+/**
+ * Re-expresses a draft's references for a composer on another host. A reference that host cannot
+ * address turns into its plain quoted title instead of naming the wrong computer.
+ */
+export function rebaseSessionMentions(
+  text: string,
+  refs: readonly SessionMentionRef[],
+  from: ComposerHostPerspective,
+  to: ComposerHostPerspective,
+): { text: string; refs: SessionMentionRef[] } {
+  const kept: SessionMentionRef[] = []
+  let next = text
+  for (const ref of refs) {
+    const clientHostId =
+      ref.clientHostId !== undefined ? ref.clientHostId : toClientHostId(ref.hostId, from)
+    const hostId = toComposerHostId(clientHostId, to)
+    if (hostId === undefined) {
+      next = next.replaceAll(sessionMentionToken(ref.id), () => sessionMentionMarker(ref))
+    } else {
+      kept.push({ ...ref, hostId, clientHostId })
+    }
   }
-  return clientHostId
+  return { text: next, refs: kept }
+}
+
+/** The quoted title a reference's token becomes in the sent text. */
+function sessionMentionMarker(ref: SessionMentionRef): string {
+  return `"${singleLineText(ref.title) || ref.sessionId}"`
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export interface RestoredSessionMentions {
+  text: string
+  refs: SessionMentionRef[]
+  /** The items of `refs` whose title was not found in the text, so no token stands for them. */
+  unplaced: SessionMentionRef[]
+}
+
+/**
+ * Restores inline `[[session:<id>]]` tokens in `text` from a parsed `splitSessionMentionsPrompt`
+ * result by matching each referenced session's quoted inline title (`"Title"`), longest first,
+ * so sent threads render inline chips and edit-and-resend / queue-edit restore editable chips.
+ * Each session takes one occurrence of its title, in order, so sessions with equal titles all keep
+ * their own chip and further occurrences stay text. `perspective` is that of the message's session.
+ */
+export function restoreSessionMentionTokens(
+  text: string,
+  sessions: readonly ParsedSessionMention[],
+  perspective: ComposerHostPerspective,
+  idPrefix = 'rs',
+): RestoredSessionMentions {
+  if (sessions.length === 0) return { text, refs: [], unplaced: [] }
+  const refs: SessionMentionRef[] = sessions.map((item, index) => ({
+    kind: 'session',
+    id: `${idPrefix}${index}`,
+    sessionId: item.sessionId,
+    hostId: item.hostId,
+    clientHostId: toClientHostId(item.hostId, perspective),
+    ...(item.hostName ? { hostName: item.hostName } : {}),
+    projectPath: item.projectPath === 'none' ? '' : item.projectPath,
+    projectName: item.projectPath === 'none' ? '' : item.projectName,
+    title: item.title,
+    ...(item.status ? { status: item.status } : {}),
+  }))
+
+  if (!text) {
+    return { text, refs, unplaced: [...refs] }
+  }
+
+  const waiting = new Map<string, SessionMentionRef[]>()
+  for (const ref of refs) {
+    const marker = sessionMentionMarker(ref)
+    const sameTitle = waiting.get(marker)
+    if (sameTitle) sameTitle.push(ref)
+    else waiting.set(marker, [ref])
+  }
+  const patterns = [...waiting.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp)
+
+  const restored = text.replace(new RegExp(patterns.join('|'), 'g'), (hit) => {
+    const ref = waiting.get(hit)?.shift()
+    return ref ? sessionMentionToken(ref.id) : hit
+  })
+
+  const unplaced = new Set([...waiting.values()].flat())
+  return { text: restored, refs, unplaced: refs.filter((ref) => unplaced.has(ref)) }
+}
+
+/** Puts references without a place in the text after it, so an editable draft keeps them all. */
+export function appendSessionMentionTokens(
+  text: string,
+  refs: readonly SessionMentionRef[],
+): string {
+  if (refs.length === 0) return text
+  const tokens = refs.map((ref) => sessionMentionToken(ref.id)).join(' ')
+  return text.trim() ? `${text}\n\n${tokens}` : tokens
 }
 
 function highestGrantForSession(
@@ -380,9 +543,226 @@ function highestGrantForSession(
   return best
 }
 
+function sessionPriority(row: Pick<GrantedBotSessionRow, 'needsApproval' | 'running'>): number {
+  if (row.needsApproval) return 0
+  if (row.running) return 1
+  return 2
+}
+
+function compareSessionRows(a: GrantedBotSessionRow, b: GrantedBotSessionRow): number {
+  const pa = sessionPriority(a)
+  const pb = sessionPriority(b)
+  if (pa !== pb) return pa - pb
+  return b.updatedAt - a.updatedAt || a.sessionId.localeCompare(b.sessionId)
+}
+
+function normalizeProjectKey(rawPath: string, platform: Platform): string {
+  const trimmed = rawPath.trim()
+  if (!trimmed) return ''
+  const sepNormalized =
+    platform === 'win32' ? trimmed.replace(/\//g, '\\') : trimmed.replace(/\\/g, '/')
+  const stripped = sepNormalized.replace(/[\\/]+$/, '')
+  return platform === 'win32' ? stripped.toLowerCase() : stripped
+}
+
+/**
+ * Checks whether a session candidate matches the composer's current project (same host and
+ * normalized owner/project path). Returns false when the composer has no project.
+ */
+export function isSameSessionProject(
+  candidate: Pick<
+    BotSessionMentionCandidate,
+    'clientHostId' | 'projectPath' | 'projectOwnerPath' | 'platform' | 'scratch'
+  >,
+  currentHostId: string | null,
+  currentProjectPath: string | null,
+  currentProjectPlatform: Platform = candidate.platform,
+): boolean {
+  if (!currentProjectPath || candidate.scratch) return false
+  if (candidate.clientHostId !== currentHostId) return false
+  const targetKey = normalizeProjectKey(currentProjectPath, currentProjectPlatform)
+  if (!targetKey) return false
+  const ownerKey = candidate.projectOwnerPath
+    ? normalizeProjectKey(candidate.projectOwnerPath, candidate.platform)
+    : ''
+  const pathKey = normalizeProjectKey(candidate.projectPath, candidate.platform)
+  return targetKey === ownerKey || targetKey === pathKey
+}
+
+/**
+ * Whether a candidate is eligible to appear in a regular (non-Bot) composer's session list:
+ * user's own top-level sessions (including no-project sessions) and Bot work sessions shown in a
+ * project. Excludes current session, sub-agents, Bot main chats, Bot-private work, routines,
+ * tasks, prepared/missing sessions, and archived sessions unless `includeArchived` is true.
+ */
+export function isMentionableRegularCandidate(
+  candidate: BotSessionMentionCandidate,
+  options: { excludeSessionId?: string | null; includeArchived?: boolean } = {},
+): boolean {
+  if (candidate.prepared || candidate.missing) return false
+  if (options.excludeSessionId && candidate.sessionId === options.excludeSessionId) return false
+  if (candidate.archivedAt !== null && !options.includeArchived) return false
+  if (candidate.origin === 'user') {
+    if (candidate.parentId !== undefined && candidate.parentId !== null) return false
+    return true
+  }
+  if (candidate.origin === 'bot_work' && candidate.botWorkVisibility === 'project') {
+    return true
+  }
+  return false
+}
+
+export interface FilterMentionableSessionsOptions {
+  /** Current chat session id to exclude if present. */
+  excludeSessionId?: string | null
+  /** Host id of the active composer (null for this computer). */
+  currentHostId?: string | null
+  /** This computer's host id as paired hosts know it; without it a remote composer lists no local session. */
+  selfHostId?: string | null
+  /** Raw host path of the active composer's project, or null for New session with no project. */
+  currentProjectPath?: string | null
+  /** Platform of `currentHostId` for path normalization. */
+  currentProjectPlatform?: Platform
+  /** Whether archived sessions should be included. Defaults to false. */
+  includeArchived?: boolean
+  /** Optional free-text filter matched against session title and project name. */
+  query?: string
+  /** Fallback title when a session has no title yet. */
+  untitledLabel?: string
+  /** Fallback project label for no-project sessions. */
+  noProjectLabel?: string
+}
+
+export interface FilteredMentionableSessions {
+  /** Sessions in the current project, sorted needs approval -> running -> most recent. */
+  thisProject: MentionableSessionRow[]
+  /** Sessions in other projects or on paired computers, sorted the same way. */
+  other: MentionableSessionRow[]
+  /** Combined list with `thisProject` first, then `other`. */
+  all: MentionableSessionRow[]
+}
+
+/**
+ * Filters and groups sessions for regular chats (and New session page) with the same row model
+ * used by Bot chats. Keeps offline-computer rows with `offline: true` so the menu can display
+ * them greyed out and non-selectable with an offline tooltip.
+ */
+export function filterMentionableSessions(
+  candidates: readonly BotSessionMentionCandidate[],
+  options: FilterMentionableSessionsOptions = {},
+): FilteredMentionableSessions {
+  const {
+    excludeSessionId = null,
+    currentHostId = null,
+    selfHostId = null,
+    currentProjectPath = null,
+    currentProjectPlatform = 'linux',
+    includeArchived = false,
+    query = '',
+    untitledLabel = 'Untitled session',
+    noProjectLabel = 'No project',
+  } = options
+
+  const needle = query.trim().toLowerCase()
+  const thisProject: MentionableSessionRow[] = []
+  const other: MentionableSessionRow[] = []
+
+  for (const candidate of candidates) {
+    if (!isMentionableRegularCandidate(candidate, { excludeSessionId, includeArchived })) continue
+    const hostId = toComposerHostId(candidate.clientHostId, {
+      composerHostId: currentHostId,
+      selfHostId,
+    })
+    if (hostId === undefined) continue
+
+    const rawPath = candidate.projectPath.trim()
+    const title = singleLineText(candidate.title ?? '') || untitledLabel
+    const projectName = candidate.scratch
+      ? noProjectLabel
+      : singleLineText(candidate.projectName ?? '') ||
+        (rawPath ? botProjectBasename(rawPath, candidate.platform) : '') ||
+        noProjectLabel
+    const hostName = candidate.hostName ? singleLineText(candidate.hostName) || null : null
+
+    if (needle !== '') {
+      const hay = `${title}\n${projectName}`.toLowerCase()
+      if (!hay.includes(needle)) continue
+    }
+
+    const isThisProject = isSameSessionProject(
+      candidate,
+      currentHostId,
+      currentProjectPath,
+      currentProjectPlatform,
+    )
+    const offline = Boolean(candidate.offline)
+    const running = !offline && (candidate.status === 'running' || candidate.status === 'starting')
+    const needsApproval =
+      !offline && ((candidate.permissionCount ?? 0) > 0 || candidate.attention === 'permission')
+
+    const row: MentionableSessionRow = {
+      sessionId: candidate.sessionId,
+      title,
+      hostId,
+      clientHostId: candidate.clientHostId,
+      hostName,
+      projectPath: candidate.scratch ? '' : rawPath,
+      projectName,
+      ...(candidate.agentId ? { agentId: candidate.agentId } : {}),
+      status: candidate.status,
+      running,
+      needsApproval,
+      archived: candidate.archivedAt !== null,
+      offline,
+      scratch: candidate.scratch,
+      updatedAt: candidate.updatedAt,
+      grantLevel: 'full',
+      isThisProject,
+    }
+    if (isThisProject) thisProject.push(row)
+    else other.push(row)
+  }
+
+  thisProject.sort(compareSessionRows)
+  other.sort(compareSessionRows)
+  return { thisProject, other, all: [...thisProject, ...other] }
+}
+
+/**
+ * Checks whether a single candidate session is granted to a Bot (used by sidebar drag and context
+ * menu so all three reference entry points share the exact same grant check).
+ */
+export function botGrantForSessionCandidate(
+  candidate: BotSessionMentionCandidate,
+  options: {
+    grants: readonly BotGrant[]
+    temporaryGrants?: readonly BotTemporaryGrant[]
+    botHomeHostId: string | null
+    selfHostId?: string | null
+  },
+): { hostId: string | null; grantLevel: BotGrantLevel } | null {
+  const { grants, temporaryGrants = [], botHomeHostId, selfHostId = null } = options
+  if (candidate.origin !== 'user') return null
+  if (candidate.scratch || candidate.prepared || candidate.missing) return null
+  const rawPath = candidate.projectPath.trim()
+  if (!rawPath) return null
+  const botHostId = toComposerHostId(candidate.clientHostId, {
+    composerHostId: botHomeHostId,
+    selfHostId,
+  })
+  if (botHostId === undefined) return null
+  const grantLevel = highestGrantForSession(grants, temporaryGrants, botHostId, {
+    projectPath: rawPath,
+    projectOwnerPath: candidate.projectOwnerPath,
+    platform: candidate.platform,
+  })
+  return grantLevel !== null ? { hostId: botHostId, grantLevel } : null
+}
+
 /**
  * Filters known sessions to ONLY active/recent unarchived user sessions inside projects or folders
- * granted to this Bot, matching optional search text and sorted by `updatedAt` descending.
+ * granted to this Bot, matching optional search text and sorted needs approval -> running ->
+ * most recent.
  */
 export function filterGrantedBotSessions(
   candidates: readonly BotSessionMentionCandidate[],
@@ -411,7 +791,10 @@ export function filterGrantedBotSessions(
     const rawPath = candidate.projectPath.trim()
     if (!rawPath) continue
 
-    const botHostId = toBotPerspectiveHostId(candidate.clientHostId, botHomeHostId, selfHostId)
+    const botHostId = toComposerHostId(candidate.clientHostId, {
+      composerHostId: botHomeHostId,
+      selfHostId,
+    })
     if (botHostId === undefined) continue
 
     const grantLevel = highestGrantForSession(grants, temporaryGrants, botHostId, {
@@ -434,9 +817,10 @@ export function filterGrantedBotSessions(
       if (!hay.includes(needle)) continue
     }
 
-    const running = candidate.status === 'running' || candidate.status === 'starting'
+    const offline = Boolean(candidate.offline)
+    const running = !offline && (candidate.status === 'running' || candidate.status === 'starting')
     const needsApproval =
-      (candidate.permissionCount ?? 0) > 0 || candidate.attention === 'permission'
+      !offline && ((candidate.permissionCount ?? 0) > 0 || candidate.attention === 'permission')
 
     matched.push({
       sessionId: candidate.sessionId,
@@ -446,14 +830,18 @@ export function filterGrantedBotSessions(
       hostName,
       projectPath: rawPath,
       projectName,
+      ...(candidate.agentId ? { agentId: candidate.agentId } : {}),
       status: candidate.status,
       running,
       needsApproval,
+      archived: false,
+      offline,
+      scratch: false,
       updatedAt: candidate.updatedAt,
       grantLevel,
     })
   }
 
-  matched.sort((a, b) => b.updatedAt - a.updatedAt || a.sessionId.localeCompare(b.sessionId))
+  matched.sort(compareSessionRows)
   return matched.slice(0, Math.max(0, limit))
 }

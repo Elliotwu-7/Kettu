@@ -1,7 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { MenuLook } from '@renderer/components/ui/menu-look'
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
-import { AppShell } from '@renderer/components/affect/app-shell'
+import {
+  ACTIVITY_BAR_COLUMN_WIDTH,
+  ACTIVITY_SIDEBAR_WIDTH_DEFAULT,
+  ACTIVITY_SIDEBAR_WIDTH_MAX,
+  ACTIVITY_SIDEBAR_WIDTH_MIN,
+  clampActivitySidebarWidth,
+  resolveEffectiveSidebarStyle,
+  type SidebarStyle,
+} from '@shared/sidebar-style'
+import { AppShell, type ShellNavItem } from '@renderer/components/affect/app-shell'
 import { Toaster, useToastArea } from '@renderer/components/ui/toast'
 import { ThemeRecoveryBanner } from '@renderer/components/theme-recovery-banner'
 import { ThemeRegionBackground } from '@renderer/components/theme-region-background'
@@ -9,6 +19,7 @@ import { TooltipProvider } from '@renderer/components/ui/tooltip'
 import { ArtifactConsentDialog } from '@renderer/features/artifacts/consent-dialog'
 import { useBoardStore } from '@renderer/stores/board'
 import { useFileDragStore } from '@renderer/features/files/file-drag'
+import { InboxAskPrompt } from '@renderer/features/files/inbox-ask'
 import { TransferTray } from '@renderer/features/files/transfer-tray'
 import { LinkConfirmHost } from '@renderer/features/session/link-confirm'
 import { useViewerStore } from '@renderer/stores/viewer'
@@ -26,7 +37,7 @@ import {
   TitleBand,
   TitleBandActions,
 } from '@renderer/features/shell/top-bar'
-import { NARROW_WINDOW_MAX_WIDTH } from '@renderer/features/shell/narrow'
+import { NARROW_WINDOW_MAX_WIDTH, usePhoneWindow } from '@renderer/features/shell/narrow'
 import { SIDEBAR_WIDTH_STORAGE_KEY, useToolbarStore } from '@renderer/features/shell/toolbar-model'
 import { useToolbarLayout } from '@renderer/features/shell/use-toolbar-layout'
 import { useSidebarPeek } from '@renderer/features/shell/sidebar-peek'
@@ -36,7 +47,10 @@ import { QuitConfirm } from '@renderer/features/updates/quit-confirm'
 import { useCommandQuestion } from '@renderer/features/updates/command-confirm-model'
 import { useInstallWindow } from '@renderer/features/settings/harness-install'
 import { useAccountShell } from '@renderer/features/account/account-row'
+import { HostFootBar } from '@renderer/features/account/host-foot-bar'
 import { HostSwitcher } from '@renderer/features/account/host-switcher'
+import { CompletedSelectionBar } from '@renderer/features/sidebar/completed-pick'
+import { ActivitySidebarBody } from '@renderer/features/sidebar/activity-sidebar'
 import { SidebarList, SidebarNotices } from '@renderer/features/sidebar/app-sidebar'
 import { SidebarHeadActions } from '@renderer/features/sidebar/sidebar-head-actions'
 import { useSidebarNav } from '@renderer/features/sidebar/sidebar-nav'
@@ -45,6 +59,7 @@ import { useCloseAllTerminalsQuestion } from '@renderer/features/terminal/close-
 import { useWorktreeRemoval } from '@renderer/features/worktrees/remove-worktree-model'
 import { useWorktreeSettings } from '@renderer/features/worktrees/worktree-settings-model'
 import { DiscoveryRequestDialog } from '@renderer/features/settings/discovery-request'
+import { useMarketInboxMonitor } from '@renderer/features/marketplace/needs-inbox-data'
 import { useReportNotices } from '@renderer/features/report/report-notices'
 import { hasBand, isWeb } from '@renderer/lib/platform'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
@@ -59,9 +74,15 @@ import { readJson, writeJson } from '@renderer/lib/storage'
 import { cn } from '@renderer/lib/utils'
 import { useArtifactsStore } from '@renderer/stores/artifacts'
 import { useGitStore } from '@renderer/stores/git'
+import { isBotOnlyMigrationPlan } from '@shared/migration-contract'
+import { registerOfflineBotPackageHandler } from '@renderer/features/migration/offline-hook'
+import { hostAt } from '@renderer/lib/host'
+import { openImportBotDialog, useImportBotStore } from '@renderer/stores/import-bot'
+import { useMigrationStore } from '@renderer/stores/migration'
 import { useOverlayPresence } from '@renderer/stores/overlays'
 import { usePluginProjectAddsStore } from '@renderer/stores/plugin-project-adds'
 import { useReportStore } from '@renderer/stores/report'
+import { useTopologyStore } from '@renderer/stores/topology'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useSharingStore } from '@renderer/stores/sharing'
 import { useSignInsStore } from '@renderer/stores/sign-ins'
@@ -70,6 +91,10 @@ import { useThemesStore } from '@renderer/stores/themes'
 import { useBrowserExtensionUpdatesStore } from '@renderer/stores/browser-extension-updates'
 import { useUpdatesStore } from '@renderer/stores/updates'
 import { UnsavedGuardHost } from '@renderer/components/unsaved-prompt'
+import {
+  installSessionImportEventBridge,
+  useSessionImportStore,
+} from '@renderer/stores/session-import'
 import { showSearch, useViewStore } from '@renderer/stores/view'
 import { usePathRequest } from '@renderer/web/host-path-request'
 import { useKeyboardShortcuts } from './shortcuts'
@@ -136,6 +161,21 @@ const ShortcutsDialog = lazy(() =>
 const SearchDialog = lazy(() =>
   import('@renderer/features/search/search-dialog').then((m) => ({ default: m.SearchDialog })),
 )
+const ImportSessionsDialog = lazy(() =>
+  import('@renderer/features/sidebar/import-sessions').then((m) => ({
+    default: m.ImportSessionsDialog,
+  })),
+)
+const MigrationWizardHost = lazy(() =>
+  import('@renderer/features/migration/migration-wizard').then((m) => ({
+    default: m.MigrationWizardHost,
+  })),
+)
+const ImportBotDialogHost = lazy(() =>
+  import('@renderer/features/migration/import-bot-dialog').then((m) => ({
+    default: m.ImportBotDialogHost,
+  })),
+)
 const ArchiveConfirmDialog = lazy(() =>
   import('@renderer/features/sidebar/archive-confirm').then((m) => ({
     default: m.ArchiveConfirmDialog,
@@ -154,6 +194,11 @@ const RemoveWorktreeDialog = lazy(() =>
 const WorktreeSettingsDialog = lazy(() =>
   import('@renderer/features/worktrees/worktree-settings-dialog').then((m) => ({
     default: m.WorktreeSettingsDialog,
+  })),
+)
+const TopologyOverlay = lazy(() =>
+  import('@renderer/features/topology/topology-overlay').then((m) => ({
+    default: m.TopologyOverlay,
   })),
 )
 const ReportDialog = lazy(() =>
@@ -235,6 +280,7 @@ export function App() {
   const mediaViewerMounted = useMountedOnce(useViewerStore((s) => s.request !== null))
   const shortcutsMounted = useMountedOnce(useViewStore((s) => s.shortcutsOpen))
   const searchMounted = useMountedOnce(useViewStore((s) => s.searchOpen))
+  const sessionImportMounted = useMountedOnce(useSessionImportStore((s) => s.open))
   const archiveConfirmMounted = useMountedOnce(useArchiveQuestion((s) => s.question !== null))
   const closeTerminalsMounted = useMountedOnce(
     useCloseAllTerminalsQuestion((s) => s.question !== null),
@@ -242,8 +288,33 @@ export function App() {
   const removeWorktreeMounted = useMountedOnce(useWorktreeRemoval((s) => s.question !== null))
   const worktreeSettingsMounted = useMountedOnce(useWorktreeSettings((s) => s.shown !== null))
   const reportDialogMounted = useMountedOnce(useReportStore((s) => s.dialog !== null))
+  const topologyMounted = useMountedOnce(useTopologyStore((s) => s.open))
   const signInsMounted = useMountedOnce(useSignInsStore((s) => !isWeb && s.dialog !== null))
   const gitDialogsMounted = useMountedOnce(useGitStore((s) => Object.keys(s.dialogs).length > 0))
+  const migrationWizardMounted = useMountedOnce(useMigrationStore((s) => s.wizard !== null))
+  const importBotMounted = useMountedOnce(useImportBotStore((s) => s.open))
+
+  useEffect(() => {
+    return registerOfflineBotPackageHandler(async ({ hostId: targetHostId, targetPath }) => {
+      const lower = targetPath.toLowerCase()
+      if (lower.endsWith('/kettu-migration.json') || lower.endsWith('\\kettu-migration.json')) {
+        return false
+      }
+      try {
+        const preview = await hostAt(targetHostId, 'migration.inspectOffline', {
+          scanId: `bot-hook-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+          targetPath,
+        })
+        if (!isBotOnlyMigrationPlan(preview.plan)) {
+          return false
+        }
+        openImportBotDialog(targetHostId, { targetPath, preview })
+        return true
+      } catch {
+        return false
+      }
+    })
+  }, [])
   const boardDragMounted = useMountedOnce(
     useBoardStore((s) => s.desktopDrag !== null || s.mobileDrag !== null),
   )
@@ -255,6 +326,7 @@ export function App() {
     usePluginProjectAddsStore((s) => s.asks.length > 0),
   )
   useEffect(loadSiteIcons, [])
+  useEffect(installSessionImportEventBridge, [])
   // Prefetch the Settings JS chunk once startup settles so the first open does not wait on parse,
   // without mounting the modal or injecting Settings stylesheets ahead of time.
   useEffect(() => {
@@ -281,6 +353,7 @@ export function App() {
   useKeyboardShortcuts()
   useAppCommands()
   useAttentionNotices()
+  useMarketInboxMonitor()
   useActionLog()
   useReportNotices()
   useMobileHistory()
@@ -387,6 +460,11 @@ export function App() {
             <SearchDialog />
           </Suspense>
         )}
+        {sessionImportMounted && (
+          <Suspense fallback={null}>
+            <ImportSessionsDialog />
+          </Suspense>
+        )}
         {archiveConfirmMounted && (
           <Suspense fallback={null}>
             <ArchiveConfirmDialog />
@@ -412,6 +490,11 @@ export function App() {
             <ReportDialog />
           </Suspense>
         )}
+        {topologyMounted && (
+          <Suspense fallback={null}>
+            <TopologyOverlay />
+          </Suspense>
+        )}
         {/* Kettu's browser, which sign-ins are brought into, runs in the desktop app alone. */}
         {!isWeb && signInsMounted && (
           <Suspense fallback={null}>
@@ -430,6 +513,16 @@ export function App() {
             <GitDialogsHost />
           </Suspense>
         )}
+        {migrationWizardMounted && (
+          <Suspense fallback={null}>
+            <MigrationWizardHost />
+          </Suspense>
+        )}
+        {importBotMounted && (
+          <Suspense fallback={null}>
+            <ImportBotDialogHost />
+          </Suspense>
+        )}
         <LinkConfirmHost />
         <UnsavedGuardHost />
         {boardDragMounted && (
@@ -443,6 +536,15 @@ export function App() {
           </Suspense>
         )}
         <TransferTray />
+        {/* The web client asks nobody: offers are answered on the computer that receives them. */}
+        {!isWeb && (
+          <div
+            inert={shellInert}
+            data-protected-suppressed={shellProtectedSuppressed ? '' : undefined}
+          >
+            <InboxAskPrompt />
+          </div>
+        )}
         {themeFailureMounted && (
           <div
             inert={shellInert}
@@ -463,14 +565,31 @@ export function App() {
   )
 }
 
-// The sidebar's width as last set, kept across launches.
+// The sidebar's width as last set, kept across launches (Classic and Activity keep their own).
 const SIDEBAR_WIDTH = SIDEBAR_WIDTH_STORAGE_KEY
+const SIDEBAR_WIDTH_ACTIVITY = `${SIDEBAR_WIDTH_STORAGE_KEY}-activity`
 
 // Made once, so the frame's renders for its own props pass over them; each follows its stores.
 const SIDEBAR_HEAD_ACTIONS = <SidebarHeadActions />
 const HOST_SWITCHER = <HostSwitcher />
-const SIDEBAR_LIST = <SidebarList />
-const SIDEBAR_NOTICES = <SidebarNotices />
+const SIDEBAR_LIST = (
+  <MenuLook value="kettu">
+    <SidebarList />
+  </MenuLook>
+)
+const SIDEBAR_NOTICES = (
+  <>
+    <CompletedSelectionBar />
+    <SidebarNotices />
+    <HostFootBar />
+  </>
+)
+const ACTIVITY_SIDEBAR_BODY = (
+  <MenuLook value="kettu">
+    <ActivitySidebarBody />
+  </MenuLook>
+)
+const EMPTY_NAV: ShellNavItem[] = []
 const CORNER = <CornerControls />
 
 /**
@@ -478,12 +597,35 @@ const CORNER = <CornerControls />
  * the main area's sheets on the desk.
  */
 function Workbench() {
+  const configuredStyle = useSettingsStore((s) => s.settings.appearance.sidebarStyle)
+  const phone = usePhoneWindow()
+  const sidebarStyle = resolveEffectiveSidebarStyle(configuredStyle, { isPhoneWeb: phone })
+  if (sidebarStyle === 'activity') {
+    return <WorkbenchFrame sidebarStyle="activity" />
+  }
+  return <ClassicWorkbenchFrame />
+}
+
+/** Classic sidebar workbench: subscribes to the Classic row nav and account row hooks. */
+function ClassicWorkbenchFrame() {
+  const nav = useSidebarNav()
+  const account = useAccountShell()
+  return <WorkbenchFrame sidebarStyle="classic" nav={nav} account={account} />
+}
+
+function WorkbenchFrame({
+  sidebarStyle,
+  nav,
+  account,
+}: {
+  sidebarStyle: SidebarStyle
+  nav?: ReturnType<typeof useSidebarNav>
+  account?: ReturnType<typeof useAccountShell>
+}) {
   const { t } = useTranslation('sidebar')
   const searchKey = useFormattedShortcut('searchSessions')
   const collapsed = useViewStore((s) => s.sidebarCollapsed)
   const drawer = useViewStore((s) => s.sidebarDrawer)
-  const nav = useSidebarNav()
-  const account = useAccountShell()
   const peek = useViewStore((s) => s.sidebarPeek)
   const frame = useRef<HTMLDivElement>(null)
   useSidebarPeek(frame)
@@ -491,7 +633,12 @@ function Workbench() {
   useMobilePanelSwipe(frame)
   // Desktop narrow drawer suspends window drag regions and freezes native browser views under it.
   useOverlayPresence(!isWeb && drawer, { dismissible: true })
-  const [initial] = useState(() => clampSidebarWidth(readJson(SIDEBAR_WIDTH, 0)))
+  const [classicInitial, setClassicInitial] = useState(() =>
+    clampSidebarWidth(readJson(SIDEBAR_WIDTH, 0)),
+  )
+  const [activityInitial, setActivityInitial] = useState(() =>
+    clampActivitySidebarWidth(readJson(SIDEBAR_WIDTH_ACTIVITY, 0)),
+  )
   const save = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => () => clearTimeout(save.current), [])
   // Opening a place, Settings or Search from the drawer puts the drawer away, as App Shell's own
@@ -509,6 +656,20 @@ function Workbench() {
       }),
     [],
   )
+  const isActivity = sidebarStyle === 'activity'
+  const sidebarWidthConfig = isActivity
+    ? {
+        default: ACTIVITY_SIDEBAR_WIDTH_DEFAULT,
+        min: ACTIVITY_SIDEBAR_WIDTH_MIN,
+        max: ACTIVITY_SIDEBAR_WIDTH_MAX,
+        initial: activityInitial,
+      }
+    : {
+        default: SIDEBAR_WIDTH_DEFAULT,
+        min: SIDEBAR_WIDTH_MIN,
+        max: SIDEBAR_WIDTH_MAX,
+        initial: classicInitial,
+      }
   return (
     <div ref={frame} data-kettu-region="workbench" className="relative h-full">
       <TitleBand />
@@ -523,8 +684,15 @@ function Workbench() {
         workspacePlacement="none"
         header={false}
         sideCards={false}
-        {...nav}
-        {...account}
+        sidebarStyle={sidebarStyle}
+        sidebarBody={isActivity ? ACTIVITY_SIDEBAR_BODY : undefined}
+        nav={nav?.nav ?? EMPTY_NAV}
+        active={nav?.active}
+        onNavigate={nav?.onNavigate}
+        user={account?.user}
+        userMenu={account?.userMenu}
+        userAction={account?.userAction}
+        userTools={account?.userTools}
         list={SIDEBAR_LIST}
         footCards={SIDEBAR_NOTICES}
         sidebarActions={SIDEBAR_HEAD_ACTIONS}
@@ -536,16 +704,16 @@ function Workbench() {
         onDrawerChange={(open) => useViewStore.setState({ sidebarDrawer: open })}
         peek={peek !== null}
         peekClosing={peek === 'closing'}
-        sidebarWidth={{
-          default: SIDEBAR_WIDTH_DEFAULT,
-          min: SIDEBAR_WIDTH_MIN,
-          max: SIDEBAR_WIDTH_MAX,
-          initial,
-        }}
+        sidebarWidth={sidebarWidthConfig}
         onSidebarWidthChange={(width) => {
           useToolbarStore.setState({ sidebarWidth: Math.round(width) })
+          if (isActivity) setActivityInitial(Math.round(width))
+          else setClassicInitial(Math.round(width))
           clearTimeout(save.current)
-          save.current = setTimeout(() => writeJson(SIDEBAR_WIDTH, width), 300)
+          save.current = setTimeout(
+            () => writeJson(isActivity ? SIDEBAR_WIDTH_ACTIVITY : SIDEBAR_WIDTH, width),
+            300,
+          )
         }}
         corner={CORNER}
         labels={{
@@ -668,13 +836,18 @@ function MainFrame() {
     if (appW <= NARROW_FRAME) return
     const cached = slideMetrics.current
     // The first column's width it glides to: the sidebar's, or the desk's gap once collapsed.
+    const isActivityStyle = app.dataset.sidebarStyle === 'activity'
     let side: number
     if (cached && !cached.customSideCol) {
       if (collapsed || app.hasAttribute('data-peek')) {
-        side = cached.frameGap
+        side = isActivityStyle ? ACTIVITY_BAR_COLUMN_WIDTH : cached.frameGap
       } else {
         const inlineSide = parseFloat(app.style.getPropertyValue('--side-w'))
-        side = Number.isFinite(inlineSide) ? inlineSide : SIDEBAR_WIDTH_DEFAULT
+        side = Number.isFinite(inlineSide)
+          ? inlineSide
+          : isActivityStyle
+            ? ACTIVITY_SIDEBAR_WIDTH_DEFAULT
+            : SIDEBAR_WIDTH_DEFAULT
       }
     } else {
       const rawSide = parseFloat(getComputedStyle(app).getPropertyValue('--side-col'))

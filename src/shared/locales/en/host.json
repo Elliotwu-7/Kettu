@@ -73,6 +73,13 @@
     "projectArchived": "This session's project is archived",
     "worktreeGone": "This session's worktree and its branch were removed, so it can't continue.",
     "worktreeInterrupted": "The worktree's preparation was interrupted. Run it again or go on without it.",
+    "externalWorktreeProtected": "This session uses an external Git worktree that Kettu did not create, so it cannot be removed or modified automatically.",
+    "importCwdMissing": "The original folder {{path}} no longer exists on disk. Choose a replacement folder or import as a transcript replica.",
+    "unregisteredConfigDir": "This session belongs to an isolated {{agent}} configuration folder ({{path}}) that is not registered in Kettu. Register that folder as an independent agent or continue with another agent.",
+    "importedResumableTitle": "Resumable session from {{agent}}",
+    "importedResumableDescription": "Earlier messages are stored inside {{agent}}. Send a message to resume this conversation in place.",
+    "importedReplicaTitle": "Imported transcript from {{agent}}",
+    "importedReplicaDescription": "Earlier messages were imported as a read-only transcript replica. Send a message to continue with the selected agent.",
     "untitled": "Untitled session",
     "title": {
       "noContent": "This session has no conversation content to title yet",
@@ -109,6 +116,11 @@
     "subSessionNested": "Only a top-level session can have sub-sessions",
     "subSessionNotUser": "Only a user session can have sub-sessions",
     "worktreeNeedsRepo": "A worktree needs a project in a Git repository",
+    "worktreeSubSession": "A sub-session inherits its parent's worktree",
+    "worktreeNotFound": "No session uses this worktree",
+    "worktreeRemoved": "This worktree was removed and can no longer be used for a new session",
+    "worktreeMissing": "This worktree folder is missing on disk",
+    "worktreeSetupFailed": "This worktree failed to prepare. Retry or skip its setup before starting another session in it",
     "noWorktree": "This session has no worktree",
     "noWorktreeToRemove": "This session has no worktree to remove",
     "noAttachments": "This host takes no attachments",
@@ -416,6 +428,10 @@
     "continueColdCachePaused": {
       "title": "Automatic continue paused (prompt cache expired)",
       "description": "This session's prompt cache expired while waiting for the limit reset and its context is large ({{tokens}} tokens). Automatic continue was paused to avoid a costly cold-cache rewrite. You can continue manually, compact the session, or start a fresh session."
+    },
+    "workflowApproved": {
+      "title": "Approved workflow “{{name}}” {{version}}",
+      "description": "This session is in Full access, so the version this agent brought in was approved without asking."
     }
   },
   "attention": {
@@ -537,6 +553,8 @@
     "tokens": "Tokens",
     "usage": "Usage",
     "unlimited": "Unlimited",
+    "resource_pack": "Resource pack",
+    "org_resource_pack": "Org resource pack",
     "scoped": "{{window}} · {{scope}}"
   },
   "planWindowInText": {
@@ -551,6 +569,8 @@
     "budget": "monthly budget",
     "usage": "usage",
     "unlimited": "unlimited",
+    "resource_pack": "resource pack",
+    "org_resource_pack": "org resource pack",
     "scoped": "{{scope}} {{window}}"
   },
   "agent": {
@@ -589,6 +609,7 @@
     "antigravityTokenRefreshFailed": "{{agent}}'s refresh token was rejected by Google ({{detail}}). It may have been issued by a different OAuth Client ID than agy or revoked — sign in again with Google in Kettu.",
     "antigravityLimitsFailed": "{{agent}} could not read its plan limits: {{error}}",
     "antigravityNoPlan": "{{agent}} named no Google plan, so it has no plan limits to read. If you use it with a Google account, sign in again.",
+    "antigravityRegionUnavailable": "{{agent}} is not available in your region.",
     "antigravityMediaBudgetUpgradeVersion": "This session's accumulated images or media attachments exceeded {{agent}}'s {{limit}} per-request inline media limit (agy {{version}}). In this version, follow-up replies and /compact will keep failing on this session. Update agy to {{minVersion}} or newer in Settings › Harnesses (or run `agy update`), or start a new session.",
     "antigravityMediaBudgetUpgrade": "This session's accumulated images or media attachments exceeded {{agent}}'s {{limit}} per-request inline media limit. In agy versions before {{minVersion}}, follow-up replies and /compact will keep failing on this session. Update agy to {{minVersion}} or newer in Settings › Harnesses (or run `agy update`), or start a new session.",
     "antigravityMediaBudgetExceeded": "The images or media attachments in this request exceeded {{agent}}'s {{limit}} per-request inline media limit. Reduce the number or size of media files in a single turn, or start a new session.",
@@ -697,7 +718,11 @@
       "terminal": "Sign in in a terminal"
     },
     "sessionFolderMissing": "The session's folder {{folder}} does not exist",
-    "noSessionFlag": "The agent has no session flag to start with"
+    "noSessionFlag": "The agent has no session flag to start with",
+    "crowMcpMissingModule": "{{agent}}'s default MCP server \"crow-mcp\" failed to start (crow-cli mcp crashed with ModuleNotFoundError: No module named 'crow_cli.mcp.execute'). This is a known packaging bug in crow-cli's macOS build. Until crow-cli ships a fixed build, disable crow-mcp by setting \"mcpServers: {}\" in ~/.agents/crow/config.yaml (sessions will run without crow-cli's built-in tools).",
+    "crowMcpBinaryNotOnPath": "{{agent}}'s default MCP server \"crow-mcp\" failed to start because \"crow-cli\" was not found on PATH. Add the folder containing crow-cli to PATH and reload the environment in Settings, or disable crow-mcp by setting \"mcpServers: {}\" in ~/.agents/crow/config.yaml.",
+    "crowMcpConnectFailedMacos": "{{agent}}'s default MCP server \"crow-mcp\" failed to connect. crow-cli's macOS build has a known bug where \"crow-cli mcp\" fails on startup. Until crow-cli ships a fixed build, disable crow-mcp by setting \"mcpServers: {}\" in ~/.agents/crow/config.yaml (sessions will run without crow-cli's built-in tools).",
+    "crowMcpConnectFailed": "{{agent}}'s default MCP server \"crow-mcp\" failed to connect. Check that \"crow-cli mcp\" runs cleanly, or disable crow-mcp by setting \"mcpServers: {}\" in ~/.agents/crow/config.yaml."
   },
   "detect": {
     "noVersion": "No version of {{agent}} fits this computer, so it cannot be installed.",
@@ -719,6 +744,8 @@
     "opencodeInstallNotice": "Kettu runs OpenCode 2. OpenCode 1 uses the same command, so remove a Homebrew or npm copy of it before installing; the install script replaces it.",
     "geminiAudience": "Gemini CLI is for Gemini Code Assist Standard and Enterprise, Code Assist for GitHub, and paid Gemini API or Vertex AI keys. Since June 18, 2026, Google serves personal Google accounts, free or Google AI Pro and Ultra, in Google Antigravity.",
     "hermesInstallNotice": "The official installer adds ~/.local/bin to PATH in your shell configuration files. ACP is included; browser and computer-use components are skipped.",
+    "crowMacosMcpNoteTitle": "Known macOS issue with default crow-mcp server",
+    "crowMacosMcpNoteBody": "crow-cli's macOS build ships a broken `crow-cli mcp` subcommand (`ModuleNotFoundError: No module named 'crow_cli.mcp.execute'`), causing sessions to fail with the default `crow-mcp` entry. Until crow-cli ships a fixed build, set `mcpServers: {}` in `~/.agents/crow/config.yaml` to start sessions without built-in tools.",
     "hint": {
       "node": "Install Node.js from nodejs.org, then reload the environment in Settings.",
       "uv": "Install uv from docs.astral.sh/uv, then reload the environment in Settings.",
@@ -874,6 +901,7 @@
     "folderInTheWay": "A folder is at {{path}}, so a file cannot replace it",
     "fileInTheWay": "{{path}} is not a folder, so a folder cannot go into it",
     "tooManyCopies": "Too many copies of {{name}}",
+    "copyNameTooLong": "Filename {{name}} is too long to create a copy; shorten it first",
     "notExist": "{{path}} does not exist",
     "previewFileUri": "{{path}} uses file://, which cannot be previewed directly; use a file inside the project folder",
     "previewOutsideProject": "{{path}} is outside the project folder, so it cannot be previewed",
@@ -1075,6 +1103,13 @@
       }
     }
   },
+  "deveco": {
+    "auth": {
+      "huawei": "Sign in with a HUAWEI ID",
+      "huaweiDescription": "Runs `deveco auth login` in a terminal, which shows its own agreement at the first sign-in",
+      "required": "DevEco Code has no model to run. Sign in with a HUAWEI ID, or add a provider to its settings."
+    }
+  },
   "trae": {
     "auth": {
       "personal": "Sign in with a TRAE account",
@@ -1163,6 +1198,10 @@
       "agent": {
         "name": "Auto review",
         "description": "Only ask about potentially unsafe actions"
+      },
+      "danger-full-access-ask": {
+        "name": "Full access (on request)",
+        "description": "Any file or network; ask when approval is needed"
       },
       "agent-full-access": {
         "name": "Full access",
@@ -1256,7 +1295,8 @@
     },
     "command": {
       "plan": {
-        "description": "Turn plan mode on."
+        "description": "Toggle plan mode, or send a task directly in plan mode.",
+        "hint": "optional task to plan"
       },
       "fast": {
         "description": "Toggle fast mode for the current session.",
@@ -1448,7 +1488,7 @@
       "max": "Max"
     },
     "noModel": "DeepSeek Harness has no model to run on",
-    "didNotStart": "DeepSeek Harness did not start",
+    "initializeTimeout": "DeepSeek Harness started but did not finish initializing within {{seconds}} seconds",
     "emptyReply": "DeepSeek Harness ended the turn without a response.",
     "emptyReplyAfterReasoning": "DeepSeek Harness finished reasoning without returning a response.",
     "emptyReplyWithDetail": "DeepSeek Harness ended the turn without a response: {{detail}}",
@@ -1492,6 +1532,10 @@
     },
     "model": {
       "name": "Model"
+    },
+    "permission": {
+      "allowAlways": "Always allow in this session",
+      "reject": "Deny"
     },
     "provider": {
       "noBuiltIn": "ZCode can run on a model API only with the built-in provider file of ZCode Desktop beside it. Install ZCode Desktop or choose its CLI in Settings › Harnesses.",
@@ -1612,7 +1656,8 @@
     },
     "start": {
       "failed": "Pi exited before it answered",
-      "failedWith": "Pi exited before it answered: {{reason}}"
+      "failedWith": "Pi exited before it answered: {{reason}}",
+      "commandTooLong": "Pi launch command is too long for Windows ({{length}} characters, limit {{limit}}). Disable some skills or update Pi to 1.0.0+ so Kettu can pass skills via its extension."
     },
     "fork": {
       "noReply": "Pi does not have that reply in the session",
@@ -1871,6 +1916,13 @@
     "noCommit": "The branch to work from has no commit"
   },
   "marketPublish": {
+    "writeNoAgent": "No agent is available to write the listing text. Enable an agent or check Settings › General › Model for lightweight tasks.",
+    "writeSingleNoHidden": "{{agent}} cannot clean up temporary sessions without leaving history, so it cannot write listing text in the background. Enable a supported agent, update {{agent}}, or check Settings › General › Model for lightweight tasks.",
+    "writeNoHiddenAgent": "None of your enabled agents can clean up temporary sessions without leaving history, so Kettu cannot write listing text in the background. Enable a supported agent or check Settings › General › Model for lightweight tasks.",
+    "writePinnedNoHidden": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which cannot clean up temporary sessions without leaving history, and no fallback agent is available. Choose another model there or update {{agent}}.",
+    "writePinnedUnavailable": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which is turned off or unavailable, and no fallback agent is available. Turn it on or choose another model in Settings › General › Model for lightweight tasks.",
+    "writePinnedUnavailableReason": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which is currently unavailable, and no fallback agent is available. Switch or fix it in Settings › General › Model for lightweight tasks: {{reason}}",
+    "writeFailed": "{{agent}} could not write the listing text: {{reason}}",
     "handleInvalid": "A publisher name is 1 to 32 lowercase letters, digits and hyphens, starting and ending with a letter or digit.",
     "handleTaken": "@{{handle}} is taken. Choose another publisher name.",
     "publisherFailed": "Could not set the publisher name: {{reason}}",
@@ -1955,8 +2007,35 @@
       "pluginServer": "The MCP server {{name}} can’t be read, so installing would leave it out. Give it an explicit type (stdio, streamable-http or sse): for stdio one program or a file of the package, for a remote one an https address.",
       "scriptNotAllowed": "A plugin with a script can only be published by Kettu’s own publisher for now.",
       "pluginRead": "The package can’t be installed as it is: {{reason}}",
-      "pluginTitle": "The display name is longer than {{count}} characters.",
-      "closedPlugin": "{{listing}} is a Claude Code or Codex plugin the user published, which takes no new versions. Give this plugin another name to publish it as a new listing."
+      "themeAssetMissing": "theme.json names {{file}}, which isn’t in the package. Add the file or fix the path.",
+      "themeAssetTooLarge": "{{file}} is larger than a theme package allows. Make it smaller.",
+      "closedPlugin": "{{listing}} is a Claude Code or Codex plugin the user published, which takes no new versions. Give this plugin another name to publish it as a new listing.",
+      "listingFile": {
+        "json": ".kettu/listing.json isn’t valid JSON in UTF-8.",
+        "object": ".kettu/listing.json must be a JSON object.",
+        "unknown": "{{field}} isn’t a field of .kettu/listing.json. Check its spelling.",
+        "language": "language must be a BCP 47 language tag, such as en or zh-CN.",
+        "line": "{{field}} must be one line of text.",
+        "category": "category must be a category id, such as dev.",
+        "tags": "tags must be at most 12 words of at most 32 characters.",
+        "path": "{{field}} must be a path inside the folder.",
+        "screenshots": "screenshots must list at most 8 paths inside the folder.",
+        "examples": "examples must map language tags to at most 6 one-line requests each, each at most 120 characters wide (a CJK character counts as two).",
+        "locales": "{{field}} must map language tags to objects with a name and a description.",
+        "localeTag": "{{field}} isn’t a BCP 47 language tag, such as en or zh-CN.",
+        "homepage": "homepage must be an https address.",
+        "license": "license must be an SPDX identifier, such as MIT."
+      },
+      "english": {
+        "name": "It has no English name. English is what every other language falls back to: write it under locales.en in .kettu/listing.json.",
+        "description": "It has no English one-line description. English is what every other language falls back to: write it under locales.en in .kettu/listing.json."
+      },
+      "long": {
+        "name": "The name ({{language}}) is {{over}} characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it.",
+        "nameWide": "The name ({{language}}) is {{over}} CJK characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it.",
+        "description": "The one-line description ({{language}}) is {{over}} characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it.",
+        "descriptionWide": "The one-line description ({{language}}) is {{over}} CJK characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it."
+      }
     }
   },
   "marketCommunity": {
@@ -1990,6 +2069,7 @@
     "channelsNeedScript": "its channel {{channel}} has no script to tell its notices to, so the package needs one.",
     "syncBackendNeedsScript": "its sync backend {{id}} has no script to store encrypted items, so the package needs one.",
     "memoryBackendNeedsScript": "its memory backend {{id}} has no script to read or write memories, so the package needs one.",
+    "quotaSourceNeedsScript": "its quota source {{id}} has no script to read quotas, so the package needs one.",
     "unsafePath": "it names a path outside the package, {{path}}.",
     "link": "{{path}} is a link, and a plugin may hold none.",
     "tooLarge": "it holds more than {{files}} files or {{mb}} MB.",
@@ -1999,6 +2079,7 @@
     "notDevelopment": "Only a plugin added from a folder can be reloaded.",
     "noUpdate": "No update is waiting for this plugin.",
     "noPrevious": "There’s no earlier version of this plugin to go back to.",
+    "noRestore": "Nothing waits to be restored for this plugin.",
     "noSetting": "This plugin has no setting {{key}} to set.",
     "channelTitle": {
       "permission": "A request needs your answer",
@@ -2036,6 +2117,7 @@
       "channelField": "The channel {{channel}} has a field this Kettu doesn’t know, {{field}}. It’s ignored.",
       "syncBackendField": "The sync backend {{id}} has a field this Kettu doesn’t know, {{field}}. It’s ignored.",
       "memoryBackendField": "The memory backend {{id}} has a field this Kettu doesn’t know, {{field}}. It’s ignored.",
+      "quotaSourceField": "The quota source {{id}} has a field this Kettu doesn’t know, {{field}}. It’s ignored.",
       "item": "{{path}} was left out: {{reason}}",
       "server": "The MCP server {{name}} was left out: {{reason}}",
       "cwd": "The MCP server {{name}} asks to start in {{cwd}}. Agents start it in the session’s folder instead.",
@@ -2159,6 +2241,7 @@
     "noDescription": "The skill {{name}} has no description",
     "sameName": "{{path}} has its name, {{name}}",
     "notInCatalog": "{{id}} is not in the skills catalog",
+    "noRestore": "The copy of this skill is gone, so it cannot be restored.",
     "noSuchSkill": "The catalog has no skill {{name}}",
     "needsGithub": "Give a github.com repository, or a folder in one",
     "noSkillFile": "There is no {{file}} in {{url}}",
@@ -2200,6 +2283,8 @@
     "draftFailed": "{{agent}} could not draft the description: {{reason}}"
   },
   "thought": {
+    "listingNoAgent": "No agent is available to translate this description. Enable an agent or check Settings › General › Model for lightweight tasks.",
+    "listingFailed": "{{agent}} could not translate this description: {{reason}}",
     "translateNoAgent": "No agent is available to translate this thinking summary. Enable an agent or check Settings › General › Model for lightweight tasks.",
     "translateSingleNoHidden": "{{agent}} cannot clean up temporary sessions without leaving history, so it cannot translate thinking summaries in the background. Enable a supported agent, update {{agent}}, or check Settings › General › Model for lightweight tasks.",
     "translateNoHiddenAgent": "None of your enabled agents can clean up temporary sessions without leaving history, so Kettu cannot translate thinking summaries in the background. Enable a supported agent or check Settings › General › Model for lightweight tasks.",
@@ -2240,6 +2325,7 @@
     "timedOut": "generation did not finish within the {{seconds}} s limit",
     "cancelled": "generation was cancelled",
     "noCommitMessage": "its reply held no commit message",
+    "noListingText": "its reply held no listing text",
     "noPullRequestDraft": "its reply held no pull request title",
     "noTranslation": "its reply held no translation",
     "noTitle": "its reply held no title"
@@ -2300,6 +2386,8 @@
     "outcomeNames": "must map outcome names to names",
     "localesMapping": "must be a mapping of language codes",
     "tooManyLocales": "has more than {{max}} languages",
+    "category": "must be a category id such as dev",
+    "tags": "must be a list of at most {{max}} words of at most {{chars}} characters",
     "languageCode": "must be a language code such as zh-CN",
     "localeMapping": "must be a mapping with name, description, when, steps or outcomes",
     "stepNames": "must map step ids to names",
@@ -2316,7 +2404,12 @@
     "modeKind": "must be auto, input, collab or review",
     "outputKind": "must be note or document",
     "limitsMapping": "must be a mapping with send_back, max_rounds or max_minutes",
-    "optionsMapping": "must be a mapping with review_of, tools, host, project, role or model_hint",
+    "optionsMapping": "must be a mapping with review_of, tools, host, project, role, model_hint, permission or allowed_paths",
+    "permissionKind": "must be read-only, ask, accept-edits or auto (workflows cannot grant full-access)",
+    "allowedPathsList": "must be a list of relative file or directory paths",
+    "tooManyAllowedPaths": "lists more than {{max}} allowed paths",
+    "allowedPathText": "must be a relative path without .. or absolute roots, up to {{max}} characters",
+    "allowedPathPattern": "uses a pattern that isn’t supported: only the wildcards *, ** and ? work, not a leading ! or a {a,b} list",
     "inputMapping": "must be a mapping with placeholder, allow_attachments, required or choices",
     "inputOnlyMode": "input is only allowed when mode is input",
     "inputNoDocument": "an input step cannot hand in a document",
@@ -2535,6 +2628,7 @@
     "primaryFolderRequired": "The primary source folder cannot be removed",
     "duplicateFolder": "{{path}} is already listed in this project",
     "folderInOtherProject": "{{path}} already belongs to {{name}}",
+    "conflictsWithDirectScratch": "{{path}} overlaps the folder currently used directly for no-project sessions. Change that folder or turn on per-session scratch-* subfolders in Settings > Storage first.",
     "nameTooLong": "Project name must be at most {{max}} characters",
     "repositoryOutsideProject": "Selected folder must be inside this project",
     "repositoryNotGit": "{{path}} is not a Git repository",
@@ -2573,6 +2667,12 @@
     "copyPaths": "copy must list paths",
     "copyEntry": "copy: {{entry}} {{reason}}",
     "setupCommand": "setup must be null or a command of at most {{max}} characters"
+  },
+  "migration": {
+    "helperNotTrusted": "This version of Kettu carries no trusted checksum for the migration helper (kettu-migrate.mjs), so it does not download or run it. You can still import a migration folder or a Bot export (.zip).",
+    "helperAddressNotHttps": "The migration helper can only be downloaded from an https address. Check KETTU_MIGRATE_BASE_URL.",
+    "packageGone": "Kettu can no longer read the package you chose. Choose the file or folder again, then import it.",
+    "isolatedHistoryMissing": "Its history could not be read from {{path}}, a folder no agent in Kettu uses. Add that folder as an agent, then run the migration again."
   },
   "bot": {
     "mainChat": "Main chat",

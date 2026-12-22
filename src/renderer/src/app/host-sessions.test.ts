@@ -221,7 +221,7 @@ async function setupModule(storage: QuotaStorage, options?: { request?: HostRequ
     },
   })
   const [
-    { hostListed, initHostSessions, persistedSummary },
+    { hostListed, hostListsFailed, initHostSessions, persistedSummary, subscribeHostLists },
     { useSessionsStore },
     { useProjectsStore },
     { useHostsStore },
@@ -247,8 +247,10 @@ async function setupModule(storage: QuotaStorage, options?: { request?: HostRequ
   }
   return {
     hostListed,
+    hostListsFailed,
     initHostSessions,
     persistedSummary,
+    subscribeHostLists,
     useSessionsStore,
     useProjectsStore,
     useHostsStore,
@@ -889,5 +891,102 @@ describe('host-sessions connection epoch and readLists failure guards', () => {
     expect(env.handlers.opened).toHaveBeenCalledWith(HOST_A)
     expect(env.hostListed(HOST_A)).toBe(true)
     expect(Object.keys(env.useSessionsStore.getState().byId)).toEqual(['lazy-s'])
+  })
+
+  it('notifies host-list subscribers only after sessions byId is flushed and tracks sync failures', async () => {
+    const storage = createQuotaStorage()
+    let failRead = true
+    const env = await setupModule(storage, {
+      request: (_hostId, method) => {
+        if (failRead) return Promise.reject(codedError('internal', 'temporary failure'))
+        if (method === 'sessions.list') return Promise.resolve([makeRawSummary('synced-s')])
+        if (method === 'projects.list') return Promise.resolve([makeRawProject('synced-p')])
+        return Promise.resolve([])
+      },
+    })
+    seedOnlineHost(env.useHostsStore, HOST_A, [])
+    env.initHostSessions(env.handlers)
+
+    const observed: Array<{
+      hostId: string
+      listed: boolean
+      failed: boolean
+      hasSession: boolean
+      hasProject: boolean
+    }> = []
+    const unsubscribe = env.subscribeHostLists((hostId) => {
+      observed.push({
+        hostId,
+        listed: env.hostListed(hostId),
+        failed: env.hostListsFailed(hostId),
+        hasSession: Boolean(env.useSessionsStore.getState().byId['synced-s']),
+        hasProject: env.useProjectsStore.getState().projects.some((p) => p.name === 'synced-p'),
+      })
+    })
+
+    // First attempt fails -> hostListsFailed flips true without marking hostListed.
+    env.emitSession(HOST_A, { kind: 'open' })
+    await flushMicrotasks()
+    expect(env.hostListed(HOST_A)).toBe(false)
+    expect(env.hostListsFailed(HOST_A)).toBe(true)
+    expect(observed.at(-1)).toEqual({
+      hostId: HOST_A,
+      listed: false,
+      failed: true,
+      hasSession: false,
+      hasProject: false,
+    })
+
+    // Second attempt succeeds -> when listed notification fires, both sessions and projects are committed.
+    failRead = false
+    env.emitSession(HOST_A, { kind: 'open' })
+    await flushMicrotasks()
+    expect(env.hostListed(HOST_A)).toBe(true)
+    expect(env.hostListsFailed(HOST_A)).toBe(false)
+    expect(observed.at(-1)).toEqual({
+      hostId: HOST_A,
+      listed: true,
+      failed: false,
+      hasSession: true,
+      hasProject: true,
+    })
+    unsubscribe()
+  })
+
+  it('hydrates remote host agentOrder on open so remote menus follow remote order before Settings opens (#6455)', async () => {
+    const storage = createQuotaStorage()
+    const env = await setupModule(storage, {
+      request: (_hostId, method) => {
+        if (method === 'agents.list') {
+          return Promise.resolve([
+            { id: 'claude-code', harnessId: 'claude-code', name: 'Claude Code' } as AgentStatus,
+            { id: 'codex', harnessId: 'codex', name: 'Codex' } as AgentStatus,
+            { id: 'pi', harnessId: 'pi', name: 'Pi' } as AgentStatus,
+            {
+              id: 'antigravity~work',
+              harnessId: 'antigravity',
+              name: 'Antigravity Work',
+            } as unknown as AgentStatus,
+          ])
+        }
+        if (method === 'settings.get') {
+          return Promise.resolve({ agentOrder: ['antigravity~work', 'pi', 'codex'] })
+        }
+        return Promise.resolve([])
+      },
+    })
+    seedOnlineHost(env.useHostsStore, HOST_A, [])
+    env.initHostSessions(env.handlers)
+
+    env.emitSession(HOST_A, { kind: 'open' })
+    await flushMicrotasks()
+    await flushMicrotasks()
+
+    expect(env.useAgentsStore.getState().hosts[HOST_A]?.order).toEqual([
+      'antigravity~work',
+      'pi',
+      'codex',
+      'claude-code',
+    ])
   })
 })

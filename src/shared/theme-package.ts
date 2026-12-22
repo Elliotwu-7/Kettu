@@ -2,6 +2,7 @@
 // assets/) and format 1 single-file themes. Every file is verified before anything is written.
 
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
+import { isReadmeFile, LISTING_FILE, LISTING_FILE_BYTES } from './listing-manifest'
 import {
   lineAtOffset,
   safeThemePackagePath,
@@ -19,6 +20,9 @@ import {
   type Theme,
   type ThemeFileError,
 } from './themes'
+
+/** The most bytes a theme package's `README.md` or `README.<lang>.md` may have. */
+export const THEME_README_MAX_BYTES = 128 * 1024
 
 export interface ThemePackageFile {
   /** Package-relative POSIX path: `theme.json`, `theme.css`, or `assets/...`. */
@@ -62,7 +66,7 @@ const FONT_EXTENSIONS = new Set(['.woff2', '.ttf', '.otf'])
 const DISALLOWED_FONT_EXTENSIONS = new Set(['.woff', '.eot', '.ttc', '.dfont'])
 const AUDIO_EXTENSIONS = new Set(['.wav', '.mp3', '.ogg', '.m4a', '.flac'])
 
-// Strict static SVG allowlist: container, paint, geometry, and filter primitives only.
+// Strict static SVG allowlist: container, paint, geometry, text, and filter primitives only.
 // Excludes <script>, <foreignObject>, <a>, <image>, SMIL animations, HTML embeds, and handlers.
 const ALLOWED_SVG_FILTER_PRIMITIVES = new Set([
   'feimage',
@@ -113,6 +117,9 @@ const ALLOWED_SVG_TAGS = new Set([
   'line',
   'polyline',
   'polygon',
+  'text',
+  'tspan',
+  'textpath',
   'title',
   'desc',
   'style',
@@ -125,6 +132,7 @@ const SVG_FRAGMENT_ONLY_HREF_TAGS = new Set([
   'radialgradient',
   'pattern',
   'filter',
+  'textpath',
 ])
 
 const FORBIDDEN_SVG_ATTRS = new Set([
@@ -878,6 +886,14 @@ export function validateThemePackage(
         return { ok: false, error: { code: 'file-too-large', file: 'theme.css', line: 1 } }
       }
       cssFile = entry
+      continue
+    }
+    if (isReadmeFile(entry.path) || entry.path === LISTING_FILE) {
+      // The listing's text, never loaded by the theme itself.
+      const max = entry.path === LISTING_FILE ? LISTING_FILE_BYTES : THEME_README_MAX_BYTES
+      if (entry.data.byteLength > max) {
+        return { ok: false, error: { code: 'file-too-large', file: entry.path, line: 1 } }
+      }
       continue
     }
     if (entry.path.startsWith('assets/')) {

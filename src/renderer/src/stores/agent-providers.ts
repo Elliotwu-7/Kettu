@@ -23,7 +23,12 @@ import {
   mergeAgentProviderSelections,
   planAgentProviderToggleRpc,
 } from '@shared/provider-mutation-queue'
-import type { ModelProvider, ProviderBalance, ProviderProtocol } from '@shared/providers'
+import {
+  providerModelsCleared,
+  type ModelProvider,
+  type ProviderBalance,
+  type ProviderProtocol,
+} from '@shared/providers'
 import { SETTINGS_SECTIONS } from '@shared/settings-catalog'
 import type { AgentId, HarnessId } from '@shared/thread'
 import { hostAt, type HostRequest } from '@renderer/lib/host'
@@ -59,6 +64,19 @@ function hostIdFromKey(key: string): string | null {
 
 export function providerMutationHostKey(hostId: string | null): string {
   return hostKey(hostId)
+}
+
+/** Reads a host's provider state slice from `useAgentProvidersStore` without allocating. */
+export function hostProviderStateOf(
+  byHost: Record<string, HostProviderState>,
+  hostId: string | null,
+): HostProviderState | undefined {
+  return byHost[hostKey(hostId)]
+}
+
+/** Synchronously reads a host's current provider state slice for non-React store subscribers. */
+export function getHostProviderState(hostId: string | null): HostProviderState | undefined {
+  return hostProviderStateOf(useAgentProvidersStore.getState().byHost, hostId)
 }
 
 /** Whether `agent`'s official/native source is disabled via its status or loaded host configs. */
@@ -340,8 +358,7 @@ export interface UsableBoundProvider {
   protocol: ProviderProtocol
 }
 
-/** Lists an agent's bound providers whose resolved route is usable (direct or converted). */
-export function usableBoundProvidersFor(
+function routableBoundProviders(
   agent: AgentId | HarnessId,
   config: Pick<AgentProvidersConfig, 'bindings'> | null | undefined,
   providers: readonly ModelProvider[],
@@ -358,6 +375,28 @@ export function usableBoundProvidersFor(
     out.push({ provider, binding, protocol })
   }
   return out
+}
+
+/** Lists an agent's bound providers that offer models over a usable route (direct or converted). */
+export function usableBoundProvidersFor(
+  agent: AgentId | HarnessId,
+  config: Pick<AgentProvidersConfig, 'bindings'> | null | undefined,
+  providers: readonly ModelProvider[],
+): UsableBoundProvider[] {
+  return routableBoundProviders(agent, config, providers).filter(
+    ({ provider }) => !providerModelsCleared(provider),
+  )
+}
+
+/** Lists the bound providers whose models the user unticked, which menus link to instead. */
+export function clearedBoundProvidersFor(
+  agent: AgentId | HarnessId,
+  config: Pick<AgentProvidersConfig, 'bindings'> | null | undefined,
+  providers: readonly ModelProvider[],
+): ModelProvider[] {
+  return routableBoundProviders(agent, config, providers)
+    .map(({ provider }) => provider)
+    .filter(providerModelsCleared)
 }
 
 /** Toggles a single provider binding serially against the latest confirmed agent config. */
@@ -454,6 +493,15 @@ export async function rememberAgentModelSelection(
   try {
     await agentConfigQueue.enqueue(hostKey(hostId), agentId, {
       initialBaseline: EMPTY_CONFIG,
+      applyOptimistic: (base) => {
+        if (
+          choice.kind === 'provider' &&
+          !base.bindings.some((binding) => binding.providerId === choice.providerId)
+        ) {
+          return base
+        }
+        return { ...base, defaultSelection: choice }
+      },
       execute: () => hostAt(hostId, 'agentProviders.setDefault', { agentId, choice }),
     })
   } catch {

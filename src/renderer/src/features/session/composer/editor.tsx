@@ -49,6 +49,8 @@ export interface ComposerEditorHandle {
   insert(text: string): void
   /** Replaces the whole text and puts the caret at `caret`, the end by default. */
   setText(text: string, caret?: number): void
+  /** Moves the caret to `pos` without changing the document text. */
+  setSelection(pos: number): void
   /** Keeps the link from `from` to `to` as text rather than a chip. */
   keepAsText(from: number, to: number): void
   /** The chip that starts at `pos`, as drawn. */
@@ -90,9 +92,10 @@ function emptyBox(placeholder: string, suggestion: string | null): Extension {
   text.className = 'cm-suggestion-text'
   text.textContent = suggestionPreviewText(suggestion)
   const key = document.createElement('kbd')
-  // Keep border inside the 18px box without upward offset so the 4-line clamp never clips it.
+  // Keep border inside the 18px box and lift 1px above align-middle's x-height midpoint so it
+  // centers optically with CJK and Latin caps while staying inside the 4-line clamp without clipping.
   key.className =
-    'cm-suggestion-key mr-0.5 ml-2 inline-flex h-4.5 min-w-4.5 flex-none items-center justify-center rounded-tile border border-default bg-card px-1.5 align-middle font-sans text-key leading-none font-medium text-secondary shadow-xs'
+    'cm-suggestion-key relative -top-px mr-0.5 ml-2 inline-flex h-4.5 min-w-4.5 flex-none items-center justify-center rounded-tile border border-default bg-card px-1.5 align-middle font-sans text-key leading-none font-medium text-secondary shadow-xs'
   key.textContent = 'Tab'
   wrap.append(text, key)
   return [suggestionOf.of(suggestion), placeholderText(wrap)]
@@ -176,7 +179,7 @@ const theme = EditorView.theme({
     color: 'var(--code-inline)',
     padding: '0.1em 0.35em',
     fontFamily: 'var(--font-mono)',
-    fontVariantLigatures: 'none',
+    fontVariantLigatures: 'var(--code-ligatures)',
     fontSize: '0.8em',
     // Lift the scaled inline-code run so glyph and pill centers align with surrounding prose.
     verticalAlign: '0.08em',
@@ -465,6 +468,15 @@ export function ComposerEditor({
         editor.dispatch({
           ...composerReplaceSpec(editor.state, text, caret),
           annotations: fromBox.of(true),
+          scrollIntoView: true,
+        })
+      },
+      setSelection: (pos) => {
+        const editor = view.current
+        if (!editor) return
+        const clamped = clampSelectionOffset(pos, editor.state.doc.length)
+        editor.dispatch({
+          selection: { anchor: clamped },
           scrollIntoView: true,
         })
       },

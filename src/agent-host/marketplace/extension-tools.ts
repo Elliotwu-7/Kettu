@@ -19,6 +19,7 @@ import {
   type MarketSkill,
   type SkillSource,
 } from '@shared/marketplace'
+import { asksBeforeGetting, skillTrust } from '@shared/marketplace-get'
 import {
   missingSettings,
   permissionRisk,
@@ -39,6 +40,8 @@ import type {
   ExtensionTrust,
 } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
+import type { GateAction, GateDecision } from '../permission-gates'
+import type { AgentApproval, AgentCall } from '../workflow/agent-approval'
 import { githubSource } from './tarball'
 
 export const SEARCH_MARKETPLACE = 'search_marketplace'
@@ -139,12 +142,12 @@ export const EXTENSION_TOOLS: Tool[] = [
     description:
       'Installs one Kettu Plugin, Skill, or Theme per call. ' +
       `${PROMPT_INJECTION_GUARD} ` +
-      'Low-risk Marketplace items (themes, trusted catalog/Marketplace skills, content-only Tier 1 ' +
-      'plugins, and official normal-permission Tier 2 sandbox plugins) install directly with inline ' +
-      'Undo in interactive sessions when Strict permissions is off. Plugins containing MCP servers, ' +
-      'caution/high permissions, community scripts, Tier 3 native binaries, external GitHub/local ' +
-      'sources, or calls under Strict permissions / read-only / plan / delegated sessions always ' +
-      `wait for a confirmation card. Never passes secrets. ${WAITS}`,
+      'Low-risk Marketplace items (themes, skills from a trusted source without allowed-tools, and ' +
+      'content-only Tier 1 plugins) install directly with inline Undo in interactive sessions when ' +
+      'Strict permissions is off. Skills with allowed-tools or from the community, plugins with a ' +
+      'script or MCP servers, Tier 3 native binaries, external GitHub/local sources, or calls under ' +
+      'Strict permissions / read-only / plan / delegated sessions always wait for a confirmation ' +
+      `card. Never passes secrets. ${WAITS}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -326,10 +329,23 @@ export interface ExtensionToolsDeps {
   agents(): readonly AgentStatus[]
   /** Whether the session may apply low-risk installs/switches directly with inline Undo. */
   directAccess(sessionId: string): boolean
-  /** True when the session is in Full access mode (applies all extension installs/switches directly). */
-  fullAccess?(sessionId: string): boolean
+  /**
+   * Kettu's shared gate for the session (`gateFor`): `allow` applies every extension install and
+   * switch directly (Full access and Auto), and approves the workflows a plugin brings when it
+   * allows `workflow.approve`; `default` keeps the rules of `directAccess`.
+   */
+  gate?(sessionId: string, action: GateAction): GateDecision
   /** True when the caller is a Bot work session (write tools are refused). */
   isBotWork?(sessionId: string): boolean
+  /**
+   * Approves the workflows a plugin just installed brought, when Kettu's gate let the call approve
+   * workflows, and records each in the thread; otherwise they wait for the user's approval.
+   */
+  approvePluginWorkflows?(
+    call: AgentCall,
+    workflowIds: readonly string[],
+    version: string | null,
+  ): Promise<AgentApproval>
   /** Records a directly applied extension change in the thread with Undo snapshot. */
   recorded(
     sessionId: string,
@@ -556,6 +572,11 @@ export class ExtensionTools {
 
   constructor(private readonly deps: ExtensionToolsDeps) {}
 
+  /** Whether Kettu's shared gate installs or switches extensions without a card in `sessionId`. */
+  private passes(sessionId: string): boolean {
+    return this.deps.gate?.(sessionId, 'extension.install') === 'allow'
+  }
+
   /** Clears per-turn waiting card dedup when a session turn ends. */
   turnEnded(sessionId: string): void {
     this.jobs.delete(sessionId)
@@ -571,7 +592,7 @@ export class ExtensionTools {
           return await this.list(input)
       }
       if (!EXTENSION_ASKING_TOOLS.includes(name)) throw new Error(`Unknown tool ${name}`)
-      if (this.deps.isBotWork?.(caller.sessionId) && !this.deps.fullAccess?.(caller.sessionId)) {
+      if (this.deps.isBotWork?.(caller.sessionId) && !this.passes(caller.sessionId)) {
         throw new Refusal(
           'Bot work sessions cannot install or change Marketplace extensions. Report this ' +
             "request to the Bot's main conversation so the user can approve it.",
@@ -1348,14 +1369,16 @@ export class ExtensionTools {
     const hasElevatedPerm = permissions.some((p) => p.risk !== 'normal')
     const isExternal = pluginSource.kind !== 'kettu'
 
-    // Tiered security boundary:
-    // - External GitHub/local, Tier 3 native, any MCP server, Tier 2 w/ caution/high or community script -> ALWAYS confirm.
-    // - Marketplace Tier 1 content-only, or Official Tier 2 with ALL normal permissions -> direct + Undo when directAccess is true.
-    const alwaysAsk =
-      isExternal || isNative || hasMcp || (hasScript && (!listingOfficial || hasElevatedPerm))
-    const canDirect =
-      this.deps.fullAccess?.(sessionId) === true ||
-      (!alwaysAsk && this.deps.directAccess(sessionId))
+    const alwaysAsk = asksBeforeGetting({
+      kind: 'plugin',
+      source: pluginSource.kind,
+      native: isNative,
+      script: hasScript,
+      mcp: hasMcp,
+    })
+    // The session's mode when the tool was called decides, even if it changes while a card waits.
+    const approvesWorkflows = this.deps.gate?.(sessionId, 'workflow.approve') === 'allow'
+    const canDirect = this.passes(sessionId) || (!alwaysAsk && this.deps.directAccess(sessionId))
 
     const trust: ExtensionTrust = isExternal
       ? 'external'
@@ -1429,6 +1452,25 @@ export class ExtensionTools {
       apply: async (asked) => {
         consumed = true
         const installed = await this.deps.installPlugin(plan.token)
+        const workflowIds = installed.kept.workflows
+        const { approved: approvedWorkflows, held } =
+          workflowIds.length > 0
+            ? ((await this.deps.approvePluginWorkflows?.(
+                { sessionId, direct: approvesWorkflows },
+                workflowIds,
+                installed.contents.version,
+              )) ?? { approved: [], held: [] })
+            : { approved: [], held: [] }
+        const heldNote =
+          held.length > 0
+            ? ` Workflows with problems were not approved, and any version approved before stays in use: ${held.join('; ')}.`
+            : ''
+        const workflowNote =
+          approvedWorkflows.length > 0
+            ? ` Approved its workflows, as this session's mode lets it: ${approvedWorkflows.map((w) => `"${w.name}"`).join(', ')}.`
+            : workflowIds.length > 0 && held.length === 0
+              ? ' Its workflows wait for the user to approve them in Marketplace before they can run.'
+              : ''
         const needsSetup = missingSettings(installed).map((s) => s.key)
         const settledPreview: ExtensionInstallPreview = {
           ...preview,
@@ -1442,6 +1484,8 @@ export class ExtensionTools {
           (asked
             ? `Installed plugin "${installed.contents.title}" (id ${installed.id}).`
             : `Installed plugin "${installed.contents.title}" (id ${installed.id}); the user can undo this from the thread.`) +
+          workflowNote +
+          heldNote +
           setupNote
         return {
           text,
@@ -1504,10 +1548,15 @@ export class ExtensionTools {
           )
         }
         skillSource = { kind: 'catalog', id }
-        alwaysAsk = false
         const entryTrust: ExtensionTrust =
           entry.trust ?? (entry.official ? 'official' : 'community')
         const entryTools = entry.allowedTools ?? []
+        alwaysAsk = asksBeforeGetting({
+          kind: 'skill',
+          source: 'catalog',
+          trust: skillTrust(entry),
+          allowedTools: entryTools.length,
+        })
         preview = {
           kind: 'skill',
           installedId: null,
@@ -1518,7 +1567,7 @@ export class ExtensionTools {
           trust: entryTrust,
           sourceKind: 'catalog',
           sourceLabel: cat.repository,
-          risk: 'low',
+          risk: alwaysAsk ? 'caution' : 'low',
           agents,
           ...(entryTools.length > 0 ? { allowedTools: entryTools } : {}),
         }
@@ -1552,7 +1601,12 @@ export class ExtensionTools {
           )
         }
         skillSource = { kind: 'kettu', id: listingId }
-        alwaysAsk = false
+        alwaysAsk = asksBeforeGetting({
+          kind: 'skill',
+          source: 'kettu',
+          trust: skillTrust(found.listing),
+          allowedTools: 0,
+        })
         preview = {
           kind: 'skill',
           installedId: null,
@@ -1568,7 +1622,7 @@ export class ExtensionTools {
                 : 'community',
           sourceKind: 'kettu',
           sourceLabel: `@${found.listing.handle}/${found.listing.slug}`,
-          risk: 'low',
+          risk: alwaysAsk ? 'caution' : 'low',
           agents,
         }
       }
@@ -1628,9 +1682,7 @@ export class ExtensionTools {
       }
     }
 
-    const canDirect =
-      this.deps.fullAccess?.(sessionId) === true ||
-      (!alwaysAsk && this.deps.directAccess(sessionId))
+    const canDirect = this.passes(sessionId) || (!alwaysAsk && this.deps.directAccess(sessionId))
     return {
       ask: { action: 'install', install: preview, items: [] },
       what: `install skill "${preview.title}"`,
@@ -1733,8 +1785,7 @@ export class ExtensionTools {
       risk: 'low',
       activate,
     }
-    const canDirect =
-      this.deps.fullAccess?.(sessionId) === true || this.deps.directAccess(sessionId)
+    const canDirect = this.passes(sessionId) || this.deps.directAccess(sessionId)
 
     return {
       ask: { action: 'install', install: preview, items: [] },
@@ -2013,8 +2064,7 @@ export class ExtensionTools {
       }
     }
 
-    const canDirect =
-      this.deps.fullAccess?.(sessionId) === true || this.deps.directAccess(sessionId)
+    const canDirect = this.passes(sessionId) || this.deps.directAccess(sessionId)
     return {
       ask: { action: 'switch', install: null, items },
       what:

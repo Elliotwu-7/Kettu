@@ -1,6 +1,7 @@
 // A task as the agent host keeps it in the thread database, and the database calls on it. Only the
 // host writes these records; the check on reading guards what the engine relies on.
 
+import { isContinuePausedInfo } from '@shared/agent-host'
 import { isAgentId } from '@shared/agents'
 import { isTaskPermissionPolicy, type TaskPermissionPolicy } from '@shared/permission-modes'
 import {
@@ -16,6 +17,7 @@ import {
   isPickedBy,
   isStepMode,
   isStepOutput,
+  isStepPermissionCap,
   isStepPick,
   isStepUserInput,
   isTaskCircuitBreaker,
@@ -57,6 +59,15 @@ export interface LaneRecord {
   base: string | null
   state: 'open' | 'merged' | 'abandoned' | 'removed'
   createdAt: number
+}
+
+/** The files of one repository before a step with `allowed_paths` began. */
+export interface PathBase {
+  cwd: string
+  /** Where `cwd` is in the step's folder, empty for the folder itself. */
+  prefix: string
+  /** The Git tree that holds them. */
+  tree: string
 }
 
 /** A pick held for a step that has not started: made by an agent ahead of it. */
@@ -101,6 +112,8 @@ export interface RoundRecord {
   pausedByCircuitBreaker?: boolean
   /** Lanes still to merge into its folder at a join, the files in conflict, or why it failed. */
   merge: { lanes: string[]; conflicts: string[]; error: string | null } | null
+  /** What the files it changed are found against; only on a step with `allowed_paths`, in Git. */
+  pathBase?: PathBase[]
   /** It was reminded once to report or pick after a turn ended without it. */
   reminded: boolean
   /** A turn started in its session since it began or was reminded. */
@@ -302,7 +315,12 @@ function isBlocked(value: unknown): value is BlockedReason {
   if (!isRecord(value)) return false
   switch (value.kind) {
     case 'limit':
-      return isAgentId(value.agentId) && isNullableTime(value.resetsAt)
+      return (
+        isAgentId(value.agentId) &&
+        isNullableTime(value.resetsAt) &&
+        (value.continuePaused === undefined || isContinuePausedInfo(value.continuePaused)) &&
+        (value.limitResetsAt === undefined || isNullableTime(value.limitResetsAt))
+      )
     case 'unusable':
       return isAgentId(value.agentId) && isString(value.why)
     case 'tools':
@@ -412,6 +430,12 @@ function isRound(value: unknown): value is RoundRecord {
         isStringList(merge.lanes) &&
         isStringList(merge.conflicts) &&
         isNullableString(merge.error))) &&
+    (value.pathBase === undefined ||
+      (Array.isArray(value.pathBase) &&
+        value.pathBase.every(
+          (base) =>
+            isRecord(base) && isString(base.cwd) && isString(base.prefix) && isString(base.tree),
+        ))) &&
     typeof value.reminded === 'boolean' &&
     typeof value.turned === 'boolean' &&
     (picks === null ||
@@ -495,6 +519,8 @@ function isLockedWorkflow(value: unknown): value is Workflow {
         (step.role === undefined || isString(step.role)) &&
         (step.host === undefined || isString(step.host)) &&
         (step.project === undefined || isString(step.project)) &&
+        (step.permission === undefined || isStepPermissionCap(step.permission)) &&
+        (step.allowedPaths === undefined || isStringList(step.allowedPaths)) &&
         Array.isArray(step.outcomes) &&
         step.outcomes.every(
           (outcome) =>

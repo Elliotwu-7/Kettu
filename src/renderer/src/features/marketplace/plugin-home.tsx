@@ -14,8 +14,10 @@ import {
   CloudUploadIcon,
   CommandLineIcon,
   Copy01Icon,
+  DashboardSpeed02Icon,
   Download01Icon,
   FlashIcon,
+  InformationCircleIcon,
   Link01Icon,
   Message01Icon,
   Search01Icon,
@@ -35,6 +37,7 @@ import {
   pluginViewRevision,
   type InstalledKettuPlugin,
   type PluginLogEntry,
+  type PluginSkippedUpdate,
   type PluginState,
   type PluginTemplateSummary,
 } from '@shared/plugins'
@@ -57,6 +60,7 @@ import { currentLocale, i18n } from '@renderer/lib/i18n'
 import { isWeb } from '@renderer/lib/platform'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useHostScope } from '@renderer/stores/host-scope'
+import { setUsageView } from '@renderer/stores/usage'
 import {
   openBotEditor,
   openBotManage,
@@ -64,6 +68,7 @@ import {
   openPluginPane,
   openSession,
   openSettingsRow,
+  openUsage,
   setMarketplaceTab,
   useViewStore,
   type MarketplaceTab,
@@ -72,8 +77,14 @@ import { useHostName, useNamesHosts } from '@renderer/stores/window-host'
 import { cleanItemCopy } from '@shared/marketplace-item'
 import { PluginToolAgentsDialog } from './dialogs'
 import { useAgentName, useBusy } from './hooks'
+import { glideListRows } from './list-glide'
 import { homeShort, itemKey, keptItemKey } from './model'
-import { applyAvailablePluginUpdate, pluginBusy, setPluginOn } from './plugin-actions'
+import {
+  applyAvailablePluginUpdate,
+  pluginBusy,
+  restoreSkippedUpdate,
+  setPluginOn,
+} from './plugin-actions'
 import { useInstalledPlugins, usePluginPublisher } from './plugin-hooks'
 import { Line, PermissionLine, PluginUpdateDialog } from './plugin-install'
 import { takePluginLanding, usePluginLanding, type PluginLanding } from './plugin-landing'
@@ -112,6 +123,7 @@ const WHERE_ICON = {
   tools: AiBrain01Icon,
   bots: Message01Icon,
   sync: CloudUploadIcon,
+  quota: DashboardSpeed02Icon,
 } as const satisfies Record<string, IconSvgElement>
 
 /** One place the plugin shows up: where, what it adds there, and a way to it. */
@@ -159,7 +171,14 @@ function WhereSection({ plugin }: { plugin: InstalledKettuPlugin }) {
   const [choosing, setChoosing] = useState(false)
   const locale = currentLocale()
   const { contents } = plugin
-  if (!contents.script && !contents.memoryBackend && !contents.syncBackend) return null
+  if (
+    !contents.script &&
+    !contents.memoryBackend &&
+    !contents.syncBackend &&
+    !contents.quotaSource
+  ) {
+    return null
+  }
   const rows: ReactNode[] = []
   for (const pane of contents.views.filter((view) => view.pane)) {
     rows.push(
@@ -276,6 +295,32 @@ function WhereSection({ plugin }: { plugin: InstalledKettuPlugin }) {
               {t('plugin.where.openSync')}
             </button>
           )
+        }
+      />,
+    )
+  }
+  if (contents.quotaSource) {
+    const qs = contents.quotaSource
+    const qsTitle = languageText(qs.title, locale) || qs.id
+    const qsDesc = qs.description ? languageText(qs.description, locale) : null
+    rows.push(
+      <WhereRow
+        key="quotaSource"
+        icon={WHERE_ICON.quota}
+        place={t('plugin.where.quota')}
+        title={t('plugin.where.quotaSource')}
+        note={qsDesc ? `${qsTitle} · ${qsDesc}` : qsTitle}
+        end={
+          <button
+            type="button"
+            className="k-plug-go"
+            onClick={() => {
+              setUsageView('quota')
+              openUsage()
+            }}
+          >
+            {t('plugin.where.openQuota')}
+          </button>
         }
       />,
     )
@@ -894,7 +939,7 @@ function PluginCommandsAndRolesSection({
         {t('v2.installedTabs.commands')}
         <span className="k-plug-sec__count">{totalCount}</span>
       </h3>
-      <div className="mx-list">
+      <div ref={glideListRows} className="mx-list">
         {scannedCount > 0 ? (
           <>
             {commands.map((cmd) => (
@@ -1171,6 +1216,9 @@ export function PluginHome({
           </Button>
         </div>
       )}
+      {!plugin.held && !plugin.availableUpdate && plugin.skippedUpdate && (
+        <SkippedUpdateBanner plugin={plugin} skipped={plugin.skippedUpdate} />
+      )}
       {plugin.updateError && !plugin.held && (
         <p className="k-mkt-stale" role="status">
           <span>{t('plugin.row.updateError', { error: plugin.updateError })}</span>
@@ -1189,6 +1237,8 @@ export function PluginHome({
         </p>
       )}
 
+      <PluginInstalledSide plugin={plugin} />
+
       <div className="k-mkt-body">
         <PluginBody
           plugin={plugin}
@@ -1198,8 +1248,54 @@ export function PluginHome({
           flash={flash}
           onRemoved={back}
         />
-        <PluginInstalledSide plugin={plugin} publisher={publisher(plugin)} />
       </div>
     </ListingFrame>
+  )
+}
+
+/** A version the user skipped: named here, with the way to be reminded of it again. */
+function SkippedUpdateBanner({
+  plugin,
+  skipped,
+}: {
+  plugin: InstalledKettuPlugin
+  skipped: PluginSkippedUpdate
+}) {
+  const { t } = useTranslation('marketplace')
+  const scope = useHostScope()
+  const busy = useBusy(pluginBusy(plugin.id))
+  const permissions = permissionRows(skipped.held?.permissions ?? []).map((row) =>
+    row.domain
+      ? t('installSheet.plugin.connectDomainTitle', { domain: row.domain })
+      : t(row.nameKey as 'plugin.permission.tools.name'),
+  )
+  return (
+    <div className="k-plug-banner" role="status">
+      <Icon icon={InformationCircleIcon} size={16} />
+      <span>
+        <b>
+          {skipped.version
+            ? t('get.update.skippedTitle', { version: skipped.version })
+            : t('get.update.skippedTitleNoVersion')}
+        </b>
+        <small>
+          {permissions.length > 0
+            ? t('get.update.skippedBodyPermissions', {
+                permissions: new Intl.ListFormat(currentLocale(), { type: 'conjunction' }).format(
+                  permissions,
+                ),
+              })
+            : t('get.update.skippedBody')}
+        </small>
+      </span>
+      <Button
+        size="md"
+        variant="secondary"
+        loading={busy}
+        onClick={() => void restoreSkippedUpdate(scope, plugin)}
+      >
+        {t('get.update.restore')}
+      </Button>
+    </div>
   )
 }

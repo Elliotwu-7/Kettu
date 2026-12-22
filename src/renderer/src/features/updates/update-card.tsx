@@ -488,7 +488,7 @@ function AppCard({
           text.title
         )
       }
-      note={text.note}
+      note={<span title={text.note}>{text.note}</span>}
       action={<AppAction notice={notice} />}
       below={updated > 0 && <UpdatedLine text={t('batch.updated', { count: updated })} />}
       hit={hitButton(text.actionLabel, hit)}
@@ -864,7 +864,11 @@ function WaitingCard({
         }
         icon={<SubjectMark agentId={offer.agentId} state="waiting" />}
         title={label}
-        note={t('harness.waitingNote', { count: item.running })}
+        note={
+          item.running === 1
+            ? t('harness.waitingNoteSingle')
+            : t('harness.waitingNote', { count: item.running })
+        }
         action={
           <CardButton quiet onClick={() => setAsking(true)}>
             {t('harness.now')}

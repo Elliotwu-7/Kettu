@@ -28,6 +28,8 @@ import {
   type NativePluginWhereDescriptor,
 } from '@shared/native-plugins'
 import { acceleratorKeys, defaultStopShortcut } from '@shared/computer-use'
+import { canRunOn } from '@shared/marketplace-computers'
+import { platformName } from '@shared/platform'
 import { describePermission } from '@shared/plugins'
 import type {
   RemoteDesktopHostStatus,
@@ -54,11 +56,14 @@ import type { MarketplaceTab } from '@renderer/stores/view'
 import { ConfirmDialog } from './dialogs'
 import { backLabelForTab } from './item-page-model'
 import { PublisherField } from './market-card'
+import { useChosenComputerFacts } from './multi-host'
 import { NativePluginSessionGuardDialog } from './update-dialogs'
 import { useNativePlugin, useNativePluginsStore } from './native-plugin-hooks'
 import { ListingFrame, ListingSkeleton, Missing } from './parts'
 import { PluginSide } from './plugin-ui'
 import { KindTag } from './rows'
+import { nativeReady } from './native-install'
+import { NativeInstallDialog } from './native-install-dialog'
 import { NativePluginIcon } from './native-plugin-icon'
 import './native-plugin-home.css'
 
@@ -496,6 +501,7 @@ export function NativePluginHome({
 }: NativePluginHomeProps) {
   const { t } = useTranslation('marketplace')
   const locale = currentLocale()
+  const chosen = useChosenComputerFacts()
   const { plugin, loading, error } = useNativePlugin(id)
   const [busy, setBusy] = useState<
     | 'install'
@@ -510,6 +516,7 @@ export function NativePluginHome({
   >(null)
   const [confirmUninstall, setConfirmUninstall] = useState(false)
   const [sessionGuardOpen, setSessionGuardOpen] = useState(false)
+  const [askingInstall, setAskingInstall] = useState(false)
   const resolvedBackLabel = backLabel ?? backLabelForTab(tab, t)
 
   if (!plugin) {
@@ -536,8 +543,9 @@ export function NativePluginHome({
   const isRemoteDesktop = plugin.id === REMOTE_DESKTOP_PLUGIN_ID
   // Started by the agent host when a session needs it, so it has nothing to switch or restart.
   const onDemand = plugin.id === PROTOCOL_BRIDGE_PLUGIN_ID
-  const installed = installState === 'installed'
-  const installing = installState === 'downloading' || installState === 'verifying'
+  const installed = chosen.thisComputer && installState === 'installed'
+  const installing =
+    chosen.thisComputer && (installState === 'downloading' || installState === 'verifying')
   const sizeLabel = formatNativePluginBytes(plugin.diskBytes ?? manifest.sizeBytes)
 
   const runStatusText = !installed
@@ -560,7 +568,7 @@ export function NativePluginHome({
     setBusy('install')
     try {
       await window.kettu.nativePlugins.install(plugin.id)
-      toast(t('nativePlugins.toast.installed', { name: title }), undefined, { tone: 'success' })
+      nativeReady(plugin, chosen.name)
     } catch (err) {
       toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
         tone: 'warning',
@@ -822,7 +830,17 @@ export function NativePluginHome({
         </span>
 
         <span className="k-mkt-head__act">
-          {installed ? (
+          {!chosen.thisComputer ? (
+            <span className="mk4-cant">
+              {canRunOn(chosen, {
+                desktopOnly: !manifest.headless,
+                platforms: manifest.platforms,
+                remoteInstallable: false,
+              })
+                ? t('computers.otherNotHere.installItself', { name: chosen.name })
+                : t('computers.notOnPlatform', { system: platformName(chosen.platform) })}
+            </span>
+          ) : installed ? (
             <>
               {!onDemand && (
                 <SettingSwitch
@@ -899,7 +917,7 @@ export function NativePluginHome({
                   <Icon icon={Download04Icon} size={14} />
                 )
               }
-              onClick={() => void handleInstall()}
+              onClick={() => setAskingInstall(true)}
             >
               {installing
                 ? installProgress?.stage === 'verifying'
@@ -997,6 +1015,8 @@ export function NativePluginHome({
           </Button>
         </div>
       )}
+
+      <PluginSide rows={sideRows} />
 
       <div className="k-mkt-body">
         <div className="k-mkt-body__main kettu-sd k-plug-home">
@@ -1099,7 +1119,11 @@ export function NativePluginHome({
           <ConfirmDialog
             open={confirmUninstall}
             onOpenChange={setConfirmUninstall}
-            title={t('nativePlugins.remove.title', { name: title })}
+            title={
+              isIsland || isRemoteDesktop
+                ? t('nativePlugins.remove.title', { name: title })
+                : t('nativePlugins.remove.titleSpaced', { name: title })
+            }
             body={
               isIsland
                 ? t('nativePlugins.remove.bodyIsland', { size: sizeLabel })
@@ -1107,12 +1131,22 @@ export function NativePluginHome({
                   ? t('nativePlugins.remove.bodyRemoteDesktop', { size: sizeLabel })
                   : t('nativePlugins.remove.bodyGeneric', { name: title, size: sizeLabel })
             }
+            sub={isRemoteDesktop ? t('nativePlugins.remove.subRemoteDesktop') : undefined}
             confirm={t('nativePlugins.remove.confirm')}
             action={handleUninstall}
           />
+          {askingInstall && (
+            <NativeInstallDialog
+              plugin={plugin}
+              host={chosen.name}
+              onCancel={() => setAskingInstall(false)}
+              onInstall={() => {
+                setAskingInstall(false)
+                void handleInstall()
+              }}
+            />
+          )}
         </div>
-
-        <PluginSide rows={sideRows} />
       </div>
     </ListingFrame>
   )

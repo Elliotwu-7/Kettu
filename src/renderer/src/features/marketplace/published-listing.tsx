@@ -29,6 +29,7 @@ import { bytes, count, monthDay } from '@renderer/lib/format'
 import { isWeb } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { openMarketplace } from '@renderer/stores/view'
+import { glideListRows } from './list-glide'
 import { ListingDialogs, type ListingDialog } from './publish-dialogs'
 import { openPublishFolder } from './publish-flow'
 import {
@@ -37,6 +38,7 @@ import {
   useNewVersionItems,
   usePublishedStore,
   useRelist,
+  useUnlist,
 } from './published-hooks'
 import { FindingsList } from './published-findings'
 import { previewItem } from './published-keys'
@@ -111,6 +113,7 @@ function ListingDetail({
   const { hostId } = useHostScope()
   const [dialog, setDialog] = useState<ListingDialog | null>(null)
   const relist = useRelist()
+  const unlist = useUnlist()
   const versionItems = useNewVersionItems(listing, published, openPublishFolder)
   const { convert, converting } = useConvertListing(openPublishFolder)
   const closed = isClosed(listing)
@@ -128,6 +131,7 @@ function ListingDetail({
     t,
     (next) => setDialog(next.kind === 'delete' ? { ...next, onDeleted: back } : next),
     () => relist(listing),
+    () => unlist(listing),
   )
 
   const visibilityLabel =
@@ -282,7 +286,7 @@ function ListingDetail({
 
           <section>
             <h2>{t('published.listing.versions')}</h2>
-            <div className="mx-list">
+            <div ref={glideListRows} className="mx-list">
               {refused && (
                 <div className="mx-row" data-plain="">
                   <div className="mx-row__text">
@@ -614,7 +618,10 @@ function checkText(
     case 'secrets':
       return {
         title: t('published.checks.secrets.title'),
-        detail: t('published.checks.secrets.detail', { count: version.files }),
+        detail:
+          version.files === 1
+            ? t('published.checks.secrets.detailSingle')
+            : t('published.checks.secrets.detail', { count: version.files }),
       }
     case 'package':
     case 'remote':

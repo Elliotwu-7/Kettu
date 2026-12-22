@@ -3,7 +3,7 @@
 // (no Main model, no New session default). Includes Converted tag & toggle, inline status fixes,
 // empty inline 6-preset catalog, and per-agent Model menu count override.
 
-import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Add01Icon,
   ArrowDown01Icon,
@@ -37,11 +37,16 @@ import {
   applyProviderModelUpsert,
   applyProviderModelsBatchSet,
 } from '@shared/provider-mutation-queue'
-import type {
-  ModelProvider,
-  ProviderModel,
-  ProviderProtocol,
-  ProviderSyncModelsResult,
+import {
+  freeProviderName,
+  offeredProviderModels,
+  providerModelsCleared,
+  type ModelProvider,
+  type ProviderImportInput,
+  type ProviderImportResult,
+  type ProviderModel,
+  type ProviderProtocol,
+  type ProviderSyncModelsResult,
 } from '@shared/providers'
 import type { HarnessId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
@@ -98,6 +103,7 @@ import {
   SyncModelsDialog,
   UpdateKeyDialog,
 } from './providers/provider-detail-dialogs'
+import { attachProviderCatalogGlide } from './providers/providers-glide'
 import { ProviderStatusDot } from './providers/providers-rows'
 import { GroupLabel } from './rows'
 import {
@@ -108,6 +114,7 @@ import {
   SettingsDialogHeader,
   SettingsField,
 } from './settings-dialog'
+import { attachAgentProvidersGlide } from './settings-glide'
 
 const FOLLOW_SESSION = '__follow_session__'
 const CONTEXT_AUTO = '__context_auto__'
@@ -141,10 +148,7 @@ function terminalCommandName(harnessId: HarnessId): string {
 }
 
 function selectableModelsFor(provider: ModelProvider, currentModel?: string | null): string[] {
-  const available = provider.models.filter((m) => !m.missingUpstream)
-  const enabled = available.filter((m) => m.enabled).map((m) => m.id)
-  const base = enabled.length > 0 ? enabled : available.map((m) => m.id)
-  const list = [...base]
+  const list = offeredProviderModels(provider).map((m) => m.id)
   if (currentModel && !list.includes(currentModel)) {
     list.unshift(currentModel)
   }
@@ -205,6 +209,16 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
   const isRowBusy = (rowId: string) => (pendingRows[rowId] ?? 0) > 0
 
   const supported = supportsModelProviders(status.harnessId)
+  const mountedRef = useRef(true)
+  const discoverSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      discoverSeqRef.current += 1
+    }
+  }, [])
 
   useEffect(() => {
     if (!supported) return
@@ -224,30 +238,33 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
   }, [hostId, supported, boundProviderIdsKey])
 
   const refreshDiscovered = useCallback(async () => {
+    const seq = ++discoverSeqRef.current
     if (!supported) {
-      setDiscovered([])
+      if (mountedRef.current) setDiscovered([])
       return
     }
     try {
       const list = await request('providers.discover', { agentId: status.id })
-      setDiscovered(list)
+      if (mountedRef.current && discoverSeqRef.current === seq) setDiscovered(list)
     } catch {
-      setDiscovered([])
+      if (mountedRef.current && discoverSeqRef.current === seq) setDiscovered([])
     }
   }, [request, status.id, supported])
 
   useEffect(() => {
     let active = true
+    const seq = ++discoverSeqRef.current
     if (!supported) return
     void request('providers.discover', { agentId: status.id })
       .then((list) => {
-        if (active) setDiscovered(list)
+        if (active && mountedRef.current && discoverSeqRef.current === seq) setDiscovered(list)
       })
       .catch(() => {
-        if (active) setDiscovered([])
+        if (active && mountedRef.current && discoverSeqRef.current === seq) setDiscovered([])
       })
     return () => {
       active = false
+      discoverSeqRef.current += 1
     }
   }, [hostId, request, status.id, supported, config.bindings.length])
 
@@ -322,7 +339,10 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
     void providerActions
       .test({ providerId: provider.id })
       .then(() => reloadHostProvidersList(hostId))
-      .finally(() => setRetryingId((cur) => (cur === provider.id ? null : cur)))
+      .catch(() => {})
+      .finally(() => {
+        if (mountedRef.current) setRetryingId((cur) => (cur === provider.id ? null : cur))
+      })
   }
 
   const openSyncFor = (provider: ModelProvider) => {
@@ -544,11 +564,11 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
         )}
 
         {providers.length === 0 ? (
-          <div className="kmp-card">
+          <div ref={attachAgentProvidersGlide} className="kmp-card kmp-glide">
             {officialRow}
             <div className="kmp-agent-empty kmp-agent-empty--under">
               <p>{t('agents.modelProviders.emptyCatalogLead')}</p>
-              <div className="kmp-cat-grid">
+              <div ref={attachProviderCatalogGlide} className="kmp-cat-grid kmp-glide">
                 {quick6Presets.map((preset) => (
                   <button
                     key={preset.id}
@@ -589,7 +609,7 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
           </div>
         ) : (
           <>
-            <div className="kmp-card">
+            <div ref={attachAgentProvidersGlide} className="kmp-card kmp-glide">
               {officialRow}
               {providers.map((provider) => {
                 const binding = bindingById.get(provider.id) ?? null
@@ -612,7 +632,9 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
                 const modelsSummary =
                   totalCount === 0
                     ? t('agents.modelProviders.noModelsHint')
-                    : `${t('agents.modelProviders.modelCount', { count: enabledCount })} · ${previewModels.join(', ')}${enabledCount > previewModels.length ? '…' : ''}`
+                    : providerModelsCleared(provider)
+                      ? t('agents.modelProviders.noneTicked')
+                      : `${t('agents.modelProviders.modelCount', { count: enabledCount })} · ${previewModels.join(', ')}${enabledCount > previewModels.length ? '…' : ''}`
                 const balance = provider.isLocal
                   ? null
                   : formatProviderBalance(provider.balance, t('providers.detail.balance.unlimited'))
@@ -1034,7 +1056,7 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
               createdProvider: opts?.createdProvider ?? null,
             },
           )
-          toast(t('providers.toast.providerAdded'))
+          if (mountedRef.current) toast(t('providers.toast.providerAdded'))
           void providerActions
             .test({
               providerId: added.id,
@@ -1059,6 +1081,7 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
             void providerActions
               .test({ providerId: id })
               .then(() => reloadHostProvidersList(hostId))
+              .catch(() => {})
           }}
           onClearKey={async () => {
             await providerActions.clearKey(keyTarget.id)
@@ -1081,6 +1104,7 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
             void providerActions
               .test({ providerId: id })
               .then(() => reloadHostProvidersList(hostId))
+              .catch(() => {})
           }}
         />
       )}
@@ -1132,9 +1156,10 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
           onConfirm={async () => {
             const removedId = removeTarget.id
             await providerActions.removeProvider(removedId)
-            if (expandedId === removedId) setExpandedId(null)
+            if (mountedRef.current && expandedId === removedId) setExpandedId(null)
             await reloadHostProvidersList(hostId)
             await reloadAgentProviderConfig(hostId, status.id)
+            if (!mountedRef.current) return
             void refreshDiscovered()
             toast(t('providers.toast.providerRemoved'))
           }}
@@ -1144,16 +1169,18 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
       {importing && (
         <ImportConfigProviderDialog
           open
+          targetHostId={hostId}
           onOpenChange={(open) => {
             if (!open) setImporting(null)
           }}
           agentName={status.name}
           entry={importing}
           onImported={() => {
-            setImporting(null)
-            toast(t('providers.toast.providerAdded'))
             void reloadHostProvidersList(hostId)
             void reloadAgentProviderConfig(hostId, status.id)
+            if (!mountedRef.current) return
+            setImporting(null)
+            toast(t('providers.toast.providerAdded'))
             void refreshDiscovered()
           }}
         />
@@ -1176,37 +1203,70 @@ export function ImportConfigProviderDialog({
   agentName,
   entry,
   onImported,
+  targetHostId,
+  onImport,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   agentName: string
   entry: DiscoveredConfigProvider
   onImported: (provider: ModelProvider) => void
+  /** Host the discovered entry belongs to; prevents submitting to a different host after switch/fallback. */
+  targetHostId?: string | null
+  /** Optional host-guarded import executor; defaults to `providers.import` on the current host scope. */
+  onImport?: (input: ProviderImportInput) => Promise<ProviderImportResult>
 }) {
   const { t } = useTranslation(['settings', 'common'])
-  const { request } = useHostScope()
+  const { hostId, request } = useHostScope()
+  const [openedHostId] = useState<string | null>(() =>
+    targetHostId !== undefined ? targetHostId : hostId,
+  )
+  const expectedHostId = targetHostId !== undefined ? targetHostId : openedHostId
+  const targetMatches = hostId === expectedHostId
+  const liveHostIdRef = useRef<string | null>(hostId)
+  const mountedRef = useRef(true)
   const nameId = useId()
+  const { providers } = useHostProviders(hostId)
   const defaultName =
-    entry.matchedProviderName ?? entry.matchedPresetName ?? entry.configKey ?? entry.hostLabel
+    entry.matchedProviderName ??
+    freeProviderName(entry.matchedPresetName ?? entry.configKey ?? entry.hostLabel, providers)
   const [name, setName] = useState(defaultName)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  useLayoutEffect(() => {
+    liveHostIdRef.current = hostId
+  }, [hostId])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   const handleImport = async (): Promise<void> => {
+    if (!targetMatches || liveHostIdRef.current !== expectedHostId) {
+      onOpenChange(false)
+      return
+    }
     setError(null)
     setSaving(true)
     try {
-      const result = await request('providers.import', {
+      const payload: ProviderImportInput = {
         agentId: entry.agentId,
         discoveredId: entry.id,
         name: name.trim() || defaultName,
         bindAgent: true,
-      })
+      }
+      const result = onImport ? await onImport(payload) : await request('providers.import', payload)
       onImported(result.provider)
     } catch (e: unknown) {
-      setError(errorMessage(e))
+      if (mountedRef.current && liveHostIdRef.current === expectedHostId) {
+        setError(errorMessage(e))
+      }
     } finally {
-      setSaving(false)
+      if (mountedRef.current) setSaving(false)
     }
   }
 
@@ -1247,7 +1307,7 @@ export function ImportConfigProviderDialog({
     : null
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open && targetMatches} onOpenChange={onOpenChange}>
       <SettingsDialogContent className="sm:max-w-135">
         <SettingsDialogHeader title={t('providers.discovered.dialog.title')}>
           {description}

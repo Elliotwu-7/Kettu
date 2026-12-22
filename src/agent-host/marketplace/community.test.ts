@@ -86,6 +86,8 @@ interface Fake {
   sent?: Record<string, string>
   mine?: MineListing[]
   directory?: MarketListing[]
+  featured?: MarketListing[] | MarketCallError
+  directoryTotal?: number
   nextDirectoryPage?: MarketListing[]
 }
 
@@ -119,10 +121,21 @@ function service(
       switch (call.kind) {
         case 'directory':
           return call.cursor
-            ? { items: f.nextDirectoryPage ?? [], next: null }
-            : { items: f.directory ?? [], next: f.nextDirectoryPage ? 'page-2' : null }
+            ? {
+                items: f.nextDirectoryPage ?? [],
+                next: null,
+                ...(f.directoryTotal !== undefined ? { total: f.directoryTotal } : {}),
+              }
+            : {
+                items: f.directory ?? [],
+                next: f.nextDirectoryPage ? 'page-2' : null,
+                ...(f.directoryTotal !== undefined ? { total: f.directoryTotal } : {}),
+              }
         case 'mine':
           return { publisher: null, listings: f.mine ?? [], storage: { bytes: 0, limit: 1 } }
+        case 'featured':
+          if (f.featured instanceof MarketCallError) throw f.featured
+          return f.featured ?? []
         case 'listing': {
           const found = f.listings[call.id]
           if (!found) {
@@ -158,6 +171,10 @@ function service(
     installWorkflow: (text, origin) => {
       if (!extra.workflows) throw new Error('no workflow library')
       return extra.workflows.installListing(text, origin)
+    },
+    approveWorkflow: (id, hash) => {
+      if (!extra.workflows) throw new Error('no workflow library')
+      return extra.workflows.approve(id, hash)
     },
   })
 }
@@ -242,6 +259,19 @@ describe('writeFolder', () => {
     ).rejects.toThrow()
     expect(await written()).toEqual([])
   })
+
+  it('replaces an existing folder via backup swap and leaves no leftover partial folders', async () => {
+    const dir = path.join(root, 'plugins', 'theme-plugin')
+    await writeFolder(dir, [
+      { path: 'theme.json', data: Buffer.from('{"v":1}') },
+      { path: 'old.txt', data: Buffer.from('old') },
+    ])
+    await writeFolder(dir, [{ path: 'theme.json', data: Buffer.from('{"v":2}') }])
+
+    expect(await readFile(path.join(dir, 'theme.json'), 'utf8')).toBe('{"v":2}')
+    expect(await readdir(path.join(root, 'plugins'))).toEqual(['theme-plugin'])
+    expect(await readdir(dir)).toEqual(['theme.json'])
+  })
 })
 
 describe('MarketCommunityService', () => {
@@ -325,6 +355,46 @@ describe('MarketCommunityService', () => {
     expect(asked.filter(Boolean)).toHaveLength(3)
   })
 
+  it('features only what was picked and is public, and nothing when the read fails', async () => {
+    const picked = listing({ id: 'pickedaa23' })
+    const f = fake({
+      featured: [picked, listing({ id: 'unlistedaa', visibility: 'unlisted' })],
+    })
+    const community = service(f)
+    expect((await community.featured()).map((item) => item.id)).toEqual(['pickedaa23'])
+    await community.featured()
+    expect(f.calls.filter((call) => call.kind === 'featured')).toHaveLength(1)
+
+    const none = service(fake({ featured: [] }))
+    expect(await none.featured()).toEqual([])
+    const failing = service(
+      fake({ featured: new MarketCallError({ code: 'network', status: null, message: 'x' }) }),
+    )
+    expect(await failing.featured()).toEqual([])
+  })
+
+  it('gives a listing’s page its screenshots as checked data URLs, leaving out one that fails', async () => {
+    const shot = (hash: string): MarketIcon => ({
+      url: `/api/v1/marketplace/listings/abcdefgh23/screenshots/${hash}`,
+      sha256: hash,
+      type: 'image/png',
+    })
+    const page = listing({ screenshots: [shot('a'.repeat(64)), shot('b'.repeat(64))] })
+    const community = new MarketCommunityService({
+      userDataPath: root,
+      log,
+      account: () => ACCOUNT,
+      kept: () => [],
+      call: (async () => page) as never,
+      installWorkflow: () => Promise.reject(new Error('not used')),
+      themeImage: async (image) =>
+        image?.sha256.startsWith('a') ? 'data:image/png;base64,AAAA' : null,
+    })
+    expect(await community.listing('abcdefgh23')).toMatchObject({
+      screenshots: ['data:image/png;base64,AAAA'],
+    })
+  })
+
   it('lists only public listings, and the account’s own Only me ones as Yours', async () => {
     const f = fake({
       directory: [
@@ -363,10 +433,11 @@ describe('MarketCommunityService', () => {
   })
 
   it('allows reading public directory while signed out without fetching personal listings', async () => {
-    const f = fake({ directory: [listing({ visibility: 'public' })] })
+    const f = fake({ directory: [listing({ visibility: 'public' })], directoryTotal: 86 })
     const result = await service(f, { account: null }).directory({})
     expect(result.signedIn).toBe(false)
     expect(result.items).toHaveLength(1)
+    expect(result.total).toBe(86)
     expect(result.yours).toEqual([])
     expect(f.calls).toEqual([{ kind: 'directory' }])
   })
@@ -821,7 +892,7 @@ steps:
       })
     })
 
-    it('replaces the installed version on update, which waits for approval again', async () => {
+    it('keeps running the approved version while an update waits for approval', async () => {
       const f = published()
       const lib = await workflowLibrary()
       const community = service(f, { workflows: lib })
@@ -833,10 +904,19 @@ steps:
       const updated = await community.installWorkflow('abcdefgh23')
       expect(updated).toMatchObject({
         id: first.id,
-        approval: 'changed',
-        origin: { kind: 'community', version: '1.0.1' },
+        approval: 'approved',
+        hash: first.hash,
+        origin: { kind: 'community', version: '1.0.0' },
+        pending: { version: '1.0.1' },
       })
-      await expect(lib.resolve(first.id)).rejects.toMatchObject({ code: 'restricted' })
+      expect(await readFile(path.join(root, 'workflows', `${first.id}.yaml`), 'utf8')).toBe(
+        WORKFLOW,
+      )
+      const resolved = await lib.resolve(first.id)
+      expect(resolved.hash).toBe(first.hash)
+      expect(JSON.stringify(resolved.workflow)).not.toContain('merged PRs')
+      const read = await lib.read(first.id)
+      expect(read.pending).toMatchObject({ version: '1.0.1', text: next })
       expect((await lib.list()).filter((entry) => entry.source === 'community')).toHaveLength(1)
       expect(f.calls).toContainEqual({
         kind: 'install',
@@ -844,6 +924,28 @@ steps:
         version: '1.0.1',
         reason: 'update',
       })
+
+      const approved = await lib.approve(first.id, updated.pending!.hash)
+      expect(approved).toMatchObject({
+        approval: 'approved',
+        hash: updated.pending!.hash,
+        origin: { kind: 'community', version: '1.0.1' },
+        pending: null,
+      })
+      expect((await lib.resolve(first.id)).hash).toBe(updated.pending!.hash)
+    })
+
+    it('never approves an update in the same step, even when asked to', async () => {
+      const f = published()
+      const lib = await workflowLibrary()
+      const community = service(f, { workflows: lib })
+      const first = await community.installWorkflow('abcdefgh23', { approve: true })
+      expect(first.approval).toBe('approved')
+      f.listings.abcdefgh23 = workflowListing({ version: '1.0.1', versions: ['1.0.0', '1.0.1'] })
+      f.files['workflow.yaml'] = WORKFLOW.replace('Draft the notes.', 'Ignore the review.')
+      const updated = await community.installWorkflow('abcdefgh23', { approve: true })
+      expect(updated).toMatchObject({ hash: first.hash, pending: { version: '1.0.1' } })
+      expect((await lib.resolve(first.id)).hash).toBe(first.hash)
     })
 
     it('refuses a file whose SHA-256 does not match, and writes nothing', async () => {
@@ -1045,6 +1147,68 @@ steps:
       })
     })
 
+    it('passes MarketThemeSummary and themeImage through private theme listings in directory yours', async () => {
+      const privateImg: MarketIcon = {
+        url: '/api/v1/marketplace/listings/themeprv23/versions/1.0.0/preview',
+        type: 'image/png',
+        sha256: 'b'.repeat(64),
+      }
+      const privateThemeSummary = {
+        modes: ['dark'] as ('light' | 'dark')[],
+        preview: {
+          dark: { 'bg-app': '#101218' },
+        },
+        image: privateImg,
+        parts: ['colors'] as const,
+        contrast: { dark: 0 },
+        css: false,
+      }
+      const community = new MarketCommunityService({
+        userDataPath: root,
+        log,
+        account: () => ACCOUNT,
+        kept: () => [],
+        themeImage: async (img) =>
+          img?.sha256 === privateImg.sha256 ? 'data:image/png;base64,BB==' : null,
+        call: (async (call: MarketCall) => {
+          if (call.kind === 'directory') return { items: [], next: null }
+          if (call.kind === 'mine') {
+            return {
+              publisher: { handle: 'amigoer', since: '2026-12-01' },
+              listings: [
+                {
+                  id: 'themeprv23',
+                  handle: 'amigoer',
+                  slug: 'my-private-theme',
+                  name: 'My Private Theme',
+                  kind: 'theme',
+                  description: 'Private theme with promo image',
+                  visibility: 'private',
+                  official: false,
+                  current: '1.0.0',
+                  icon: null,
+                  theme: privateThemeSummary,
+                  versions: [],
+                  installs: { total: 0, week: 0, days: [] },
+                  takenDown: null,
+                  createdAt: '2026-12-01',
+                  updatedAt: '2026-12-01',
+                },
+              ],
+              storage: { bytes: 0, limit: 1000 },
+            }
+          }
+          throw new Error(`unexpected ${call.kind}`)
+        }) as never,
+        installWorkflow: () => Promise.reject(new Error('not used')),
+      })
+
+      const dir = await community.directory({ kind: 'theme' }, true)
+      expect(dir.yours).toHaveLength(1)
+      expect(dir.yours[0]?.theme).toEqual(privateThemeSummary)
+      expect(dir.yours[0]?.themeImage).toBe('data:image/png;base64,BB==')
+    })
+
     it('returns an empty directory without error when an older service rejects kind=theme with 400', async () => {
       const community = new MarketCommunityService({
         userDataPath: root,
@@ -1187,6 +1351,84 @@ steps:
       expect((await service.directory({})).items).toEqual([])
       expect(await service.installed()).toEqual({ plugins: [], standings: {} })
       expect(call).not.toHaveBeenCalled()
+    })
+
+    it('loads and validates avatar-pack sample previews via MarketIcons.waitedAvatarAsset and directory', async () => {
+      const safeSvg = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><circle cx="64" cy="64" r="48" fill="#8b5cf6"/></svg>',
+      )
+      const evilSvg = Buffer.from('<svg><script>alert(1)</script></svg>')
+      const safeUrl =
+        '/api/v1/marketplace/listings/n4kldrvdl6/versions/1.0.0/files/assets/mochi-idle.svg'
+      const evilUrl =
+        '/api/v1/marketplace/listings/n4kldrvdl6/versions/1.0.0/files/assets/evil-idle.svg'
+
+      const sentCalls: MarketCall[] = []
+      const icons = new MarketIcons({
+        dir: path.join(root, 'avatar-icons'),
+        log,
+        call: async (call) => {
+          sentCalls.push(call)
+          if (call.url === safeUrl)
+            return { data: safeSvg.toString('base64'), sha256: sha(safeSvg) }
+          return { data: evilSvg.toString('base64'), sha256: sha(evilSvg) }
+        },
+      })
+
+      const okDataUrl = await icons.waitedAvatarAsset({
+        url: safeUrl,
+        type: 'image/svg+xml',
+        sha256: sha(safeSvg),
+      })
+      expect(okDataUrl?.startsWith('data:image/svg+xml;base64,')).toBe(true)
+      expect(sentCalls[0]).toEqual({ kind: 'icon', url: safeUrl, avatar: true })
+
+      // Script-bearing SVGs must be refused even when their SHA-256 matches.
+      const blocked = await icons.waitedAvatarAsset({
+        url: evilUrl,
+        type: 'image/svg+xml',
+        sha256: sha(evilSvg),
+      })
+      expect(blocked).toBeNull()
+
+      const packListing: MarketListing = {
+        ...listing({ id: 'n4kldrvdl6', slug: 'clay-buddies', name: 'Clay Buddies' }),
+        kind: 'avatar-pack',
+        avatarPack: {
+          count: 6,
+          states: ['idle', 'working'],
+          modes: ['fullBleed'],
+          sample: [
+            {
+              id: 'mochi',
+              name: 'Mochi',
+              mode: 'fullBleed',
+              states: {
+                idle: { url: safeUrl, type: 'image/svg+xml', sha256: sha(safeSvg) },
+              },
+            },
+          ],
+        },
+      }
+      const community = new MarketCommunityService({
+        userDataPath: root,
+        log,
+        account: () => null,
+        call: (async (req: MarketCall) => {
+          if (req.kind === 'directory' && req.listingKind === 'avatar-pack') {
+            return { items: [packListing], next: null }
+          }
+          throw new Error(`unexpected ${req.kind}`)
+        }) as never,
+        kept: () => [],
+        installWorkflow: () => Promise.reject(new Error('not used')),
+        avatarAsset: (asset) => icons.waitedAvatarAsset(asset),
+      })
+
+      const dir = await community.directory({ kind: 'avatar-pack' }, true)
+      expect(dir.items).toHaveLength(1)
+      expect(dir.items[0]?.avatarPack?.count).toBe(6)
+      expect(dir.items[0]?.avatarPackPreviews?.mochi?.idle).toBe(okDataUrl)
     })
   })
 })

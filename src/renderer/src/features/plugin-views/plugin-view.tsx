@@ -150,15 +150,15 @@ function OpenView({
           back={view.depth > 1 ? view.back : undefined}
         />
       </div>
-      <AlertDialog open={asking} onOpenChange={setAsking}>
+      <AlertDialog protected surface="confirm" open={asking} onOpenChange={setAsking}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
               {t('confirm.title', { label: confirming?.action.label ?? '' })}
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              {confirming?.action.confirm ?? t('confirm.default')}
-            </AlertDialogDescription>
+            {confirming?.action.confirm && (
+              <AlertDialogDescription>{confirming.action.confirm}</AlertDialogDescription>
+            )}
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>

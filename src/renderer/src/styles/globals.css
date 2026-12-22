@@ -10,6 +10,8 @@
 @import '@fontsource-variable/manrope/wght.css';
 @import './tokens.css';
 @import './affect.css';
+@import './activity-bar.css';
+@import './sidebar-menu.css';
 @import './session.css';
 @import './control.css';
 @import './composer-tray.css';
@@ -17,11 +19,14 @@
 @import './genui.css';
 @import './decision.css';
 @import './sync-settings.css';
+@import './session-import.css';
 @import './theme.css';
 
 /* Streamdown and its code plugin style their elements with Tailwind classes. */
 @source '../../../../node_modules/streamdown/dist/*.js';
 @source '../../../../node_modules/@streamdown/code/dist/*.js';
+/* Shared layout tokens that carry Tailwind utilities used by renderer components. */
+@source '../../../shared/attachment-tile-layout.ts';
 /* The menu bar panel has a stylesheet of its own. */
 @source not '../features/tray';
 
@@ -34,7 +39,6 @@
     font-feature-settings: var(--ui-features);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
-    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
     scrollbar-width: var(--scrollbar-width);
     /* 窗口底层桌面色统一使用不透明 --bg-desk（即 --bg-sidebar），各面板作为实体卡片叠在其上。 */
     background-color: var(--bg-desk);
@@ -158,14 +162,17 @@
   kbd {
     font-family: var(--font-mono);
   }
-  /* JetBrains Mono's ligatures stay off, so -> and != show as typed. Diffs and the terminal draw
-     their text inside these hosts, which pass it on. */
+  /* Ligatures are off unless Settings turns them on, so -> and != show as typed. Diffs and the
+     terminal draw their text inside these hosts, which pass it on; keys and the terminal never
+     take them. */
   code,
   pre,
-  kbd,
   samp,
   .font-mono,
-  .diff,
+  .diff {
+    font-variant-ligatures: var(--code-ligatures);
+  }
+  kbd,
   .xterm {
     font-variant-ligatures: none;
   }
@@ -198,6 +205,20 @@
   .kettu-host-top-layer > [data-base-ui-portal] > * {
     pointer-events: auto;
   }
+}
+
+/* Kettu draws its scrollbars with ::-webkit-scrollbar (styles/scrollbars.css). scrollbar-color
+   would turn that off for the whole subtree, since it is inherited, so it is set only where the
+   pseudo-elements do not exist and the system's bar is all there is. */
+@supports not selector(::-webkit-scrollbar) {
+  html {
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
+/* A strip that scrolls sideways keeps no bar. */
+@utility no-scrollbar {
+  scrollbar-width: none;
 }
 
 @utility app-region-drag {
@@ -557,17 +578,18 @@ html[data-window-translucent] .ui-as-side {
   top: var(--title-bar);
 }
 
-/* A sweep of light across a surface. */
+/* A block of light, 40% of its track wide, crossing the track at one speed: each lap starts and ends
+   with the block just out of sight. */
 @keyframes sheen {
   from {
-    transform: translateX(-100%);
+    transform: translateX(-40%);
   }
   to {
     transform: translateX(100%);
   }
 }
 @utility animate-sheen {
-  animation: sheen calc(1.6s * var(--motion-scale)) var(--ease-standard) infinite;
+  animation: sheen calc(1.6s * var(--motion-scale)) linear infinite;
 }
 
 /* The mode button's one flash of the fox when something else changed the mode. */
@@ -1031,6 +1053,17 @@ span[data-slot='spinner'] {
   /* Flow-root chunks keep the previous chunk's trailing block margin inside its box, so the first
      block of each following chunk subtracts the standard 0.8em gap to match collapsed spacing. */
   &
+    > .markdown-chunk[data-chunk-continued]
+    > :is(p, [data-streamdown='unordered-list']):last-child {
+    margin-bottom: 0;
+  }
+  &
+    > .markdown-chunk[data-chunk-continued]
+    + .markdown-chunk
+    > :is(p, [data-streamdown='unordered-list']):first-child {
+    margin-top: 0;
+  }
+  &
     > .markdown-chunk
     + .markdown-chunk
     > :is(ul, ol, pre, [data-block-frame], [data-math-block]):first-child {
@@ -1270,7 +1303,7 @@ span[data-slot='spinner'] {
     color: var(--code-inline);
     padding: 0.0667em 0.3333em;
     font-family: var(--font-mono);
-    font-variant-ligatures: none;
+    font-variant-ligatures: var(--code-ligatures);
     font-size: calc(0.8667em + var(--code-size-offset));
     letter-spacing: calc(var(--letter-spacing-code) * 1em);
   }
@@ -1493,6 +1526,17 @@ span[data-slot='spinner'] {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* A session's live title is cut to its column, which was measured from the id it stands for. */
+  & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']) [data-live-title] {
+    > .thread-link {
+      display: block;
+      overflow-x: clip;
+      text-overflow: ellipsis;
+    }
+    & .session-ref-title {
+      display: inline;
+    }
+  }
   & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])[data-numeric] {
     padding-left: 16px;
     text-align: right;
@@ -1579,20 +1623,38 @@ span[data-slot='spinner'] {
   & [data-subrow-table] [data-subrow-main]:last-child > [data-streamdown='table-cell'] {
     padding-bottom: 10px;
   }
+  /* The folded columns are named on a second header line, above the header's rule. */
+  & [data-subrow-table] > [data-streamdown='table-header'] > [data-streamdown='table-row'] {
+    border-bottom: 0;
+  }
+  & [data-subrow-table] > [data-streamdown='table-header'] > [data-subrow-detail] {
+    border-bottom: var(--border-width) solid var(--border-default);
+  }
   & [data-subrow-cell] {
+    --subrow-indent: 16px;
     border: 0;
-    padding: 2px 0 11px;
+    padding: 2px 0 11px var(--subrow-indent);
     text-align: left;
     vertical-align: top;
   }
-  & [data-subrow-stack] {
+  & :is([data-subrow-stack], [data-subrow-legend]) {
     position: sticky;
-    left: 0;
+    left: var(--subrow-indent);
     display: flex;
+    margin: 0;
+    max-width: calc(var(--table-subrow-max, 100%) - var(--subrow-indent));
+  }
+  & [data-subrow-stack] {
     flex-direction: column;
     gap: 4px;
-    margin: 0;
-    max-width: var(--table-subrow-max, 100%);
+  }
+  & [data-subrow-legend] {
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    color: var(--text-tertiary);
+    font-size: calc(var(--prose-size) - 3px);
+    line-height: 18px;
   }
   & [data-subrow-note] {
     display: flex;
@@ -1642,6 +1704,8 @@ span[data-slot='spinner'] {
     padding-top: 2px;
     opacity: 0;
     pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
     transition: opacity var(--duration-fast);
     & .block-frame-action {
       width: 24px;
@@ -1715,11 +1779,42 @@ span[data-slot='spinner'] {
       white-space: pre-wrap;
     }
   }
+  /* Formulas with an explicit \tag{...} or numbered environment supply their own label: drop the
+     auto equation counter and lay out .tag in-flow so wide equations never collide with it. */
+  & [data-math-block]:has(.katex-display > .katex > .katex-html > .tag) {
+    counter-increment: none;
+    & > :not(.math-copy) {
+      grid-column: 1 / -1;
+    }
+    &::after {
+      content: none;
+    }
+    & .katex-display:not(.leqno) > .katex > .katex-html:has(> .tag) {
+      display: inline-flex;
+      align-items: baseline;
+      min-width: 100%;
+    }
+    & .katex-display:not(.leqno) > .katex > .katex-html:has(> .tag)::before {
+      content: '';
+      flex: 1 0 0;
+    }
+    & .katex-display:not(.leqno) > .katex > .katex-html:has(> .tag) > .base {
+      flex: 0 0 auto;
+    }
+    & .katex-display:not(.leqno) > .katex > .katex-html:has(> .tag) > .tag {
+      position: static;
+      flex: 1 0 0;
+      padding-left: 1.5em;
+      text-align: right;
+    }
+  }
   & .math-copy {
     position: absolute;
     top: 4px;
     right: 4px;
     opacity: 0;
+    user-select: none;
+    -webkit-user-select: none;
     transition: opacity var(--duration-fast);
   }
   & [data-math-block]:is(:hover, :focus-within) .math-copy {
@@ -1742,9 +1837,17 @@ span[data-slot='spinner'] {
   }
 }
 
-/* Lift chunk containment while in-session Find, reading-position restore, a popover, or a sticky
-   block is active so DOM range measurements and overlays never hit a skipped chunk. */
-:is([data-find-active], [data-return-item], [data-popover-open], [data-sticky-open])
+/* Lift chunk containment while in-session Find, reading-position restore, a popover, or an
+   elevated/protected trust card is active so DOM range measurements and overlays never hit a
+   skipped chunk. Sticky card/group headers sit outside `.markdown` and only need containment
+   lifted on the enclosing `MessageScrollerItem` (`thread.tsx`). */
+:is(
+    [data-find-active],
+    [data-return-item],
+    [data-popover-open],
+    [data-elevated-open],
+    .kettu-protected-root
+  )
   .markdown
   > .markdown-chunk[data-chunk-contain] {
   content-visibility: visible;
@@ -1797,6 +1900,8 @@ span[data-slot='spinner'] {
   background: var(--code-block-header-bg);
   color: var(--code-block-header-fg);
   white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .block-frame-tools {
   display: inline-flex;
@@ -1804,6 +1909,8 @@ span[data-slot='spinner'] {
   gap: calc(2px * var(--spacing-scale));
   opacity: 0;
   pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
   transition: opacity var(--duration-fast);
 }
 .block-frame:hover .block-frame-tools,
@@ -1823,6 +1930,8 @@ span[data-slot='spinner'] {
   background: color-mix(in srgb, var(--bg-code-block) 88%, transparent);
   opacity: 0;
   pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
   /* Hidden, it drops its blur once faded out, so code blocks out of hover keep no backdrop layer. */
   transition:
     opacity var(--duration-fast),
@@ -1865,6 +1974,8 @@ span[data-slot='spinner'] {
   height: 26px;
   border-radius: var(--radius-tile);
   color: var(--text-tertiary);
+  user-select: none;
+  -webkit-user-select: none;
   & svg {
     width: 13px;
     height: 13px;
@@ -1876,6 +1987,8 @@ span[data-slot='spinner'] {
   display: flex;
   justify-content: center;
   padding: 4px 0 10px;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .block-frame-fold[data-folded] {
   margin-top: -28px;
@@ -1897,6 +2010,8 @@ span[data-slot='spinner'] {
   font-size: calc(11.5px * var(--type-scale-caption));
   font-weight: var(--font-weight-medium);
   outline: none;
+  user-select: none;
+  -webkit-user-select: none;
   transition:
     color var(--duration-fast),
     background-color var(--duration-fast);
@@ -1929,6 +2044,8 @@ span[data-slot='spinner'] {
   font-family: var(--font-sans);
   font-size: calc(12.5px * var(--type-scale-small));
   line-height: 1.4;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .block-drawing [data-turn-dots],
 .block-frame-header [data-turn-dots] {
@@ -1950,6 +2067,8 @@ span[data-slot='spinner'] {
   font-weight: var(--font-weight-medium);
   white-space: nowrap;
   outline: none;
+  user-select: none;
+  -webkit-user-select: none;
   transition:
     background-color var(--duration-fast),
     color var(--duration-fast);
@@ -2013,6 +2132,8 @@ span[data-slot='spinner'] {
   justify-content: flex-end;
   min-height: 28px;
   padding: 4px 4px 2px;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .block-picture[data-paper] .block-picture-bar {
   padding: 6px 8px 2px;
@@ -2134,7 +2255,7 @@ body > div[id^='dkettu-mermaid-'] {
   padding: 2px 0 11px;
   font-family: var(--font-mono);
   font-size: calc(var(--prose-size) - 2.5px + var(--code-size-offset));
-  font-variant-ligatures: none;
+  font-variant-ligatures: var(--code-ligatures);
   letter-spacing: calc(var(--letter-spacing-code) * 1em);
   line-height: var(--line-height-code);
   scrollbar-width: var(--scrollbar-width);
@@ -2215,6 +2336,8 @@ body > div[id^='dkettu-mermaid-'] {
   background: linear-gradient(to right, transparent, var(--bg-code-block) 24px);
   opacity: 0;
   pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
   transition: opacity var(--duration-fast);
 }
 .command-bar:hover .command-bar-actions,
@@ -2268,7 +2391,7 @@ body > div[id^='dkettu-mermaid-'] {
   padding: 3px 0;
   font-family: var(--font-mono);
   font-size: calc(var(--prose-size) - 2.5px + var(--code-size-offset));
-  font-variant-ligatures: none;
+  font-variant-ligatures: var(--code-ligatures);
   letter-spacing: calc(var(--letter-spacing-code) * 1em);
   line-height: var(--line-height-code);
 }
@@ -2290,6 +2413,7 @@ body > div[id^='dkettu-mermaid-'] {
   left: 14px;
   color: var(--text-disabled);
   user-select: none;
+  -webkit-user-select: none;
 }
 /* A transcript writes its own prompts. */
 .command-bar[data-transcript] [data-streamdown='code-block-body'] code > span {
@@ -2313,6 +2437,8 @@ body > div[id^='dkettu-mermaid-'] {
   border-radius: var(--button-radius-sm);
   background: var(--bg-raised);
   box-shadow: inset 0 0 0 var(--hairline) var(--border-strong);
+  user-select: none;
+  -webkit-user-select: none;
   transition: opacity var(--duration-fast) ease;
   & > button {
     display: inline-flex;
@@ -2323,6 +2449,8 @@ body > div[id^='dkettu-mermaid-'] {
     font-size: var(--text-small);
     font-weight: var(--font-weight-medium);
     outline: none;
+    user-select: none;
+    -webkit-user-select: none;
     transition: background-color var(--duration-fast) ease;
     &:hover:not(:disabled),
     &[aria-expanded='true'] {
@@ -2383,6 +2511,8 @@ body > div[id^='dkettu-mermaid-'] {
   height: 34px;
   padding: 0 7px 0 14px;
   container-type: inline-size;
+  user-select: none;
+  -webkit-user-select: none;
 }
 /* In a narrow column the state keeps its words and the actions keep only their icons. */
 @container (inline-size < 480px) {
@@ -2507,6 +2637,8 @@ body > div[id^='dkettu-mermaid-'] {
   font-weight: var(--font-weight-medium);
   white-space: nowrap;
   outline: none;
+  user-select: none;
+  -webkit-user-select: none;
   transition:
     color var(--duration-fast) ease,
     background-color var(--duration-fast) ease;
@@ -2543,7 +2675,7 @@ body > div[id^='dkettu-mermaid-'] {
   color: var(--text-tertiary);
   font-family: var(--font-mono);
   font-size: calc(11.5px + var(--code-size-offset));
-  font-variant-ligatures: none;
+  font-variant-ligatures: var(--code-ligatures);
   line-height: calc(19px + var(--code-line-height-offset));
   white-space: pre;
   text-overflow: ellipsis;
@@ -2554,39 +2686,52 @@ body > div[id^='dkettu-mermaid-'] {
 
 /* Diffs keep the code surface while the library styles the changes. */
 .diff {
-  --diffs-light-bg: var(--bg-code-block);
-  --diffs-dark-bg: var(--bg-code-block);
+  --diffs-light-bg: var(--diff-bg);
+  --diffs-dark-bg: var(--diff-bg);
+}
+:root[data-installed-theme] .diff,
+[data-installed-theme] [data-theme] .diff {
+  --diffs-addition-color-override: var(--code-success);
+  --diffs-deletion-color-override: var(--code-danger);
+  --diffs-modified-color-override: var(--diff-modified);
+  --diffs-fg-number-override: var(--diff-gutter-fg);
+  --diffs-fg-number-addition-override: var(--diff-gutter-fg);
+  --diffs-fg-number-deletion-override: var(--diff-gutter-fg);
+  --diffs-bg-selection-override: var(--diff-selection-bg);
+  --diffs-bg-selection-number-override: var(--diff-selection-bg);
+  --diffs-bg-separator-override: var(--diff-separator-bg);
 }
 
 /* Compact line height for inline working-tree previews inside the Git changes list. */
 .git-inline-diff {
   --diffs-line-height: var(--code-line-height);
-  font-variant-ligatures: none;
+  font-variant-ligatures: var(--code-ligatures);
 }
 
 /* The Files pane keeps theme tints; lines picked to mention take the selection's fox tint. */
 .files-diff {
-  --diffs-light-bg: var(--bg-code-block);
-  --diffs-dark-bg: var(--bg-code-block);
+  --diffs-light-bg: var(--diff-bg);
+  --diffs-dark-bg: var(--diff-bg);
   --diffs-addition-color-override: var(--code-success);
   --diffs-deletion-color-override: var(--code-danger);
+  --diffs-modified-color-override: var(--diff-modified);
   --diffs-bg-addition-override: var(--diff-add);
   --diffs-bg-addition-number-override: var(--diff-add);
   --diffs-bg-addition-emphasis-override: var(--diff-add-word);
   --diffs-bg-deletion-override: var(--diff-del);
   --diffs-bg-deletion-number-override: var(--diff-del);
   --diffs-bg-deletion-emphasis-override: var(--diff-del-word);
-  --diffs-fg-number-override: var(--syntax-comment);
-  --diffs-fg-number-addition-override: var(--syntax-comment);
-  --diffs-fg-number-deletion-override: var(--syntax-comment);
-  --diffs-bg-selection-override: var(--selection);
-  --diffs-bg-selection-number-override: var(--selection);
-  --diffs-bg-separator-override: var(--bg-subtle);
+  --diffs-fg-number-override: var(--diff-gutter-fg);
+  --diffs-fg-number-addition-override: var(--diff-gutter-fg);
+  --diffs-fg-number-deletion-override: var(--diff-gutter-fg);
+  --diffs-bg-selection-override: var(--diff-selection-bg);
+  --diffs-bg-selection-number-override: var(--diff-selection-bg);
+  --diffs-bg-separator-override: var(--diff-separator-bg);
   --diffs-header-font-family: var(--font-mono);
   --diffs-line-height: calc(21px + var(--code-line-height-offset));
   /* A changed line's tint runs from the numbers into the code without a seam. */
   --diffs-gap-style: none;
-  font-variant-ligatures: none;
+  font-variant-ligatures: var(--code-ligatures);
 }
 .files-diff-hunk {
   font-size: var(--code-size);
@@ -2639,67 +2784,30 @@ body > div[id^='dkettu-mermaid-'] {
 }
 
 /* Expanded Markdown table dialog: wide flat view with sticky header, sticky first column,
-   row filter, and native dialog chrome (markdown-table.tsx). */
+   row filter, and unified dialog chrome (markdown-table.tsx). */
 .table-expand-dialog {
   --prose-size: var(--thread-prose-size);
   display: flex;
   flex-direction: column;
-  gap: 0;
-  width: fit-content;
-  max-width: min(92vw, 1220px);
   max-height: 86vh;
-  padding: 0;
   overflow: hidden;
-}
-[data-table-modal-head] {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px 12px 20px;
-  border-bottom: var(--border-width) solid var(--border-subtle);
-}
-[data-table-modal-title] {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-}
-[data-table-modal-dim] {
-  color: var(--text-tertiary);
-  font-size: var(--text-small);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-[data-table-modal-actions] {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  & .block-frame-action {
-    width: 28px;
-    height: 28px;
-    padding: 0;
-  }
 }
 [data-table-modal-search] {
   position: relative;
   display: flex;
   align-items: center;
-  margin-right: 4px;
   & svg {
     position: absolute;
-    left: 8px;
+    left: 10px;
     width: 13px;
     height: 13px;
     color: var(--text-tertiary);
     pointer-events: none;
   }
   & input {
-    width: 180px;
-    height: 28px;
-    padding: 0 10px 0 26px;
+    width: 100%;
+    height: 30px;
+    padding: 0 10px 0 28px;
     border: var(--border-width) solid var(--border-default);
     border-radius: var(--radius-code);
     background: var(--bg-app);
@@ -2707,15 +2815,12 @@ body > div[id^='dkettu-mermaid-'] {
     font-family: var(--font-sans);
     font-size: var(--text-small);
     outline: none;
-    transition:
-      border-color var(--duration-fast),
-      width var(--duration-fast);
+    transition: border-color var(--duration-fast);
   }
   & input::placeholder {
     color: var(--text-placeholder);
   }
   & input:focus {
-    width: 220px;
     border-color: var(--border-strong);
   }
 }
@@ -2724,7 +2829,6 @@ body > div[id^='dkettu-mermaid-'] {
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 0 20px 22px;
   scrollbar-width: var(--scrollbar-width);
   & > [data-streamdown='table'] {
     margin-inline: auto;
@@ -2736,9 +2840,9 @@ body > div[id^='dkettu-mermaid-'] {
     position: sticky;
     top: 0;
     z-index: 4;
-    padding-top: 13px;
+    padding-top: 10px;
     padding-bottom: 10px;
-    background: var(--shell-card);
+    background: var(--bg-app);
     box-shadow: inset 0 calc(var(--border-width) * -1) 0 var(--border-default);
   }
   & [data-streamdown='table-cell'] {
@@ -2753,7 +2857,7 @@ body > div[id^='dkettu-mermaid-'] {
     left: -1px;
     z-index: 2;
     padding-left: 1px;
-    background: var(--shell-card);
+    background: var(--bg-app);
   }
   &[data-sticky-first] [data-streamdown='table-header-cell']:first-child {
     z-index: 6;
@@ -2762,19 +2866,19 @@ body > div[id^='dkettu-mermaid-'] {
     [data-streamdown='table-body']
     > [data-streamdown='table-row']:hover
     > [data-streamdown='table-cell']:first-child {
-    background: color-mix(in srgb, var(--shell-card) 95%, var(--fill-ink));
+    background: color-mix(in srgb, var(--bg-app) 95%, var(--fill-ink));
   }
   &[data-sticky-first][data-scrolled-x]
     :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']):first-child {
     padding-right: 16px;
     box-shadow:
-      -2px 0 0 var(--shell-card),
+      -2px 0 0 var(--bg-app),
       inset calc(var(--border-width) * -1) 0 0 var(--border-subtle),
       8px 0 14px -8px color-mix(in srgb, var(--fill-ink) 18%, transparent);
   }
   &[data-sticky-first][data-scrolled-x] [data-streamdown='table-header-cell']:first-child {
     box-shadow:
-      -2px 0 0 var(--shell-card),
+      -2px 0 0 var(--bg-app),
       inset 0 calc(var(--border-width) * -1) 0 var(--border-default),
       inset calc(var(--border-width) * -1) 0 0 var(--border-subtle),
       8px 0 14px -8px color-mix(in srgb, var(--fill-ink) 18%, transparent);
@@ -2788,12 +2892,6 @@ body > div[id^='dkettu-mermaid-'] {
 }
 @media (max-width: 719px) {
   .table-expand-dialog {
-    width: calc(100vw - 16px);
-    max-width: calc(100vw - 16px);
     max-height: calc(100dvh - 16px);
-  }
-  [data-table-modal-search] input,
-  [data-table-modal-search] input:focus {
-    width: 132px;
   }
 }

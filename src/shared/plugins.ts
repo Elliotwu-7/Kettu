@@ -3,6 +3,8 @@
 // `sh.kettu`: that entry of the manifest's `extensions`, and the top-level `sh.kettu/` folder.
 
 import type { AgentId } from './agents'
+import { pickLocalized } from './listing-locale'
+import { LISTING_METADATA_LIMITS } from './listing-manifest'
 import type { ArtifactTypeName } from './artifact-types'
 import type { McpSpec } from './marketplace'
 import type { PluginLinkDecl, PluginMentionDecl } from './plugin-refs'
@@ -10,6 +12,7 @@ import type { PluginChannelDecl, PluginNoticeKind } from './plugin-channels'
 import { customUrlOrigin, type PluginBotChannelDecl } from './plugin-bot-channels'
 import type { MemoryLayer } from './memory'
 import type { PluginMemoryBackendDecl } from './plugin-memory'
+import type { PluginQuotaSourceDecl } from './external-quotas'
 import type { PluginSyncBackendDecl } from './plugin-sync'
 import type { PluginActionDecl, PluginViewDecl } from './plugin-views'
 export {
@@ -50,7 +53,7 @@ export const PLUGIN_TOOL_LIMITS = {
 /** What a plugin's own storage may hold: the JSON of its values in all, the keys and each key. */
 export const PLUGIN_STORAGE_LIMITS = { bytes: 256 * 1024, keys: 1_000, keyChars: 128 } as const
 /** Bounds for manifest catalog metadata (`tags` and `locales`/`i18n`), matching the Marketplace API. */
-export const PLUGIN_METADATA_LIMITS = { tags: 12, tagChars: 32, locales: 12 } as const
+export const PLUGIN_METADATA_LIMITS = LISTING_METADATA_LIMITS
 /** A text setting's length at most, and a secret's size in bytes. */
 export const PLUGIN_SETTING_CHARS = 2_048
 export const PLUGIN_SECRET_BYTES = 8_192
@@ -141,6 +144,7 @@ export const PLUGIN_PERMISSIONS = [
   'remote.forward',
   'desktop.control',
   'usage.read',
+  'providers.read',
   'projects.add',
 ] as const
 type FixedPermission = (typeof PLUGIN_PERMISSIONS)[number]
@@ -210,6 +214,7 @@ const PERMISSION_RISK: Readonly<Record<FixedPermission, PermissionRisk>> = {
   'remote.forward': 'high',
   'desktop.control': 'high',
   'usage.read': 'normal',
+  'providers.read': 'normal',
   'projects.add': 'caution',
 }
 
@@ -236,6 +241,7 @@ const PERMISSION_TEXT = {
   'remote.forward': 'remoteForward',
   'desktop.control': 'desktopControl',
   'usage.read': 'usageRead',
+  'providers.read': 'providersRead',
   'projects.add': 'projectsAdd',
 } as const satisfies Record<FixedPermission, string>
 
@@ -487,10 +493,12 @@ export interface PluginTemplateSummary {
   files: string[]
 }
 
-/** A text in the language shown, else English, else the package's own field. */
+/**
+ * A text in the language shown, else another region of it, else English, else the package's own
+ * field.
+ */
 export function pluginText(texts: PluginTexts, own: string, locale: string): string {
-  const short = locale.split('-')[0] ?? locale
-  return texts[locale] ?? texts[short] ?? texts.en ?? own
+  return pickLocalized(texts, locale)?.value ?? own
 }
 
 /** A setting's (or a select option's) title in the language shown. */
@@ -568,6 +576,8 @@ export interface PluginContents {
   syncBackend?: PluginSyncBackendDecl | null
   /** Pluggable memory storage backend declaration; omitted or null when undeclared. */
   memoryBackend?: PluginMemoryBackendDecl | null
+  /** Pluggable external quota source declaration; omitted or null when undeclared. */
+  quotaSource?: PluginQuotaSourceDecl | null
   /** Portable hooks in the package, which never run in Kettu. */
   hooks: boolean
   /** What was reported and left out: unknown manifest fields, items that do not read. */
@@ -611,6 +621,7 @@ function consentSignature(contents: PluginContents): string {
     botChannels: contents.botChannels ?? [],
     syncBackend: contents.syncBackend ?? null,
     memoryBackend: contents.memoryBackend ?? null,
+    quotaSource: contents.quotaSource ?? null,
     hooks: contents.hooks,
   })
 }
@@ -657,6 +668,19 @@ export interface PluginAvailableUpdate {
   foundAt: number
 }
 
+/**
+ * A version the user chose to skip: it is not offered again until the user restores it, and a
+ * newer one is offered as usual.
+ */
+export interface PluginSkippedUpdate {
+  version: string | null
+  /** The commit or listing version that names it. */
+  revision: string
+  /** What it asked for beyond the installed version, when it waited for that; null otherwise. */
+  held: PluginHeldUpdate | null
+  skippedAt: number
+}
+
 /** A plugin installed on the host. */
 export interface InstalledKettuPlugin {
   id: string
@@ -678,6 +702,8 @@ export interface InstalledKettuPlugin {
   held: PluginHeldUpdate | null
   /** Newer version with no added script or permissions, waiting for manual update when safe auto-update is off. */
   availableUpdate?: PluginAvailableUpdate | null
+  /** The version the user skipped, which `plugins.restoreUpdate` offers again; absent from older hosts. */
+  skippedUpdate?: PluginSkippedUpdate | null
   /** Why the last check for an update failed; null when it did not. */
   updateError: string | null
   /** Its skills left out, since another skill has the name; absent from older hosts. */

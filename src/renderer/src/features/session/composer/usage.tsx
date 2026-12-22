@@ -17,6 +17,7 @@ import {
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import type { AgentAccount, ContextList, PlanLimit } from '@shared/agent-host'
+import { selectActiveModelLimit, showsPlanLimitsForAccount } from '@shared/plan-limits'
 import {
   CONTEXT_REFRESH_MS,
   type ContextDefinitionEstimate,
@@ -100,6 +101,7 @@ import { limitPercent, shownPercent, type LimitView } from '@renderer/lib/plan-l
 import { menuCollisionPadding } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { refreshExternalQuotas } from '@renderer/stores/external-quotas'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { loadContext, refreshLimits, useUsageStore } from '@renderer/stores/usage'
@@ -131,23 +133,9 @@ const HOUR = 60 * MINUTE
 const contextTone = (share: number): UsageTone =>
   usageTone({ usedPercent: share * 100, state: 'ok' })
 
-/** Active model's tightest non-expired plan limit: reached first, then highest used, then soonest reset. */
+/** Active model's tightest non-expired plan limit, switching to active resource packs when covered. */
 function activeModelLimit(limits: PlanLimit[], now: number): PlanLimit | null {
-  const active = limits.filter((l) => l.resetsAt === null || l.resetsAt > now)
-  if (active.length === 0) return null
-  const resets = (l: PlanLimit): number => l.resetsAt ?? Infinity
-  const reached = active
-    .filter((l) => l.state === 'reached')
-    .sort(
-      (a, b) =>
-        Number(Boolean(a.extraUsage)) - Number(Boolean(b.extraUsage)) || resets(b) - resets(a),
-    )[0]
-  if (reached) return reached
-  return (
-    [...active].sort(
-      (a, b) => (b.usedPercent ?? -1) - (a.usedPercent ?? -1) || resets(a) - resets(b),
-    )[0] ?? null
-  )
+  return selectActiveModelLimit(limits, now)
 }
 
 const RING_TONE = {
@@ -410,6 +398,7 @@ export function ContextButton({
   sessionId,
   agentId,
   limitAgentId,
+  externalSourceKey,
   agentName,
   idle,
   closed,
@@ -429,6 +418,8 @@ export function ContextButton({
   agentId: AgentId
   /** 待切换智能体时用于刷新套餐限额的目标智能体 ID；未传时默认跟随 agentId，为 null 时跳过刷新。 */
   limitAgentId?: AgentId | null
+  /** External quota source key refreshed when opening the popover on a custom Model API session. */
+  externalSourceKey?: string | null
   /** Display name of the current agent, used in context estimate notes. */
   agentName?: string
   /** No turn runs. */
@@ -461,8 +452,7 @@ export function ContextButton({
   // The review dialog lives outside the popover, which would otherwise stack over it.
   const [reviewing, setReviewing] = useState<SessionMcpServer | null>(null)
   const now = useNow()
-  // An account of another kind has no plan; an unknown one shows the limits the agent reports.
-  const subscribed = account ? account.kind === 'account' : limits.length > 0
+  const subscribed = showsPlanLimitsForAccount(account, limits)
   const activeLimit = subscribed ? activeModelLimit(holding, now) : null
   const showContext = indicators.includes('context')
   const showQuota = indicators.includes('quota')
@@ -504,16 +494,30 @@ export function ContextButton({
         ? `${quotaReset} (${fullTime(activeLimit.resetsAt)})`
         : t('usage.limits.resets', { time: fullTime(activeLimit.resetsAt) })
       : undefined
+  const shownAutoCompact =
+    shown &&
+    shown.size > 0 &&
+    typeof shown.autoCompactWindow === 'number' &&
+    Number.isFinite(shown.autoCompactWindow) &&
+    shown.autoCompactWindow > 0 &&
+    shown.autoCompactWindow < shown.size
+      ? shown.autoCompactWindow
+      : null
   const contextTitle = !hasContext
     ? undefined
     : !pending && read?.error
       ? t('usage.breakdown.refreshFailed')
       : !pending && shown && shown.size > 0
-        ? t('usage.context.summary', {
-            percent,
-            used: tokens(shown.used, tokenUnit),
-            size: tokens(shown.size, tokenUnit),
-          })
+        ? [
+            t('usage.context.summary', {
+              percent,
+              used: tokens(shown.used, tokenUnit),
+              size: tokens(shown.size, tokenUnit),
+            }),
+            ...(shownAutoCompact !== null
+              ? [t('usage.context.autoCompactAt', { size: tokens(shownAutoCompact, tokenUnit) })]
+              : []),
+          ].join(' · ')
         : undefined
   const ariaParts: string[] = []
   if (hasQuota && activeLimit && quotaPercent !== null) {
@@ -541,6 +545,11 @@ export function ContextButton({
     if (targetLimitAgentId) {
       refreshLimits(targetLimitAgentId, sessionHost(sessionId)).catch((error: unknown) =>
         console.warn(`Could not read the plan limits: ${errorMessage(error)}`),
+      )
+    } else if (externalSourceKey) {
+      refreshExternalQuotas(sessionHost(sessionId), { sourceKey: externalSourceKey }).catch(
+        (error: unknown) =>
+          console.warn(`Could not read the external quotas: ${errorMessage(error)}`),
       )
     }
     if (pending) return
@@ -758,8 +767,8 @@ function McpServersPart({
     const hostId = sessionHost(sessionId)
     openMarketplace(
       server
-        ? { item: itemKey({ kind: 'mcp', id: server.serverId }), hostId }
-        : { tab: 'mcp', hostId },
+        ? { item: itemKey({ kind: 'mcp', id: server.serverId }), tab: 'installed', hostId }
+        : { tab: 'installed', subtab: 'mcp', hostId },
     )
   }
   if (changed.length === 0 && (servers === null || servers.length === 0)) return null
@@ -1104,7 +1113,10 @@ function ContextPart({
   const busy = view.kind === 'rows' && view.dimmed
   const retry = () => loadContext(sessionId, key, true)
   const listOf = (name: string) => lists.find((l) => l.name.toLowerCase() === name.toLowerCase())
-  const summary = contextSummary(pending ? { used: 0, size: usage.size } : usage, rows)
+  const summary = contextSummary(
+    pending ? { used: 0, size: usage.size, autoCompactWindow: usage.autoCompactWindow } : usage,
+    rows,
+  )
   const tone = pending ? 'low' : contextTone(summary.share)
   const segments = pending ? [] : barSegments(rows, summary.used, summary.cap)
   const breakdownRows = rows ? rows.filter((row) => row.part.kind !== 'free') : null
@@ -1145,9 +1157,15 @@ function ContextPart({
   const statusTone = !pending && summary.level !== 'ok' ? summary.level : undefined
   const statTitle = pending
     ? t('usage.contextPending')
-    : `${t('usage.context.tokens', {
-        tokens: `${exactCount(summary.used)} / ${exactCount(summary.cap)}`,
-      })} · ${freeText}`
+    : [
+        t('usage.context.tokens', {
+          tokens: `${exactCount(summary.used)} / ${exactCount(summary.cap)}`,
+        }),
+        freeText,
+        ...(summary.autoCompactWindow !== null
+          ? [t('usage.context.autoCompactAt', { size: exactCount(summary.autoCompactWindow) })]
+          : []),
+      ].join(' · ')
   const toggleDetails = () => {
     if (expanded) setHot(null)
     setExpanded((isOpen) => !isOpen)
@@ -1273,6 +1291,17 @@ function ContextPart({
         </div>
         {pending && <p className="kettu-ctx__note">{t('usage.breakdown.pending')}</p>}
       </div>
+
+      {summary.autoCompactWindow !== null && (
+        <p
+          className="kettu-ctx__note tabular"
+          title={t('usage.context.tokens', { tokens: exactCount(summary.autoCompactWindow) })}
+        >
+          {t('usage.context.autoCompactAt', {
+            size: tokens(summary.autoCompactWindow, tokenUnit),
+          })}
+        </p>
+      )}
 
       {showSuggestionSkippedNote && (
         <p className="kettu-ctx__note">

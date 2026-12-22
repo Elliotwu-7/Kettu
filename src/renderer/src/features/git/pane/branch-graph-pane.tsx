@@ -62,6 +62,7 @@ import { fullTime, longAgo } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
 import { useClock } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { openFile } from '@renderer/stores/files'
 import { refreshGitProject, useGitStore } from '@renderer/stores/git'
 import {
   findProjectForRepoPath,
@@ -84,10 +85,18 @@ import {
 } from '../branch-graph-layout'
 import { CommitAuthorAvatar } from '../commit-author-avatar-view'
 import { CopyButton } from '../copy-button'
-import { openChangeDiff } from '../open-change-diff'
+import { openChangeDiff, repoFileInProject } from '../open-change-diff'
 import { ErrorRow, LineCounts } from '../rows'
+import { projectRelative } from '../sync'
 import { useCommit, useCommitFileDiff } from '../use-git-data'
 import { prepareInlineDiff, toggleExpandedPath } from './inline-diff-model'
+import { paneGlide, VIRTUAL_GAPS } from '@renderer/features/shell/pane-glide'
+
+const COMMITS_GLIDE = paneGlide('[data-graph-commit]', {
+  own: '[data-selected]',
+  gaps: VIRTUAL_GAPS,
+})
+const FILES_GLIDE = paneGlide('[data-graph-file]', { own: '[data-expanded]' })
 
 const ROW_HEIGHT = 36
 const ROW_MID = ROW_HEIGHT / 2
@@ -656,6 +665,7 @@ const BranchGraphList = memo(function BranchGraphList({
   const { t, i18n } = useTranslation('git')
   const language = i18n.language
   const listRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => COMMITS_GLIDE(listRef.current), [])
   const sentinelRef = useRef<HTMLDivElement>(null)
   const rowRefs = useRef(new Map<string, HTMLButtonElement>())
   const viewportHeightRef = useRef(DEFAULT_VIEWPORT_HEIGHT)
@@ -924,7 +934,7 @@ const BranchGraphList = memo(function BranchGraphList({
       tabIndex={-1}
       onScroll={handleScroll}
       onKeyDown={handleListKeyDown}
-      className="min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none"
+      className="relative isolate [--glide-fill-bg:var(--bg-hover)] min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none"
     >
       <div className="relative" style={{ height: totalTrackHeight }}>
         <div
@@ -1220,7 +1230,7 @@ const GraphCommitRow = memo(function GraphCommitRow({
       onClick={handleClick}
       className={cn(
         'group flex h-9 w-full min-w-0 items-center gap-2 pr-3 pl-2.5 text-left outline-none transition-colors duration-(--duration-fast) focus-visible:focus-ring',
-        selected ? 'bg-selected' : 'hover:bg-hover',
+        selected && 'bg-selected',
       )}
     >
       <span aria-hidden className="shrink-0" style={{ width: graphWidth }} />
@@ -1550,7 +1560,10 @@ const CommitInspector = memo(function CommitInspector({
                 </span>
                 <LineCounts insertions={insertions} deletions={deletions} />
               </div>
-              <div className="flex flex-col gap-1">
+              <div
+                ref={FILES_GLIDE}
+                className="relative isolate [--glide-fill-bg:var(--bg-hover)] flex flex-col gap-1"
+              >
                 {details.data.files.map((file) => (
                   <CommitFileEntry
                     key={`${file.oldPath ?? ''}\0${file.path}`}
@@ -1594,6 +1607,16 @@ function CommitFileEntry({
   const slash = file.path.lastIndexOf('/')
   const name = file.path.slice(slash + 1)
   const folder = slash < 0 ? '' : file.path.slice(0, slash).split('/').slice(-2).join('/')
+  const root = status?.repo?.root ?? status?.projectPath ?? projectPath
+  const targetFolder = panelProjectPath ?? status?.projectPath ?? projectPath
+  const inProject =
+    !status || file.status === 'deleted'
+      ? null
+      : panelProjectPath
+        ? repoFileInProject(root, panelProjectPath, file.path)
+        : projectRelative(root, status.projectPath, file.path)
+  const openProjectFile =
+    inProject !== null ? () => openFile(targetFolder, inProject, null, KEPT) : undefined
   const openFullDiff = status
     ? () =>
         openChangeDiff(
@@ -1606,12 +1629,10 @@ function CommitFileEntry({
 
   return (
     <div
+      data-kettu-slot="git-change-row"
       data-graph-file={file.path}
       data-expanded={expanded || undefined}
-      className={cn(
-        'rounded-xl transition-colors',
-        expanded ? 'bg-card shadow-card' : 'hover:bg-hover',
-      )}
+      className={cn('rounded-xl transition-colors', expanded && 'bg-card shadow-card')}
     >
       <div className="flex h-8 items-center gap-2 px-2">
         <button
@@ -1668,6 +1689,7 @@ function CommitFileEntry({
           commitOid={commitOid}
           file={file}
           onOpenTab={openFullDiff}
+          onOpenFile={openProjectFile}
         />
       )}
     </div>
@@ -1681,6 +1703,7 @@ function CommitFileDiff({
   commitOid,
   file,
   onOpenTab,
+  onOpenFile,
 }: {
   id: string
   name: string
@@ -1688,6 +1711,7 @@ function CommitFileDiff({
   commitOid: string
   file: ChangedFile
   onOpenTab?: () => void
+  onOpenFile?: () => void
 }) {
   const { t } = useTranslation('git')
   const { data, error, retry } = useCommitFileDiff(projectPath, commitOid, file, true)
@@ -1723,7 +1747,15 @@ function CommitFileDiff({
       view.kind === 'binary'
         ? t('pane.changes.binary')
         : view.kind === 'too-large'
-          ? t('pane.changes.tooLarge')
+          ? view.reason === 'diff-too-large'
+            ? view.canOpenFullDiff
+              ? t('pane.changes.tooLarge')
+              : t('pane.changes.tooLargeDiff')
+            : view.reason === 'long-lines'
+              ? view.canOpenFullDiff
+                ? t('pane.changes.tooLargeLongLinesInline')
+                : t('pane.changes.tooLargeLongLines')
+              : t('pane.changes.tooLargeFile')
           : view.kind === 'renamed-only'
             ? t('pane.changes.renamedOnly', { oldPath: view.oldPath })
             : view.kind === 'empty-added'
@@ -1731,14 +1763,21 @@ function CommitFileDiff({
               : view.kind === 'empty-deleted'
                 ? t('pane.changes.emptyDeleted')
                 : t('pane.changes.same')
+    const showOpenFile = view.kind === 'too-large' && !view.canOpenFullDiff
     body = (
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
         <p className="min-w-0 text-small text-tertiary [overflow-wrap:anywhere]">{message}</p>
-        {onOpenTab && (
-          <Button variant="quiet" size="xs" onClick={onOpenTab} className="shrink-0">
-            {t('pane.changes.openFullDiff')}
-          </Button>
-        )}
+        {showOpenFile
+          ? onOpenFile && (
+              <Button variant="quiet" size="xs" onClick={onOpenFile} className="shrink-0">
+                {t('pane.changes.openInFiles')}
+              </Button>
+            )
+          : onOpenTab && (
+              <Button variant="quiet" size="xs" onClick={onOpenTab} className="shrink-0">
+                {t('pane.changes.openFullDiff')}
+              </Button>
+            )}
       </div>
     )
   } else {
@@ -1755,26 +1794,35 @@ function CommitFileDiff({
         <div className="max-h-80 overflow-auto overscroll-contain">
           <Diff
             path={file.path}
+            oldPath={file.oldPath}
             oldText={view.oldText}
             newText={view.newText}
+            patch={view.patch}
             overflow="scroll"
             layout="unified"
             className="git-inline-diff"
           />
         </div>
-        {view.truncated && (
+        {(view.partial || view.truncated) && (
           <div className="flex items-center justify-between gap-2 border-t border-subtle bg-subtle/60 px-3 py-1.5 text-small text-tertiary">
             <span className="min-w-0 truncate">
-              {view.totalLines !== null
-                ? t('pane.changes.truncated', {
-                    shown: view.shownLines,
-                    total: view.totalLines,
-                  })
-                : t('pane.changes.truncatedGeneric')}
+              {view.partial
+                ? view.truncated && view.totalLines !== null
+                  ? t('pane.changes.partialPatchTruncated', {
+                      shown: view.shownLines,
+                      total: view.totalLines,
+                    })
+                  : t('pane.changes.partialPatch')
+                : view.totalLines !== null
+                  ? t('pane.changes.truncated', {
+                      shown: view.shownLines,
+                      total: view.totalLines,
+                    })
+                  : t('pane.changes.truncatedGeneric')}
             </span>
             {onOpenTab && (
               <Button variant="quiet" size="xs" onClick={onOpenTab} className="shrink-0">
-                {t('pane.changes.openFullDiff')}
+                {view.partial ? t('pane.changes.openInTab') : t('pane.changes.openFullDiff')}
               </Button>
             )}
           </div>

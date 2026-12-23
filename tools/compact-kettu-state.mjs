@@ -306,22 +306,83 @@ function compactBotsRequests(file) {
   )
 }
 
-function isKettuRunning() {
+function isKettuRunning(dbFiles = []) {
   if (process.platform !== 'darwin') return false
-  try {
-    const out = execFileSync('pgrep', ['-f', '/Applications/Kettu.app/Contents/MacOS/Kettu'], {
-      encoding: 'utf8',
-    }).trim()
-    return out.length > 0
-  } catch {
-    return false
+  const probes = [
+    ['pgrep', ['-x', 'Kettu']],
+    ['pgrep', ['-f', 'Kettu\\.app/Contents/']],
+  ]
+  for (const [cmd, cmdArgs] of probes) {
+    try {
+      const out = execFileSync(cmd, cmdArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      if (out.length > 0) return true
+    } catch {
+      // no match
+    }
   }
+  for (const file of dbFiles) {
+    if (!existsSync(file)) continue
+    try {
+      const out = execFileSync('lsof', ['-t', file], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim()
+      const otherPids = out
+        .split(/\s+/)
+        .map((s) => Number(s))
+        .filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid)
+      if (otherPids.length > 0) return true
+    } catch {
+      // lsof returns exit 1 when no process holds the file
+    }
+  }
+  return false
+}
+
+function isInsideKettuProcessTree() {
+  if (process.platform !== 'darwin') return false
+  let pid = process.ppid
+  for (let i = 0; i < 16 && pid > 1; i++) {
+    try {
+      const line = execFileSync('ps', ['-o', 'ppid=,command=', '-p', String(pid)], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim()
+      if (!line) break
+      if (/Kettu\.app\/Contents\//i.test(line)) return true
+      const match = /^(\d+)\s+/.exec(line)
+      if (!match) break
+      const next = Number(match[1])
+      if (!Number.isInteger(next) || next === pid) break
+      pid = next
+    } catch {
+      break
+    }
+  }
+  return false
 }
 
 const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
+const threadsFile = path.join(stateDir, 'threads.db')
+const guardedDbs = [
+  threadsFile,
+  path.join(stateDir, 'usage.db'),
+  ...readdirSync(stateDir)
+    .filter((entry) => /^search-\d+\.db$/.test(entry))
+    .map((entry) => path.join(stateDir, entry)),
+]
+
 if (!dryRun && process.platform === 'darwin') {
-  if (restart && isKettuRunning()) {
+  if (restart && isInsideKettuProcessTree()) {
+    console.error(
+      '[compact] Detected Kettu integrated terminal. Quitting Kettu from inside its own terminal would abort compaction mid-way.\n' +
+        '[compact] Please run this command in macOS Terminal.app / iTerm2 instead:\n' +
+        `  node ${path.resolve(process.argv[1] ?? 'tools/compact-kettu-state.mjs')} --restart`,
+    )
+    process.exit(1)
+  }
+  if (restart && isKettuRunning(guardedDbs)) {
     console.log('[compact] Requesting Kettu.app to quit cleanly...')
     try {
       execFileSync('osascript', ['-e', 'tell application "Kettu" to quit'])
@@ -329,25 +390,24 @@ if (!dryRun && process.platform === 'darwin') {
       // ignore if already quitting
     }
     const deadline = Date.now() + 20_000
-    while (isKettuRunning() && Date.now() < deadline) {
+    while (isKettuRunning(guardedDbs) && Date.now() < deadline) {
       sleepMs(400)
     }
-    if (isKettuRunning()) {
+    if (isKettuRunning(guardedDbs)) {
       console.error(
-        '[compact] Kettu is still running after 20s; please quit Kettu (Cmd+Q) and retry.',
+        '[compact] Kettu (or Kettu Helper) is still running after 20s; please quit Kettu (Cmd+Q) and retry.',
       )
       process.exit(1)
     }
     sleepMs(800)
-  } else if (!force && isKettuRunning()) {
+  } else if (!force && isKettuRunning(guardedDbs)) {
     console.error(
-      '[compact] Kettu is currently running. Pass `--restart` to auto-quit & reopen Kettu, or quit Kettu (Cmd+Q) first.',
+      '[compact] Kettu is currently running. Run with `--restart` from macOS Terminal.app / iTerm2, or quit Kettu (Cmd+Q) first.',
     )
     process.exit(1)
   }
 }
 
-const threadsFile = path.join(stateDir, 'threads.db')
 if (existsSync(threadsFile)) compactThreadsDb(threadsFile)
 for (const entry of readdirSync(stateDir)) {
   if (/^search-\d+\.db$/.test(entry)) {

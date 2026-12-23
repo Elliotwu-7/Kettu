@@ -20,7 +20,11 @@ import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { css as modelsCss } from '@renderer/components/affect/settings-models'
 import { css as prefsCss } from '@renderer/components/affect/settings-preferences'
+import { EmptyNote } from '@renderer/components/ui/empty'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
+import { useThemeComponent, useThemeLayout } from '@renderer/features/theme-components/hooks'
+import { offers } from '@renderer/features/theme-components/placed'
+import { useHasEnglish } from '@renderer/lib/i18n'
 import { usePersistentStyles, type PersistentStyleSheet } from '@renderer/lib/persistent-styles'
 import { formatShortcut, isMod, isWeb } from '@renderer/lib/platform'
 import { isShortcutRecordingActive } from '@renderer/lib/shortcuts'
@@ -28,6 +32,7 @@ import {
   hostScope,
   HostScopeContext,
   LOCAL_SCOPE,
+  retryHostScope,
   useSettingsHostStore,
   type HostScope,
 } from '@renderer/stores/host-scope'
@@ -36,6 +41,7 @@ import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import { prefersReducedMotion } from '@renderer/stores/settings'
 import { sortAgentsForSettingsList } from '@shared/agent-availability'
 import { FLEET_UPDATE_ROW } from '@shared/fleet-harness-updates'
+import { arrange } from '@shared/theme-components/layout'
 import { queryWords } from '@shared/word-match'
 import {
   closeSettings,
@@ -47,7 +53,7 @@ import {
   type SettingsPart,
 } from '@renderer/stores/view'
 import { guardSettingsNavigation } from '@renderer/stores/unsaved-guard'
-import { Skel } from './controls'
+import { SetButton, Skel } from './controls'
 import { HostPicker } from './host-picker'
 import { HOST_SECTIONS } from './host-sections'
 import {
@@ -59,10 +65,12 @@ import {
   type RowDef,
   type SectionDef,
 } from './model'
-import { GroupLabel, PageHeader, RowFrame, RowGroup, RowText, SectionBody } from './rows'
+import { GroupLabel, Notice, PageHeader, RowFrame, RowGroup, RowText, SectionBody } from './rows'
 import { SettingsDialogFrame } from './settings-dialog'
 import { attachCardGlide, useSettingsNavGlide } from './settings-glide'
 import { SETTINGS_CORE_STYLES } from './settings-styles'
+import { ThemedFrame } from './themed-frame'
+import { ThemedNav } from './themed-nav'
 import { webClusters } from './web-sections'
 import { useClientParts, useSettingsSections, type ClientParts } from './pages'
 
@@ -183,10 +191,28 @@ function SettingsLayout({
         : clusters
     return { sections: flat, groups: grouped }
   }, [all, scope.hostId])
+  const themedNav = useThemeComponent('settings.nav')
+  const themedFrame = useThemeComponent('settings.frame')
+  const navLayout = useThemeLayout('settings.nav')
+  const arranged = useMemo(
+    () =>
+      groups.map((group) =>
+        // Whatever a theme hides, the way to change the theme stays.
+        arrange(
+          group,
+          (section) => section.id,
+          navLayout?.hide
+            ? { ...navLayout, hide: navLayout.hide.filter((id) => id !== 'appearance') }
+            : navLayout,
+        ),
+      ),
+    [groups, navLayout],
+  )
   const picker = !isWeb
   const [query, setQuery] = useState('')
   const needle = query.trim()
   const searching = needle.length > 0
+  const hasEnglish = useHasEnglish()
   // Outside search, the sections' rows are not filtered at all.
   const { hits, hitCount } = useMemo(() => {
     if (!searching) return { hits: [] as SectionDef[], hitCount: 0 }
@@ -198,7 +224,8 @@ function SettingsLayout({
       return { ...s, rows: matched }
     })
     return { hits: filtered, hitCount: count }
-  }, [searching, needle, sections])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the rows' words gain their English names
+  }, [searching, needle, sections, hasEnglish])
   const shown = useViewStore((s) => s.settings.section)
   const active = shown ?? 'general'
   const phone = usePhoneWindow()
@@ -208,11 +235,13 @@ function SettingsLayout({
   const hostPage = HOST_SECTIONS.has(page.id)
   // Another host's values show once it sent them, never the defaults in their place.
   const waiting = scope.useSettingsStore((s) => !s.loaded) && hostPage && scope.hostId !== null
+  const readError = scope.useSettingsStore((s) => s.error ?? null)
+  const unread = hostPage && scope.hostId !== null ? readError : null
   const item = useViewStore((s) => (s.settings.section === active ? s.settings.item : null))
   const scroller = useRef<HTMLDivElement>(null)
   const navList = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLInputElement>(null)
-  useSettingsNavGlide(navList, !phone)
+  useSettingsNavGlide(navList, !phone && !themedNav)
   const [jump, setJump] = useState<string | null>(null)
   const [flash, setFlash] = useState<string | null>(null)
   const lastItem = useRef(item)
@@ -430,129 +459,183 @@ function SettingsLayout({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  return (
-    <>
-      <nav
-        aria-label={t('page.sections')}
-        data-kettu-region="settings-nav"
-        data-phone-view={phoneView}
-        className="kettu-settings__nav"
-      >
-        <div className="kettu-settings__head">
-          <h2 id={titleId} className="kettu-settings__title">
-            {t('page.title')}
-          </h2>
-          {phone && (
-            <button
-              type="button"
-              className="ui-as-icon-btn"
-              aria-label={t('page.close')}
-              onClick={closeSettings}
-            >
-              <Icon icon={Cancel01Icon} size={18} />
-            </button>
-          )}
-        </div>
-        <SettingsSearch value={query} onChange={setQuery} inputRef={search} />
-        <div ref={navList} className="kettu-settings__list">
-          <div className="kettu-settings__groups">
-            {groups.map((group, i) => (
-              <div key={i} className="kettu-settings__group">
-                {picker && i === 1 && <HostPicker hostId={scope.hostId} />}
-                {group.map((section) => {
-                  const count = hits.find((h) => h.id === section.id)?.rows.length ?? 0
-                  return (
-                    <NavRow
-                      key={section.id}
-                      section={section}
-                      selected={!searching && section.id === page.id}
-                      dim={searching && count === 0}
-                      count={searching && count > 0 ? count : null}
-                      onChoose={() => choose(section.id)}
-                    />
-                  )
-                })}
-              </div>
-            ))}
-          </div>
-        </div>
-      </nav>
-      <div
-        ref={scroller}
-        data-kettu-region="settings-body"
-        data-phone-view={phoneView}
-        className="kettu-settings__page"
-      >
-        {phone && phoneView === 'page' ? (
-          <div className="kettu-settings__bar">
-            {/* Back to the list of sections, or from an item's page to its section, whose own way
-                back above its title the bar takes the place of. */}
-            <button type="button" onClick={settingsBack} className="k-back">
-              <Icon icon={ArrowLeft01Icon} size={16} />
-              {item ? page.title : t('page.title')}
-            </button>
-            <button
-              type="button"
-              className="ui-as-icon-btn"
-              aria-label={t('page.close')}
-              onClick={closeSettings}
-            >
-              <Icon icon={Cancel01Icon} size={18} />
-            </button>
-          </div>
-        ) : (
-          !phone && (
-            <button
-              type="button"
-              className="ui-as-icon-btn kettu-settings__close"
-              aria-label={t('page.close')}
-              onClick={closeSettings}
-            >
-              <Icon icon={Cancel01Icon} size={16} />
-            </button>
-          )
+  const navProps = {
+    'aria-label': t('page.sections'),
+    'data-kettu-region': 'settings-nav',
+    'data-phone-view': phoneView,
+  }
+  const ownNav = (
+    <nav {...navProps} className="kettu-settings__nav">
+      <div className="kettu-settings__head">
+        <h2 id={titleId} className="kettu-settings__title">
+          {t('page.title')}
+        </h2>
+        {phone && (
+          <button
+            type="button"
+            className="ui-as-icon-btn"
+            aria-label={t('page.close')}
+            onClick={closeSettings}
+          >
+            <Icon icon={Cancel01Icon} size={18} />
+          </button>
         )}
-        <FlashContext.Provider value={flash}>
-          {/* A client's section shows this computer's own, whichever host the picker chose. */}
-          <HostScopeContext.Provider value={hostPage ? scope : LOCAL_SCOPE}>
-            <AgentMarkHost.Provider value={hostPage ? scope.hostId : null}>
-              <div
-                key={
-                  (item ? `${page.id}/${item}` : page.id) +
-                  (hostPage ? `@${scope.hostId ?? ''}` : '')
-                }
-                className="ui-as-page ui-sg ui-ss ui-sm ui-spf kettu-settings__body"
-                data-section={!searching && !item ? page.id : undefined}
-              >
-                {searching && (
-                  <SearchResults query={needle} hits={hits} count={hitCount} onGo={go} />
-                )}
-                {/* Keep the active settings page/editor mounted during search so unsaved drafts survive typing. */}
-                <div hidden={searching}>
-                  {item && page.itemPage ? (
-                    waiting ? (
-                      <SettingsSkeleton />
-                    ) : (
-                      page.itemPage(item)
-                    )
-                  ) : (
-                    <section aria-labelledby={`settings-${page.id}`}>
-                      {page.hero ?? (
-                        <PageHeader id={`settings-${page.id}`} title={page.title}>
-                          {page.description}
-                        </PageHeader>
-                      )}
-                      {waiting ? <SettingsSkeleton /> : <SectionBody section={page} />}
-                      {!waiting && page.footer}
-                    </section>
-                  )}
-                </div>
-              </div>
-            </AgentMarkHost.Provider>
-          </HostScopeContext.Provider>
-        </FlashContext.Provider>
       </div>
+      <SettingsSearch value={query} onChange={setQuery} inputRef={search} />
+      <div ref={navList} className="kettu-settings__list">
+        <div className="kettu-settings__groups">
+          {arranged.map((group, i) => (
+            <div key={i} className="kettu-settings__group">
+              {picker && i === 1 && <HostPicker hostId={scope.hostId} />}
+              {group.map((section) => {
+                const count = hits.find((h) => h.id === section.id)?.rows.length ?? 0
+                return (
+                  <NavRow
+                    key={section.id}
+                    section={section}
+                    selected={!searching && section.id === page.id}
+                    dim={searching && count === 0}
+                    count={searching && count > 0 ? count : null}
+                    onChoose={() => choose(section.id)}
+                  />
+                )
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+    </nav>
+  )
+  const nav = themedNav ? (
+    <ThemedNav
+      of={themedNav}
+      // A phone shows one of the two at a time, and which one is not the theme's to say.
+      nav={
+        <nav
+          {...navProps}
+          data-phone-view={phone ? phoneView : undefined}
+          style={phone && phoneView === 'page' ? { display: 'none' } : undefined}
+        />
+      }
+      listRef={navList}
+      groups={arranged}
+      current={searching ? null : page.id}
+      counts={searching ? new Map(hits.map((hit) => [hit.id, hit.rows.length])) : null}
+      phone={phone}
+      title={
+        <h2 id={titleId} className="k-inherit">
+          {t('page.title')}
+        </h2>
+      }
+      search={<SettingsSearch value={query} onChange={setQuery} inputRef={search} />}
+      scope={picker && <HostPicker hostId={scope.hostId} />}
+      onChoose={choose}
+      fallback={ownNav}
+    />
+  ) : (
+    ownNav
+  )
+  const closeButton = (
+    <button
+      type="button"
+      className="ui-as-icon-btn kettu-settings__close"
+      aria-label={t('page.close')}
+      onClick={closeSettings}
+    >
+      <Icon icon={Cancel01Icon} size={16} />
+    </button>
+  )
+  const pane = (
+    <div
+      ref={scroller}
+      data-kettu-region="settings-body"
+      data-phone-view={phoneView}
+      className="kettu-settings__page"
+    >
+      {phone && phoneView === 'page' ? (
+        <div className="kettu-settings__bar">
+          {/* Back to the list of sections, or from an item's page to its section, whose own way
+                back above its title the bar takes the place of. */}
+          <button type="button" onClick={settingsBack} className="k-back">
+            <Icon icon={ArrowLeft01Icon} size={16} />
+            {item ? page.title : t('page.title')}
+          </button>
+          <button
+            type="button"
+            className="ui-as-icon-btn"
+            aria-label={t('page.close')}
+            onClick={closeSettings}
+          >
+            <Icon icon={Cancel01Icon} size={18} />
+          </button>
+        </div>
+      ) : (
+        !phone && !(themedFrame && offers(themedFrame.template, 'close')) && closeButton
+      )}
+      <FlashContext.Provider value={flash}>
+        {/* A client's section shows this computer's own, whichever host the picker chose. */}
+        <HostScopeContext.Provider value={hostPage ? scope : LOCAL_SCOPE}>
+          <AgentMarkHost.Provider value={hostPage ? scope.hostId : null}>
+            <div
+              key={
+                (item ? `${page.id}/${item}` : page.id) + (hostPage ? `@${scope.hostId ?? ''}` : '')
+              }
+              className="ui-as-page ui-sg ui-ss ui-sm ui-spf kettu-settings__body"
+              data-section={!searching && !item ? page.id : undefined}
+            >
+              {searching && <SearchResults query={needle} hits={hits} count={hitCount} onGo={go} />}
+              {/* Keep the active settings page/editor mounted during search so unsaved drafts survive typing. */}
+              <div hidden={searching}>
+                {item && page.itemPage ? (
+                  waiting ? (
+                    <SettingsSkeleton />
+                  ) : unread !== null ? (
+                    <SettingsUnread hostId={scope.hostId!} error={unread} />
+                  ) : (
+                    page.itemPage(item)
+                  )
+                ) : (
+                  <section aria-labelledby={`settings-${page.id}`}>
+                    {page.hero ?? (
+                      <PageHeader id={`settings-${page.id}`} title={page.title}>
+                        {page.description}
+                      </PageHeader>
+                    )}
+                    {waiting ? (
+                      <SettingsSkeleton />
+                    ) : unread !== null ? (
+                      <SettingsUnread hostId={scope.hostId!} error={unread} />
+                    ) : (
+                      <SectionBody section={page} />
+                    )}
+                    {!waiting && unread === null && page.footer}
+                  </section>
+                )}
+              </div>
+            </div>
+          </AgentMarkHost.Provider>
+        </HostScopeContext.Provider>
+      </FlashContext.Provider>
+    </div>
+  )
+  const own = (
+    <>
+      {nav}
+      {pane}
     </>
+  )
+  if (!themedFrame) return own
+  return (
+    <ThemedFrame
+      of={themedFrame}
+      phone={phone}
+      view={phoneView}
+      nav={nav}
+      page={pane}
+      close={closeButton}
+      closeLabel={t('page.close')}
+      fallback={own}
+    />
   )
 }
 
@@ -578,6 +661,30 @@ function SettingsSkeleton() {
         </RowGroup>
       </section>
     </div>
+  )
+}
+
+/** In place of another host's settings when it did not send them: why, and trying again. */
+function SettingsUnread({ hostId, error }: { hostId: string; error: string }) {
+  const { t } = useTranslation(['settings', 'common'])
+  const [busy, setBusy] = useState(false)
+  const name = useOtherHost(hostId)?.name ?? ''
+  const retry = () => {
+    setBusy(true)
+    void retryHostScope(hostId).finally(() => setBusy(false))
+  }
+  return (
+    <Notice
+      variant="error"
+      title={t('page.hostUnread', { name })}
+      action={
+        <SetButton size="sm" loading={busy} onClick={retry}>
+          {t('common:actions.retry')}
+        </SetButton>
+      }
+    >
+      {error}
+    </Notice>
   )
 }
 
@@ -700,13 +807,11 @@ function SearchResults({
         {count > 0 && t('page.resultsLine', { query, count })}
       </PageHeader>
       {count === 0 ? (
-        <div className="ui-as-empty">
-          <span className="ui-as-empty__icon">
-            <Icon icon={Search01Icon} size={18} />
-          </span>
-          <b className="ui-as-empty__title">{t('page.noMatch', { query })}</b>
-          <p className="ui-as-empty__text">{t('page.noMatchHint')}</p>
-        </div>
+        <EmptyNote
+          icon={<Icon icon={Search01Icon} size={18} />}
+          title={t('page.noMatch', { query })}
+          text={t('page.noMatchHint')}
+        />
       ) : (
         <div className="k-groups">
           {hits.map(

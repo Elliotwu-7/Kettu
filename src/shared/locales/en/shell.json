@@ -16,6 +16,31 @@
     "restart": "Restart",
     "reportProblem": "Report a problem"
   },
+  "unreadable": {
+    "sessions": {
+      "entries_one": "{{count}} session could not be read",
+      "entries_other": "{{count}} sessions could not be read",
+      "whole": "The session list could not be read"
+    },
+    "botRequests": {
+      "entries_one": "{{count}} Bot work request could not be read",
+      "entries_other": "{{count}} Bot work requests could not be read",
+      "whole": "The Bots' work requests could not be read"
+    },
+    "botHandoffs": {
+      "entries_one": "{{count}} Bot hand-off could not be read",
+      "entries_other": "{{count}} Bot hand-offs could not be read",
+      "whole": "The Bots' hand-offs could not be read"
+    },
+    "botRecords": {
+      "entries_one": "{{count}} Bot record could not be read",
+      "entries_other": "{{count}} Bot records could not be read",
+      "whole": "The Bots' chats and work requests could not be read"
+    },
+    "copy": "The original is kept at {{path}}",
+    "copyName": "The original is kept as {{name}}",
+    "show": "Show in folder"
+  },
   "openProjectFailed": "Couldn't open the project: {{error}}",
   "launch": {
     "loadFailed": "Couldn't load your projects",
@@ -41,6 +66,8 @@
     "zoomIn": "Zoom in",
     "zoomOut": "Zoom out",
     "resetZoom": "Actual size",
+    "wheelZoom": "Zoom over a conversation",
+    "wheel": "Scroll",
     "showShortcuts": "This list",
     "close": "Close tab or leave session",
     "quit": "Quit Kettu",
@@ -59,6 +86,7 @@
     "focusComposer": "Focus the composer",
     "addFiles": "Add files or photos",
     "addMenu": "Open the + menu",
+    "captureArea": "Capture an area to the composer",
     "stashPrompt": "Stash draft or toggle stashed list",
     "toggleTerminal": "Show or hide the terminal",
     "newTerminal": "New terminal",
@@ -121,8 +149,10 @@
       "task": "Task",
       "marketplace": "Marketplace",
       "marketplaceItem": "Marketplace › {{item}}",
+      "pluginPage": "Plugin page",
       "settings": "Settings › {{section}}",
-      "settingsItem": "Settings › {{section}} › {{item}}"
+      "settingsItem": "Settings › {{section}} › {{item}}",
+      "botSettings": "{{name}} › Settings › {{page}}"
     }
   },
   "debugMode": {
@@ -186,7 +216,7 @@
         "computer": "While an agent uses it"
       }
     },
-    "reference": "Reference in conversation",
+    "reference": "Mention in conversation",
     "keep": "Keep",
     "uncommitted": "Uncommitted changes",
     "stopSharing": "Stop {{agent}} using it",

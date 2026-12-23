@@ -37,6 +37,7 @@ import {
   PLUGIN_STREAM_BUS_PROTOCOL_VERSION,
   PLUGIN_STREAM_TOKEN_BYTES,
 } from '@shared/plugin-stream-bus'
+import type { PluginRecallList } from '@shared/plugin-recalls'
 import { REMOTE_DESKTOP_IPC_PROTOCOL_VERSION } from '@shared/remote-desktop'
 import { ISLAND_PROTOCOL, MAX_LINE_BYTES } from '../island/protocol'
 import { readJsonFile, quarantineFile, writeFileAtomic } from '../json-file'
@@ -58,6 +59,13 @@ import {
   type DownloadRouteOptions,
   type NativePluginFetcher,
 } from './manifest'
+import {
+  nativeRecallFields,
+  NativeRecalls,
+  stopInTime,
+  type NativeRecallFields,
+  type NativeRecallPatch,
+} from './recalls'
 
 /** 受管持久化清单文件名。 */
 const REGISTRY_FILE = 'registry.json'
@@ -708,6 +716,8 @@ export interface NativePluginDriver {
   stop(): Promise<void> | void
   /** Optional hook run when the plugin is uninstalled, after files are removed. */
   onUninstall?(): Promise<void> | void
+  /** Ends a program of the plugin that turning it off leaves to its owner, once it is recalled. */
+  recalled?(): Promise<void> | void
   getPermissions?(record: {
     installed: boolean
     sha256Verified: boolean
@@ -726,7 +736,7 @@ export interface NativePluginDriver {
 }
 
 /** 持久化在 `<userData>/native-plugins/registry.json` 中的单条本地安装状态。 */
-interface StoredNativePluginEntry {
+interface StoredNativePluginEntry extends NativeRecallFields {
   installed: boolean
   enabled: boolean
   version: string | null
@@ -1062,6 +1072,10 @@ export interface ClientNativePluginHostDeps {
   channelPluginIds?: readonly NativePluginId[]
   /** 返回宿主对指定原生插件支持的本地 IPC 协议版本（默认 Dynamic Island 为 ISLAND_PROTOCOL）。 */
   hostProtocolVersion?: (id: NativePluginId) => number | null
+  /** The latest recalls of malicious plugins, or the last ones after a moment. */
+  recalls?: () => Promise<PluginRecallList | null>
+  /** The list this computer kept, which is read before the first component starts. */
+  keptRecalls?: () => Promise<PluginRecallList | null>
   /** 仅用于无自定义 driver 的通用原生插件子进程启动器（默认使用 child_process.spawn）。 */
   spawnProcess?: NativeProcessSpawner
   log?: NativePluginLogger | Logger
@@ -1125,6 +1139,7 @@ export class ClientNativePluginHost {
   private readonly listeners = new Set<(snapshot: NativePluginsSnapshot) => void>()
   /** 串行化 registry.json 的原子写入，防止并发操作竞争同一个 .tmp 临时文件。 */
   private saveQueue: Promise<void> = Promise.resolve()
+  private readonly recalls: NativeRecalls
 
   constructor(private readonly deps: ClientNativePluginHostDeps) {
     this.platform = deps.platform ?? process.platform
@@ -1133,6 +1148,7 @@ export class ClientNativePluginHost {
     this.log = deps.log ?? SILENT_LOGGER
     this.now = deps.now ?? (() => Date.now())
     this.registryPath = join(deps.baseDir, REGISTRY_FILE)
+    this.recalls = new NativeRecalls((level, text) => this.log[level](text), deps.recalls)
     this.channelPluginIds = new Set(
       deps.channelPluginIds ??
         (this.headlessOnly ? [] : [DYNAMIC_ISLAND_PLUGIN_ID, REMOTE_DESKTOP_PLUGIN_ID]),
@@ -1423,11 +1439,14 @@ export class ClientNativePluginHost {
 
   /** 初始化：加载持久化注册表、探测受管磁盘二进制，执行老用户灵动岛迁移与随包受管插件自动同步。 */
   async init(): Promise<void> {
+    const kept = await this.deps.keptRecalls?.()
+    if (kept) this.recalls.take(kept)
     await this.loadRegistry()
     if (!this.headlessOnly) {
       await this.migrateLegacyDynamicIsland()
     }
     await this.syncBundledInstalledPlugins()
+    await this.settleRecalls()
     // 初始化时按已安装且启用的状态同步驱动或通用进程守护。
     for (const entry of this.catalog.values()) {
       if (!this.isEntryCompatible(entry)) continue
@@ -1435,13 +1454,10 @@ export class ClientNativePluginHost {
       if (!state) continue
       const binaryPath = this.getInstalledBinaryPath(entry.id)
       const driver = this.drivers.get(entry.id)
+      const enabled = this.isEnabled(entry.id)
       if (driver) {
-        await driver.sync({
-          installed: state.installed && binaryPath !== null,
-          enabled: state.installed && state.enabled && binaryPath !== null,
-          binaryPath,
-        })
-      } else if (state.installed && state.enabled && binaryPath) {
+        await driver.sync({ installed: binaryPath !== null, enabled, binaryPath })
+      } else if (enabled && binaryPath) {
         await this.ensureGuard(entry.id).start(binaryPath)
       }
     }
@@ -1477,7 +1493,8 @@ export class ClientNativePluginHost {
     const entry = this.catalog.get(id)
     if (!entry || !this.isEntryCompatible(entry)) return false
     const state = this.stored.get(id)
-    return Boolean(state?.installed && state.enabled && this.getInstalledBinaryPath(id) !== null)
+    if (!state?.installed || !state.enabled || this.recalls.stops(id, state)) return false
+    return this.getInstalledBinaryPath(id) !== null
   }
 
   /** 判断指定已启用原生插件是否在已验签/注册条目中声明了目标权限。 */
@@ -1502,17 +1519,62 @@ export class ClientNativePluginHost {
     }
   }
 
-  /** 安装（或重新安装）指定的客户端原生插件。 */
+  /**
+   * 安装（或重新安装）指定的客户端原生插件。
+   * A recalled one is refused unless `acceptRecall` is the recall the user said yes to.
+   */
   async install(
     id: NativePluginId,
     onProgress?: (progress: NativePluginInstallProgress) => void,
+    acceptRecall?: string,
   ): Promise<NativePluginRecord> {
     if (!isNativePluginId(id)) {
       throw new NativePluginError('invalid', `非法的原生插件 ID: ${id}`)
     }
     return this.startInflightOperation(id, (gen, signal) =>
-      this.runInstall(id, gen, signal, onProgress),
+      this.runInstall(id, gen, signal, onProgress, acceptRecall),
     )
+  }
+
+  /** Stops every component the recalls name, and turns on again those they no longer name. */
+  async applyRecalls(list: PluginRecallList): Promise<void> {
+    this.recalls.take(list)
+    await this.settleRecalls()
+  }
+
+  private async settleRecalls(): Promise<void> {
+    // Side by side, so that one that fails or takes long holds up no other.
+    await Promise.all([...this.stored.keys()].map((id) => this.settleRecall(id)))
+  }
+
+  /** Takes the component's lock, so it is never called from inside it. */
+  private async settleRecall(id: NativePluginId, started = false): Promise<void> {
+    const entry = (): StoredNativePluginEntry | null => {
+      const state = this.stored.get(id)
+      return state?.installed && !this.inflightUninstalls.has(id) ? state : null
+    }
+    const steps = {
+      locked: <T>(settle: () => Promise<T>) => this.withPluginFsLock(id, settle),
+      entry,
+      save: (patch: NativeRecallPatch) => this.saveRegistry(entry(), patch),
+      stop: () => this.stopRecalled(id),
+      start: () => this.run(id),
+    }
+    if (await this.recalls.apply(id, steps, started)) this.emitChanged()
+  }
+
+  private async stopRecalled(id: NativePluginId): Promise<void> {
+    const driver = this.drivers.get(id)
+    if (!driver) return stopInTime(() => this.guards.get(id)?.stop())
+    try {
+      const binaryPath = this.getInstalledBinaryPath(id)
+      await stopInTime(() => driver.sync({ installed: true, enabled: false, binaryPath }))
+    } catch (error) {
+      this.log.warn(`Could not turn off the recalled native plugin ${id}, ending it`, error)
+      await stopInTime(() => driver.stop())
+    } finally {
+      await stopInTime(() => driver.recalled?.())
+    }
   }
 
   /**
@@ -1556,12 +1618,10 @@ export class ClientNativePluginHost {
 
     // 先停止驱动或通用子进程，确保卸载时不会残留孤儿进程或文件句柄。
     const driver = this.drivers.get(id)
-    if (driver) {
-      await driver.stop()
-    }
+    if (driver) await stopInTime(() => driver.stop())
     const guard = this.guards.get(id)
     if (guard) {
-      await guard.stop()
+      await stopInTime(() => guard.stop())
       if (this.guards.get(id) === guard) {
         this.guards.delete(id)
       }
@@ -1595,61 +1655,63 @@ export class ClientNativePluginHost {
     return this.buildRecord(entry)
   }
 
-  /** 启用或关闭已安装的客户端原生插件。 */
-  async setEnabled(id: NativePluginId, enabled: boolean): Promise<NativePluginRecord> {
+  /**
+   * 启用或关闭已安装的客户端原生插件。
+   * A recalled one is turned on only with `acceptRecall`, the recall the user said yes to.
+   */
+  async setEnabled(
+    id: NativePluginId,
+    enabled: boolean,
+    acceptRecall?: string,
+  ): Promise<NativePluginRecord> {
     const entry = this.requireCompatibleEntry(id)
-    const state = this.stored.get(id)
-    const binaryPath = this.getInstalledBinaryPath(id)
-    if (!state?.installed || !binaryPath) {
-      if (enabled) {
+    if (enabled && this.stored.get(id)?.installed) await this.recalls.fresh()
+    await this.withPluginFsLock(id, async () => {
+      const state = this.stored.get(id)
+      const agreed = enabled && state?.installed ? this.recalls.agree(id, state, acceptRecall) : {}
+      if (enabled && !this.getInstalledBinaryPath(id)) {
         throw new NativePluginError('not_found', `原生插件 ${id} 尚未安装，无法启用`)
       }
-      if (state) {
-        state.enabled = false
-        state.updatedAt = this.now()
-        await this.saveRegistry()
-      }
-      this.emitChanged()
-      return this.buildRecord(entry)
-    }
-
-    state.enabled = enabled
-    state.updatedAt = this.now()
-    await this.saveRegistry()
-
-    const driver = this.drivers.get(id)
-    if (driver) {
-      await driver.sync({ installed: true, enabled, binaryPath })
-    } else {
-      const guard = this.ensureGuard(id)
-      if (enabled) await guard.start(binaryPath)
-      else await guard.stop()
-    }
+      if (state) await this.saveRegistry(state, { ...agreed, enabled })
+    })
+    if (this.getInstalledBinaryPath(id)) await this.run(id)
     this.emitChanged()
     return this.buildRecord(entry)
+  }
+
+  /** Starts or stops the program as its entry says by now. */
+  private async run(id: NativePluginId): Promise<void> {
+    const binaryPath = this.getInstalledBinaryPath(id)
+    const enabled = this.isEnabled(id) && !this.inflightUninstalls.has(id)
+    const driver = this.drivers.get(id)
+    if (driver) await driver.sync({ installed: binaryPath !== null, enabled, binaryPath })
+    else if (enabled && binaryPath) await this.ensureGuard(id).start(binaryPath)
+    else await this.guards.get(id)?.stop()
+    if (enabled) await this.settleRecall(id, true)
+    else this.recalls.stopped(id)
   }
 
   /** 手动重启已安装的客户端原生插件（清除崩溃熔断状态并重新拉起）。 */
   async restart(id: NativePluginId): Promise<NativePluginRecord> {
     const entry = this.requireCompatibleEntry(id)
-    const state = this.stored.get(id)
-    const binaryPath = this.getInstalledBinaryPath(id)
-    if (!state?.installed || !binaryPath) {
-      throw new NativePluginError('not_found', `原生插件 ${id} 尚未安装，无法重启`)
-    }
+    if (this.stored.get(id)?.installed) await this.recalls.fresh()
+    const binaryPath = await this.withPluginFsLock(id, async () => {
+      const state = this.stored.get(id)
+      const installed = this.getInstalledBinaryPath(id)
+      if (!state?.installed || !installed) {
+        throw new NativePluginError('not_found', `原生插件 ${id} 尚未安装，无法重启`)
+      }
+      const agreed = this.recalls.agree(id, state)
+      if (!state.enabled) await this.saveRegistry(state, { ...agreed, enabled: true })
+      return installed
+    })
 
-    if (!state.enabled) {
-      state.enabled = true
-      state.updatedAt = this.now()
-      await this.saveRegistry()
+    if (this.isEnabled(id) && !this.inflightUninstalls.has(id)) {
+      const driver = this.drivers.get(id)
+      if (driver) await driver.restart({ installed: true, enabled: true, binaryPath })
+      else await this.ensureGuard(id).restart(binaryPath)
     }
-
-    const driver = this.drivers.get(id)
-    if (driver) {
-      await driver.restart({ installed: true, enabled: true, binaryPath })
-    } else {
-      await this.ensureGuard(id).restart(binaryPath)
-    }
+    await this.settleRecall(id, true)
     this.emitChanged()
     return this.buildRecord(entry)
   }
@@ -1662,6 +1724,8 @@ export class ClientNativePluginHost {
     if (!state?.installed || !state.previousVersion || !state.previousBinaryName) {
       throw new NativePluginError('not_found', `原生插件 ${id} 没有可回滚的历史版本`)
     }
+    const before = { version: state.previousVersion, sha256: state.previousSha256 }
+    await this.recalls.refuse(id, before, state.recallsAccepted)
 
     const driver = this.drivers.get(id)
     if (driver) await driver.stop()
@@ -1718,7 +1782,7 @@ export class ClientNativePluginHost {
       throw createOperationAbortedError(id, '插件已卸载')
     }
 
-    if (shouldRestart) {
+    if (shouldRestart && this.isEnabled(id)) {
       if (driver) {
         await driver.restart({ installed: true, enabled: true, binaryPath: rolled.binaryPath })
       } else {
@@ -1729,6 +1793,8 @@ export class ClientNativePluginHost {
         throw createOperationAbortedError(id, '插件已卸载')
       }
     }
+    // The version before may be one the recall does not name.
+    await this.settleRecall(id, shouldRestart)
     this.emitChanged()
     return this.buildRecord(entry)
   }
@@ -1862,6 +1928,7 @@ export class ClientNativePluginHost {
     gen: number,
     signal: AbortSignal,
     onProgress?: (progress: NativePluginInstallProgress) => void,
+    acceptRecall?: string,
   ): Promise<NativePluginRecord> {
     let entry = this.requireCompatibleEntry(id)
     const pendingUninstall = this.inflightUninstalls.get(id)
@@ -1871,6 +1938,7 @@ export class ClientNativePluginHost {
     this.assertOperationCurrent(id, gen, signal)
 
     const prev = this.stored.get(id)
+    const accepted = [...(prev?.recallsAccepted ?? []), ...(acceptRecall ? [acceptRecall] : [])]
 
     this.installStates.set(id, 'downloading')
     this.installErrors.delete(id)
@@ -1968,6 +2036,8 @@ export class ClientNativePluginHost {
     }
 
     try {
+      await this.recalls.refuse(id, entry, accepted)
+      this.assertOperationCurrent(id, gen, signal)
       const installed = await installNativePluginBinary(entry, {
         baseDir: this.deps.baseDir,
         route: this.deps.route(),
@@ -2022,6 +2092,7 @@ export class ClientNativePluginHost {
           migratedLegacy: prev?.migratedLegacy,
           uninstalledByUser: false,
           rolledBack: false,
+          ...(accepted.length > 0 ? { recallsAccepted: [...new Set(accepted)] } : {}),
         }
         this.stored.set(id, next)
         this.installStates.set(id, 'installed')
@@ -2033,17 +2104,19 @@ export class ClientNativePluginHost {
 
       this.assertOperationCurrent(id, gen, signal)
 
+      // A recall may have come during the download.
       const driver = this.drivers.get(id)
-      if (driver) {
-        await driver.sync({ installed: true, enabled: true, binaryPath: installed.binaryPath })
-      } else {
-        await this.ensureGuard(id).start(installed.binaryPath)
+      if (this.isEnabled(id)) {
+        const { binaryPath } = installed
+        if (driver) await driver.sync({ installed: true, enabled: true, binaryPath })
+        else await this.ensureGuard(id).start(binaryPath)
       }
 
       if (!this.isOperationCurrent(id, gen, signal)) {
         await this.cleanupSupersededActivation(id, driver)
         throw this.abortErrorForOperation(id, signal)
       }
+      await this.settleRecall(id, true)
 
       this.emitChanged()
       return this.buildRecord(entry)
@@ -2095,6 +2168,8 @@ export class ClientNativePluginHost {
       }
 
       this.deferredUpdates.delete(id)
+      await this.recalls.refuse(id, entry, prev.recallsAccepted)
+      this.assertOperationCurrent(id, gen, signal)
       this.installStates.set(id, 'downloading')
       this.installErrors.delete(id)
       this.updateErrors.delete(id)
@@ -2148,6 +2223,7 @@ export class ClientNativePluginHost {
         this.assertOperationCurrent(id, gen, signal)
         const now = this.now()
         const next: StoredNativePluginEntry = {
+          ...nativeRecallFields(prev),
           installed: true,
           enabled: prev.enabled,
           version: installed.version,
@@ -2175,7 +2251,7 @@ export class ClientNativePluginHost {
 
       this.assertOperationCurrent(id, gen, signal)
 
-      if (nextEnabled) {
+      if (nextEnabled && this.isEnabled(id)) {
         try {
           if (driver) {
             await driver.restart({
@@ -2201,6 +2277,8 @@ export class ClientNativePluginHost {
           throw this.abortErrorForOperation(id, signal)
         }
       }
+      // A version the recall does not name lets go of a component the one before kept off.
+      await this.settleRecall(id, nextEnabled)
 
       this.emitChanged()
       return this.buildRecord(entry)
@@ -2531,6 +2609,7 @@ export class ClientNativePluginHost {
     const state = this.stored.get(entry.id)
     const installedPath = this.getInstalledBinaryPath(entry.id)
     const isInstalledOnDisk = Boolean(state?.installed && installedPath)
+    const enabled = this.isEnabled(entry.id)
     const transient = this.installStates.get(entry.id)
 
     let installState: NativePluginInstallState
@@ -2574,13 +2653,13 @@ export class ClientNativePluginHost {
     const where = driver?.getWhere
       ? driver.getWhere({
           installed: isInstalledOnDisk,
-          enabled: Boolean(state?.enabled),
+          enabled,
           runState,
         })
       : entry.id === DYNAMIC_ISLAND_PLUGIN_ID
-        ? dynamicIslandWhere(isInstalledOnDisk, Boolean(state?.enabled), runState)
+        ? dynamicIslandWhere(isInstalledOnDisk, enabled, runState)
         : entry.id === REMOTE_DESKTOP_PLUGIN_ID
-          ? remoteDesktopWhere(isInstalledOnDisk, Boolean(state?.enabled), runState)
+          ? remoteDesktopWhere(isInstalledOnDisk, enabled, runState)
           : []
 
     const installedVersion = isInstalledOnDisk ? (state?.version ?? null) : null
@@ -2618,12 +2697,17 @@ export class ClientNativePluginHost {
       lastCheckedAt: this.lastCheckedAtMap.get(entry.id) ?? null,
       installedPath,
       diskBytes: isInstalledOnDisk ? (state?.sizeBytes ?? null) : null,
-      enabled: isInstalledOnDisk && Boolean(state?.enabled),
+      enabled,
       runState,
       runDetail,
       permissions,
       where,
       settings: driver?.getSettings?.() ?? [],
+      recall: this.recalls.view(
+        entry.id,
+        isInstalledOnDisk && state ? state : entry,
+        isInstalledOnDisk && state ? state : {},
+      ),
     }
   }
 
@@ -2670,17 +2754,25 @@ export class ClientNativePluginHost {
         migratedLegacy: Boolean(item.migratedLegacy),
         uninstalledByUser: Boolean(item.uninstalledByUser),
         rolledBack: Boolean(item.rolledBack),
+        ...nativeRecallFields(item),
       })
     }
   }
 
-  private saveRegistry(): Promise<void> {
+  /** Saves the registry, with `patch` on `state`, which has it only once the file does. */
+  private saveRegistry(
+    state?: StoredNativePluginEntry | null,
+    patch: NativeRecallPatch = {},
+  ): Promise<void> {
     const run = async (): Promise<void> => {
-      const file: NativePluginRegistryFile = {
-        version: 1,
-        plugins: Object.fromEntries(this.stored.entries()),
-      }
+      const change = 'enabled' in patch ? { ...patch, updatedAt: this.now() } : patch
+      const entries = [...this.stored].map(([id, item]) => [
+        id,
+        item === state ? { ...item, ...change } : item,
+      ])
+      const file = { version: 1, plugins: Object.fromEntries(entries) }
       await writeFileAtomic(this.registryPath, `${JSON.stringify(file, null, 2)}\n`, 0o600)
+      if (state) Object.assign(state, change)
     }
     const next = this.saveQueue.then(run, run)
     this.saveQueue = next.catch(() => {})

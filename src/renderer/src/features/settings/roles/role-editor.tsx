@@ -1,10 +1,10 @@
-// In-place editor for Settings › Roles (create, starter template, edit custom role, or copy plugin role).
+// In-place editor for Settings › Roles (create, starter template, edit custom role, or copy any role).
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { UserStar01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
-import type { EditableKettuRole, SaveKettuRoleParams } from '@shared/agent-host'
+import type { EditableKettuRole } from '@shared/agent-host'
 import { resolveModelDisambiguators } from '@shared/provider-model-display'
 import {
   ROLE_DESCRIPTION_CHARS,
@@ -17,12 +17,16 @@ import {
   isRoleDraftDirty,
   normalizeRoleOneLine,
   parseRoleListInput,
+  roleCopyDraft,
+  roleDraftFields,
   roleMarkdownBytes,
+  roleSaveParams,
   slugifyRoleTitle,
   validRoleSlug,
   validateRoleDraft,
   type RoleDraftFields,
 } from '@shared/role-editor-draft'
+import { settingsPlace } from '@shared/settings-catalog'
 import type { AgentId } from '@shared/thread'
 import { dialogOpen } from '@renderer/lib/overlay-layers'
 import { Icon } from '@renderer/components/affect/app-shell'
@@ -37,6 +41,7 @@ import {
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
 import { toast } from '@renderer/components/ui/toast'
+import { SheetTextarea } from '@renderer/components/ui/themed-field'
 import { UnsavedDot } from '@renderer/components/unsaved-prompt'
 import { rawChoiceModelId } from '@renderer/features/session/composer/model-list'
 import { isSelect } from '@renderer/features/session/composer/options'
@@ -49,7 +54,8 @@ import { agentsOn, usableAgents, useAgentsStore } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { loadKettuRoles } from '@renderer/stores/kettu-roles'
 import { runWithoutUnsavedGuard, useUnsavedGuard } from '@renderer/stores/unsaved-guard'
-import { settingsBack } from '@renderer/stores/view'
+import { settingsBack, useViewStore } from '@renderer/stores/view'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { ControlError, DangerButton, SetButton, SetInput, SettingSelect } from '../controls'
 import { Group, ItemPageHeader } from '../rows'
 import {
@@ -57,6 +63,7 @@ import {
   ROLE_EDITOR_ITEM_EDIT_PREFIX,
   ROLE_EDITOR_ITEM_TEMPLATE_PREFIX,
   ROLE_STARTER_TEMPLATES,
+  roleEditItem,
   type RoleStarterTemplateKey,
 } from './role-templates'
 
@@ -100,20 +107,12 @@ function toRoleDraftFields(draft: {
   }
 }
 
-interface InitialDraft {
+interface InitialDraft extends RoleDraftFields {
   mode: 'create' | 'edit' | 'copy'
   previousSlug: string | null
-  title: string
-  slug: string
   slugTouched: boolean
-  description: string
-  agent: string
-  model: string
-  effort: string
-  skills: string
-  mcp: string
-  instructions: string
-  sourcePluginTitle?: string
+  /** What a copy was made from: a plugin, or one of the user's own roles. */
+  source?: { kind: 'plugin' | 'user'; title: string }
 }
 
 export function RoleEditorPage({
@@ -127,6 +126,7 @@ export function RoleEditorPage({
   occupiedSlugs?: readonly string[]
   onChanged: () => Promise<void>
 }) {
+  const levelName = useLevelName()
   const { t } = useTranslation(['settings', 'common'])
   const scope = useHostScope()
   const { hostId, request } = scope
@@ -147,16 +147,8 @@ export function RoleEditorPage({
         return {
           mode: 'edit',
           previousSlug: found.slug,
-          title: found.title,
-          slug: found.slug,
           slugTouched: true,
-          description: found.description,
-          agent: found.suggests.agent ?? '',
-          model: found.suggests.model ?? '',
-          effort: found.suggests.effort ?? '',
-          skills: found.needs.skills.join(', '),
-          mcp: found.needs.mcp.join(', '),
-          instructions: found.body,
+          ...roleDraftFields(found),
         }
       }
     }
@@ -167,17 +159,16 @@ export function RoleEditorPage({
         return {
           mode: 'copy',
           previousSlug: null,
-          title: found.title,
-          slug: pickUniqueCopySlug(found.slug, existingUserSlugs),
           slugTouched: true,
-          description: found.description,
-          agent: found.suggests.agent ?? '',
-          model: found.suggests.model ?? '',
-          effort: found.suggests.effort ?? '',
-          skills: found.needs.skills.join(', '),
-          mcp: found.needs.mcp.join(', '),
-          instructions: found.body,
-          ...(found.origin.kind === 'plugin' ? { sourcePluginTitle: found.origin.title } : {}),
+          ...roleCopyDraft(found, roles, existingUserSlugs, (name, n) =>
+            n === 1
+              ? t('roles.editor.copyName', { name })
+              : t('roles.editor.copyNameNumbered', { name, n }),
+          ),
+          source:
+            found.origin.kind === 'plugin'
+              ? { kind: 'plugin', title: found.origin.title }
+              : { kind: 'user', title: found.title },
         }
       }
     }
@@ -259,6 +250,8 @@ export function RoleEditorPage({
     setError(null)
   }
   const effectivePreviousSlug = persistedSlug ?? initial.previousSlug
+  // Once saved it is a role being edited, though `item` may still name what it was before.
+  const mode = persistedSlug === null ? initial.mode : 'edit'
 
   const agents = useAgentsStore(
     useShallow((s) => {
@@ -271,8 +264,8 @@ export function RoleEditorPage({
   )
   const modelChoices = useMemo(() => {
     const opt = selectedAgentOptions?.config.find((o) => o.category === 'model' && isSelect(o))
-    return opt?.choices ?? []
-  }, [selectedAgentOptions])
+    return (opt?.choices ?? []).filter((c) => !c.shownAs || c.value === model)
+  }, [selectedAgentOptions, model])
 
   const modelDisambiguators = useMemo(
     () =>
@@ -372,6 +365,7 @@ export function RoleEditorPage({
   const baselineRef = useRef<RoleDraftFields>(baseline)
   const mountedRef = useRef(true)
   const savingRef = useRef(false)
+  const savedRef = useRef<{ item: string; slug: string } | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -379,6 +373,22 @@ export function RoleEditorPage({
       mountedRef.current = false
     }
   }, [])
+
+  // Settings keeps its place when it closes. The page is keyed by that place, so it can take the
+  // saved slug only once the editor is gone, or what was typed since the save would be lost.
+  useEffect(
+    () => () => {
+      const saved = savedRef.current
+      if (saved === null) return
+      const { settings } = useViewStore.getState()
+      const from = settingsPlace('roles', saved.item)
+      if (settings.section !== from.section || settings.item !== from.item) return
+      useViewStore.setState({
+        settings: { ...settings, ...settingsPlace('roles', roleEditItem(saved.slug)) },
+      })
+    },
+    [],
+  )
 
   useLayoutEffect(() => {
     draftRef.current = currentDraft
@@ -411,36 +421,13 @@ export function RoleEditorPage({
       setError(null)
       const savedSnapshot = currentDraft
       const savedSlug = trimmedSlug
-      const wasExisting = initial.mode === 'edit' || persistedSlug !== null
-      const cleanAgent = normalizeRoleOneLine(agent)
-      const cleanModel = normalizeRoleOneLine(model)
-      const cleanEffort = normalizeRoleOneLine(effort)
-      const suggests = {
-        ...(cleanAgent ? { agent: cleanAgent } : {}),
-        ...(cleanModel ? { model: cleanModel } : {}),
-        ...(cleanEffort ? { effort: cleanEffort } : {}),
-      }
-      const needs = {
-        ...(parsedSkills.length > 0 ? { skills: parsedSkills } : {}),
-        ...(parsedMcp.length > 0 ? { mcp: parsedMcp } : {}),
-      }
-      const cleanTitle = normalizeRoleOneLine(title)
-      const cleanDescription = normalizeRoleOneLine(description)
-      const params: SaveKettuRoleParams = {
-        slug: savedSlug,
-        ...(effectivePreviousSlug ? { previousSlug: effectivePreviousSlug } : {}),
-        title: cleanTitle,
-        ...(cleanDescription ? { description: cleanDescription } : {}),
-        ...(Object.keys(suggests).length > 0 ? { suggests } : {}),
-        ...(parsedSkills.length > 0 || parsedMcp.length > 0
-          ? { needs: { skills: needs.skills ?? [], mcp: needs.mcp ?? [] } }
-          : {}),
-        body: instructions.replace(/\r\n?/g, '\n').trim(),
-      }
+      const wasExisting = mode === 'edit'
+      const params = roleSaveParams(currentDraft, effectivePreviousSlug)
       try {
         await request('roles.save', params)
         if (mountedRef.current) {
           setPersistedSlug(savedSlug)
+          savedRef.current = { item, slug: savedSlug }
           setBaseline(savedSnapshot)
           baselineRef.current = savedSnapshot
         }
@@ -471,22 +458,14 @@ export function RoleEditorPage({
       }
     },
     [
-      agent,
       canSubmit,
       currentDraft,
-      description,
       effectivePreviousSlug,
-      effort,
-      initial.mode,
-      instructions,
-      model,
-      parsedMcp,
-      parsedSkills,
-      persistedSlug,
+      item,
+      mode,
       refreshHostRoles,
       request,
       t,
-      title,
       trimmedSlug,
     ],
   )
@@ -514,16 +493,20 @@ export function RoleEditorPage({
   }
 
   const pageTitle =
-    initial.mode === 'edit'
+    mode === 'edit'
       ? t('roles.editor.editTitle')
-      : initial.mode === 'copy'
-        ? t('roles.editor.copyTitle')
+      : mode === 'copy'
+        ? initial.source?.kind === 'user'
+          ? t('roles.editor.duplicateTitle')
+          : t('roles.editor.copyTitle')
         : t('roles.editor.newTitle')
 
   const pageSubtitle =
-    initial.mode === 'copy' && initial.sourcePluginTitle
-      ? t('roles.editor.copySubtitle', { plugin: initial.sourcePluginTitle })
-      : t('roles.editor.subtitle')
+    mode !== 'copy' || !initial.source
+      ? t('roles.editor.subtitle')
+      : initial.source.kind === 'plugin'
+        ? t('roles.editor.copySubtitle', { plugin: initial.source.title })
+        : t('roles.editor.duplicateSubtitle', { title: initial.source.title })
 
   const promptName = title.trim() || baseline.title.trim() || pageTitle
 
@@ -586,11 +569,9 @@ export function RoleEditorPage({
                   setTitle(next)
                   if (!slugTouched) {
                     const generated = slugifyRoleTitle(next)
-                    if (generated) {
-                      setSlug(generated)
-                      patchDraftRef({ title: next, slug: generated })
-                      return
-                    }
+                    setSlug(generated)
+                    patchDraftRef({ title: next, slug: generated })
+                    return
                   }
                   patchDraftRef({ title: next })
                 }}
@@ -722,10 +703,10 @@ export function RoleEditorPage({
                   { value: '', label: t('roles.editor.followModelDefault') },
                   ...effortChoices.map((choice) => ({
                     value: choice.value,
-                    label: choice.name,
+                    label: levelName(choice.value, choice.name),
                   })),
                   ...(effort && !effortChoices.some((c) => c.value === effort)
-                    ? [{ value: effort, label: effort }]
+                    ? [{ value: effort, label: levelName(effort) }]
                     : []),
                 ]}
                 onChange={(next) => {
@@ -780,8 +761,8 @@ export function RoleEditorPage({
                 })}
               </span>
             </span>
-            <textarea
-              className="ui-sg-input k-input k-input--full kro-textarea"
+            <SheetTextarea
+              className="k-input k-input--full kro-textarea"
               rows={8}
               value={instructions}
               aria-invalid={tooLarge ? 'true' : undefined}
@@ -811,7 +792,7 @@ export function RoleEditorPage({
       <ControlError error={error} wrap />
 
       <div className="kro-footer">
-        {initial.mode === 'edit' && effectivePreviousSlug && (
+        {mode === 'edit' && effectivePreviousSlug && (
           <DangerButton
             busy={deleting}
             disabled={saving || deleting}

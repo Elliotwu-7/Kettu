@@ -138,6 +138,7 @@ describe('sync provider whitelist & sanitization', () => {
         colorTheme: 'nord',
         macSyncAppBundleIcon: true,
         trayIconStyle: 'brand',
+        backgroundMotion: true,
         trayIconColor: '#3C85E9',
         textSize: 'large',
         codeSize: 'default',
@@ -145,6 +146,7 @@ describe('sync provider whitelist & sanitization', () => {
         codeBlockWrap: true,
         codeBlockExpand: false,
         zoom: 1.1,
+        uiSize: 16,
         sidebarStyle: 'activity',
         sidebarArrangement: 'flat',
         sidebarActivityTime: false,
@@ -207,6 +209,7 @@ describe('sync provider whitelist & sanitization', () => {
     expect(portable['appearance.theme']).toBe('dark')
     expect(portable['appearance.colorTheme']).toBe('nord')
     expect(portable['appearance.zoom']).toBe(1.1)
+    expect(portable['appearance.uiSize']).toBeUndefined()
     expect(portable['appearance.sidebarStyle']).toBe('activity')
     expect(portable['appearance.sidebarArrangement']).toBe('flat')
     expect(portable['appearance.sidebarActivityTime']).toBe(false)
@@ -224,12 +227,18 @@ describe('sync provider whitelist & sanitization', () => {
     // 严禁泄漏本机字段与随机添加 Agent ID
     expect(portable['updates.channel']).toBeUndefined()
     expect(portable['general.defaultAgent']).toBeUndefined()
+    expect(
+      extractPortableSettings({
+        general: { defaultAgent: null, defaultAgentUnset: 'last', lastUsedAgent: 'codex' },
+      }),
+    ).toEqual({ 'general.defaultAgent': null, 'general.defaultAgentUnset': 'last' })
     expect(portable['general.lightModel']).toBeUndefined()
     expect(portable['general.openAtLogin']).toBeUndefined()
     expect(portable['general.agentPasswords']).toBeUndefined()
     expect(portable['appearance.macSyncAppBundleIcon']).toBeUndefined()
     expect(portable['appearance.trayIconStyle']).toBeUndefined()
     expect(portable['appearance.trayIconColor']).toBeUndefined()
+    expect(portable['appearance.backgroundMotion']).toBeUndefined()
     expect(portable['general.scratchRoot']).toBeUndefined()
     expect(portable['general.scratchSessionSubdirs']).toBeUndefined()
     expect(portable['terminal.shellPath']).toBeUndefined()

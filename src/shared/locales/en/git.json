@@ -227,6 +227,8 @@
     "box": {
       "tickFiles": "Tick the files to commit",
       "writeMessage": "Write a commit message",
+      "filesChanged": "The files changed since you ticked them, so nothing was committed. Check the list and commit again.",
+      "splitPath": "{{path}} is listed twice with only one entry ticked, and a commit takes both. Nothing was committed. Untick both to commit the rest.",
       "cannotPush": "There is nowhere to push this branch from here",
       "moreWays": "More ways to commit",
       "commitPushAndPr": "Commit, push and open a pull request"
@@ -283,6 +285,7 @@
     "signInGh": "Sign in to the GitHub CLI to see pull requests:",
     "signInGitee": "Sign in to Gitee to view or create Gitee pull requests and publish repositories.",
     "configureGitee": "Sign in to Gitee",
+    "invalidToken": "The GitHub CLI has an account that works, but uses the invalid token in the {{variable}} environment variable instead. Remove {{variable}} from your system’s environment variables or your shell’s startup file, then choose Reload environment in Settings › Harnesses.",
     "copyCommand": "Copy command",
     "create": "Create pull request…",
     "blocked": {
@@ -417,6 +420,13 @@
       "draft": "Open as a draft",
       "action": "Create pull request",
       "notOnGitHub": "The branch isn’t on GitHub yet.",
+      "failure": {
+        "unknown": "Couldn’t create the pull request.",
+        "openPr": "Open pull request #{{number}}",
+        "openLink": "Open {{host}}",
+        "showOutput": "Show full output",
+        "hideOutput": "Hide full output"
+      },
       "pushesFirst": "Pushes first",
       "sameBranchNotice": "Base and head branches are both {{branch}}, so a pull request can’t be created. Choose a different base branch or switch to a feature branch first.",
       "sameBranchTitlePlaceholder": "Base and head branches are identical",
@@ -428,6 +438,9 @@
         "summaryCommits_other": "You’re on default branch {{branch}} with {{count}} unpushed commits. Create a feature branch, push and draft a PR in one step.",
         "summaryBoth": "You’re on default branch {{branch}} with {{changes}} uncommitted changes and {{commits}} unpushed commits. Create a feature branch, commit, push and draft a PR in one step.",
         "summaryResume": "Switched to {{branch}}. Finish the remaining steps to draft your PR.",
+        "notIncluded_one": "{{count}} changed file is not included in this commit.",
+        "notIncluded_other": "{{count}} changed files are not included in this commit.",
+        "nothingTicked": "No file is ticked under Changes. Tick the files to commit there first.",
         "branchLabel": "New feature branch",
         "branchPlaceholder": "e.g. feat/my-changes",
         "branchExists": "A local branch with this name already exists.",
@@ -562,6 +575,7 @@
     "stashedAndPulled": "Stashed changes and pulled",
     "pushRejected": "Push rejected · new commits on {{remote}}",
     "prCreated": "Pull request #{{number}} created",
+    "prExists": "This branch already has pull request #{{number}}",
     "createPr": "Create PR",
     "openPr": "Open",
     "pullAndRetry": "Pull and retry",
@@ -600,6 +614,8 @@
       "closed": "Closed",
       "open": "Open",
       "ready": "Ready",
+      "queue": "By queue",
+      "queued": "Queued",
       "ago": "{{when}}"
     }
   },
@@ -690,6 +706,10 @@
         "title": "Conflicts with {{base}}",
         "note": "They need resolving before it can merge."
       },
+      "failing": {
+        "title": "Checks failed",
+        "note": "It can merge once they pass."
+      },
       "checks": {
         "title": "Waiting for checks",
         "note": "It can merge once they pass."
@@ -745,16 +765,57 @@
       "push_one": "Push {{count}} commit",
       "push_other": "Push {{count}} commits",
       "publishBranch": "Publish branch",
-      "mergeOnGitHub": "Merge on GitHub",
-      "mergeOnGitLab": "Open on GitLab",
-      "openPr": "Open pull request",
-      "openMr": "Open merge request",
       "viewPr": "View pull request",
       "viewMr": "View merge request",
       "switchTo": "Switch to {{base}}"
     },
     "reason": {
       "pushFirst": "Push the branch first"
+    }
+  },
+  "merge": {
+    "action": "Merge",
+    "way": "Merge method: {{method}}",
+    "choose": "Merge method",
+    "method": {
+      "squash": "Squash and merge",
+      "merge": "Create a merge commit",
+      "rebase": "Rebase and merge",
+      "fastForward": "Fast-forward merge"
+    },
+    "methodNote": {
+      "squash": "All commits become one",
+      "merge": "Keeps every commit",
+      "rebase": "Adds each commit on top",
+      "fastForward": "Moves the branch forward"
+    },
+    "confirm": {
+      "title": "Merge {{number}} into {{base}}?",
+      "description": "{{method}}, with the changes up to commit {{oid}}."
+    },
+    "done": "Merged {{number}} into {{base}}",
+    "failed": "Couldn't merge {{number}}: {{reason}}",
+    "queueTitle": {
+      "queue": "Merges through a queue",
+      "queued": "Waiting its turn to merge"
+    },
+    "blocker": {
+      "notOpen": "It is no longer open.",
+      "draft": "It is still a draft.",
+      "conflicts": "It has conflicts to resolve first.",
+      "checksFailed": "A check failed.",
+      "checksPending": "Checks are still running.",
+      "checksUnknown": "The state of its checks isn't known.",
+      "changesRequested": "A reviewer asked for changes.",
+      "reviewRequired": "It still needs an approval.",
+      "discussions": "Some discussions are not resolved.",
+      "behind": "The branch is behind its target branch and needs updating.",
+      "permission": "Your account isn't allowed to merge in this repository.",
+      "queued": "It is already in the merge queue.",
+      "queue": "This repository merges through a queue. Add it to the queue on the web page.",
+      "methods": "The repository's rules leave no way to merge it here.",
+      "blocked": "A protection rule of the repository isn't met yet.",
+      "unknown": "The platform is still checking whether it can merge."
     }
   },
   "tree": {

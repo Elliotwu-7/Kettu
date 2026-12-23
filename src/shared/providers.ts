@@ -53,13 +53,25 @@ export interface ModelPrice {
 
 export type ProviderModelSource = 'preset' | 'synced' | 'custom'
 
+/** What the user can edit of a model, apart from its tick. */
+export type ModelEditField = 'name' | 'contextWindow' | 'price' | 'reasoning'
+
+/**
+ * True for a field the user set and false for one the user gave back to the provider. A field of a
+ * model that an earlier version marked as a whole is `maybe` edited, and so keeps its value, until
+ * a listing or a preset tells whether it is the provider's own.
+ */
+export type ModelEdits = Partial<Record<ModelEditField, boolean | 'maybe'>>
+
 export interface ProviderModel {
   /** Upstream model id without any `<provider>/` prefix. */
   id: string
   /** Optional display label; falls back to `id`. */
   name?: string
-  /** Context window in tokens, or null when unknown and awaiting user input. */
+  /** Context window in tokens, or null when unknown. */
   contextWindow: number | null
+  /** True when `contextWindow` comes from public model data, not from the provider or the user. */
+  contextFilled?: boolean
   /** Maximum output tokens when known. */
   maxOutputTokens?: number | null
   /** Whether this model supports reasoning / extended thinking. */
@@ -70,6 +82,8 @@ export interface ProviderModel {
   protocols?: readonly ProviderProtocol[]
   /** Price per million tokens in the provider's currency, or null when unpriced. */
   price: ModelPrice | null
+  /** True when the user took the price out, so no listing or preset fills it in again. */
+  priceCleared?: boolean
   /** Whether this model is shown in session model menus. */
   enabled: boolean
   /** Highlighted during preset setup. */
@@ -77,10 +91,22 @@ export interface ProviderModel {
   source: ProviderModelSource
   /** Flagged when a `/v1/models` sync newly discovered this model. */
   isNew?: boolean
+  /** When `isNew` was set, in ms since the epoch; a model stops being new after a week. */
+  newSince?: number
   /** Flagged when a `/v1/models` sync no longer sees this model upstream. */
   missingUpstream?: boolean
-  /** Preserves user edits when following preset manifest updates. */
+  /** When a sync first missed this model, in ms since the epoch. */
+  missingSince?: number
+  /** The user changed the model: some of its fields, as `edits` tells, or its tick. */
   userModified?: boolean
+  /** Set by the host on a `userModified` model whose tick is all the user is known to have changed. */
+  onlyTicked?: boolean
+  /** The fields the user edited, kept by the host. Read it through `modelEdits`. */
+  edits?: ModelEdits
+  /** What the provider last said about the edited fields, kept by the host. */
+  reported?: Partial<
+    Pick<ProviderModel, 'name' | 'contextWindow' | 'price' | 'reasoning' | 'reasoningLevels'>
+  >
 }
 
 /** Public key state sent to clients; never contains the secret. */
@@ -90,6 +116,11 @@ export interface ProviderKeySummary {
   last4: string | null
   /** True when kept in an unencrypted owner-only file (such as on the daemon). */
   plainText?: boolean
+  /**
+   * True while the key, or a header that holds one, was entered for another address: it is not used
+   * until the user confirms it for this one or enters it again.
+   */
+  unconfirmed?: boolean
 }
 
 export interface ProviderBalancePart {
@@ -112,7 +143,9 @@ export interface ProviderBalance {
    */
   scope?: ProviderBalanceScope
   parts?: readonly ProviderBalancePart[]
+  /** When the amount was read. */
   fetchedAt: number
+  /** Why the last read failed. An amount beside it is the last one read, at `fetchedAt`. */
   error: string | null
 }
 
@@ -183,6 +216,14 @@ export interface ProviderStatus {
   httpStatus?: number | null
   protocols?: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>>
 }
+
+/**
+ * What happens with models the provider adds later: all of them go into the menu, only the ones of
+ * a series that is already in it, or none.
+ */
+export type ProviderNewModels = 'all' | 'series' | 'none'
+
+export const PROVIDER_NEW_MODELS: readonly ProviderNewModels[] = ['all', 'series', 'none']
 
 export interface ProviderBudget {
   monthlyAmount: number
@@ -277,6 +318,8 @@ export interface ModelProvider {
   presetId: string | null
   /** Optional selected route id from `preset.routes` when configured from a multi-route preset. */
   routeId?: string | null
+  /** True when the user set addresses of their own, which preset updates leave alone. */
+  endpointsModified?: boolean
   followPresetUpdates: boolean
   /** True when endpoints target loopback (`127.0.0.1`, `localhost`, `[::1]`). */
   isLocal: boolean
@@ -297,15 +340,24 @@ export interface ModelProvider {
    * a provider nobody picked from, whose unticked models are still offered.
    */
   modelsPicked?: boolean
+  /** Switched off by the user: no menu and nothing automatic offers its models. */
+  disabled?: boolean
+  /** The user's choice for models added later; absent while the catalog's size decides. */
+  newModels?: ProviderNewModels
+  /** When the provider last answered with its models, in ms since the epoch. */
+  modelsCheckedAt?: number | null
+  /** Set when an update turned it on for the agents, until the user has read so. */
+  turnedOn?: boolean
   createdAt: number
   updatedAt: number
 }
 
 /** The part of a provider that says which of its models are offered. */
-export type ProviderModelSelection = Pick<ModelProvider, 'models' | 'modelsPicked'>
+export type ProviderModelSelection = Pick<ModelProvider, 'models' | 'modelsPicked' | 'disabled'>
 
-/** Whether the user unticked every model of the provider, which then offers none. */
+/** Whether the provider offers no model: it is switched off, or the user unticked all of them. */
 export function providerModelsCleared(provider: Partial<ProviderModelSelection>): boolean {
+  if (provider.disabled === true) return true
   const models = provider.models ?? []
   return provider.modelsPicked === true && models.length > 0 && !models.some((m) => m.enabled)
 }
@@ -315,6 +367,7 @@ export function providerModelsCleared(provider: Partial<ProviderModelSelection>)
  * the user has not picked any, since a large catalog arrives unticked.
  */
 export function offeredProviderModels(provider: ProviderModelSelection): ProviderModel[] {
+  if (provider.disabled === true) return []
   const available = provider.models.filter((m) => !m.missingUpstream)
   const enabled = available.filter((m) => m.enabled)
   return enabled.length > 0 || provider.modelsPicked === true ? enabled : available
@@ -340,6 +393,27 @@ export function withProviderModels<T extends ProviderModelSelection>(
   return { ...provider, models: [...models], ...(picked ? { modelsPicked: true } : {}) }
 }
 
+/** An endpoint as a key remembers it: without sign-in data, query, or a trailing slash. */
+export function providerKeyAddress(url: string): string {
+  try {
+    const parsed = new URL(url.trim())
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, '')
+  } catch {
+    return url
+      .trim()
+      .replace(/[?#].*$/, '')
+      .replace(/\/+$/, '')
+  }
+}
+
+/** The addresses of `endpoints` as a key entered for them remembers them. */
+export function providerKeyAddresses(endpoints: ProviderEndpoints): string[] {
+  const urls = Object.values(endpoints).filter(
+    (url) => typeof url === 'string' && url.trim() !== '',
+  )
+  return [...new Set(urls.map(providerKeyAddress))].sort()
+}
+
 export interface ProviderCreateInput {
   /** Optional explicit slug id; generated from presetId or name when omitted. */
   id?: string
@@ -358,6 +432,9 @@ export interface ProviderCreateInput {
   quotaSpec?: ProviderQuotaSpec | null
   budget?: ProviderBudget | null
   models?: readonly ProviderModel[]
+  /** The user ticked or unticked a model while adding it (see `ModelProvider.modelsPicked`). */
+  modelsPicked?: boolean
+  newModels?: ProviderNewModels
 }
 
 export interface ProviderUpdatePatch {
@@ -373,6 +450,12 @@ export interface ProviderUpdatePatch {
   quotaSpec?: ProviderQuotaSpec | null
   budget?: ProviderBudget | null
   models?: readonly ProviderModel[]
+  /** Those of `models` that are new: refused when the provider has one with the same id by now. */
+  addedModelIds?: readonly string[]
+  disabled?: boolean
+  /** Null goes back to what suits the catalog's size. */
+  newModels?: ProviderNewModels | null
+  turnedOn?: false
 }
 
 export type ProviderProbeMode = 'models' | 'minimal_request'
@@ -399,10 +482,14 @@ export interface ProviderDiscoveredModel {
   id: string
   name?: string
   contextWindow: number | null
+  /** True when `contextWindow` comes from public model data, not from the provider. */
+  contextFilled?: boolean
   maxOutputTokens?: number | null
   reasoning?: boolean
   reasoningLevels?: readonly ModelReasoningLevel[]
   protocols?: readonly ProviderProtocol[]
+  /** What the provider charges, when its listing says so. */
+  price?: ModelPrice
 }
 
 export type ProviderTestOutcome =
@@ -448,6 +535,11 @@ export interface ProviderSyncApplyInput {
   remove?: readonly string[]
 }
 
+export interface ProviderRefreshBalancesInput {
+  /** The providers whose balance is about to be shown or was just spent from; omit for all. */
+  providerIds?: readonly string[]
+}
+
 export interface ProviderRefreshModelsInput {
   /** Specific provider ids to refresh; omit to refresh all configured providers. */
   providerIds?: readonly string[]
@@ -457,6 +549,8 @@ export interface ProviderRefreshModelsInput {
 
 export interface ProviderRefreshModelsResult {
   updatedIds: readonly string[]
+  /** The providers that did not answer with their models; absent from an older host. */
+  failedIds?: readonly string[]
 }
 
 /** 从智能体配置文件中只读发现的第三方服务商或本地反代脱敏视图（不含明文密钥）。 */
@@ -526,6 +620,8 @@ export interface ProvidersApi {
   create(input: ProviderCreateInput): Promise<ModelProvider>
   update(providerId: string, patch: ProviderUpdatePatch): Promise<ModelProvider>
   setKey(providerId: string, apiKey: string): Promise<ModelProvider>
+  /** Uses the saved key with the addresses the user was shown. */
+  confirmKey(providerId: string, endpoints: ProviderEndpoints): Promise<ModelProvider>
   clearKey(providerId: string): Promise<ModelProvider>
   remove(providerId: string): Promise<void>
   test(input: ProviderTestInput): Promise<ProviderTestResult>

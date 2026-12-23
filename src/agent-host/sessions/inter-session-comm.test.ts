@@ -27,12 +27,11 @@ import {
 import { Diagnostics } from '../diagnostics'
 import type { HostedContext } from '../driver'
 import { Projects } from '../projects'
-import { combineReportTexts, SessionTools, type SessionToolsDeps } from '../session-tools'
-import {
-  SessionManager,
-  shouldDisableDefaultModeRequestUserInput,
-  type SessionEvents,
-} from '../sessions'
+import { SessionTools } from '../session-tools'
+import { combineReportTexts } from '../session-tools/reports'
+import type { SessionToolsDeps } from '../session-tools/types'
+import { SessionManager, shouldDisableDefaultModeRequestUserInput } from '../sessions'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 import type { ScratchFolders } from '../scratch'
 import { FakeChild, FakeClaudeSdk, type FakeQuery } from '../testing/fake-claude-sdk'
@@ -204,7 +203,10 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  for (const mgr of managers.splice(0)) mgr.shutdown()
+  // Stopping leaves the last writes to `flush`, as the host's own shutdown does.
+  const created = managers.splice(0)
+  for (const mgr of created) mgr.shutdown()
+  await Promise.all(created.map((mgr) => mgr.flush()))
   await rm(dir, { recursive: true, force: true })
 })
 
@@ -1967,7 +1969,7 @@ describe('inter-session directive vs passive notification framing (#8045)', () =
       expect((await sessions.open(remoteDelegated.id)).session.status).toBe('ready'),
     )
 
-    const pluginSessionId = await sessions.startFromPlugin('demo-plugin', {
+    const pluginSessionId = await sessions.steering.start('demo-plugin', {
       agentId: 'codex',
       projectPath: '/repo',
       prompt: 'Plugin automated task',
@@ -2194,6 +2196,7 @@ describe('running sub-session follow-up and steering stall guards (#7651)', () =
     })
     const { sessions, fake } = setup(true, undefined, {
       attachments: {
+        sent: { use: () => {}, sessionsRemoved: async () => {} },
         get: (id: string) => attachmentRecord(id),
         view: (id: string) => attachmentRecord(id),
         bytes: async () => attachGate.promise,

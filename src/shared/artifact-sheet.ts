@@ -2,6 +2,8 @@
 // formulas and styles, merges, column widths, row heights and frozen panes. Read alike by the
 // host, which checks, compares, imports and exports it, and by the viewer and the window.
 
+import { officeLosses, type OfficeLoss } from './artifact-office-file'
+
 /** A cell's value as written: text, a number, true or false, or empty. */
 export type CellValue = string | number | boolean | null
 
@@ -110,6 +112,8 @@ export interface SheetChart {
   height?: number
   /** Whether the series' names show; on when it has more than one series, and for a pie. */
   legend?: boolean
+  /** Whether rows and columns that are hidden or filtered out are drawn too; off when left out. */
+  hiddenCells?: boolean
 }
 
 /** A chart's size in pixels when the workbook gives none. */
@@ -610,7 +614,17 @@ function checkFilter(check: Check, filter: unknown, at: string): void {
 
 function checkChart(check: Check, chart: unknown, at: string): void {
   if (!isObject(chart)) return void check.add(`${at} must be {type, data, at}.`)
-  check.fields(chart, at, ['type', 'data', 'by', 'title', 'at', 'width', 'height', 'legend'])
+  check.fields(chart, at, [
+    'type',
+    'data',
+    'by',
+    'title',
+    'at',
+    'width',
+    'height',
+    'legend',
+    'hiddenCells',
+  ])
   if (!CHART_TYPES.includes(chart.type as ChartType)) {
     check.add(`${at}.type must be one of ${CHART_TYPES.join(', ')}.`)
   }
@@ -649,6 +663,9 @@ function checkChart(check: Check, chart: unknown, at: string): void {
   }
   if (chart.legend !== undefined && typeof chart.legend !== 'boolean') {
     check.add(`${at}.legend must be true or false.`)
+  }
+  if (chart.hiddenCells !== undefined && typeof chart.hiddenCells !== 'boolean') {
+    check.add(`${at}.hiddenCells must be true or false.`)
   }
 }
 
@@ -910,7 +927,8 @@ const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
 /** A CSV field as a cell: a number where it reads as one, a formula where it starts with `=`. */
 function csvCell(field: string): CellInput | undefined {
   if (field === '') return undefined
-  if (NUMBER.test(field.trim())) {
+  // A leading zero or plus is part of an id or a phone number, which a number would drop.
+  if (NUMBER.test(field.trim()) && !/^\s*(?:\+|-?0\d)/.test(field)) {
     const n = Number(field.trim())
     // Past the safe integers a double no longer tells neighbors apart, so an id stays text.
     const exact = /e/i.test(field) || Math.abs(n) <= Number.MAX_SAFE_INTEGER
@@ -921,30 +939,63 @@ function csvCell(field: string): CellInput | undefined {
 
 /**
  * A workbook of one sheet from a CSV text. Past the limits a sheet holds, the rest is left out,
- * and `cut` says that some of it was not empty.
+ * and `lost` counts what of it was not empty.
  */
-export function readCsvWorkbook(text: string, name: string): { book: Workbook; cut: boolean } {
+export function readCsvWorkbook(
+  text: string,
+  name: string,
+): { book: Workbook; lost: OfficeLoss[] } {
   const cells: Record<string, CellInput> = {}
   let count = 0
-  let cut = false
+  const past = new PastLimits()
+  let texts = 0
   parseCsv(text).forEach((fields, row) => {
     fields.forEach((field, col) => {
       const cell = csvCell(field)
       if (cell === undefined) return
-      if (row >= SHEET_LIMITS.rows || col >= SHEET_LIMITS.columns || count >= SHEET_LIMITS.cells) {
-        cut = true
+      if (past.leaves(row, col)) return
+      if (count >= SHEET_LIMITS.cells) {
+        past.cells++
         return
       }
+      if (field.length > SHEET_LIMITS.text) texts++
       cells[cellName({ row, col })] = cell
       count++
     })
   })
-  return { book: { sheets: [{ name: sheetNameFrom(name), cells }] }, cut }
+  return {
+    book: { sheets: [{ name: sheetNameFrom(name), cells }] },
+    lost: officeLosses({ ...past.counts(), texts }),
+  }
 }
 
-/** The workbook `readCsvWorkbook` makes, whether or not it holds all of the text. */
-export function csvWorkbook(text: string, name: string): Workbook {
-  return readCsvWorkbook(text, name).book
+/** Counts what a file holds past the rows, columns and cells a sheet does. */
+export class PastLimits {
+  cells = 0
+  private rows = 0
+  private lastRow = -1
+  private readonly columns = new Set<number>()
+
+  /** Whether the filled cell lies outside, counting it when it does; rows come in order. */
+  leaves(row: number, col: number): boolean {
+    if (row >= SHEET_LIMITS.rows) {
+      if (row !== this.lastRow) this.rows++
+      this.lastRow = row
+      return true
+    }
+    if (col < SHEET_LIMITS.columns) return false
+    this.columns.add(col)
+    return true
+  }
+
+  /** Forgets the last row, for the next sheet. */
+  nextSheet(): void {
+    this.lastRow = -1
+  }
+
+  counts(): { rows: number; columns: number; cells: number } {
+    return { rows: this.rows, columns: this.columns.size, cells: this.cells }
+  }
 }
 
 /** The start of `text` in at most `max` UTF-16 units, as Excel counts, with no character split. */
@@ -972,14 +1023,42 @@ export function sheetNameFrom(text: string): string {
   return isExcelName(cleaned) ? cleaned : `${cleaned}_`
 }
 
-/** A formula with the sheets it names renamed by `renamed`, whose keys are in lower case. */
-function renameInFormula(
+/**
+ * New names for the sheets among `names` whose own name does not fit, by the old one in lower case:
+ * each one a sheet may take in Excel, and unlike every other name in the workbook.
+ */
+export function renamedSheets(
+  names: readonly string[],
+  fits: (name: string) => boolean,
+): Map<string, string> {
+  const taken = new Set(names.map((name) => name.toLowerCase()))
+  const renamed = new Map<string, string>()
+  for (const name of names) {
+    if (fits(name)) continue
+    const base = sheetNameFrom(name)
+    let next = base
+    for (let n = 2; taken.has(next.toLowerCase()); n++) {
+      next = `${clipName(base, SHEET_LIMITS.name - ` ${n}`.length)} ${n}`
+    }
+    taken.add(next.toLowerCase())
+    renamed.set(name.toLowerCase(), next)
+  }
+  return renamed
+}
+
+/**
+ * A formula with the sheets it names renamed by `renamed`; its keys and `sheets`, the names of all
+ * the workbook's sheets, are in lower case.
+ */
+export function renameInFormula(
   formula: string,
   renamed: ReadonlyMap<string, string>,
   sheets: ReadonlySet<string>,
 ): string {
+  // No sheet's name holds a `[`: it starts another workbook's, whose sheets keep their names.
   const rename = (names: string[]): string | null =>
-    names.some((name) => renamed.has(name.toLowerCase()))
+    names.some((name) => renamed.has(name.toLowerCase())) &&
+    !names.some((name) => name.includes('['))
       ? `'${names
           .map((name) => renamed.get(name.toLowerCase()) ?? name)
           .join(':')
@@ -993,7 +1072,9 @@ function renameInFormula(
       if (last === undefined) return all
       if (first === undefined) return rename([last]) ?? all
       // `Jan:Mar!A1` spans sheets, while in `Jan!A1:Jan!B2` what stands before the `:` is a cell.
-      if (sheets.has(first.toLowerCase()) && !parseCell(first)) return rename([first, last]) ?? all
+      if (first.startsWith('[') || (sheets.has(first.toLowerCase()) && !parseCell(first))) {
+        return rename([first, last]) ?? all
+      }
       return `${first}:${rename([last]) ?? `${last}!`}`
     },
   )
@@ -1006,18 +1087,10 @@ function renameInFormula(
 export function withExcelNames(book: Workbook): Workbook {
   if (book.sheets.every((sheet) => isExcelName(sheet.name))) return book
   const sheets = new Set(book.sheets.map((sheet) => sheet.name.toLowerCase()))
-  const taken = new Set(sheets)
-  const renamed = new Map<string, string>()
-  for (const { name } of book.sheets) {
-    if (isExcelName(name)) continue
-    const base = sheetNameFrom(name)
-    let next = base
-    for (let n = 2; taken.has(next.toLowerCase()); n++) {
-      next = `${clipName(base, SHEET_LIMITS.name - ` ${n}`.length)} ${n}`
-    }
-    taken.add(next.toLowerCase())
-    renamed.set(name.toLowerCase(), next)
-  }
+  const renamed = renamedSheets(
+    book.sheets.map((sheet) => sheet.name),
+    isExcelName,
+  )
   const cellOf = (input: CellInput): CellInput => {
     if (typeof input === 'string') {
       return input.startsWith('=') ? renameInFormula(input, renamed, sheets) : input
@@ -1314,17 +1387,28 @@ export interface ChartData {
   series: { name: string; values: (number | null)[] }[]
 }
 
+/** Which rows and columns, from 0, a sheet does not show, hidden by hand or by its filter. */
+export interface HiddenLines {
+  row(row: number): boolean
+  column(col: number): boolean
+}
+
 /**
- * What a chart draws, from the values its cells hold now; text that is no number is a gap. Rows in
- * `hidden`, as a filter hides them, are left out, as a spreadsheet leaves out what it does not show.
+ * What a chart draws, from the values its cells hold now; text that is no number is a gap. What is
+ * `hidden` is left out, a category together with its values, unless the chart draws hidden cells.
  */
 export function chartData(
   chart: SheetChart,
   valueAt: (at: CellAt) => CellValue | undefined,
-  hidden: ReadonlySet<number> = new Set(),
+  hidden?: HiddenLines,
 ): ChartData | null {
   const parts = chartParts(chart)
   if (!parts) return null
+  const byRows = chart.by === 'rows'
+  const skipped = chart.hiddenCells ? undefined : hidden
+  // A category runs across the series, so the line it lies on is the other way than theirs.
+  const pointShown = (at: CellAt) => !(byRows ? skipped?.column(at.col) : skipped?.row(at.row))
+  const seriesShown = (at: CellAt) => !(byRows ? skipped?.row(at.row) : skipped?.column(at.col))
   const text = (value: CellValue | undefined) =>
     value === null || value === undefined ? '' : String(value)
   const number = (value: CellValue | undefined): number | null => {
@@ -1334,20 +1418,20 @@ export function chartData(
     }
     return null
   }
-  const shown = (at: CellAt) => !hidden.has(at.row)
   return {
+    // Names in a hidden row or column give way to numbers, as in Excel.
     categories: parts.categories
       ? cellsOf(parts.categories)
-          .filter(shown)
-          .map((at) => text(valueAt(at)))
+          .filter(pointShown)
+          .map((at, i) => (seriesShown(at) ? text(valueAt(at)) : String(i + 1)))
       : [],
     series: parts.series
       .map((series, i) => ({ series, i }))
-      .filter(({ series }) => shown(series.name))
+      .filter(({ series }) => seriesShown(series.name))
       .map(({ series, i }) => ({
         name: text(valueAt(series.name)) || `Series ${i + 1}`,
         values: cellsOf(series.values)
-          .filter(shown)
+          .filter(pointShown)
           .map((at) => number(valueAt(at))),
       })),
   }

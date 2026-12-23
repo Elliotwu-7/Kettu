@@ -13,7 +13,7 @@ import { useTranslation } from 'react-i18next'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { useHostContext } from '@renderer/lib/host-features'
-import { isWeb } from '@renderer/lib/platform'
+import { isMac, isWeb } from '@renderer/lib/platform'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openSettingsItem, type SettingsSection } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
@@ -29,26 +29,20 @@ import { useProvidersSection } from './providers/providers-section'
 import { useRolesSection } from './roles/roles-section'
 import { PartPage } from './part-page'
 import { ItemLine, ItemRow } from './rows'
-import {
-  useAboutSection,
-  useAccountSection,
-  useAgentsSection,
-  useAppearanceSection,
-  useArchivedSection,
-  useArtifactsSection,
-  useBrowserSection,
-  useConversationSection,
-  useGeneralSection,
-  useGitSection,
-  useHarnessesSection,
-  useHostsSection,
-  useNotificationsSection,
-  useRemoteSection,
-  useSharingSection,
-  useTerminalSection,
-  useUpdatesSection,
-  useUsageSection,
-} from './section-defs'
+import { useRemoteSection } from './remote-section-def'
+import { useAboutSection, useUpdatesSection } from './updates-section-def'
+import { useAccountSection, useUsageSection } from './account-section-def'
+import { useAgentsSection, useHarnessesSection } from './agents-section-def'
+import { useAppearanceSection } from './appearance-section-def'
+import { useArchivedSection } from './archived-section-def'
+import { useArtifactsSection } from './artifacts-section-def'
+import { useBrowserSection } from './browser-section-def'
+import { useConversationSection } from './conversation-section-def'
+import { useGeneralSection } from './general-section-def'
+import { useGitSection, useTerminalSection } from './terminal-section-def'
+import { useHostsSection } from './hosts-section-def'
+import { useNotificationsSection } from './notifications-section-def'
+import { useSharingSection } from './sharing-section-def'
 import { useShortcutsSection } from './shortcuts-section'
 import { useSshServersSection } from './ssh-servers/ssh-servers-section'
 import { useSyncSection } from './sync-section-def'
@@ -318,15 +312,15 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
           take(general, ['open-at-login', 'restore', 'auto-resume-after-update']),
         ),
         ...under(
-          // Keeps the note that remote access holds Kettu on in the background.
+          // Keeps the note on what remote access and the tray icon rule out.
           {
-            ...general.rows.find((r) => r.id === 'background')?.group,
+            ...general.rows.find((r) => r.id === (isMac ? 'background' : 'close-window'))?.group,
             id: 'window',
             label: t('general.groups.window'),
           },
           [
             ...take(appearance, ['always-on-top']),
-            ...take(general, ['background', 'confirm-quit']),
+            ...take(general, ['background', 'close-window', 'confirm-quit']),
           ],
         ),
         ...under(
@@ -387,7 +381,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
           : []),
         ...under(display, [
           ...take(general, ['thought-expand']),
-          ...take(conversation, ['thinking-translation-model']),
+          ...take(conversation, ['thinking-translation-model', 'auto-translate-thoughts']),
           ...take(general, [
             'auto-expand-tools',
             'auto-expand-depth',
@@ -406,6 +400,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
           'auto-hide-floating-board',
           'new-session-board',
           'guided-questions',
+          'archive-inactive',
         ]),
       ],
     }

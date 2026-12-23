@@ -106,6 +106,10 @@ describe('the fetch guard', () => {
 
     const publicRequests: Array<[string, RequestInit]> = [
       [
+        'https://www.kettu.sh/api/v1/marketplace/plugin-recalls',
+        { method: 'GET', headers: { accept: 'application/json', 'if-none-match': '"v1"' } },
+      ],
+      [
         'https://www.kettu.sh/api/v1/marketplace/directory?kind=workflow&sort=popular',
         { method: 'GET', headers: { accept: 'application/json' } },
       ],
@@ -138,6 +142,11 @@ describe('the fetch guard', () => {
         { method: 'GET' },
       ],
       ['https://www.kettu.sh/api/v1/marketplace/icons/a.png', { method: 'GET' }],
+      [
+        'https://www.kettu.sh/api/v1/marketplace/share/@alex/weekly-report',
+        { method: 'GET', headers: { accept: 'application/json' } },
+      ],
+      ['https://www.kettu.sh/api/v1/marketplace/share/s/8hQ2mK7xLpRt', { method: 'GET' }],
     ]
 
     // With catalog off in Local mode, even public Marketplace calls are blocked.
@@ -173,7 +182,18 @@ describe('the fetch guard', () => {
       ['https://www.kettu.sh/api/v1/marketplace/listings/abcdefgh23/installs', { method: 'POST' }],
       ['https://www.kettu.sh/api/v1/marketplace/listings/abcdefgh23/reports', { method: 'POST' }],
       ['https://www.kettu.sh/api/v1/marketplace/directory', { method: 'POST' }],
+      ['https://www.kettu.sh/api/v1/marketplace/plugin-recalls', { method: 'POST' }],
+      ['https://www.kettu.sh/api/v1/marketplace/plugin-reports', { method: 'POST' }],
+      [
+        'https://www.kettu.sh/api/v1/marketplace/plugin-recalls',
+        { method: 'GET', headers: { authorization: 'Bearer tok' } },
+      ],
       ['https://www.kettu.sh/api/v1/marketplace/listings/standings', { method: 'GET' }],
+      ['https://www.kettu.sh/api/v1/marketplace/share/s/8hQ2mK7xLpRt', { method: 'POST' }],
+      ['https://www.kettu.sh/api/v1/marketplace/share/s/8hQ2mK7xLpRt?v=1', { method: 'GET' }],
+      ['https://www.kettu.sh/api/v1/marketplace/share/s/short', { method: 'GET' }],
+      ['https://www.kettu.sh/api/v1/marketplace/share/@alex/report/files', { method: 'GET' }],
+      ['https://www.kettu.sh/api/v1/marketplace/share/@alex%2Freport', { method: 'GET' }],
       ['https://www.kettu.sh/api/v1/me', { method: 'GET' }],
       ['https://www.kettu.sh/api/oauth/token', { method: 'POST' }],
       ['https://www.kettu.sh/api/v1/shares', { method: 'POST' }],

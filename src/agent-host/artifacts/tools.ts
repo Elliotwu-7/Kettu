@@ -49,6 +49,8 @@ import {
 } from '@shared/artifact-comments'
 import { CLI_AGENTS_DEFAULT_LABEL, CLI_AGENTS_STARTER } from '@shared/cli-agents'
 import { isExternalStarter } from '@shared/external-mcp'
+import { pluginOfStarter } from '@shared/plugin-caller'
+import type { OfficeLossKind } from '@shared/artifact-office-file'
 import { SHEET_LIMITS } from '@shared/artifact-sheet'
 import {
   ARTIFACT_TYPES,
@@ -62,6 +64,7 @@ import type { Declaration } from './runtime/calls'
 import { countPages } from './pages'
 import { readSource, SourceError } from './sources'
 import { HostError } from '../errors'
+import { CanvasUnsavedError } from './live-canvas'
 import { ArtifactError, type ArtifactStore, type FoundVersion, type SessionTurn } from './store'
 import type { PluginTemplate, PluginTemplates } from './plugin-templates'
 import {
@@ -110,8 +113,15 @@ export interface ExternalCallerInfo {
   starterId: string
   /** 客户端展示名（如 `claude-code`、`cursor` 或 `External MCP`）。 */
   label: string
-  /** 接入传输类型。 */
-  transport: 'bridge' | 'http'
+  /** 接入传输类型；`plugin` 为插件脚本经 `tools.call` 发起。 */
+  transport: 'bridge' | 'http' | 'plugin'
+}
+
+/** How a caller without a session says which project a tool works in, for the error that asks. */
+export function projectHint({ transport }: ExternalCallerInfo): string {
+  return transport === 'plugin'
+    ? 'Name the project in the call: tools.call(name, input, { project }).'
+    : 'Connect from a registered project folder (stdio bridge) or pass the X-Kettu-Project HTTP header.'
 }
 
 /**
@@ -133,6 +143,8 @@ export interface ArtifactToolsDeps {
   store: ArtifactStore
   /** A session's title, null for one without a title, or undefined for one Kettu forgot. */
   sessionTitle(sessionId: string): string | null | undefined
+  /** The title of the plugin that wrote an artifact; null for one that is gone. */
+  pluginTitle?(pluginId: string): string | null
   /**
    * The session's running turn, compared by identity, so that what it reads or writes counts as
    * using the artifact only while that same turn runs. Null between turns.
@@ -1356,6 +1368,9 @@ export class ArtifactTools {
       settle?.(false)
       if (error instanceof ToolError) return failure(error)
       if (error instanceof ArtifactError) return failure(await this.refusal(caller, error, input))
+      if (error instanceof CanvasUnsavedError) {
+        return failure(new ToolError('conflict', error.english))
+      }
       // A canvas the live document refused, such as an operation that would break it.
       if (error instanceof HostError && error.code === 'invalid_params') {
         const reason =
@@ -1492,6 +1507,8 @@ export class ArtifactTools {
     if (sessionId === null || sessionId === NO_SESSION) return 'user'
     if (sessionId === CLI_AGENTS_STARTER) return CLI_AGENTS_DEFAULT_LABEL
     if (isExternalStarter(sessionId)) return 'External MCP'
+    const pluginId = pluginOfStarter(sessionId)
+    if (pluginId !== null) return this.deps.pluginTitle?.(pluginId) ?? 'A plugin'
     const known = this.deps.sessionTitle(sessionId)
     if (known === undefined) return 'Deleted session'
     return known ?? 'Untitled session'
@@ -1509,8 +1526,7 @@ export class ArtifactTools {
   private requireProject(caller: Caller): string {
     if (caller.external && caller.project === '') {
       throw invalid(
-        'Creating an artifact from external MCP requires a project directory. Connect from a ' +
-          'registered project folder (stdio bridge) or pass the X-Kettu-Project HTTP header.',
+        `Creating an artifact outside a session needs a project. ${projectHint(caller.external)}`,
       )
     }
     return caller.project
@@ -1767,8 +1783,7 @@ export class ArtifactTools {
     if (caller.external && dir === '') {
       throw new ToolError(
         'invalid',
-        `${path}: reading local source files requires a working directory (connect from a ` +
-          'project folder or set the X-Kettu-Project HTTP header).',
+        `${path}: reading a source file needs a project’s folder. ${projectHint(caller.external)}`,
       )
     }
     try {
@@ -1821,6 +1836,11 @@ export class ArtifactTools {
     const offset = optionalNumber(o, 'offset', 0) ?? 0
     const limit = optionalNumber(o, 'limit', 1, MAX_READ_CHARS) ?? READ_CHARS
     const reader = this.turn(caller)
+    if (version === undefined) {
+      await this.deps.store.canvases.beforeRead(artifactId, () =>
+        this.deps.store.get(artifactId, this.projectReach(caller)),
+      )
+    }
     const found = await this.deps.store.read(artifactId, {
       ...this.projectReach(caller),
       ...(version === undefined ? {} : { version }),
@@ -2665,6 +2685,9 @@ export class ArtifactTools {
   }
 }
 
+/** What an agent is told of rather than left without: it can split the file. */
+const PAST_LIMITS: readonly OfficeLossKind[] = ['rows', 'columns', 'cells', 'sheets', 'texts']
+
 /**
  * A sheet given as one .csv or .xlsx file instead of its workbook.json: the file converted in its
  * place, as the type takes its content.
@@ -2684,9 +2707,13 @@ async function sheetFromFile(
   }
   const [path, bytes] = given[0]!
   const read = await readSheetFile(path, bytes)
-  if (read && 'failed' in read && read.failed === 'too_large') {
+  const over =
+    read && 'failed' in read
+      ? read.failed === 'too_large'
+      : read?.lost?.some(({ kind }) => PAST_LIMITS.includes(kind))
+  if (over) {
     throw invalid(
-      `${path} is over the most a sheet holds: ${SHEET_LIMITS.rows} rows, ${SHEET_LIMITS.columns} columns, ${SHEET_LIMITS.cells} filled cells and 20 MiB.`,
+      `${path} is over the most a sheet holds: ${SHEET_LIMITS.sheets} sheets, ${SHEET_LIMITS.rows} rows, ${SHEET_LIMITS.columns} columns, ${SHEET_LIMITS.cells} filled cells and 20 MiB.`,
     )
   }
   if (!read || 'failed' in read) {

@@ -1,8 +1,8 @@
 import { create } from 'zustand'
-import type { AgentOptions, SessionSummary } from '@shared/agent-host'
+import type { AgentOptions, OptionsRefresh, SessionSummary } from '@shared/agent-host'
 import { CODEX_COLLABORATION_OPTION_ID, modeOptionIdFor } from '@shared/permission-modes'
 import type { AgentId } from '@shared/thread'
-import { host, hostAt } from '@renderer/lib/host'
+import { errorMessage, host, hostAt } from '@renderer/lib/host'
 
 export type OptionValues = Record<string, string | boolean>
 
@@ -42,6 +42,8 @@ interface AgentOptionsStore {
   loaded: boolean
   /** Each other host's cached options, by its id, once read. */
   hosts: Record<string, OptionsById>
+  /** The other hosts whose last options read failed. */
+  hostsFailed: Record<string, true>
   /** Why the last load failed; New session then starts each agent with its own defaults. */
   error: string | null
   /** What New session set for each agent, by `agentKey`, and the agent has not answered yet. */
@@ -55,6 +57,7 @@ export const useAgentOptionsStore = create<AgentOptionsStore>()(() => ({
   byId: {},
   loaded: false,
   hosts: {},
+  hostsFailed: {},
   error: null,
   picks: {},
   prepared: null,
@@ -70,7 +73,7 @@ export async function loadAgentOptions(): Promise<void> {
       error: null,
     })
   } catch (error) {
-    useAgentOptionsStore.setState({ loaded: true, error: String(error) })
+    useAgentOptionsStore.setState({ loaded: true, error: errorMessage(error) })
     throw error
   }
 }
@@ -92,9 +95,15 @@ export function readHostAgentOptions(
     } finally {
       if (!options?.shouldApply || options.shouldApply()) {
         // A failed read still counts as read, so the menu shows each agent's own defaults.
-        useAgentOptionsStore.setState((s) => ({
-          hosts: { ...s.hosts, [hostId]: byId ?? s.hosts[hostId] ?? {} },
-        }))
+        useAgentOptionsStore.setState((s) => {
+          const hostsFailed = { ...s.hostsFailed }
+          if (byId) delete hostsFailed[hostId]
+          else hostsFailed[hostId] = true
+          return {
+            hosts: { ...s.hosts, [hostId]: byId ?? s.hosts[hostId] ?? {} },
+            hostsFailed,
+          }
+        })
       }
     }
   })().finally(() => {
@@ -102,6 +111,17 @@ export function readHostAgentOptions(
   })
   hostOptionReads.set(hostId, run)
   return run
+}
+
+/** Has the agent's models read now, and shows them with the time they were read. */
+export async function refreshAgentOptions(
+  hostId: string | null,
+  agentId: AgentId,
+): Promise<OptionsRefresh> {
+  const result = await hostAt(hostId, 'agents.refreshOptions', { agentId })
+  // An unchanged list is not sent again, so the time it was read has to be asked for.
+  if (result === 'read') await (hostId === null ? loadAgentOptions() : readHostAgentOptions(hostId))
+  return result
 }
 
 export function forgetHostAgentOptions(hostId: string): void {
@@ -133,6 +153,14 @@ export function optionsLoaded(
   hostId: string | null,
 ): boolean {
   return hostId === null ? s.loaded : hostId in s.hosts
+}
+
+/** Whether the last read of the host's cached options failed, so what they lack is unknown. */
+export function optionsFailed(
+  s: Pick<AgentOptionsStore, 'error' | 'hostsFailed'>,
+  hostId: string | null,
+): boolean {
+  return hostId === null ? s.error !== null : s.hostsFailed[hostId] === true
 }
 
 /** What New session set for the agent on the host named, which the agent has not answered yet. */

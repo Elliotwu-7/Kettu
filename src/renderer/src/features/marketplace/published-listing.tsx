@@ -25,6 +25,7 @@ import {
 } from '@shared/market-publish'
 import { Dropdown, Icon, type MenuItem } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
+import { EmptyNote } from '@renderer/components/ui/empty'
 import { bytes, count, monthDay } from '@renderer/lib/format'
 import { isWeb } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
@@ -40,6 +41,7 @@ import {
   useRelist,
   useUnlist,
 } from './published-hooks'
+import { ProblemList } from './publish-parts'
 import { FindingsList } from './published-findings'
 import { previewItem } from './published-keys'
 import { MoreMenu } from './published'
@@ -57,6 +59,8 @@ import {
   VISIBILITY_ICON,
 } from './published-model'
 import { ListingFrame, ListingSkeleton } from './parts'
+import { CopyLinkButton } from './share-link'
+import { RevokedNote, SourceBox, SourceDraftRows } from './source-drafts'
 import { ItemTile } from './tiles'
 
 function kindLabelFor(
@@ -86,13 +90,14 @@ export function PublishedListingPage({ id, back }: { id: string; back: () => voi
         {loading || !published ? (
           <ListingSkeleton />
         ) : (
-          <div className="ui-as-empty">
-            <b className="ui-as-empty__title">{t('published.listing.missingTitle')}</b>
-            <p className="ui-as-empty__text">{t('published.listing.missingText')}</p>
+          <EmptyNote
+            title={t('published.listing.missingTitle')}
+            text={t('published.listing.missingText')}
+          >
             <Button size="md" variant="secondary" onClick={back}>
               {t('published.listing.backToPublished')}
             </Button>
-          </div>
+          </EmptyNote>
         )}
       </ListingFrame>
     )
@@ -139,7 +144,9 @@ function ListingDetail({
       ? t('redesign.you.visPublic')
       : listing.visibility === 'private'
         ? t('redesign.you.visPrivate')
-        : t('redesign.you.visUnlisted')
+        : listing.visibility === 'link'
+          ? t('published.visibility.link')
+          : t('redesign.you.visUnlisted')
 
   const visibilityDesc =
     listing.visibility === 'public'
@@ -149,8 +156,8 @@ function ListingDetail({
         : t('redesign.listing.visUnlistedDesc')
 
   const openFix = () => {
-    if (origin?.path && !isWeb) openPublishFolder({ path: origin.path, draftId: null })
-    else if (refused && !isWeb) openPublishFolder({ path: refused.path, draftId: refused.id })
+    if (refused && !isWeb) openPublishFolder({ path: refused.path, draftId: refused.id })
+    else if (origin?.path && !isWeb) openPublishFolder({ path: origin.path, draftId: null })
     else setDialog({ kind: 'details', listing })
   }
 
@@ -243,6 +250,7 @@ function ListingDetail({
               )}
             />
           )}
+          {!listing.takenDown && <CopyLinkButton url={listing.shareUrl} size="sm" />}
           <MoreMenu label={t('published.table.more', { name: listing.name })} items={menu} />
         </div>
       </header>
@@ -255,6 +263,8 @@ function ListingDetail({
           </span>
         </div>
       )}
+
+      <RevokedNote listing={listing} />
 
       {closed && !listing.takenDown && (
         <div className="mx-note" data-tone="warn" role="status">
@@ -287,6 +297,7 @@ function ListingDetail({
           <section>
             <h2>{t('published.listing.versions')}</h2>
             <div ref={glideListRows} className="mx-list">
+              <SourceDraftRows listing={listing} />
               {refused && (
                 <div className="mx-row" data-plain="">
                   <div className="mx-row__text">
@@ -298,6 +309,7 @@ function ListingDetail({
                       </span>
                     </b>
                     {refused.error && <small data-selectable="">{refused.error}</small>}
+                    <ProblemList problems={refused.problems} />
                   </div>
                   <div className="mx-row__end">
                     <Button size="sm" variant="secondary" onClick={openFix}>
@@ -328,6 +340,8 @@ function ListingDetail({
               <ChecksBox listing={listing} version={checksVersion} />
             </div>
           )}
+
+          <SourceBox listing={listing} />
 
           <div className="mx-box">
             <h3>{t('redesign.listing.whoCanFind')}</h3>
@@ -518,6 +532,16 @@ function ListingVersionRow({
     detailParts.push(version.notes)
   } else if (!isCurrent && live && replacedBy) {
     detailParts.push(t('redesign.listing.replacedBy', { version: replacedBy }))
+  }
+  if (version.source) {
+    // A private repository's name stays off the page, which can be on a shared screen.
+    const { repository, folder, tag, commit } = version.source
+    const named = listing.source?.private ? undefined : repository
+    detailParts.push(
+      [named && folder ? `${named}/${folder}` : named, tag, commit.slice(0, 7)]
+        .filter(Boolean)
+        .join(' · '),
+    )
   }
 
   const showPrivateFindings =

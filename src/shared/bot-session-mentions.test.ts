@@ -11,12 +11,15 @@ import {
   isSessionMentionRef,
   rebaseSessionMentions,
   referencedSessionMentions,
+  resolveParentSession,
   restoreSessionMentionTokens,
+  restoreWithheldSessionMentions,
   serializeSessionMentionsPrompt,
   sessionMentionToken,
   splitSessionMentionsPrompt,
   toClientHostId,
   toComposerHostId,
+  withholdSessionMentions,
   type BotSessionMentionCandidate,
   type SessionMentionRef,
 } from './bot-session-mentions'
@@ -612,6 +615,21 @@ describe('session mentions across hosts and equal titles', () => {
 })
 
 describe('filterMentionableSessions (regular chats)', () => {
+  it('lists what a host found for the query without matching it again (#9508)', () => {
+    const candidates = [
+      makeCandidate({ sessionId: 'by_branch', title: 'Old chat', archivedAt: 1 }),
+      makeCandidate({ sessionId: 'unmatched', title: 'Other chat', archivedAt: 1 }),
+      makeCandidate({ sessionId: 'by_title', title: 'Payments', archivedAt: 1 }),
+      makeCandidate({ sessionId: 'hidden', origin: 'bot_main', archivedAt: 1 }),
+    ]
+    const { all } = filterMentionableSessions(candidates, {
+      includeArchived: true,
+      query: 'payments',
+      matchedIds: new Set(['by_branch', 'hidden']),
+    })
+    expect(all.map((row) => row.sessionId).sort()).toEqual(['by_branch', 'by_title'])
+  })
+
   it('filters candidates, includes no-project and project-visible bot_work, and enforces exclusions', () => {
     const candidates: BotSessionMentionCandidate[] = [
       makeCandidate({ sessionId: 'current', title: 'Current chat', updatedAt: 900 }),
@@ -646,7 +664,15 @@ describe('filterMentionableSessions (regular chats)', () => {
         sessionId: 'child_session',
         title: 'Child session',
         parentId: 'proj_recent',
-        updatedAt: 960,
+        parent: { title: 'Idle in  project', private: false },
+        updatedAt: 450,
+      }),
+      makeCandidate({
+        sessionId: 'bot_child',
+        title: 'Child of private Bot work',
+        parentId: 'proj_bot_work_private',
+        parent: { title: 'Bot private task', private: true },
+        updatedAt: 965,
       }),
       makeCandidate({ sessionId: 'subagent', origin: 'subagent', updatedAt: 970 }),
       makeCandidate({ sessionId: 'bot_main', origin: 'bot_main', updatedAt: 980 }),
@@ -692,7 +718,15 @@ describe('filterMentionableSessions (regular chats)', () => {
       'proj_approval',
       'proj_running',
       'proj_recent',
+      'child_session',
       'proj_bot_work_visible',
+    ])
+    expect(withoutArchived.thisProject.map((r) => r.parentTitle)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      'Idle in project',
+      undefined,
     ])
     // Within other: offline session kept with offline=true (not running), scratch included.
     expect(withoutArchived.other.map((r) => r.sessionId)).toEqual([
@@ -753,6 +787,19 @@ describe('filterMentionableSessions (regular chats)', () => {
     expect(
       isMentionableRegularCandidate(makeCandidate({ origin: 'user', parentId: 'parent_1' })),
     ).toBe(false)
+    const child = (overrides: Partial<BotSessionMentionCandidate>) =>
+      makeCandidate({
+        parentId: 'parent_1',
+        parent: { title: 'Parent', private: false },
+        ...overrides,
+      })
+    expect(isMentionableRegularCandidate(child({}))).toBe(true)
+    expect(isMentionableRegularCandidate(child({}), { excludeSessionId: 'sess_1' })).toBe(false)
+    expect(isMentionableRegularCandidate(child({ archivedAt: 1 }))).toBe(false)
+    expect(isMentionableRegularCandidate(child({ archivedAt: 1 }), { includeArchived: true })).toBe(
+      true,
+    )
+    expect(isMentionableRegularCandidate(child({ origin: 'subagent' }))).toBe(false)
     expect(
       isMentionableRegularCandidate(
         makeCandidate({ origin: 'bot_work', botWorkVisibility: 'project' }),
@@ -779,5 +826,87 @@ describe('filterMentionableSessions (regular chats)', () => {
         botHomeHostId: null,
       }),
     ).toBeNull()
+  })
+})
+
+describe('resolveParentSession', () => {
+  type Known = { title: string; parentId: string | null; origin: 'user' | 'bot_main' | 'bot_work' }
+  const known: Record<string, Known> = {
+    top: { title: 'Top', parentId: null, origin: 'user' },
+    nested: { title: 'Nested', parentId: 'top', origin: 'user' },
+    chat: { title: 'Bot chat', parentId: null, origin: 'bot_main' },
+    shownWork: { title: 'Shown work', parentId: 'chat', origin: 'bot_work' },
+    privateWork: { title: 'Private work', parentId: 'chat', origin: 'bot_work' },
+    underPrivate: { title: 'Under private', parentId: 'privateWork', origin: 'user' },
+    orphan: { title: 'Orphan', parentId: 'gone', origin: 'user' },
+    loop: { title: 'Loop', parentId: 'loop', origin: 'user' },
+  }
+  const parentOf = (parentId: string | null) =>
+    resolveParentSession(
+      { parentId },
+      (id) => known[id],
+      (work) => work.title === 'Shown work',
+    )
+
+  it('keeps sub-sessions of what a Bot holds private, at any depth, out of reach', () => {
+    expect(parentOf(null)).toBeNull()
+    expect(parentOf('top')).toEqual({ title: 'Top', private: false })
+    expect(parentOf('nested')).toEqual({ title: 'Nested', private: false })
+    expect(parentOf('shownWork')).toEqual({ title: 'Shown work', private: false })
+    expect(parentOf('chat')?.private).toBe(true)
+    expect(parentOf('privateWork')?.private).toBe(true)
+    expect(parentOf('underPrivate')?.private).toBe(true)
+  })
+
+  it('counts an ancestor it cannot find as private', () => {
+    expect(parentOf('gone')).toEqual({ title: null, private: true })
+    expect(parentOf('orphan')?.private).toBe(true)
+    expect(parentOf('loop')?.private).toBe(true)
+  })
+})
+
+describe('withheld session references', () => {
+  const ref = (id: string): SessionMentionRef => ({
+    kind: 'session',
+    id,
+    sessionId: `sess_${id}`,
+    hostId: null,
+    projectPath: '/Users/dev/kettu',
+    projectName: 'kettu',
+    title: `Title ${id}`,
+  })
+  const refs = [ref('a'), ref('b')]
+  const text = 'Compare [[session:a]] with [[session:b]] today'
+  const withholdB = () => withholdSessionMentions(text, refs, (item) => item.id === 'b')
+
+  it('removes only the withheld tokens and puts them back exactly', () => {
+    const out = withholdB()
+    expect(out.text).toBe('Compare [[session:a]] with  today')
+    expect(out.refs).toEqual([refs[0]])
+    expect(restoreWithheldSessionMentions(out.text, out.refs, out.withheld!)).toEqual({
+      text,
+      refs,
+    })
+    expect(withholdSessionMentions(text, refs, () => false)).toEqual({ text, refs, withheld: null })
+  })
+
+  it('keeps edits made around the withheld places', () => {
+    const { refs: kept, withheld } = withholdB()
+    const restore = (edited: string) => restoreWithheldSessionMentions(edited, kept, withheld!).text
+    expect(restore('Please compare [[session:a]] with  today')).toBe(
+      'Please compare [[session:a]] with [[session:b]] today',
+    )
+    expect(restore('Compare [[session:a]] with  today and tomorrow')).toBe(
+      'Compare [[session:a]] with [[session:b]] today and tomorrow',
+    )
+    expect(restore('')).toBe('')
+  })
+
+  it('restores a draft that held nothing but references', () => {
+    const out = withholdSessionMentions('[[session:a]] [[session:b]]', refs, () => true)
+    expect(out.text).toBe(' ')
+    expect(restoreWithheldSessionMentions('', [], out.withheld!).text).toBe(
+      '[[session:a]][[session:b]]',
+    )
   })
 })

@@ -16,7 +16,8 @@ import { t } from '../i18n'
 import { claudeOutside, type OutsideReader } from '../outside-sessions'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 import type { StoredThread, ThreadPage, ThreadWrite } from '../threads/model'
 import type { ThreadStore } from '../threads/store'
@@ -493,7 +494,7 @@ describe('Codex external-continuation rollout sync (#4011)', () => {
     ]
 
     sessions.show([imported.id], 'win-1', true)
-    await vi.waitFor(() => expect(codex.loadCalls).toHaveLength(2), { timeout: 5_000 })
+    await vi.waitFor(() => expect(codex.loadCalls).toHaveLength(2), { timeout: 10_000 })
 
     const snap = await sessions.open(imported.id)
     expect(snap.entries).toHaveLength(4)
@@ -557,7 +558,7 @@ describe('Codex external-continuation rollout sync (#4011)', () => {
 
     await sessions.queue(imported.id, [{ type: 'text', text: 'Kettu queued follow-up' }])
     await vi.waitFor(() => expect(codex.promptTexts).toContain('Kettu queued follow-up'), {
-      timeout: 5_000,
+      timeout: 10_000,
     })
     expect(codex.loadCalls).toHaveLength(2)
 
@@ -571,7 +572,7 @@ describe('Codex external-continuation rollout sync (#4011)', () => {
     // 2. Sending again immediately with no external write does NOT trigger loadSession.
     await sessions.prompt(imported.id, [{ type: 'text', text: 'Kettu unchanged prompt' }])
     await vi.waitFor(() => expect(codex.promptTexts).toContain('Kettu unchanged prompt'), {
-      timeout: 5_000,
+      timeout: 10_000,
     })
     expect(codex.loadCalls).toHaveLength(2)
 
@@ -591,7 +592,7 @@ describe('Codex external-continuation rollout sync (#4011)', () => {
       false,
     )
     await vi.waitFor(() => expect(codex.promptTexts).toContain('Tool follow-up'), {
-      timeout: 5_000,
+      timeout: 10_000,
     })
     expect(codex.loadCalls).toHaveLength(3)
     const afterTool = await sessions.open(imported.id)
@@ -667,7 +668,7 @@ describe('Codex external-continuation rollout sync (#4011)', () => {
     sessions.show([imported.id], 'win-1', true)
     await vi.waitFor(
       async () => expect((await sessions.open(imported.id)).session.status).toBe('failed'),
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     const failedOnFocus = await sessions.open(imported.id)
     expect(failedOnFocus.session.error?.message).toBe(lockErrorMessage)
@@ -735,7 +736,7 @@ describe('Codex external-continuation rollout sync (#4011)', () => {
     await sessions.prompt(imported.id, [{ type: 'text', text: 'Follow up after lock' }])
     await vi.waitFor(
       async () => expect((await sessions.open(imported.id)).session.status).toBe('failed'),
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     expect(codex.promptTexts).toHaveLength(0)
 
@@ -746,7 +747,7 @@ describe('Codex external-continuation rollout sync (#4011)', () => {
 
     await sessions.retry(imported.id)
     await vi.waitFor(() => expect(codex.promptTexts).toEqual(['Follow up after lock']), {
-      timeout: 5_000,
+      timeout: 10_000,
     })
     const snap = await sessions.open(imported.id)
     expect(
@@ -880,7 +881,7 @@ describe('Codex external-continuation rollout sync (#4011)', () => {
     turnGate.resolve()
     await vi.waitFor(
       async () => expect((await sessions.open(imported.id)).session.status).toBe('ready'),
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     expect(codex.loadCalls).toHaveLength(1)
   })

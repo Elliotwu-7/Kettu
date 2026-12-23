@@ -26,6 +26,8 @@ import type { BotDelivery, BotDeliveryAction, BotDeliveryStep } from '@shared/bo
 import { botDeliveryMerged, botDeliveryStuck, botDeliveryWaits } from '@shared/bot-delivery'
 import type { BotDeliveryEntry as Delivery } from '@shared/thread'
 import { Button } from '@renderer/components/ui/button'
+import { deliveryBaseName } from '@renderer/features/bots/bot-tasks'
+import { DeliveryMergeButton } from '@renderer/features/bots/delivery-merge-button'
 import { openGitPane } from '@renderer/features/git/pane/open-pane'
 import { toast } from '@renderer/components/ui/toast'
 import { Glyph } from '@renderer/features/shell/glyph'
@@ -33,7 +35,9 @@ import { shortDuration } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { onHost } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
+import { useBotRequest } from '@renderer/stores/bot-pages'
 import { useBotsStore } from '@renderer/stores/bots'
+import { answerDelivery } from '@renderer/features/bots/discard-work'
 import { openSession } from '@renderer/stores/view'
 import { TurnDots } from '../turn-dots'
 import { useEntry, useEntryAnimation } from '../use-thread'
@@ -49,9 +53,8 @@ export const BotDeliveryEntry = memo(function BotDeliveryEntry({ sessionId, entr
 
 function DeliveryCard({ entry, className }: { entry: Delivery; className?: string }) {
   const { t } = useTranslation('bots')
-  const live = useBotsStore((s) => s.requestsById[entry.requestId]?.delivery)
+  const live = useBotRequest(entry.botId, entry.requestId)?.delivery
   const botName = useBotsStore((s) => s.byId[entry.botId]?.name ?? '')
-  const act = useBotsStore((s) => s.deliveryAction)
   const [busy, setBusy] = useState(false)
   const delivery = live ?? entry.delivery
   const empty = delivery.empty === true
@@ -72,7 +75,7 @@ function DeliveryCard({ entry, className }: { entry: Delivery; className?: strin
   const run = (action: BotDeliveryAction): void => {
     if (busy) return
     setBusy(true)
-    void act(entry.requestId, action)
+    void answerDelivery({ ...entry, id: entry.requestId }, action)
       .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
       .finally(() => setBusy(false))
   }
@@ -250,12 +253,18 @@ function DeliveryCard({ entry, className }: { entry: Delivery; className?: strin
               <Glyph icon={GitPullRequestIcon} size={14} />
               {t('delivery.pushPr')}
             </Button>
-            <Button size="dialog" disabled={busy} onClick={() => run('merge')}>
-              <Glyph icon={GitMergeIcon} size={14} />
-              {delivery.base
-                ? t('delivery.merge', { base: delivery.base })
-                : t('delivery.mergeAny')}
-            </Button>
+            <DeliveryMergeButton
+              size="dialog"
+              disabled={busy}
+              onClick={() => run('merge')}
+              base={delivery.base}
+              icon={<Glyph icon={GitMergeIcon} size={14} />}
+              label={
+                delivery.base
+                  ? t('delivery.merge', { base: deliveryBaseName(delivery.base) })
+                  : t('delivery.mergeAny')
+              }
+            />
           </>
         ) : passed ? (
           <>
@@ -327,7 +336,9 @@ function stepLabel(step: BotDeliveryStep, delivery: BotDelivery, t: TFunction<'b
         : t('delivery.steps.ci')
     case 'merge': {
       const into = step.into ?? delivery.base
-      return into ? t('delivery.steps.mergeInto', { base: into }) : t('delivery.steps.merge')
+      return into
+        ? t('delivery.steps.mergeInto', { base: deliveryBaseName(into) })
+        : t('delivery.steps.merge')
     }
     case 'cleanup':
       return t('delivery.steps.cleanup')
@@ -351,7 +362,12 @@ function Steps({ delivery }: { delivery: BotDelivery }) {
         ) : (
           <span className="ks-botdl__ring" />
         )}
-        {label(step)}
+        <span
+          className="min-w-0 truncate"
+          title={step.kind === 'merge' ? (step.into ?? delivery.base ?? undefined) : undefined}
+        >
+          {label(step)}
+        </span>
       </span>,
     )
   })

@@ -26,6 +26,7 @@ import {
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { PINNED_GROUP, useViewStore } from '@renderer/stores/view'
+import { sidebarScroller } from './sidebar-glide'
 
 export type RevealSessionSource = 'manual' | 'auto'
 
@@ -46,6 +47,8 @@ const REVEAL_PULSE_MS = 950
 const REVEAL_PULSE_REDUCED_MS = 750
 const VISIBLE_EDGE_MARGIN_PX = 8
 const MAX_FIND_FRAMES = 10
+/** Twice what a fold takes to glide open. */
+const MAX_GLIDE_WAIT_MS = 640
 
 const SIDEBAR_REVEAL_KEYS = {
   pinnedGroup: PINNED_GROUP,
@@ -97,7 +100,7 @@ function findSidebarSessionRow(sessionId: string): HTMLElement | null {
 }
 
 function scrollRowIntoSidebar(row: HTMLElement, reducedMotion: boolean): boolean {
-  const container = row.closest<HTMLElement>('.kettu-ab-view__body, .ui-as-side__nav')
+  const container = sidebarScroller(row)
   if (!container || container.clientHeight <= 0) return false
   const containerRect = container.getBoundingClientRect()
   const rowRect = row.getBoundingClientRect()
@@ -147,6 +150,7 @@ function scheduleRowReveal(
 ): void {
   if (typeof requestAnimationFrame !== 'function') return
   let attempts = 0
+  const giveUpAt = performance.now() + MAX_GLIDE_WAIT_MS
   const tick = () => {
     pendingRafId = null
     if (seq !== activeRevealSeq) return
@@ -155,6 +159,11 @@ function scheduleRowReveal(
       if (++attempts < MAX_FIND_FRAMES) {
         pendingRafId = requestAnimationFrame(tick)
       }
+      return
+    }
+    // While a list around the row glides open, there is not yet room to scroll the row into.
+    if (row.closest('[data-folding]') && performance.now() < giveUpAt) {
+      pendingRafId = requestAnimationFrame(tick)
       return
     }
     const reduced = prefersReducedMotion()

@@ -8,9 +8,19 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { Add01Icon, Delete02Icon, DragDropVerticalIcon } from '@hugeicons/core-free-icons'
+import {
+  Add01Icon,
+  Delete02Icon,
+  DragDropVerticalIcon,
+  RefreshIcon,
+} from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { MAX_PINNED_MODELS, type AgentStatus, type AutoCompactRow } from '@shared/agent-host'
+import {
+  MAX_PINNED_MODELS,
+  reorderPinnedModels,
+  type AgentStatus,
+  type AutoCompactRow,
+} from '@shared/agent-host'
 import {
   encodeProviderModelChoice,
   formatContextTokens,
@@ -33,23 +43,33 @@ import {
 import { Icon } from '@renderer/components/affect/app-shell'
 import { ChooseModelsRows } from '@renderer/components/providers/choose-models'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { useModelRefresh } from '@renderer/features/agents/use-model-refresh'
 import {
+  keptAs,
   modelLists,
   resolveProviderModelName,
+  shownValues,
   splitQualifier,
 } from '@renderer/features/session/composer/model-list'
 import { ModelMark, ProviderModelMark } from '@renderer/features/session/composer/model-mark'
 import { isSelect } from '@renderer/features/session/composer/options'
 import { SortableGroup, SortableList } from '@renderer/features/sidebar/sortable-list'
+import { mediumAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
-import { useHostHas } from '@renderer/lib/host-features'
+import { useHostHas, useMaxPinnedModels } from '@renderer/lib/host-features'
+import { useNow } from '@renderer/lib/use-now'
 import {
+  optionsFailed,
   optionsLoaded,
   optionsOn,
   readHostAgentOptions,
   useAgentOptionsStore,
 } from '@renderer/stores/agent-options'
-import { clearedBoundProvidersFor, useAgentProviderConfig } from '@renderer/stores/agent-providers'
+import {
+  clearedBoundProvidersFor,
+  officialSourceOff,
+  useAgentProviderConfig,
+} from '@renderer/stores/agent-providers'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { ValuePicker } from './auto-compact-rows'
 import { useAutoCompactState } from './use-auto-compact'
@@ -85,9 +105,33 @@ const EMPTY_SAVED_MODELS: readonly string[] = []
 const DEFERRED_MODEL_ROW_CLASS =
   'k-row shrink-0 [contain-intrinsic-size:auto_48px] [content-visibility:auto] focus-within:[content-visibility:visible] hover:[content-visibility:visible]'
 
+const JUST_NOW_MS = 60_000
+
+/** Reads the agent's own models again, and says when they were read. */
+function ReadModelsAgain({ status, readAt }: { status: AgentStatus; readAt: number | undefined }) {
+  const { t } = useTranslation('settings')
+  const { hostId } = useHostScope()
+  const now = useNow()
+  const models = useModelRefresh(hostId, status)
+  if (!models) return null
+  const read = !readAt
+    ? null
+    : now - readAt < JUST_NOW_MS
+      ? t('providers.models.updatedNow')
+      : t('providers.models.updatedAgo', { ago: mediumAgo(readAt, now) })
+  return (
+    <IconAction
+      label={[t('providers.models.update'), read].filter(Boolean).join(' · ')}
+      icon={RefreshIcon}
+      busy={models.phase === 'turning'}
+      onClick={models.refresh}
+    />
+  )
+}
+
 /**
  * Unified Settings › Agents › [Agent] › Models table:
- * combines Menu home pinning/reordering (max 4), per-model Auto-compact window pickers, and
+ * combines Menu home pinning/reordering , per-model Auto-compact window pickers, and
  * user-added custom/relay model IDs inside one card.
  */
 export const FavoriteModelsGroup = memo(
@@ -95,13 +139,20 @@ export const FavoriteModelsGroup = memo(
     const { t } = useTranslation('settings')
     const { hostId, request, useSettingsStore } = useHostScope()
     const settable = useHostHas('pinnedModels') === true
+    const maxPinned = useMaxPinnedModels()
     const hasCompact = takesAutoCompact(status.id)
     const compact = useAutoCompactState(status, hasCompact)
     const claude = status.harnessId === 'claude-code'
 
     const entry = useAgentOptionsStore((s) => optionsOn(s, hostId)[status.id])
     const loaded = useAgentOptionsStore((s) => optionsLoaded(s, hostId))
-    const { providers, config: providerConfig } = useAgentProviderConfig(hostId, status.id)
+    const optionsUnread = useAgentOptionsStore((s) => !entry && optionsFailed(s, hostId))
+    const sources = useAgentProviderConfig(hostId, status.id)
+    const { providers, config: providerConfig } = sources
+    // Which models are offered is not known until the host sent its providers, if it has any.
+    const sourcesKnown =
+      sources.loaded || sources.unsupported === true || !supportsModelProviders(status.harnessId)
+    const officialDisabled = officialSourceOff(sources, status)
 
     const cleared = clearedBoundProvidersFor(status.harnessId, providerConfig, providers)
 
@@ -136,8 +187,12 @@ export const FavoriteModelsGroup = memo(
       [choices],
     )
 
+    // A favorite saved under another value of its model is that model's row.
+    const pinnedRows = useMemo(() => shownValues(choices ?? [], pinned ?? []), [choices, pinned])
+
     const allItems = useMemo<FavoriteModelItem[]>(() => {
       const items: FavoriteModelItem[] = []
+      if (!sourcesKnown) return items
       const officialLabel =
         status.account && status.account.kind !== 'none' && status.account.label
           ? status.account.label
@@ -155,15 +210,14 @@ export const FavoriteModelsGroup = memo(
             .filter((item): item is NonNullable<typeof item> => item !== null)
         : []
 
-      const officialDisabled =
-        supportsModelProviders(status.harnessId) && providerConfig.officialDisabled === true
       const hasOfficial = Boolean(!officialDisabled && lists && lists.all.length > 0)
       const multiSource = (hasOfficial ? 1 : 0) + enabledProviders.length > 1
 
       if (!officialDisabled && lists) {
         for (const read of lists.all) {
           const [short, qualifier] = read.isDefault ? [read.name, ''] : splitQualifier(read.name)
-          const sourcePart = multiSource ? officialLabel : lists.several ? read.provider : ''
+          const own = lists.several && read.provider ? read.provider : null
+          const sourcePart = own ?? (multiSource ? officialLabel : '')
           const under = [qualifier, sourcePart].filter(Boolean).join(' · ')
           const normalizedCompact = claude ? canonicalClaudeModel(read.value) : read.value
           const compactKey =
@@ -174,8 +228,8 @@ export const FavoriteModelsGroup = memo(
             name: read.name,
             short,
             under,
-            sourceKey: '__official__',
-            sourceLabel: officialLabel,
+            sourceKey: own ? `__official__:${own}` : '__official__',
+            sourceLabel: own ?? officialLabel,
             icon: <ModelMark read={read} agentId={status.id} />,
           })
         }
@@ -226,8 +280,9 @@ export const FavoriteModelsGroup = memo(
       claude,
       lists,
       providerConfig.bindings,
-      providerConfig.officialDisabled,
+      officialDisabled,
       providers,
+      sourcesKnown,
       status.account,
       status.harnessId,
       status.id,
@@ -244,7 +299,7 @@ export const FavoriteModelsGroup = memo(
 
     const { favorites, values, others, showSourceHeaders, otherGroups } = useMemo(() => {
       const byValue = new Map(allItems.map((item) => [item.value, item]))
-      const nextFavorites = (pinned ?? [])
+      const nextFavorites = pinnedRows
         .flatMap((v) => byValue.get(v) ?? [])
         .slice(0, MAX_PINNED_MODELS)
       const favoriteSet = new Set(nextFavorites.map((item) => item.value))
@@ -276,46 +331,64 @@ export const FavoriteModelsGroup = memo(
         showSourceHeaders: grouped,
         otherGroups: groups,
       }
-    }, [allItems, pinned])
+    }, [allItems, pinnedRows])
 
-    const storedRef = useRef(stored)
-    const valuesRef = useRef(values)
+    // The host was read and keeps nothing for the agent yet, so it has no favorite to lose.
+    const unkept = loaded && !entry && !optionsUnread
+    const latest = useRef({ stored, pinned, values, unkept, choices })
     useLayoutEffect(() => {
-      storedRef.current = stored
-      valuesRef.current = values
-    }, [stored, values])
+      latest.current = { stored, pinned, values, unkept, choices }
+    }, [stored, pinned, values, unkept, choices])
 
-    const save = useCallback(
-      (next: string[]) => {
-        setError(null)
-        setSent({ over: storedRef.current, next })
-        request('agents.setPinnedModels', { agentId: status.id, models: next }).catch(
-          (e: unknown) => {
-            setSent(null)
-            setError(errorMessage(e))
-          },
-        )
-      },
-      [request, status.id],
-    )
+    const save = useCallback((next: string[], send: () => Promise<void>) => {
+      setError(null)
+      setSent({ over: latest.current.stored, next })
+      send().catch((e: unknown) => {
+        setSent(null)
+        setError(errorMessage(e))
+      })
+    }, [])
+
+    const reset = () =>
+      save([], () => request('agents.setPinnedModels', { agentId: status.id, models: [] }))
 
     const handleToggle = useCallback(
       (value: string, add: boolean) => {
-        const current = valuesRef.current
-        save(add ? [...current, value] : current.filter((v) => v !== value))
+        const { pinned: all = [], choices: offered = [] } = latest.current
+        // The favorite may be saved under another value of its model, or under both.
+        const saved = keptAs(offered, all, value)
+        const current = all.filter((v) => v !== value && !saved.includes(v))
+        const next = add ? [...current, value] : current
+        const sends = add || saved.length === 0 ? [value] : saved
+        // Only the one model is sent, so favorites this list does not show or know of stay.
+        save(next, () =>
+          latest.current.unkept
+            ? request('agents.setPinnedModels', { agentId: status.id, models: next })
+            : Promise.all(
+                sends.map((model) =>
+                  request('agents.pinModel', { agentId: status.id, model, pinned: add }),
+                ),
+              ).then(() => undefined),
+        )
       },
-      [save],
+      [request, save, status.id],
     )
 
     const move = useCallback(
-      (from: number, to: number) => {
-        const next = [...valuesRef.current]
-        const [value] = next.splice(from, 1)
-        if (value === undefined) return
-        next.splice(to, 0, value)
-        save(next)
+      (_from: number, to: number, value: string) => {
+        const { pinned: all = [], values: shown, choices: offered = [] } = latest.current
+        if (!shown.includes(value)) return
+        const order = shown.filter((v) => v !== value)
+        order.splice(to, 0, value)
+        const next = reorderPinnedModels(
+          all,
+          order.flatMap((row) => keptAs(offered, all, row)),
+        )
+        save(next, () =>
+          request('agents.setPinnedModels', { agentId: status.id, models: next, reorder: true }),
+        )
       },
-      [save],
+      [request, save, status.id],
     )
 
     const customValidation = validateCustomModelInput(customDraft, savedCustomIds)
@@ -358,7 +431,12 @@ export const FavoriteModelsGroup = memo(
     const showCustomIds = status.id !== 'fake-agent'
     if (!showPinColumn && !hasCompact && !showCustomIds) return null
 
-    const full = favorites.length >= MAX_PINNED_MODELS
+    const pinnedCount = pinned?.length ?? 0
+    const full = pinnedCount >= maxPinned
+    const fullText =
+      maxPinned < MAX_PINNED_MODELS
+        ? t('agents.favorites.fullOldHost', { count: maxPinned, max: MAX_PINNED_MODELS })
+        : t('agents.favorites.full', { count: maxPinned })
     const showCompactCol = hasCompact
     const perModelCompact =
       hasCompact && compact.perModel && compact.settings !== null && compact.spec !== null
@@ -376,7 +454,7 @@ export const FavoriteModelsGroup = memo(
       })),
     ]
 
-    const groupTitle = t('agents.models.group')
+    const groupTitle = showPinColumn ? t('agents.favorites.name') : t('agents.models.group')
     const groupDesc = showPinColumn
       ? t('agents.models.description')
       : hasCompact
@@ -414,18 +492,26 @@ export const FavoriteModelsGroup = memo(
               id: FAVORITE_MODELS_ROW,
               label: groupTitle,
               description: groupDesc,
-              ...(favorites.length > 0 && { count: favorites.length }),
-              actions: showPinColumn ? (
-                <SetButton
-                  variant="ghost"
-                  disabled={favorites.length === 0}
-                  onClick={() => save([])}
-                >
-                  {t('agents.favorites.reset')}
-                </SetButton>
-              ) : undefined,
+              ...(showPinColumn && { count: `${pinnedCount} / ${maxPinned}` }),
+              actions: (!officialDisabled || showPinColumn) && (
+                <>
+                  {!officialDisabled && (
+                    <ReadModelsAgain status={status} readAt={entry?.observedAt} />
+                  )}
+                  {showPinColumn && (
+                    <SetButton variant="ghost" disabled={pinnedCount === 0} onClick={reset}>
+                      {t('agents.favorites.reset')}
+                    </SetButton>
+                  )}
+                </>
+              ),
             }}
           />
+          {showPinColumn && (
+            <p role="status" className="k-models-full">
+              {full && fullText}
+            </p>
+          )}
         </div>
         <RowGroup>
           {(showPinColumn || showCompactCol) && (
@@ -521,6 +607,7 @@ export const FavoriteModelsGroup = memo(
                           item={item}
                           on={false}
                           full={full}
+                          fullText={fullText}
                           showCompactCol={showCompactCol}
                           compactCell={renderCompactCell(item.compactKey, item.name)}
                           onToggle={handleToggle}
@@ -535,6 +622,7 @@ export const FavoriteModelsGroup = memo(
                       item={item}
                       on={false}
                       full={full}
+                      fullText={fullText}
                       showCompactCol={showCompactCol}
                       compactCell={renderCompactCell(item.compactKey, item.name)}
                       onToggle={handleToggle}
@@ -552,13 +640,16 @@ export const FavoriteModelsGroup = memo(
                 <div
                   className="k-models-row"
                   data-pin="true"
+                  data-custom="true"
                   data-compact={showCompactCol || undefined}
                 >
                   <div className="k-models-row__main">
                     <span aria-hidden className="k-sort-gap" />
                     <span className="k-model-id-tag">ID</span>
                     <span className="ui-sg-label">
-                      <b className="k-mono">{modelId}</b>
+                      <b className="k-mono" title={modelId}>
+                        {modelId}
+                      </b>
                     </span>
                   </div>
                   <span className="k-models-row__pin">
@@ -596,6 +687,14 @@ export const FavoriteModelsGroup = memo(
               </RowShell>
             )
           })}
+
+          {optionsUnread && !officialDisabled && (
+            <RowShell id="models-unread">
+              <p role="status" className="k-row-note" data-wrap="">
+                {t('agents.models.readFailed')}
+              </p>
+            </RowShell>
+          )}
 
           {cleared.length > 0 && (
             <RowShell id="cleared-providers">
@@ -727,6 +826,7 @@ const ModelLine = memo(function ModelLine({
   item,
   on,
   full = false,
+  fullText,
   showCompactCol,
   compactCell,
   handleRef,
@@ -735,6 +835,7 @@ const ModelLine = memo(function ModelLine({
   item: FavoriteModelItem
   on: boolean
   full?: boolean
+  fullText?: string
   showCompactCol: boolean
   compactCell: ReactNode
   handleRef?: (element: Element | null) => void
@@ -778,9 +879,7 @@ const ModelLine = memo(function ModelLine({
         {full ? (
           <Tooltip>
             <TooltipTrigger render={<span className="flex" />}>{control}</TooltipTrigger>
-            <TooltipContent>
-              {t('agents.favorites.full', { count: MAX_PINNED_MODELS })}
-            </TooltipContent>
+            <TooltipContent>{fullText}</TooltipContent>
           </Tooltip>
         ) : (
           control

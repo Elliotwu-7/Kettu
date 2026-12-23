@@ -170,8 +170,10 @@ jobs:
           pnpm exec eslint --cache --cache-strategy content --concurrency=auto .
           node tools/lint/css-colors.mjs
           node tools/lint/css-vars.mjs
+          node tools/lint/css-portal-vars.mjs
           node tools/lint/contrast.mjs
           node tools/lint/test-hygiene.mjs
+          node tools/lint/file-size.mjs
       # Runs even when ESLint failed, so one run reports both.
       - name: Check formatting
         if: ${{ !cancelled() }}
@@ -241,6 +243,8 @@ jobs:
       # With install scripts: Electron's binary and node-pty built for it.
       - run: pnpm install --frozen-lockfile --prefer-offline
       - run: pnpm build:only
+      - name: Check how much code each page starts with
+        run: node tools/build/startup-size.mjs
       - name: Install Xvfb
         run: command -v xvfb-run >/dev/null || (sudo apt-get update && sudo apt-get install -y xvfb)
       - name: Click through every page

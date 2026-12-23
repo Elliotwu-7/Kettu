@@ -102,6 +102,7 @@
     "compacting": "正在压缩上下文",
     "waitingBackground": "等待后台任务",
     "waitingModel": "等待模型响应",
+    "preparingNext": "正在准备下一步",
     "retryingModel": "等待模型响应 · 第 {{attempt}} 次重试"
   },
   "request": {
@@ -157,7 +158,8 @@
     "view": "查看",
     "left": "剩 {{percent}}%",
     "usedUp": "用完了",
-    "resets": "{{time}} 重置"
+    "resets": "{{time}} 重置",
+    "pluginFailed": "没有响应"
   },
   "pop": {
     "appReady": "Kettu {{version}} 已就绪",

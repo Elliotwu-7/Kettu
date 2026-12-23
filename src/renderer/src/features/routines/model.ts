@@ -3,6 +3,7 @@
 import type { AgentOptions, Project } from '@shared/agent-host'
 import { decodeProviderModelChoice, providerEffortOptionId } from '@shared/agent-providers'
 import { harnessOf } from '@shared/agents'
+import { keptRunsFields, keptRunsOf } from '@shared/kept-runs'
 import { markdownFirstLine } from '@shared/markdown-line'
 import {
   FAILED_RUN_STATUSES,
@@ -119,6 +120,11 @@ export function dayDate(at: number, now = Date.now()): string {
   return new Date(at).getFullYear() === new Date(now).getFullYear()
     ? format().weekdayDate.format(at)
     : format().weekdayDateYear.format(at)
+}
+
+/** A day and time that keeps its date however near it is: "Wed, Oct 28, 9:00 AM". */
+export function dateTime(at: number, now = Date.now()): string {
+  return i18n.t('routines:when.date', { date: dayDate(at, now), time: format().clock.format(at) })
 }
 
 /** A run's day and time: "Today, 9:00 AM", "Yesterday, 10:58 PM", "Wed, Oct 28, 9:00 AM". */
@@ -271,12 +277,26 @@ export function runStatus(run: RunDigest): string {
   }
 }
 
+/** Whether a run failed and has no session to open, so its row holds the details itself. */
+export function isFailedWithoutSession(run: RunDigest, session: unknown): boolean {
+  return !session && FAILED_RUN_STATUSES.includes(run.status)
+}
+
 /** Why a run failed, else the first line of its output, else what became of it. */
 export function runSummary(run: RunDigest): string {
   // A failed run's partial answer says less than its error.
   if (run.status === 'failed' || run.status === 'timed_out') return runStatus(run)
   const output = run.output ? firstLine(run.output) : ''
   return output || runStatus(run)
+}
+
+/** What became of the result of a run whose routine sends it to a chat; null for any other. */
+export function runDelivery({ delivery }: Pick<RoutineRun, 'delivery'>): string | null {
+  if (!delivery) return null
+  const { channelTitle, chatTitle, direct, state, error } = delivery
+  const chat = `${channelTitle} · ${direct ? i18n.t('routines:delivery.private') : (chatTitle ?? i18n.t('routines:delivery.group'))}`
+  const said = i18n.t(`routines:delivery.${state}`, { chat })
+  return error && state !== 'gone' ? `${said} ${error}` : said
 }
 
 export function firstLine(text: string): string {
@@ -669,7 +689,7 @@ export function duplicateRoutineDraft(routine: Routine): RoutineDraft {
       : {}),
     ...(routine.reportPolicy !== undefined ? { reportPolicy: routine.reportPolicy } : {}),
     timeLimitMinutes: routine.timeLimitMinutes,
-    keptRunSessions: routine.keptRunSessions,
+    ...keptRunsFields(keptRunsOf(routine)),
   }
 }
 

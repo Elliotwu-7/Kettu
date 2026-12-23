@@ -34,6 +34,7 @@ import { parsePluginSyncBackendId } from '@shared/plugin-sync'
 import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import { addressKey, MAX_OWN_ADDRESSES, parsePort } from '@shared/remote/address'
 import { deviceId } from '@shared/remote/device'
+import { parseListenWords, type DirectListen } from '@shared/remote/listen'
 import { normalizeHostDisplayName } from '@shared/remote/hosts'
 import { PUSH_URL, PUSH_URL_ENV, pushUrlFrom } from '@shared/remote/push'
 import {
@@ -61,6 +62,7 @@ import {
   orderedEnabledOwnRelays,
   type OwnRelayConfig,
 } from '@shared/settings'
+import { themeChoice } from '@shared/theme-mix'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import { addOwnRelay, removeOwnRelay, updateOwnRelay, useOwnRelay } from '../main/own-relay'
 import { OwnRelayAccessKeysStore } from '../main/remote-identity'
@@ -78,6 +80,8 @@ import {
   ensureProtocolBridge,
   registerProtocolBridge,
 } from '../main/native-plugins/protocol-bridge'
+import type { LogFn } from '../agent-host/storage'
+import { keptRecalls, recallReader } from '../main/native-plugins/recalls'
 import { SshAuditLog, sshAuditFile } from '../main/ssh-audit'
 import { SshSecretsStore, sshSecretsFile } from '../main/ssh-secrets'
 import { SshVault, sshVaultFile } from '../main/ssh-vault'
@@ -86,14 +90,17 @@ import { SharingStore } from '../main/sharing/store'
 import { KettuCloudSyncBackend } from '../main/sync/cloud-backend'
 import { DesktopLocalSyncAdapter } from '../main/sync/local-adapter'
 import { createInstalledPluginSyncBackend } from '../main/sync/plugin-backend'
+import { hasNetwork } from '../main/sync/auto-sync'
 import { ConfigSyncService, resolveOwnRelaySyncConfigs } from '../main/sync/service'
 import {
   readPluginThemes,
   readThemeFolder,
+  setThemeAppVersion,
   readThemeSources,
   readThemeTweaksFolder,
   ThemeStore,
 } from '../main/themes'
+import { watchThemeFolder } from '../main/theme-watch'
 import { installDiscoveredMcp } from '../main/mcp-install'
 import { watchClockJump, type ClockJumpWatcher } from '../main/clock-jump'
 import { RelayFeatures, RelayToken, readRelayFeatures } from '../main/relay-token'
@@ -147,6 +154,7 @@ import { clearRuntimeDaemonRecord, writeRuntimeDaemonRecord } from './runtime'
 import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
 import { RESUME_CACHE_DIR_NAME } from './package-download'
 import { DaemonUpdater, runsFromDockerImage } from './remote-updater'
+import { readSkippedUpdate, writeSkippedUpdate } from './skipped-update'
 import { readSshPort, writeSshPort } from './ssh-port'
 import { installedVersions } from './update'
 import { createStorageCleanupService, type StorageCleanupOptions } from '../main/storage-cleanup'
@@ -158,6 +166,17 @@ export const SERVICE_ENV = 'KETTU_DAEMON_SERVICE'
 
 /** Names the direct connections' port at every start, in place of the one picked on the first. */
 export const DIRECT_PORT_ENV = 'KETTU_DIRECT_PORT'
+
+/** Names where direct connections listen at every start: `all`, or interfaces and addresses. */
+export const DIRECT_LISTEN_ENV = 'KETTU_DIRECT_LISTEN'
+
+/**
+ * Reads `KETTU_DIRECT_LISTEN`; null when it is not as it should be. Someone meant to restrict it
+ * then, so the daemon listens nowhere rather than everywhere.
+ */
+export function parseListenEnv(text: string): { listen: DirectListen } | null {
+  return parseListenWords(text.split(',').filter((word) => word.trim() !== ''))
+}
 
 /** Opts in to letting paired web clients manage relays, discovery, and device pairing at start. */
 export const WEB_REMOTE_ADMIN_ENV = 'KETTU_WEB_REMOTE_ADMIN'
@@ -212,7 +231,6 @@ export interface DaemonStorageCleanupOptions {
   bundleDir: string
   isUpdateBusy: () => boolean
   rebuildSearchIndex: () => Promise<void>
-  pruneArchivedBotWork?: StorageCleanupOptions['pruneArchivedBotWork']
   logsDir?: () => string | null
   platform?: StorageCleanupOptions['platform']
   daemonTmpDir?: string | null
@@ -242,7 +260,6 @@ export function createDaemonStorageCleanup(options: DaemonStorageCleanupOptions)
     ...(options.now ? { now: options.now } : {}),
     isUpdateBusy: options.isUpdateBusy,
     rebuildSearchIndex: options.rebuildSearchIndex,
-    ...(options.pruneArchivedBotWork ? { pruneArchivedBotWork: options.pruneArchivedBotWork } : {}),
     log: options.log ?? createLogger('storage-cleanup'),
   })
 }
@@ -531,6 +548,16 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         throw new ControlError('not_found', 'This address is not in the list')
       }
       changeSettings({ remote: { direct: { addresses: kept } } })
+      return directReport()
+    },
+    'direct.listen': async ({ listen }) => {
+      const running = starting()
+      const before = running.directStatus()
+      const now = settings.get().remote.direct.listen ?? null
+      if (JSON.stringify(listen) !== JSON.stringify(now)) {
+        changeSettings({ remote: { direct: { listen } } })
+        await running.directSettled(before)
+      }
       return directReport()
     },
     'direct.web': async ({ enabled }) => {
@@ -859,6 +886,17 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         settings.update({ remote: { direct: { port } } })
       }
     }
+    const wantedListen = options.env[DIRECT_LISTEN_ENV]?.trim()
+    if (wantedListen) {
+      const parsed = parseListenEnv(wantedListen)
+      if (!parsed) {
+        log.error(
+          `${DIRECT_LISTEN_ENV} must be all, or names of interfaces and IP addresses separated ` +
+            'by commas; direct connections do not listen until it is',
+        )
+      }
+      settings.update({ remote: { direct: { listen: parsed ? parsed.listen : [] } } })
+    }
     const wantedWebAdmin = options.env[WEB_REMOTE_ADMIN_ENV]?.trim()
     if (wantedWebAdmin) {
       const enabled = parseWebAdminEnv(wantedWebAdmin)
@@ -879,6 +917,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       }
     }
     sshPort = await readSshPort(options.dataPath)
+    const skippedUpdate = await readSkippedUpdate(options.dataPath)
     // The daemon always serves devices; the first run picks the direct connections' port, which
     // hold on while the relay is not in use.
     if (!settings.get().remote.enabled) settings.update({ remote: { enabled: true } })
@@ -1038,14 +1077,20 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       cipher: NO_SYSTEM_ENCRYPTION,
       plainTextAllowed: true,
       servers: () => settings.get().marketplace.mcp,
-      changed: (contents) => hosts?.marketKeysChanged(contents),
+      changed: (contents) => {
+        hosts?.marketKeysChanged(contents)
+        configSync?.localChanged()
+      },
       log: createLogger('market-keys'),
     })
     marketKeysToFlush = marketKeys
     const sshSecrets = await SshSecretsStore.load({
       file: sshSecretsFile(options.dataPath),
       cipher: null,
-      changed: (secrets) => hosts?.sshSecretsChanged(secrets),
+      changed: (secrets) => {
+        hosts?.sshSecretsChanged(secrets)
+        configSync?.localChanged()
+      },
       log: createLogger('ssh-secrets'),
     })
     const sshVault = await SshVault.load({
@@ -1053,27 +1098,40 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       secrets: sshSecrets,
       changed: (snapshot) => {
         hosts?.sshVaultChanged(snapshot)
+        configSync?.localChanged()
         admin?.sshVaultChanged(snapshot)
       },
       log: createLogger('ssh-vault'),
     })
     const sshAudit = new SshAuditLog(sshAuditFile(options.dataPath), createLogger('ssh-audit'))
     sshAuditToFlush = sshAudit
+    const nativePluginsLog = createLogger('native-plugins')
+    const logNativePlugins: LogFn = (level, message) => nativePluginsLog[level](message)
     const nativePlugins = createDaemonNativePlugins({
       dataPath: options.dataPath,
       version: options.version,
       settings,
       env: options.env,
-      log: createLogger('native-plugins'),
+      log: nativePluginsLog,
+      recalls: recallReader({
+        call: (call) => daemonMarketCall(call),
+        allowed: () => daemonMarketCatalogOn(),
+        log: logNativePlugins,
+      }),
+      keptRecalls: () => keptRecalls(options.dataPath, logNativePlugins),
     })
     nativePluginsRef = nativePlugins
-    registerProtocolBridge(nativePlugins, { appVersion: options.version })
+    registerProtocolBridge(nativePlugins, {
+      appVersion: options.version,
+      stop: () => hosts?.stopProtocolBridge(),
+    })
     await nativePlugins.init().catch((error: unknown) => {
       log.warn(
         `Could not initialize headless native plugins: ${error instanceof Error ? error.message : String(error)}`,
       )
     })
     settings.onChange((_, changed) => {
+      configSync?.localChanged()
       if (changed.has('marketplace')) marketKeys.prune()
     })
     // 采集静态系统与运行用户信息，供 remote-host 在 Welcome 中随 daemon 元数据一并上报。
@@ -1142,6 +1200,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       sshSecrets: () => sshSecrets.pushPayload(),
       onSshAudit: (record) => void sshAudit.append(record),
       onSshProbeResults: (results) => void sshVault.applyProbeResults(results),
+      onSyncedDataChanged: () => configSync?.localChanged(),
       marketOAuth: (serverId, state) => void marketKeys.setOAuth(serverId, state),
       ensureProtocolBridge: (onProgress) =>
         ensureProtocolBridge(nativePlugins, (progress) => onProgress(progress.percent)),
@@ -1166,13 +1225,15 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           () => null,
           (error: unknown) => (error as Error).message,
         ),
-      providerKey: (providerId, value) =>
-        marketKeys.setProviderKey(providerId, value).then(
+      providerKey: (providerId, value, addresses) =>
+        marketKeys.setProviderKey(providerId, value, addresses).then(
           () => null,
           (error: unknown) => (error as Error).message,
         ),
       firstStart: (harnesses) => settings.firstStart(harnesses),
+      agentUsed: (agentId) => settings.agentUsed(agentId),
       pluginThemes: () => admin?.refreshThemes(),
+      pluginRecalls: (list) => void nativePlugins.applyRecalls(list),
       privateKey: identity.privateKey,
       deviceKey: deviceKey?.privateKey ?? null,
       devicePlatform,
@@ -1194,6 +1255,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         return status?.state === 'signed-in' ? status.account.id : null
       },
       marketAccount,
+      projectMoves: (moves) =>
+        settings.followMoves(moves, process.platform as 'darwin' | 'win32' | 'linux'),
       settingsCall: (call) =>
         answerSettingsCall(call, {
           settings,
@@ -1221,8 +1284,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
               themes: themesRef,
               chosenId: () => settings.get().appearance.colorTheme,
               selectTheme: (id) => {
-                settings.update({ appearance: { colorTheme: id } })
-                themesRef?.choose(id)
+                const { colorTheme, themeComponents } = settings.get().appearance
+                const installed = themesRef?.state().installed ?? []
+                settings.update({ appearance: themeChoice(id, installed, themeComponents) })
+                if (settings.get().appearance.colorTheme !== colorTheme) themesRef?.choose(id)
               },
             })
           : Promise.resolve({ error: 'The daemon themes store is still starting.' }),
@@ -1330,6 +1395,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     const themeTweaksDir = path.join(options.dataPath, 'theme-tweaks')
     const sourcesFile = path.join(options.dataPath, 'theme-sources.json')
     const pluginThemesFile = path.join(options.dataPath, PLUGIN_THEMES_FILE)
+    setThemeAppVersion(options.version)
     const [daemonThemeFolder, daemonThemeSources, daemonPluginThemes] = await Promise.all([
       readThemeFolder(themesDir),
       readThemeSources(sourcesFile),
@@ -1362,7 +1428,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         },
         // The daemon has no window to show a theme in; each device shows the one it chose.
         select: () => {},
-        changed: () => admin?.themesChanged(themes.hostThemes()),
+        changed: () => {
+          admin?.themesChanged(themes.hostThemes())
+          configSync?.localChanged()
+        },
       },
     )
     themesRef = themes
@@ -1540,6 +1609,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           name: backend.name,
           kind: 'plugin',
           pluginId: backend.pluginId,
+          settingsRevision: backend.settingsRevision,
           ...(backend.description ? { description: backend.description } : {}),
           requiresPro: false,
         })),
@@ -1583,11 +1653,23 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       fetch: configSyncFetch,
       log: configSyncLog,
     })
-    running.onHostsChanged(() => configSync?.onOnlinePeersChanged())
-    configSync.onChange((state) => admin?.syncChanged(state))
-    void configSync.start().catch((error: unknown) => {
-      configSyncLog.warn(`Daemon config sync init failed: ${String(error)}`)
+    running.onHostsChanged(() => {
+      configSync?.onOnlinePeersChanged()
+      configSync?.localChanged()
     })
+    configSync.onChange((state) => admin?.syncChanged(state))
+    const daemonSync = configSync
+    void daemonSync
+      .start()
+      .then(() =>
+        daemonSync.startAutomatic({
+          hostReady: () => running.agentReady(),
+          online: () => hasNetwork(),
+        }),
+      )
+      .catch((error: unknown) => {
+        configSyncLog.warn(`Daemon config sync init failed: ${String(error)}`)
+      })
     const updater = new DaemonUpdater({
       version: options.version,
       bundleDir: options.bundleDir,
@@ -1610,6 +1692,12 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       busyWork: (timeoutMs) => collectBusyWork(timeoutMs),
       isInitiatorOnline: (deviceId) => running.remoteAccess().online.includes(deviceId),
       onChanged: (next) => admin?.updatesChanged(next),
+      skipped: skippedUpdate,
+      saveSkipped: (version) => {
+        writeSkippedUpdate(options.dataPath, version).catch((error: unknown) => {
+          log.warn(`Could not keep the skipped update: ${String(error)}`)
+        })
+      },
     })
     updaterRef = updater
     running.onBusyChanged(() => updater.notifyBusyChanged())
@@ -1635,7 +1723,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         )
       },
       rebuildSearchIndex: () => running.rebuildSearchIndex(),
-      pruneArchivedBotWork: (pruneOptions) => running.pruneArchivedBotWork(pruneOptions),
     })
     admin = await startDaemonAdmin({
       dataPath: options.dataPath,
@@ -1737,6 +1824,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       account?.onResume(jumpMs)
       relayToken?.resume()
       running.resume()
+      configSync?.resumed()
     })
     clockJumpRef = clockJump
     // A container names its relay(s) in the environment, checked and applied at every start.
@@ -1765,7 +1853,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         return
       }
       const result = await useOwn({ url: parsed.url, key: parsed.key, pin: parsed.pin })
-      if (result.ok) log.info(`Using the relay at ${parsed.url}`)
+      if (result.ok) log.info(`Using the relay in ${RELAY_LINK_ENV}`)
       else log.error(`The relay in ${RELAY_LINK_ENV} did not pass its check: ${result.problem}`)
     }
 
@@ -1774,7 +1862,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         .split(/[\r\n,]+/)
         .map((item) => item.trim())
         .filter((item) => item.length > 0)
-      for (const item of items) {
+      // The log names a relay by its place in the variable, since its address is the owner's own.
+      for (const [index, item] of items.entries()) {
+        const which = `relay ${index + 1} in ${RELAY_LINKS_ENV}`
         const parsed = parseRelayLink(item)
         if (!parsed?.key) {
           log.error(`${RELAY_LINKS_ENV} contains an invalid relay link (missing key or URL)`)
@@ -1796,23 +1886,20 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
             pin: parsed.pin,
             enabled: true,
           })
-          if (updated.ok) log.info(`Updated relay at ${parsed.url}`)
-          else
-            log.error(
-              `The relay ${parsed.url} in ${RELAY_LINKS_ENV} failed check: ${updated.problem}`,
-            )
+          if (updated.ok) log.info(`Updated ${which}`)
+          else log.error(`The ${which} failed its check: ${updated.problem}`)
           continue
         }
         const added = await addOwn({ url: parsed.url, key: parsed.key, pin: parsed.pin })
-        if (added.ok) log.info(`Added relay at ${parsed.url}`)
-        else
-          log.error(`The relay ${parsed.url} in ${RELAY_LINKS_ENV} failed check: ${added.problem}`)
+        if (added.ok) log.info(`Added ${which}`)
+        else log.error(`The ${which} failed its check: ${added.problem}`)
       }
     }
     log.info(
       `Kettu daemon ${options.version} running (pid ${process.pid}), data in ${options.dataPath}`,
     )
 
+    const stopWatchingThemes = watchThemeFolder(themesDir, () => themes.refresh({ rescan: true }))
     started = true
     let stopped: Promise<void> | null = null
     return {
@@ -1827,6 +1914,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           }
           clockJump.stop()
           updater.stop()
+          stopWatchingThemes()
+          await configSync?.flushAutomatic()
           configSync?.stop()
           relayToken?.stop()
           account?.stop()
@@ -1941,8 +2030,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   }
 
   function directReport(): DirectReport {
-    const { port, web, addresses } = settings.get().remote.direct
-    return { port, web, own: addresses, status: starting().directStatus() }
+    const { port, web, addresses, listen = null } = settings.get().remote.direct
+    return { port, web, own: addresses, listen, status: starting().directStatus() }
   }
 
   function proxyReport(): ProxyReport {

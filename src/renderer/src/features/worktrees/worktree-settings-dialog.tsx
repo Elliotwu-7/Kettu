@@ -21,12 +21,14 @@ import {
 import { DialogOption } from '@renderer/components/ui/dialog-parts'
 import { Input } from '@renderer/components/ui/input'
 import { Skeleton } from '@renderer/components/ui/skeleton'
+import { Switch } from '@renderer/components/ui/switch'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { Textarea } from '@renderer/components/ui/textarea'
 import { errorCode, errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import {
+  changedWorktreeSettings,
   closeWorktreeSettings,
   saveWorktreeSettings,
   useWorktreeSettings,
@@ -77,6 +79,18 @@ function fieldOf(failure: unknown, message: string): Field | null {
   return null
 }
 
+/** The paths of the copy field, one a line. */
+function copyPaths(text: string): string[] {
+  return [
+    ...new Set(
+      text
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean),
+    ),
+  ]
+}
+
 function SettingsForm({
   dialogId,
   projectPath,
@@ -100,6 +114,7 @@ function SettingsForm({
   const [copy, setCopy] = useState('')
   const [setup, setSetup] = useState('')
   const [wait, setWait] = useState(true)
+  const [botsOnBranch, setBotsOnBranch] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<{ field: Field | null; message: string } | null>(null)
   // A paired device changes these only while the host lets it use the terminal.
@@ -125,6 +140,7 @@ function SettingsForm({
         setCopy(settings.copy.join('\n'))
         setSetup(settings.setup ?? '')
         setWait(settings.waitForSetup)
+        setBotsOnBranch(settings.botsOnCurrentBranch === true)
       },
       (failure: unknown) => {
         if (!live) return
@@ -146,23 +162,25 @@ function SettingsForm({
     if (!loaded || saving) return
     setSaving(true)
     setError(null)
-    const settings: ProjectWorktreeSettings = {
-      branchTemplate: template.trim() || DEFAULT_BRANCH_TEMPLATE,
-      copy: [
-        ...new Set(
-          copy
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter(Boolean),
-        ),
-      ],
-      setup: setup.trim() === '' ? null : setup.trim(),
-      waitForSetup: wait,
-      ...(loaded.repositories !== undefined ? { repositories: loaded.repositories } : {}),
-      ...(defaultWorkspace !== DEFAULT_PROJECT_NEW_SESSION_WORKSPACE ? { defaultWorkspace } : {}),
-    }
+    // Only what the user changed is sent, so what another window saved meanwhile stays.
+    const changes = changedWorktreeSettings(
+      {
+        ...loaded,
+        copy: copyPaths(loaded.copy.join('\n')),
+        setup: loaded.setup?.trim() || null,
+        defaultWorkspace: normalizeProjectNewSessionWorkspace(loaded.defaultWorkspace),
+      },
+      {
+        branchTemplate: template.trim() || DEFAULT_BRANCH_TEMPLATE,
+        copy: copyPaths(copy),
+        setup: setup.trim() || null,
+        waitForSetup: wait,
+        defaultWorkspace,
+        ...(loaded.botsOnCurrentBranch !== undefined ? { botsOnCurrentBranch: botsOnBranch } : {}),
+      },
+    )
     try {
-      await saveWorktreeSettings(dialogId, projectPath, settings)
+      await saveWorktreeSettings(dialogId, projectPath, changes)
     } catch (failure) {
       if (!liveRef.current || useWorktreeSettings.getState().shown?.id !== dialogId) return
       const code = errorCode(failure)
@@ -322,6 +340,33 @@ function SettingsForm({
               hint={t('worktreeSettings.waitHint')}
               className="mt-4"
             />
+
+            {/* Hosts from before the setting do not answer it, and always use a worktree. */}
+            {loaded.botsOnCurrentBranch !== undefined && (
+              <label
+                htmlFor={`${id}-bots`}
+                className="mt-4 flex items-start gap-3 rounded-[10px] bg-(--dialog-well) px-3 py-2.5"
+              >
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="text-ui leading-5 font-medium text-(--shell-ink)">
+                    {t('worktreeSettings.botsOnBranch')}
+                  </span>
+                  <span
+                    id={`${id}-bots-hint`}
+                    className="text-hint leading-4.5 text-(--shell-muted)"
+                  >
+                    {t('worktreeSettings.botsOnBranchHint')}
+                  </span>
+                </span>
+                <Switch
+                  id={`${id}-bots`}
+                  checked={botsOnBranch}
+                  disabled={disabled}
+                  aria-describedby={`${id}-bots-hint`}
+                  onCheckedChange={setBotsOnBranch}
+                />
+              </label>
+            )}
 
             {error !== null && error.field === null && (
               <p role="alert" className="mt-3 text-small leading-normal text-danger">

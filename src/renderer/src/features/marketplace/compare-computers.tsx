@@ -18,7 +18,6 @@ import {
   Cancel01Icon,
   InformationCircleIcon,
   MinusSignIcon,
-  RefreshIcon,
   Search01Icon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
@@ -39,11 +38,12 @@ import {
 } from '@shared/marketplace-computers'
 import { platformName } from '@shared/platform'
 import { Icon } from '@renderer/components/affect/app-shell'
+import { RefreshIcon as RefreshMark } from '@renderer/components/refresh-icon'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { SettingSwitch } from '@renderer/features/settings/controls'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { mediumAgo } from '@renderer/lib/format'
-import { attachGlideFill, supportsFineHover, type GlideFillOptions } from '@renderer/lib/glide-fill'
+import { glideRef } from '@renderer/lib/row-glide'
 import {
   failureId,
   retryInstallFailure,
@@ -68,15 +68,11 @@ import { ThingTile } from './thing-parts'
 
 const EMPTY_NEEDS = new Map<string | null, number>()
 
-const HOST_MENU_GLIDE: GlideFillOptions = {
+const attachHostMenuGlide = glideRef({
   // Only gaps lie between the computers, so the fill waits there.
   resolve: (target) => target.closest('.mk4-hostmenu__item') ?? undefined,
   followFocus: true,
-}
-
-function attachHostMenuGlide(el: HTMLDivElement | null): (() => void) | undefined {
-  return el && supportsFineHover() ? attachGlideFill(el, HOST_MENU_GLIDE) : undefined
-}
+})
 
 function useCompareColumnText(): (computer: ComputerFacts) => string {
   const { t } = useTranslation('marketplace')
@@ -164,6 +160,8 @@ function CompareCell({
       content = warn(t('computers.matrix.setUp'), t('computers.matrix.needsSetup', label), onOpen)
     } else if (cell.state === 'review') {
       content = warn(t('computers.matrix.review'), t('computers.matrix.needsReview', label), onOpen)
+    } else if (cell.state === 'recalled') {
+      content = warn(t('recall.mark'), t('recall.markOn', label), onOpen)
     } else {
       content = warn(t('computers.matrix.failed'), t('computers.matrix.notWorking', label), onOpen)
     }
@@ -186,9 +184,7 @@ function CompareCell({
         onClick={onAdd}
       >
         {busy ? (
-          <span className="mx-spin inline-flex">
-            <Icon icon={RefreshIcon} size={14} />
-          </span>
+          <RefreshMark phase="turning" className="size-3.5" />
         ) : (
           <Icon icon={Add01Icon} size={15} />
         )}

@@ -2,6 +2,7 @@
 // and on-demand preview extraction. Large transcripts are never loaded in full during listing.
 
 import { open, readFile, stat } from 'node:fs/promises'
+import { cutText } from '@shared/whole-text'
 
 /** Default bounded head read size (64 KiB) for lightweight session listing. */
 export const DEFAULT_HEAD_BYTES = 64 * 1024
@@ -133,13 +134,14 @@ export function sanitizeSnippet(
   const cleaned = raw
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ')
     .replace(/<kettu-guide>[\s\S]*?<\/kettu-guide>/gi, ' ')
+    .replace(/<diagram-note>[\s\S]*?<\/diagram-note>/gi, ' ')
     .replace(/<kettu-memory>[\s\S]*?<\/kettu-memory>/gi, ' ')
     .replace(/<mode_notice>[\s\S]*?<\/mode_notice>/gi, ' ')
     .replace(/<\/?user_input[^>]*>/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   if (!cleaned) return null
-  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned
+  return cleaned.length > maxChars ? `${cutText(cleaned, maxChars - 1)}…` : cleaned
 }
 
 /** Trims and bounds preview text while preserving paragraph line breaks. */
@@ -151,12 +153,13 @@ export function sanitizePreviewText(
   const cleaned = raw
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
     .replace(/<kettu-guide>[\s\S]*?<\/kettu-guide>/gi, '')
+    .replace(/<diagram-note>[\s\S]*?<\/diagram-note>/gi, '')
     .replace(/<kettu-memory>[\s\S]*?<\/kettu-memory>/gi, '')
     .replace(/<mode_notice>[\s\S]*?<\/mode_notice>/gi, '')
     .replace(/<\/?user_input[^>]*>/gi, '')
     .trim()
   if (!cleaned) return null
-  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned
+  return cleaned.length > maxChars ? `${cutText(cleaned, maxChars - 1)}…` : cleaned
 }
 
 /** Parses an epoch ms/s number, numeric string, or ISO date string into epoch milliseconds. */

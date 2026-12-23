@@ -37,7 +37,8 @@ import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import type { HostRelayRoute } from '@shared/remote/hosts'
 import { applyListEdit, DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { BUILTIN_THEME_ID, parseThemeFile, THEME_FORMAT, type Theme } from '@shared/themes'
-import { BotManager, type BotSessionBridge } from '../../agent-host/bots/manager'
+import { BotManager } from '../../agent-host/bots/manager'
+import type { BotSessionBridge } from '../../agent-host/bots/manager-deps'
 import { CommandsService, USER_COMMANDS_DIR } from '../../agent-host/commands/service'
 import {
   MarketSkillsService,
@@ -605,6 +606,8 @@ async function createDesktopDevice(params: {
       cancel: async () => {},
       delete: async () => {},
       has: () => false,
+      runHold: () => null,
+      settledRunHold: async () => null,
       summary: () => null,
     },
     agents: {
@@ -3256,6 +3259,18 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
       deleted: 0,
     })
     expect(projectB.icon).toEqual({ kind: 'emoji', value: '🚀' })
+
+    // 5. A project set up differently before its first sync keeps its own icon and is reported.
+    const projectC: TestProject = {
+      path: '/home/carol/Kettu',
+      name: 'Kettu',
+      icon: { kind: 'emoji', value: '🐻' },
+      scripts: [],
+      pinnedAt: null,
+    }
+    const devC = await makeHostDevice('device-c', [projectC])
+    expect((await devC.manager.sync()).conflicts).toHaveLength(1)
+    expect(projectC.icon).toEqual({ kind: 'emoji', value: '🐻' })
   })
 })
 
@@ -5667,6 +5682,8 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
               body: entry.body,
             })
           },
+          deletions: async (scope) =>
+            scope.layer === 'global' && !store.has('rule-1') ? [{ id: 'rule-1', content: '' }] : [],
           syncDelete: async (_scope, id) => {
             if (shouldFailDelete()) throw new Error('memory store EBUSY')
             store.delete(id)

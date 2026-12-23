@@ -1,13 +1,12 @@
 import { useRef, useState, type CSSProperties } from 'react'
 import {
-  Archive01Icon,
+  Archive03Icon,
   Delete02Icon,
   LinkSquare02Icon,
   PencilEdit02Icon,
   PinIcon,
   PinOffIcon,
   StopCircleIcon,
-  ViewIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { TaskSummary } from '@shared/workflow'
@@ -29,7 +28,9 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { toast } from '@renderer/components/ui/toast'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
+import { UnreadMenuItem } from '@renderer/features/sidebar/unread-menu-item'
 import { errorMessage, host, taskHost } from '@renderer/lib/host'
+import { useRenameCaret, type CaretPoint } from '@renderer/lib/rename-caret'
 import { cn } from '@renderer/lib/utils'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { openTask, useViewStore } from '@renderer/stores/view'
@@ -72,13 +73,11 @@ export function TaskMenuItems({
           <MenuGlyph icon={task.pinnedAt ? PinOffIcon : PinIcon} />
           {task.pinnedAt ? t('sidebar:row.unpin') : t('sidebar:row.pin')}
         </DropdownMenuItem>
-        <DropdownMenuItem
-          disabled={inFront}
-          onClick={() => void updateTask(task.id, { unread: !task.unread }).catch(() => {})}
-        >
-          <MenuGlyph icon={ViewIcon} />
-          {task.unread ? t('sidebar:row.markRead') : t('sidebar:row.markUnread')}
-        </DropdownMenuItem>
+        <UnreadMenuItem
+          targets={[{ hostId: taskHost(task.id), shown: inFront }]}
+          unread={!task.unread}
+          onMark={() => void updateTask(task.id, { unread: !task.unread }).catch(() => {})}
+        />
         {onRename && (
           <DropdownMenuItem onClick={onRename}>
             <MenuGlyph icon={PencilEdit02Icon} />
@@ -96,7 +95,7 @@ export function TaskMenuItems({
         ) : (
           <>
             <DropdownMenuItem onClick={() => archiveTask(task)}>
-              <MenuGlyph icon={Archive01Icon} />
+              <MenuGlyph icon={Archive03Icon} />
               {t('sidebar:row.archive')}
             </DropdownMenuItem>
             <DropdownMenuItem variant="destructive" onClick={onDelete}>
@@ -231,11 +230,14 @@ export function DeleteTaskDialog({
 /** The task's title as a text field: Enter or a blur saves it, Esc leaves it as it was. */
 export function TaskTitleField({
   task,
+  caretAt,
   onDone,
   className,
   style,
 }: {
   task: TaskSummary
+  /** Where the title was pressed to rename it. */
+  caretAt: CaretPoint | null
   onDone: (restoreFocus: boolean) => void
   className?: string
   style?: CSSProperties
@@ -243,6 +245,7 @@ export function TaskTitleField({
   const { t } = useTranslation('tasks')
   const [error, setError] = useState<string | null>(null)
   const field = useRef<HTMLInputElement>(null)
+  useRenameCaret(field, caretAt)
   // Enter, Esc and the blur that follows can all land on one edit; only the first counts.
   const settled = useRef(false)
   const finish = async (value: string | null, restoreFocus: boolean) => {
@@ -272,7 +275,6 @@ export function TaskTitleField({
       spellCheck={false}
       className={cn('min-w-0 outline-none', className)}
       style={style}
-      onFocus={(event) => event.currentTarget.select()}
       onChange={() => setError(null)}
       onBlur={(event) => void finish(error ? null : event.currentTarget.value, false)}
       onKeyDown={(event) => {

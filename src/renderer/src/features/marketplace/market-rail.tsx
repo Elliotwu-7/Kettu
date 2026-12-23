@@ -28,6 +28,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@renderer/components/ui/tooltip'
+import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { attachGlideFill, supportsFineHover, type GlideFillOptions } from '@renderer/lib/glide-fill'
 import { formatShortcut, isMod } from '@renderer/lib/platform'
 import { useViewStore, type MarketplaceTab } from '@renderer/stores/view'
@@ -92,40 +93,19 @@ export function MarketPageHead({
   )
 }
 
-/** The rail's + button: opens the Add dialog (GitHub, folder or file, MCP server) directly. */
-function RailAddButton({
-  compact,
-  disabled,
-  onAdd,
-}: {
-  compact: boolean
-  disabled: boolean
-  onAdd: () => void
-}) {
+/** Marketplace's + button, after its name in the title row: opens the Add dialog (GitHub, folder or file, MCP server) directly. */
+export function RailAddButton({ disabled, onAdd }: { disabled: boolean; onAdd: () => void }) {
   const { t } = useTranslation('marketplace')
-  const button = (
+  return (
     <button
       type="button"
-      className={
-        compact
-          ? 'mk4-railbtn app-region-no-drag'
-          : 'ui-as-icon-btn mk4-rail__add app-region-no-drag'
-      }
+      className="ui-as-icon-btn mk4-rail__add app-region-no-drag"
       disabled={disabled}
       aria-label={t('add.button')}
       onClick={onAdd}
     >
-      <Icon icon={PlusSignIcon} size={compact ? 17 : 16} />
+      <Icon icon={PlusSignIcon} size={16} />
     </button>
-  )
-  if (!compact) return button
-  return (
-    <Tooltip>
-      <TooltipTrigger render={button} />
-      <TooltipContent side="right" sideOffset={8}>
-        {t('add.button')}
-      </TooltipContent>
-    </Tooltip>
   )
 }
 
@@ -279,7 +259,8 @@ export function MarketRail({
   focusSearchOnMount = false,
 }: MarketRailProps) {
   const { t } = useTranslation('marketplace')
-  const { mode, openDrawer } = useMarketRailContext()
+  const { mode, openDrawer, onFocusSearch } = useMarketRailContext()
+  const phone = usePhoneWindow()
   const compact = !overlay && mode === 'compact'
   const listRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
@@ -308,6 +289,22 @@ export function MarketRail({
     return () => cancelAnimationFrame(frame)
   }, [compactSearchOpen])
 
+  const focusSearch = useCallback(() => {
+    if (mode === 'wide') {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    } else if (mode === 'compact') {
+      setCompactSearchOpen(true)
+    } else {
+      openDrawer({ focusSearch: true })
+    }
+  }, [mode, openDrawer])
+
+  useEffect(() => {
+    if (overlay) return
+    return onFocusSearch(focusSearch)
+  }, [overlay, onFocusSearch, focusSearch])
+
   // Cmd/Ctrl+F from any Marketplace page focuses the rail search.
   useEffect(() => {
     if (overlay) return
@@ -320,18 +317,11 @@ export function MarketRail({
       if (target?.closest('[data-terminal], .cm-editor, [data-overlay-layer]')) return
       event.preventDefault()
       event.stopPropagation()
-      if (mode === 'wide') {
-        searchInputRef.current?.focus()
-        searchInputRef.current?.select()
-      } else if (mode === 'compact') {
-        setCompactSearchOpen(true)
-      } else {
-        openDrawer({ focusSearch: true })
-      }
+      focusSearch()
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [overlay, mode, openDrawer])
+  }, [overlay, focusSearch])
 
   const pickTab = useCallback(
     (tab: MarketplaceTab) => {
@@ -424,7 +414,6 @@ export function MarketRail({
     >
       {compact ? (
         <div className="mk4-rail__compact-top">
-          <RailAddButton compact disabled={disabled} onAdd={onAdd} />
           <Popover open={compactSearchOpen} onOpenChange={setCompactSearchOpen}>
             <Tooltip>
               <TooltipTrigger
@@ -464,27 +453,31 @@ export function MarketRail({
         </div>
       ) : (
         <>
-          <div className="mk4-rail__head">
-            <span className="mk4-rail__title">{t('page.title')}</span>
-            <RailAddButton
-              compact={false}
-              disabled={disabled}
-              onAdd={() => {
-                onCloseOverlay?.()
-                onAdd()
-              }}
-            />
-            {overlay && onCloseOverlay && (
-              <button
-                type="button"
-                className="ui-as-icon-btn app-region-no-drag"
-                aria-label={t('rail.closeSections')}
-                onClick={onCloseOverlay}
-              >
-                <Icon icon={Cancel01Icon} size={15} />
-              </button>
-            )}
-          </div>
+          {/* The title row names the page and has its + button; the drawer has a way to close it. */}
+          {overlay && (
+            <div className="mk4-rail__head">
+              <span className="mk4-rail__title">{t('page.title')}</span>
+              {phone && (
+                <RailAddButton
+                  disabled={disabled}
+                  onAdd={() => {
+                    onCloseOverlay?.()
+                    onAdd()
+                  }}
+                />
+              )}
+              {onCloseOverlay && (
+                <button
+                  type="button"
+                  className="ui-as-icon-btn app-region-no-drag"
+                  aria-label={t('rail.closeSections')}
+                  onClick={onCloseOverlay}
+                >
+                  <Icon icon={Cancel01Icon} size={15} />
+                </button>
+              )}
+            </div>
+          )}
           <RailSearchField
             value={searchQuery}
             onChange={onSearchChange}

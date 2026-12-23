@@ -36,6 +36,7 @@ import { errorMessage } from '@renderer/lib/host'
 import { accountCardKey, accountKey, ownKey } from '@renderer/lib/plan-readings'
 import { useNow } from '@renderer/lib/use-now'
 import { usePlanReadings } from '@renderer/stores/agents'
+import { refreshHostProviderBalances } from '@renderer/stores/agent-providers'
 import {
   externalQuotaHostKey,
   externalSourcePrefKey,
@@ -46,7 +47,7 @@ import {
   useHostsExternalQuotas,
 } from '@renderer/stores/external-quotas'
 import { otherHosts, useHostsStore } from '@renderer/stores/hosts'
-import { usePlanOrderStore } from '@renderer/stores/plan-order'
+import { usePlanCardOrder, usePlanOrderStore } from '@renderer/stores/plan-order'
 import {
   planLimitWays,
   readLimitsThrough,
@@ -188,7 +189,7 @@ export function usePlanQuota(
   const readings = usePlanReadings()
   const away = useUsageHostAway() !== null
   const sort = usePlanOrderStore((s) => s.sort)
-  const customOrder = usePlanOrderStore((s) => s.order)
+  const customOrder = usePlanCardOrder(shownHosts)
   const onlineHosts = useHostsStore((s) =>
     otherHosts(s)
       .filter((h) => h.connection.state === 'online')
@@ -199,6 +200,19 @@ export function usePlanQuota(
   const { byHost: externalByHost, loading: externalLoading } = useHostsExternalQuotas(shownHostIds)
   const ringSources = useExternalQuotasStore((s) => s.ringSources)
   const collapsedSources = useExternalQuotasStore((s) => s.collapsedSources)
+
+  // Opening the page reads the model providers' balances again, on each computer it shows.
+  const balanceHosts = shownHostIds.map((id) => id ?? '').join('\0')
+  useEffect(() => {
+    if (away || shownHostIds.length === 0) return
+    const online = new Set(onlineHosts.split('\0'))
+    for (const id of balanceHosts.split('\0')) {
+      if (id === '') refreshHostProviderBalances(null)
+      else if (online.has(id)) refreshHostProviderBalances(id)
+    }
+    // The ids are compared by value: the list is new whenever an agent's status changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [away, balanceHosts, onlineHosts])
 
   const [scopeState, setScopeState] = useState<{
     hostKey: string
@@ -520,6 +534,7 @@ export function usePlanQuota(
       harnessId: card.harnessId,
       name: card.name,
       email: card.email,
+      accountId: card.accountId,
       hostId: card.hostId,
       limits: [...card.rings.map((r) => r.limit), ...(card.unmeasured ?? [])],
       balances: card.balances,

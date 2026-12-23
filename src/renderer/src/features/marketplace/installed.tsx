@@ -11,7 +11,6 @@ import {
   ArrowUp02Icon,
   ComputerTerminal01Icon,
   PaintBoardIcon,
-  RefreshIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { listingIdOf } from '@shared/market-community'
@@ -29,9 +28,11 @@ import { missingSettings, pluginState, type InstalledKettuPlugin } from '@shared
 import type { InstalledTheme } from '@shared/themes'
 import type { AgentId } from '@shared/thread'
 import type { WireWorkflowEntry } from '@shared/workflow'
+import { settledVersion } from '@shared/marketplace-updates'
 import { EmptyState, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { RefreshIcon as RefreshMark } from '@renderer/components/refresh-icon'
 import { toast } from '@renderer/components/ui/toast'
 import { SettingSwitch } from '@renderer/features/settings/controls'
 import { useReason } from '@renderer/features/settings/theme-reason'
@@ -39,7 +40,7 @@ import { useMarketplaceCatalogOffHere } from '@renderer/features/settings/use-cl
 import { mediumAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
-import { pageGlide } from '@renderer/lib/page-glide'
+import { pageGlide } from '@renderer/lib/row-glide'
 import { isWeb } from '@renderer/lib/platform'
 import {
   avatarPackHostKey,
@@ -59,6 +60,7 @@ import { publisherAuthor } from './author-tile-model'
 import { InstalledAvatarPacksSection } from './avatar-packs-ui'
 import { BuiltinToolsTab } from './builtin'
 import { CompareComputersView } from './compare-computers'
+import { programAttention, recallAttention } from './computer-attention'
 import { useComputerModelLine, useComputerStateLine } from './computer-text'
 import { kindLabel, openThing, sourceRead, type ThingRead } from './computer-things'
 import { formatPublisherLabel } from './discover-model'
@@ -89,11 +91,25 @@ import {
 import { useChosenComputerFacts, useMarketplaceScopeInfo } from './multi-host'
 import { nativePluginItemKey, useNativePlugins } from './native-plugin-hooks'
 import { NativePluginIcon } from './native-plugin-icon'
-import { setPluginOn } from './plugin-actions'
-import { useInstalledPlugins, usePluginItemOff, usePluginPublisher } from './plugin-hooks'
+import {
+  useInstalledPlugins,
+  usePluginItemOff,
+  usePluginPublisher,
+  useWaitingSecrets,
+} from './plugin-hooks'
 import { PluginUpdateDialog } from './plugin-install'
-import { openPluginPage } from './plugin-landing'
-import { missingWords, pluginDescription, pluginTitle } from './plugin-model'
+import { openPluginPage, openPluginSetting } from './plugin-landing'
+import {
+  heldWords,
+  holdsProgramOnly,
+  missingWords,
+  waitingSecrets,
+  pluginDescription,
+  pluginTitle,
+  programDown,
+} from './plugin-model'
+import { TurnOnRecalledDialog } from './plugin-recall'
+import { usePluginSwitch } from './plugin-recall-hooks'
 import { SkeletonRows } from './rows'
 import { useInstalledThemesForHost } from './theme-hooks'
 import type { ThingInstaller } from './thing-install'
@@ -389,6 +405,7 @@ function HostInstalledView({
     const store = useMarketplaceStore.getState()
     store.visitAuxiliary({ installed: true })
     if (!store.skills && !store.skillsLoading) void store.loadSkills(false, true)
+    void store.loadLocalSkillSources()
     if (!store.terminal) void store.loadTerminal()
     if (!store.discovery && !store.discoveryLoading) void store.loadDiscovery()
   }, [useMarketplaceStore])
@@ -479,7 +496,33 @@ function HostInstalledView({
         const needsSignIn =
           check?.state === 'needs-sign-in' ||
           (Boolean(oauthFlow(server.spec)) && Boolean(conn) && conn!.state !== 'connected')
-        if (check?.state === 'error') {
+        const waiting = waitingSecrets(server, installedPlugins)
+        if (waiting) {
+          // A plugin that needs setting up is on the list itself, with the same way there.
+          if (pluginState(waiting.plugin) !== 'needsSetup') {
+            const what = missingWords(waiting.settings)
+            candidates.push({
+              itemKey: `mcp:${server.id}`,
+              kind: 'mcp',
+              entityId: server.id,
+              priority: 1,
+              meta: {
+                tile: <ItemTile subject={serverSubject({ ...listing, spec: server.spec })} />,
+                title: server.title,
+                marker: t('marketplace:redesign.installed.waitingFor', { what }),
+                note: t('marketplace:redesign.installed.waitingNote', {
+                  name: server.title,
+                  what,
+                  plugin: pluginTitle(waiting.plugin.contents, locale),
+                }),
+                action: <WaitingStep waiting={waiting} />,
+                onOpen: openServer,
+                shortKind: 'setup',
+                searchFields: [server.title, server.name, listing.description],
+              },
+            })
+          }
+        } else if (check?.state === 'error') {
           candidates.push({
             itemKey: `mcp:${server.id}`,
             kind: 'mcp',
@@ -588,7 +631,23 @@ function HostInstalledView({
       )
       const searchFields = [title, desc, plugin.contents.name, pluginPublisher(plugin)]
 
-      if (state === 'needsSetup') {
+      if (plugin.recall?.stopped) {
+        candidates.push({
+          itemKey: `plugin:${plugin.id}`,
+          kind: 'plugins',
+          entityId: plugin.id,
+          entitySubkind: 'plugin',
+          priority: 0,
+          meta: {
+            ...recallAttention(t, plugin.recall, openPlugin),
+            tile,
+            title,
+            onOpen: openPlugin,
+            shortKind: 'other',
+            searchFields,
+          },
+        })
+      } else if (state === 'needsSetup') {
         const missing = missingSettings(plugin)
         candidates.push({
           itemKey: `plugin:${plugin.id}`,
@@ -637,6 +696,22 @@ function HostInstalledView({
             searchFields,
           },
         })
+      } else if (programDown(plugin)) {
+        candidates.push({
+          itemKey: `plugin:${plugin.id}`,
+          kind: 'plugins',
+          entityId: plugin.id,
+          entitySubkind: 'plugin',
+          priority: 2,
+          meta: {
+            ...programAttention(t, plugin, scope),
+            tile,
+            title,
+            onOpen: openPlugin,
+            shortKind: 'other',
+            searchFields,
+          },
+        })
       }
 
       if (plugin.held) {
@@ -650,11 +725,13 @@ function HostInstalledView({
             tile,
             title,
             marker: t('marketplace:redesign.installed.updateNeedsReview'),
-            note: plugin.held.version
-              ? t('marketplace:installedView.pluginAsksNewPermissions', {
-                  version: plugin.held.version,
-                })
-              : t('marketplace:plugin.row.asksNote'),
+            note: holdsProgramOnly(plugin)
+              ? heldWords(plugin).title
+              : plugin.held.version
+                ? t('marketplace:installedView.pluginAsksNewPermissions', {
+                    version: plugin.held.version,
+                  })
+                : t('marketplace:plugin.row.asksNote'),
             action: (
               <Button size="sm" variant="primary" onClick={() => setUpdatePluginId(plugin.id)}>
                 {t('marketplace:v5.installed.steps.reviewUpdate')}
@@ -669,10 +746,28 @@ function HostInstalledView({
     }
 
     for (const native of allNativeInstalled) {
-      if (native.runState.state !== 'failed') continue
       const texts = nativePluginLocaleText(native.manifest, locale)
       const openNative = () =>
         openMarketplace({ item: nativePluginItemKey(native.id), tab: 'installed', hostId: null })
+      if (native.recall?.stopped) {
+        candidates.push({
+          itemKey: `native:${native.id}`,
+          kind: 'plugins',
+          entityId: native.id,
+          entitySubkind: 'native',
+          priority: 0,
+          meta: {
+            ...recallAttention(t, native.recall, openNative),
+            tile: <NativePluginIcon id={native.id} size="row" />,
+            title: texts.title,
+            onOpen: openNative,
+            shortKind: 'other',
+            searchFields: [texts.title, texts.description, native.manifest.name],
+          },
+        })
+        continue
+      }
+      if (native.runState.state !== 'failed') continue
       candidates.push({
         itemKey: `native:${native.id}`,
         kind: 'plugins',
@@ -757,7 +852,7 @@ function HostInstalledView({
       }
       const origin = listingOrigin(entry)
       const nextVer = origin
-        ? updateFor(communityInstalled?.standings?.[origin.listingId], origin.version)
+        ? updateFor(communityInstalled?.standings?.[origin.listingId], settledVersion(entry))
         : null
       // Every new version waits for the user to compare the flows and approve it.
       if (origin && (nextVer || entry.pending)) {
@@ -996,9 +1091,7 @@ function HostInstalledView({
           aria-label={t('marketplace:installedView.checkNow')}
           onClick={onCheckAllUpdates}
         >
-          <span className={checkingUpdates ? 'mx-spin inline-flex' : 'inline-flex'}>
-            <Icon icon={RefreshIcon} size={16} />
-          </span>
+          <RefreshMark phase={checkingUpdates ? 'turning' : 'idle'} className="size-4" />
         </button>
       )}
       {hasMultipleComputers && (
@@ -1017,6 +1110,7 @@ function HostInstalledView({
   // Which tabs carry a dot: orange for something to fix, blue for an update only.
   const needsKinds = new Set<string>(needsYou.visible.map((entry) => entry.kind))
   const updateKinds = new Set<string>(updates.map((update) => update.kind))
+  if (enrichedSkills.some((item) => item.source?.state === 'changed')) updateKinds.add('skills')
   const tabDot = (kinds: readonly string[]): 'attention' | 'info' | undefined =>
     kinds.some((kind) => needsKinds.has(kind))
       ? 'attention'
@@ -1162,6 +1256,7 @@ function HostInstalledView({
                 {mcpDriftAttention.map((entry) => (
                   <InstalledRow
                     key={entry.itemKey}
+                    item={{ kind: 'mcp', name: entry.meta.title }}
                     onOpen={entry.meta.onOpen}
                     tile={entry.meta.tile}
                     name={entry.meta.title}
@@ -1466,7 +1561,7 @@ function InstalledPluginRow({
   offline: boolean
 }) {
   const { t } = useTranslation('marketplace')
-  const scope = useHostScope()
+  const { setOn, dialog } = usePluginSwitch(plugin)
   const locale = currentLocale()
   const pluginPublisher = usePluginPublisher()
   const title = pluginTitle(plugin.contents, locale)
@@ -1498,6 +1593,14 @@ function InstalledPluginRow({
 
   return (
     <InstalledRow
+      item={{
+        kind: 'plugin',
+        name: title,
+        publisher,
+        description: desc,
+        version: plugin.contents.version,
+        tag: plugin.development ? t('plugin.install.dev') : null,
+      }}
       onOpen={open}
       off={!plugin.enabled}
       tile={
@@ -1523,12 +1626,15 @@ function InstalledPluginRow({
       status={status}
       step={step}
       end={
-        <SettingSwitch
-          label={t('listing.switch', { name: title })}
-          checked={plugin.enabled}
-          disabled={offline}
-          onChange={(on) => void setPluginOn(scope, plugin, on)}
-        />
+        <>
+          <SettingSwitch
+            label={t('listing.switch', { name: title })}
+            checked={plugin.enabled}
+            disabled={offline}
+            onChange={setOn}
+          />
+          {dialog}
+        </>
       }
     />
   )
@@ -1544,6 +1650,7 @@ function InstalledNativePluginRow({
   const { t } = useTranslation(['marketplace', 'common'])
   const locale = currentLocale()
   const [busy, setBusy] = useState<'toggle' | null>(null)
+  const [asking, setAsking] = useState(false)
   const texts = nativePluginLocaleText(plugin.manifest, locale)
   const open = () =>
     openMarketplace({
@@ -1558,10 +1665,11 @@ function InstalledNativePluginRow({
   const does =
     summarizeListDescription(texts.summary ?? texts.description) || t('marketplace:kind.plugin')
 
-  const toggle = async (next: boolean) => {
+  const recalled = plugin.recall?.stopped ? plugin.recall : null
+  const toggle = async (next: boolean, acceptRecall?: string) => {
     setBusy('toggle')
     try {
-      await window.kettu.nativePlugins.setEnabled(plugin.id, next)
+      await window.kettu.nativePlugins.setEnabled(plugin.id, next, acceptRecall)
     } catch (err) {
       toast(t('marketplace:nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
         tone: 'warning',
@@ -1601,6 +1709,14 @@ function InstalledNativePluginRow({
 
   return (
     <InstalledRow
+      item={{
+        kind: 'plugin',
+        name: texts.title,
+        publisher: plugin.manifest.publisher,
+        verified: plugin.manifest.official,
+        description: does,
+        version: plugin.installedVersion ?? plugin.manifest.version,
+      }}
       onOpen={open}
       off={isOff}
       tile={<NativePluginIcon id={plugin.id} size="row" />}
@@ -1611,17 +1727,45 @@ function InstalledNativePluginRow({
       step={step}
       end={
         plugin.id !== PROTOCOL_BRIDGE_PLUGIN_ID ? (
-          <SettingSwitch
-            label={t('marketplace:listing.switch', { name: texts.title })}
-            checked={plugin.enabled}
-            disabled={busy !== null || plugin.installState !== 'installed'}
-            onChange={(next) => void toggle(next)}
-          />
+          <>
+            <SettingSwitch
+              label={t('marketplace:listing.switch', { name: texts.title })}
+              checked={plugin.enabled}
+              disabled={busy !== null || plugin.installState !== 'installed'}
+              onChange={(next) => {
+                if (next && recalled) setAsking(true)
+                else void toggle(next)
+              }}
+            />
+            {recalled && (
+              <TurnOnRecalledDialog
+                name={texts.title}
+                recall={recalled}
+                open={asking}
+                onOpenChange={setAsking}
+                action={() => toggle(true, recalled.id)}
+              />
+            )}
+          </>
         ) : (
           <NoSwitch />
         )
       }
     />
+  )
+}
+
+/** The way to the setting a server waits for. */
+function WaitingStep({ waiting }: { waiting: NonNullable<ReturnType<typeof waitingSecrets>> }) {
+  const { t } = useTranslation('marketplace')
+  return (
+    <Button
+      size="sm"
+      variant="primary"
+      onClick={() => openPluginSetting(waiting.plugin.id, waiting.settings[0]!.key)}
+    >
+      {t('v5.installed.steps.openSettings')}
+    </Button>
   )
 }
 
@@ -1641,6 +1785,7 @@ function InstalledMcpRow({
   const check = useMcpState(server)
   const conn = scope.useMarketplaceStore((s) => s.connections?.[server.id])
   const pluginOff = usePluginItemOff(server.id)
+  const waiting = useWaitingSecrets(server)
   const listingId = server.source === 'kettu' ? listingIdOf(server.id) : null
   const standing = scope.useMarketplaceStore((s) =>
     listingId ? s.communityInstalled?.standings[listingId] : undefined,
@@ -1670,6 +1815,10 @@ function InstalledMcpRow({
 
   const status = attention ? (
     <RowStatus tone="warn">{attention.meta.marker}</RowStatus>
+  ) : waiting ? (
+    <RowStatus tone="warn">
+      {t('redesign.installed.waitingFor', { what: missingWords(waiting.settings) })}
+    </RowStatus>
   ) : !server.on ? (
     <RowStatus tone="off">{t('installedView.off')}</RowStatus>
   ) : nextVer ? (
@@ -1686,6 +1835,8 @@ function InstalledMcpRow({
 
   const step = attention ? (
     attention.meta.action
+  ) : waiting ? (
+    <WaitingStep waiting={waiting} />
   ) : nextVer ? (
     <Button
       size="sm"
@@ -1700,6 +1851,12 @@ function InstalledMcpRow({
 
   return (
     <InstalledRow
+      item={{
+        kind: 'mcp',
+        name: server.title,
+        publisher: listing.publisher,
+        verified: listing.official,
+      }}
       onOpen={open}
       off={!server.on}
       tile={<ItemTile subject={serverSubject({ ...listing, spec: server.spec })} />}
@@ -1783,22 +1940,29 @@ function InstalledWorkflowRow({
     </Button>
   ) : null
 
+  const does =
+    steps.length > 0
+      ? waits > 0
+        ? t('v5.installed.flowWaits', { count: steps.length, waits })
+        : t('installedView.workflowSteps', { count: steps.length })
+      : t('redesign.installed.workflowMenu')
+
   return (
     <InstalledRow
+      item={{
+        kind: 'workflow',
+        name,
+        publisher,
+        verified: origin?.official === true,
+        description: does,
+        version: origin?.version,
+      }}
       onOpen={open}
       off={isOff}
       tile={<ItemTile subject={workflowSubject(entry)} />}
       name={name}
       author={publisher}
-      middle={
-        <span className="mk5-mid">
-          {steps.length > 0
-            ? waits > 0
-              ? t('v5.installed.flowWaits', { count: steps.length, waits })
-              : t('installedView.workflowSteps', { count: steps.length })
-            : t('redesign.installed.workflowMenu')}
-        </span>
-      }
+      middle={<span className="mk5-mid">{does}</span>}
       status={status}
       step={step}
       end={

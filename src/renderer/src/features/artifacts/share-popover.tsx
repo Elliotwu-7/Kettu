@@ -41,6 +41,7 @@ import {
 } from '@renderer/components/ui/alert-dialog'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { SheetInput } from '@renderer/components/ui/themed-field'
 import { longAgo, storageBytes } from '@renderer/lib/format'
 import { useHostContext } from '@renderer/lib/host-features'
 import { SettingsStyles } from '@renderer/features/routines/kit'
@@ -54,11 +55,15 @@ import { canChange } from '@renderer/stores/sharing'
 import { openSettings } from '@renderer/stores/view'
 import './viewer.css'
 import { ArtifactHostScope } from './artifact-host-scope'
+import { CanvasNotSavedError, savedVersion } from './canvas-unsaved'
 
 /** The warning shown before the first publish, once per device. */
 const NOTICE_KEY = 'sharing.firstPublishSeen'
 
-type Failure = Extract<SharingResult, { failed: string }>
+type Failure =
+  | Extract<SharingResult, { failed: string }>
+  /** Nothing was published, since the latest changes to the canvas could not be saved first. */
+  | { failed: 'canvas_unsaved'; message: string }
 
 /** An address as people read it: without `https://` and the trailing slash. */
 function shortAddress(url: string): string {
@@ -135,6 +140,10 @@ interface ShareButtonProps {
   shown: number
   /** The latest version, which Update offers when it is newer than the published one. */
   head: number
+  /** A canvas, whose latest changes are saved before they are published. */
+  canvas: boolean
+  /** `shown` is the latest version, not an earlier one picked in the history. */
+  latest: boolean
   /** Opened from elsewhere, as a card's menu does: the panel alone, where it is put. */
   open?: boolean
   onOpenChange?: (open: boolean) => void
@@ -156,6 +165,8 @@ function ShareButtonBody({
   title,
   shown,
   head,
+  canvas,
+  latest,
   open: asked,
   onOpenChange,
   compact = false,
@@ -216,10 +227,17 @@ function ShareButtonBody({
     retry.current = () => run(action)
     setBusy(true)
     setFailure(null)
-    void action().then((result) => {
-      setBusy(false)
-      if ('failed' in result) setFailure(result)
-    })
+    void action()
+      .catch((error: unknown): Failure => {
+        if (error instanceof CanvasNotSavedError) {
+          return { failed: 'canvas_unsaved', message: error.message }
+        }
+        throw error
+      })
+      .then((result) => {
+        if ('failed' in result) setFailure(result)
+      })
+      .finally(() => setBusy(false))
   }
 
   const trimmedPublishCode = publishCode.trim()
@@ -243,8 +261,14 @@ function ShareButtonBody({
     }
     const customCode = target === 'kettu' && access === 'code' ? parsedPublishCode : null
     // Cloudflare has no levels: whoever has a Worker's address opens it.
-    run(() =>
-      sharing.publish(id, shown, target, target === 'kettu' ? access : 'public', customCode),
+    run(async () =>
+      sharing.publish(
+        id,
+        await savedVersion({ id, version: shown, canvas, latest }),
+        target,
+        target === 'kettu' ? access : 'public',
+        customCode,
+      ),
     )
   }
 
@@ -317,9 +341,26 @@ function ShareButtonBody({
     published !== null &&
     canChange(published, status) &&
     !(cloudOff && published.target === 'kettu')
-  const reason = failure
-    ? t(`share.failures.${failure.failed}`, { count: CLOUDFLARE_FREE_WORKERS })
-    : null
+  const reason = !failure
+    ? null
+    : failure.failed === 'canvas_unsaved'
+      ? failure.message
+      : t(`share.failures.${failure.failed}`, { count: CLOUDFLARE_FREE_WORKERS })
+
+  // Changes to a published canvas become a version as the panel opens, so Update offers them.
+  const saves = open && canvas && latest && canManage
+  const saveFirst = (): void => {
+    retry.current = saveFirst
+    setFailure(null)
+    savedVersion({ id, version: head, canvas: true, latest: true }).catch((error: Error) =>
+      setFailure({ failed: 'canvas_unsaved', message: error.message }),
+    )
+  }
+  useEffect(() => {
+    if (saves) saveFirst()
+    // Once each time the panel opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saves, id])
 
   const close = (): void => {
     setOpen(false)
@@ -343,7 +384,7 @@ function ShareButtonBody({
           {t('share.publishedTitle')}
         </h2>
         <div className="k-share__url">
-          <input
+          <SheetInput
             ref={urlField}
             readOnly
             dir="ltr"
@@ -351,7 +392,7 @@ function ShareButtonBody({
             aria-label={t('share.url')}
             onFocus={() => setUrlFocused(true)}
             onBlur={() => setUrlFocused(false)}
-            className="ui-sg-input k-av-input"
+            className="k-av-input"
           />
           <Button
             variant="secondary"
@@ -397,7 +438,7 @@ function ShareButtonBody({
               </Tooltip>
             </div>
             <div className="k-share__code-row">
-              <input
+              <SheetInput
                 dir="ltr"
                 value={editCode}
                 maxLength={ACCESS_CODE_MAX}
@@ -425,7 +466,7 @@ function ShareButtonBody({
                     setFailure(null)
                   }
                 }}
-                className="ui-sg-input k-av-input k-share__code-input"
+                className="k-av-input k-share__code-input"
               />
               {editCodeDirty ? (
                 <Button
@@ -534,7 +575,11 @@ function ShareButtonBody({
             size="sm"
             loading={busy}
             className="k-share__wide"
-            onClick={() => run(() => sharing.update(id, head))}
+            onClick={() =>
+              run(async () =>
+                sharing.update(id, await savedVersion({ id, version: head, canvas, latest: true })),
+              )
+            }
           >
             {t('share.update', { version: head })}
           </Button>
@@ -621,7 +666,7 @@ function ShareButtonBody({
                 {t('share.randomCode')}
               </Button>
             </div>
-            <input
+            <SheetInput
               dir="ltr"
               value={publishCode}
               maxLength={ACCESS_CODE_MAX}
@@ -647,7 +692,7 @@ function ShareButtonBody({
                   publish()
                 }
               }}
-              className="ui-sg-input k-av-input k-share__code-input"
+              className="k-av-input k-share__code-input"
             />
             {publishCodeInvalid ? (
               <p role="alert" className="k-av-error">
@@ -732,7 +777,7 @@ function ShareButtonBody({
           {reason && (
             <div role="alert" className="k-share__note">
               <p className="k-av-error">{reason}</p>
-              {failure?.failed === 'network' && (
+              {(failure?.failed === 'network' || failure?.failed === 'canvas_unsaved') && (
                 <Button variant="secondary" size="sm" onClick={() => retry.current?.()}>
                   {t('share.tryAgain')}
                 </Button>

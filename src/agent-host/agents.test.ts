@@ -8,10 +8,13 @@ import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentAccount, AgentStatus, PlanLimit, ProviderBalance } from '@shared/agent-host'
+import { skippedAgentVersion } from '@shared/agent-update-offer'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { AgentId, ConfigOption } from '@shared/thread'
 import { AgentOptionsStore, hasModelOption, type AgentOptionsFile } from './agent-options'
-import { agentError, AgentManager, processLauncher, type AgentLauncher } from './agents'
+import { AgentManager } from './agents'
+import { agentError } from './agent-manager/errors'
+import { processLauncher, type AgentLauncher } from './agent-manager/deps'
 import type { ExitInfo, SpawnedAgent, SpawnImpl } from './agent-process'
 import { sleepWithAbort } from './spawn-retry'
 import {
@@ -58,8 +61,13 @@ import { Diagnostics } from './diagnostics'
 import { CliVersions, type CliVersion } from './installed-cli'
 import { EnvironmentService } from './shell-env'
 import type { AgentsFile, JsonFile } from './storage'
+import type { VendorUsage } from './vendor-usage/common'
+import { cursorTurnOutcome, parseCursorUsage } from './vendor-usage/cursor'
 import type { WindowsNvmProxyFs } from './windows-nvm-proxy'
 import { tempFolder } from './testing/temp'
+
+/** A registry that lists nothing, so an update check leaves this computer alone. */
+const emptyRegistry = async () => new Map<string, unknown>()
 
 /** 构造测试用 HostSettings，按需覆盖 agents 配置或禁用列表。 */
 function makeSettings(overrides: Partial<HostSettings> = {}): HostSettings {
@@ -848,6 +856,7 @@ describe('Antigravity CLI update prefers agy update over manifest download', () 
           sha512: '0'.repeat(128),
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -1039,6 +1048,7 @@ describe('Legacy ~/.claude/local npm wrapper & no-version-change convergence (#5
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -1155,6 +1165,7 @@ describe('Legacy ~/.claude/local npm wrapper & no-version-change convergence (#5
               aborted: false,
             }
           },
+          fetchRegistry: emptyRegistry,
           status: () => {},
           processes: () => {},
           authCommands: () => {},
@@ -1259,6 +1270,7 @@ describe('Legacy ~/.claude/local npm wrapper & no-version-change convergence (#5
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -1356,6 +1368,7 @@ describe('Legacy ~/.claude/local npm wrapper & no-version-change convergence (#5
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -1424,7 +1437,7 @@ describe('Cursor CLI --list-models empty-cache discovery', () => {
           throw new Error('ACP launch should not be needed for cursor-agent --list-models')
         },
       },
-      settings: () => makeSettings(),
+      settings: () => makeSettings({ agents: { cursor: { enabled: true } } }),
       reportsDir: path.join(root, 'reports'),
       adaptersDir: root,
       detect: async () => availableBinaryDetection(program),
@@ -1507,6 +1520,54 @@ describe('Cursor CLI --list-models empty-cache discovery', () => {
     }
   })
 
+  it('refreshes a list the CLI gave, never the fuller options of a session', async () => {
+    const h = await createCursorHarness(async () => ({
+      code: 0,
+      signal: null,
+      timedOut: false,
+      aborted: false,
+      output: new TextRing(1024),
+      stdout: 'auto - Auto (default)\ncomposer-3 - Composer 3',
+    }))
+    const model: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'auto',
+      choices: [{ value: 'auto', name: 'Auto' }],
+    }
+    const effort: ConfigOption = {
+      id: 'effort',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [{ value: 'high', name: 'High' }],
+    }
+    let kept: readonly ConfigOption[] = [model, effort]
+    let observedAt = 1
+    const { optionsSeen } = h.agents.hooks
+    h.agents.hooks = {
+      ...h.agents.hooks,
+      optionsKnown: () => true,
+      optionsMeta: () => ({ observedAt, configFingerprint: null, config: kept }),
+      optionsSeen: (id, config, folder) => {
+        observedAt += 1
+        optionsSeen(id, config, folder)
+      },
+    }
+    try {
+      expect(await h.agents.refreshOptions('cursor')).toBe('unread')
+      expect(h.seen).toEqual([])
+      kept = [model]
+      expect(await h.agents.refreshOptions('cursor')).toBe('read')
+      expect(h.seen[0]?.[0]?.choices?.map((choice) => choice.value)).toEqual(['auto', 'composer-3'])
+    } finally {
+      await h.cleanup()
+    }
+  })
+
   it('marks Cursor as signIn required instead of throwing when --list-models reports auth required', async () => {
     const h = await createCursorHarness(async () => {
       const output = new TextRing(1024)
@@ -1555,6 +1616,7 @@ describe('AgentManager Hermes model discovery from config.yaml (#5219)', () => {
     options: {
       baseEnv?: Env
       initiallyKnown?: boolean
+      kept?: { observedAt: number; config: ConfigOption[] }
     } = {},
   ) {
     const root = await tempFolder('kettu-agents-hermes-models-')
@@ -1611,7 +1673,7 @@ describe('AgentManager Hermes model discovery from config.yaml (#5219)', () => {
       accountChanged: () => {},
       optionsKnown: () => known,
       optionsMeta: () =>
-        known ? { observedAt: Date.now(), configFingerprint: fingerprint } : null,
+        known ? { observedAt: Date.now(), configFingerprint: fingerprint, ...options.kept } : null,
       optionsFingerprintSeen: (_id, fp) => {
         fingerprint = fp
       },
@@ -1747,8 +1809,38 @@ describe('AgentManager Hermes model discovery from config.yaml (#5219)', () => {
       await writeFile(path.join(h.root, '.hermes', 'config.yaml'), 'model: fallback-only\n', 'utf8')
       await h.agents.readFirstOptions('hermes')
       await h.agents.readOptions('hermes')
+      // By hand the file is looked at again, and what is kept is of the file as it is.
+      expect(await h.agents.refreshOptions('hermes')).toBe('read')
       expect(h.seen).toEqual([])
       expect(h.launchCount()).toBe(0)
+    } finally {
+      await h.cleanup()
+    }
+  })
+
+  it('reads a config.yaml newer than options kept without its fingerprint (#9980)', async () => {
+    const mode: ConfigOption = {
+      id: 'edit_approval_policy',
+      name: 'Edits',
+      category: 'mode',
+      type: 'select',
+      value: 'ask',
+      choices: [{ value: 'ask', name: 'Ask' }],
+    }
+    const model: ConfigOption = { ...mode, id: 'model', category: 'model', value: 'gone' }
+    const h = await createHermesHarness({
+      initiallyKnown: true,
+      kept: { observedAt: Date.now() - 86_400_000, config: [mode, model] },
+    })
+    try {
+      await mkdir(path.join(h.root, '.hermes'), { recursive: true })
+      await writeFile(path.join(h.root, '.hermes', 'config.yaml'), 'model: brand-new\n', 'utf8')
+      expect(await h.agents.hasStaleConfigOptions('hermes')).toBe(true)
+      await h.agents.readOptions('hermes')
+      expect(h.seen).toHaveLength(1)
+      expect(h.seen[0]?.find(({ id }) => id === 'model')?.value).toBe('brand-new')
+      expect(h.seen[0]).toContainEqual(mode)
+      expect(await h.agents.hasStaleConfigOptions('hermes')).toBe(false)
     } finally {
       await h.cleanup()
     }
@@ -3490,6 +3582,7 @@ describe('Claude Code autoUpdatesChannel alignment and downgrade prevention (#60
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -4346,6 +4439,7 @@ describe('Claude Code custom launcher detection and update guard (#6311)', () =>
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -4461,6 +4555,7 @@ describe('Claude Code custom launcher detection and update guard (#6311)', () =>
       isDesktopApp: async () => false,
       fetchLatest: async () => ({ adapterVersion: '0.3.314', cliVersion: null }),
       fetchProgramLatest: async () => '2.1.349',
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -4591,6 +4686,7 @@ describe('Windows Codex npm update lifecycle & WindowsApps app-managed detection
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -4699,6 +4795,7 @@ describe('Windows Codex npm update lifecycle & WindowsApps app-managed detection
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -4831,6 +4928,7 @@ describe('Windows Codex npm update lifecycle & WindowsApps app-managed detection
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -5588,6 +5686,13 @@ describe('Devin cold-start model discovery (#6684)', () => {
       expect(await terminalLogin.agents.hasStaleConfigOptions('devin')).toBe(false)
 
       await terminalLogin.agents.stop('devin')
+      // What the login stores; its usage is never asked, since the server is not Devin's own.
+      const stored = path.join(dir, 'AppData', 'Roaming', 'devin', 'credentials.toml')
+      await mkdir(path.dirname(stored), { recursive: true })
+      await writeFile(
+        stored,
+        'windsurf_api_key = "fake-key"\napi_server_url = "https://devin.example"\n',
+      )
       serverChoices = [{ value: 'swe-2-1-pro', name: 'SWE-2.1 Pro' }]
       await terminalLogin.agents.refreshAccount('devin', { force: true, afterSignIn: true })
       await vi.waitFor(() => {
@@ -6023,6 +6128,96 @@ describe('AgentManager officialDisabled limit clearing (#6702)', () => {
     expect(recovered?.extraUsage).toBeUndefined()
   })
 
+  it('covers used-up Cursor windows by on-demand spending until Cursor refuses a turn (#9071)', async () => {
+    const { agents } = await createManager({
+      catalog: [CURSOR],
+      settings: () => makeSettings(),
+      detect: async () => ({
+        state: 'not-installed',
+        detail: 'missing',
+        reason: { kind: 'not-installed' },
+      }),
+    })
+    const start = Date.now()
+    const inner = agents as unknown as {
+      slots: Map<string, unknown>
+      usageLimits: { applyVendorUsage(slot: unknown, usage: VendorUsage, now: number): void }
+    }
+    const read = (at: number, spendLimitUsage?: object, apiPercentUsed = 100) =>
+      inner.usageLimits.applyVendorUsage(
+        inner.slots.get('cursor'),
+        parseCursorUsage(
+          {
+            billingCycleEnd: String(start + 5 * 86_400_000),
+            planUsage: { autoPercentUsed: 100, apiPercentUsed, totalPercentUsed: 60 },
+            ...(spendLimitUsage ? { spendLimitUsage } : {}),
+            autoBucketModels: ['default', 'composer-2'],
+          },
+          { planInfo: { planName: 'Team' } },
+          at,
+        )!,
+        at,
+      )
+    const covered = () =>
+      agents
+        .status('cursor')
+        .limits.filter((limit) => limit.extraUsage)
+        .map((limit) => limit.window)
+    const turn = (value: string, turnStartedAt: number) =>
+      agents.noteCursorTurnSucceeded('cursor', {
+        model: { id: 'model', name: 'Model', category: 'model', type: 'select', value },
+        turnStartedAt,
+        now: turnStartedAt + 500,
+      })
+
+    // Zero and missing budgets say nothing, nor does a turn that began before the limit was hit.
+    read(start)
+    read(start + 1, { individualLimit: 0, pooledLimit: '0', pooledRemaining: '0' })
+    read(start + 2, { individualLimit: 5000, individualUsed: 5000 })
+    turn('gpt-5.4', start - 1000)
+    expect(covered()).toEqual([])
+
+    // An answered turn covers only the pool its model counts in.
+    turn('composer-2-fast', start + 1000)
+    expect(covered()).toEqual([])
+    turn('gpt-5.4', start + 1000)
+    expect(covered()).toEqual(['other_models'])
+    read(start + 2000)
+    expect(covered()).toEqual(['other_models'])
+
+    // Money left covers both; a spent team pool stops a member whose own limit is not reached.
+    agents.noteCursorLimitRejected('cursor', start + 3000)
+    expect(covered()).toEqual([])
+    read(start + 4000, {
+      individualLimit: 5000,
+      individualRemaining: 900,
+      pooledLimit: '9000',
+      pooledRemaining: '0',
+    })
+    expect(covered()).toEqual([])
+    turn('gpt-5.4', start + 5000)
+    read(start + 6000, { individualLimit: 5000, individualRemaining: 900 })
+    expect(covered()).toEqual(['auto', 'other_models'])
+
+    // After a refusal the same money left proves nothing; more of it does.
+    agents.noteCursorLimitRejected('cursor', start + 7000)
+    read(start + 8000, { individualLimit: 5000, individualRemaining: 900 })
+    expect(covered()).toEqual([])
+    read(start + 9000, { individualLimit: 9000, individualRemaining: 4900 })
+    expect(covered()).toEqual(['auto', 'other_models'])
+    read(start + 10_000, undefined, 3)
+    expect(covered()).toEqual(['auto'])
+
+    // Cursor ends a refused prompt normally, with the refusal as the end of the reply.
+    expect(cursorTurnOutcome('Done.')).toBe('answered')
+    expect(cursorTurnOutcome('Looking.\n\nUpgrade your plan to continue')).toBe('limited')
+    expect(cursorTurnOutcome('\n\nAdd a payment method to continue')).toBe('limited')
+    expect(cursorTurnOutcome("\n\nError: You've hit your usage limit")).toBe('limited')
+    expect(cursorTurnOutcome('\n\nError: read ECONNRESET')).toBe('unclear')
+    expect(cursorTurnOutcome('\n\nPlease sign in to continue')).toBe('unclear')
+    expect(cursorTurnOutcome(null)).toBe('unclear')
+  })
+
   it('detects Homebrew claude-code@latest cask for version check, update, and uninstall (#6829)', async () => {
     if (process.platform === 'win32') return
     const rawRoot = await tempFolder('kettu-claude-brew-latest-')
@@ -6125,6 +6320,7 @@ describe('AgentManager officialDisabled limit clearing (#6702)', () => {
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -6508,6 +6704,7 @@ describe('Windows NVM for Windows 2.0 proxy install-source detection (#7858)', (
           aborted: false,
         }
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -7156,17 +7353,19 @@ describe('ZCode MCP capability resolution (#8132)', () => {
     const resetsAt = Date.UTC(2026, 11, 22, 0, 0, 0)
     const internal = agents as unknown as {
       slots: Map<string, unknown>
-      applyVendorUsage: (
-        slot: unknown,
-        usage: { tier?: string; limits: PlanLimit[]; balances: ProviderBalance[] },
-        at: number,
-      ) => void
+      usageLimits: {
+        applyVendorUsage: (
+          slot: unknown,
+          usage: { tier?: string; limits: PlanLimit[]; balances: ProviderBalance[] },
+          at: number,
+        ) => void
+      }
     }
     const slot = internal.slots.get('qoder-cn')!
 
     try {
       // 1. Initial read: monthly exhausted with active add-on fallback + dedicated balance.
-      internal.applyVendorUsage(
+      internal.usageLimits.applyVendorUsage(
         slot,
         {
           tier: 'Personal Professional',
@@ -7225,7 +7424,7 @@ describe('ZCode MCP capability resolution (#8132)', () => {
       }
 
       // 2. Subsequent read after resource pack runs out: stale extraUsage must be cleared immediately.
-      internal.applyVendorUsage(
+      internal.usageLimits.applyVendorUsage(
         slot,
         {
           tier: 'Personal Professional',
@@ -7368,6 +7567,7 @@ describe('GROK CLI update check and update command channel alignment (#7375)', (
         checkedUrls.push([...urls])
         return parse('2.0.21\r\n') ?? ''
       },
+      fetchRegistry: emptyRegistry,
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -7484,6 +7684,7 @@ describe('GROK CLI update check and update command channel alignment (#7375)', (
             aborted: false,
           }
         },
+        fetchRegistry: emptyRegistry,
         status: () => {},
         processes: () => {},
         authCommands: () => {},
@@ -7674,6 +7875,7 @@ describe('pnpm 12 global install detection (#7053)', () => {
             aborted: false,
           }
         },
+        fetchRegistry: emptyRegistry,
         status: () => {},
         processes: () => {},
         authCommands: () => {},
@@ -7855,6 +8057,7 @@ describe('pnpm 12 global install detection (#7053)', () => {
             cli: { path: cliPath, version: '2.5.1', variable: null, problem: null },
           }),
           fetchLatest: async () => ({ adapterVersion: '2.6.3', cliVersion: null }),
+          fetchRegistry: emptyRegistry,
           status: () => {},
           processes: () => {},
           authCommands: () => {},
@@ -8226,6 +8429,293 @@ describe('Codex transient spawn EBUSY startup retry (#7028)', () => {
       expect(attempts).toBe(1)
       expect(error).toMatchObject({ code: 'agent_unavailable' })
       expect(agents.status('codex').state).toBe('available')
+    } finally {
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('agent update checks and the copy an update changes (#6633)', () => {
+  const PACKAGE = path.join('node_modules', '@opencode', 'cli', 'bin', 'opencode.exe')
+
+  async function executable(file: string): Promise<string> {
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, 'program')
+    await chmod(file, 0o755)
+    return file
+  }
+
+  /** A manager whose OpenCode is `program`, with every request and command recorded, none run. */
+  async function fixture(root: string, program: string, extraEnv: Record<string, string> = {}) {
+    const tools = path.join(root, 'tools')
+    for (const tool of ['npm', 'pnpm', 'yarn', 'bun']) await executable(path.join(tools, tool))
+    const nodeRuntime = { command: process.execPath, env: {} }
+    const env = new EnvironmentService({
+      platform: 'linux',
+      nodeRuntime,
+      baseEnv: { PATH: tools, HOME: root, ...extraEnv },
+      resolve: async ({ baseEnv }) => ({
+        env: baseEnv,
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({
+        nodeVersion: process.version,
+        npmPath: path.join(tools, 'npm'),
+        nodePath: process.execPath,
+      }),
+    })
+    const requests: string[] = []
+    const ran: { program: string; args: string[]; bunInstall: string | undefined }[] = []
+    const state = { version: '2.5.1', latest: '2.6.3', settings: makeSettings() }
+    const agents = new AgentManager({
+      catalog: [OPENCODE],
+      platform: 'linux',
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          throw new Error('not launched in this test')
+        },
+      },
+      timings: { updateDelayMs: 5, updateIntervalMs: 5, registryIntervalMs: 5 },
+      settings: () => state.settings,
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: path.join(root, 'adapters'),
+      detect: async () => ({
+        ...availableBinaryDetection(program),
+        cli: { path: program, version: state.version, variable: null, problem: null },
+      }),
+      fetchLatest: async ({ package: name }) => {
+        requests.push(name)
+        return { adapterVersion: state.latest, cliVersion: null }
+      },
+      fetchProgramLatest: async ({ name }) => {
+        requests.push(name)
+        return state.latest
+      },
+      fetchRegistry: async () => {
+        requests.push('registry')
+        return new Map()
+      },
+      runProgram: async (run) => {
+        ran.push({ program: run.program, args: [...run.args], bunInstall: run.env.BUN_INSTALL })
+        state.version = '2.6.3'
+        return {
+          code: 0,
+          signal: null,
+          output: new TextRing(1024),
+          stdout: '',
+          timedOut: false,
+          aborted: false,
+        }
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+    const change = async (overrides: Partial<HostSettings>): Promise<void> => {
+      const previous = state.settings
+      state.settings = { ...previous, ...overrides }
+      await agents.settingsChanged(previous, state.settings)
+    }
+    const release = (version: string): void => {
+      state.latest = version
+    }
+    return { agents, requests, ran, tools, change, release }
+  }
+
+  it('updates the copy in use with the package manager that installed it', async () => {
+    const latest = '@opencode/cli@latest'
+    const cases = [
+      {
+        manager: 'npm',
+        folder: 'prefix/lib',
+        args: (root: string) => ['install', '-g', '--prefix', path.join(root, 'prefix'), latest],
+      },
+      {
+        manager: 'pnpm',
+        folder: 'pnpm/global/5',
+        args: (root: string) => [
+          'add',
+          '-g',
+          '--global-dir',
+          path.join(root, 'pnpm/global'),
+          latest,
+        ],
+      },
+      {
+        manager: 'yarn',
+        folder: '.config/yarn/global',
+        args: (root: string) => [
+          'global',
+          'add',
+          '--global-folder',
+          path.join(root, '.config/yarn/global'),
+          latest,
+        ],
+      },
+      { manager: 'bun', folder: '.bun/install/global', args: () => ['add', '-g', latest] },
+      {
+        manager: 'bun',
+        folder: 'other-bun/install/global',
+        args: () => ['add', '-g', latest],
+        bunInstall: 'other-bun',
+      },
+    ]
+    for (const { manager, folder, args, bunInstall } of cases) {
+      const root = await realpath(await tempFolder('kettu-update-route-'))
+      // A second copy, which npm installed, stays as it is.
+      await executable(path.join(root, 'second/lib', PACKAGE))
+      const target = await executable(path.join(root, folder, PACKAGE))
+      const program = path.join(root, 'bin', 'opencode')
+      await mkdir(path.dirname(program))
+      await symlink(target, program)
+      const { agents, ran, tools } = await fixture(root, program)
+      try {
+        await agents.checkUpdates()
+        await vi.waitFor(() => expect(agents.status('opencode').cli?.update).toBeTruthy())
+        const { cli } = agents.status('opencode')
+        expect(cli?.method).toBe(manager)
+        expect(cli?.installed?.path).toBe(program)
+        const folderOfBun = bunInstall ? path.join(root, bunInstall) : undefined
+        expect(cli?.update?.command).toBe(
+          formatCommand(
+            {
+              command: manager,
+              args: args(root),
+              ...(folderOfBun ? { env: { BUN_INSTALL: folderOfBun } } : {}),
+            },
+            'linux',
+          ),
+        )
+        await agents.updateCli('opencode')
+        expect(ran).toHaveLength(1)
+        expect(ran[0]?.program).toBe(path.join(tools, manager))
+        expect(ran[0]?.args.slice(0, args(root).length)).toEqual(args(root))
+        expect(ran[0]?.bunInstall).toBe(folderOfBun)
+      } finally {
+        await agents.stopAll()
+      }
+    }
+  })
+
+  it('offers no command, and says why, for a copy it cannot place', async () => {
+    const cases = [
+      {
+        folder: '.volta/tools/image/packages/@opencode/cli/lib',
+        manual: { reason: 'manager', manager: 'Volta' },
+      },
+      {
+        folder: 'mise/installs/npm-opencode-cli/2.5.1/lib',
+        manual: { reason: 'manager', manager: 'mise' },
+      },
+      { folder: 'project', manual: { reason: 'not-global', manager: 'npm' } },
+      { folder: 'app/lib', project: true, manual: { reason: 'not-global', manager: 'npm' } },
+      {
+        folder: 'pnpm/store/v11/links/@opencode/cli/2.5.1/abc',
+        manual: { reason: 'not-global', manager: 'pnpm' },
+      },
+    ]
+    for (const { folder, project, manual } of cases) {
+      const root = await realpath(await tempFolder('kettu-update-unplaced-'))
+      const program = await executable(path.join(root, folder, PACKAGE))
+      if (project) await writeFile(path.join(root, folder, 'package.json'), '{}')
+      const { agents, ran } = await fixture(root, program)
+      try {
+        await agents.checkUpdates()
+        const { cli } = agents.status('opencode')
+        expect(cli?.newerVersion).toBe('2.6.3')
+        expect(cli?.update).toBeNull()
+        expect(cli?.manual).toEqual(manual)
+        await expect(agents.updateCli('opencode')).rejects.toThrow()
+        expect(ran).toEqual([])
+      } finally {
+        await agents.stopAll()
+      }
+    }
+  })
+
+  it('keeps a version skipped until a newer one is out or the skip is stopped', async () => {
+    const root = await realpath(await tempFolder('kettu-update-skip-'))
+    const program = await executable(path.join(root, 'prefix/lib', PACKAGE))
+    const { agents, ran, change, release } = await fixture(root, program)
+    const skipped = () => skippedAgentVersion(agents.status('opencode'))
+    try {
+      await agents.checkUpdates()
+      expect(skipped()).toBeNull()
+      await agents.skipUpdate('opencode')
+      expect(skipped()).toBe('2.6.3')
+      await agents.checkUpdates()
+      expect(skipped()).toBe('2.6.3')
+
+      await agents.unskipUpdate('opencode')
+      expect(agents.status('opencode').updateSkipped).toBe(false)
+      expect(skipped()).toBeNull()
+
+      await agents.skipUpdate('opencode')
+      release('2.6.4')
+      await agents.checkUpdates()
+      expect(agents.status('opencode').cli?.update?.version).toBe('2.6.4')
+      expect(agents.status('opencode').updateSkipped).toBe(false)
+      expect(skipped()).toBeNull()
+
+      // With the checks off nothing reminds of it, but that is not the user's skip.
+      await change({ checkAgentUpdates: false })
+      await agents.checkUpdates()
+      expect(agents.status('opencode').updateSkipped).toBe(true)
+      expect(skipped()).toBeNull()
+      expect(ran).toEqual([])
+    } finally {
+      await agents.stopAll()
+    }
+  })
+
+  it('asks for nothing by itself while the checks are off, and still checks by hand', async () => {
+    const root = await realpath(await tempFolder('kettu-update-switch-'))
+    const program = await executable(path.join(root, 'prefix/lib', PACKAGE))
+    const { agents, requests, change } = await fixture(root, program)
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 60))
+    try {
+      await agents.list()
+      agents.scheduleUpdateChecks()
+      agents.scheduleRegistryReads()
+      await vi.waitFor(() => expect(agents.status('opencode').cli?.update).toBeTruthy())
+      await vi.waitFor(() => expect(requests).toContain('registry'))
+      expect(agents.status('opencode').updateSkipped).toBe(false)
+
+      // Off: the offer shown goes at once, and no timer asks again.
+      await change({ checkAgentUpdates: false })
+      const off = agents.status('opencode')
+      expect(off).toMatchObject({ updateChecksOff: true, update: null, updateCheckedAt: null })
+      expect(off.cli).toMatchObject({ update: null, newerVersion: null })
+      await pause()
+      requests.length = 0
+      agents.scheduleUpdateChecks()
+      agents.scheduleRegistryReads()
+      await agents.redetect()
+      await pause()
+      expect(requests).toEqual([])
+
+      // By hand: what it finds shows on the agent's page, but counts as no notice.
+      await agents.checkUpdates()
+      expect(requests).not.toEqual([])
+      const byHand = agents.status('opencode')
+      expect(byHand.cli?.update?.version).toBe('2.6.3')
+      expect(byHand.updateSkipped).toBe(true)
+      requests.length = 0
+      await pause()
+      expect(requests).toEqual([])
+
+      // On again without a restart.
+      await change({ checkAgentUpdates: true })
+      expect(agents.status('opencode').updateChecksOff).toBeUndefined()
+      expect(agents.status('opencode').updateSkipped).toBe(false)
+      await vi.waitFor(() => expect(requests).toContain('registry'))
     } finally {
       await agents.stopAll()
     }

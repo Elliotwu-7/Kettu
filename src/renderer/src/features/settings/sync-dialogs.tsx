@@ -34,6 +34,7 @@ import {
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import { Dialog } from '@renderer/components/ui/dialog'
 import { toast } from '@renderer/components/ui/toast'
+import { errorMessage } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import {
@@ -53,6 +54,7 @@ import {
 } from '@renderer/stores/config-sync'
 import { formatStorageBytes } from '@renderer/stores/remote-data-services'
 import { ControlError, Pill, SetButton } from './controls'
+import { syncConflictBadge, syncConflictTitle, syncSnapshotKind } from './sync-labels'
 import {
   SettingsDialogBody,
   SettingsDialogContent,
@@ -317,10 +319,32 @@ function SyncKeyDialogBody({
   const fingerprint = formatKeyFingerprint(
     latestRecovery?.fingerprint ?? state?.keyFingerprint ?? null,
   )
-  const handoffView = resolveSyncHandoffDialogView(state, handoffRole)
+  // A transfer that ended before the dialog opened says nothing about replacing the key now.
+  const [endedHandoffId] = useState(() =>
+    state?.keyInitialized && state.handoff?.status !== 'pending' ? state.handoff?.requestId : null,
+  )
+  const handoffView = resolveSyncHandoffDialogView(
+    state?.handoff && state.handoff.requestId === endedHandoffId
+      ? { ...state, handoff: null }
+      : state,
+    handoffRole,
+  )
   const pendingIncoming = handoffView.pendingIncomingHandoff
   const outgoingHandoff = handoffView.outgoingHandoff
   const onlinePeers = state?.onlinePeers ?? []
+
+  const showReceive = () => {
+    setActionError(null)
+    setRestoreInput('')
+    setHandoffRole('receive')
+    setMode('handoff')
+  }
+
+  const showRestore = () => {
+    setActionError(null)
+    setRestoreInput('')
+    setMode('restore')
+  }
 
   const copyRecovery = async () => {
     if (!latestRecovery?.recoveryCode) return
@@ -330,7 +354,7 @@ function SyncKeyDialogBody({
       setCopied(true)
       setTimeout(() => setCopied(false), 1800)
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error))
+      setActionError(errorMessage(error))
     }
   }
 
@@ -385,21 +409,16 @@ function SyncKeyDialogBody({
               <Icon icon={Alert02Icon} size={15} />
               <span>{t('sync.dialogs.key.zeroKnowledgeWarn')}</span>
             </div>
-            {!isWeb && (
-              <div className="ks-handoff-actions">
-                <SetButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setActionError(null)
-                    setRestoreInput('')
-                    setMode('restore')
-                  }}
-                >
+            <div className="ks-handoff-actions">
+              <SetButton variant="ghost" size="sm" onClick={showReceive}>
+                {t('sync.onboarding.handoffFromPeer')}
+              </SetButton>
+              {!isWeb && (
+                <SetButton variant="ghost" size="sm" onClick={showRestore}>
                   {t('sync.dialogs.key.replaceWithRecoveryCode')}
                 </SetButton>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         )}
 
@@ -444,6 +463,16 @@ function SyncKeyDialogBody({
                   }}
                 >
                   {t('sync.dialogs.key.backToRecovery')}
+                </SetButton>
+              )}
+              {keyInitialized && (
+                <SetButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy === 'restore-code'}
+                  onClick={showReceive}
+                >
+                  {t('sync.onboarding.handoffFromPeer')}
                 </SetButton>
               )}
               <SetButton
@@ -524,6 +553,13 @@ function SyncKeyDialogBody({
               )}
             </div>
 
+            {keyInitialized && handoffView.showPeerList && (
+              <div className="ks-key-warn">
+                <Icon icon={Alert02Icon} size={15} />
+                <span>{t('sync.dialogs.key.receiveWarn')}</span>
+              </div>
+            )}
+
             {outgoingHandoff && (
               <div className="ks-handoff-sas-row">
                 <span className="ks-handoff-sas-hint">
@@ -567,6 +603,14 @@ function SyncKeyDialogBody({
 
             {handoffView.showWaitingNewDeviceHint && (
               <div className="ks-empty-note">{t('sync.dialogs.key.waitingNewDeviceHint')}</div>
+            )}
+
+            {keyInitialized && handoffView.showPeerList && !isWeb && (
+              <div className="ks-handoff-actions">
+                <SetButton variant="ghost" size="sm" onClick={showRestore}>
+                  {t('sync.dialogs.key.switchToRestore')}
+                </SetButton>
+              </div>
             )}
           </div>
         )}
@@ -653,6 +697,7 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
   const conflicts = state?.conflicts ?? []
   const snapshots = state?.snapshots ?? []
   const maxSnapshots = state?.maxSnapshots ?? 10
+  const automaticCount = snapshots.filter((snapshot) => snapshot.automatic).length
 
   const handleResolve = (id: string, strategy: ConfigSyncConflictStrategy) => {
     void resolveConflict(id, strategy).catch(() => {})
@@ -678,12 +723,8 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                       <div className="ks-gate-card__head">
                         <span className="ks-gate-card__title">
                           <Icon icon={File02Icon} size={14} />
-                          <span>{conflict.title}</span>
-                          <Pill className="ks-badge-warn">
-                            {conflict.domain === 'workflows'
-                              ? t('sync.dialogs.conflict.badgeWorkflow')
-                              : t('sync.dialogs.conflict.badgeCommand')}
-                          </Pill>
+                          <span>{syncConflictTitle(t, conflict)}</span>
+                          <Pill className="ks-badge-warn">{syncConflictBadge(t, conflict)}</Pill>
                         </span>
                         {ageText && (
                           <span className="ks-gate-card__src">
@@ -706,9 +747,11 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                         <div className="ks-diff-col">
                           <div className="ks-diff-col__head">
                             <b>
-                              {t('sync.dialogs.conflict.remoteVersion', {
-                                device: conflict.remoteDeviceName,
-                              })}
+                              {conflict.remoteDeviceName
+                                ? t('sync.dialogs.conflict.remoteVersion', {
+                                    device: conflict.remoteDeviceName,
+                                  })
+                                : t('sync.dialogs.conflict.remoteVersionUnnamed')}
                             </b>
                             <span>{formatClockTime(conflict.remoteUpdatedAt)}</span>
                           </div>
@@ -732,14 +775,16 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                         >
                           {t('sync.dialogs.conflict.useRemote')}
                         </SetButton>
-                        <SetButton
-                          variant="primary"
-                          size="sm"
-                          loading={resolving}
-                          onClick={() => handleResolve(conflict.id, 'both')}
-                        >
-                          {t('sync.dialogs.conflict.keepBoth')}
-                        </SetButton>
+                        {conflict.canKeepBoth && (
+                          <SetButton
+                            variant="primary"
+                            size="sm"
+                            loading={resolving}
+                            onClick={() => handleResolve(conflict.id, 'both')}
+                          >
+                            {t('sync.dialogs.conflict.keepBoth')}
+                          </SetButton>
+                        )}
                       </div>
                     </div>
                   )
@@ -764,7 +809,7 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                           t('sync.age.yesterday'),
                         )}
                         {' · '}
-                        {snap.reason}
+                        {syncSnapshotKind(t, snap)}
                       </b>
                       <small>
                         {t('sync.dialogs.conflict.snapshotMeta', {
@@ -791,7 +836,8 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
             start={
               <span className="k-fact">
                 {t('sync.dialogs.conflict.snapshotCount', {
-                  count: snapshots.length,
+                  manual: snapshots.length - automaticCount,
+                  automatic: automaticCount,
                   max: maxSnapshots,
                 })}
               </span>
@@ -814,7 +860,7 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
             <AlertDialogTitle>{t('sync.dialogs.conflict.confirmRestoreTitle')}</AlertDialogTitle>
             <AlertDialogDescription>
               {t('sync.dialogs.conflict.confirmRestoreDesc', {
-                reason: confirmSnapshot?.reason ?? '',
+                kind: confirmSnapshot ? syncSnapshotKind(t, confirmSnapshot) : '',
               })}
             </AlertDialogDescription>
           </AlertDialogHeader>

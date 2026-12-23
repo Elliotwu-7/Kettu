@@ -23,6 +23,7 @@ import {
   type FleetNodeSnapshot,
   type FleetSummary,
 } from '@shared/fleet-updates'
+import { harnessOf } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { CommandLine } from '@renderer/components/command-line'
 import {
@@ -35,6 +36,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
+import { Bar } from '@renderer/components/ui/bar'
 import { Button } from '@renderer/components/ui/button'
 import {
   Dialog,
@@ -78,7 +80,12 @@ import {
 } from '@renderer/stores/fleet-updates'
 import { useIsLocalBetaBuild } from '@renderer/stores/updates'
 import { BetaChannelPill } from './beta-verification-well'
-import { deriveFleetViewModel, fleetErrorCause, type FleetTaskItem } from './fleet-view-model'
+import {
+  deriveFleetViewModel,
+  fleetErrorCause,
+  fleetWaitingText,
+  type FleetTaskItem,
+} from './fleet-view-model'
 import {
   forgetFleetHarnessUpdate,
   requestFleetHarnessUpdates,
@@ -87,6 +94,7 @@ import {
   skipFleetHarnessUpdates,
   stopFleetHarnessUpdate,
 } from './harness-updates'
+import { manualUpdateText } from './manual-update'
 import { UpdateMark, UpdateNowDialog } from './update-parts'
 
 const MINUTE = 60_000
@@ -158,7 +166,7 @@ function nodeSubtext(
           })
         : t('fleet.nodeReadySelfHold', { version: node.targetVersion ?? '' })
     case 'waiting_idle':
-      return t('fleet.nodeWaitingIdle')
+      return fleetWaitingText(node, t)
     case 'awaiting_confirmation':
       if (node.error) return fleetErrorCause(node.error, t)
       return node.unsavedFiles > 0
@@ -219,7 +227,7 @@ function harnessSubtext(item: FleetHarnessItem, t: TFunction<'updates'>): string
     case 'failed':
       return `${host} · ${item.failure?.error || t('fleet.failedCauseGeneric')}`
     case 'manual':
-      return `${host} · ${t('fleet.harnessManual')}`
+      return `${host} · ${manualUpdateText(t, item.name, item.manual)}`
     case 'updated':
       return `${host} · ${t('review.updatedNote')}`
     default:
@@ -316,7 +324,7 @@ export function FleetUpdateCard() {
         setDialog({ kind: 'link-only', node: action.node })
         return
       case 'open-harness-settings':
-        openHostSettingsItem(action.hostId, 'harnesses', action.agentId)
+        openHostSettingsItem(action.hostId, 'harnesses', harnessOf(action.agentId))
         return
     }
   }
@@ -385,16 +393,12 @@ export function FleetUpdateCard() {
               )}
             </div>
             {view.state === 'updating' && (
-              <div
+              <Bar
                 className="k-fleet-progress"
-                role="progressbar"
-                aria-valuenow={view.progressPercent}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-label={view.title}
-              >
-                <span style={{ width: `${Math.max(6, view.progressPercent)}%` }} />
-              </div>
+                value={view.progressPercent}
+                least={6}
+                label={view.title}
+              />
             )}
           </div>
         </div>
@@ -487,19 +491,15 @@ export function FleetUpdateCard() {
                         </b>
                         {node.phase === 'downloading' ? (
                           <span className="k-meter">
-                            <span
-                              role="progressbar"
-                              aria-label={t('fleet.nodeDownloading', {
+                            <Bar
+                              className="k-meter__bar k-meter__bar--long"
+                              value={node.progress ?? 0}
+                              least={4}
+                              label={t('fleet.nodeDownloading', {
                                 version: node.targetVersion ?? '',
                                 percent: node.progress ?? 0,
                               })}
-                              aria-valuenow={node.progress ?? 0}
-                              aria-valuemin={0}
-                              aria-valuemax={100}
-                              className="k-meter__bar k-meter__bar--long"
-                            >
-                              <span style={{ width: `${Math.max(4, node.progress ?? 0)}%` }} />
-                            </span>
+                            />
                             <span className="k-num">{node.progress ?? 0}%</span>
                           </span>
                         ) : (
@@ -826,7 +826,9 @@ export function FleetUpdateCard() {
                       <SetButton
                         variant="secondary"
                         size="sm"
-                        onClick={() => openHostSettingsItem(item.hostId, 'harnesses', item.agentId)}
+                        onClick={() =>
+                          openHostSettingsItem(item.hostId, 'harnesses', harnessOf(item.agentId))
+                        }
                       >
                         {t('fleet.openSettings')}
                       </SetButton>

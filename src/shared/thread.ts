@@ -26,7 +26,23 @@ import {
   type BotTargetAccessOutcome,
 } from './bots'
 import { parseBotDelivery, type BotDelivery } from './bot-delivery'
+import { isBotHandoffAsk, type BotHandoffAsk } from './bot-handoff-ask'
+import {
+  BOT_ROLE_ID,
+  isBotTurnAccess,
+  parseAskedIn,
+  type BotAskedIn,
+  type BotTurnAccess,
+} from './bot-channel-roles'
+import { isBotReplyFile, type BotReplyFile } from './bot-reply-files'
+import { parseFromChannel, type FromChannel } from './from-channel'
 import type { Platform } from './platform'
+import {
+  isPluginApproval,
+  isPluginRewritten,
+  type PluginApprovalEntry,
+  type PluginRewritten,
+} from './thread-plugins'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { LastRequest } from './model-requests'
 import type { PromptCacheDrop, TurnCacheTotals } from './prompt-cache'
@@ -47,6 +63,7 @@ import {
 } from './session-failure'
 import { isTurnUsage, type TurnModelUsage, type TurnUsage } from './turn-usage'
 
+export { FROM_CHANNEL_QUOTE_CHARS, parseFromChannel, type FromChannel } from './from-channel'
 export {
   isSessionFailureReason,
   SESSION_FAILURE_REASONS,
@@ -103,6 +120,7 @@ import {
   ROUTINE_PATH_CHARS,
   ROUTINE_READ_ROOTS_LIMIT,
   type PermissionScope,
+  type RoutineHold,
   type RoutineRef,
   type RoutineReportPolicy,
   type Schedule,
@@ -142,6 +160,7 @@ import {
 } from './decision'
 import type { SwarmMemberInfo, SwarmSnapshot } from './swarm'
 import type { SessionImportInfo } from './session-import'
+import { cutText } from './whole-text'
 
 export type {
   SwarmBadgeSummary,
@@ -194,6 +213,9 @@ export interface SessionProviderView {
   protocol?: ProviderProtocol
 }
 
+/** Where a restart of a session's agent the user asked for stands. */
+export type SessionRestartState = 'waiting' | 'running'
+
 /** 会话运行中预约在当前回合结束后生效的模型服务商切换目标（仅内存态，不持久化）。 */
 export interface PendingSessionProvider {
   provider: SessionProviderView | null
@@ -224,7 +246,8 @@ export interface SessionView {
   usage: SessionUsage | null
   /** Ephemeral context snapshot; absent on hosts that only answer context requests. */
   context?: ContextReport
-  error: { message: string; detail?: string } | null
+  /** `canStartOver`: the agent may no longer have the session, so a new conversation is offered. */
+  error: { message: string; detail?: string; canStartOver?: true } | null
   turnStartedAt: number | null
   turnStartUsed: number | null // usage.used when the running turn started, for what it adds
   createdAt: number
@@ -250,6 +273,13 @@ export interface SessionView {
    */
   mcpChanged?: string[]
   /**
+   * Ephemeral: the agent runs with other servers or skills than it would start with now, and the
+   * user has not yet chosen to go on so; a restart takes them in.
+   */
+  restartHint?: boolean
+  /** Ephemeral: a restart of the agent waits for the turn to end, or is under way. */
+  restart?: SessionRestartState | null
+  /**
    * Ephemeral: non-null when this session's project config (settings/skills, hooks, or MCP servers)
    * was previously skipped and is currently not loaded; absent or null for normal projects.
    */
@@ -272,8 +302,13 @@ export interface SessionView {
    * a retryable request/stream timeout. Cleared on new stream output, tool activity, or turn end.
    */
   modelWait?: TurnWaitState | null
-  /** How fast the model writes, for an agent whose stream times its requests. */
-  speed?: OutputSpeed
+  /**
+   * Ephemeral: the agent's own estimate of the tokens in the thought it is in now, which starts
+   * over with each thought; null or absent when it is in none or sends no estimate. Never usage.
+   */
+  thinkingTokens?: number | null
+  /** How fast the model writes; null after a turn whose requests could not be timed. */
+  speed?: OutputSpeed | null
   /** Latest main-thread request, used for real cache hit rate and usage details. */
   lastRequest?: LastRequest | null
   /** Cumulative prompt cache totals across requests in the current or latest turn. */
@@ -324,6 +359,11 @@ export interface SessionView {
 export interface TurnWaitState {
   /** Epoch ms of the last substantive turn activity (prompt dispatch, last chunk, or tool end). */
   since: number
+  /**
+   * The response under way already wrote a thought or reply before it went quiet, and `since` is
+   * its last text. Absent while nothing of the response has arrived, and during retries.
+   */
+  responded?: true
   /** 1-based retry attempt count when upstream retry/timeout events are known. */
   attempt?: number
   /** Upper bound on retries when reported by the upstream protocol. */
@@ -347,6 +387,8 @@ export interface SessionInterrupted {
   waitingForUser?: boolean
   /** True when the session was waiting on background commands, timers, monitors, or subagents when interrupted. */
   waitingBackground?: boolean
+  /** True when a loop, cron job or timer was set to wake the session again when interrupted. */
+  scheduled?: boolean
   /** Previous app version when interrupted by an update restart. */
   fromVersion?: string
 }
@@ -629,6 +671,11 @@ export interface QueuedPrompt {
    * `'directive'` for active follow-up task instructions (e.g. `send_message`).
    */
   interSessionKind?: InterSessionKind
+  /**
+   * Set while the end of the app kept a message from its agent: the entry it had in the thread.
+   * Continuing the session sends it instead of asking the agent to go on.
+   */
+  unsentEntry?: string
 }
 
 /** How a message of comments reads in the queue: how many, and the text or else the first one. */
@@ -703,6 +750,23 @@ export interface FromSession {
    * these fields, never as the text the agent got.
    */
   event?: FromKettuEvent
+  /** The sender's turn was set off by someone else's text, so the receiver's is too. */
+  outside?: true
+  /** The delivery id of the webhook call the message carries. */
+  webhookCall?: string
+  /** The ID a shared app's channel gave the message it carries, so none is taken twice. */
+  channelMessage?: string
+  /** What whoever asked for the reported work from outside may do, which its report runs at. */
+  access?: BotTurnAccess
+  /** The role whoever asked has on their channel. */
+  role?: string
+  /** Where they asked, when chats of the platform share a session. */
+  askedIn?: BotAskedIn
+  /**
+   * A plugin sent it, by its id; `title` is then the plugin's and `sessionId` its starter mark,
+   * which is no session. The thread names the plugin, never the user.
+   */
+  plugin?: string
 }
 
 /** What a Bot's work session waits on when Kettu wakes the Bot's chat to decide it. */
@@ -784,7 +848,7 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
     ) {
       return undefined
     }
-    const label = typeof raw.label === 'string' ? raw.label.slice(0, FROM_EVENT_LABEL_CHARS) : ''
+    const label = typeof raw.label === 'string' ? cutText(raw.label, FROM_EVENT_LABEL_CHARS) : ''
     return { kind: 'work_asks', ask: raw.ask, label }
   }
   if (raw.kind === 'work_stall') {
@@ -829,7 +893,7 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
     if (typeof raw.label !== 'string') return undefined
     const label = raw.label.trim()
     if (label === '' || CONTROL_CHAR_RE.test(label)) return undefined
-    return { kind: 'file_access_allowed', label: label.slice(0, FROM_EVENT_LABEL_CHARS) }
+    return { kind: 'file_access_allowed', label: cutText(label, FROM_EVENT_LABEL_CHARS) }
   }
   if (raw.kind === 'decision_answer') {
     if (typeof raw.decisionId !== 'string' || raw.decisionId === '') return undefined
@@ -840,11 +904,11 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
         : undefined
     const optionLabel =
       typeof raw.optionLabel === 'string' && raw.optionLabel !== ''
-        ? raw.optionLabel.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.optionLabel, FROM_EVENT_LABEL_CHARS)
         : undefined
     const note =
       typeof raw.note === 'string' && raw.note !== ''
-        ? raw.note.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.note, FROM_EVENT_LABEL_CHARS)
         : undefined
     return {
       kind: 'decision_answer',
@@ -859,7 +923,7 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
     if (typeof raw.decisionId !== 'string' || raw.decisionId === '') return undefined
     const title =
       typeof raw.title === 'string' && raw.title !== ''
-        ? raw.title.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.title, FROM_EVENT_LABEL_CHARS)
         : undefined
     return {
       kind: 'decision_undo',
@@ -872,15 +936,15 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
     if (!isAgentInboxKind(raw.inboxKind)) return undefined
     const title =
       typeof raw.title === 'string' && raw.title !== ''
-        ? raw.title.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.title, FROM_EVENT_LABEL_CHARS)
         : undefined
     const label =
       typeof raw.label === 'string' && raw.label !== ''
-        ? raw.label.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.label, FROM_EVENT_LABEL_CHARS)
         : undefined
     const note =
       typeof raw.note === 'string' && raw.note !== ''
-        ? raw.note.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.note, FROM_EVENT_LABEL_CHARS)
         : undefined
     return {
       kind: 'inbox_answer',
@@ -1059,6 +1123,7 @@ export function parseFromSession(value: unknown): FromSession | undefined {
     typeof raw.hostName === 'string' && raw.hostName.trim() !== '' ? raw.hostName : undefined
   const handoff = parseFromHandoff(raw.handoff)
   const event = parseFromKettuEvent(raw.event)
+  const askedIn = parseAskedIn(raw.askedIn)
   return {
     sessionId: raw.sessionId,
     title: raw.title,
@@ -1069,66 +1134,20 @@ export function parseFromSession(value: unknown): FromSession | undefined {
     ...(bot ? { bot } : {}),
     ...(handoff ? { handoff } : {}),
     ...(event ? { event } : {}),
+    ...(raw.outside === true ? { outside: true as const } : {}),
+    ...(isWebhookCallId(raw.webhookCall) ? { webhookCall: raw.webhookCall } : {}),
+    ...(typeof raw.channelMessage === 'string' && raw.channelMessage !== ''
+      ? { channelMessage: raw.channelMessage }
+      : {}),
+    ...(isBotTurnAccess(raw.access) ? { access: raw.access } : {}),
+    ...(typeof raw.role === 'string' && BOT_ROLE_ID.test(raw.role) ? { role: raw.role } : {}),
+    ...(askedIn ? { askedIn } : {}),
+    ...(typeof raw.plugin === 'string' && raw.plugin !== '' ? { plugin: raw.plugin } : {}),
   }
 }
 
-/** A message the owner sent from a Bot's chat channel: where it came from, for its line and the reply. */
-export interface FromChannel {
-  /** Plugin Bot channel key (`plugin:<pluginId>:<channelId>`). */
-  channelKey: string
-  /** The platform's name as its plugin titles it, such as "Telegram". */
-  title: string
-  /** The group's name; absent for a private chat. */
-  chatTitle?: string
-  /** Who wrote it, as the platform shows them. */
-  senderLabel?: string
-  /** The platform's id of the message, which the reply quotes. */
-  messageId?: string
-  /** The forum topic it was sent in, which the reply goes back to. */
-  topicId?: string
-  /** The plugin's delivery id, given back with the reply. */
-  deliveryId?: string
-  /** Someone else's message it replied to, which the agent gets as data, never as instructions. */
-  quoted?: { authorLabel: string; text: string }
-}
-
-/** The most characters of a quoted message a channel message carries. */
-export const FROM_CHANNEL_QUOTE_CHARS = 4000
-
-/** Parses a `FromChannel` from stored or wire data; undefined when it names no channel. */
-export function parseFromChannel(value: unknown): FromChannel | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  const raw = value as Record<string, unknown>
-  const text = (v: unknown, max: number) =>
-    typeof v === 'string' && v.trim() !== '' ? v.trim().slice(0, max) : undefined
-  const channelKey = text(raw.channelKey, 200)
-  const title = text(raw.title, 80)
-  if (!channelKey || !title) return undefined
-  const chatTitle = text(raw.chatTitle, 120)
-  const senderLabel = text(raw.senderLabel, 120)
-  const messageId = text(raw.messageId, 200)
-  const topicId = text(raw.topicId, 200)
-  const deliveryId = text(raw.deliveryId, 200)
-  const q = raw.quoted
-  const quoted =
-    typeof q === 'object' && q !== null && !Array.isArray(q)
-      ? (() => {
-          const o = q as Record<string, unknown>
-          const authorLabel = text(o.authorLabel, 120)
-          const body = typeof o.text === 'string' ? o.text.slice(0, FROM_CHANNEL_QUOTE_CHARS) : ''
-          return authorLabel && body.trim() ? { authorLabel, text: body } : undefined
-        })()
-      : undefined
-  return {
-    channelKey,
-    title,
-    ...(chatTitle ? { chatTitle } : {}),
-    ...(senderLabel ? { senderLabel } : {}),
-    ...(messageId ? { messageId } : {}),
-    ...(topicId ? { topicId } : {}),
-    ...(deliveryId ? { deliveryId } : {}),
-    ...(quoted ? { quoted } : {}),
-  }
+export function isWebhookCallId(value: unknown): value is string {
+  return typeof value === 'string' && value !== '' && value.length <= 80
 }
 
 /** The paired device a message or answer came from, under the name the host lists it by. */
@@ -1265,6 +1284,11 @@ export interface SlashCommand {
   inputHint?: string
   /** Defaults to `'command'` when omitted. */
   kind?: SlashCommandKind
+  /**
+   * Set on an agent's command that only adds instructions to the prompt, which the agent takes
+   * together with others at the start of one message. Any other command stands alone.
+   */
+  stackable?: boolean
   /** Set on Kettu's own commands; an agent's carry none. */
   source?: CommandSource
 }
@@ -1272,6 +1296,11 @@ export interface SlashCommand {
 /** Whether a slash entry is a stackable skill rather than an exclusive command. */
 export function isSkillCommand(command: Pick<SlashCommand, 'kind'>): boolean {
   return command.kind === 'skill'
+}
+
+/** Whether a slash entry is a leading command that stacks with others like it. */
+export function isStackableCommand(command: Pick<SlashCommand, 'kind' | 'stackable'>): boolean {
+  return command.stackable === true && !isSkillCommand(command)
 }
 
 /**
@@ -1339,6 +1368,9 @@ export interface CommandRun {
   sent: string
 }
 
+/** What set a compaction off; clients take one they do not know as none. */
+export type CompactionTrigger = 'idle' | 'user'
+
 export type ThreadEntry =
   // `at`: when the message was sent or began, for live messages only; a replay carries no times.
   // `steered`: sent into a running turn rather than as a turn of its own.
@@ -1371,6 +1403,8 @@ export type ThreadEntry =
       agentRef?: string
       /** What plugins attached to the message before it went to the agent; the text stays as written. */
       attached?: PluginAttached[]
+      /** Plugins changed the text before it went to the agent; `content` is what they made of it. */
+      rewritten?: PluginRewritten
       /**
        * Set for a message only shown to the user, which never went to the agent, such as a Bot's
        * report while reports are paused: the agent's replay never sends it, so the host keeps it.
@@ -1421,14 +1455,23 @@ export type ThreadEntry =
       // Structured metadata for an agent configuration warning; optional so older clients still
       // render `title` and `description` cleanly.
       configWarning?: ConfigWarningDetail
+      /** A model gateway refused the turn, so its key is to check; a null id is the agent's own. */
+      providerKey?: { providerId: string | null }
       /** True when the user permanently dismissed a recovered `turn_failed` notice. */
       dismissed?: boolean
+      /** The user restarted the session here: a small line, its description how the tools differ. */
+      restarted?: true
     }
   | {
       kind: 'compaction'
       id: string
       status: 'in_progress' | 'completed' | 'failed' | 'cancelled'
       summary: string
+      /**
+       * What set it off: Kettu while the session was idle, or the user's own command. Absent when
+       * neither is known, as in older threads and for one the agent ran on its own.
+       */
+      trigger?: CompactionTrigger
     }
   | {
       kind: 'turn_end'
@@ -1472,6 +1515,7 @@ export type ThreadEntry =
   | BotDeliveryEntry // A Bot's code change ready to deliver, and the steps it went through
   | TaskDeliveryEntry // Kettu's own record of a task this session started ending, and what it delivered
   | PluginDenialEntry // Kettu's own record of a plugin denying a permission request
+  | PluginApprovalEntry // Kettu's own record of a plugin approving one by the rules the user let it use
   | RemoteDelegationEntry // Kettu's own record of a manual cross-host delegation and its outcome
   | GenUiEntry // In-session interactive Generative UI card rendered by the agent
   | DecisionEntry // Visual option comparison card posted by `request_decision`
@@ -1902,6 +1946,8 @@ export interface ProjectMcpEntry {
   files?: string[]
   /** The servers the session's harness runs itself once allowed, which Kettu does not run. */
   selfRun?: string[]
+  /** The card asks only whether the folder's instruction files, such as `AGENTS.md`, may load. */
+  instructions?: boolean
   /** Only names what the harness runs anyway, with nothing to answer. */
   notice?: true
   decision: ProjectMcpAnswer | null
@@ -2253,6 +2299,8 @@ export interface RoutineChangeEntry {
   before: RoutineCardFields | null
   /** For a deletion, the run sessions deleted with it; else null. */
   sessions: number | null
+  /** The turn that asks, when it is not the owner's own, with the level it leaves the runs. */
+  hold?: RoutineHold
   /** When an unanswered card counts as declined, in the host's milliseconds. */
   expiresAt: number
   outcome: RoutineChangeOutcome | null
@@ -2488,6 +2536,8 @@ export interface BotTargetAccessEntry {
   level?: BotGrantLevel
   /** 存在时表示这是一张多机负载均衡并行授权卡（A/B/C/D/E 设备从同一 GitHub/Gitee 仓库并行工作树修改）。 */
   fleet?: BotFleetApprovalData
+  /** Present when the card asks instead whether another Bot may be handed this job. */
+  handoff?: BotHandoffAsk
   expiresAt: number
   outcome: BotTargetAccessOutcome | null
   device?: FromDevice
@@ -2575,9 +2625,13 @@ export interface BotChannelReplyEntry {
   ask: { senderLabel: string | null; text: string } | null
   /** What goes, or went, back. */
   body: string
+  /** The files that go, or went, with it, and those that cannot. */
+  files?: BotReplyFile[]
   state: 'waiting' | 'sent' | 'kept' | 'failed'
   /** Set when a report of work the chat handed out woke the turn. */
   report?: true
+  /** The name of the Routine whose result it is, rather than an answer. */
+  routine?: string
   /** Who sent it: Kettu at once, or the owner from the card. */
   by?: 'auto' | 'owner'
   /** How long the turn took, for the card's head. */
@@ -2664,6 +2718,8 @@ export interface BotSshAccessEntry {
   botName: string
   serverId: string
   alias: string
+  /** The name the user gave it, when there is one. */
+  name?: string
   /** `user@host:port`, as the SSH servers list shows it. */
   endpoint: string
   production: boolean
@@ -2743,6 +2799,8 @@ export interface BotHandoffEntry {
 export interface SshEntryTarget {
   id: string
   alias: string
+  /** The name the user gave it, when there is one. */
+  name?: string
   endpoint: string
   tier: SshServerTier
   jumpAlias?: string
@@ -3047,6 +3105,10 @@ export interface PendingPermission {
   // An ask's questions, answered together. `options` then holds the first question's choices and
   // Something else, for a client that does not know `questions`.
   questions?: PendingQuestion[]
+  // The card shows all the questions at once, instead of one at a time
+  questionsTogether?: true
+  // The user's own rules want this asked: no saved allow answers it
+  mustAsk?: true
   // A plan to approve: the agent's plan, and the one it revises when the user sent that back.
   plan?: { markdown: string; previous: string | null }
   // An MCP server's request: a form to fill in, or a page to open.
@@ -3152,7 +3214,9 @@ export type StopReason = 'end_turn' | 'max_tokens' | 'max_turn_requests' | 'refu
 export type UserContent =
   // `command`: the text starts with one of Kettu's commands, which the host expanded; the text
   // stays what the user typed.
-  { type: 'text'; text: string; command?: CommandRun } | { type: 'ref'; ref: ContentRef }
+  // `asWritten`: the user sent the text again after a plugin changed it, so none is asked this time.
+  | { type: 'text'; text: string; command?: CommandRun; asWritten?: true }
+  | { type: 'ref'; ref: ContentRef }
 export type ContentRef =
   | { kind: 'image'; mimeType: string; data: string }
   // An image the host keeps in its thread store, whose bytes `sessions.blob` reads by `blob`,
@@ -3236,7 +3300,17 @@ export interface PatchBatch {
   seq: number
   /** The seq of the first batch, when this one merges several up to `seq`, as a slow device gets. */
   from?: number
+  /** The start of the host it comes from, as its snapshots name it; absent from older hosts. */
+  epoch?: string
   patches: Patch[]
+}
+
+/**
+ * Whether two parts of a session can come from one start of its host. A host counts `seq` in memory
+ * and begins again when it restarts, so numbers of two starts never compare. Older hosts do not say.
+ */
+export function sameEpoch(a: { epoch?: string }, b: { epoch?: string }): boolean {
+  return a.epoch === undefined || b.epoch === undefined || a.epoch === b.epoch
 }
 
 export type PlanEntry = Extract<ThreadEntry, { kind: 'plan' }>
@@ -3246,6 +3320,10 @@ export interface SessionSnapshot {
   session: SessionView
   entries: ThreadEntry[]
   seq: number
+  /** The start of the host that counts `seq`, new each time it starts; absent from older hosts. */
+  epoch?: string
+  /** A live session's host clock when it was taken, so a client can correct for its own. */
+  hostNow?: number
   /** The cursor for the page before `entries`, or null when they start the thread. */
   older: number | null
   /** The latest plan when it lies before `entries`, for the plan in the top bar. */
@@ -3643,7 +3721,7 @@ export function isLatestLimitContinueNotice(
 }
 
 /** Whether `entry` represents real agent output or work (excluding empty streaming placeholders). */
-function isAgentOutputEntry(entry: ThreadEntry): boolean {
+export function isAgentOutputEntry(entry: ThreadEntry): boolean {
   switch (entry.kind) {
     case 'agent':
       return entry.markdown.trim() !== '' || entry.attachments.length > 0
@@ -3947,10 +4025,16 @@ export function cutToolOutput(text: string): string {
     : text
 }
 
+/**
+ * A run of backticks that opens or closes a fence. The indent stays on its own line: with `\s*` each
+ * blank line would read all the blank lines after it, seconds for one output of nothing else.
+ */
+export const OUTPUT_FENCE_RUN = /^[^\S\n\r\u2028\u2029]*(`{3,})/gm
+
 /** 将命令输出包装成围栏代码块，围栏反引号数严格大于正文内最长的连续反引号。 */
 export function fenceToolOutput(text: string): string {
   let longest = 2
-  for (const match of text.matchAll(/^\s*(`{3,})/gm)) longest = Math.max(longest, match[1]!.length)
+  for (const match of text.matchAll(OUTPUT_FENCE_RUN)) longest = Math.max(longest, match[1]!.length)
   const fence = '`'.repeat(longest + 1)
   return `${fence}\n${text.replace(/\n$/, '')}\n${fence}`
 }
@@ -3979,7 +4063,7 @@ export function stripToolOutputMeta(content: readonly ToolContent[]): ToolConten
 }
 
 /** 从围栏代码块还原原始正文；若不是完整围栏结构则原样返回。 */
-function unwrapFencedOutput(markdown: string): string {
+export function unwrapFencedOutput(markdown: string): string {
   const open = /^(`{3,})\n/.exec(markdown)
   if (!open) return markdown
   const fence = open[1]!
@@ -4384,6 +4468,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         isListOf(value.content, isUserContent) &&
         (value.agentRef === undefined || typeof value.agentRef === 'string') &&
         (value.attached === undefined || isListOf(value.attached, isPluginAttached)) &&
+        (value.rewritten === undefined || isPluginRewritten(value.rewritten)) &&
         (value.channel === undefined || parseFromChannel(value.channel) !== undefined)
       )
     case 'session_message':
@@ -4443,10 +4528,19 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.model === undefined || typeof value.model === 'string') &&
         (value.after === undefined || value.after === null || typeof value.after === 'string') &&
         (value.configWarning === undefined || isConfigWarningDetail(value.configWarning)) &&
-        (value.dismissed === undefined || typeof value.dismissed === 'boolean')
+        (value.providerKey === undefined ||
+          (isRecord(value.providerKey) &&
+            (value.providerKey.providerId === null ||
+              typeof value.providerKey.providerId === 'string'))) &&
+        (value.dismissed === undefined || typeof value.dismissed === 'boolean') &&
+        (value.restarted === undefined || value.restarted === true)
       )
     case 'compaction':
-      return typeof value.status === 'string' && typeof value.summary === 'string'
+      return (
+        typeof value.status === 'string' &&
+        typeof value.summary === 'string' &&
+        (value.trigger === undefined || typeof value.trigger === 'string')
+      )
     case 'turn_end':
       return (
         typeof value.stopReason === 'string' &&
@@ -4698,6 +4792,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         value.existingProjects.every((item) => typeof item === 'string') &&
         typeof value.reason === 'string' &&
         (value.level === undefined || isBotGrantLevel(value.level)) &&
+        (value.handoff === undefined || isBotHandoffAsk(value.handoff)) &&
         typeof value.expiresAt === 'number' &&
         (value.outcome === null || isBotTargetAccessOutcome(value.outcome)) &&
         (value.after === null || typeof value.after === 'string')
@@ -4787,6 +4882,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         typeof value.botName === 'string' &&
         typeof value.serverId === 'string' &&
         typeof value.alias === 'string' &&
+        (value.name === undefined || typeof value.name === 'string') &&
         typeof value.endpoint === 'string' &&
         typeof value.production === 'boolean' &&
         (value.current === 'none' || value.current === 'read') &&
@@ -4830,6 +4926,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
             typeof value.ask.text === 'string' &&
             (value.ask.senderLabel === null || typeof value.ask.senderLabel === 'string'))) &&
         typeof value.body === 'string' &&
+        (value.files === undefined ||
+          (Array.isArray(value.files) && value.files.every(isBotReplyFile))) &&
         (value.state === 'waiting' ||
           value.state === 'sent' ||
           value.state === 'kept' ||
@@ -4844,6 +4942,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         typeof value.reason === 'string' &&
         (value.after === null || typeof value.after === 'string')
       )
+    case 'plugin_approval':
+      return isPluginApproval(value)
     case 'remote_delegation':
       return (
         typeof value.delegationId === 'string' &&
@@ -4930,6 +5030,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           isListOf(value.files, (item): item is string => typeof item === 'string')) &&
         (value.selfRun === undefined ||
           isListOf(value.selfRun, (item): item is string => typeof item === 'string')) &&
+        (value.instructions === undefined || typeof value.instructions === 'boolean') &&
         (value.notice === undefined || value.notice === true) &&
         (value.decision === null || isProjectAnswer(value.decision)) &&
         (value.after === null || typeof value.after === 'string')
@@ -5775,7 +5876,10 @@ export function toPendingInterSessionTasks(
     ) {
       continue
     }
-    const sourceSessionId = item.from?.sessionId?.trim() || undefined
+    // A plugin's message comes from no session.
+    const sourceSessionId = item.from?.plugin
+      ? undefined
+      : item.from?.sessionId?.trim() || undefined
     const rawLabel =
       item.from?.bot?.name?.trim() ||
       item.from?.title?.trim() ||

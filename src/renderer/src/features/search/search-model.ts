@@ -19,7 +19,7 @@ import {
   type GlobalSearchResults,
   type GlobalSearchScope,
 } from '@shared/global-search'
-import type { PluginViewIcon } from '@shared/plugin-views'
+import type { PluginIcon } from '@shared/plugin-slots'
 import type { AgentId } from '@shared/thread'
 import type { ArtifactKind } from '@renderer/features/artifacts/model'
 import type { SettingsSection } from '@renderer/stores/view'
@@ -30,6 +30,7 @@ export type SearchKind = GlobalSearchKind
 
 export type SearchAction =
   | 'newSession'
+  | 'restartSession'
   | 'newBot'
   | 'newWorkflow'
   | 'manageRoles'
@@ -49,6 +50,7 @@ export type SearchAction =
 
 export const SEARCH_ACTIONS: readonly SearchAction[] = [
   'newSession',
+  'restartSession',
   'newBot',
   'newWorkflow',
   'manageRoles',
@@ -159,14 +161,26 @@ export type SearchEntry = EntryBase &
           plugin: SearchPlugin
         }
       }
-    | { kind: 'action'; action: SearchAction; shortcut: string | null }
     | {
-        /** An action a plugin declares, which its script runs on the host that has it. */
+        kind: 'action'
+        action: SearchAction
+        shortcut: string | null
+        /** What it does, for an action on what the window shows. */
+        run?: () => void
+      }
+    | {
+        /**
+         * An action a plugin declares, which its script runs on the host that has it, or with
+         * `viewId` one of its pages, which opens.
+         */
         kind: 'pluginAction'
         hostId: string | null
         pluginId: string
         actionId: string
-        icon: PluginViewIcon | null
+        viewId?: string
+        /** What it does, for a row a plugin's source found. */
+        run?: () => void
+        icon: PluginIcon | null
         plugin: SearchPlugin
       }
   )

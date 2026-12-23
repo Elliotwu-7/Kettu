@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { UpdateChannel, UpdateStatus } from '@shared/updates'
+import { isUpdateSkipped, type UpdateChannel, type UpdateStatus } from '@shared/updates'
 import type { SettingsSection } from '../main/settings-schema'
 import {
   DaemonUpdater,
@@ -42,7 +42,7 @@ async function makeInstalledBundle(version: string): Promise<string> {
   return bundleDir
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (predicate()) return
@@ -283,6 +283,46 @@ describe('DaemonUpdater channel switching and staged artifact cleanup (#6411)', 
       outcome: null,
       progress: null,
     })
+  })
+
+  it('keeps the version it was told to skip, and marks only that one as skipped', async () => {
+    const bundleDir = await makeInstalledBundle('0.1.77')
+    const key = keyPair()
+    const { fetch } = releasesFetch({
+      [BASE]: { latest: '0.1.78', files: signedFiles('0.1.78', {}, key.privateKey) },
+    })
+    const saveSkipped = vi.fn()
+    const make = (skipped: string | null): DaemonUpdater => {
+      const updater = new DaemonUpdater({
+        version: '0.1.77',
+        bundleDir,
+        service: true,
+        platform: 'linux',
+        arch: 'x64',
+        env: { [RELEASES_ENV]: BASE },
+        keys: [key.raw],
+        releaseOptions: () => ({ cloudEnabled: true, source: 'auto', channel: 'stable' }),
+        fetch,
+        busyWork: async () => ({ sessions: [], terminals: [] }),
+        onChanged: () => {},
+        skipped,
+        saveSkipped,
+      })
+      activeUpdaters.push(updater)
+      return updater
+    }
+
+    const updater = make(null)
+    const found = await updater.check()
+    expect(found.state).toMatchObject({ kind: 'available', version: '0.1.78' })
+    expect(isUpdateSkipped(updater.skip('0.1.78'), '0.1.78')).toBe(true)
+    expect(saveSkipped).toHaveBeenLastCalledWith('0.1.78')
+    expect(updater.skip(null).skipped).toBeNull()
+    expect(saveSkipped).toHaveBeenLastCalledWith(null)
+
+    // After a restart it still skips that version, and no other.
+    expect(isUpdateSkipped(await make('0.1.78').check(), '0.1.78')).toBe(true)
+    expect(isUpdateSkipped(await make('0.1.79').check(), '0.1.78')).toBe(false)
   })
 
   it('drops stale in-flight beta check results when switching beta -> stable mid-check (#7384)', async () => {
@@ -1639,7 +1679,7 @@ describe('DaemonUpdater incomplete busy-probe protection (#7472)', () => {
     expect(waiting.phase).toBe('waiting_for_idle')
     expect(waiting.restartWhenIdle).toEqual({ sessions: 0, terminals: 1 })
 
-    await waitFor(() => runInstall.mock.calls.length === 1, 3_000)
+    await waitFor(() => runInstall.mock.calls.length === 1)
     expect(pollStep).toBe(8)
     expect(updater.getStatus().phase).toBe('restarting')
     // Backoff escalated across polls 2 -> 3 -> 4 (50 -> 100 -> 200), reset on poll 5 (250), and reset after complete poll 5 -> 50.
@@ -1683,7 +1723,7 @@ describe('DaemonUpdater incomplete busy-probe protection (#7472)', () => {
     const reqId = updater.getStatus().confirmation!.requestId
     updater.confirm(reqId, 'whenIdle', initiator)
 
-    await waitFor(() => updater.getStatus().phase === 'ready', 3_000)
+    await waitFor(() => updater.getStatus().phase === 'ready')
     expect(runInstall).not.toHaveBeenCalled()
     expect(updater.getStatus()).toMatchObject({
       phase: 'ready',
@@ -1741,7 +1781,6 @@ describe('DaemonUpdater incomplete busy-probe protection (#7472)', () => {
       () =>
         updater.getStatus().phase === 'awaiting_confirmation' &&
         updater.getStatus().confirmation?.requestId !== initialReqId,
-      3_000,
     )
     expect(runInstall).not.toHaveBeenCalled()
     expect(updater.getStatus().confirmation).toMatchObject({

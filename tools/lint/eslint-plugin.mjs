@@ -6,6 +6,15 @@
 //    a returned object, array or collection; with useShallow, which compares one level deep with
 //    Object.is, it is a new reference inside the returned object or array.
 // 3. no-hook-as-state: no hook passed where React calls a function as an initializer or updater.
+// 4. no-unguarded-window-contents: no use of a window's webContents in main without checking that
+//    both are alive, which throws "Object has been destroyed" and ends the app.
+// 5. no-raw-error-text: no caught error turned into text by hand in the renderer. A failed host
+//    request rejects with a plain object, which String() shows as "[object Object]".
+// 6. no-replacement-text: no text worked out at runtime as the second argument of replace() or
+//    replaceAll(), which expand $&, $', $` and $$ in it, so content breaks the file it goes into.
+//    It catches a variable, a call, and a template or sum holding one; a function, a written-out
+//    string and a const that holds one pass. It does not see String.raw, or a replace() reached
+//    through a computed name.
 import { colorLiteralMessage, findColorLiterals } from './color-literals.mjs'
 
 /** @type {import('eslint').Rule.RuleModule} */
@@ -780,10 +789,310 @@ const noHookAsState = {
   },
 }
 
+// Registering a listener is plain JavaScript, which a destroyed page does not reject.
+const LISTENER_METHODS = new Set(['on', 'once', 'off', 'setWindowOpenHandler'])
+// A view's page, which is not a window's: the browser's tabs and overlay own and check those.
+const VIEW_NAME_RE = /view$/i
+
+/** @type {import('eslint').Rule.RuleModule} */
+const noUnguardedWindowContents = {
+  meta: {
+    type: 'problem',
+    docs: {
+      description: "Disallow using a window's webContents without checking that both are alive",
+    },
+    schema: [],
+    messages: {
+      unguarded:
+        'A window can outlive its webContents, and using either once destroyed throws and ends the app. Read it with liveContents(window) from src/main/live-contents.ts, or keep it in a const as the window is created.',
+    },
+  },
+  create(context) {
+    return {
+      /** @param {any} node */
+      MemberExpression(node) {
+        if (node.computed || node.property.name !== 'webContents') return
+        const owner = unwrapExpression(node.object)
+        const name = owner?.type === 'MemberExpression' ? owner.property.name : owner?.name
+        if (typeof name === 'string' && VIEW_NAME_RE.test(name)) return
+        let child = node
+        let parent = node.parent
+        while (
+          parent.type === 'ChainExpression' ||
+          parent.type === 'TSNonNullExpression' ||
+          parent.type === 'TSAsExpression'
+        ) {
+          child = parent
+          parent = parent.parent
+        }
+        if (parent.type === 'VariableDeclarator' && parent.init === child) return
+        if (
+          parent.type === 'MemberExpression' &&
+          parent.object === child &&
+          !parent.computed &&
+          LISTENER_METHODS.has(parent.property.name)
+        ) {
+          return
+        }
+        context.report({ node, messageId: 'unguarded' })
+      },
+    }
+  },
+}
+
+/**
+ * Whether a name is bound to what was thrown or rejected: a catch clause's parameter, or the first
+ * parameter of a callback given to `.catch()` or as the second argument of `.then()`.
+ * @param {any} variable
+ */
+function isCaught(variable) {
+  const def = variable?.defs[0]
+  if (def?.type === 'CatchClause') return def.node.param === def.name
+  if (def?.type !== 'Parameter' || !isFunction(def.node)) return false
+  if (def.node.params[0] !== def.name) return false
+  const call = def.node.parent
+  if (call?.type !== 'CallExpression') return false
+  const method = memberCall(call)?.method
+  return (
+    (method === 'catch' && call.arguments[0] === def.node) ||
+    (method === 'then' && call.arguments[1] === def.node)
+  )
+}
+
+/**
+ * What an expression turns into text: `x` of `String(x)`, `x.toString()`, `${x}` alone and
+ * `'' + x`, or null for any other expression.
+ * @param {any} raw
+ * @returns {any}
+ */
+function stringified(raw) {
+  const expr = unwrapExpression(raw)
+  if (expr?.type === 'TemplateLiteral') {
+    return expr.expressions.length === 1 ? unwrapExpression(expr.expressions[0]) : null
+  }
+  if (expr?.type === 'BinaryExpression' && expr.operator === '+') {
+    return isStringExpression(expr.left) ? unwrapExpression(expr.right) : null
+  }
+  if (expr?.type !== 'CallExpression') return null
+  const callee = unwrapExpression(expr.callee)
+  if (callee?.type === 'Identifier' && callee.name === 'String') {
+    return unwrapExpression(expr.arguments[0])
+  }
+  const member = memberCall(expr)
+  return member?.method === 'toString' ? member.receiver : null
+}
+
+/** @type {import('eslint').Rule.RuleModule} */
+const noRawErrorText = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Disallow turning a caught error into text without errorMessage' },
+    schema: [],
+    messages: {
+      raw: 'A failed host request rejects with a plain object, which this shows as "[object Object]". Use errorMessage(error) from @renderer/lib/host, errorLogSummary(error) in a log line, or formatPortErrorMessage(error) from @shared/port-rpc on a page that cannot load the window\'s strings.',
+    },
+  },
+  create(context) {
+    const { sourceCode } = context
+    /** Fallbacks reported with the conditional they are in. @type {Set<any>} */
+    const reported = new Set()
+
+    /** @param {any} node @param {any} raw */
+    function checkText(node, raw) {
+      const value = unwrapExpression(raw)
+      if (value?.type !== 'Identifier' || reported.has(value)) return
+      if (!isCaught(findVariable(sourceCode.getScope(value), value.name))) return
+      context.report({ node, messageId: 'raw' })
+    }
+
+    return {
+      // `x instanceof Error ? x.message : String(x)`, whatever x is.
+      /** @param {any} node */
+      ConditionalExpression(node) {
+        const test = unwrapExpression(node.test)
+        if (test.type !== 'BinaryExpression' || test.operator !== 'instanceof') return
+        if (test.right.type !== 'Identifier' || test.right.name !== 'Error') return
+        const subject = sourceCode.getText(unwrapExpression(test.left))
+        let shown = unwrapExpression(node.consequent)
+        if (shown.type === 'LogicalExpression') shown = unwrapExpression(shown.left)
+        if (shown.type !== 'MemberExpression' || shown.property.name !== 'message') return
+        if (sourceCode.getText(unwrapExpression(shown.object)) !== subject) return
+        const fallback = stringified(node.alternate)
+        if (!fallback || sourceCode.getText(fallback) !== subject) return
+        reported.add(fallback)
+        context.report({ node, messageId: 'raw' })
+      },
+      CallExpression(node) {
+        const value = stringified(node)
+        if (value) checkText(node, value)
+      },
+      TemplateLiteral(node) {
+        if (node.parent.type === 'TaggedTemplateExpression') return
+        for (const expression of node.expressions) checkText(expression, expression)
+      },
+      BinaryExpression(node) {
+        if (node.operator !== '+') return
+        if (isStringExpression(node.left)) checkText(node.right, node.right)
+        if (isStringExpression(node.right)) checkText(node.left, node.left)
+      },
+    }
+  },
+}
+
+/** The words of a class list as far as they are written out: strings, templates, `cn(…)`, a choice. */
+/** @param {any} node @returns {string} */
+function writtenClasses(node) {
+  switch (node?.type) {
+    case 'Literal':
+      return typeof node.value === 'string' ? node.value : ''
+    case 'JSXExpressionContainer':
+      return writtenClasses(node.expression)
+    case 'TemplateLiteral':
+      return [
+        ...node.quasis.map((/** @type {any} */ part) => part.value.cooked),
+        ...node.expressions.map(writtenClasses),
+      ].join(' ')
+    case 'ConditionalExpression':
+      return `${writtenClasses(node.consequent)} ${writtenClasses(node.alternate)}`
+    case 'LogicalExpression':
+      return writtenClasses(node.right)
+    case 'CallExpression':
+      return node.arguments.map(writtenClasses).join(' ')
+    default:
+      return ''
+  }
+}
+
+/** One ring, bar, spinner and segmented control for the whole app, so a theme changes all of them. */
+/** @type {import('eslint').Rule.RuleModule} */
+const sharedParts = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: {
+      ring: 'A ring that fills is Ring or StepRing from @renderer/components/ui/ring, so it looks the same everywhere and a theme can redraw it.',
+      bar: 'A bar that fills is Bar from @renderer/components/ui/bar, so it looks the same everywhere and a theme can redraw it.',
+      spinner:
+        'A spinner is Spinner or RingSpinner from @renderer/components/ui/spinner, and a refresh icon that turns is RefreshIcon from @renderer/components/refresh-icon, so they look the same everywhere and a theme can redraw them.',
+      segmented:
+        'A choice between segments is SegmentedControl from @renderer/components/affect/segmented-control, or from @renderer/components/segmented-control where segments wrap or have tooltips, so it looks the same everywhere and a theme can redraw it.',
+    },
+  },
+  create(context) {
+    return {
+      /** @param {any} node */
+      JSXOpeningElement(node) {
+        if (node.name.type !== 'JSXIdentifier' || !/^[a-z]/.test(node.name.name)) return
+        /** @param {string} name */
+        const attribute = (name) =>
+          node.attributes.find((/** @type {any} */ item) => item.name?.name === name)?.value
+        /** @param {string} name */
+        const word = (name) => {
+          const value = attribute(name)
+          return value?.type === 'Literal' ? value.value : undefined
+        }
+        const dash = attribute('strokeDasharray')
+        // The parts of a donut chart start where the one before ends, by an offset.
+        if (
+          node.name.name === 'circle' &&
+          dash?.type === 'JSXExpressionContainer' &&
+          dash.expression.type !== 'Literal' &&
+          !attribute('strokeDashoffset')
+        ) {
+          context.report({ node, messageId: 'ring' })
+        }
+        if (word('role') === 'progressbar') context.report({ node, messageId: 'bar' })
+        const classes = writtenClasses(attribute('className'))
+        if (/(?:^|[\s:])animate-spin(?:\s|$)/.test(classes)) {
+          context.report({ node, messageId: 'spinner' })
+        }
+        if (
+          /^(?:radiogroup|tablist|group)$/.test(word('role') ?? '') &&
+          /(?:^|[\s_-])seg(?:s|ment(?:s|ed)?)?(?:[\s_-]|$)/.test(classes)
+        ) {
+          context.report({ node, messageId: 'segmented' })
+        }
+      },
+    }
+  },
+}
+
+/**
+ * What a replace() call puts in, when it is a text only known at runtime.
+ * @param {any} argument
+ * @param {import('eslint').Scope.Scope} scope
+ * @returns {boolean}
+ */
+function isRuntimeText(argument, scope) {
+  const node = unwrapExpression(argument)
+  switch (node?.type) {
+    case 'Literal':
+    case 'ArrowFunctionExpression':
+    case 'FunctionExpression':
+      return false
+    case 'TemplateLiteral':
+      return node.expressions.some((/** @type {any} */ part) => isRuntimeText(part, scope))
+    case 'BinaryExpression':
+      return isRuntimeText(node.left, scope) || isRuntimeText(node.right, scope)
+    case 'ConditionalExpression':
+      return isRuntimeText(node.consequent, scope) || isRuntimeText(node.alternate, scope)
+    case 'Identifier': {
+      /** @type {import('eslint').Scope.Scope | null} */
+      let at = scope
+      while (at && !at.set.has(node.name)) at = at.upper
+      const variable = at?.set.get(node.name)
+      // A global such as encodeURIComponent is a function.
+      if (!variable || variable.defs.length === 0) return false
+      const [def] = variable.defs
+      if (def?.type === 'FunctionName') return false
+      if (def?.type !== 'Variable' || def.parent?.kind !== 'const' || !def.node.init) return true
+      if (def.node.id.type !== 'Identifier') return true
+      return isRuntimeText(def.node.init, variable.scope)
+    }
+    default:
+      return true
+  }
+}
+
+/** @type {import('eslint').Rule.RuleModule} */
+const noReplacementText = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: {
+      text: "replace() expands $&, $' and $$ in the text it puts in. Pass a function: replace(pattern, () => text).",
+    },
+  },
+  create(context) {
+    return {
+      /** @param {any} node */
+      CallExpression(node) {
+        const callee = unwrapExpression(node.callee)
+        if (
+          callee.type !== 'MemberExpression' ||
+          callee.computed ||
+          !/^replace(?:All)?$/.test(callee.property.name) ||
+          node.arguments.length !== 2
+        ) {
+          return
+        }
+        const text = node.arguments[1]
+        if (isRuntimeText(text, context.sourceCode.getScope(node))) {
+          context.report({ node: text, messageId: 'text' })
+        }
+      },
+    }
+  },
+}
+
 export const rules = {
   'no-color-literals': noColorLiterals,
   'no-unstable-store-selector': noUnstableStoreSelector,
   'no-hook-as-state': noHookAsState,
+  'no-unguarded-window-contents': noUnguardedWindowContents,
+  'no-raw-error-text': noRawErrorText,
+  'shared-parts': sharedParts,
+  'no-replacement-text': noReplacementText,
 }
 
 export default { meta: { name: 'kettu' }, rules }

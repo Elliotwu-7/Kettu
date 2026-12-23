@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react'
 import { ArrowDown01Icon } from '@hugeicons/core-free-icons'
+import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { Project, ProjectGroup } from '@shared/agent-host'
@@ -17,6 +18,7 @@ import { getProjectOwnershipIndex, normalizeProjectPathKey } from '@shared/proje
 import { projectGroupCollapseKey } from '@shared/project-groups'
 import { collectSidebarCollapsibleScope, hasAnyOpenSidebarGroup } from '@shared/sidebar-collapsed'
 import {
+  ACTIVITY_VIEW_HEADER_HEIGHT,
   computeActivitySashDrag,
   resetActivityViewHeights,
   resolveActivityViewLayouts,
@@ -25,7 +27,6 @@ import {
   type ActivityViewSizingMode,
 } from '@shared/sidebar-activity-layout'
 import { isGloballyPinned } from '@shared/session-pin'
-import { filterSidebarRowsByStatus } from '@shared/sidebar-view'
 import { retryHostState } from '@renderer/app/bootstrap'
 import { Button } from '@renderer/components/ui/button'
 import {
@@ -42,6 +43,7 @@ import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isHosted } from '@renderer/lib/platform'
+import { uiScale } from '@renderer/lib/ui-scale'
 import { cn } from '@renderer/lib/utils'
 import { parseShownProjectBotIds, shownProjectBotIdsKey, useBotsStore } from '@renderer/stores/bots'
 import {
@@ -55,10 +57,7 @@ import {
   activeProjects,
   canManageProjectGroups,
   canSortPinnedSessions,
-  findProjectForPath,
   hostProjectGroups,
-  isProjectArchived,
-  isSessionInArchivedProject,
   noProjectKey,
   noProjectPinned,
   useProjectsStore,
@@ -67,13 +66,10 @@ import {
   hostGroup,
   hostOfSession,
   noProjectGroup,
-  pinnedSummaries,
-  pinnedTree,
-  type SidebarRow,
   useSessionsStore,
 } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
-import { pinnedTasks, useTasksStore } from '@renderer/stores/tasks'
+import { useTasksStore } from '@renderer/stores/tasks'
 import {
   isBotsGroupOpen,
   isGlobalBotsGroupOpen,
@@ -96,6 +92,7 @@ import {
 } from './app-sidebar'
 import { CompletedSelectionBar } from './completed-pick'
 import { useFlatCollapsibleScope } from './flat-scope'
+import { useHasPinnedRows, useHeadingSortScope } from './heading-sort-scope'
 import { ArchiveProjectDialog } from './archive-project'
 import { archiveProjectWithCheck, type ProjectArchiveWorkState } from './archive-project-actions'
 import { BotList, GlobalBotList } from './bot-group'
@@ -106,7 +103,6 @@ import { HostEmpty, HostStateText } from './host-groups'
 import { HostHover } from './host-hover'
 import { openSessionImportDialog } from '@renderer/stores/session-import'
 import { CreateProjectGroupDialog } from './project-group-dialog'
-import { OnlyHostBar } from './only-host-bar'
 import { RemoveProjectDialog } from './remove-project'
 import {
   readRememberedSidebarScrollTop,
@@ -118,6 +114,7 @@ import { SidebarFilterBar } from './sidebar-view-controls'
 import { FilterChip, ProjectsHeadingMenuItems, ProjectsHeadingTools } from './projects-heading'
 import { SortableList } from './sortable-list'
 import { useSidebarStatusMatches } from './use-sidebar-status-matches'
+import { useViewFold } from './view-fold'
 
 const EMPTY_PROJECT_GROUPS: readonly ProjectGroup[] = []
 
@@ -140,10 +137,12 @@ function FoldedViewSignals({
 
 /** Independently scrollable explorer view body with glide-fill hover and header scroll hairline. */
 function ExplorerViewBody({
+  closing,
   syncScroll,
   onScrolledChange,
   children,
 }: {
+  closing: boolean
   syncScroll?: boolean
   onScrolledChange: (scrolled: boolean) => void
   children: ReactNode
@@ -173,7 +172,7 @@ function ExplorerViewBody({
   }, [onScrolledChange, syncScroll])
 
   return (
-    <div ref={bodyRef} className="kettu-ab-view__body">
+    <div ref={bodyRef} inert={closing} className="kettu-ab-view__body">
       <div ref={contentRef} className="flex min-h-0 flex-col">
         {children}
       </div>
@@ -188,6 +187,7 @@ function ExplorerViewSection({
   headless = false,
   count,
   open,
+  closing,
   sizing,
   height,
   sashDraggable,
@@ -213,6 +213,8 @@ function ExplorerViewSection({
   headless?: boolean
   count?: number | null
   open: boolean
+  /** Folded, with its list still gliding shut. */
+  closing: boolean
   sizing: ActivityViewSizingMode
   height?: number
   sashDraggable?: boolean
@@ -266,7 +268,7 @@ function ExplorerViewSection({
         {count != null && <span className="kettu-ab-view__count">{count}</span>}
       </button>
       {chip}
-      {!open && foldedSummary}
+      <AnimatePresence initial={false}>{!open && foldedSummary}</AnimatePresence>
       {headerEnd}
       {tools && <span className="kettu-ab-view__tools">{tools}</span>}
     </div>
@@ -318,8 +320,8 @@ function ExplorerViewSection({
         headContent
       )}
       {open && subHeader}
-      {open && (
-        <ExplorerViewBody syncScroll={syncScroll} onScrolledChange={setScrolled}>
+      {(open || closing) && (
+        <ExplorerViewBody closing={closing} syncScroll={syncScroll} onScrolledChange={setScrolled}>
           {children}
         </ExplorerViewBody>
       )}
@@ -480,7 +482,6 @@ export function ActivityPanel() {
     away,
     shownBotIds,
   })
-  const sessionStatusFilters = useViewStore((s) => s.sessionStatusFilters)
   const awaySet = useMemo(() => new Set(away), [away])
   const botsSummary = useBotsSectionSummary(shownHostList, away)
   const showBots = botsSummary.loaded && !byHost
@@ -628,14 +629,7 @@ export function ActivityPanel() {
     : null
 
   const canSortPinned = canSortPinnedSessions(noProjects[noProjectKey(null)])
-  const hasPinnedRows = useSessionsStore((s) =>
-    pinnedSummaries(s.byId).some(
-      (summary) =>
-        summary.archivedAt == null &&
-        isGloballyPinned(summary) &&
-        shownHostList.includes(hostOfSession(summary)),
-    ),
-  )
+  const hasPinnedRows = useHasPinnedRows(shownHostList, projects)
   const showPinnedSortControl = canSortPinned && hasPinnedRows
 
   // Ordered visible views for flex distribution & sash dragging. By computer has one view, the
@@ -647,6 +641,8 @@ export function ActivityPanel() {
       { id: 'projects', open: projectsOpen },
     ]
   }, [byHost, showBots, botsOpen, projectsOpen])
+
+  const listed = useViewFold(viewsRef, orderedViews, loaded && sidebarView !== 'activity')
 
   // Sash resize state (live drag preview + persisted client heights).
   const storedHeights = useViewStore((s) => s.activityViewHeights)
@@ -692,6 +688,7 @@ export function ActivityPanel() {
           containerHeight,
           deltaY: moveEvent.clientY - startY,
           currentCustomHeights: initialHeights,
+          headerHeight: ACTIVITY_VIEW_HEADER_HEIGHT * uiScale(),
         })
         latestHeights = result.heights
         setDragHeights(result.heights)
@@ -736,6 +733,7 @@ export function ActivityPanel() {
         containerHeight: container.clientHeight,
         deltaY,
         currentCustomHeights: useViewStore.getState().activityViewHeights,
+        headerHeight: ACTIVITY_VIEW_HEADER_HEIGHT * uiScale(),
       })
       setActivityViewHeights(result.heights)
     },
@@ -765,53 +763,11 @@ export function ActivityPanel() {
   )
   const showSingleHostState =
     !isAllComputers && singleRemoteHost !== null && singleRemoteHost.connection.state !== 'online'
-  const hasMatchingByHostPinnedRow = useSessionsStore((s) => {
-    if (!isAllComputers || sessionStatusFilters.length === 0) return false
-    const nodes = pinnedTree(s.byId).filter(
-      (node) =>
-        shownHostList.includes(hostOfSession(node.summary)) &&
-        !isSessionInArchivedProject(node.summary, projects),
-    )
-    return (
-      filterSidebarRowsByStatus(
-        nodes.map((node): SidebarRow => ({ kind: 'session', id: node.summary.id, node })),
-        sessionStatusFilters,
-        {
-          away: (row) => {
-            const h = row.kind === 'session' ? hostOfSession(row.node.summary) : null
-            return h !== null && awaySet.has(h)
-          },
-        },
-      ).length > 0
-    )
-  })
-  const hasMatchingByHostPinnedTask = useTasksStore((s) => {
-    if (!isAllComputers || sessionStatusFilters.length === 0) return false
-    const list = pinnedTasks(s.summaries).filter((task) => {
-      if (!shownHostList.includes(hostOfPath(task.projectPath))) return false
-      const owner = findProjectForPath(projects, task.projectPath)
-      return !(owner && isProjectArchived(owner))
-    })
-    return (
-      filterSidebarRowsByStatus(
-        list.map((task): SidebarRow => ({ kind: 'task', id: task.id, task })),
-        sessionStatusFilters,
-        {
-          away: (row) => {
-            const h = row.kind === 'task' ? hostOfPath(row.task.projectPath) : null
-            return h !== null && awaySet.has(h)
-          },
-        },
-      ).length > 0
-    )
-  })
   const hasProjectsViewMatches =
     statusMatches === null ||
     shownProjects.length > 0 ||
     (isAllComputers
-      ? shownHostList.some((h) => statusMatches.scratchHosts.has(h)) ||
-        hasMatchingByHostPinnedRow ||
-        hasMatchingByHostPinnedTask
+      ? shownHostList.some((h) => statusMatches.scratchHosts.has(h)) || hasPinnedRows
       : !singleNoProjPinned && singleScratch && statusMatches.scratchHosts.has(singleHostId))
 
   const projectsOpenHosts = flatHosts
@@ -819,13 +775,15 @@ export function ActivityPanel() {
     : singleHostAway
       ? []
       : [singleHostId]
+  const sortScope = useHeadingSortScope({
+    hosts: shownHostList,
+    projects: visibleProjects,
+    statusMatches,
+    pinned: showPinnedSortControl,
+  })
   const projectsHeadingMenu = () => (
     <ProjectsHeadingMenuItems
-      sort={{
-        projects: flat ? visibleProjects : singleHostProjects,
-        noProjectHosts: flat ? projectsOpenHosts : singleScratch ? [singleHostId] : [],
-        pinned: showPinnedSortControl,
-      }}
+      sort={sortScope}
       collapse={{ keys: projectsScope.allKeys, anyOpen: anyProjectOpen }}
       onNewGroup={canManageSingleGroups ? () => createGroup(singleHostId) : undefined}
       importHostId={singleHostAway ? undefined : flat ? null : singleHostId}
@@ -855,9 +813,6 @@ export function ActivityPanel() {
         </div>
       )}
       <HostSwitchBar />
-      {loaded && sidebarView !== 'activity' && hosts?.length === 1 && (
-        <OnlyHostBar hostId={hosts[0] ?? null} />
-      )}
 
       {!loaded && (loadError || sessionsError) ? (
         <div className="ui-as-side__empty mt-4 flex flex-col items-start gap-2">
@@ -905,6 +860,7 @@ export function ActivityPanel() {
                     name={t('bots:sidebar.section')}
                     count={botsSummary.totalCount > 0 ? botsSummary.totalCount : null}
                     open={botsOpen}
+                    closing={!botsOpen && listed.has('bots')}
                     sizing={layout.mode}
                     height={layout.height}
                     sashDraggable={sashDraggable}
@@ -941,6 +897,7 @@ export function ActivityPanel() {
                   headless={byHost}
                   count={shownProjects.length > 0 ? shownProjects.length : null}
                   open={projectsOpen}
+                  closing={!projectsOpen && listed.has('projects')}
                   sizing={layout.mode}
                   height={layout.height}
                   sashDraggable={sashDraggable}

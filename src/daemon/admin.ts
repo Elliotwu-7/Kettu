@@ -5,6 +5,7 @@
 import { mkdir, rename } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { MAX_PINNED_MODELS } from '@shared/agent-host'
 import { logFolder } from '@shared/log/process-log'
 import { ARTIFACT_RECORDS, type HostUpdatesUnavailableReason } from '@shared/remote/host-admin'
 import { AGENTS_FOLDER, KETTU_HOME_FOLDER } from '@shared/storage'
@@ -272,9 +273,12 @@ export async function startDaemonAdmin({
         thumbnails: false,
         partThumbnails: false,
         pinnedModels: true,
+        refreshOptions: true,
+        maxPinnedModels: MAX_PINNED_MODELS,
         sessionImportV2: true,
         migration: true,
         drives: true,
+        places: true,
         mkdir: true,
         folderAttachments: true,
         fileAttachments: true,

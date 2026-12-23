@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -23,25 +24,15 @@ import {
   Edit02Icon,
   Folder02Icon,
   InboxIcon,
-  Key01Icon,
-  MessageMultiple01Icon,
-  Note01Icon,
   Notification01Icon,
   PauseCircleIcon,
-  PencilEdit02Icon,
   PieChartIcon,
   Robot01Icon,
   ServerStack01Icon,
-  Settings02Icon,
   Shield01Icon,
-  ShieldUserIcon,
   SparklesIcon,
   SquareLock01Icon,
-  SquareLock02Icon,
   TimeScheduleIcon,
-  UserGroupIcon,
-  UserIcon,
-  UserLock01Icon,
   UserSquareIcon,
   ZapIcon,
 } from '@hugeicons/core-free-icons'
@@ -60,6 +51,7 @@ import {
   BOT_TERMINAL_STATUSES,
   DEFAULT_BOT_LIMITS,
   botChats,
+  botGrantHold,
   botShowsWorkInProjects,
   botSyncMode,
   isBotPlaceGrant,
@@ -81,6 +73,7 @@ import { routineBelongsToBot } from '@shared/routine-bot'
 import {
   BOT_SETTINGS_PAGE_GROUPS,
   botGrantAskPage,
+  botGrantHoldPage,
   resolveBotSettingsPage,
   type BotSettingsPageId,
 } from '@shared/bot-settings-sections'
@@ -119,7 +112,7 @@ import { EmptyRow, GroupLabel, GroupNote, Notice, RowGroup } from '@renderer/fea
 import { SETTINGS_NAV_GLIDE } from '@renderer/features/settings/settings-glide'
 import { ensureBotHostRoute, formatBotHostError } from '@renderer/lib/bot-ui-state'
 import { mediumAgo, storageBytes } from '@renderer/lib/format'
-import { attachGlideFill, supportsFineHover } from '@renderer/lib/glide-fill'
+import { glideRef } from '@renderer/lib/row-glide'
 import { botHost, errorMessage, host, routineHost } from '@renderer/lib/host'
 import { onHost } from '@renderer/lib/host-paths'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
@@ -133,6 +126,7 @@ import { useRoutinesStore } from '@renderer/stores/routines'
 import {
   clearBotAvatarPick,
   closeBotManage,
+  openBotManage,
   openMarketplace,
   openNewSession,
   openSession,
@@ -151,20 +145,19 @@ import {
 } from './bot-page-model'
 import { formatBotCreator } from './bot-provenance'
 import { BotSettingsStyles } from './bot-settings-styles'
-import { ChannelEntryPage, ChannelEntryRows, Fact, PlainRow, Section } from './channel-entries'
+import { BotGrantEffects } from '@renderer/features/permissions/bot-grant-effects'
+import { ChannelEntryPage, ChannelEntryRows } from './channel-entries'
+import { Fact, PlainRow, Section } from './entry-rows'
+import { HeldGrants } from './held-grants'
 import { isPrivateEntry, usesChannel } from './channel-view'
 import { DeleteBotDialog } from './delete-bot-dialog'
 import { AddGrantRow, GrantRow } from './grant-rows'
 import { RoleEditor } from './new-bot-page'
 import { SshAuditRow, SshGrantRow } from './ssh-grant-rows'
 import { BotRoutinePage, BotRoutineRows, NewBotRoutinePage } from './routine-entries'
-import {
-  NewWebhookPage,
-  WebhookPage,
-  WebhookRows,
-  WebhookSecretDialog,
-  type MadeSecret,
-} from './webhook-entries'
+import { NewWebhookPage, WebhookRows, WebhookSecretDialog } from './webhook-entries'
+import { WebhookPage } from './webhook-page'
+import type { MadeSecret } from './webhook-view'
 import './bot-pages.css'
 
 const PAGE_ICON: Record<BotSettingsPageId, IconSvgElement> = {
@@ -177,7 +170,6 @@ const PAGE_ICON: Record<BotSettingsPageId, IconSvgElement> = {
   webhooks: ZapIcon,
   routines: TimeScheduleIcon,
   bots: Robot01Icon,
-  fences: SquareLock02Icon,
   notifications: Notification01Icon,
   limits: PieChartIcon,
   computer: ComputerIcon,
@@ -187,7 +179,7 @@ const PAGE_ICON: Record<BotSettingsPageId, IconSvgElement> = {
 type EntryView =
   | { kind: 'list' }
   | { kind: 'channel'; key: string }
-  | { kind: 'hook'; id: string }
+  | { kind: 'hook'; id: string; created?: boolean }
   | { kind: 'new-hook' }
   | { kind: 'routine'; id: string }
   | { kind: 'new-routine' }
@@ -201,9 +193,7 @@ function entryParent(view: EntryView): BotSettingsPageId | null {
 }
 
 /** The page list's hover fill. A ref, as the list unmounts while a channel, webhook or routine shows. */
-function attachNavGlide(nav: HTMLElement | null): (() => void) | undefined {
-  return nav && supportsFineHover() ? attachGlideFill(nav, SETTINGS_NAV_GLIDE) : undefined
-}
+const attachNavGlide = glideRef(SETTINGS_NAV_GLIDE)
 
 function isEditable(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null
@@ -235,33 +225,27 @@ export default function BotSettings({ botId, page }: { botId: string; page: BotM
     if (!loaded) void store.load(home)
   }, [home])
 
-  const [activePage, setActivePage] = useState<BotSettingsPageId>(() =>
-    resolveBotSettingsPage(page),
-  )
+  // The page is the view store's, so that Back and Forward go through the pages.
+  const activePage = resolveBotSettingsPage(page)
   const [entryView, setEntryView] = useState<EntryView>({ kind: 'list' })
   const [madeSecret, setMadeSecret] = useState<MadeSecret | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
 
-  // Follow `openBotManage(botId, page)` from elsewhere while the settings are open.
-  const prevPageRef = useRef(page)
-  useEffect(() => {
-    if (prevPageRef.current === page) return
-    prevPageRef.current = page
+  // Another page, from the list, Back, Forward or a link elsewhere, shows from its top.
+  const [prevPage, setPrevPage] = useState(activePage)
+  if (prevPage !== activePage) {
+    setPrevPage(activePage)
     setEntryView({ kind: 'list' })
-    setActivePage(resolveBotSettingsPage(page))
-  }, [page])
-
-  const choosePage = useCallback((id: BotSettingsPageId) => {
-    setEntryView({ kind: 'list' })
-    setActivePage(id)
+  }
+  useLayoutEffect(() => {
     scrollRef.current?.scrollTo({ top: 0 })
-  }, [])
+  }, [activePage])
 
   const backToList = useCallback(() => {
     const parent = entryParent(entryView)
     setEntryView({ kind: 'list' })
-    if (parent) setActivePage(parent)
-  }, [entryView])
+    if (parent) openBotManage(botId, parent)
+  }, [botId, entryView])
 
   // Esc steps back from a channel/webhook/routine sub-page first, then returns to chat.
   useEffect(() => {
@@ -320,7 +304,7 @@ export default function BotSettings({ botId, page }: { botId: string; page: BotM
               <WebhookPage
                 bot={bot}
                 hookId={entryView.id}
-                homeName={homeName}
+                created={entryView.created}
                 onBack={backToList}
                 onSecret={setMadeSecret}
               />
@@ -328,11 +312,9 @@ export default function BotSettings({ botId, page }: { botId: string; page: BotM
             {entryView.kind === 'new-hook' && (
               <NewWebhookPage
                 bot={bot}
-                homeName={homeName}
                 onBack={backToList}
-                onCreated={(next) => {
-                  setEntryView({ kind: 'list' })
-                  setActivePage('webhooks')
+                onCreated={(id, next) => {
+                  setEntryView({ kind: 'hook', id, created: true })
                   setMadeSecret(next)
                 }}
               />
@@ -387,7 +369,6 @@ export default function BotSettings({ botId, page }: { botId: string; page: BotM
       />
     ),
     bots: () => <OtherBotsPage bot={bot} />,
-    fences: () => <FencesPage bot={bot} />,
     notifications: () => <NotificationsSection bot={bot} />,
     limits: () => <LimitsSection bot={bot} />,
     computer: () => (
@@ -427,16 +408,17 @@ export default function BotSettings({ botId, page }: { botId: string; page: BotM
                   <div key={i} className="kettu-settings__group">
                     {group.map((id) => {
                       const count = counts[id] ?? 0
-                      const waiting = (bot.grantAsks ?? []).filter(
-                        (ask) => botGrantAskPage(ask) === id,
-                      ).length
+                      const waiting =
+                        (bot.grantAsks ?? []).filter((ask) => botGrantAskPage(ask) === id).length +
+                        (bot.grantHolds ?? []).filter((hold) => botGrantHoldPage(hold) === id)
+                          .length
                       return (
                         <button
                           key={id}
                           type="button"
                           data-bot-settings-page={id}
                           aria-current={activePage === id ? 'page' : undefined}
-                          onClick={() => choosePage(id)}
+                          onClick={() => openBotManage(botId, id)}
                           className="ui-as-side__item"
                         >
                           <Icon icon={PAGE_ICON[id]} size={15} />
@@ -1090,11 +1072,12 @@ function PendingGrantAskRow({ bot, ask }: { bot: BotView; ask: BotGrantAsk }) {
   const canAnswerTarget = !ask.ssh && Boolean(requestedPath)
 
   const openSource = () => {
+    if (!chat && request?.sessionId) {
+      openSession(request.sessionId, onHost(request.targetHostId, request.projectPath))
+      return
+    }
     closeBotManage()
     if (chat) showChat(bot.id, chat.id)
-    else if (request?.sessionId) {
-      openSession(request.sessionId, onHost(request.targetHostId, request.projectPath))
-    }
   }
 
   const answerSsh = async (decision: BotSshAccessDecision) => {
@@ -1128,7 +1111,7 @@ function PendingGrantAskRow({ bot, ask }: { bot: BotView; ask: BotGrantAsk }) {
         entryId: ask.entryId,
         decision,
         ...(decision === 'decline' || !requestedPath
-          ? {}
+          ? ask.handoff && { projectMode: 'all_projects' as const, projectPaths: [] }
           : {
               projectMode: 'selected_projects' as const,
               projectPaths: [requestedPath],
@@ -1156,17 +1139,19 @@ function PendingGrantAskRow({ bot, ask }: { bot: BotView; ask: BotGrantAsk }) {
         : t('targetAccess.askWrite')
   const title = ask.ssh
     ? t('sshAccess.askRow', { name })
-    : ask.unregisterProjectOnly
-      ? ask.projectName
-        ? t('targetAccess.askRowUnregisterProject', { name })
-        : t('targetAccess.askRowUnregisterProjects', {
-            count: ask.unregisterProjectCount ?? 1,
-          })
-      : ask.registerProjectOnly
-        ? t('targetAccess.askRowRegisterProject', { name })
-        : isFolderMigration
-          ? t('targetAccess.askRowMigrateProject', { name })
-          : t('targetAccess.askRow', { what, name })
+    : ask.handoff
+      ? t('targetAccess.handoffTitle', { handle: ask.handoff.handle })
+      : ask.unregisterProjectOnly
+        ? ask.projectName
+          ? t('targetAccess.askRowUnregisterProject', { name })
+          : t('targetAccess.askRowUnregisterProjects', {
+              count: ask.unregisterProjectCount ?? 1,
+            })
+        : ask.registerProjectOnly
+          ? t('targetAccess.askRowRegisterProject', { name })
+          : isFolderMigration
+            ? t('targetAccess.askRowMigrateProject', { name })
+            : t('targetAccess.askRow', { what, name })
   const meta = [
     ...(isFolderMigration && ask.existingFolderGrantLevel
       ? [
@@ -1197,6 +1182,15 @@ function PendingGrantAskRow({ bot, ask }: { bot: BotView; ask: BotGrantAsk }) {
             </SetButton>
             <SetButton variant="ghost" disabled={busy} onClick={() => void answerSsh('decline')}>
               {t('targetAccess.decline')}
+            </SetButton>
+          </>
+        ) : ask.handoff ? (
+          <>
+            <SetButton disabled={busy} onClick={() => void answerTarget('allow_once')}>
+              {t('targetAccess.handoffAllow')}
+            </SetButton>
+            <SetButton variant="ghost" disabled={busy} onClick={() => void answerTarget('decline')}>
+              {t('targetAccess.handoffDecline')}
             </SetButton>
           </>
         ) : canAnswerTarget && ask.unregisterProjectOnly ? (
@@ -1300,7 +1294,15 @@ function ProjectsPage({
       <Section
         label={t('manage.granted')}
         count={places.length || undefined}
-        foot={t('manage.levelsNote')}
+        note={
+          <BotGrantEffects
+            home={home}
+            agentId={bot.agentId}
+            grants={places.flatMap(({ grant }) => ('hostId' in grant ? [grant] : []))}
+            place="note"
+            fallback={<GroupNote>{t('manage.levelsNote')}</GroupNote>}
+          />
+        }
       >
         {places.length === 0 && (
           <div className="k-row">
@@ -1362,6 +1364,7 @@ function SshPage({
   return (
     <>
       <PendingGrantAsks bot={bot} page="ssh" />
+      <HeldGrants bot={bot} page="ssh" />
       <Section
         label={t('manage.sshGranted', { name: bot.name })}
         count={ssh.length || undefined}
@@ -1378,6 +1381,7 @@ function SshPage({
             botName={bot.name}
             grant={grant}
             server={servers.find((s) => s.id === grant.serverId)}
+            held={Boolean(botGrantHold(bot, { kind: 'ssh', serverId: grant.serverId }))}
             onRemove={() => void save({ grants: grants.filter((_, j) => j !== index) })}
           />
         ))}
@@ -1511,6 +1515,7 @@ function ChannelsPage({
   return (
     <>
       <PrivateNotice bot={bot} />
+      <HeldGrants bot={bot} page="channels" />
       <Section label={t('manage.you')}>
         <PlainRow
           lead={<Icon icon={BubbleChatIcon} size={16} />}
@@ -1540,12 +1545,7 @@ function ChannelsPage({
                 title={t('manage.noChannels')}
                 hint={t('manage.noChannelsHint', { name: bot.name })}
                 action={
-                  <SetButton
-                    onClick={() => {
-                      closeBotManage()
-                      openMarketplace({ tab: 'plugins', hostId: home })
-                    }}
-                  >
+                  <SetButton onClick={() => openMarketplace({ tab: 'plugins', hostId: home })}>
                     {t('manage.browsePlugins')}
                   </SetButton>
                 }
@@ -1575,6 +1575,7 @@ function WebhooksPage({
   return (
     <>
       <PrivateNotice bot={bot} />
+      <HeldGrants bot={bot} page="webhooks" />
       <section className="k-group kbs-dimmable" data-dimmed={isPrivate ? '' : undefined}>
         <WebhookRows bot={bot} home={home} onOpen={onOpen} onNew={onNew} />
       </section>
@@ -1748,59 +1749,6 @@ function OtherBotsPage({ bot }: { bot: BotView }) {
           })}
         </Section>
       )}
-    </>
-  )
-}
-
-/** Who reaches how far, by who called it: facts, no switches. */
-const CALLERS = [
-  { key: 'you', icon: UserIcon, level: 'grants' },
-  { key: 'routines', icon: TimeScheduleIcon, level: 'grants' },
-  { key: 'channels', icon: BubbleChatIcon, level: 'read' },
-  { key: 'webhooks', icon: ZapIcon, level: 'read' },
-  { key: 'bots', icon: Robot01Icon, level: 'handoff' },
-] as const
-
-/** The rules every piece of outside work follows, with no switch for any of them. */
-const FENCES = [
-  { key: 'onlyYou', icon: UserLock01Icon },
-  { key: 'dataNotOrders', icon: Note01Icon },
-  { key: 'ownChat', icon: MessageMultiple01Icon },
-  { key: 'approveInKettu', icon: ShieldUserIcon },
-  { key: 'memoryAsks', icon: PencilEdit02Icon },
-  { key: 'newGroupAsks', icon: UserGroupIcon },
-  { key: 'notKettu', icon: Settings02Icon },
-  { key: 'noSecrets', icon: Key01Icon },
-] as const
-
-/** Guardrails: how far each caller reaches, and the fixed rules for outside work. */
-function FencesPage({ bot }: { bot: BotView }) {
-  const { t } = useTranslation('bots')
-  const name = bot.name
-  return (
-    <>
-      <Section label={t('fences.whoTitle')} foot={t('fences.whoNote')}>
-        {CALLERS.map((caller) => (
-          <PlainRow
-            key={caller.key}
-            lead={<Icon icon={caller.icon} size={16} />}
-            name={t(`fences.who.${caller.key}`, { name })}
-            line={t(`fences.whoHint.${caller.key}`, { name, handle: bot.handle })}
-          >
-            <Fact>{t(`fences.whoLevel.${caller.level}`)}</Fact>
-          </PlainRow>
-        ))}
-      </Section>
-      <Section label={t('fences.rulesTitle')} foot={t('fences.rulesNote')}>
-        {FENCES.map((rule) => (
-          <PlainRow
-            key={rule.key}
-            lead={<Icon icon={rule.icon} size={16} />}
-            name={t(`fences.rules.${rule.key}`)}
-            line={t(`fences.rulesHint.${rule.key}`, { name })}
-          />
-        ))}
-      </Section>
     </>
   )
 }
@@ -2104,7 +2052,7 @@ function ComputerSection({
               {t('manage.moveConfirmTitle', { name: bot.name, host: moveToName })}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {t('manage.moveConfirmBody', { host: moveToName })}
+              {t('manage.moveConfirmBody', { name: bot.name, host: moveToName })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <DialogLedger
@@ -2114,13 +2062,11 @@ function ComputerSection({
                 items: [t('manage.moveLedgerMoveItem')],
               },
               {
-                label: t('manage.moveLedgerClean'),
-                tone: 'gone',
-                items: [t('manage.moveLedgerCleanItem')],
-              },
-              {
                 label: t('delete.stays'),
-                items: [t('manage.moveLedgerStaysItem', { name: bot.name })],
+                items: [
+                  t('manage.moveLedgerChatsItem', { host: homeName }),
+                  t('manage.moveLedgerStaysItem', { name: bot.name }),
+                ],
               },
             ]}
           />

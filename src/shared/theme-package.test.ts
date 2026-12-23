@@ -284,7 +284,6 @@ describe('whole-package validation security boundaries', () => {
     ['JavaScript file', 'assets/run.js', 'alert(1)'],
     ['HTML file', 'assets/page.html', '<script>alert(1)</script>'],
     ['shell script', 'assets/install.sh', '#!/bin/sh\necho hi'],
-    ['unknown root file', 'index.html', '<html></html>'],
     ['extra CSS outside root', 'assets/extra.css', 'body { color: red; }'],
   ])('rejects disallowed package file: %s', (_, badPath, content) => {
     const manifest = { kettuTheme: 2, name: 'Test', dark: { colors: {} } }
@@ -292,6 +291,92 @@ describe('whole-package validation security boundaries', () => {
     expect(result).toEqual({
       ok: false,
       error: { code: 'disallowed-file', file: badPath, line: 1 },
+    })
+  })
+
+  it('leaves out files this version does not know, and still refuses them in format 1', () => {
+    const v2 = { kettuTheme: 2, name: 'Test', dark: { colors: {} } }
+    const result = validateThemePackage([
+      file('theme.json', v2),
+      file('index.html', '<html></html>'),
+      file('components/from.the-future.html', '<b>hi</b>'),
+    ])
+    expect(result.ok && result.pkg.ignored).toEqual([
+      'components/from.the-future.html',
+      'index.html',
+    ])
+    expect(result.ok && result.pkg.files.map((entry) => entry.path)).toEqual(['theme.json'])
+
+    const v1 = { kettuTheme: 1, name: 'Test', light: { colors: {} }, dark: { colors: {} } }
+    expect(validateThemePackage([file('theme.json', v1), file('index.html', 'x')])).toEqual({
+      ok: false,
+      error: { code: 'disallowed-file', file: 'index.html', line: 1 },
+    })
+  })
+
+  it('refuses a theme that asks for a newer Kettu, saying which', () => {
+    const manifest = {
+      kettuTheme: 2,
+      name: 'Test',
+      minKettuVersion: '0.2.0',
+      dark: { colors: {} },
+    }
+    const files = [file('theme.json', manifest)]
+    expect(validateThemePackage(files, { appVersion: '0.1.99' })).toEqual({
+      ok: false,
+      error: { code: 'newer-kettu', version: '0.2.0', file: 'theme.json', line: 1 },
+    })
+    expect(validateThemePackage(files, { appVersion: '0.2.0' }).ok).toBe(true)
+    expect(validateThemePackage(files).ok).toBe(true)
+  })
+
+  it('names what is wrong in a component without refusing the theme', () => {
+    const manifest = { kettuTheme: 2, name: 'Test', dark: { colors: {} } }
+    const result = validateThemePackage([
+      file('theme.json', manifest),
+      file('components/composer.foot.html', '<p>\n{cache.nope}</p><img src="assets/none.png">'),
+      file('components/composer.foot.css', '@import "https://example.com/x.css";'),
+    ])
+    expect(result.ok && result.pkg.components.map((component) => component.id)).toEqual([
+      'composer.foot',
+    ])
+    expect(result.ok && result.pkg.componentProblems).toEqual([
+      {
+        file: 'components/composer.foot.html',
+        line: 2,
+        code: 'unknown-field',
+        detail: 'cache.nope',
+      },
+      { file: 'components/composer.foot.html', line: 1, code: 'image', detail: 'assets/none.png' },
+      { file: 'components/composer.foot.css', line: 1, code: 'css-import', detail: '' },
+    ])
+  })
+
+  it('notes what a later check finds in a component, and keeps the component', () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><filter id="glass"/></svg>'
+    const css = 'b { filter: url("assets/a.svg#glass") }\ni { filter: url("assets/a.svg#gone") }'
+    const files = [
+      file('theme.json', { kettuTheme: 2, name: 'Test', dark: { colors: {} } }),
+      file('assets/a.svg', svg),
+      file(
+        'components/composer.foot.html',
+        '<k-each of="limits" as="l" k-if="limits">{l.label}</k-each>\n' +
+          '<k-each of="limits" class="{nope}" title="a" k-action="usage" k-fold="1">a</k-each>',
+      ),
+      file('components/composer.foot.css', css),
+    ]
+    const result = validateThemePackage(files)
+    if (!result.ok) throw new Error(result.error.code)
+    expect(result.pkg.componentProblems).toEqual([])
+    const each = { file: 'components/composer.foot.html', line: 2, code: 'each-attribute' }
+    expect(result.pkg.componentNotes).toEqual([
+      ...['class', 'title', 'k-action', 'k-fold'].map((detail) => ({ ...each, detail })),
+      { file: 'components/composer.foot.css', line: 2, code: 'css-url', detail: '' },
+    ])
+    // `theme.css` is held to the same rule, and refused by it.
+    expect(validateThemePackage([...files, file('theme.css', css)])).toEqual({
+      ok: false,
+      error: { code: 'css-url', file: 'theme.css', line: 2 },
     })
   })
 

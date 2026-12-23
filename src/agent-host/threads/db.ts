@@ -22,6 +22,7 @@ import type { SessionOutputs } from '@shared/agent-host'
 import type { ArtifactBrief } from '@shared/host-control'
 import { githubReferenceFromLink, schemelessGitHubLinks } from '@shared/git'
 import { OUTLINE_TEXT } from '@shared/outline'
+import { cutText } from '@shared/whole-text'
 import {
   isRoutineRun,
   RECENT_RUNS,
@@ -67,6 +68,7 @@ import type { RoutineCall, RoutineCalls, RoutineRunStats } from '../routines/cal
 import { indexedMessage, type IndexedMessage } from '../search/messages'
 import { isDiskFullError } from '../disk-full'
 import { transaction } from '../sqlite'
+import { foldWal, foldWalToClose } from '../wal'
 import { taskRecordOf, type TaskCall, type TaskCalls } from '../workflow/model'
 import type { AutoFixCall, AutoFixCalls } from '../autofix/calls'
 import { sideChatBlobs } from './side-chat'
@@ -100,6 +102,7 @@ import {
 import { originOf, type MessageOrigin, type StoredOrigin } from './origins'
 import type { HostMessage } from '../i18n'
 import type { EncodedThreadLoad, ThreadDbStatus, ThreadErrorCode } from './protocol'
+import { sentRefsOf, sentRefsPage, type SentRefsPage } from './sent-refs'
 import { TRANSFER_THRESHOLD_BYTES } from './transfer'
 import {
   declarationAt,
@@ -1218,6 +1221,7 @@ function prepareAll(db: DatabaseSync) {
       SELECT t.artifact_id, t.type FROM artifact_types t
       JOIN artifacts a ON a.id = t.artifact_id AND t.n = a.head`),
     runSeq: sql('SELECT seq FROM routine_runs WHERE run_id = ?'),
+    runJson: sql('SELECT json FROM routine_runs WHERE run_id = ?'),
     lastSeq: sql('SELECT MAX(seq) AS seq FROM routine_runs WHERE routine_id = ?'),
     insertRun: sql(
       'INSERT INTO routine_runs (routine_id, seq, run_id, session_id, status, json) VALUES (?, ?, ?, ?, ?, ?)',
@@ -1907,7 +1911,7 @@ export class ThreadDb {
       if (!head) return null
       const entries: OutlineRow[] = sql.userMessages.all(OUTLINE_TEXT, sessionId).map((row) => {
         const rawText = optionalText(row.text)
-        const text = rawText !== null ? stripLegacyBotContext(rawText).slice(0, OUTLINE_TEXT) : ''
+        const text = rawText !== null ? cutText(stripLegacyBotContext(rawText), OUTLINE_TEXT) : ''
         const rawTitle = optionalText(row.title)
         const title = rawTitle === null ? null : titleWithoutAhead(rawTitle).trim() || null
         const at = typeof row.at === 'number' && Number.isFinite(row.at) ? row.at : undefined
@@ -2032,7 +2036,7 @@ export class ThreadDb {
         }
         const markdown = this.replyMarkdownOf(row)
         if (markdown !== null && markdown.trim() !== '') {
-          reply = markdown.slice(0, OUTPUT_REPLY)
+          reply = cutText(markdown, OUTPUT_REPLY)
           break
         }
       }
@@ -2740,11 +2744,21 @@ export class ThreadDb {
     }, false)
   }
 
-  /** Drops the threads of these sessions, with their images, and returns the space. */
-  remove(sessionIds: readonly string[]): void {
+  /** The sent copies of attachments the sessions after `after` refer to. */
+  sentRefs(after: string | null): SentRefsPage {
+    return this.must((_sql, db) => sentRefsPage(db, after))
+  }
+
+  /**
+   * Drops the threads of these sessions, with their images, and returns the space. Answers the
+   * sent copies of attachments they referred to.
+   */
+  remove(sessionIds: readonly string[]): string[] {
     for (const sessionId of sessionIds) this.outputsRefCache.delete(sessionId)
-    this.guard((sql, db) => {
+    return this.guard((sql, db) => {
+      let sent: string[] = []
       this.transaction(db, () => {
+        sent = sentRefsOf(db, sessionIds)
         for (const sessionId of sessionIds) {
           sql.deleteThread.run(sessionId)
           sql.deleteOrigins.run(sessionId)
@@ -2752,7 +2766,8 @@ export class ThreadDb {
       })
       // 限制单次增量回收页数，防止批量删除会话时全库搬页阻塞 writer worker。
       db.exec('PRAGMA incremental_vacuum(200)')
-    }, undefined)
+      return sent
+    }, [])
   }
 
   // Artifacts.
@@ -3631,6 +3646,22 @@ export class ThreadDb {
     return null
   }
 
+  routineDeliver({
+    runId,
+    delivery,
+  }: RoutineCalls['deliver']['params']): RoutineCalls['deliver']['result'] {
+    return this.must((sql, db) =>
+      this.transaction(db, () => {
+        const row = sql.runJson.get(runId) as { json: string } | undefined
+        const run = row ? this.runOf(row.json) : null
+        if (!run) return null
+        const next: RoutineRun = { ...run, delivery }
+        sql.updateRun.run(next.sessionId, next.status, JSON.stringify(next), next.id)
+        return next
+      }),
+    )
+  }
+
   routineRemove({ routineId }: RoutineCalls['remove']['params']): null {
     this.guard((sql, db) => {
       this.transaction(db, () => sql.deleteRoutineRuns.run(routineId))
@@ -3657,6 +3688,8 @@ export class ThreadDb {
         return this.routineClearSession(call.params)
       case 'markSeen':
         return this.routineMarkSeen(call.params)
+      case 'deliver':
+        return this.routineDeliver(call.params)
       case 'remove':
         return this.routineRemove(call.params)
     }
@@ -4045,13 +4078,19 @@ export class ThreadDb {
     }, undefined)
   }
 
+  /** Folds the WAL into the file once it is over `minBytes`; false when a reader is in the way. */
+  foldWal(minBytes?: number): boolean {
+    if (this.reader) return true
+    return this.guard((_sql, db) => foldWal(db, this.file, minBytes), true)
+  }
+
   close(checkpoint = true): void {
     const db = this.db
     this.db = null
     this.sql = null
     if (!db) return
     try {
-      if (checkpoint && !this.reader) db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      if (checkpoint && !this.reader) foldWalToClose(db)
     } catch (error) {
       this.log('warn', `Could not fold the thread database's WAL: ${(error as Error).message}`)
     }

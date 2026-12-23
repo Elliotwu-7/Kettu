@@ -1,10 +1,12 @@
 // Routines and their runs, as each host reports them: this computer's, and those of the other
 // hosts it connects to, kept after a host's connection ends so its page shows what was last read.
-// The pages read this store.
+// Synced routines have one id on every computer, so another host's are kept under `routineKey`, which
+// `lib/host` gives every id it reads. The pages read this store.
 
 import { create } from 'zustand'
 import type { RoutineList } from '@shared/agent-host'
 import type { OverviewLoadResult } from '@shared/home-inbox'
+import type { RoutineChat } from '@shared/routine-delivery'
 import {
   isActiveRun,
   isOutdatedRoutine,
@@ -29,7 +31,7 @@ import {
   type NewRoutineFormDraft,
 } from '@shared/routine-new-draft'
 import { withScheduleTimeZone } from '@shared/schedule'
-import { errorMessage, host, hostAt, learnRoutineHost, routineHost } from '@renderer/lib/host'
+import { errorMessage, host, hostAt, routineHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { otherHosts, useHostsStore } from './hosts'
 
@@ -67,7 +69,7 @@ interface OtherRoutines extends RoutinesRead {
 export type { NewRoutineFormDraft, RoutineEditingDraft }
 
 interface RoutinesStore {
-  /** Every host's routines, this computer's first. */
+  /** Every host's routines, this computer's first, each by its `routineKey`. */
   byId: Record<string, RoutineView>
   order: string[]
   /** This computer's read, as the rest of the window waits for it. */
@@ -97,6 +99,8 @@ interface RoutinesStore {
   /** Creates the routine on the host named, null being this computer. */
   create(draft: RoutineDraft, hostId?: string | null): Promise<RoutineView>
   update(routineId: string, changes: RoutineChanges): Promise<RoutineView>
+  /** Sets the chat the results go to, null for none. */
+  setDelivery(routineId: string, to: RoutineChat | null): Promise<RoutineView>
   remove(routineId: string): Promise<void>
   markSeen(routineId: string): Promise<void>
   markAllSeen(routineIds: readonly string[]): Promise<void>
@@ -126,7 +130,7 @@ function withHostList(
   routines: RoutineView[],
 ): Pick<State, 'byId' | 'order' | 'runs'> & { ids: string[] } {
   const before = new Set(idsOn(state, hostId))
-  const taken = routines.filter((routine) => learnRoutineHost(routine.id, hostId))
+  const taken = routines.filter((routine) => routineHost(routine.id) === hostId)
   const ids = taken.map((routine) => routine.id)
   const kept = new Set(ids)
   const byId = { ...state.byId }
@@ -195,7 +199,7 @@ export const useRoutinesStore = create<RoutinesStore>()((set, get) => ({
   },
 
   receive(routine, hostId = null) {
-    if (!learnRoutineHost(routine.id, hostId)) return
+    if (routineHost(routine.id) !== hostId) return
     set((state) => {
       // Answers and events may arrive out of order: an earlier change never replaces a later one.
       if (isOutdatedRoutine(state.byId[routine.id], routine)) return state
@@ -378,6 +382,13 @@ export const useRoutinesStore = create<RoutinesStore>()((set, get) => ({
       if (enabled !== undefined && was !== undefined) flip(was)
       throw error
     }
+  },
+
+  async setDelivery(routineId, to) {
+    const chat = to && { botId: to.botId, channelKey: to.channelKey, chatId: to.chatId }
+    const routine = await host('routines.setDelivery', { routineId, to: chat })
+    get().receive(routine, routineHost(routineId))
+    return routine
   },
 
   async remove(routineId) {

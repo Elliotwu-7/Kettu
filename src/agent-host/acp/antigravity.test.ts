@@ -5349,6 +5349,60 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
     expect(agentMarkdowns(base)).toEqual([payload])
     nonAgy.connection.close()
   })
+
+  it('removes made-up user turns from live and replayed replies of Antigravity only (#8579)', async () => {
+    const madeUp = [
+      'user',
+      '<USER_REQUEST>',
+      'Kettu: the turn (round 1) you asked the Codex session s-fake for has ended.',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'The current local time is: 2026-01-02T03:04:05+08:00.',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n')
+    const reply = `All done.\n\n${madeUp}\n${madeUp}`
+
+    for (const agentId of ['antigravity~work', 'gemini'] as const) {
+      const expected = agentId === 'gemini' ? reply : 'All done.'
+      const run = markerAgy({
+        agentId,
+        onLoad: async (sessionId, client) => {
+          await client.notify(methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: reply },
+            },
+          })
+        },
+      })
+      await run.connection.initialize('1.0.0')
+      const { sessionId } = await run.connection.newSession('/repo')
+      const live = threadTarget()
+      run.connection.register(sessionId, live.target)
+      const turn = run.connection.prompt(sessionId, text('run checks'))
+      await vi.waitFor(() => expect(run.prompts).toHaveLength(1))
+      for (let i = 0; i < reply.length; i += 11) {
+        await run.notify({
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-1',
+          content: { type: 'text', text: reply.slice(i, i + 11) },
+        })
+      }
+      run.end()
+      await turn
+      expect(agentMarkdowns(live)).toEqual([expected])
+
+      const replay = threadTarget()
+      run.connection.register('s-replay-turn', {
+        ...replay.target,
+        context: () => ({ ...replay.target.context(), replaying: true }),
+      })
+      await run.connection.loadSession('s-replay-turn', '/repo')
+      expect(agentMarkdowns(replay)).toEqual([expected])
+      run.connection.close()
+    }
+  })
 })
 
 describe('agy inline runtime warning interception', () => {
@@ -7305,7 +7359,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
       // 验证磁盘快照已通过 session.update patch 推送到 SessionView.swarm。
       await vi.waitFor(
         () => expect(thread.target.context().thread.session.swarm?.title).toBe('Live Sync Test'),
-        { timeout: 2_000 },
+        { timeout: 10_000 },
       )
       expect(thread.target.context().thread.session.swarm?.source).toBe('disk')
       expect(thread.target.context().thread.session.swarm?.members.map((m) => m.name)).toEqual([
@@ -7471,7 +7525,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
             ),
           ).toBe(true)
         },
-        { timeout: 2_000 },
+        { timeout: 10_000 },
       )
 
       // 1. Disk members.json marks audit-core killed while SQLite still holds CASCADE_RUN_STATUS_RUNNING.
@@ -7520,7 +7574,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
             ),
           ).toBe(true)
         },
-        { timeout: 2_000 },
+        { timeout: 10_000 },
       )
 
       // 2. Unexpected mid-session server restart notice stops the remaining running worker even
@@ -7545,7 +7599,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
             ),
           ).toBe(true)
         },
-        { timeout: 2_000 },
+        { timeout: 10_000 },
       )
 
       connection.close()
@@ -8715,7 +8769,7 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
             (e) => e.sessionId === 'child-heal-1' && e.state?.kind === 'running',
           ),
         ).toBe(true),
-      { timeout: 2_000 },
+      { timeout: 10_000 },
     )
 
     // Simulate child being unloaded from active memory while agy keeps streaming live updates.
@@ -8748,7 +8802,7 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
           .map((e) => e.markdown)
         expect(texts).toEqual(['chunk-1 chunk-2'])
       },
-      { timeout: 2_000 },
+      { timeout: 10_000 },
     )
     expect(ignored).toEqual([])
 

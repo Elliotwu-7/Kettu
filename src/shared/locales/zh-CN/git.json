@@ -219,6 +219,8 @@
     "box": {
       "tickFiles": "勾选要提交的文件",
       "writeMessage": "先写提交信息",
+      "filesChanged": "文件在你勾选之后有变化，这次没有提交。请核对列表后重新提交。",
+      "splitPath": "{{path}} 有两条记录，只勾选了其中一条，而提交会同时包含两条，所以这次没有提交。两条都取消勾选后可以提交其他文件。",
       "cannotPush": "这个分支在这里没有可推送的位置",
       "moreWays": "更多提交方式",
       "commitPushAndPr": "提交、推送并创建 PR"
@@ -274,6 +276,7 @@
     "signInGh": "登录 GitHub CLI 后即可查看 PR：",
     "signInGitee": "登录 Gitee 后即可查看或创建 Gitee PR、发布或克隆私有仓库。",
     "configureGitee": "前往登录 Gitee",
+    "invalidToken": "GitHub CLI 里有可用的账号，但它优先使用了环境变量 {{variable}} 里已失效的令牌。请从系统环境变量或 Shell 启动文件中移除 {{variable}}，再到「设置 › Harness」点「重新加载环境」。",
     "copyCommand": "复制命令",
     "create": "创建 PR…",
     "blocked": {
@@ -403,6 +406,13 @@
       "draft": "作为草稿创建",
       "action": "创建拉取请求",
       "notOnGitHub": "此分支还不在 GitHub 上。",
+      "failure": {
+        "unknown": "未能创建拉取请求。",
+        "openPr": "打开拉取请求 #{{number}}",
+        "openLink": "打开 {{host}}",
+        "showOutput": "显示完整输出",
+        "hideOutput": "收起完整输出"
+      },
       "pushesFirst": "会先推送",
       "sameBranchNotice": "源分支与目标分支相同（{{branch}}），无法创建拉取请求。请切换目标分支，或先新建特性分支后再提交。",
       "sameBranchTitlePlaceholder": "源分支与目标分支相同",
@@ -412,6 +422,8 @@
         "summaryCommits_other": "当前位于默认分支 {{branch}}，有 {{count}} 个未推送提交。可一步新建特性分支、推送并自动起草 PR。",
         "summaryBoth": "当前位于默认分支 {{branch}}，有 {{changes}} 处未提交改动和 {{commits}} 个未推送提交。可一步新建特性分支、提交、推送并自动起草 PR。",
         "summaryResume": "已切换到分支 {{branch}}，继续完成剩余步骤即可起草 PR。",
+        "notIncluded_other": "有 {{count}} 个改动的文件没有包含在这次提交里。",
+        "nothingTicked": "「更改」里没有勾选任何文件，请先勾选要提交的文件。",
         "branchLabel": "新特性分支名",
         "branchPlaceholder": "例如 feat/my-changes",
         "branchExists": "本地已存在同名分支，请更换名称。",
@@ -535,6 +547,7 @@
     "stashedAndPulled": "已暂存更改并完成拉取",
     "pushRejected": "推送被拒绝 · {{remote}} 上有新提交",
     "prCreated": "已创建拉取请求 #{{number}}",
+    "prExists": "此分支已有拉取请求 #{{number}}",
     "createPr": "创建 PR",
     "openPr": "打开",
     "pullAndRetry": "拉取后重试",
@@ -571,6 +584,8 @@
       "closed": "已关闭",
       "open": "已打开",
       "ready": "可以合并",
+      "queue": "走队列",
+      "queued": "排队中",
       "ago": "{{when}}"
     }
   },
@@ -654,6 +669,10 @@
         "title": "和 {{base}} 有冲突",
         "note": "解决后才能合并。"
       },
+      "failing": {
+        "title": "检查没有通过",
+        "note": "检查通过后就能合并。"
+      },
       "checks": {
         "title": "等待检查",
         "note": "检查通过后就能合并。"
@@ -707,16 +726,57 @@
       "pullCount": "拉取 {{count}}",
       "push_other": "推送 {{count}} 个提交",
       "publishBranch": "发布分支",
-      "mergeOnGitHub": "在 GitHub 上合并",
-      "mergeOnGitLab": "在 GitLab 上打开",
-      "openPr": "打开 PR",
-      "openMr": "打开 MR",
       "viewPr": "查看 PR",
       "viewMr": "查看 MR",
       "switchTo": "切换到 {{base}}"
     },
     "reason": {
       "pushFirst": "要先推送这个分支"
+    }
+  },
+  "merge": {
+    "action": "合并",
+    "way": "合并方式：{{method}}",
+    "choose": "合并方式",
+    "method": {
+      "squash": "压缩合并",
+      "merge": "创建合并提交",
+      "rebase": "变基合并",
+      "fastForward": "快进合并"
+    },
+    "methodNote": {
+      "squash": "所有提交合成一个",
+      "merge": "保留每个提交",
+      "rebase": "逐个接到目标分支后面",
+      "fastForward": "直接把目标分支移过来"
+    },
+    "confirm": {
+      "title": "把 {{number}} 合并到 {{base}}？",
+      "description": "方式：{{method}}，包含到提交 {{oid}} 为止的更改。"
+    },
+    "done": "已把 {{number}} 合并到 {{base}}",
+    "failed": "没能合并 {{number}}：{{reason}}",
+    "queueTitle": {
+      "queue": "通过合并队列合并",
+      "queued": "正在排队合并"
+    },
+    "blocker": {
+      "notOpen": "它已经不是打开状态。",
+      "draft": "它还是草稿。",
+      "conflicts": "有冲突，要先解决。",
+      "checksFailed": "有检查没有通过。",
+      "checksPending": "检查还在进行。",
+      "checksUnknown": "读不到检查的状态。",
+      "changesRequested": "审查者要求修改。",
+      "reviewRequired": "还缺少批准。",
+      "discussions": "还有讨论没有解决。",
+      "behind": "分支落后于目标分支，需要先更新。",
+      "permission": "你的账号没有这个仓库的合并权限。",
+      "queued": "它已经在合并队列里。",
+      "queue": "这个仓库通过合并队列合并，请在网页上加入队列。",
+      "methods": "按仓库的规则，这里没有可用的合并方式。",
+      "blocked": "仓库的保护规则还没有满足。",
+      "unknown": "平台还在确认能不能合并。"
     }
   },
   "tree": {

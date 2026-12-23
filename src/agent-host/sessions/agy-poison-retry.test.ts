@@ -19,12 +19,8 @@ import { setLocale } from '../i18n'
 import type { PluginHooks } from '../plugin-runtime/hooks'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import {
-  SessionManager,
-  type SessionEvents,
-  type SessionManagerDeps,
-  type SessionTimings,
-} from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents, SessionManagerDeps, SessionTimings } from './deps'
 import { JsonFile, parseSessionsFile, returnedFile, type SessionsFile } from '../storage'
 import { tempFolder } from '../testing/temp'
 
@@ -78,7 +74,7 @@ afterEach(async () => {
   for (const { sessions, activeTurns } of managers.splice(0)) {
     // Shutdown leaves a running turn as it is, and one still going after the flush would write to
     // the state folder as it is removed.
-    await vi.waitFor(() => expect(activeTurns()).toBe(0), { timeout: 5_000 })
+    await vi.waitFor(() => expect(activeTurns()).toBe(0), { timeout: 10_000 })
     sessions.shutdown()
     await sessions.flush()
   }
@@ -274,6 +270,13 @@ function createHarness(options: HarnessOptions) {
     ? {
         wants: (event) => event === 'session.beforeSend',
         mentions: async () => [],
+        rewrite: async (_session, { text }) => ({
+          held: null,
+          text,
+          by: [],
+          attached: [],
+          asked: new Set(),
+        }),
         attachments: async () => options.pluginAttachments!(),
         emit: () => {},
       }

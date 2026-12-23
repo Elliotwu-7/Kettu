@@ -25,6 +25,7 @@ import {
   useBotGrantedFileRoots,
 } from '@renderer/features/files/file-refs'
 import { sessionWorkspaceRoots } from '@renderer/features/files/multi-root'
+import { missingProgram } from '@renderer/features/agents/harness-problem'
 import { harnessAtFault } from '@renderer/features/agents/problem-fix'
 import { openHostSettings } from '@renderer/features/settings/host-sections'
 import { FloatingBoardStage } from '@renderer/features/board/floating-board-stage'
@@ -35,8 +36,9 @@ import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
 import { usePane } from '@renderer/features/split/pane-context'
 import { StepSentBack } from '@renderer/features/tasks/step-crumb'
 import { ProjectConfigSkippedBanner } from './project-config-banner'
+import { RestartBanner } from './restart-banner'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
-import { errorMessage, sessionHost } from '@renderer/lib/host'
+import { errorMessage, host, sessionHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMac, isWeb } from '@renderer/lib/platform'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
@@ -82,6 +84,7 @@ import {
   ActionErrorRow,
   AgentGoneRow,
   FailedRow,
+  ProgramGoneRow,
   SignInRow,
 } from './session-state-row'
 import { ComposerTray } from './composer-tray'
@@ -359,6 +362,10 @@ function SessionBody({
     setActionError(null)
     retrySession(sessionId).catch(fail)
   }
+  const startOver = () => {
+    setActionError(null)
+    host('sessions.retry', { sessionId, startOver: true }).catch(fail)
+  }
 
   const pane = usePane()
   const focused = embedded ? false : (pane?.focused ?? true)
@@ -428,6 +435,7 @@ function SessionBody({
     onError: fail,
     containerRef: sessionRootRef,
   })
+  const programGone = missingProgram(agentStatus)
   // One state at a time, the one that most stands in the way first.
   const stateRow =
     session && status === 'failed' && movedTo && agentStatus?.movedAccounts?.refused ? (
@@ -442,6 +450,14 @@ function SessionBody({
           openHarnessSettings(movedTo)
         }}
       />
+    ) : session && status === 'failed' && !agentRemoved && agentStatus && programGone ? (
+      <ProgramGoneRow
+        status={agentStatus}
+        hostId={hostId}
+        missing={programGone}
+        error={actionError}
+        onRetry={isSubagent || isBotWork ? undefined : retry}
+      />
     ) : session && status === 'failed' ? (
       <FailedRow
         title={t('view.stopped', { agent: name })}
@@ -449,6 +465,11 @@ function SessionBody({
         detail={session.error?.detail}
         error={actionError}
         onRetry={isSubagent || isBotWork || agentRemoved ? undefined : retry}
+        onStartOver={
+          session.error?.canStartOver && !isSubagent && !isBotWork && !agentRemoved
+            ? startOver
+            : undefined
+        }
         missingCopy={missingCopy}
         harness={harnessAtFault(agentStatus) ? { status: agentStatus, hostId } : null}
         report={{ hostId: otherHost?.id ?? null, sessionId, agentId: summary.agentId }}
@@ -560,6 +581,8 @@ function SessionBody({
             !!session && !away && !archived && (!isSubagent || swarmDirect) && !unreadableWorktree
           }
           locked={Boolean(lockedBar)}
+          continuable={takesMessages && !lockedBar}
+          mustSwitch={agentRemoved || agentOff}
         />
         {!embedded && <ThreadWidthGrips gutter={gutter} />}
       </>
@@ -606,6 +629,9 @@ function SessionBody({
                         sessionId={sessionId}
                         skipped={session?.projectConfigSkipped}
                       />
+                    )}
+                    {!archived && !away && !sessionIsArchived && !archivedProject && (
+                      <RestartBanner summary={summary} session={session} />
                     )}
                     {body}
                     <DropOverlay
@@ -852,6 +878,8 @@ function useEscapeToCancel({
         pressWaitingCard(sessionId, 'escape')
         return
       }
+      // One Escape does one thing: this one is not also taken as leaving the sidebar's Activity.
+      event.preventDefault()
       cancelTurnWithRestore({
         sessionId,
         hostId,

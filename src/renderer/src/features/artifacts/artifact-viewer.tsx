@@ -40,8 +40,9 @@ import {
 } from '@shared/artifact-compare'
 import type { ArtifactPosition } from '@shared/artifact-positions'
 import type { ArtifactScrollTarget } from '@shared/artifact-scroll'
-import { NO_SESSION } from '@shared/artifacts'
+import { NO_SESSION, versionInHand } from '@shared/artifacts'
 import { CANVAS_SPLIT_NOTE } from '@shared/artifact-canvas'
+import { slotArtifactType } from '@shared/plugin-slots'
 import { emitAppEvent } from '@renderer/app/events'
 import { Icon, type MenuItem } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
@@ -79,7 +80,7 @@ import {
   viewerStateOf,
   type ViewerMode,
 } from '@renderer/stores/artifact-viewer'
-import { useSaysHostAway } from '@renderer/features/shell/host-notice'
+import { isHostReturning, useSaysHostAway } from '@renderer/features/shell/host-notice'
 import { setDeckSlide, useDeckSlide } from '@renderer/stores/artifact-deck'
 import { unsavedOf } from '@renderer/stores/artifact-unsaved'
 import {
@@ -90,6 +91,8 @@ import {
 } from '@renderer/stores/artifacts'
 import { agentName } from '@renderer/stores/agents'
 import { useBotsStore } from '@renderer/stores/bots'
+import { useConnectionStore } from '@renderer/stores/connection'
+import { usePluginNames } from '@renderer/stores/plugin-names'
 import { useRoutinesStore } from '@renderer/stores/routines'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
@@ -126,6 +129,7 @@ import { ChangePill } from './change-pill'
 import { atMaxZoom, atMinZoom } from './camera'
 import { CanvasEditor, type CanvasStates } from './canvas-editor'
 import { CanvasControls, useCanvasState } from './canvas-controls'
+import { saveCanvas, useCanvasUnsaved } from './canvas-unsaved'
 import { changeCount } from './change-words'
 import { canInlineDeckThread, canInlineDocThread } from './comment-threads'
 import type { PageActions } from './canvas-view'
@@ -460,6 +464,8 @@ export default function ArtifactViewer(place: ViewerPlace) {
     [latest, docShown, liveCanvas],
   )
   const doc = shownCanvas.doc
+  const canvasUnsaved = useCanvasUnsaved(id)
+  const [savingCanvas, setSavingCanvas] = useState(false)
   // A canvas in the earlier format of one HTML file turns into a canvas document the first time it
   // opens, once: a version that already did, and was undone, stays as it is.
   const [converted, setConverted] = useState<{ from: number; to: number } | null>(null)
@@ -700,6 +706,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
     id,
     title,
     shown: shown ?? null,
+    latest,
     doc,
     summary: summary ?? null,
     agents,
@@ -993,7 +1000,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
 
   // The pill at the content's top, one at a time and in this order for every kind: the computer
   // offline, the artifact deleted while it shows, an earlier version picked in History, Recently
-  // deleted, an agent writing it, an old canvas, then what changed, which stays while the
+  // deleted, a canvas whose changes are not saved, an agent writing it, an old canvas, then what changed, which stays while the
   // before-and-after switch shows the version before, since it says what that compares.
   let pill: React.ReactNode = null
   const changePill =
@@ -1020,10 +1027,13 @@ export default function ArtifactViewer(place: ViewerPlace) {
       />
     ) : null
   const remoteHost = artifactHost(id)
-  // The pill says the agent host is away, so the window's notice leaves the bar alone.
-  useSaysHostAway(offline && !states.error && remoteHost === null)
-  if (offline && !states.error) {
-    pill = (
+  const saysOffline = offline && !states.error
+  // The window's notice says that this computer's host stopped, with what to do about it; while
+  // the host comes back by itself, the pill says so in the notice's place.
+  const noticeSays = useConnectionStore((s) => !isHostReturning(s.agentHost)) && remoteHost === null
+  useSaysHostAway(saysOffline && remoteHost === null && !noticeSays)
+  if (saysOffline) {
+    pill = noticeSays ? null : (
       <Pill
         lead={hostName ? t('viewer.offline.named', { host: hostName }) : t('viewer.offline.local')}
         rest={<span>{t('viewer.offline.reconnecting')}</span>}
@@ -1121,6 +1131,24 @@ export default function ArtifactViewer(place: ViewerPlace) {
         ]}
       />
     )
+  } else if (canvasUnsaved && latest && docShown) {
+    pill = (
+      <Pill
+        lead={t('canvas.unsaved.lead')}
+        rest={<span>{t(`canvas.unsaved.${canvasUnsaved}`)}</span>}
+        keepRest
+        actions={[
+          {
+            label: t('viewer.offline.retryNow'),
+            busy: savingCanvas,
+            run: () => {
+              setSavingCanvas(true)
+              void saveCanvas(artifactHost(id), id).finally(() => setSavingCanvas(false))
+            },
+          },
+        ]}
+      />
+    )
   } else if (writer && latest && head !== null) {
     pill = (
       <Pill
@@ -1160,6 +1188,9 @@ export default function ArtifactViewer(place: ViewerPlace) {
   } else if (changePill) {
     pill = changePill
   }
+  // The notice takes the pill's turn, so the content keeps the pill's room: a canvas would fit again
+  // each time one gave way to the other.
+  const pillRoom = pill !== null || saysOffline
 
   // Chat opens the session writing it, or the one that wrote it last, with it beside the thread.
   const sessionId =
@@ -1272,13 +1303,14 @@ export default function ArtifactViewer(place: ViewerPlace) {
   const authorSession = useSessionsStore((s) =>
     shownEntry?.author ? (s.byId[shownEntry.author] ?? null) : null,
   )
+  const authorPlugin = usePluginNames(remoteHost)(shownEntry?.author ?? null)
   const docByline = useMemo(() => {
     if (!isDocument || !shown || !summary) return []
     const parts: string[] = []
     if (shownEntry?.author === null) parts.push(t('doc.byline.you'))
     else if (authorSession) {
       parts.push(agentName(authorSession.agentId, hostOfPath(authorSession.projectPath)))
-    }
+    } else if (authorPlugin !== null) parts.push(authorPlugin)
     if (!summary.scratch) parts.push(basename(summary.project))
     if (shownEntry) {
       const day = new Intl.DateTimeFormat(i18n.language, { dateStyle: 'medium' })
@@ -1287,7 +1319,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
     parts.push(t('viewer.version', { version: shown.version }))
     if (summary.projectFile) parts.push(t('doc.byline.synced', { path: summary.projectFile }))
     return parts
-  }, [isDocument, shown, summary, shownEntry, authorSession, t, i18n.language])
+  }, [isDocument, shown, summary, shownEntry, authorSession, authorPlugin, t, i18n.language])
   const writerAgent = writer?.agentId ?? null
   // Who wrote a version, as a changed cell's card names it.
   const bookWriterOf = useCallback(
@@ -1394,7 +1426,9 @@ export default function ArtifactViewer(place: ViewerPlace) {
   let layout: 'float' | 'beside' = 'beside'
   let ground: 'dots' | 'plain' = 'plain'
   if (states.error === 'previewOnly') {
-    body = <PreviewOnly id={id} title={title} summary={summary ?? null} />
+    body = (
+      <PreviewOnly id={id} title={title} canvas={kind === 'canvas'} summary={summary ?? null} />
+    )
   } else if (states.error) {
     if (kind === 'canvas' || kind === 'slides') ground = 'dots'
     // The shell stays: the kind's sketch, why, Retry or what else may open, and the agent's repair.
@@ -1522,7 +1556,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
                 : pageAsked
             }
             onShown={askShown}
-            pill={pill !== null}
+            pill={pillRoom}
             changed={changedFrames}
             marks={walk?.marks}
             comments={frameComments}
@@ -1537,7 +1571,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
             reloads={artifact.reloads}
             since={since}
             controls={controls}
-            top={pill ? PILL_ROOM : 0}
+            top={pillRoom ? PILL_ROOM : 0}
             bottom={DOCK_ROOM}
             editor={latest ? (editor ?? undefined) : undefined}
             actions={actions}
@@ -1551,7 +1585,7 @@ export default function ArtifactViewer(place: ViewerPlace) {
             title={title}
             reloads={artifact.reloads}
             since={since}
-            band={pill !== null}
+            band={pillRoom}
             latest={latest}
             mode={mode}
             where={place.where}
@@ -2148,7 +2182,14 @@ export default function ArtifactViewer(place: ViewerPlace) {
     onOpenMain: panel ? () => openArtifact(id) : null,
     share:
       showing && shown && shares && !states.gone && !states.inTrash
-        ? { id, title, shown: shown.version, head: head ?? shown.version }
+        ? {
+            id,
+            title,
+            shown: shown.version,
+            head: head ?? shown.version,
+            canvas: shown.canvas !== null,
+            latest,
+          }
         : null,
     exporting:
       showing && shown && summary && !summary.deletedAt ? (
@@ -2156,8 +2197,10 @@ export default function ArtifactViewer(place: ViewerPlace) {
           id={id}
           title={title}
           version={shown.version}
+          latest={latest}
           files={shown.files}
           type={summary.type}
+          canvas={shown.canvas !== null}
           project={summary.scratch ? null : summary.project}
           projectFile={summary.projectFile ?? null}
           officeFile={summary.officeFile ?? null}
@@ -2172,9 +2215,13 @@ export default function ArtifactViewer(place: ViewerPlace) {
             id,
             title,
             version: shown?.version ?? summary.version,
+            latest: earlier === null,
             versions: summary.version,
             files: shown?.files ?? summary.files,
             sessionId: summary.sessionId,
+            kind: artifactKind(summary),
+            project: summary.project,
+            scratch: summary.scratch,
             deletedAt: summary.deletedAt,
             type: summary.type,
             officeFile: summary.officeFile ?? null,
@@ -2190,6 +2237,15 @@ export default function ArtifactViewer(place: ViewerPlace) {
           },
         }
       : null,
+    slot: {
+      hostId: onHost,
+      facts:
+        showing && shown && summary && !summary.deletedAt && !states.gone
+          ? { types: slotArtifactType(summary.type ?? null, !!shown.canvas) }
+          : null,
+      subject: () => ({ kind: 'artifact', id }),
+      sessionId: panelSessionId ?? chatSession?.id,
+    },
   }
   const bar = <ViewerBar {...barProps} />
 
@@ -2416,7 +2472,7 @@ function DeletedAgo({ deletedAt }: { deletedAt: number }) {
   return <span>{` · ${longAgo(deletedAt, now)}`}</span>
 }
 
-/** What the writing pill says: the slide, section or frame the agent holds, else its next version. */
+/** What the writing pill says: the slide, section or frame the agent holds, else the version. */
 function writingLead(
   t: TFunction<['artifacts', 'common']>,
   writer: Writer,
@@ -2434,7 +2490,10 @@ function writingLead(
   if (piece?.kind === 'section') {
     return t('viewer.writing.section', { agent: writer.name })
   }
-  return t('viewer.writing.version', { agent: writer.name, version: head + 1 })
+  return t('viewer.writing.version', {
+    agent: writer.name,
+    version: versionInHand(head, writer.writing),
+  })
 }
 
 function DaysLeft({ deletedAt }: { deletedAt: number }) {

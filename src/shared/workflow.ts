@@ -3,6 +3,7 @@
 // its clients.
 
 import type { ContinuePausedInfo } from './agent-host'
+import type { WorktreeHold, WorktreeSavedCommits } from './git'
 import { HARNESS_IDS, harnessOf, isAgentId } from './agents'
 import { pickLocalized } from './listing-locale'
 import type { CatalogServer, SkillSource } from './marketplace'
@@ -12,6 +13,9 @@ import {
   type WorkflowPermissionMode,
 } from './permission-modes'
 import type { AgentId, HarnessId } from './thread'
+
+/** How a step names an MCP server, a skill or a role. */
+export const TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 
 export const WORKFLOW_FORMAT_V1 = 1
 export const WORKFLOW_FORMAT_V2 = 2
@@ -141,6 +145,10 @@ export const STEP_PERMISSION_CAPS = ['read-only', 'ask', 'accept-edits', 'auto']
 export type StepPermissionCap = (typeof STEP_PERMISSION_CAPS)[number]
 export const MAX_STEP_ALLOWED_PATHS = 20
 export const STEP_ALLOWED_PATH_CHARS = 260
+/** Entries one check of a step's files takes: its own and those of steps in the same folder. */
+export const MAX_CHECKED_STEP_PATHS = 200
+/** Files listed of those a step changed outside its `allowed_paths`; the rest are counted. */
+export const MAX_OUTSIDE_LISTED = 50
 
 /** Optional input widget configuration for a `mode: 'input'` step. */
 export interface StepInputConfig {
@@ -338,13 +346,21 @@ export interface WorkflowEntry {
   /** 是否启用（缺省为 true）；关闭后新建会话与 Agent 建议列表自动隐藏该工作流。 */
   enabled?: boolean
   /**
-   * A newer version that arrived while this one is approved: kept beside it until the user
-   * approves it, while tasks keep using the approved file. Absent from an older host.
+   * Whether the file differs from what its source last wrote. Absent from an older host, and when
+   * the host cannot tell.
+   */
+  edited?: boolean
+  /**
+   * A newer version that arrived while this one is approved or may hold the user's edits: kept
+   * beside it until the user approves it or keeps their own, while tasks keep using an approved
+   * file. Absent from an older host.
    */
   pending?: PendingWorkflowVersion | null
+  /** The version the user last kept their own file over; `version` is null without a listing. */
+  kept?: { version: string | null }
 }
 
-/** A new version of an approved workflow, waiting for the user's approval. */
+/** A new version of a workflow, waiting for the user's approval. */
 export interface PendingWorkflowVersion {
   /** SHA-256 of the waiting file, hex; what approving it names. */
   hash: string
@@ -352,6 +368,13 @@ export interface PendingWorkflowVersion {
   version: string | null
   /** When it arrived. */
   at: number
+  /**
+   * Whether the user edited the file, so approving this replaces their changes. Absent from an
+   * older host, and when the host cannot tell.
+   */
+  edited?: boolean
+  /** The host takes `workflows.keepMine` for it. Absent from an older host. */
+  keepable?: boolean
 }
 
 /** The waiting version as read, for the approval view to draw beside the approved one. */
@@ -401,6 +424,15 @@ export interface WireWorkflowEntry extends Omit<
   approvedAt?: number | null
   /** Absent from an older host. */
   changedAt?: number | null
+}
+
+/** What an approval answers. */
+export type ApprovedWorkflowEntry<T = WorkflowEntry> = T & {
+  /**
+   * The copy kept of the user's own file the approval replaced, which `workflows.undoApprove`
+   * puts back. Absent when nothing of theirs was replaced, and from an older host.
+   */
+  replacedCopy?: string
 }
 
 /**
@@ -802,6 +834,8 @@ export interface TaskSummary {
   pinnedAt: number | null
   archivedAt: number | null
   unread: boolean
+  /** The user marked it unread, until they open it again; absent otherwise and from older hosts. */
+  manualUnread?: true
   createdAt: number
   updatedAt: number
   /** When it ended, done, dropped or cancelled; absent from an older host. */
@@ -846,6 +880,22 @@ export interface TaskView extends TaskSummary {
   circuitBreaker?: TaskCircuitBreaker | null
   /** What it delivered so far; absent from an older host. */
   deliverables?: TaskDeliverable[]
+  /** Worktrees of its parallel branches that were not removed; absent when there are none. */
+  keptWorktrees?: TaskKeptWorktree[]
+}
+
+/** A parallel branch's worktree that an ended task left on disk, since it holds work. */
+export interface TaskKeptWorktree {
+  lane: string
+  path: string
+  branch: string
+  holds: WorktreeHold[]
+}
+
+export interface TaskWorktreeRemoved {
+  task: TaskView
+  /** Commits no branch has any more, and where they stay for a while. */
+  saved?: WorktreeSavedCommits[]
 }
 
 /**
@@ -878,6 +928,13 @@ export interface TaskStart {
   pins?: Record<string, StepPick>
   /** Simplified 2-layer per-step overrides (Agent/Model/Effort/Host/Permission); merged with `pins`. */
   stepOverrides?: Record<string, StepPick>
+  /** Roles for this task only, by step id: another role's reference, or null for none. */
+  stepRoles?: Record<string, string | null>
+  /**
+   * The client ran `tasks.checkRoles` and the user saw its answer. Without it, the start checks
+   * the roles itself and refuses when one is missing.
+   */
+  rolesChecked?: boolean
   /** Optional per-task step model policy (`follow` or `auto` with optional `pool`). */
   stepModel?: TaskStepModelPolicy
   /** 为本次工作流跳过本地套餐限额预检（默认关闭，保留套餐耗尽时的保护等待）。 */
@@ -890,6 +947,58 @@ export interface TaskStart {
   worktree?: TaskWorktreeChoice
   /** Optional BCP 47 UI language tag of the client starting the task, for auto-generated titles. */
   language?: string
+}
+
+/** A step that names a role, with the computer it runs on: null for the task's own. */
+export interface RoleCheckStep {
+  id: string
+  hostId: string | null
+  host: string | null
+}
+
+/** A role its steps' computers do not have. */
+export interface MissingRole {
+  role: string
+  steps: RoleCheckStep[]
+  /** The roles every one of those computers has, to choose another from. */
+  roles: { ref: string; title: string }[]
+  /** An agent there with the same name, which may be what the workflow meant. */
+  sameNameAgent: string | null
+}
+
+/** Why a computer could not say which roles it has. */
+export type RoleCheckGap = 'offline' | 'unsupported' | 'failed'
+
+export interface UncheckedRoles {
+  /** The computer's name; null for the task's own. */
+  host: string | null
+  why: RoleCheckGap
+  steps: RoleCheckStep[]
+}
+
+export interface RoleCheck {
+  missing: MissingRole[]
+  /** Steps whose computer could not be asked, which does not keep the task from starting. */
+  unchecked: UncheckedRoles[]
+}
+
+/** The workflow with a task's own `stepRoles` in place of what its steps name. */
+export function withStepRoles(
+  workflow: Workflow,
+  roles: Readonly<Record<string, string | null>> | undefined,
+): Workflow {
+  if (!roles || Object.keys(roles).length === 0) return workflow
+  return {
+    ...workflow,
+    steps: workflow.steps.map((step) => {
+      if (step.by !== 'agent' || !Object.hasOwn(roles, step.id)) return step
+      const next = { ...step }
+      const role = roles[step.id]
+      if (role) next.role = role
+      else delete next.role
+      return next
+    }),
+  }
 }
 
 // Suggestions: the cards an agent's suggest_workflow and create_workflow show in its session.
@@ -1031,6 +1140,8 @@ export interface SessionTaskRef {
   generatedTitle?: string | null
   /** True once the user manually renamed this step session's suffix. */
   titleLocked?: boolean
+  /** The turn that started the workflow was set off by someone else's text, so its steps are too. */
+  outside?: true
 }
 
 // The checks Kettu shows on a report's or a pick's card.

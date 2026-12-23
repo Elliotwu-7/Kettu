@@ -153,6 +153,8 @@ import {
   SESSION_ARGS_META,
 } from '../agy-store'
 import {
+  CODEBUDDY_CLIENT_META,
+  codebuddyCallSpeed,
   codebuddyModelSelection,
   isCodebuddyModelDependentOption,
   type CodebuddyInitialModel,
@@ -166,6 +168,7 @@ import {
 } from '../cursor-config'
 import { runWithCursorWorkspaceTrust } from '../cursor-trust'
 import { resolveCrowMcpSessionError } from '../crow-mcp'
+import { nameDevinModels } from '../devin-models'
 import { forkPointMeta, forksAtMessage } from '../fork-point'
 import {
   describeHiddenDeniedTool,
@@ -261,6 +264,11 @@ const V2_CURSOR_CLIENT_CAPABILITIES = {
   },
 }
 
+const V2_CODEBUDDY_CLIENT_CAPABILITIES = {
+  ...V2_CLIENT_CAPABILITIES,
+  _meta: { ...V2_CLIENT_CAPABILITIES._meta, ...CODEBUDDY_CLIENT_META },
+}
+
 /** Client capabilities advertised during an ACP v2 `initialize` handshake for `agentId`. */
 export function v2ClientCapabilities(agentId?: AgentId): Record<string, unknown> {
   const harness = agentId ? harnessOf(agentId) : undefined
@@ -269,6 +277,7 @@ export function v2ClientCapabilities(agentId?: AgentId): Record<string, unknown>
   if (harness === 'droid') return V2_DROID_CLIENT_CAPABILITIES
   if (harness === 'goose') return V2_GOOSE_CLIENT_CAPABILITIES
   if (harness === 'cursor') return V2_CURSOR_CLIENT_CAPABILITIES
+  if (harness === 'codebuddy') return V2_CODEBUDDY_CLIENT_CAPABILITIES
   return V2_CLIENT_CAPABILITIES
 }
 
@@ -676,6 +685,8 @@ export class AcpV2Connection implements AgentConnection {
   private readonly agyHidden = new Set<string>()
   private readonly agyDirtyHidden = new Set<string>()
   private readonly cursorBooleanSelects = new Map<string, CursorBooleanSelectEncoding>()
+  /** The effort options of Devin's models, by model id, as its sessions showed them. */
+  private readonly devinEfforts = new Map<string, ConfigOption>()
   private readonly agyCleaner: AgySessionCleaner | null = null
   private readonly agyAppDataDirs = new Map<string, string>()
   private readonly agyListedAppDataDirs = new Map<string, string>()
@@ -942,7 +953,7 @@ export class AcpV2Connection implements AgentConnection {
           let answer
           try {
             answer = await this.openAsks.run(ctx.params, ctx.signal, (signal) =>
-              askInCard(ctx.params, asked, signal, (message) =>
+              askInCard(ctx.params, asked, signal, this.version, (message) =>
                 hooks.log('info', message, { sessionId }),
               ),
             )
@@ -1079,6 +1090,7 @@ export class AcpV2Connection implements AgentConnection {
     this.connection = app.connect(this.tap(transport.stream))
     this.acpMetrics = new AcpMetrics({
       target: (id) => this.targets.get(id),
+      ...(hooks.requestLog ? { log: hooks.requestLog } : {}),
     })
     void this.connection.closed.then(() => {
       this.agyStreamRetry?.stop()
@@ -1101,6 +1113,10 @@ export class AcpV2Connection implements AgentConnection {
 
   private get cursor(): boolean {
     return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'cursor'
+  }
+
+  private get devin(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'devin'
   }
 
   private get gemini(): boolean {
@@ -1146,6 +1162,7 @@ export class AcpV2Connection implements AgentConnection {
     const mapped = mapV2Config(options)
     if (this.cursor) return normalizeCursorConfig(mapped, this.cursorBooleanSelects)
     if (this.agy) return sanitizeAgyModelChoices(mapped)
+    if (this.devin) return nameDevinModels(mapped, this.devinEfforts)
     return mapped
   }
 
@@ -1277,6 +1294,7 @@ export class AcpV2Connection implements AgentConnection {
       terminals: this.terminals,
       echoedUserMessages: run.echoedUserMessages,
       ...(skills ? { skills } : {}),
+      ...(this.hooks.stackableCommands ? { stackable: this.hooks.stackableCommands } : {}),
     })
     if (
       this.agy &&
@@ -1394,6 +1412,10 @@ export class AcpV2Connection implements AgentConnection {
     if (!state) return
     const messageId = state.messageId
     const text = state.stripper.finish(mode)
+    const removed = state.stripper.takeRemovedTurns()
+    if (removed > 0) {
+      this.hooks.log('info', 'agy made-up user turns removed', { sessionId, count: removed })
+    }
     state.messageId = null
     if (text !== '' && target) this.emitStrippedAgyText(sessionId, target, text, messageId)
   }
@@ -1455,6 +1477,9 @@ export class AcpV2Connection implements AgentConnection {
               }
             } else {
               hasNonText = true
+              // Held text belongs before this block, not at the end of the message.
+              const held = state.stripper.flushBoundary()
+              if (held !== '') blocks.push({ type: 'text', text: held })
               blocks.push(block)
             }
           }
@@ -1600,7 +1625,7 @@ export class AcpV2Connection implements AgentConnection {
           SessionUpdate.isAgentMessageChunk(update) ||
           SessionUpdate.isAgentThoughtChunk(update)
         ) {
-          this.acpMetrics.onOutput(sessionId)
+          this.acpMetrics.onOutput(sessionId, SessionUpdate.isAgentThoughtChunk(update))
           this.agyStreamRetry?.onActivity(sessionId)
         } else if (SessionUpdate.isToolCallUpdate(update)) {
           const done =
@@ -1614,6 +1639,13 @@ export class AcpV2Connection implements AgentConnection {
           SessionUpdate.isCompactionSummaryChunk(update)
         ) {
           this.agyStreamRetry?.onActivity(sessionId)
+        } else if (
+          this.codebuddy &&
+          SessionUpdate.isUsageUpdate(update) &&
+          (run.activePrompt || run.agentTurnActive)
+        ) {
+          const call = codebuddyCallSpeed(update, this.acpMetrics.showedThought(sessionId))
+          if (call) this.acpMetrics.onTimedCall(sessionId, call)
         }
       }
       return
@@ -2731,7 +2763,10 @@ export class AcpV2Connection implements AgentConnection {
       if (sameSkillNameSet(entry.skills, names)) continue
       if (this.agySkillCwdOf(id) !== cwd) continue
       entry.skills = names
-      this.applySetupCommands(id, mapV2Commands(entry.commands, names))
+      this.applySetupCommands(
+        id,
+        mapV2Commands(entry.commands, names, this.hooks.stackableCommands),
+      )
     }
   }
 
@@ -2800,7 +2835,10 @@ export class AcpV2Connection implements AgentConnection {
         this.agyRawCommands.delete(sessionId)
       }
     }
-    this.applySetupCommands(sessionId, mapV2Commands(availableCommands, skills))
+    this.applySetupCommands(
+      sessionId,
+      mapV2Commands(availableCommands, skills, this.hooks.stackableCommands),
+    )
   }
 
   private applySetupCommands(sessionId: string, commands: SlashCommand[]): void {

@@ -13,6 +13,7 @@ import {
   AVATAR_PACK_MANIFEST,
   AVATAR_PACK_MAX_BYTES,
   AVATAR_PACK_MAX_FILES,
+  missingAvatarStates,
   validateAvatarPackFiles,
 } from '@shared/avatar-packs'
 import {
@@ -40,12 +41,14 @@ import {
   type ListingFacts,
 } from '@shared/listing-manifest'
 import type { ConvertFrom } from '@shared/plugin-convert'
+import { isFolderProgram, programName } from '@shared/plugin-native'
 import {
   PLUGIN_NAMESPACE,
   type PluginContents,
   type PluginLocaleEntry,
   type PluginLocales,
 } from '@shared/plugins'
+import type { ThemeComponentNote } from '@shared/theme-components/files'
 import { validateThemePackage } from '@shared/theme-package'
 import {
   contrastIssues,
@@ -64,7 +67,8 @@ import { frontmatter } from './frontmatter'
 import { discoverLocalPublishCandidates, inflateZipEntry } from './inspect'
 import { problem, problemOf, problemWith } from './localized-error'
 import { catalogServer } from './registry'
-import { isIgnoredSkillEntry, SKILL_NAME } from './skills'
+import { isIgnoredSkillEntry } from './ignored-entries'
+import { SKILL_NAME } from './skills'
 
 export interface CheckedFile {
   /** From the folder, with `/` between its parts. */
@@ -596,6 +600,10 @@ function pluginAdds(contents: PluginContents): PublishAdds[] {
     label,
     items: contents[key].map((item) => item.name),
   })).filter((group) => group.items.length > 0)
+  if (contents.programs) {
+    const items = contents.programs.programs.map(({ platform, arch }) => `${platform} ${arch}`)
+    adds.push({ label: 'native', items })
+  }
   if (contents.script) adds.push({ label: 'script', items: contents.permissions })
   return adds
 }
@@ -656,6 +664,9 @@ function readPlugin(check: FolderCheck, appVersion: string): void {
       problem(MANIFEST_FILE, 'marketPublish.check.badVersion', { version: contents.version }),
     )
   } else check.version = contents.version
+  if (contents.programs?.programs.some(isFolderProgram)) {
+    check.problems.push(problem(MANIFEST_FILE, 'marketPublish.check.nativePath'))
+  }
   const skills = new Set(contents.skills.map((skill) => skill.path))
   for (const file of check.files) {
     const folder = /^(skills\/[^/]+)\/SKILL\.md$/.exec(file.path)?.[1]
@@ -670,9 +681,18 @@ function readPlugin(check: FolderCheck, appVersion: string): void {
     }
   }
   check.adds = pluginAdds(contents)
-  check.runs = contents.servers.map((server) => server.runs)
+  check.runs = [
+    ...contents.servers.map((server) => server.runs),
+    ...new Set((contents.programs?.programs ?? []).map(programName)),
+  ]
   check.icon = iconNote(check.files)
 }
+
+const NOTE_KEYS = {
+  'each-attribute': 'marketPublish.check.themeEach',
+  'css-url': 'marketPublish.check.themeFilter',
+  'keyframes-keyword': 'marketPublish.check.themeKeyframes',
+} as const satisfies Record<ThemeComponentNote['code'], string>
 
 /** A Kettu theme package: checked by the theme validator, so it publishes as it installs. */
 function readTheme(check: FolderCheck): void {
@@ -706,7 +726,16 @@ function readTheme(check: FolderCheck): void {
     check.problems.push(problem(file, 'marketPublish.check.pluginRead', { reason }))
     return
   }
-  const { theme, format, cssText, assets } = checked.pkg
+  const { theme, format, cssText, assets, componentProblems, componentNotes } = checked.pkg
+  for (const { file, line, code, detail } of componentProblems) {
+    const reason = `${[code, detail].filter(Boolean).join(' ')}, line ${line}`
+    check.problems.push(problem(file, 'marketPublish.check.pluginRead', { reason }))
+  }
+  const hints: MarketProblem[] = []
+  for (const { file, line, code, detail, hint } of componentNotes) {
+    const found = problem(file, NOTE_KEYS[code], { line, name: detail })
+    ;(hint ? hints : check.problems).push(found)
+  }
   check.slug = toHandle(theme.name)
   check.name = theme.name
   const modes: ThemeMode[] = [
@@ -749,6 +778,7 @@ function readTheme(check: FolderCheck): void {
     imageCount,
     hasCss: cssText !== null,
     contrastIssues: issues.length,
+    ...(hints.length > 0 ? { hints } : {}),
     modes,
     ...(bg || fg ? { swatch: { ...(bg ? { bg } : {}), ...(fg ? { fg } : {}) } } : {}),
   }
@@ -982,6 +1012,17 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
             items: validated.manifest.avatars.map((a) => a.name),
           },
         ]
+        for (const avatar of validated.manifest.avatars) {
+          const missing = missingAvatarStates(avatar)
+          if (missing.length === 0) continue
+          check.problems.push(
+            problem(AVATAR_PACK_MANIFEST, 'marketPublish.check.avatarStates', {
+              name: avatar.name,
+              id: avatar.id,
+              states: missing.join(', '),
+            }),
+          )
+        }
       }
     }
     return finish(check)

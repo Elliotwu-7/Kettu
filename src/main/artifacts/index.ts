@@ -8,6 +8,7 @@ import {
   session as sessions,
   type Session,
   type WebContents,
+  type WebFrameMain,
 } from 'electron'
 import type { PageErrorMessage, SelectMessage } from '@shared/artifact-runtime/page-messages'
 import { type ArtifactImportResult, parseArtifactRef, parseThumbnailPart } from '@shared/artifacts'
@@ -90,6 +91,9 @@ export interface ArtifactsDeps {
   /** Has the host convert a typed version to one of its type's formats. */
   /** 读取当前自定义快捷键覆写表，供 Artifact 帧转发快捷键使用。 */
   shortcuts?(): CustomShortcutOverrides
+  captureArea?(): string
+  /** Whether app shortcuts typed in a frame that is no artifact's are passed on too. */
+  passesKeys?(frame: WebFrameMain | null): boolean
   exportVersion(
     id: string,
     version: number,
@@ -207,6 +211,8 @@ export class Artifacts {
     guardArtifactFrames(contents, {
       platform: process.platform,
       shortcuts: this.deps.shortcuts,
+      captureArea: this.deps.captureArea,
+      passesKeys: this.deps.passesKeys,
       blocked: (event) => sendEvent(contents, 'artifact:blocked', event),
       stopped: (event) => sendEvent(contents, 'artifact:stopped', event),
       failed: (event) => sendEvent(contents, 'artifact:frame-failed', event),

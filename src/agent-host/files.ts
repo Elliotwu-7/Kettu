@@ -49,7 +49,8 @@ import { HostError, invalidParams, notFound } from './errors'
 import { commandFailureText, GIT_TIMEOUT_MS, type Exec, type ExecResult } from './git/exec'
 import { t } from './i18n'
 import { mapLimit } from './map-limit'
-import { isAbsolutePath, pathKey } from './paths'
+import { canonicalizePath, isAbsolutePath, pathKey } from './paths'
+import { decodeText, type EncodingChoice } from './text-encoding/decode'
 
 export interface FilesLimits {
   list: number
@@ -389,11 +390,16 @@ function decode(bytes: Buffer): { text: string; editable: boolean } {
   }
 }
 
-const versionOf = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
+/** The version of a file read whole, to compare it with later. */
+export const versionOf = (bytes: Uint8Array): string =>
+  createHash('sha256').update(bytes).digest('hex')
 
 // Prefix distinguishes stat+sample tokens for >limit files from raw SHA-256 content hashes.
 const OVERSIZE_VERSION_PREFIX = 'stat:'
 const OVERSIZE_SAMPLE_BYTES = 8 * 1024
+
+/** The encoding the user chose for a file, by its absolute path. */
+export type EncodingChoiceOf = (file: string) => Promise<EncodingChoice>
 
 /** `FileContent` with a version token on `binary` and `too-large` results for conflict checks. */
 export type VersionedFileContent =
@@ -610,7 +616,7 @@ export async function readBytes(
   return readBytesAt(handle, 0, length)
 }
 
-async function readBytesAt(
+export async function readBytesAt(
   handle: Pick<InPlaceHandle, 'read'>,
   position: number,
   length: number,
@@ -629,7 +635,10 @@ async function readBytesAt(
  * Computes a conflict-check token for a file larger than the read limit without loading it into
  * memory: combines device, inode, byte size, nanosecond mtime, and bounded head/mid/tail samples.
  */
-async function oversizeVersionFromHandle(handle: FileHandle, info: BigIntStats): Promise<string> {
+export async function oversizeVersionFromHandle(
+  handle: FileHandle,
+  info: BigIntStats,
+): Promise<string> {
   const hash = createHash('sha256')
   hash.update(
     `${info.dev.toString()}:${info.ino.toString()}:${info.size.toString()}:${info.mtimeNs.toString()}\0`,
@@ -983,6 +992,13 @@ class KeyLock {
   }
 }
 
+/** A list with its digest, or only the digest when it is the one the caller already holds. */
+export function answerFileList(list: FileList, known: string | undefined): FileList {
+  const digest = createHash('sha256').update(JSON.stringify(list)).digest('hex').slice(0, 32)
+  if (known !== digest) return { ...list, digest }
+  return { paths: [], folders: [], truncated: list.truncated, digest, unchanged: true }
+}
+
 export class FilesService {
   private readonly limits: FilesLimits
   private readonly paths: path.PlatformPath
@@ -996,6 +1012,34 @@ export class FilesService {
   private lockKey(real: string): string {
     const key = pathKey(real, this.deps.platform)
     return this.deps.platform === 'darwin' ? key.toLowerCase() : key
+  }
+
+  /**
+   * Runs `fn` while nothing else of the host writes, moves or renames the entries at the real paths
+   * `reals`, which are inside `top`. For a caller that has checked them itself.
+   */
+  exclusive<T>(top: string, reals: readonly string[], fn: () => Promise<T>): Promise<T> {
+    return this.locks.runLock(
+      {
+        exclusive: reals.map((real) => this.lockKey(real)),
+        shared: reals.flatMap((real) => this.ancestorLockKeys(top, real)),
+      },
+      fn,
+    )
+  }
+
+  /**
+   * Replaces the regular file at the real path `real` as `write` does, for a caller that has
+   * checked it and holds it with `exclusive`. `check` runs once the new bytes are beside the file
+   * and stops them from taking its place by throwing.
+   */
+  replaceAllowed(
+    real: string,
+    bytes: Buffer,
+    mode: number,
+    check: () => Promise<void>,
+  ): Promise<FileWritten> {
+    return this.replace(real, bytes, mode, this.limits.read, check)
   }
 
   /** Canonical lock keys for every ancestor directory strictly between `top` and `real`. */
@@ -1454,7 +1498,9 @@ export class FilesService {
    * A file's text, or its grant when it is media or a document, or why there is none.
    * `relativePath` uses `/` between segments. A file named as media is one only if its first
    * bytes say so; `asText` reads
-   * it as any other file. A paired `device` gets media described instead of granted.
+   * it as any other file. A paired `device` gets media described instead of granted. With
+   * `choiceOf` the text is for showing: in the encoding chosen or recognized. Without it, as for
+   * agents, it is always read as UTF-8.
    */
   read(root: string, relativePath: string, asText?: boolean): Promise<VersionedFileContent>
   read(
@@ -1462,12 +1508,14 @@ export class FilesService {
     relativePath: string,
     asText: boolean | undefined,
     device: boolean,
+    choiceOf?: EncodingChoiceOf,
   ): Promise<VersionedFileContent | DeviceFileContent>
   async read(
     root: string,
     relativePath: string,
     asText = false,
     device = false,
+    choiceOf?: EncodingChoiceOf,
   ): Promise<VersionedFileContent | DeviceFileContent> {
     const relative = this.normalize(relativePath)
     const real = await this.resolveInside(root, relative)
@@ -1479,7 +1527,7 @@ export class FilesService {
       const grant = await this.deps.media(real, info)
       if (grant) return { kind: 'media', path: relative, grant }
     }
-    return this.content(real, relative)
+    return this.content(real, relative, await choiceOf?.(this.paths.join(root, relative)))
   }
 
   /**
@@ -1495,7 +1543,11 @@ export class FilesService {
     return fileReadLimit(shown, this.limits.read, this.limits.htmlRead)
   }
 
-  private async content(real: string, shown: string): Promise<VersionedFileContent> {
+  private async content(
+    real: string,
+    shown: string,
+    choice?: EncodingChoice,
+  ): Promise<VersionedFileContent> {
     const limit = this.readLimit(shown)
     let handle: FileHandle
     try {
@@ -1529,6 +1581,19 @@ export class FilesService {
         }
         const rest = await readBytesAt(handle, bytes.byteLength, grownSize - bytes.byteLength)
         bytes = Buffer.concat([bytes, rest])
+      }
+      if (choice) {
+        const read = decodeText(bytes, choice)
+        const file = { path: shown, size: bytes.byteLength, version: versionOf(bytes) }
+        if (!read) return { kind: 'binary', ...file, encoding: { used: null, chosen: choice.file } }
+        return {
+          kind: 'text',
+          ...file,
+          text: read.text,
+          // Saving writes UTF-8, which would convert a file shown in any other encoding.
+          editable: read.encoding === 'utf-8' && read.exact,
+          encoding: { used: read.encoding, chosen: read.chosen },
+        }
       }
       if (isBinary(bytes)) {
         return { kind: 'binary', path: shown, size: bytes.byteLength, version: versionOf(bytes) }
@@ -1605,6 +1670,38 @@ export class FilesService {
     if (info.isFile()) return { kind: 'file', path: relative }
     if (info.isDirectory()) return { kind: 'folder', path: relative }
     return null
+  }
+
+  /**
+   * Where the link at `relativePath`, or the first link above it that leaves the project, leads. It
+   * goes no further than that link, so nothing beyond it can be asked about, and reads nothing there.
+   */
+  async linkTarget(
+    root: string,
+    relativePath: string,
+  ): Promise<
+    | { kind: 'outside'; path: string; target: string }
+    | { kind: 'inside' | 'file' | 'missing' | 'loop' }
+  > {
+    const relative = this.editable(relativePath)
+    const top = await this.realRoot(root)
+    const segments = relative.split('/')
+    let real = top
+    for (const [i, segment] of segments.entries()) {
+      try {
+        real = await canonicalizePath(this.paths.join(real, segment), this.deps.platform, (value) =>
+          realpath(value),
+        )
+        if (this.within(top, real)) continue
+        if (!(await stat(real)).isDirectory()) return { kind: 'file' }
+      } catch (error) {
+        if (isGone(error)) return { kind: 'missing' }
+        if ((error as NodeJS.ErrnoException).code === 'ELOOP') return { kind: 'loop' }
+        throw this.fsError(error, relative)
+      }
+      return { kind: 'outside', path: segments.slice(0, i + 1).join('/'), target: real }
+    }
+    return { kind: 'inside' }
   }
 
   /**
@@ -2222,7 +2319,7 @@ export class FilesService {
   }
 
   /** Lines that contain `query`, ignoring case. The query is literal text, not a pattern. */
-  async search(root: string, query: string): Promise<FileSearch> {
+  async search(root: string, query: string, limit = this.limits.search): Promise<FileSearch> {
     if (query === '') throw invalidParams('query must not be empty')
     // Matching is by line, and git would take a line break as two patterns.
     if (/[\r\n]/.test(query)) return EMPTY_SEARCH
@@ -2242,15 +2339,15 @@ export class FilesService {
     ])
     if (result.failure === 'max-buffer') {
       return {
-        ...parseGrep(result.stdout, query, this.limits.search, this.limits.matchChars),
+        ...parseGrep(result.stdout, query, limit, this.limits.matchChars),
         truncated: true,
       }
     }
     // Without --full-name the paths are relative to `root`, which may be below the repository's top.
     if (result.failure === null && result.code === 1) return EMPTY_SEARCH
     const output = gitOutput('git grep', result)
-    if (output === null) return this.scan(root, query)
-    return parseGrep(output, query, this.limits.search, this.limits.matchChars)
+    if (output === null) return this.scan(root, query, limit)
+    return parseGrep(output, query, limit, this.limits.matchChars)
   }
 
   private git(root: string, args: string[]): Promise<ExecResult> {
@@ -2537,7 +2634,7 @@ export class FilesService {
   }
 
   /** Search for a project that git cannot answer for: reads the walk's files one by one. */
-  private async scan(root: string, query: string): Promise<FileSearch> {
+  private async scan(root: string, query: string, limit: number): Promise<FileSearch> {
     const {
       list: { paths, truncated: walkTruncated },
     } = await this.walk(root, this.limits.scanFiles)
@@ -2590,17 +2687,17 @@ export class FilesService {
           chunkBytes += item.size
           cursor++
         }
-        const maxMatches = Math.max(1, this.limits.search - matches.length + 1)
+        const maxMatches = Math.max(1, limit - matches.length + 1)
         const results = await Promise.all(
           chunk.map((item) => this.scanPreparedFile(item, query, needle, maxMatches)),
         )
         for (const result of results) {
           if (result.skipped) truncated = true
           for (const match of result.matches) {
-            if (matches.length >= this.limits.search) return { matches, truncated: true }
+            if (matches.length >= limit) return { matches, truncated: true }
             matches.push(match)
           }
-          if (matches.length >= this.limits.search && truncated) {
+          if (matches.length >= limit && truncated) {
             return { matches, truncated: true }
           }
         }
@@ -2929,7 +3026,9 @@ export class FilesService {
     const rootKey = pathKey(root, this.deps.platform)
     const prefix = rootKey.endsWith(this.paths.sep) ? rootKey : rootKey + this.paths.sep
     if (!pathKey(real, this.deps.platform).startsWith(prefix)) {
-      throw invalidParams(t('files.outsideProject', { path: relative }))
+      throw invalidParams(t('files.outsideProject', { path: relative }), {
+        reason: 'outside_project',
+      })
     }
     return real
   }
@@ -2972,6 +3071,7 @@ export class FilesService {
     bytes: Buffer,
     mode: number,
     maxBackupBytes: number,
+    check?: () => Promise<void>,
   ): Promise<FileWritten> {
     const temp = atomicWriteTempPathFor(real, this.deps.platform)
     const fileMode = mode & 0o7777
@@ -3015,11 +3115,13 @@ export class FilesService {
     }
     await handle.close()
     try {
+      await check?.()
       await rename(temp, real)
     } catch (error) {
       await unlink(temp).catch(() => {})
       const code = (error as NodeJS.ErrnoException | undefined)?.code ?? ''
       if (this.deps.platform !== 'win32' || !RENAME_REFUSED.has(code)) throw error
+      await check?.()
       return this.writeInPlace(real, bytes, maxBackupBytes)
     }
     return { version: versionOf(bytes), size: bytes.length }

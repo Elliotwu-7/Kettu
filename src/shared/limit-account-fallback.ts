@@ -4,7 +4,12 @@
 
 import type { AgentState, AgentStatus, PlanLimit } from './agent-host'
 import { carriedLevel } from './effort'
-import { isLimitExhausted, limitsForModel, modelOptionForValue, windowParts } from './plan-limits'
+import {
+  isLimitExhausted,
+  limitsHoldingModel,
+  modelOptionForValue,
+  windowParts,
+} from './plan-limits'
 import {
   harnessOf,
   isConfigValue,
@@ -276,7 +281,7 @@ export function evaluatePreSendAccountSwitch(
   }
   const limits = input.status?.limits ?? []
   if (limits.length === 0) return null
-  const exhausted = limitsForModel(limits, input.model)
+  const exhausted = limitsHoldingModel(limits, input.model)
     .filter((limit) => isLimitExhausted(limit, input.now))
     .sort((a, b) => {
       const reachedDiff = Number(b.state === 'reached') - Number(a.state === 'reached')
@@ -348,7 +353,7 @@ function modelQuotaAvailability(
   targetModelOption: ConfigOption,
   now: number,
 ): ModelQuotaEvaluation {
-  const relevant = limitsForModel(limits, targetModelOption).filter(
+  const relevant = limitsHoldingModel(limits, targetModelOption).filter(
     (limit) => limit.resetsAt === null || (Number.isFinite(limit.resetsAt) && limit.resetsAt > now),
   )
   if (relevant.some((limit) => isLimitExhausted(limit, now))) {
@@ -444,8 +449,15 @@ function buildSwitchOptions(
 export function selectLimitBackupAccount(
   input: SelectLimitBackupAccountInput,
 ): SelectedLimitBackupAccount | null {
+  return limitBackupAccounts(input)[0] ?? null
+}
+
+/** Every account that `selectLimitBackupAccount` would accept, the best first. */
+export function limitBackupAccounts(
+  input: SelectLimitBackupAccountInput,
+): SelectedLimitBackupAccount[] {
   const source = resolveSourceModelIdentity(input.sourceConfig, input.summaryModel)
-  if (!source) return null
+  if (!source) return []
 
   const sourceHarness = harnessOf(input.currentAgentId)
   const sourceMode = input.sourceConfig?.find((option) => option.category === 'mode')
@@ -497,8 +509,6 @@ export function selectLimitBackupAccount(
     })
   }
 
-  if (eligible.length === 0) return null
-
   eligible.sort((a, b) => {
     if (a.preferenceRank !== b.preferenceRank) return a.preferenceRank - b.preferenceRank
     if (a.tier !== b.tier) return a.tier - b.tier
@@ -513,5 +523,5 @@ export function selectLimitBackupAccount(
     return a.order - b.order
   })
 
-  return eligible[0]!.selected
+  return eligible.map((one) => one.selected)
 }

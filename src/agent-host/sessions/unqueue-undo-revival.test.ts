@@ -8,7 +8,8 @@ import type { AgentConnection, PromptResult, SessionTarget } from '../connection
 import { Diagnostics } from '../diagnostics'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 
 interface Deferred<T> {
@@ -114,6 +115,7 @@ async function createUndoHarness() {
     } as unknown as Projects,
     scratch: { contains: () => false, create: async () => dir } as unknown as ScratchFolders,
     attachments: {
+      sent: { use: () => {}, sessionsRemoved: async () => {} },
       view: (id: string) => ({
         id,
         name: 'note.txt',
@@ -217,6 +219,18 @@ describe('SessionManager unqueue undo revival recovery (#6018)', () => {
     // A second Undo after successful restoration returns restored: false.
     expect(await h.sessions.restoreUnqueued(h.sessionId, queued.itemId!)).toEqual({
       restored: false,
+    })
+  })
+
+  it('gives a reason when a message already left the queue, unlike a missing session', async () => {
+    const h = await createUndoHarness()
+    const queued = await h.sessions.queue(h.sessionId, [{ type: 'text', text: 'Once' }], 'win-1')
+    await h.sessions.unqueue(h.sessionId, queued.itemId!)
+    const gone = { code: 'not_found', data: { reason: 'not_queued' } }
+    await expect(h.sessions.unqueue(h.sessionId, queued.itemId!)).rejects.toMatchObject(gone)
+    await expect(h.sessions.sendNow(h.sessionId, queued.itemId!)).rejects.toMatchObject(gone)
+    await expect(h.sessions.unqueue('no-such-session', queued.itemId!)).rejects.not.toMatchObject({
+      data: { reason: 'not_queued' },
     })
   })
 

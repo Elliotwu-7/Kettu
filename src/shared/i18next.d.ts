@@ -8,6 +8,7 @@ import type board from './locales/en/board.json'
 import type bots from './locales/en/bots.json'
 import type browser from './locales/en/browser.json'
 import type common from './locales/en/common.json'
+import type components from './locales/en/components.json'
 import type composer from './locales/en/composer.json'
 import type control from './locales/en/control.json'
 import type devices from './locales/en/devices.json'
@@ -16,6 +17,7 @@ import type git from './locales/en/git.json'
 import type hosts from './locales/en/hosts.json'
 import type marketplace from './locales/en/marketplace.json'
 import type onboarding from './locales/en/onboarding.json'
+import type permissions from './locales/en/permissions.json'
 import type pluginViews from './locales/en/plugin-views.json'
 import type remoteDesktop from './locales/en/remoteDesktop.json'
 import type report from './locales/en/report.json'
@@ -48,6 +50,7 @@ declare module 'i18next' {
       bots: typeof bots
       browser: typeof browser
       common: typeof common
+      components: typeof components
       composer: typeof composer
       control: typeof control
       devices: typeof devices
@@ -56,6 +59,7 @@ declare module 'i18next' {
       hosts: typeof hosts
       marketplace: typeof marketplace
       onboarding: typeof onboarding
+      permissions: typeof permissions
       'plugin-views': typeof pluginViews
       remoteDesktop: typeof remoteDesktop
       report: typeof report

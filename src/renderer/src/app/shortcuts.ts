@@ -6,6 +6,7 @@ import {
   CUSTOMIZABLE_SHORTCUT_IDS,
   canTriggerFindInSession,
   isCustomizedShortcut,
+  isTerminalControlKey,
   matchesShortcutEvent,
   pageHandlesCustomizableShortcut,
   parseShortcut,
@@ -59,6 +60,7 @@ import {
   toggleTerminal,
   useViewStore,
 } from '@renderer/stores/view'
+import { showZoomHint } from '@renderer/stores/zoom-hint'
 import { focusedPane, paneOrder } from '@renderer/features/split/layout'
 import { newSession, newSessionNoProject, openProjectDialog } from './actions'
 import { toggleAlwaysOnTop } from './always-on-top'
@@ -66,6 +68,7 @@ import { closeCurrent } from './close'
 import { emitAppEvent } from './events'
 import { back, forward, historyKey, navigateHistory, toggleHistory } from './history'
 import { usedPane } from './used-pane'
+import { attachWheelZoom } from './wheel-zoom'
 
 /**
  * Whether the page handles Mod+O, Mod+N, Mod+Shift+N, Mod+, and Mod+B, and the whole history's
@@ -250,7 +253,7 @@ function compiledShortcutsFor(
 export function useKeyboardShortcuts(): void {
   useEffect(() => {
     const client = window.kettu.client
-    const onKeyDown = (event: KeyboardEvent) => {
+    const onKeyDown = (event: KeyboardEvent, fromBrowserPage = false) => {
       if (event.defaultPrevented) return
       if (event.isComposing || event.keyCode === 229) {
         // The input method has had the key by now, so preventing it leaves the composition be.
@@ -259,7 +262,9 @@ export function useKeyboardShortcuts(): void {
       }
       const { focus, terminalHost } = collectFocusContext(
         eventOriginTarget(event),
-        deepActiveElement(),
+        // While a browser page has the keyboard, the window's active element is only where the
+        // focus was before, such as a terminal. macOS lets the menu's keys through a terminal.
+        fromBrowserPage && !isMac ? null : deepActiveElement(),
       )
       // 快捷键录制态期间绝不触发任何应用快捷键。
       if (focus.recording) return
@@ -287,6 +292,11 @@ export function useKeyboardShortcuts(): void {
         event.preventDefault()
         triggerWebLock()
         return
+      }
+
+      // The folder dialog is over everything else Mod+L goes to, and has a path to type into.
+      if (isFolderPathKey(event)) {
+        return run(event, () => emitAppEvent({ kind: 'edit-folder-path' }))
       }
 
       const view = useViewStore.getState()
@@ -327,6 +337,21 @@ export function useKeyboardShortcuts(): void {
           return hasPanelProject(panel) ? panel : null
         }
         return view.main.kind === 'bot' ? shownPanel(view) : null
+      }
+
+      // The user chose this key for the desktop as a whole, so it works in any field; only a
+      // terminal keeps its control keys. With the background switch on, the system takes it first.
+      const captureArea = useSettingsStore.getState().settings.shortcuts?.captureArea
+      if (
+        client === 'desktop' &&
+        isMac &&
+        captureArea &&
+        matchesShortcutEvent(event, captureArea, platform) &&
+        !(inTerminal && isTerminalControlKey(captureArea, platform))
+      ) {
+        return run(event, () => {
+          if (!event.repeat) void window.kettu.areaCapture.start()
+        })
       }
 
       // 1. 切换终端（可自定义，默认 Ctrl+`）。
@@ -743,12 +768,15 @@ export function useKeyboardShortcuts(): void {
     window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('keydown', onHistoryKey)
     window.addEventListener('mouseup', onMouseUp)
+    // A browser zooms its own page with the wheel.
+    const zoomNow = () => useSettingsStore.getState().settings.appearance.zoom
+    const offWheelZoom = client === 'desktop' ? attachWheelZoom(isMac, zoomNow, zoomBy) : undefined
     // An artifact's page keeps the keys typed in it; main passes on the app's own shortcuts.
     const offForwarded = window.kettu.app.onShortcut((key) => {
       const event = new KeyboardEvent('keydown', { ...key, cancelable: true })
       // Mod+L in a browser page goes to that page's address, as in a browser.
       const address = key.key.toLowerCase() === 'l' && isMod(event) && !key.shiftKey
-      if (key.browserSession && address && !key.altKey) {
+      if (key.browserSession && address && !key.altKey && !isFolderPathKey(event)) {
         emitAppEvent({ kind: 'focus-browser-address', sessionId: key.browserSession })
         return
       }
@@ -759,24 +787,13 @@ export function useKeyboardShortcuts(): void {
         emitAppEvent({ kind: 'find-in-browser', sessionId: key.browserSession })
         return
       }
-      // 内置浏览器聚焦时主窗口的 activeElement 可能仍停留在终端上，这里直接响应 Windows/Linux 的 Ctrl+Q。
-      if (
-        key.browserSession &&
-        pageHandlesQuitKey(platform, client) &&
-        isQuitKey(event, platform)
-      ) {
-        if (!key.repeat && !isShortcutRecordingActive()) {
-          recordAction('shortcut', { key: 'q', mod: true, shift: false, alt: false })
-          window.kettu.app.quitByShortcut()
-        }
-        return
-      }
-      onKeyDown(event)
+      onKeyDown(event, key.browserSession !== undefined)
     })
     return () => {
       window.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('keydown', onHistoryKey)
       window.removeEventListener('mouseup', onMouseUp)
+      offWheelZoom?.()
       offForwarded()
     }
   }, [])
@@ -841,6 +858,13 @@ function historyKeys(event: HistoryKeyEvent, platform: string): 'back' | 'forwar
   return (mac ? BRACKETS : ARROWS)[event.code] ?? null
 }
 
+/** Whether the key is Mod+L with the folder dialog open, which edits the path it shows. */
+function isFolderPathKey(event: KeyboardEvent): boolean {
+  return (
+    matchesShortcutEvent(event, 'Mod+L', platform) && hasVisibleOverlay('[data-folder-path-bar]')
+  )
+}
+
 function run(event: KeyboardEvent, action: () => void): void {
   event.preventDefault()
   event.stopPropagation()
@@ -880,7 +904,9 @@ function zoomStep(key: string): ZoomStep | null {
 
 function zoomBy(step: ZoomStep): void {
   const { settings, update } = useSettingsStore.getState()
-  update({ appearance: { zoom: stepZoom(settings.appearance.zoom, step) } }).catch(
+  const zoom = stepZoom(settings.appearance.zoom, step)
+  update({ appearance: { zoom } }).then(
+    () => showZoomHint(zoom),
     (error: unknown) => console.warn(`Could not change the zoom: ${errorMessage(error)}`),
   )
 }

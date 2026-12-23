@@ -6,7 +6,7 @@ Thanks for helping shape Kettu.
 
 ## How to contribute
 
-Starting with v0.2, Kettu welcomes community pull requests alongside bug reports and feature ideas. Every pull request is reviewed and approved by the maintainer (`@Amigoer`) before merge.
+Bug reports and feature ideas are welcome now, and accepted ones are credited in the release notes. This repository does not take outside pull requests yet: GitHub lets only collaborators open them. If you already have a fix, open an issue that says what is wrong and how to see it. What follows about pull requests applies once they open, planned for v0.2; every one will be reviewed and approved by the maintainer (`@Amigoer`) before merge.
 
 - **Bugs and ideas**: open an issue through the [issue forms](https://github.com/KettuAI/Kettu/issues/new/choose), in any language. A screenshot helps.
 - **Security problems**: follow [SECURITY.md](./SECURITY.md); never post them in a public issue or pull request.
@@ -88,7 +88,7 @@ On macOS the Dynamic Island runs a native helper, which `node native/island/buil
 
 Packaging on macOS also needs Xcode 26 or later, whose `actool` compiles the app icon.
 
-`pnpm build` also builds the daemon into `out/daemon/`: the `kettu` CLI and the hosts it runs under Node.js, without Electron. Give it a data folder of its own and run it in the foreground, such as `KETTU_DAEMON_DATA=/tmp/kettu-daemon node out/daemon/main.cjs run`; `status` with the same folder asks the running daemon, `direct` shows the port and the addresses devices connect to directly, which `direct port`, `direct add` and `direct remove` change, `terminal` says whether devices may use the terminal, which `terminal on` and `terminal off` change, and `KETTU_FAKE_AGENT=tools/fake-agent/main.ts` adds the Fake agent. `kettu service install` sets up a real system service, so never run it on a contributor's computer.
+`pnpm build` also builds the daemon into `out/daemon/`: the `kettu` CLI and the hosts it runs under Node.js, without Electron. Give it a data folder of its own and run it in the foreground, such as `KETTU_DAEMON_DATA=/tmp/kettu-daemon node out/daemon/main.cjs run`; `status` with the same folder asks the running daemon, `direct` shows the port and the addresses devices connect to directly, which `direct port`, `direct listen`, `direct add` and `direct remove` change, `terminal` says whether devices may use the terminal, which `terminal on` and `terminal off` change, and `KETTU_FAKE_AGENT=tools/fake-agent/main.ts` adds the Fake agent. `kettu service install` sets up a real system service, so never run it on a contributor's computer.
 
 It builds the web client into `out/web/` as well, which the app and the daemon serve on the direct port while remote access is on: a browser pairs from the link in Settings › Remote access › Add device › Browser or from `kettu pair`. `pnpm dev:web` serves it with hot reload; `KETTU_WEB_HOST=http://localhost:<direct port> pnpm dev:web` passes its channel on to a running host.
 

@@ -30,6 +30,7 @@ import {
   compareSortableSidebarRows,
   isGloballyPinned,
   isProjectPinned,
+  latestActivityOf,
   type SortableSidebarRow,
 } from '@shared/session-pin'
 import { collectVisibleSidebarOrder } from '@shared/sidebar-collapsed'
@@ -135,10 +136,16 @@ type ArchivedLazyBridge = {
 
 let openSessionIdsReader: OpenSessionIdsReader | null = null
 let archivedLazyBridge: ArchivedLazyBridge | null = null
+let routineNameReader: ((routineId: string) => string | undefined) | null = null
 
 /** Registers a reader returning session IDs currently open in the window layout. */
 export function registerOpenSessionIdsReader(reader: OpenSessionIdsReader): void {
   openSessionIdsReader = reader
+}
+
+/** Registers a reader of Routines' names, which title the runs that have no title of their own. */
+export function registerRoutineNameReader(reader: (routineId: string) => string | undefined): void {
+  routineNameReader = reader
 }
 
 /** Registers the lazy archived-sessions bridge without introducing circular store imports. */
@@ -446,6 +453,7 @@ function hasStillRunningWork(summary: SessionSummary): boolean {
     still.commands > 0 ||
     still.subagents > 0 ||
     (still.monitors ?? 0) > 0 ||
+    (still.workflows ?? 0) > 0 ||
     (still.scheduled ?? 0) > 0 ||
     still.unnamed === true
   )
@@ -458,8 +466,10 @@ function activityBucketAffected(prev: SessionSummary, next: SessionSummary): boo
     hasActiveBackgroundWork(prev) !== hasActiveBackgroundWork(next) ||
     hasStillRunningWork(prev) !== hasStillRunningWork(next) ||
     prev.attention !== next.attention ||
+    prev.manualUnread !== next.manualUnread ||
     prev.permissionCount !== next.permissionCount ||
     prev.directPermissionCount !== next.directPermissionCount ||
+    prev.folderAsk !== next.folderAsk ||
     Boolean(prev.interrupted) !== Boolean(next.interrupted) ||
     Boolean(prev.empty) !== Boolean(next.empty) ||
     Boolean(prev.lastTurn) !== Boolean(next.lastTurn) ||
@@ -2560,29 +2570,59 @@ registerSummaryFrameHandlers(
   (id) => useSessionsStore.getState().byId[id],
 )
 
+/** Whether the session's menu offers to mark it read: it is unread, or marked so under a failure. */
+export function isMarkedUnread(
+  summary: Pick<SessionSummary, 'attention' | 'manualUnread'>,
+): boolean {
+  return summary.attention === 'unread' || summary.manualUnread === true
+}
+
+/** `summary` with the user's unread mark set or taken back; a wait or a failure still shows first. */
+function withUnreadMark(summary: SessionSummary, unread: boolean): SessionSummary {
+  const next = { ...summary }
+  if (unread) {
+    next.manualUnread = true
+    if (next.attention === 'none') next.attention = 'unread'
+  } else {
+    delete next.manualUnread
+    if (next.attention === 'unread') next.attention = 'none'
+  }
+  return next
+}
+
 /**
- * Updates a session's unread attention state optimistically in the local store and persists the
- * change through its owning host, rolling back only if the host request fails while the
- * optimistic value still stands.
+ * Shows sessions the user just opened as read at once. The host takes back the marks itself, by the
+ * `opened` of `sessions.show`, and like it this keeps one that a wait or a failure hides.
+ */
+export function clearOpenedMarks(sessionIds: readonly string[]): void {
+  const { byId, upsert } = useSessionsStore.getState()
+  for (const id of sessionIds) {
+    const summary = byId[id]
+    if (summary?.manualUnread && summary.attention === 'unread') {
+      upsert(withUnreadMark(summary, false))
+    }
+  }
+}
+
+/**
+ * Updates a session's unread mark optimistically in the local store and persists the change
+ * through its owning host, rolling back only if the host request fails while the optimistic value
+ * still stands.
  */
 export async function markSessionUnread(sessionId: string, unread: boolean): Promise<void> {
   cancelPendingSummary(sessionId)
   const prev = useSessionsStore.getState().byId[sessionId]
-  const target = unread ? 'unread' : 'none'
-  const optimistic =
-    prev !== undefined &&
-    ((unread && prev.attention === 'none') || (!unread && prev.attention === 'unread'))
-  if (optimistic) {
-    useSessionsStore.getState().upsert({ ...prev, attention: target })
-  }
+  const next = prev && isMarkedUnread(prev) !== unread ? withUnreadMark(prev, unread) : null
+  if (next) useSessionsStore.getState().upsert(next)
   try {
     await host('sessions.markUnread', { sessionId, unread })
   } catch (error) {
-    if (optimistic) {
-      const current = useSessionsStore.getState().byId[sessionId]
-      if (current && current.attention === target) {
-        useSessionsStore.getState().upsert({ ...current, attention: prev.attention })
-      }
+    const current = useSessionsStore.getState().byId[sessionId]
+    if (prev && next && current && current.attention === next.attention) {
+      const restored = { ...current, attention: prev.attention }
+      delete restored.manualUnread
+      if (prev.manualUnread) restored.manualUnread = true
+      useSessionsStore.getState().upsert(restored)
     }
     throw error
   }
@@ -2595,12 +2635,12 @@ export async function markSessionsRead(sessionIds: readonly string[]): Promise<v
   for (const sessionId of unique) cancelPendingSummary(sessionId)
   const { byId } = useSessionsStore.getState()
   const optimisticUpdates: SessionSummary[] = []
-  const optimisticPrev = new Map<string, SessionSummary['attention']>()
+  const optimisticPrev = new Map<string, SessionSummary>()
   for (const sessionId of unique) {
     const prev = byId[sessionId]
     if (prev && prev.attention === 'unread') {
-      optimisticPrev.set(sessionId, prev.attention)
-      optimisticUpdates.push({ ...prev, attention: 'none' })
+      optimisticPrev.set(sessionId, prev)
+      optimisticUpdates.push(withUnreadMark(prev, false))
     }
   }
   if (optimisticUpdates.length > 0) {
@@ -2614,11 +2654,15 @@ export async function markSessionsRead(sessionIds: readonly string[]): Promise<v
   results.forEach((result, index) => {
     if (result.status !== 'rejected') return
     const sessionId = unique[index]!
-    const prevAttention = optimisticPrev.get(sessionId)
-    if (!prevAttention) return
+    const prev = optimisticPrev.get(sessionId)
+    if (!prev) return
     const current = latestById[sessionId]
     if (current && current.attention === 'none') {
-      rollbacks.push({ ...current, attention: prevAttention })
+      rollbacks.push({
+        ...current,
+        attention: prev.attention,
+        ...(prev.manualUnread ? { manualUnread: true as const } : {}),
+      })
     }
   })
   if (rollbacks.length > 0) {
@@ -2726,7 +2770,11 @@ export interface SessionNode {
   running: boolean
   /** The same two for the row alone, with its sub-agents' requests but not its sub-sessions'. */
   own: { permissionCount: number; running: boolean }
+  /** When this session or anything under it was last active, which "Last active" sorts by. */
+  latestAt: number
 }
+
+const byLatest = (a: SessionNode, b: SessionNode): number => b.latestAt - a.latestAt
 
 /** The host a session is on, null being this computer. */
 export function hostOfSession(summary: Pick<SessionSummary, 'projectPath'>): string | null {
@@ -2773,7 +2821,7 @@ export function sessionTree(
         index.scratchByHost.get(hostId) ?? EMPTY_SUMMARIES,
         (s) => listedOrigin(s) && s.scratch && hostOfSession(s) === hostId,
         (s) => !isGloballyPinned(s) && !s.archivedAt,
-      ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
+      ).sort(byLatest)
       index.scratchTrees.set(hostId, cached)
     }
     return cached
@@ -2790,7 +2838,7 @@ export function sessionTree(
           !s.scratch &&
           normalizeProjectPathKey(s.projectPath) === projectKey,
         (s) => !isGloballyPinned(s) && !s.archivedAt,
-      ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
+      ).sort(byLatest)
       index.projectTrees.set(projectKey, cached)
     }
     return cached
@@ -2803,7 +2851,7 @@ export function sessionTree(
       !s.scratch &&
       normalizeProjectPathKey(s.projectPath) === projectKey,
     (s) => !isGloballyPinned(s) && !s.archivedAt,
-  ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
+  ).sort(byLatest)
 }
 
 /**
@@ -2832,7 +2880,7 @@ export function projectSessionTree(
       !s.scratch &&
       sessionBelongsToProject(s, project, allProjects),
     (s) => !isGloballyPinned(s) && !s.archivedAt,
-  ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
+  ).sort(byLatest)
 }
 
 /**
@@ -2874,7 +2922,7 @@ export function groupSessionTree(
           !s.scratch &&
           normalizeProjectPathKey(s.projectPath) === projectKey,
     (s) => !isGloballyPinned(s) && !s.archivedAt,
-  ).sort((a, b) => nodeSortTime(b) - nodeSortTime(a))
+  ).sort(byLatest)
 }
 
 /** The globally pinned sessions across the projects as trees, in the order they were pinned. */
@@ -2951,6 +2999,7 @@ function buildActivityRootNode(
       permissionCount: own.permissionCount,
       running: own.running,
       own,
+      latestAt: rootSummary.updatedAt,
     }
     return prevNode && sameNode(prevNode, built) ? prevNode : built
   }
@@ -3048,7 +3097,7 @@ export function botWorkTrees(byId: Record<string, SessionSummary>): Map<string, 
     index.botWorkRelated,
     (s) => s.origin === 'bot_work' || s.origin === 'subagent' || listedOrigin(s),
     (s) => s.origin === 'bot_work' && !!s.bot,
-  ).sort((a, b) => b.summary.updatedAt - a.summary.updatedAt)
+  ).sort(byLatest)
   for (const node of nodes) {
     const botId = node.summary.bot!.botId
     cached.set(botId, [...(cached.get(botId) ?? []), node])
@@ -3170,6 +3219,7 @@ function buildTree(
     kids(id).flatMap((child) =>
       child.origin === 'subagent' ? subSessions(child.id) : [child, ...subSessions(child.id)],
     )
+  const latestAt = latestActivityOf<SessionSummary>((id) => children.get(id))
   const row = (summary: SessionSummary, nested: SessionNode[]): SessionNode => {
     const own = {
       permissionCount: summary.permissionCount + agentWaits(summary.id),
@@ -3182,6 +3232,7 @@ function buildTree(
       permissionCount: own.permissionCount + nested.reduce((n, k) => n + k.permissionCount, 0),
       running: own.running || nested.some((k) => k.running),
       own,
+      latestAt: latestAt(summary),
     }
   }
   return roots.map((root) =>
@@ -3218,6 +3269,7 @@ function sameNode(a: SessionNode, b: SessionNode): boolean {
     a.summary === b.summary &&
     a.permissionCount === b.permissionCount &&
     a.running === b.running &&
+    a.latestAt === b.latestAt &&
     a.own.permissionCount === b.own.permissionCount &&
     a.own.running === b.own.running &&
     a.subagents.length === b.subagents.length &&
@@ -3295,9 +3347,9 @@ const newestOf = (nodes: readonly SessionNode[], at: (node: SessionNode) => numb
 
 /** A Bot's row sorts by the newest of its sessions, whatever the sort. */
 function rowUpdatedAt(row: SidebarRow): number {
-  if (row.kind === 'session') return row.node.summary.updatedAt
-  if (row.kind === 'bot-work') return newestOf(row.nodes, (node) => node.summary.updatedAt)
-  return Math.max(row.task.updatedAt, row.origin?.summary.updatedAt ?? 0)
+  if (row.kind === 'session') return row.node.latestAt
+  if (row.kind === 'bot-work') return newestOf(row.nodes, (node) => node.latestAt)
+  return Math.max(row.task.updatedAt, row.origin?.latestAt ?? 0)
 }
 
 function rowCreatedAt(row: SidebarRow): number {
@@ -3318,7 +3370,7 @@ function rowTitle(row: SidebarRow): string {
 }
 
 const newestFirst = (a: SessionNode, b: SessionNode): number =>
-  b.summary.updatedAt - a.summary.updatedAt || (a.summary.id < b.summary.id ? -1 : 1)
+  byLatest(a, b) || (a.summary.id < b.summary.id ? -1 : 1)
 
 /**
  * `rows` with the work sessions of each Bot that has two or more among them folded into one row,
@@ -4431,7 +4483,9 @@ export function sidebarTabStop(
   return firstStopKey ? { kind: 'group', key: firstStopKey } : null
 }
 
-export function sessionTitle(summary: Pick<SessionSummary, 'title' | 'task'>): string {
+export function sessionTitle(
+  summary: Pick<SessionSummary, 'title' | 'task'> & Partial<Pick<SessionSummary, 'routine'>>,
+): string {
   if (summary.task && (summary.task.stepPrefix || summary.task.stepId)) {
     const resolved = resolveStepTitleParts({
       density: 'flat',
@@ -4442,5 +4496,8 @@ export function sessionTitle(summary: Pick<SessionSummary, 'title' | 'task'>): s
     })
     if (resolved.full) return resolved.full
   }
-  return summary.title?.trim() || i18n.t('app:newSession')
+  const title = summary.title?.trim()
+  if (title) return title
+  const routine = summary.routine && routineNameReader?.(summary.routine.routineId)
+  return routine?.trim() || i18n.t('app:newSession')
 }

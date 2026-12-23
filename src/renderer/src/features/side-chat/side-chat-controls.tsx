@@ -27,6 +27,7 @@ import {
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { dialStops, shownLevel } from '@renderer/features/session/composer/levels'
 import {
   modelLists,
@@ -87,6 +88,7 @@ export const SideChatControls = memo(function SideChatControls({
 }: SideChatControlsProps) {
   const { t } = useTranslation('session')
   const { t: tc } = useTranslation('composer')
+  const levelName = useLevelName()
   const allOptions = useAgentOptionsStore((s) => optionsOn(s, hostId))
   const { providers: hostProviders, configs: hostProviderConfigs } = useHostModelProviders(hostId)
   const providerById = useMemo(
@@ -312,11 +314,15 @@ export const SideChatControls = memo(function SideChatControls({
   const dial = effortOption
     ? dialStops(effortOption, effectiveEffortOverride ?? inheritedEffortValue)
     : null
-  const inheritedEffortLabel = effortOption ? shownLevel(effortOption, inheritedEffortValue) : null
+  const inheritedLevel = effortOption ? shownLevel(effortOption, inheritedEffortValue) : null
+  const inheritedEffortLabel =
+    inheritedLevel && levelName(inheritedLevel.value, inheritedLevel.name)
   const activeEffortStop = dial?.stops.find((s) => s.value === dial.shown)
   const effortTriggerText =
     effectiveEffortOverride !== null
-      ? (activeEffortStop?.name ?? effectiveEffortOverride)
+      ? activeEffortStop
+        ? levelName(activeEffortStop.value, activeEffortStop.name)
+        : levelName(effectiveEffortOverride)
       : (inheritedEffortLabel ?? t('sideChat.controls.effortAuto'))
   const effortTip =
     effectiveEffortOverride !== null
@@ -768,9 +774,7 @@ export const SideChatControls = memo(function SideChatControls({
           </DropdownMenuTrigger>
           <DropdownMenuContent side="top" align="start" sideOffset={6} className="w-52">
             <DropdownMenuGroup>
-              <DropdownMenuLabel>
-                {effortOption.name || t('sideChat.controls.effort')}
-              </DropdownMenuLabel>
+              <DropdownMenuLabel>{t('sideChat.controls.effort')}</DropdownMenuLabel>
               <DropdownMenuItem onClick={() => setSideOverride(sessionId, { effort: null })}>
                 <span className="kc-menu-check">
                   {effectiveEffortOverride === null && <PaneIcon icon={Tick02Icon} size={13} />}
@@ -794,7 +798,7 @@ export const SideChatControls = memo(function SideChatControls({
                     <span className="kc-menu-check">
                       {selected && <PaneIcon icon={Tick02Icon} size={13} />}
                     </span>
-                    <span className="truncate">{stop.name}</span>
+                    <span className="truncate">{levelName(stop.value, stop.name)}</span>
                   </DropdownMenuItem>
                 )
               })}

@@ -30,6 +30,7 @@ import {
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { ChangeBadge } from '@renderer/features/files/change-badge'
+import { EncodingSubmenu } from '@renderer/features/files/encoding-menu'
 import { VirtualRows } from '@renderer/features/files/virtual-rows'
 import { Diff } from '@renderer/features/session/markdown'
 import { Glyph } from '@renderer/features/shell/glyph'
@@ -47,22 +48,22 @@ import { openChangeDiff, repoFileInProject } from '../open-change-diff'
 import { ErrorRow, LineBar, LineCounts, PartHead, Count } from '../rows'
 import { lastLine, projectRelative } from '../sync'
 import { sameRepoPath } from '@renderer/stores/project-repos'
-import { type Loaded, useFileDiff } from '../use-git-data'
+import { type Loaded, peekFileDiff, useFileDiff } from '../use-git-data'
 import {
   committable,
-  isFileLeftOut,
+  leftOutFiles,
   leftOutExcept,
   resolveChangesDisplay,
   toggled,
   type TickState,
 } from './commit-selection'
 import { prepareInlineDiff, pruneExpandedPaths, toggleExpandedPath } from './inline-diff-model'
-import { paneGlide, VIRTUAL_GAPS } from '@renderer/features/shell/pane-glide'
+import { rowGlide, virtualGaps } from '@renderer/lib/row-glide'
 
 const FILE_ROW = '[data-file-entry]'
 const OWN_FILL = '[data-expanded], [aria-current], :has(:focus-visible)'
-const FILES_GLIDE = paneGlide(FILE_ROW, { own: OWN_FILL })
-const VIRTUAL_FILES_GLIDE = paneGlide(FILE_ROW, { own: OWN_FILL, gaps: VIRTUAL_GAPS })
+const FILES_GLIDE = rowGlide(FILE_ROW, OWN_FILL)
+const VIRTUAL_FILES_GLIDE = rowGlide(FILE_ROW, OWN_FILL, virtualGaps)
 
 const NO_PATHS: readonly string[] = []
 const EMPTY_OPEN: ReadonlySet<string> = new Set()
@@ -144,7 +145,7 @@ export function ChangesPage({
     filesRef.current = files
   }, [files])
 
-  const leftOutSet = useMemo<ReadonlySet<string>>(() => new Set(leftOut), [leftOut])
+  const leftOutSet = useMemo(() => leftOutFiles(files, leftOut), [files, leftOut])
   const duplicatePaths = useMemo<ReadonlySet<string>>(() => {
     const seen = new Set<string>()
     const dupes = new Set<string>()
@@ -165,10 +166,7 @@ export function ChangesPage({
     }
     return { insertions: ins, deletions: del }
   }, [clean])
-  const ticked = useMemo(
-    () => clean.filter((file) => !isFileLeftOut(file, leftOutSet)),
-    [clean, leftOutSet],
-  )
+  const ticked = useMemo(() => clean.filter((file) => !leftOutSet.has(file)), [clean, leftOutSet])
   const state: TickState =
     ticked.length === 0 ? 'none' : ticked.length === clean.length ? 'all' : 'some'
 
@@ -221,9 +219,9 @@ export function ChangesPage({
   }, [])
 
   const handleTick = useCallback(
-    (path: string, on: boolean) => {
+    (file: ChangedFile, on: boolean) => {
       const current = useGitStore.getState().leftOut[projectPath] ?? NO_PATHS
-      setLeftOut(projectPath, toggled(current, path, on))
+      setLeftOut(projectPath, toggled(filesRef.current, current, file, on))
     },
     [projectPath],
   )
@@ -321,7 +319,7 @@ export function ChangesPage({
               indeterminate={state === 'some'}
               aria-label={t('pane.changes.tickAll')}
               onCheckedChange={() =>
-                setLeftOut(projectPath, state === 'all' ? clean.map(changeEntryKey) : [])
+                setLeftOut(projectPath, leftOutExcept(files, state === 'all' ? [] : null))
               }
             />
             <span className="font-medium text-primary">
@@ -395,7 +393,7 @@ export function ChangesPage({
                       status={status}
                       panelProjectPath={rowPanelProjectPath}
                       file={file}
-                      ticked={!isFileLeftOut(file, leftOutSet)}
+                      ticked={!leftOutSet.has(file)}
                       expanded={false}
                       shown={shownPath === file.path}
                       ambiguousPath={duplicatePaths.has(file.path)}
@@ -421,7 +419,7 @@ export function ChangesPage({
                     status={status}
                     panelProjectPath={rowPanelProjectPath}
                     file={file}
-                    ticked={!isFileLeftOut(file, leftOutSet)}
+                    ticked={!leftOutSet.has(file)}
                     expanded={expandedPaths.has(entryKey)}
                     shown={shownPath === file.path}
                     ambiguousPath={duplicatePaths.has(file.path)}
@@ -442,7 +440,7 @@ export function ChangesPage({
                   status={status}
                   panelProjectPath={rowPanelProjectPath}
                   file={file}
-                  ticked={!isFileLeftOut(file, leftOutSet)}
+                  ticked={!leftOutSet.has(file)}
                   expanded={expandedPaths.has(entryKey)}
                   shown={shownPath === file.path}
                   ambiguousPath={duplicatePaths.has(file.path)}
@@ -496,7 +494,7 @@ const FileEntry = memo(function FileEntry({
   shown: boolean
   /** True when another change row shares `file.path` (e.g. staged deletion + untracked file). */
   ambiguousPath: boolean
-  onTick: (key: string, on: boolean) => void
+  onTick: (file: ChangedFile, on: boolean) => void
   onToggle: (key: string) => void
   blocked: boolean
   /** Applies content-visibility containment to collapsed rows outside VirtualRows. */
@@ -542,6 +540,9 @@ const FileEntry = memo(function FileEntry({
     if (!actionsMounted) setActionsMounted(true)
   }
 
+  // Known once the change was read, as when the row was expanded.
+  const encoding = menuMounted ? peekFileDiff(status.projectPath, file)?.encoding : undefined
+
   return (
     <div
       data-kettu-slot="git-change-row"
@@ -578,7 +579,7 @@ const FileEntry = memo(function FileEntry({
           checked={ticked}
           disabled={conflicted}
           aria-label={t('pane.changes.tick', { name })}
-          onCheckedChange={(on) => onTick(entryKey, on)}
+          onCheckedChange={(on) => onTick(file, on)}
         />
         <button
           type="button"
@@ -678,6 +679,12 @@ const FileEntry = memo(function FileEntry({
                 <Glyph icon={File01Icon} size={14} />
                 {t('pane.changes.openInFiles')}
               </DropdownMenuItem>
+            )}
+            {encoding && (
+              <EncodingSubmenu
+                target={{ projectPath: status.projectPath, path: file.path, repository: true }}
+                shown={encoding}
+              />
             )}
             {!conflicted && (
               <>

@@ -11,12 +11,14 @@ import {
   botRequestChatSession,
   normalizeBotChats,
   parseBotChat,
+  type BotChat,
 } from '@shared/bots'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { UserContent } from '@shared/thread'
 import { HostError, notFound } from '../errors'
-import type { BotWorkPermissionSnapshot } from '../sessions'
-import { BotManager, type BotSessionBridge } from './manager'
+import type { BotWorkPermissionSnapshot } from '../sessions/deps'
+import { BotManager } from './manager'
+import type { BotSessionBridge } from './manager-deps'
 
 function makeHostSettings(): HostSettings {
   return {
@@ -75,6 +77,7 @@ function makeHarness(tmpDir: string) {
   const restored: string[] = []
   const emitted: Array<{ type: string; bot?: unknown }> = []
   const shownChangedIds: string[] = []
+  const sshAccess = { changed: () => {} }
 
   const bridge: BotSessionBridge = {
     createMainSession: vi.fn(
@@ -198,6 +201,7 @@ function makeHarness(tmpDir: string) {
         emitted.push(event as { type: string; bot?: unknown })
       },
       log: () => {},
+      sshAccessChanged: () => sshAccess.changed(),
       reportDebounceMs: 5,
     })
     managers.push(manager)
@@ -220,6 +224,7 @@ function makeHarness(tmpDir: string) {
     restored,
     emitted,
     shownChangedIds,
+    sshAccess,
     makeManager,
     disposeAll: async () => {
       for (const manager of managers.splice(0)) await manager.dispose()
@@ -393,7 +398,7 @@ describe('stored Bot chats', () => {
     expect(botRequestChatSession(bot, from('s1'))).toBe('s1')
     expect(botRequestChatSession(bot, from('s2'))).toBe('m-1')
     expect(botRequestChatSession(bot, from())).toBe('m-1')
-    expect(botRequestChatSession(bot, { source: { kind: 'webhook', sessionId: 's1' } })).toBe('m-1')
+    expect(botRequestChatSession(bot, { source: { kind: 'webhook', sessionId: 's1' } })).toBeNull()
     expect(
       botRequestChatSession(bot, { source: { kind: 'handoff', sessionId: 'bot-a-session' } }),
     ).toBeNull()
@@ -428,6 +433,7 @@ describe('BotManager chats', () => {
     const saved = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
     delete saved.chats
     await writeFile(file, JSON.stringify(saved))
+    await rm(path.join(tmpDir, 'state', 'bots.db'), { force: true })
     h.sessions.get(topic.sessionId)!.archived = true
     h.sessions.set('empty-topic', {
       botId: bot.id,
@@ -452,6 +458,103 @@ describe('BotManager chats', () => {
     await third.load()
     expect(botChats(await third.get(bot.id))).toHaveLength(2)
     expect(h.restored).toEqual([topic.sessionId])
+  })
+
+  it('keeps the chats whose sessions did not read, archived, with their sessions', async () => {
+    const first = h.makeManager()
+    const bot = await first.create({ name: 'Dev', handle: 'dev', agentId: 'claude-code' })
+    const main = await first.sendMain({ botId: bot.id, text: 'Main' })
+    const side = await first.sendChat({
+      botId: bot.id,
+      text: 'Side',
+      chatId: (await first.newChat(bot.id)).chatId,
+    })
+    await first.dispose()
+
+    const stateOf = h.bridge.chatSessionState!
+    const unread = new Set([main.sessionId, side.sessionId])
+    h.bridge.chatSessionState = (sessionId, botId) =>
+      unread.has(sessionId) ? 'unreadable' : stateOf(sessionId, botId)
+    h.bridge.hasActiveMainSession = (sessionId) => !unread.has(sessionId)
+    const second = h.makeManager()
+    await second.load()
+    const loaded = await second.get(bot.id)
+    const kept = botChats(loaded).filter((chat) => chat.sessionId !== null)
+    expect(kept.map((chat) => [chat.sessionId, chat.archived]).sort()).toEqual(
+      [...unread].sort().map((id) => [id, true]),
+    )
+    expect(loaded.mainSessionId).toBeNull()
+    // What is written next never takes the place of either.
+    const next = await second.sendMain({ botId: bot.id, text: 'Next' })
+    expect(unread.has(next.sessionId)).toBe(false)
+    const ids = botChats(await second.get(bot.id)).map((chat) => chat.sessionId)
+    expect(ids).toEqual(expect.arrayContaining([...unread, next.sessionId]))
+  })
+
+  it('keeps thousands of chats, sends the latest and gives the others by page', async () => {
+    const first = h.makeManager()
+    const bot = await first.create({ name: 'Dev', handle: 'dev', agentId: 'claude-code' })
+    await first.dispose()
+
+    // As a version from before the database saved it, which wrote every chat into bot.json.
+    const file = path.join(tmpDir, 'bots', bot.id, 'bot.json')
+    const saved = JSON.parse(await readFile(file, 'utf8')) as { chats: BotChat[] }
+    const older = Array.from({ length: 5_000 }, (_, n): BotChat => ({
+      id: `chat-${n}`,
+      kind: 'user',
+      sessionId: `s-${n}`,
+      title: `Chat ${n}`,
+      archived: n % 2 === 1,
+      createdAt: n + 1,
+      updatedAt: n + 1,
+    }))
+    saved.chats.push(...older)
+    await writeFile(file, JSON.stringify(saved))
+    for (const { sessionId, title, archived, createdAt } of older) {
+      h.sessions.set(sessionId!, { botId: bot.id, nonEmpty: true, archived, title, createdAt })
+    }
+
+    const manager = h.makeManager()
+    await manager.load()
+    const view = await manager.get(bot.id)
+    expect(view.chats!.length).toBeLessThan(100)
+    expect(view.chatPage!.open.total).toBe(2_501)
+    expect(view.chatPage!.archived.total).toBe(2_500)
+
+    const seen = new Set(view.chats!.map((chat) => chat.id))
+    for (const list of ['open', 'archived'] as const) {
+      let before = view.chatPage![list].before
+      while (before) {
+        const page = await manager.pages.chats({
+          botId: bot.id,
+          archived: list === 'archived',
+          before,
+          limit: 100,
+        })
+        for (const chat of page.chats) seen.add(chat.id)
+        before = page.before
+      }
+    }
+    expect(seen.size).toBe(5_001)
+    const byId = { botId: bot.id, chatId: 'chat-10' }
+    expect((await manager.pages.chats({ botId: bot.id, sessionId: 's-10' })).chats[0]!.id).toBe(
+      byId.chatId,
+    )
+
+    // One more is taken, and an old chat that changes comes with the view again.
+    const { chatId } = await manager.newChat(bot.id)
+    const changed = await manager.renameChat(bot.id, byId.chatId, 'Again')
+    expect(changed.chatPage!.open.total).toBe(2_502)
+    expect(changed.chats!.map((chat) => chat.id)).toEqual(
+      expect.arrayContaining([chatId, byId.chatId]),
+    )
+    await manager.dispose()
+
+    const again = h.makeManager()
+    await again.load()
+    expect((await again.get(bot.id)).chatPage!.open.total).toBe(2_502)
+    const [renamed] = (await again.pages.chats(byId)).chats
+    expect(renamed!.title).toBe('Again')
   })
 
   it('opens a new chat on its first message with its own agent and the default level', async () => {
@@ -551,6 +654,74 @@ describe('BotManager chats', () => {
     expect(manager.sshGrantsFor(ref, main.sessionId).servers).toEqual([
       { serverId: 'srv-2', level: 'exec' },
     ])
+  })
+
+  it('keeps a one-time SSH answer to the turns it was given for, across a restart', async () => {
+    const manager = h.makeManager()
+    const bot = await manager.create({
+      name: 'Dev',
+      handle: 'dev',
+      agentId: 'claude-code',
+      chatLevel: 'commands',
+      grants: [{ kind: 'ssh', serverId: 'srv-0', name: 'dev-0', level: 'exec' }],
+    })
+    const main = await manager.sendMain({ botId: bot.id, text: 'Restart the relay' })
+    const ref = { botId: bot.id, botName: 'Dev', role: 'main' as const }
+    const once = { level: 'exec' as const, name: 'prod', permanent: false }
+    await manager.grantSsh(ref, main.sessionId, { ...once, serverId: 'srv-1' })
+    await manager.grantSsh(ref, main.sessionId, { ...once, serverId: 'srv-2', outside: true })
+    const usable = (of: BotManager, outside: boolean) =>
+      of.sshGrantsFor(ref, main.sessionId, outside).servers.map((server) => server.serverId)
+    expect(usable(manager, false)).toEqual(['srv-0', 'srv-1', 'srv-2'])
+    expect(usable(manager, true)).toEqual(['srv-0', 'srv-2'])
+    expect(usable(manager, false)).toEqual(['srv-0', 'srv-1', 'srv-2'])
+    await manager.dispose()
+
+    const again = h.makeManager()
+    await again.load()
+    expect(usable(again, false)).toEqual(['srv-0', 'srv-1', 'srv-2'])
+    expect(usable(again, true)).toEqual(['srv-0', 'srv-2'])
+  })
+
+  it('says when what a session may use over SSH shrinks, before a deleted Bot is taken down', async () => {
+    const manager = h.makeManager()
+    const ssh = (serverId: string) =>
+      ({ kind: 'ssh', serverId, name: serverId, level: 'exec' }) as const
+    const bot = await manager.create({
+      name: 'Dev',
+      handle: 'dev',
+      agentId: 'claude-code',
+      chatLevel: 'commands',
+      grants: [ssh('srv-1'), ssh('srv-2')],
+    })
+    const { sessionId } = await manager.sendMain({ botId: bot.id, text: 'Restart the relay' })
+    const ref = { botId: bot.id, botName: 'Dev', role: 'main' as const }
+    await manager.grantSsh(ref, sessionId, {
+      serverId: 'srv-3',
+      level: 'exec',
+      name: 'srv-3',
+      permanent: false,
+    })
+    let told: string[] = []
+    h.sshAccess.changed = () => {
+      const { servers } = manager.sshGrantsFor(ref, sessionId, false, true)
+      told = servers.map((server) => `${server.serverId}:${server.level}`)
+    }
+
+    await manager.update(bot.id, { grants: [ssh('srv-2')] })
+    expect(told).toEqual(['srv-2:exec', 'srv-3:exec'])
+    manager.clearTemporaryGrantsForSession(sessionId)
+    expect(told).toEqual(['srv-2:exec'])
+    await manager.setChatLevel(bot.id, botChats(await manager.get(bot.id))[0]!.id, 'read')
+    expect(told).toEqual(['srv-2:read'])
+
+    let whenTakenDown: string[] | null = null
+    vi.mocked(h.bridge.deleteSession).mockImplementationOnce(async () => {
+      whenTakenDown = told
+    })
+    await manager.delete(bot.id)
+    expect(whenTakenDown).toEqual([])
+    expect(told).toEqual([])
   })
 
   it('reports, asks and shows work in the chat that handed it out', async () => {

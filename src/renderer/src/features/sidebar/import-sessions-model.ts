@@ -4,9 +4,11 @@ import {
   parseResumeQuery,
   type DiscoveredImportProject,
   type DiscoveredImportSession,
+  type SessionImportBatchItem,
   type SessionImportItemErrorCode,
+  type UnreadableHistories,
 } from '@shared/session-import'
-import { basename, monthDay } from '@renderer/lib/format'
+import { basename, monthDay, monthDayTime } from '@renderer/lib/format'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import { i18n } from '@renderer/lib/i18n'
 import { AGENT_NAMES } from '@renderer/stores/agents'
@@ -15,7 +17,8 @@ import { AGENT_NAMES } from '@renderer/stores/agents'
 export type ImportScope = 'all' | 'project'
 
 /** Top-level display state for the Session Import 2.0 dialog body. */
-export type ImportDialogViewState = 'batch' | 'loading' | 'error' | 'empty' | 'no_match' | 'ready'
+export type ImportDialogViewState =
+  'batch' | 'loading' | 'error' | 'empty' | 'search_error' | 'searching_more' | 'no_match' | 'ready'
 
 /** One project group in the left-hand session list. */
 export interface ImportProjectGroup {
@@ -30,6 +33,14 @@ export interface ImportProjectGroup {
   /** True when the folder exists on disk. */
   exists: boolean
   sessions: DiscoveredImportSession[]
+  /** The same sessions, one row per conversation. */
+  rows: ImportSessionRow[]
+}
+
+/** One conversation: its newest session, with the earlier versions folded under it. */
+export interface ImportSessionRow {
+  session: DiscoveredImportSession
+  earlier: DiscoveredImportSession[]
 }
 
 /** One text-only Agent filter chip in Row 2 of the toolbar. */
@@ -45,6 +56,8 @@ export type BatchImportItemStatus = 'pending' | 'running' | 'imported' | 'error'
 export interface BatchImportItemState {
   key: string
   session: DiscoveredImportSession
+  /** What the host is asked for, a chosen folder included. */
+  request: SessionImportBatchItem
   status: BatchImportItemStatus
   importedSessionId?: string
   importedProjectPath?: string
@@ -108,14 +121,38 @@ export function formatImportCwd(cwd: string): string {
 
 /**
  * Whether a discovered session can be picked for regular (non-fork, non-register) batch import.
- * Already-imported, externally terminal-held, and unregistered isolated-config-dir sessions stay
+ * Already-imported, too large, externally terminal-held, and unregistered isolated-config-dir sessions stay
  * inspectable in the preview pane (and offer Fork copy / Register / Continue with another Agent),
  * while staying excluded from regular multi-select batch import.
  */
 export function isSessionPickable(
-  session: Pick<DiscoveredImportSession, 'imported' | 'held' | 'unregisteredConfigDir'>,
+  session: Pick<
+    DiscoveredImportSession,
+    'imported' | 'held' | 'unregisteredConfigDir' | 'tooLarge'
+  >,
 ): boolean {
-  return !session.imported && !session.held && !session.unregisteredConfigDir
+  return !session.imported && !session.held && !session.unregisteredConfigDir && !session.tooLarge
+}
+
+/** How many histories of the shown harnesses, all when none is chosen, could not be read. */
+export function countUnreadable(
+  unreadable: readonly UnreadableHistories[],
+  selectedHarnesses: ReadonlySet<HarnessId>,
+): number {
+  return unreadable
+    .filter((item) => selectedHarnesses.size === 0 || selectedHarnesses.has(item.harnessId))
+    .reduce((sum, item) => sum + item.count, 0)
+}
+
+/** What a row calls its session: without a title, when it began and its project. */
+export function importSessionTitle(
+  session: Pick<DiscoveredImportSession, 'title' | 'createdAt' | 'updatedAt'>,
+  projectName: string | null,
+): string {
+  if (session.title) return session.title
+  const at = Date.parse(session.createdAt ?? session.updatedAt ?? '')
+  const parts = [Number.isFinite(at) ? monthDayTime(at) : null, projectName].filter(Boolean)
+  return parts.length > 0 ? parts.join(' · ') : i18n.t('common:untitledSession')
 }
 
 /** Whether a session belongs to the scoped `projectPath` (directly or via an attributed worktree). */
@@ -149,6 +186,20 @@ export function scopeDiscoveredSessions(
     }
     return true
   })
+}
+
+/** Joins two listings of one host, newest first; `fresh` wins where both have a session. */
+export function mergeDiscoveredSessions(
+  fresh: readonly DiscoveredImportSession[],
+  known: readonly DiscoveredImportSession[],
+): DiscoveredImportSession[] {
+  const byKey = new Map<string, DiscoveredImportSession>()
+  for (const session of [...fresh, ...known]) {
+    if (!byKey.has(session.dedupeKey)) byKey.set(session.dedupeKey, session)
+  }
+  const updatedAt = (session: DiscoveredImportSession): number =>
+    session.updatedAt ? Date.parse(session.updatedAt) : 0
+  return [...byKey.values()].sort((a, b) => updatedAt(b) - updatedAt(a))
 }
 
 /**
@@ -205,6 +256,33 @@ export function filterDiscoveredSessions(
     if (hasQuery && !matchesImportSearch(session, options.query)) return false
     return true
   })
+}
+
+/**
+ * Folds the versions of one conversation in a folder into one row, in the order of `sessions`,
+ * newest first. A row leads with the newest version given, which may itself be an earlier one.
+ */
+export function foldEarlierVersions(
+  sessions: readonly DiscoveredImportSession[],
+): ImportSessionRow[] {
+  const rows: ImportSessionRow[] = []
+  const byConversation = new Map<string, ImportSessionRow>()
+  for (const session of sessions) {
+    if (session.versionGroup === undefined) {
+      rows.push({ session, earlier: [] })
+      continue
+    }
+    const key = `${folderKey(attributedPathOf(session) ?? '')}\0${session.versionGroup}`
+    const row = byConversation.get(key)
+    if (row) {
+      row.earlier.push(session)
+      continue
+    }
+    const added: ImportSessionRow = { session, earlier: [] }
+    byConversation.set(key, added)
+    rows.push(added)
+  }
+  return rows
 }
 
 /**
@@ -277,11 +355,13 @@ export function groupDiscoveredByProject(
         registered: Boolean(reg) || Boolean(disc?.registered),
         exists: disc ? disc.exists : session.cwdExists,
         sessions: [],
+        rows: [],
       }
       groups.set(key, group)
     }
     group.sessions.push(session)
   }
+  for (const group of groups.values()) group.rows = foldEarlierVersions(group.sessions)
   return [...groups.values()]
 }
 
@@ -350,23 +430,70 @@ export function selectRowRange(
   return next
 }
 
-/** Drops selected keys that no longer exist or are no longer pickable in `sessions`. */
-export function pruneSelectedKeys(
-  selected: ReadonlySet<string>,
-  sessions: readonly DiscoveredImportSession[],
-): ReadonlySet<string> {
-  if (selected.size === 0) return selected
-  const pickable = new Set<string>()
-  for (const s of sessions) {
-    if (isSessionPickable(s)) pickable.add(s.dedupeKey)
+/** A picked session, kept whole since its row may leave the lists, and the scopes that showed it. */
+export interface SessionPick {
+  session: DiscoveredImportSession
+  scopes: ReadonlySet<ImportScope>
+}
+
+/** The picks, by `dedupeKey`, in the order they were made. */
+export type SessionPicks = ReadonlyMap<string, SessionPick>
+
+/** Applies a change of the selected keys, taking the sessions it adds from the `rows` of `scope`. */
+export function changePicks(
+  picks: SessionPicks,
+  scope: ImportScope,
+  rows: readonly DiscoveredImportSession[],
+  change: (selected: ReadonlySet<string>) => ReadonlySet<string>,
+): SessionPicks {
+  const selected = change(new Set(picks.keys()))
+  const next = new Map<string, SessionPick>()
+  for (const [key, pick] of picks) if (selected.has(key)) next.set(key, pick)
+  for (const session of rows) {
+    const key = session.dedupeKey
+    if (selected.has(key) && !next.has(key)) next.set(key, { session, scopes: new Set([scope]) })
   }
-  let changed = false
-  const next = new Set<string>()
-  for (const key of selected) {
-    if (pickable.has(key)) next.add(key)
-    else changed = true
+  return next
+}
+
+/**
+ * Brings the picks up to date with the `rows` the host just listed for `scope`: one that can no
+ * longer be picked goes, and one not among them stays unless `isGone` says otherwise.
+ */
+export function refreshPicks(
+  picks: SessionPicks,
+  scope: ImportScope,
+  rows: readonly DiscoveredImportSession[],
+  isGone: (pick: SessionPick) => boolean,
+): SessionPicks {
+  if (picks.size === 0) return picks
+  const listed = new Map(rows.map((session) => [session.dedupeKey, session]))
+  const next = new Map<string, SessionPick>()
+  for (const [key, pick] of picks) {
+    const session = listed.get(key)
+    if (!session) {
+      if (!isGone(pick)) next.set(key, pick)
+    } else if (isSessionPickable(session)) {
+      next.set(key, { session, scopes: new Set([...pick.scopes, scope]) })
+    }
   }
-  return changed ? next : selected
+  return next
+}
+
+/** Counts the picks made in another scope in `scope` too, where its loaded `rows` have them. */
+export function sharePicks(
+  picks: SessionPicks,
+  scope: ImportScope,
+  rows: readonly DiscoveredImportSession[],
+): SessionPicks {
+  if (picks.size === 0) return picks
+  const next = new Map(picks)
+  for (const session of rows) {
+    const pick = picks.get(session.dedupeKey)
+    if (!pick || !isSessionPickable(session)) continue
+    next.set(session.dedupeKey, { ...pick, scopes: new Set([...pick.scopes, scope]) })
+  }
+  return next
 }
 
 /** Classifies the top-level view state of the dialog body. */
@@ -377,12 +504,20 @@ export function resolveImportDialogViewState(input: {
   scopedCount: number
   visibleCount: number
   hasActiveFilter: boolean
+  /** Why the host could not answer the search, or a further page of it. */
+  searchError?: string | null
+  /** An older page is being read. */
+  readingMore?: boolean
 }): ImportDialogViewState {
   if (input.batchActive) return 'batch'
   if (input.error && input.scopedCount === 0) return 'error'
-  if (input.loading && input.scopedCount === 0) return 'loading'
+  if (input.loading && input.visibleCount === 0) return 'loading'
   if (input.scopedCount === 0 && !input.hasActiveFilter) return 'empty'
-  if (input.visibleCount === 0) return input.hasActiveFilter ? 'no_match' : 'empty'
+  if (input.visibleCount === 0) {
+    if (input.searchError != null) return 'search_error'
+    if (input.readingMore) return 'searching_more'
+    return input.hasActiveFilter ? 'no_match' : 'empty'
+  }
   return 'ready'
 }
 

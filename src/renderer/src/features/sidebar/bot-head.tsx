@@ -13,6 +13,7 @@ import {
   type ReactNode,
 } from 'react'
 import { InboxDownloadIcon, MoreHorizontalIcon, RoboticIcon } from '@hugeicons/core-free-icons'
+import { motion, type Variants } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import type { BotView } from '@shared/bots'
 import {
@@ -20,6 +21,7 @@ import {
   DropdownMenuContent,
   DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
 import { BotAvatar, type BotAvatarSize } from '@renderer/features/bots/bot-avatar'
@@ -27,14 +29,19 @@ import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { openImportBotDialog } from '@renderer/stores/import-bot'
 import { hostGroup, useSessionsStore } from '@renderer/stores/sessions'
+import { uiScale } from '@renderer/lib/ui-scale'
 import { openBot, useViewStore } from '@renderer/stores/view'
 import {
   BOT_FOLD_ORDER,
   foldStateRank,
   useBotFoldStates,
   useHostBots,
+  useInGroupOrder,
+  useNewBotGroupHost,
   type BotFoldState,
 } from './bot-group-hooks'
+import { openNewBotGroup } from './bot-group-actions'
+import { NewBotGroupItem } from './bot-group-menu'
 import type { RowStatus } from './row-status'
 import { SessionIndicator } from './session-indicator'
 
@@ -50,6 +57,21 @@ const FOLD_GAP = 4
 
 /** The most Bots a folded computer heading shows before the rest become +N. */
 const HOST_FOLD_MAX = 4
+
+/** The avatars rise out of the list that folds, one after another, and sink back at once. */
+const FOLD_ROW: Variants = {
+  away: {},
+  shown: { transition: { delayChildren: 0.04, staggerChildren: 0.025 } },
+}
+const FOLD_AVATAR: Variants = {
+  away: { opacity: 0, scale: 0.7, y: 8, transition: { duration: 0.12, ease: 'easeOut' } },
+  shown: {
+    opacity: 1,
+    scale: 1,
+    y: 0,
+    transition: { type: 'spring', duration: 0.34, bounce: 0.15 },
+  },
+}
 
 function subscribeViewAndSessions(listener: () => void): () => void {
   const unsubView = useViewStore.subscribe(listener)
@@ -81,18 +103,35 @@ function openBotPage(botIds: readonly string[]): void {
   if (id) openBot(id)
 }
 
-/** A Bot heading's More menu, which its context menu is too: Import Bot…, Open Bot page. */
+/** A Bot heading's More menu, which its context menu is too. */
 export function BotHeadMenuItems({
   importHost,
   botIds,
+  hosts,
+  merged,
 }: {
   /** Where an imported Bot goes; undefined hides Import Bot… while no computer is online. */
   importHost: string | null | undefined
   botIds: readonly string[]
+  /** The computers whose Bots are under the heading, in one list with `merged`. */
+  hosts: readonly (string | null)[]
+  merged: boolean
 }) {
   const { t } = useTranslation('bots')
+  const groupHost = useNewBotGroupHost(hosts)
   return (
     <DropdownMenuGroup>
+      {groupHost !== undefined && (
+        <>
+          <NewBotGroupItem
+            supported={groupHost !== null}
+            onClick={() =>
+              openNewBotGroup({ hostId: groupHost?.hostId ?? null, bot: null, merged })
+            }
+          />
+          <DropdownMenuSeparator />
+        </>
+      )}
       {importHost !== undefined && (
         <DropdownMenuItem onClick={() => openImportBotDialog(importHost)}>
           <MenuGlyph icon={InboxDownloadIcon} />
@@ -175,13 +214,16 @@ export function BotFoldAvatars({
   size,
   interactive = false,
   max,
+  fit = max === undefined,
   onMore,
 }: {
   entries: readonly FoldEntry[]
   size: BotAvatarSize
   interactive?: boolean
-  /** A fixed limit instead of fitting the room the row has. */
+  /** The most to show. */
   max?: number
+  /** Shows only what fits the room the row has; off by default with a `max`. */
+  fit?: boolean
   onMore?: () => void
 }) {
   const { t } = useTranslation('bots')
@@ -193,17 +235,17 @@ export function BotFoldAvatars({
 
   useLayoutEffect(() => {
     const el = ref.current
-    if (!el || !shown || max !== undefined || typeof ResizeObserver === 'undefined') return
+    if (!el || !shown || !fit || typeof ResizeObserver === 'undefined') return
     const measure = () =>
-      setRoom(Math.max(1, Math.floor((el.clientWidth + FOLD_GAP) / (size + FOLD_GAP))))
+      setRoom(Math.max(1, Math.floor((el.clientWidth + FOLD_GAP) / (size * uiScale() + FOLD_GAP))))
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [max, size, shown])
+  }, [fit, size, shown])
 
   if (!shown) return null
-  const limit = max ?? room ?? entries.length
+  const limit = Math.min(max ?? entries.length, (fit ? room : null) ?? entries.length)
   const shownCount = entries.length > limit ? Math.max(0, limit - 1) : entries.length
   const more = entries.length - shownCount
 
@@ -232,19 +274,24 @@ export function BotFoldAvatars({
   const moreLabel = t('sidebar.fold.more', { count: more })
 
   return (
-    <span
+    <motion.span
       ref={ref}
+      variants={FOLD_ROW}
+      initial="away"
+      animate="shown"
+      exit="away"
       className="kettu-bot-fold"
-      data-fit={max === undefined ? '' : undefined}
+      data-fit={fit ? '' : undefined}
       aria-hidden={interactive ? undefined : true}
-      style={{ '--bot-fold-size': `${size}px` } as CSSProperties}
+      style={{ '--bot-fold-size': `calc(${size}px * var(--ui-scale))` } as CSSProperties}
     >
       {entries.slice(0, shownCount).map(({ bot, away, hostId }, index) => {
         const state = states[index] ?? null
         const label = [bot.name, stateLabel(state)].filter(Boolean).join(' · ')
         return (
-          <span
+          <motion.span
             key={bot.id}
+            variants={FOLD_AVATAR}
             role={interactive ? 'button' : undefined}
             tabIndex={interactive ? -1 : undefined}
             aria-label={interactive ? label : undefined}
@@ -266,11 +313,12 @@ export function BotFoldAvatars({
               className="kettu-bot-card__avatar"
             />
             <FoldBadge state={state} />
-          </span>
+          </motion.span>
         )
       })}
       {more > 0 && (
-        <span
+        <motion.span
+          variants={FOLD_AVATAR}
           role={interactive && onMore ? 'button' : undefined}
           tabIndex={interactive && onMore ? -1 : undefined}
           aria-label={interactive ? moreLabel : undefined}
@@ -281,9 +329,9 @@ export function BotFoldAvatars({
           className="kettu-bot-fold__more"
         >
           +{more}
-        </span>
+        </motion.span>
       )}
-    </span>
+    </motion.span>
   )
 }
 
@@ -311,13 +359,26 @@ function BotStrongestState({ state }: { state: BotFoldState }) {
 
 function useHostFoldEntries(hostId: string | null, away: boolean): readonly FoldEntry[] {
   const bots = useHostBots(hostId, away)
-  return useMemo(() => bots.map((bot) => ({ bot, away, hostId })), [bots, away, hostId])
+  const hosts = useMemo(() => [hostId], [hostId])
+  const entries = useMemo(() => bots.map((bot) => ({ bot, away, hostId })), [bots, away, hostId])
+  return useInGroupOrder(entries, hosts, false)
 }
 
-/** A folded computer heading's Bots: 16 px avatars that open their Bot. */
+/** A folded computer heading's Bots: small avatars that open their Bot, in the room its name leaves. */
 export function HostFoldAvatars({ hostId, away }: { hostId: string | null; away: boolean }) {
   const entries = useHostFoldEntries(hostId, away)
-  return <BotFoldAvatars entries={entries} size={16} max={HOST_FOLD_MAX} interactive />
+  return <BotFoldAvatars entries={entries} size={18} max={HOST_FOLD_MAX} fit interactive />
+}
+
+/** The one state of a folded group of Bots, nothing when none of them has any. */
+export function BotsFoldState({
+  entries,
+}: {
+  entries: readonly { bot: BotView; away: boolean }[]
+}) {
+  const states = useBotFoldStates(entries)
+  const strongest = BOT_FOLD_ORDER.find((state) => states.includes(state))
+  return strongest ? <BotStrongestState state={strongest} /> : null
 }
 
 /**

@@ -133,11 +133,13 @@ describe('createWorktreeGit', () => {
     expect(dirty.uncommitted).toBe(2)
     git(project, 'worktree', 'lock', record.path)
     await expect(
-      worktrees.remove(project, record, { branch: 'keep', expected: dirty }),
+      worktrees.remove(project, record, { branch: 'keep', expected: dirty, confirmed: true }),
     ).rejects.toMatchObject({ code: 'git_error' })
     expect(await isThere(path.join(record.path, 'new.txt'))).toBe(true)
     git(project, 'worktree', 'unlock', record.path)
-    expect(await worktrees.remove(project, record, { branch: 'keep', expected: dirty })).toEqual({
+    expect(
+      await worktrees.remove(project, record, { branch: 'keep', expected: dirty, confirmed: true }),
+    ).toEqual({
       branchDeleted: false,
     })
     expect(await isThere(record.path)).toBe(false)
@@ -168,9 +170,13 @@ describe('createWorktreeGit', () => {
     await commit(record.path, 'd.txt', 'd\n')
     const state = await worktrees.inspect(project, record)
     expect(state).toMatchObject({ merged: false, unpushed: 1 })
-    expect(await worktrees.remove(project, record, { branch: 'discard', expected: state })).toEqual(
-      { branchDeleted: true },
-    )
+    expect(
+      await worktrees.remove(project, record, {
+        branch: 'discard',
+        expected: state,
+        confirmed: true,
+      }),
+    ).toMatchObject({ branchDeleted: true, saved: [{ count: 1 }] })
     expect(await isThere(record.path)).toBe(false)
     expect(git(project, 'branch', '--list', record.branch)).toBe('')
   })
@@ -231,7 +237,11 @@ describe('createWorktreeGit', () => {
 
     // Cleanup with branch: 'delete' must preserve the branch ref while unique merge changes remain unmerged.
     expect(
-      await worktrees.remove(project, record, { branch: 'delete', expected: unmerged }),
+      await worktrees.remove(project, record, {
+        branch: 'delete',
+        expected: unmerged,
+        confirmed: true,
+      }),
     ).toEqual({ branchDeleted: false })
     expect(git(project, 'branch', '--list', record.branch).trim()).not.toBe('')
     expect(await isThere(path.join(project, 'fix.txt'))).toBe(false)
@@ -776,10 +786,12 @@ describe('createWorktreeGit', () => {
         uncommitted: 0,
         unpushed: 0,
         merged: false,
+        unreachable: true,
       })
       const removed = await worktrees.remove(ephemeral, record, {
         branch: 'discard',
         expected: state,
+        confirmed: true,
       })
       expect(removed).toEqual({ branchDeleted: true })
     })
@@ -797,7 +809,11 @@ describe('createWorktreeGit', () => {
     const state = await worktrees.inspect(project, record)
     expect(state).toMatchObject({ exists: true, branchExists: false, uncommitted: 0 })
 
-    const removed = await worktrees.remove(project, record, { branch: 'delete', expected: state })
+    const removed = await worktrees.remove(project, record, {
+      branch: 'delete',
+      expected: state,
+      confirmed: true,
+    })
     expect(removed).toEqual({ branchDeleted: true })
     expect(await isThere(savedPath)).toBe(false)
 
@@ -1230,7 +1246,11 @@ describe('createWorktreeGit', () => {
 
       // Recreating after removing the folder (keeping branch) also copies .env into record.cwd.
       const inspected = await manager.inspect(subReal, record)
-      await manager.remove(subReal, record, { branch: 'keep', expected: inspected })
+      await manager.remove(subReal, record, {
+        branch: 'keep',
+        expected: inspected,
+        confirmed: true,
+      })
       expect(await isThere(record.path)).toBe(false)
       await manager.recreate(subReal, record)
       expect(await readFile(path.join(record.cwd!, '.env'), 'utf8')).toBe('WEB_ENV=1\n')
@@ -1261,7 +1281,11 @@ describe('createWorktreeGit', () => {
       const leftoverState = await worktrees.inspect(subReal, record)
       expect(leftoverState).toMatchObject({ exists: true, branchExists: false, uncommitted: 0 })
       expect(
-        await worktrees.remove(subReal, record, { branch: 'delete', expected: leftoverState }),
+        await worktrees.remove(subReal, record, {
+          branch: 'delete',
+          expected: leftoverState,
+          confirmed: true,
+        }),
       ).toEqual({ branchDeleted: true })
       expect(await isThere(record.path)).toBe(false)
 
@@ -1412,7 +1436,7 @@ describe('createWorktreeGit', () => {
       expect(await worktrees.isIntact!(retried)).toBe(true)
     })
 
-    it('never deletes a pre-existing or concurrently created branch when git worktree add fails because the branch already exists', async () => {
+    it('moves on from a branch created right before git worktree add, and never deletes it', async () => {
       const repoDir = path.join(dir, 'hook-single-race-repo')
       const customRoot = path.join(dir, 'hook-single-race-root')
       await mkdir(repoDir, { recursive: true })
@@ -1423,9 +1447,11 @@ describe('createWorktreeGit', () => {
       const repoReal = await realpath(repoDir)
 
       // 1. Branch appears standalone right before `git worktree add -b` runs.
+      let raced = false
       const standaloneRaceGit = createWorktreeGit({
         exec: async (file, args, options) => {
-          if (file === 'git' && args.includes('worktree') && args.includes('add')) {
+          if (!raced && args.includes('worktree') && args.includes('add')) {
+            raced = true
             git(repoReal, 'branch', 'race-existing', v1Oid)
           }
           return exec(file, args, options)
@@ -1443,14 +1469,16 @@ describe('createWorktreeGit', () => {
           text: 'race standalone',
           branch: 'race-existing',
         }),
-      ).rejects.toMatchObject({ code: 'git_error' })
+      ).resolves.toMatchObject({ branch: 'race-existing-2' })
       expect(git(repoReal, 'rev-parse', '--verify', 'refs/heads/race-existing').trim()).toBe(v1Oid)
 
       // 2. Branch appears checked out in another worktree right before `git worktree add -b` runs.
       const otherWt = path.join(dir, 'hook-single-race-other-wt')
+      raced = false
       const checkedOutRaceGit = createWorktreeGit({
         exec: async (file, args, options) => {
-          if (file === 'git' && args.includes('worktree') && args.includes('add')) {
+          if (!raced && args.includes('worktree') && args.includes('add')) {
+            raced = true
             git(repoReal, 'worktree', 'add', '-q', '-b', 'race-elsewhere', otherWt, v1Oid)
           }
           return exec(file, args, options)
@@ -1468,10 +1496,103 @@ describe('createWorktreeGit', () => {
           text: 'race elsewhere',
           branch: 'race-elsewhere',
         }),
-      ).rejects.toMatchObject({ code: 'git_error' })
+      ).resolves.toMatchObject({ branch: 'race-elsewhere-2' })
       expect(git(repoReal, 'rev-parse', '--verify', 'refs/heads/race-elsewhere').trim()).toBe(v1Oid)
       expect(await isThere(otherWt)).toBe(true)
       expect(git(otherWt, 'branch', '--show-current').trim()).toBe('race-elsewhere')
+    })
+  })
+
+  describe('names wanted more than once (#9281)', () => {
+    let repo: string
+    let root: string
+    let seq = 0
+
+    beforeEach(async () => {
+      repo = path.join(dir, `names-repo-${++seq}`)
+      root = path.join(dir, `names-root-${seq}`)
+      await mkdir(repo)
+      git(repo, 'init', '-q', '-b', 'main')
+      await commit(repo, 'a.txt', 'a\n')
+    })
+
+    const make = (text: string, extra: Partial<Parameters<WorktreeGit['create']>[0]> = {}) =>
+      worktrees.create({ ...base, projectPath: repo, root, text, ...extra })
+
+    it('gives calls that arrive together a worktree each', async () => {
+      const records = await Promise.all(Array.from({ length: 5 }, () => make('GitHub issues')))
+      expect(records.map((record) => record.branch).sort()).toEqual([
+        'kettu/github-issues',
+        'kettu/github-issues-2',
+        'kettu/github-issues-3',
+        'kettu/github-issues-4',
+        'kettu/github-issues-5',
+      ])
+      expect(new Set(records.map((record) => record.path)).size).toBe(5)
+      for (const record of records) {
+        expect(git(record.path, 'branch', '--show-current').trim()).toBe(record.branch)
+        expect(git(record.path, 'status', '--porcelain')).toBe('')
+      }
+    })
+
+    it('gives task folders that are made together a branch each', async () => {
+      const other = path.join(dir, `names-other-${seq}`)
+      await mkdir(other)
+      git(other, 'init', '-q', '-b', 'main')
+      await commit(other, 'b.txt', 'b\n')
+      const together = { projectRoot: dir, projectRepositories: [repo, other] }
+      const records = await Promise.all(
+        Array.from({ length: 3 }, () =>
+          make('GitHub issues', { ...together, repositories: [repo, other] }),
+        ),
+      )
+      expect(new Set(records.map((record) => record.branch)).size).toBe(3)
+      for (const record of records) {
+        expect(record.repositories).toHaveLength(2)
+        for (const entry of record.repositories!) {
+          expect(git(entry.path, 'branch', '--show-current').trim()).toBe(record.branch)
+        }
+      }
+    })
+
+    it('moves past a leftover branch, a leftover folder and a folder Git still lists', async () => {
+      const first = await make('12 issues')
+      await worktrees.remove(repo, first, {
+        branch: 'keep',
+        expected: await worktrees.inspect(repo, first),
+      })
+      const second = await make('12 issues')
+      expect(second.branch).toBe('kettu/12-issues-2')
+
+      await worktrees.remove(repo, second, {
+        branch: 'delete',
+        expected: await worktrees.inspect(repo, second),
+      })
+      await mkdir(second.path)
+      await writeFile(path.join(second.path, 'left.txt'), 'mine\n')
+      const third = await make('12 issues')
+      expect(third.branch).toBe('kettu/12-issues-3')
+      expect(await readdir(second.path)).toEqual(['left.txt'])
+
+      git(third.path, 'branch', '-m', 'renamed')
+      await rm(third.path, { recursive: true })
+      expect((await make('12 issues')).branch).toBe('kettu/12-issues-4')
+    })
+
+    it('still finds a name after a hundred, and when the name has no room for a suffix', async () => {
+      const head = git(repo, 'rev-parse', 'HEAD').trim()
+      const refs = Array.from({ length: 100 }, (_, i) =>
+        i === 0 ? 'kettu/busy' : `kettu/busy-${i + 1}`,
+      )
+      execFileSync('git', ['update-ref', '--stdin'], {
+        cwd: repo,
+        input: refs.map((ref) => `create refs/heads/${ref} ${head}\n`).join(''),
+      })
+      expect((await make('busy')).branch).toBe('kettu/busy-abcdef')
+
+      const long = 'b'.repeat(100)
+      expect((await make('x', { branch: long })).branch).toBe(long)
+      expect((await make('x', { branch: long })).branch).toBe(`${'b'.repeat(98)}-2`)
     })
   })
 })

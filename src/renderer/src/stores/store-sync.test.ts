@@ -11,7 +11,7 @@ import type {
 } from '@shared/agent-host'
 import type { BotRequest, BotView } from '@shared/bots'
 import type { FileContent } from '@shared/files'
-import type { FileDiff } from '@shared/git'
+import type { FileDiff, ProjectWorktreeSettings } from '@shared/git'
 import type { RoutineView } from '@shared/routines'
 import { resolveRoutineBot } from '@shared/routine-bot'
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
@@ -37,8 +37,6 @@ const toastMock = vi.fn()
 const attachmentHosts = new Map<string, string>()
 const terminalHosts = new Map<string, string>()
 const sessionHosts = new Map<string, string>()
-const routineHosts = new Map<string, string>()
-const ownRoutines = new Set<string>()
 const taskHosts = new Map<string, string>()
 const ownBots = new Set<string>()
 const remoteBotHosts = new Map<string, Set<string>>()
@@ -107,17 +105,7 @@ vi.mock('@renderer/lib/host', () => ({
   learnArtifactHost: () => {},
   sessionHost: (id: string) => sessionHosts.get(id) ?? null,
   learnSessionHosts: () => {},
-  routineHost: (id: string) => routineHosts.get(id) ?? null,
-  learnRoutineHost: (id: string, hostId: string | null) => {
-    if (hostId === null) {
-      ownRoutines.add(id)
-      routineHosts.delete(id)
-      return true
-    }
-    if (ownRoutines.has(id)) return false
-    routineHosts.set(id, hostId)
-    return true
-  },
+  routineHost: (id: string) => mockHostOfBotKey(id),
   learnAgentInboxHost: () => {},
   botHost: (id: string) => mockBotHost(id),
   botWorkspaceHost: () => null,
@@ -189,7 +177,8 @@ vi.mock('@renderer/lib/platform', () => ({
   isWeb: false,
   platform: 'darwin',
   hostPlatform: () => 'darwin',
-  hasBand: false,
+  hasCaptionButtons: false,
+  TITLE_ROW: 44,
   formatShortcut: (shortcut: string) => shortcut,
 }))
 
@@ -315,8 +304,6 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
     attachmentHosts.clear()
     terminalHosts.clear()
     sessionHosts.clear()
-    routineHosts.clear()
-    ownRoutines.clear()
     taskHosts.clear()
     ownBots.clear()
     remoteBotHosts.clear()
@@ -336,7 +323,10 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
     })
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    // An import a test left loading never ends once the next test resets the modules, and the next
+    // import of the same modules then waits for it.
+    await vi.dynamicImportSettled()
     vi.clearAllTimers()
     vi.useRealTimers()
     vi.unstubAllGlobals()
@@ -6196,6 +6186,400 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
   })
 
   describe('long-session auto-fold pagination budget, replica trimming, and estimate caching (#6358)', () => {
+    it('keeps the line at the top in place when the zoom or the text size changes (#9450)', async () => {
+      const { shiftToSpot } = await import('@renderer/features/session/reading-position')
+      // Text above the line wrapped anew and pushed it down.
+      expect(shiftToSpot({ offset: 12, height: 20 }, { top: 60, height: 20 })).toBe(48)
+      expect(shiftToSpot({ offset: 12, height: 20 }, { top: 12, height: 20 })).toBe(0)
+      // A line cut off by half stays cut off by half once it is taller.
+      expect(shiftToSpot({ offset: -10, height: 20 }, { top: -10, height: 30 })).toBe(5)
+      // In view, its top edge stays, however much it grew.
+      expect(shiftToSpot({ offset: 8, height: 20 }, { top: 8, height: 40 })).toBe(0)
+      expect(shiftToSpot({ offset: -10, height: 0 }, { top: -4, height: 30 })).toBe(6)
+    })
+
+    it('comes back to the same block of a long reply, whatever loads above it (#9570)', async () => {
+      const rp = await import('@renderer/features/session/reading-position')
+      vi.stubGlobal('HTMLElement', class {})
+      vi.stubGlobal('window', { devicePixelRatio: 2 })
+      vi.stubGlobal('document', { documentElement: { dataset: {} } })
+      let resized = (): void => {}
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          constructor(callback: () => void) {
+            resized = callback
+          }
+          observe(): void {}
+          disconnect(): void {}
+        },
+      )
+      type Row = { tag: string; text: string; height: number }
+      // One reply of a single chunk, laid out as its blocks one below another.
+      const thread = (rows: Row[]) => {
+        const view = Object.assign(new HTMLElement(), {
+          scrollTop: 0,
+          clientHeight: 600,
+          scrollHeight: 100_000,
+          getAttribute: () => 'start end',
+          getBoundingClientRect: () => ({ top: 0, bottom: 600, left: 0, width: 800 }),
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        })
+        const box = (from: number, to: number) => () => {
+          const sum = (end: number): number => rows.slice(0, end).reduce((n, r) => n + r.height, 0)
+          const top = sum(from) - view.scrollTop
+          const height = sum(to) - sum(from)
+          return { top, height, bottom: top + height }
+        }
+        const blocks = rows.map((row, i) =>
+          Object.assign(new HTMLElement(), {
+            tagName: row.tag,
+            textContent: row.text,
+            querySelector: () => null,
+            getBoundingClientRect: box(i, i + 1),
+          }),
+        )
+        const whole = box(0, rows.length)
+        const chunk = { getBoundingClientRect: whole, querySelectorAll: () => blocks }
+        const item = Object.assign(new HTMLElement(), {
+          dataset: { messageId: 'a1' },
+          clientWidth: 700,
+          style: { setProperty: () => {}, removeProperty: () => {} },
+          contains: (node: unknown) => blocks.includes(node as (typeof blocks)[number]),
+          getBoundingClientRect: whole,
+          querySelectorAll: (selector: string) =>
+            selector === '.markdown-chunk' ? [chunk] : blocks,
+        })
+        const content = Object.assign(new HTMLElement(), { children: [item] })
+        return { view: view as HTMLElement, content: content as HTMLElement, rows, box }
+      }
+      const sections = (picture: number): Row[] =>
+        Array.from({ length: 8 }, (_, i) => [
+          { tag: 'H2', text: `Section ${i}`, height: 20 },
+          { tag: 'SPAN', text: '', height: picture },
+          { tag: 'P', text: 'The same words in each', height: 60 },
+        ]).flat()
+      const back = (to: ReturnType<typeof thread>, place: ReturnType<typeof rp.placeAtTop>) =>
+        rp.attachReturnAnchor({
+          viewport: to.view,
+          content: to.content,
+          itemKey: place!.item,
+          offset: place!.offset,
+          block: place!.block,
+          onPositioned: () => {},
+          onFallbackEnd: () => {},
+          onDone: () => {},
+        })
+
+      // Left 15 px into the paragraph of the sixth section, with every picture loaded.
+      const left = thread(sections(300))
+      left.view.scrollTop = 5 * 380 + 320 + 15
+      const place = rp.placeAtTop(left.view, left.content)
+      const topOf = (at: ReturnType<typeof thread>, row: number): number =>
+        at.box(row, row + 1)().top
+      expect(topOf(left, 17)).toBe(-15)
+
+      // Rendered anew no picture has loaded; the ones above the line then do.
+      const anew = thread(sections(24))
+      const stop = back(anew, place)
+      expect(topOf(anew, 17)).toBe(-15)
+      anew.rows[1]!.height = 300
+      anew.rows[13]!.height = 300
+      resized()
+      expect(topOf(anew, 17)).toBe(-15)
+      stop()
+
+      // A picture at the top is found by the heading above it.
+      left.view.scrollTop = 5 * 380 + 20 + 100
+      const onPicture = rp.placeAtTop(left.view, left.content)
+      const pictures = thread(sections(24))
+      back(pictures, onPicture)()
+      expect(topOf(pictures, 16)).toBe(-100)
+
+      // Without the block, or a place saved without one, the reply's own offset counts.
+      const other = thread([{ tag: 'P', text: 'Another reply', height: 9000 }])
+      back(other, place)()
+      expect(other.view.scrollTop).toBe(2235)
+      const old = thread(sections(300))
+      back(old, { ...place!, block: null })()
+      expect(old.view.scrollTop).toBe(2235)
+    })
+
+    it('keeps the line at the top while text streams in during a change of scale (#9627)', async () => {
+      const rp = await import('@renderer/features/session/reading-position')
+      vi.useFakeTimers()
+      class FakeText {
+        parentElement: unknown = null
+        constructor(public data: string) {}
+        get length(): number {
+          return this.data.length
+        }
+      }
+      const dataset = { textSize: '15' }
+      let resized = (): void => {}
+      const ranges: FakeRange[] = []
+      type Row = { text: FakeText | null; tag: string; height: number }
+      let rows: Row[] = []
+      let scrollTop = 0
+      const LINE = 10
+      const scale = (): number => Number(dataset.textSize) / 15
+      const lineHeight = (): number => 20 * scale()
+      // Text is laid out ten characters to a line; a picture keeps its height at every size.
+      const heightOf = (row: Row): number =>
+        row.text ? Math.ceil(row.text.length / LINE) * lineHeight() : row.height
+      const topOf = (at: number): number =>
+        rows.slice(0, at).reduce((sum, row) => sum + heightOf(row), 0) - scrollTop
+      const rect = (top: number, height: number) => ({ top, height, bottom: top + height, left: 0 })
+      const lineTop = (at: number, char: number): number =>
+        topOf(at) + Math.floor(char / LINE) * lineHeight()
+      class FakeRange {
+        startContainer: unknown = null
+        startOffset = 0
+        endContainer: unknown = null
+        endOffset = 0
+        constructor() {
+          ranges.push(this)
+        }
+        get collapsed(): boolean {
+          return this.startContainer === this.endContainer && this.startOffset === this.endOffset
+        }
+        setStart(node: unknown, offset: number): void {
+          this.startContainer = node
+          this.startOffset = offset
+        }
+        setEnd(node: unknown, offset: number): void {
+          this.endContainer = node
+          this.endOffset = offset
+        }
+        toString(): string {
+          return (this.endContainer as FakeText).data.slice(0, this.endOffset)
+        }
+        getClientRects() {
+          const at = rows.findIndex((row) => row.text === this.startContainer)
+          return [rect(lineTop(at, this.startOffset), lineHeight())]
+        }
+      }
+      vi.stubGlobal('HTMLElement', class {})
+      vi.stubGlobal('Text', FakeText)
+      vi.stubGlobal('NodeFilter', { SHOW_TEXT: 4 })
+      vi.stubGlobal('getComputedStyle', () => ({ position: 'static' }))
+      vi.stubGlobal('window', { devicePixelRatio: 2 })
+      vi.stubGlobal('document', {
+        documentElement: { dataset },
+        createRange: () => new FakeRange(),
+        createTreeWalker: (block: { row: Row }) => {
+          const nodes = [block.row.text]
+          return { nextNode: () => nodes.shift() ?? null }
+        },
+        caretRangeFromPoint: (_x: number, y: number) => {
+          const at = rows.findIndex((row, i) => topOf(i) <= y && topOf(i) + heightOf(row) > y)
+          const text = rows[at]?.text
+          if (!text) return null
+          const range = new FakeRange()
+          range.setStart(text, Math.floor((y - topOf(at)) / lineHeight()) * LINE)
+          return range
+        },
+      })
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          constructor(callback: () => void) {
+            resized = callback
+          }
+          observe(): void {}
+          disconnect(): void {}
+        },
+      )
+      const heightOfAll = (): number => topOf(rows.length) + scrollTop
+      const blocks = new Map<Row, HTMLElement>()
+      const content = new HTMLElement()
+      const item = new HTMLElement()
+      const blockOf = (row: Row): HTMLElement => {
+        const known = blocks.get(row)
+        if (known) return known
+        const block = Object.assign(new HTMLElement(), {
+          row,
+          tagName: row.tag,
+          parentElement: content,
+          querySelector: () => null,
+          closest: (selector: string) => (selector === '[data-message-id]' ? item : block),
+          getBoundingClientRect: () => rect(topOf(rows.indexOf(row)), heightOf(row)),
+        }) as unknown as HTMLElement
+        Object.defineProperty(block, 'textContent', { get: () => row.text?.data ?? '' })
+        if (row.text) row.text.parentElement = block
+        blocks.set(row, block)
+        return block
+      }
+      const whole = () => rect(-scrollTop, heightOfAll())
+      Object.assign(item, {
+        dataset: { messageId: 'a1' },
+        clientWidth: 700,
+        contains: (node: unknown) => [...blocks.values()].includes(node as HTMLElement),
+        getBoundingClientRect: whole,
+        querySelectorAll: (selector: string) =>
+          selector === '.markdown-chunk'
+            ? [{ getBoundingClientRect: whole, querySelectorAll: () => rows.map(blockOf) }]
+            : rows.map(blockOf),
+      })
+      Object.assign(content, {
+        children: [item],
+        lastElementChild: null,
+        contains: () => true,
+        getBoundingClientRect: () => ({ ...whole(), width: 700 }),
+      })
+      const view = Object.assign(new HTMLElement(), {
+        clientHeight: 600,
+        getAttribute: () => 'start end',
+        getBoundingClientRect: () => ({ ...rect(0, 600), width: 800 }),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      })
+      Object.defineProperty(view, 'scrollHeight', { get: heightOfAll })
+      Object.defineProperty(view, 'scrollTop', {
+        get: () => scrollTop,
+        set: (top: number) => (scrollTop = top),
+      })
+      let toEnd = 0
+      const open = (shown: Row[], top: number, following = false) => {
+        rows = shown
+        scrollTop = top
+        dataset.textSize = '15'
+        shown.forEach(blockOf)
+        const hold = rp.attachScaleHold({
+          viewport: view,
+          content,
+          following: () => following,
+          toEnd: () => toEnd++,
+        })
+        vi.advanceTimersByTime(200)
+        return hold
+      }
+      const text = (tag: string, words: string): Row => ({
+        tag,
+        text: new FakeText(words),
+        height: 0,
+      })
+      const stream = (count: number): void => {
+        for (let i = 0; i < count; i++) rows.push(text('P', `Streamed ${rows.length}`.repeat(9)))
+        rows.forEach(blockOf)
+      }
+      // React writes a grown text into its node anew, which collapses the ranges in it.
+      const grow = (row: Row, by: string): void => {
+        row.text!.data += by
+        for (const range of ranges) {
+          if (range.startContainer === row.text) range.startOffset = 0
+          if (range.endContainer === row.text) range.endOffset = 0
+        }
+      }
+      const sections = (): Row[] =>
+        Array.from({ length: 8 }, (_, i) => [
+          text('H2', `Section ${i}`),
+          { tag: 'SPAN', text: null, height: 300 },
+          text('P', 'The same words in each section. '.repeat(4)),
+        ]).flat()
+
+      // A picture at the top, with no text near it, while the reply below it grows.
+      let hold = open(sections(), 0)
+      scrollTop = topOf(16) + 100
+      hold.scrolled()
+      vi.advanceTimersByTime(200)
+      expect(topOf(16)).toBe(-100)
+      dataset.textSize = '18'
+      stream(40)
+      resized()
+      expect(topOf(16)).toBe(-100)
+      stream(40)
+      resized()
+      expect(topOf(16)).toBe(-100)
+      hold.dispose()
+
+      // A paragraph that itself streams, read at its fortieth line.
+      const long = text('P', 'word '.repeat(400))
+      hold = open([text('H2', 'Title'), long], 20 + 39 * 20 + 4)
+      expect(lineTop(1, 390)).toBe(-4)
+      dataset.textSize = '30'
+      grow(long, 'more '.repeat(40))
+      resized()
+      expect(lineTop(1, 390)).toBe(-8)
+      grow(long, 'more '.repeat(40))
+      dataset.textSize = '15'
+      resized()
+      expect(lineTop(1, 390)).toBe(-4)
+      hold.dispose()
+
+      // Scroll anchoring makes up for a change above, and the size changes right after it.
+      const shrinking: Row = { tag: 'SPAN', text: null, height: 300 }
+      hold = open([shrinking, ...sections()], 0)
+      scrollTop = topOf(17) + 100
+      hold.scrolled()
+      vi.advanceTimersByTime(200)
+      shrinking.height -= 40
+      scrollTop -= 40
+      hold.scrolled()
+      dataset.textSize = '18'
+      resized()
+      expect(topOf(17)).toBe(-100)
+      hold.dispose()
+
+      // A reader at the end stays there.
+      hold = open(sections(), 0, true)
+      expect(toEnd).toBe(0)
+      dataset.textSize = '18'
+      stream(5)
+      resized()
+      expect(toEnd).toBe(1)
+      hold.dispose()
+    })
+
+    it('follows the end again only for the scroll the reader makes there (#9491)', async () => {
+      const rp = await import('@renderer/features/session/reading-position')
+      vi.stubGlobal('HTMLElement', class {})
+      const content = { lastElementChild: null } as unknown as HTMLElement
+      const view = { scrollTop: 0, scrollHeight: 5000, clientHeight: 600 }
+      const at = (scrollTop: number, scrollHeight = 5000): HTMLElement =>
+        Object.assign(view, { scrollTop, scrollHeight }) as unknown as HTMLElement
+      // Left by a small turn of the wheel at 1000 ms, with the end at 4400 still near.
+      const left = (): Parameters<typeof rp.syncViewportScrollFollow>[2] => ({
+        followBottom: false,
+        detached: true,
+        userScrolled: true,
+        returnPending: false,
+        gapOpen: false,
+        readerDownUntil: 0,
+        lastTop: 4400,
+        endTop: 0,
+        endUntil: 0,
+        held: null,
+        behind: false,
+      })
+      let state = left()
+      expect(rp.syncViewportScrollFollow(at(4380), content, state, 1000)).toBe(false)
+      // Scroll anchoring moves it down, and content that shrinks brings the end to it.
+      expect(rp.syncViewportScrollFollow(at(4390), content, state, 1016)).toBe(false)
+      expect(rp.syncViewportScrollFollow(at(4390, 4990), content, state, 1032)).toBe(false)
+      expect(state.followBottom).toBe(false)
+
+      // The reader's own turn down to the end follows again.
+      state.readerDownUntil = 2000 + rp.READER_SCROLL_MS
+      expect(rp.syncViewportScrollFollow(at(4395), content, state, 2010)).toBe(true)
+      expect(state).toMatchObject({ followBottom: true, detached: false, behind: false })
+
+      // So does reaching the end a fast reply has outgrown since, but not one seen long ago.
+      state = { ...left(), readerDownUntil: 3500, lastTop: 4000, endTop: 4400, endUntil: 3100 }
+      expect(rp.syncViewportScrollFollow(at(4400, 5900), content, state, 3016)).toBe(true)
+      expect(state.behind).toBe(true)
+      state = { ...left(), readerDownUntil: 3500, lastTop: 4000, endTop: 4400, endUntil: 3000 }
+      expect(rp.syncViewportScrollFollow(at(4400, 5900), content, state, 3016)).toBe(false)
+
+      // A held scrollbar only notes the end, for when it is let go.
+      state = { ...left(), readerDownUntil: 4500, held: { from: 4000, atEnd: false } }
+      expect(rp.syncViewportScrollFollow(at(4400), content, state, 4000)).toBe(false)
+      expect(state.held?.atEnd).toBe(true)
+      expect(rp.syncViewportScrollFollow(at(3000), content, state, 4200)).toBe(false)
+      expect(state.held?.atEnd).toBe(false)
+    })
+
     it('caps restingAtBottom auto loadOlder and pauses stalled collapsed turns while allowing manual pagination', async () => {
       const rp = await import('@renderer/features/session/reading-position')
       const shortViewport = { scrollTop: 0, clientHeight: 800, scrollHeight: 160 }
@@ -9725,6 +10109,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         permissionCount: 0,
         running: false,
         own: { permissionCount: 0, running: false },
+        latestAt: 0,
       }
       expect(activityMod.classifyActivityNode(archivedNode)).toBeNull()
 
@@ -9741,6 +10126,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         permissionCount: 0,
         running: false,
         own: { permissionCount: 0, running: false },
+        latestAt: 0,
       }
       expect(activityMod.classifyActivityNode(botWorkWaitingNode)).toMatchObject({
         bucket: 'background',
@@ -11645,6 +12031,146 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         expect(mediaCalls).toBe(3)
       } finally {
         unsub()
+        grantsMod.clearMediaGrantCache()
+      }
+    })
+
+    it('checks media again only after a tool that may have written it (#9367)', async () => {
+      const filesMod = await import('./files')
+      const grantsMod = await import('@renderer/features/session/media/grants')
+      const namedMod = await import('@renderer/features/session/media/named')
+      const sessionsMod = await import('./sessions')
+      const threadsMod = await import('./threads')
+
+      const id = 'S-media'
+      const opened: string[] = []
+      const onDisk = new Set<string>()
+      hostMock.mockImplementation(async (method: string, params: { path: string }) => {
+        if (method === 'sessions.open' || method === 'sessions.snapshot') {
+          return {
+            session: { id, projectPath: '/project', status: 'running', title: 'T' },
+            entries: [],
+            seq: 1,
+            older: null,
+            plan: null,
+          }
+        }
+        if (method !== 'media.open') return undefined
+        opened.push(params.path)
+        return onDisk.has(params.path)
+          ? {
+              kind: 'granted',
+              grant: {
+                url: `kettu-media://tok/${params.path}?v=1`,
+                kind: 'image',
+                mimeType: 'image/png',
+                size: 1,
+                version: '1',
+              },
+            }
+          : { kind: 'not_found' }
+      })
+      const takeOpened = async () => {
+        await vi.advanceTimersByTimeAsync(400)
+        return opened.splice(0).sort()
+      }
+
+      const running = { ...makeSummary(id), status: 'running' as const }
+      sessionsMod.useSessionsStore.setState({ byId: { [id]: running } })
+      threadsMod.keepWatched([id])
+      await threadsMod.focusSession(id)
+
+      let seq = 1
+      const send = (...patches: import('@shared/thread').Patch[]) =>
+        threadsMod.receiveBatch({ sessionId: id, seq: ++seq, patches })
+      const say = (markdown: string) =>
+        send({
+          op: 'entry.add',
+          entry: { kind: 'agent', id: `a-${seq}`, markdown, attachments: [], streaming: false },
+        })
+      const run = (toolKind: ToolEntry['toolKind'], title: string, path?: string) => {
+        const toolId = `t-${seq}`
+        send({
+          op: 'entry.add',
+          entry: {
+            kind: 'tool',
+            id: toolId,
+            title,
+            toolKind,
+            status: 'in_progress',
+            content: [],
+            locations: path ? [{ path }] : [],
+            permission: null,
+            permissionResult: null,
+          },
+        })
+        send({ op: 'entry.update', id: toolId, changes: { status: 'completed' } })
+      }
+      const setStatus = (status: 'running' | 'ready') =>
+        send({ op: 'session.update', changes: { status } })
+
+      const shown = new Map<string, string>()
+      const names = ['dark.png', 'light.mp4', 'late.png']
+      const unsubs = names.map((name) =>
+        grantsMod.subscribeMedia('/project', name, id, (result) => shown.set(name, result.kind)),
+      )
+      try {
+        say('See `dark.png`, `light.mp4` and `late.png`')
+        for (const name of names) void grantsMod.openMedia('/project', name, id)
+        expect(await takeOpened()).toEqual([...names].sort())
+
+        // Replies, read-only tools and the end of such a turn ask for nothing.
+        const perRound: number[] = []
+        for (let round = 0; round < 4; round++) {
+          say('Only text')
+          run('read', 'Read notes.md', '/project/notes.md')
+          run('search', 'grep png')
+          run('execute', 'git log --oneline | head -5 2>/dev/null')
+          run('edit', 'Edit main.ts', '/project/main.ts')
+          perRound.push((await takeOpened()).length)
+        }
+        expect(perRound).toEqual([0, 0, 0, 0])
+        setStatus('ready')
+        filesMod.sessionTurnEnded(id, ['/project'], true)
+        expect(await takeOpened()).toEqual([])
+
+        // An edit checks its own file alone.
+        setStatus('running')
+        onDisk.add('dark.png')
+        run('edit', 'Write dark.png', '/project/dark.png')
+        expect(await takeOpened()).toEqual(['dark.png'])
+        expect(shown.get('dark.png')).toBe('granted')
+
+        // Commands that may write anything check what they name, and the rest once, at the end.
+        run('execute', 'python make.py light.mp4')
+        expect(await takeOpened()).toEqual(['light.mp4'])
+        onDisk.add('late.png')
+        for (let i = 0; i < 5; i++) run('execute', 'python make.py')
+        filesMod.filesChanged('/project')
+        expect(await takeOpened()).toEqual([])
+
+        // A reply that names the file again sees it at once, in every block that names it.
+        const again = await grantsMod.openMedia('/project', 'late.png', id)
+        expect(again.kind).toBe('granted')
+        expect(shown.get('late.png')).toBe('granted')
+        expect(await takeOpened()).toEqual(['late.png'])
+
+        setStatus('ready')
+        filesMod.sessionTurnEnded(id, ['/project'], true)
+        expect(await takeOpened()).toEqual(['dark.png', 'light.mp4'])
+        filesMod.sessionTurnEnded(id, ['/project'], true)
+        expect(await takeOpened()).toEqual([])
+
+        // An extension alone names no file.
+        expect(['.png', '.mp4', '.mp3', '/tmp/.png'].map(namedMod.mediaReference)).toEqual([
+          null,
+          null,
+          null,
+          null,
+        ])
+        expect(namedMod.mediaReference('shots/a.png')).toBe('shots/a.png')
+      } finally {
+        for (const unsub of unsubs) unsub()
         grantsMod.clearMediaGrantCache()
       }
     })
@@ -15410,10 +15936,114 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
     it('ignores a queue error that settles after another session is shown', async () => {
       const { reportQueueError } = await import('@renderer/features/session/queue-stack-state')
 
-      const shown = { sessionId: 'b', message: 'error of b' }
-      expect(reportQueueError(shown, 'a', 'late error of a')).toBe(shown)
-      expect(reportQueueError(shown, 'a', null)).toBe(shown)
-      expect(reportQueueError(shown, 'b', null)).toEqual({ sessionId: 'b', message: null })
+      const shown = { sessionId: 'b', shape: '1:q1', message: 'error of b' }
+      expect(reportQueueError(shown, 'a', '1:q1', 'late error of a')).toBe(shown)
+      expect(reportQueueError(shown, 'a', '1:q1', null)).toBe(shown)
+      expect(reportQueueError(shown, 'b', '1:q1', null)).toEqual({
+        sessionId: 'b',
+        shape: '1:q1',
+        message: null,
+      })
+    })
+  })
+
+  describe('queue actions on a message that left the queue (#9314)', () => {
+    const queued = (id: string) => ({
+      id,
+      content: [{ type: 'text' as const, text: `text of ${id}` }],
+      at: 1,
+    })
+    const snapshotWith = (sessionId: string, seq: number, ids: string[]): SessionSnapshot => {
+      const snapshot = makeSnapshot(sessionId, seq)
+      return { ...snapshot, session: { ...snapshot.session, queue: ids.map(queued) } }
+    }
+    const portError = (code: string, data?: unknown) =>
+      Object.assign(new Error('worded by the host'), { code, data })
+
+    /** Opens a session holding `before`; the action then fails and the host's queue is `after`. */
+    async function failing(
+      sessionId: string,
+      error: Error,
+      before: string[],
+      after: string[] | null,
+    ) {
+      const threads = await import('./threads')
+      const { settleQueuedRequest } = await import('@renderer/features/session/queue-request')
+      hostMock.mockImplementation((method: string) =>
+        Promise.resolve(
+          method === 'sessions.open' ? snapshotWith(sessionId, 1, before) : undefined,
+        ),
+      )
+      await threads.focusSession(sessionId)
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'sessions.unqueue') return Promise.reject(error)
+        if (method !== 'sessions.snapshot') return Promise.resolve(undefined)
+        return after === null
+          ? Promise.reject(portError('not_found'))
+          : Promise.resolve(snapshotWith(sessionId, 2, after))
+      })
+      return {
+        settle: () => settleQueuedRequest(sessionId, before[0]!, Promise.reject(error)),
+        replica: () => threads.useThreadsStore.getState().replicas[sessionId],
+        ids: () =>
+          threads.useThreadsStore
+            .getState()
+            .replicas[sessionId]?.state?.session.queue.map((item) => item.id),
+      }
+    }
+
+    it('refreshes the queue without an error when the host says it left', async () => {
+      const gone = portError('not_found', { reason: 'not_queued' })
+      const h = await failing('gone', gone, ['q1', 'q2'], ['q2'])
+      await expect(h.settle()).resolves.toBe(false)
+      expect(h.ids()).toEqual(['q2'])
+
+      // Being sent, it is still listed until the agent takes it.
+      const sending = await failing('sending', gone, ['q1'], ['q1'])
+      await expect(sending.settle()).resolves.toBe(false)
+    })
+
+    it('tells a sent message from other failures on a host that gives no reason', async () => {
+      const bare = portError('not_found')
+      const gone = await failing('old-gone', bare, ['q1', 'q2'], ['q2'])
+      await expect(gone.settle()).resolves.toBe(false)
+
+      const listed = await failing('old-listed', bare, ['q1'], ['q1'])
+      await expect(listed.settle()).rejects.toBe(bare)
+    })
+
+    it('keeps a missing session and other failures as errors', async () => {
+      const bare = portError('not_found')
+      const missing = await failing('missing', bare, ['q1'], null)
+      await expect(missing.settle()).rejects.toBe(bare)
+      expect(missing.replica()?.status).toBe('ready')
+
+      // The host moved the message to the front before it failed: shown over the queue as it is.
+      const failed = portError('agent_error')
+      const moved = await failing('moved', failed, ['q1', 'q2'], ['q2', 'q1'])
+      await expect(moved.settle()).rejects.toBe(failed)
+      expect(moved.ids()).toEqual(['q2', 'q1'])
+    })
+
+    it('leaves the draft alone when the edited message was sent', async () => {
+      const { editQueuedMessage } = await import('@renderer/app/actions')
+      const { readDraft, writeDraft } = await import('@renderer/features/session/composer/drafts')
+      const gone = portError('not_found', { reason: 'not_queued' })
+      await failing('edit-gone', gone, ['q1'], [])
+      writeDraft('edit-gone', 'my draft')
+      await expect(editQueuedMessage('edit-gone', queued('q1'), null)).resolves.toBe(0)
+      expect(readDraft('edit-gone')).toBe('my draft')
+    })
+
+    it('drops an error once the queue or the session changes', async () => {
+      const { currentQueueError, queueShape } =
+        await import('@renderer/features/session/queue-stack-state')
+      const shape = queueShape([queued('q1'), queued('q2')])
+      const shown = { sessionId: 'a', shape, message: 'failed' }
+      expect(currentQueueError(shown, 'a', shape)).toBe(shown)
+      const shapes = [[queued('q2'), queued('q1')], [queued('q1')], []].map(queueShape)
+      for (const next of shapes) expect(currentQueueError(shown, 'a', next).message).toBeNull()
+      expect(currentQueueError(shown, 'b', shape).message).toBeNull()
     })
   })
 
@@ -17638,10 +18268,10 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       })
       worktreeSettings.useWorktreeSettings.setState({ shown: null })
 
-      const saveADeferred = deferred<void>()
-      const saveBDeferred = deferred<void>()
+      const saveADeferred = deferred<ProjectWorktreeSettings>()
+      const saveBDeferred = deferred<ProjectWorktreeSettings>()
       hostMock.mockImplementation((method: string, params?: { path?: string }) => {
-        if (method === 'projects.setWorktreeSettings') {
+        if (method === 'projects.updateWorktreeSettings') {
           if (params?.path === projectA.path) return saveADeferred.promise
           if (params?.path === projectB.path) return saveBDeferred.promise
         }
@@ -17672,7 +18302,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       expect(worktreeSettings.useWorktreeSettings.getState().shown).toEqual(dialogB)
 
       // 3. Project A's slow save succeeds: A's caches update, but Project B's dialog stays open.
-      saveADeferred.resolve(undefined)
+      saveADeferred.resolve(settingsA)
       await expect(saveAPromise).resolves.toEqual({ closed: false })
 
       expect(worktreeSettings.useWorktreeSettings.getState().shown).toEqual(dialogB)
@@ -17698,7 +18328,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         projectB.path,
         settingsB,
       )
-      saveBDeferred.resolve(undefined)
+      saveBDeferred.resolve(settingsB)
       await expect(saveBPromise).resolves.toEqual({ closed: true })
       expect(worktreeSettings.useWorktreeSettings.getState().shown).toBeNull()
       expect(worktreeChoice.useWorktreeChoice.getState().settings[projectB.path]).toEqual(settingsB)
@@ -17729,11 +18359,11 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       })
       worktreeSettings.useWorktreeSettings.setState({ shown: null })
 
-      const firstSave = deferred<void>()
-      const failingSave = deferred<void>()
+      const firstSave = deferred<ProjectWorktreeSettings>()
+      const failingSave = deferred<ProjectWorktreeSettings>()
       let calls = 0
       hostMock.mockImplementation((method: string) => {
-        if (method === 'projects.setWorktreeSettings') {
+        if (method === 'projects.updateWorktreeSettings') {
           calls += 1
           return calls === 1 ? firstSave.promise : failingSave.promise
         }
@@ -17757,7 +18387,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const reopened = worktreeSettings.openWorktreeSettings(projectA)
       expect(reopened.id).not.toBe(firstOpen.id)
 
-      firstSave.resolve(undefined)
+      firstSave.resolve(firstSettings)
       await expect(firstPromise).resolves.toEqual({ closed: false })
       expect(worktreeSettings.useWorktreeSettings.getState().shown).toEqual(reopened)
       expect(worktreeChoice.useWorktreeChoice.getState().settings[projectA.path]).toEqual(
@@ -17778,6 +18408,208 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       expect(worktreeChoice.useWorktreeChoice.getState().settings[projectA.path]).toEqual(
         firstSettings,
       )
+    })
+  })
+
+  describe('branch prefix saves (#9377, #9378, #9379)', () => {
+    const projectPath = '/repo/prefix'
+    const stored: ProjectWorktreeSettings = {
+      branchTemplate: 'kettu/{slug}',
+      copy: ['.env'],
+      setup: null,
+      waitForSetup: false,
+      defaultWorkspace: 'worktree',
+      botsOnCurrentBranch: true,
+    }
+
+    /** A host whose saves the test answers one by one, and the name page's editor over it. */
+    async function openNamePage() {
+      const [choice, settings, { createPrefixEditor }] = await Promise.all([
+        import('./worktree-choice'),
+        import('./worktree-settings'),
+        import('@renderer/features/session/new-session/prefix-editor'),
+      ])
+      let onHost = { ...stored }
+      const sent: string[] = []
+      const answers: ((ok: boolean) => void)[] = []
+      hostMock.mockImplementation((method: string, params?: unknown) => {
+        if (method === 'projects.worktreeSettings') return Promise.resolve({ ...onHost })
+        if (method !== 'projects.updateWorktreeSettings') return Promise.resolve(undefined)
+        const { changes } = params as HostParams<'projects.updateWorktreeSettings'>
+        expect(Object.keys(changes)).toEqual(['branchTemplate'])
+        sent.push(changes.branchTemplate!)
+        return new Promise((resolve, reject) => {
+          answers.push((ok) => {
+            if (!ok) return reject(new Error('save failed'))
+            onHost = { ...onHost, ...changes }
+            resolve({ ...onHost })
+          })
+        })
+      })
+      choice.useWorktreeChoice.setState({
+        slug: 'demo',
+        base: {},
+        template: { [projectPath]: 'kettu/{slug}' },
+        templateEdit: {},
+        templateError: {},
+        settings: {},
+      })
+
+      let draft: string | null = null
+      const editor = createPrefixEditor((next) => {
+        draft = next
+      })
+      editor.open()
+      const results: string[] = []
+      const target = () => ({
+        template: choice.shownTemplate(choice.useWorktreeChoice.getState(), projectPath),
+        save: async (template: string) => {
+          const { kind } = await settings.saveBranchTemplate({
+            settingsPath: projectPath,
+            projectPath,
+            template,
+            isEditing: editor.isEditing,
+          })
+          results.push(kind)
+          return kind
+        },
+      })
+      const answer = async (ok: boolean) => {
+        await vi.waitFor(() => expect(answers.length).toBeGreaterThan(0))
+        answers.shift()!(ok)
+        await flushMicrotasks()
+      }
+      return {
+        editor,
+        target,
+        sent,
+        results,
+        answer,
+        settled: () => settings.worktreeSettingsSettled(projectPath),
+        draft: () => draft,
+        shown: () => choice.namedBranch(choice.useWorktreeChoice.getState(), projectPath),
+        requested: () => choice.worktreeRequest(projectPath, 'worktree', 'main')?.branch,
+        submit: (prefix: string) => {
+          editor.write(prefix)
+          editor.commit(target())
+        },
+      }
+    }
+
+    it('ignores a stale failure and saves nothing more on close', async () => {
+      const page = await openNamePage()
+      page.submit('alpha')
+      page.submit('beta')
+      await page.answer(false)
+      expect(page.draft()).toBeNull()
+      await page.answer(true)
+      expect(page.results).toEqual(['stale', 'saved'])
+      expect(page.shown()).toBe('beta/demo')
+      page.editor.close(page.target())
+      await page.settled()
+      expect(page.sent).toEqual(['alpha/{slug}', 'beta/{slug}'])
+      expect(page.requested()).toBe('beta/demo')
+    })
+
+    it('keeps what is being typed when an earlier save fails, and submits it on close', async () => {
+      const page = await openNamePage()
+      page.submit('alpha')
+      page.editor.write('beta')
+      await page.answer(false)
+      expect(page.results).toEqual(['stale'])
+      expect(page.draft()).toBe('beta')
+      page.editor.close(page.target())
+      await page.answer(true)
+      expect(page.sent).toEqual(['alpha/{slug}', 'beta/{slug}'])
+      expect(page.requested()).toBe('beta/demo')
+    })
+
+    it('goes back to the confirmed prefix when every save fails, then retries', async () => {
+      const page = await openNamePage()
+      page.submit('alpha')
+      page.submit('beta')
+      expect(page.shown()).toBe('beta/demo')
+      // A session started now never takes a prefix the host has not confirmed.
+      expect(page.requested()).toBe('kettu/demo')
+      await page.answer(false)
+      expect(page.requested()).toBe('kettu/demo')
+      await page.answer(false)
+      expect(page.results).toEqual(['stale', 'failed'])
+      await vi.waitFor(() => expect(page.draft()).toBe('beta'))
+      expect(page.shown()).toBe('kettu/demo')
+      expect(page.requested()).toBe('kettu/demo')
+
+      page.editor.commit(page.target())
+      await page.settled()
+      expect(page.sent).toHaveLength(2)
+      page.editor.commit(page.target(), { retry: true })
+      await page.answer(true)
+      expect(page.draft()).toBeNull()
+      expect(page.requested()).toBe('beta/demo')
+    })
+
+    it('waits for the save under way before a session starts', async () => {
+      const page = await openNamePage()
+      page.submit('alpha')
+      let settled = false
+      const waiting = page.settled().then(() => {
+        settled = true
+      })
+      await flushMicrotasks()
+      expect(settled).toBe(false)
+      await page.answer(true)
+      await waiting
+      expect(page.requested()).toBe('alpha/demo')
+    })
+
+    it('saves nothing when closed untouched or after a failed save', async () => {
+      const page = await openNamePage()
+      page.editor.close(page.target())
+      await page.settled()
+      expect(page.sent).toEqual([])
+      page.editor.open()
+      page.submit('alpha')
+      await page.answer(false)
+      await vi.waitFor(() => expect(page.draft()).toBe('alpha'))
+      page.editor.close(page.target())
+      await page.settled()
+      expect(page.sent).toEqual(['alpha/{slug}'])
+    })
+
+    it("merges into an older host's latest settings, leaving its Bots answer alone", async () => {
+      const settings = await import('./worktree-settings')
+      const saved: unknown[] = []
+      hostMock.mockImplementation((method: string, params?: unknown) => {
+        if (method === 'projects.updateWorktreeSettings') {
+          return Promise.reject(Object.assign(new Error('Unknown'), { code: 'unknown_method' }))
+        }
+        if (method === 'projects.worktreeSettings') return Promise.resolve({ ...stored })
+        if (method === 'projects.setWorktreeSettings') saved.push(params)
+        return Promise.resolve(undefined)
+      })
+      await settings.changeWorktreeSettings(projectPath, { branchTemplate: 'alpha/{slug}' })
+      const expected: Partial<ProjectWorktreeSettings> = {
+        ...stored,
+        branchTemplate: 'alpha/{slug}',
+      }
+      delete expected.botsOnCurrentBranch
+      expect(saved).toEqual([{ path: projectPath, settings: expected }])
+    })
+
+    it('sends only the settings and project fields that were changed in their dialogs', async () => {
+      const [{ changedWorktreeSettings }, { buildProjectUpdatePatch }] = await Promise.all([
+        import('@renderer/features/worktrees/worktree-settings-model'),
+        import('@renderer/features/sidebar/edit-project-model'),
+      ])
+      expect(changedWorktreeSettings(stored, { ...stored, copy: [], setup: 'make' })).toEqual({
+        copy: [],
+        setup: 'make',
+      })
+      expect(changedWorktreeSettings(stored, { ...stored })).toEqual({})
+      const opened = { path: projectPath, name: 'Prefix' } as Project
+      const draft = { name: 'Prefix', folders: [projectPath], icon: null, ignoreRepositories: [] }
+      expect(buildProjectUpdatePatch(opened, draft)).toEqual({})
+      expect(buildProjectUpdatePatch(opened, { ...draft, name: ' New ' })).toEqual({ name: 'New' })
     })
   })
 
@@ -17845,6 +18677,85 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         if (predicate()) return
       }
     }
+
+    it('starts New session with the agent last used on its own computer (#8054, #6874)', async () => {
+      const { resolveHostDefaultAgent } =
+        await import('@renderer/features/session/new-session/default-agent')
+      const { startingAgent } = await import('@shared/agent-availability')
+      const { newSession } = await import('@renderer/app/actions')
+      const { useAgentsStore } = await import('./agents')
+      const { useSettingsStore } = await import('./settings')
+      const { useViewStore, resetLayout } = await import('./view')
+      const { focusedPane } = await import('@renderer/features/split/layout')
+
+      const status = (id: string, changes: object = {}) =>
+        ({
+          id,
+          harnessId: id.split('~')[0],
+          name: id,
+          isDefault: !id.includes('~'),
+          registered: true,
+          disabled: false,
+          hidden: false,
+          state: 'ready',
+          version: '1.0.0',
+          package: null,
+          release: null,
+          cli: null,
+          ...changes,
+        }) as unknown as AgentStatus
+      const agents = (...list: AgentStatus[]) => ({
+        order: list.map((item) => item.id),
+        byId: Object.fromEntries(list.map((item) => [item.id, item])),
+      })
+      const before = { agents: useAgentsStore.getState(), settings: useSettingsStore.getState() }
+      const general = (changes: object) =>
+        useSettingsStore.setState((s) => ({
+          loaded: true,
+          settings: { ...s.settings, general: { ...s.settings.general, ...changes } },
+        }))
+      const opened = (): AgentId | null => {
+        newSession('/repo/last-used')
+        const { view } = focusedPane(useViewStore.getState().layout)
+        return view.kind === 'new' ? view.agentId : null
+      }
+      try {
+        const work = status('codex~work')
+        useAgentsStore.setState({ loaded: true, ...agents(status('claude-code'), work) })
+        general({ defaultAgent: null, defaultAgentUnset: 'last', lastUsedAgent: null })
+        resetLayout('/repo/last-used', null)
+        expect(opened()).toBeNull()
+        general({ lastUsedAgent: 'codex~work' })
+        expect(opened()).toBe('codex~work')
+        general({ defaultAgent: 'claude-code' })
+        expect(opened()).toBe('claude-code')
+        general({ defaultAgent: null, defaultAgentUnset: 'ask' })
+        expect(opened()).toBeNull()
+
+        // Removed or turned off: the first agent that can start, as for a default agent that is.
+        general({ defaultAgentUnset: 'last' })
+        useAgentsStore.setState(agents(status('claude-code'), status('pi')))
+        expect(opened()).toBe('claude-code')
+        useAgentsStore.setState(
+          agents(status('claude-code'), status('codex~work', { disabled: true })),
+        )
+        expect(opened()).toBe('claude-code')
+
+        // Another computer goes by its own record.
+        const state = { ...useAgentsStore.getState(), hosts: { h1: agents(status('pi'), work) } }
+        const there = { defaultAgent: null, defaultAgentUnset: 'last' as const }
+        expect(
+          resolveHostDefaultAgent('h1', state as never, {
+            defaultAgent: startingAgent({ ...there, lastUsedAgent: 'pi' }),
+            loaded: true,
+            disabled: false,
+          }),
+        ).toBe('pi')
+      } finally {
+        useAgentsStore.setState(before.agents, true)
+        useSettingsStore.setState(before.settings, true)
+      }
+    })
 
     it('preserves full worktree (base, branch, repositories) and createSession options across retry, isolated from caller mutation', async () => {
       const actionsMod = await import('@renderer/app/actions')
@@ -18209,6 +19120,349 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       retryDone.resolve(makeCreatedSummary('sess-base-only', projectPath))
       await settlePendingRetry(() => !pendingMod.hasPendingSessions())
       expect(pendingMod.hasPendingSessions()).toBe(false)
+    })
+
+    describe('first messages that failed to start leave the draft once sent (#9517)', () => {
+      const PROJECT = '/repo/failed-first'
+      const wide = { width: 1600, height: 900 }
+
+      const image = (id: string): Attachment => ({
+        id,
+        type: 'image',
+        name: `${id}.png`,
+        uri: null,
+        mimeType: 'image/png',
+        size: 256,
+        sent: null,
+        thumb: null,
+        blob: null,
+      })
+
+      /** Two New session panes of one project, and the creates the host was asked for, unanswered. */
+      const setup = async () => {
+        const actions = await import('@renderer/app/actions')
+        const pending = await import('./pending-sessions')
+        const view = await import('./view')
+        const layout = await import('@renderer/features/split/layout')
+        const drafts = await import('@renderer/features/session/composer/drafts')
+        const quotes = await import('@renderer/features/session/composer/draft-quotes')
+        const attachments = await import('./attachments')
+        const { NO_SURFACES } = await import('@renderer/features/session/composer/chips')
+        const { buildNewSessionFirstPrompt } =
+          await import('@renderer/features/session/new-session/first-prompt')
+
+        const creates: Array<{
+          params: HostParams<'sessions.create'>
+          answer: ReturnType<typeof deferred<SessionSummary>>
+        }> = []
+        hostMock.mockImplementation((method: string, params?: unknown) => {
+          if (method === 'sessions.create') {
+            const answer = deferred<SessionSummary>()
+            creates.push({ params: params as HostParams<'sessions.create'>, answer })
+            return answer.promise
+          }
+          if (method === 'sessions.snapshot') {
+            const { sessionId } = params as { sessionId: string }
+            return Promise.resolve(makeCreatedSnapshot(sessionId, PROJECT))
+          }
+          return Promise.resolve(undefined)
+        })
+
+        const pane = {
+          kind: 'new' as const,
+          projectPath: PROJECT,
+          agentId: 'claude-code' as AgentId,
+          noProject: false,
+          hostId: null,
+        }
+        const split = layout.openBeside(layout.createLayout(pane), pane, 'right', wide)!
+        view.restoreLayout(split)
+        view.useViewStore.setState({ projectPath: PROJECT })
+        const panes = layout.allPanes(split).map((item) => item.id)
+        const draft = drafts.newSessionDraftId({ projectPath: PROJECT })
+
+        /** Sends what the composer of pane `at` holds, after `text` and `ids` are put in it. */
+        const send = (at: number, text: string, ids: readonly string[] = []) => {
+          drafts.writeDraft(draft, text)
+          attachments.setDraftAttachments(
+            draft,
+            ids.map((id) => ({
+              key: `tile-${id}`,
+              name: `${id}.png`,
+              kind: 'image' as const,
+              status: 'ready' as const,
+              attachment: image(id),
+              thumb: null,
+              size: 256,
+              pixels: null,
+              scaled: null,
+              error: null,
+            })),
+          )
+          const { baseText, content } = buildNewSessionFirstPrompt({
+            rawText: text,
+            quotes: quotes.draftQuotes(draft),
+            modelMentions: [],
+            browserAnnotations: [],
+            artifacts: [],
+            attachments: attachments.draftAttachments(draft),
+            surfaces: NO_SURFACES,
+            pluginMentions: [],
+          })
+          void actions.startNewSession(
+            'claude-code',
+            PROJECT,
+            content,
+            null,
+            null,
+            null,
+            null,
+            null,
+            panes[at],
+            { draft, text: baseText },
+          )
+          expect(drafts.readDraft(draft)).toBe('')
+        }
+        const shown = (at: number) =>
+          pending.pendingForPane(pending.usePendingSession.getState(), panes[at]!)
+        const fail = async (index: number, message = 'could not start') => {
+          creates[index]!.answer.reject(new Error(message))
+          await flushMicrotasks()
+        }
+        const start = async (index: number) => {
+          creates[index]!.answer.resolve(makeCreatedSummary(`sess-${index}`, PROJECT))
+          const before = Object.keys(pending.usePendingSession.getState().byId).length
+          await settlePendingRetry(
+            () => Object.keys(pending.usePendingSession.getState().byId).length < before,
+          )
+        }
+        const retry = (at: number) => actions.retryPendingSession(shown(at)!.id)
+        const text = () => drafts.readDraft(draft)
+        const files = () => attachments.draftAttachments(draft).map((item) => item.attachment?.id)
+        const type = (next: string) => drafts.writeDraft(draft, next)
+        return {
+          actions,
+          attachments,
+          creates,
+          draft,
+          drafts,
+          fail,
+          files,
+          panes,
+          quotes,
+          retry,
+          send,
+          shown,
+          start,
+          text,
+          type,
+        }
+      }
+
+      it.each(['desktop', 'web'] as const)(
+        'takes out each of two failed messages as its own retry goes (%s)',
+        async (client) => {
+          kettuClient = client
+          const s = await setup()
+          s.send(0, 'First')
+          s.send(1, 'Second')
+          await s.fail(0)
+          await s.fail(1)
+          expect(s.text()).toBe('Second\n\nFirst')
+
+          s.retry(0)
+          await s.start(2)
+          expect(s.creates[2]!.params.prompt).toEqual([{ type: 'text', text: 'First' }])
+          expect(s.text()).toBe('Second')
+
+          s.retry(1)
+          await s.start(3)
+          expect(s.text()).toBe('')
+          expect(localStorage.getItem(`draft:${s.draft}`)).toBeNull()
+        },
+      )
+
+      it('keeps the message that is not retried, and the model picked since', async () => {
+        const s = await setup()
+        const pending = await import('./pending-sessions')
+        const { pickOption, picksOf, useAgentOptionsStore } = await import('./agent-options')
+        s.send(0, 'First')
+        s.send(1, 'Second')
+        // The first goes on in the background, where its failure leaves nothing to press Retry on.
+        pending.detachPendingPane(s.panes[0])
+        await s.fail(0)
+        await s.fail(1)
+        expect(s.shown(0)).toBeNull()
+        pickOption(null, 'claude-code', 'model', 'opus')
+        s.retry(1)
+        await s.start(2)
+        expect(s.text()).toBe('First')
+        expect(picksOf(useAgentOptionsStore.getState(), null, 'claude-code')).toEqual({
+          model: 'opus',
+        })
+      })
+
+      it('takes a message out after its retries failed more than once', async () => {
+        const s = await setup()
+        s.send(0, 'First')
+        s.send(1, 'Second')
+        await s.fail(0)
+        await s.fail(1)
+        s.retry(0)
+        expect(s.text()).toBe('Second')
+        await s.fail(2)
+        expect(s.text()).toBe('First\n\nSecond')
+        s.retry(1)
+        await s.fail(3)
+        s.retry(0)
+        await s.fail(4)
+        expect(s.text()).toBe('First\n\nSecond')
+        s.retry(0)
+        await s.start(5)
+        expect(s.text()).toBe('Second')
+        s.retry(1)
+        await s.start(6)
+        expect(s.text()).toBe('')
+      })
+
+      it('tells two messages with the same text apart', async () => {
+        const s = await setup()
+        s.send(0, 'Same', ['one'])
+        s.send(1, 'Same', ['two'])
+        await s.fail(0)
+        await s.fail(1)
+        expect(s.text()).toBe('Same\n\nSame')
+        expect(s.files()).toEqual(['two', 'one'])
+
+        s.retry(0)
+        await s.start(2)
+        expect(s.text()).toBe('Same')
+        expect(s.files()).toEqual(['two'])
+
+        // The user writes the same words once more: those are not the message's.
+        s.type('Same\n\nSame')
+        s.retry(1)
+        await s.start(3)
+        expect(s.text()).toBe('Same')
+        expect(s.files()).toEqual([])
+      })
+
+      it('keeps what the user writes around and into the messages, before and during a retry', async () => {
+        const s = await setup()
+        s.send(0, 'First')
+        s.send(1, 'Fix it')
+        await s.fail(0)
+        await s.fail(1)
+        // Shares its first letter with the message under it, so where it went in is ambiguous.
+        s.type('For later\n\nFix it\n\nFirst')
+        s.type('For later\n\nFix it\n\nFirst\n\nAnd more')
+        s.retry(1)
+        expect(s.text()).toBe('For later\n\nFirst\n\nAnd more')
+        s.type('For later!\n\nFirst\n\nAnd more')
+        await s.start(2)
+        expect(s.text()).toBe('For later!\n\nFirst\n\nAnd more')
+        s.type('For later!\n\nFi(note)rst\n\nAnd more')
+        s.retry(0)
+        await s.start(3)
+        expect(s.text()).toBe('For later!\n\n(note)\n\nAnd more')
+      })
+
+      it('leaves a message the user rewrote, which is theirs now', async () => {
+        const s = await setup()
+        s.send(0, 'First')
+        s.send(1, 'Second')
+        await s.fail(0)
+        await s.fail(1)
+        s.type('Second\n\nFire them all')
+        s.retry(0)
+        await s.start(2)
+        expect(s.text()).toBe('Second\n\nFire them all')
+        s.retry(1)
+        await s.start(3)
+        expect(s.text()).toBe('Fire them all')
+      })
+
+      it('keeps the attachments and quotes of the other message', async () => {
+        const s = await setup()
+        s.send(0, 'First', ['one'])
+        const quote = s.quotes.addDraftQuote(s.draft, '', { text: 'Quoted' })!
+        const quoted = `See ${s.quotes.quoteToken(quote.id)}`
+        s.send(1, quoted, ['two'])
+        await s.fail(0)
+        await s.fail(1)
+        const added = { ...s.attachments.draftAttachments(s.draft)[0]!, key: 'tile-own' }
+        s.attachments.setDraftAttachments(s.draft, [
+          ...s.attachments.draftAttachments(s.draft),
+          { ...added, attachment: image('own') },
+        ])
+        s.retry(0)
+        await s.start(2)
+        expect(s.text()).toBe(quoted)
+        expect(s.files()).toEqual(['two', 'own'])
+        expect(s.quotes.draftQuotes(s.draft)).toEqual([quote])
+        s.retry(1)
+        await s.start(3)
+        expect(s.text()).toBe('')
+        expect(s.files()).toEqual(['own'])
+        expect(s.quotes.draftQuotes(s.draft)).toEqual([])
+      })
+
+      it('sends once for a second press, and names one request over every retry', async () => {
+        const s = await setup()
+        s.send(0, 'First')
+        s.send(1, 'First')
+        await s.fail(0)
+        await s.fail(1)
+        const failed = s.shown(0)!.id
+        s.actions.retryPendingSession(failed)
+        s.actions.retryPendingSession(failed)
+        s.actions.retryPendingSession(s.shown(0)!.id)
+        expect(s.creates).toHaveLength(3)
+        const ids = s.creates.map(({ params }) => params.requestId)
+        expect(ids[0]).toBeTruthy()
+        expect(ids[2]).toBe(ids[0])
+        expect(ids[1]).not.toBe(ids[0])
+      })
+
+      it('takes the message out of the project its draft was moved to', async () => {
+        const s = await setup()
+        const { transferNewSessionDraft } =
+          await import('@renderer/features/session/new-session/draft-transfer')
+        s.send(0, 'First')
+        s.send(1, 'Second')
+        await s.fail(0)
+        await s.fail(1)
+        const toDraftKey = s.drafts.newSessionDraftId({ projectPath: '/repo/other' })
+        transferNewSessionDraft({
+          fromDraftKey: s.draft,
+          fromHostId: null,
+          toDraftKey,
+          toHostId: null,
+        })
+        s.retry(0)
+        await s.start(2)
+        expect(s.drafts.readDraft(toDraftKey)).toBe('Second')
+        expect(s.text()).toBe('')
+      })
+
+      it('offers after a reload only what was not on its way', async () => {
+        const s = await setup()
+        const { restoreDraftAttachments } =
+          await import('@renderer/features/session/composer/attachments')
+        await restoreDraftAttachments()
+        s.send(0, 'First', ['one'])
+        s.send(1, 'Second', ['two'])
+        await s.fail(0)
+        await s.fail(1)
+        s.retry(0)
+
+        vi.resetModules()
+        const drafts = await import('@renderer/features/session/composer/drafts')
+        expect(drafts.readDraft(s.draft)).toBe('Second')
+        expect(drafts.readDraftAttachments(s.draft).map((item) => item.attachment.id)).toEqual([
+          'two',
+        ])
+      })
     })
   })
 
@@ -19160,6 +20414,39 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       expect(toastMock).toHaveBeenCalledTimes(1)
     })
 
+    it('checks a stable remote host by itself once a day, and again only when this computer is ahead', async () => {
+      const NEVER_CHECKED = { kind: 'idle' as const, checkedAt: null }
+      let version = '0.1.85'
+      const requestMock = vi.fn(async (_hostId: string, method: string) => {
+        if (method === 'host.info') return makeHostInfo('Ubuntu Stable', version, true)
+        if (method === 'updates.status') {
+          return makeUpdateStatus({ current: version, state: NEVER_CHECKED })
+        }
+        if (method === 'updates.check') return makeUpdateStatus({ current: version })
+        throw new Error(`unexpected RPC ${method}`)
+      })
+      installKettuBridge(requestMock)
+      const checks = (): number =>
+        requestMock.mock.calls.filter(([, method]) => method === 'updates.check').length
+
+      const { useUpdatesStore } = await import('./updates')
+      const { resetSshAutoUpdateState, syncRemoteHostUpdates } = await import('./fleet-updates')
+      useUpdatesStore.setState({ status: makeUpdateStatus({ current: '0.1.86' }) })
+
+      await syncRemoteHostUpdates('remote-stable')
+      expect(checks()).toBe(1)
+
+      // It restarted into the version of this computer: anything newer waits for tomorrow.
+      version = '0.1.86'
+      resetSshAutoUpdateState()
+      await syncRemoteHostUpdates('remote-stable')
+      expect(checks()).toBe(1)
+
+      useUpdatesStore.setState({ status: makeUpdateStatus({ current: '0.1.87' }) })
+      await syncRemoteHostUpdates('remote-stable')
+      expect(checks()).toBe(2)
+    })
+
     it('opens the restart dialog when Retry follows a failed install of a ready update (#8491)', async () => {
       installKettuBridge(vi.fn())
       const { useHostsStore } = await import('./hosts')
@@ -19606,6 +20893,96 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         expect(updateWsl).toHaveBeenCalledExactlyOnceWith(WSL_ID)
       })
 
+      it('follows the strategy of a batch and ignores it for one host (#9100)', async () => {
+        const busyWork = { sessions: [{}], terminals: [] }
+        const { node, updateFleetNode, updateWsl, useFleetUpdatesStore } = await setupWsl(
+          '0.1.90',
+          unreachable,
+          busyWork,
+        )
+        useFleetUpdatesStore.setState({ strategy: 'downloadOnly' })
+        await updateFleetNode(WSL_ID, { joinBatch: true })
+        expect(updateWsl).not.toHaveBeenCalled()
+        expect(node()?.phase).toBe('available')
+
+        useFleetUpdatesStore.setState({ strategy: 'now' })
+        await updateFleetNode(WSL_ID)
+        expect(updateWsl).not.toHaveBeenCalled()
+        expect(node()?.phase).toBe('waiting_idle')
+        await updateFleetNode(WSL_ID, { joinBatch: true })
+        expect(updateWsl).toHaveBeenCalledExactlyOnceWith(WSL_ID)
+      })
+
+      it('says when another change already runs on the host (#9100)', async () => {
+        const { node, updateFleetNode, updateWsl } = await setupWsl('0.1.90', unreachable)
+        updateWsl.mockResolvedValue({ ok: false, reason: 'busy' } as never)
+        await updateFleetNode(WSL_ID)
+        expect(node()).toMatchObject({ phase: 'failed', error: 'busy', canTrigger: true })
+      })
+
+      it('counts background terminals in what it waits for (#9111)', async () => {
+        const { node, updateFleetNode, updateWsl } = await setupWsl('0.1.90', unreachable, {
+          sessions: [],
+          terminals: [{ background: true }, { background: false }],
+        })
+        await updateFleetNode(WSL_ID)
+        expect(updateWsl).not.toHaveBeenCalled()
+        expect(node()).toMatchObject({
+          phase: 'waiting_idle',
+          progress: null,
+          busyTerminals: 2,
+          backgroundTerminals: 1,
+        })
+      })
+
+      it('fails with a retry when it cannot check what runs there (#9111)', async () => {
+        const { configureSshAutoUpdateForTesting, node, updateFleetNode, updateWsl } =
+          await setupWsl('0.1.90', unreachable)
+        configureSshAutoUpdateForTesting({ busyProbe: async () => ({ ok: false }) })
+        const update = updateFleetNode(WSL_ID)
+        await vi.advanceTimersByTimeAsync(2_000)
+        await update
+        expect(node()).toMatchObject({
+          phase: 'failed',
+          error: 'work_check_failed',
+          canTrigger: true,
+        })
+        configureSshAutoUpdateForTesting({ busyProbe: null })
+        await updateFleetNode(WSL_ID)
+        expect(updateWsl).toHaveBeenCalledExactlyOnceWith(WSL_ID)
+      })
+
+      it('stops waiting when the check keeps failing or an update has started', async () => {
+        const { configureSshAutoUpdateForTesting, node, updateFleetNode, updateWsl } =
+          await setupWsl('0.1.90', unreachable)
+        const { useHostsStore } = await import('./hosts')
+        let ok = true
+        const busyProbe = vi.fn(async () =>
+          ok ? { ok: true as const, sessions: 1, terminals: 0 } : { ok: false as const },
+        )
+        configureSshAutoUpdateForTesting({ busyProbe })
+        await updateFleetNode(WSL_ID)
+        expect(node()?.phase).toBe('waiting_idle')
+        ok = false
+        await vi.advanceTimersByTimeAsync(3_000)
+        expect(node()?.phase).toBe('waiting_idle')
+        await vi.advanceTimersByTimeAsync(6_000)
+        expect(node()).toMatchObject({ phase: 'failed', error: 'work_check_failed' })
+
+        ok = true
+        await updateFleetNode(WSL_ID)
+        expect(node()?.phase).toBe('waiting_idle')
+        useHostsStore.setState({
+          wslUpdates: { [WSL_ID]: { state: 'updating', version: '0.1.91' } },
+        })
+        busyProbe.mockClear()
+        await vi.advanceTimersByTimeAsync(9_000)
+        expect(busyProbe).not.toHaveBeenCalled()
+        useHostsStore.setState({ wslUpdates: {} })
+        expect(node()?.phase).not.toBe('waiting_idle')
+        expect(updateWsl).not.toHaveBeenCalled()
+      })
+
       it('retries through this computer after its own download failed', async () => {
         const { node, updateFleetNode, updateWsl } = await setupWsl('0.1.90', {
           ...unreachable,
@@ -19625,6 +21002,277 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         await updateFleetNode(WSL_ID)
         expect(requestMock).toHaveBeenCalledWith(WSL_ID, 'updates.download', undefined)
         expect(updateWsl).not.toHaveBeenCalled()
+      })
+    })
+
+    describe('a failed check of running work before a restart (#9257)', () => {
+      const HOST_ID = 'box'
+      const idle = { sessions: [], terminals: [] }
+      const background = { sessions: [], terminals: [{ background: true }] }
+      const coded = (code: string) => Object.assign(new Error(code), { code })
+
+      /** An SSH host updated with nobody watching, or a WSL host the user updates. */
+      async function setupHost(kind: 'ssh' | 'wsl', readWork: () => unknown) {
+        const unreachable = makeUpdateStatus({
+          current: '0.1.90',
+          phase: 'failed',
+          state: { kind: 'error', message: 'fetch failed', manual: true },
+          outcome: { kind: 'failed', code: 'check_failed', message: 'fetch failed', at: NOW },
+        })
+        const read = vi.fn(readWork)
+        installKettuBridge(
+          vi.fn(async (_hostId: string, method: string) => {
+            if (method === 'updates.runningWork') return read()
+            if (method === 'updates.check') return unreachable
+            throw new Error(`unexpected RPC ${method}`)
+          }),
+        )
+        const restart = vi.fn(async () => ({ ok: true }))
+        Object.assign((window as unknown as { kettu: { hosts: object } }).kettu.hosts, {
+          updateSsh: restart,
+          updateWsl: restart,
+        })
+        // What a host too old to know background terminals lists: nothing busy.
+        hostAtMock.mockResolvedValue([])
+        terminalsAtMock.mockResolvedValue([])
+
+        const { DEFAULT_SETTINGS } = await import('@shared/settings')
+        const { useSettingsStore } = await import('./settings')
+        const { useHostsStore } = await import('./hosts')
+        const { useUpdatesStore } = await import('./updates')
+        const fleet = await import('./fleet-updates')
+        const settings = structuredClone(DEFAULT_SETTINGS)
+        settings.remote.autoUpdateSshDaemons = true
+        useSettingsStore.setState({ settings, loaded: true })
+        useHostsStore.setState({
+          status: {
+            self: { deviceId: 'local', name: 'PC', platform: 'win32', version: '0.1.91' },
+            hosts: [
+              {
+                ...makeRemoteHost(HOST_ID, 'Box', '0.1.90'),
+                connection: { state: 'online', relay: 'self', terminal: true },
+                ...(kind === 'ssh'
+                  ? { ssh: { target: 'dev@box' } }
+                  : { wsl: { distro: 'Ubuntu', port: 4500, startup: 'on_launch' } }),
+              },
+            ],
+          } as never,
+          sshUpdates: {},
+          wslUpdates: {},
+        })
+        useUpdatesStore.setState({ status: makeUpdateStatus({ current: '0.1.91' }) })
+        fleet.useFleetUpdatesStore.setState({
+          hostInfos: { [HOST_ID]: makeHostInfo('Box', '0.1.90', kind === 'wsl') },
+          remoteStatuses: kind === 'wsl' ? { [HOST_ID]: unreachable } : {},
+        })
+        const settle = async (update: Promise<void>) => {
+          await vi.advanceTimersByTimeAsync(2_500)
+          await update
+        }
+        return {
+          ...fleet,
+          node: () => fleet.computeFleetSummary(NOW).nodes.find((n) => n.id === HOST_ID),
+          read,
+          restart,
+          settle,
+          start: () =>
+            settle(
+              kind === 'ssh'
+                ? fleet.evaluateAutoUpdateSshHosts(HOST_ID)
+                : fleet.updateFleetNode(HOST_ID),
+            ),
+        }
+      }
+
+      describe.each(['ssh', 'wsl'] as const)('on a computer reached over %s', (kind) => {
+        it('asks an older version, which does not know the request, for its lists', async () => {
+          const { read, restart, start } = await setupHost(kind, () => {
+            throw coded('unknown_method')
+          })
+          await start()
+          expect(read).toHaveBeenCalledOnce()
+          expect(hostAtMock).toHaveBeenCalledWith(HOST_ID, 'sessions.list', {})
+          expect(terminalsAtMock).toHaveBeenCalledWith(HOST_ID, 'terminals.list', {})
+          expect(restart).toHaveBeenCalledOnce()
+        })
+
+        it.each([
+          ['a timeout', () => Promise.reject(coded('timeout'))],
+          ['a dropped connection', () => Promise.reject(coded('host_offline'))],
+          ['an answer it cannot read', () => ({ sessions: 'none' })],
+          ['no answer', () => undefined],
+        ])('never restarts after %s, and says so', async (_name, readWork) => {
+          const { node, read, restart, start } = await setupHost(kind, readWork)
+          await start()
+          expect(read).toHaveBeenCalledTimes(3)
+          expect(hostAtMock).not.toHaveBeenCalled()
+          expect(restart).not.toHaveBeenCalled()
+          expect(node()).toMatchObject({
+            phase: 'failed',
+            error: 'work_check_failed',
+            canTrigger: true,
+          })
+        })
+
+        it('goes on when trying again succeeds', async () => {
+          let failures = 1
+          const { node, restart, start } = await setupHost(kind, () => {
+            if (failures-- > 0) throw coded('timeout')
+            return idle
+          })
+          await start()
+          expect(restart).toHaveBeenCalledOnce()
+          expect(node()?.error).toBeNull()
+        })
+
+        it('checks again on a retry, whatever the strategy of a batch', async () => {
+          let work: unknown = null
+          const { node, restart, retryFleetNode, settle, start, useFleetUpdatesStore } =
+            await setupHost(kind, () => work)
+          useFleetUpdatesStore.setState({ strategy: 'now' })
+          await start()
+          await settle(retryFleetNode(HOST_ID))
+          expect(node()?.error).toBe('work_check_failed')
+
+          work = background
+          await settle(retryFleetNode(HOST_ID))
+          expect(node()).toMatchObject({ phase: 'waiting_idle', backgroundTerminals: 1 })
+          await vi.advanceTimersByTimeAsync(9_000)
+          expect(restart).not.toHaveBeenCalled()
+
+          work = idle
+          await vi.advanceTimersByTimeAsync(6_000)
+          expect(restart).toHaveBeenCalledOnce()
+        })
+
+        it('shows a check that keeps failing while it waits', async () => {
+          let work: unknown = { sessions: [{}], terminals: [] }
+          const { node, restart, start } = await setupHost(kind, () => work)
+          await start()
+          expect(node()?.phase).toBe('waiting_idle')
+          work = null
+          await vi.advanceTimersByTimeAsync(9_000)
+          expect(node()).toMatchObject({ phase: 'failed', error: 'work_check_failed' })
+          expect(restart).not.toHaveBeenCalled()
+        })
+      })
+
+      it('leaves an SSH host with background work alone when nobody asked', async () => {
+        const { node, restart, start } = await setupHost('ssh', () => background)
+        await start()
+        await vi.advanceTimersByTimeAsync(9_000)
+        expect(restart).not.toHaveBeenCalled()
+        expect(node()).toMatchObject({ phase: 'available', error: null })
+      })
+    })
+
+    describe('what an uninstall would stop (#9277)', () => {
+      const HOST_ID = 'box'
+      const coded = (code: string) => Object.assign(new Error(code), { code })
+      const nothing = {
+        turns: [],
+        terminals: [],
+        backgroundProcesses: [],
+        systemdCgroupKill: false,
+      }
+
+      async function setupHost(kind: 'ssh' | 'wsl', readWork: () => unknown) {
+        const read = vi.fn(readWork)
+        installKettuBridge(
+          vi.fn(async (_hostId: string, method: string) => {
+            if (method === 'updates.runningWork') return read()
+            throw new Error(`unexpected RPC ${method}`)
+          }),
+        )
+        // What a host too old to know background terminals lists: nothing busy.
+        hostAtMock.mockResolvedValue([])
+        terminalsAtMock.mockResolvedValue([])
+        const { useHostsStore } = await import('./hosts')
+        const setConnection = (connection: object) =>
+          useHostsStore.setState({
+            status: {
+              self: { deviceId: 'local', name: 'PC', platform: 'win32', version: '0.1.91' },
+              hosts: [
+                {
+                  ...makeRemoteHost(HOST_ID, 'Box', '0.1.90'),
+                  connection,
+                  ...(kind === 'ssh'
+                    ? { ssh: { target: 'dev@box' } }
+                    : { wsl: { distro: 'Ubuntu', port: 4500, startup: 'on_launch' } }),
+                },
+              ],
+            } as never,
+          })
+        setConnection({ state: 'online', relay: 'self', terminal: true })
+        const { readHostWork } = await import('@renderer/features/settings/host-work')
+        const t = ((key: string, values?: { command?: string }) => values?.command ?? key) as never
+        return {
+          read,
+          setConnection,
+          check: async () => {
+            const work = readHostWork(t, HOST_ID)
+            await vi.advanceTimersByTimeAsync(2_500)
+            return work
+          },
+        }
+      }
+
+      describe.each(['ssh', 'wsl'] as const)('on a computer reached over %s', (kind) => {
+        it('asks an older version, which does not know the request, for its lists', async () => {
+          const { check, read } = await setupHost(kind, () => {
+            throw coded('unknown_method')
+          })
+          hostAtMock.mockResolvedValue([{ title: 'Fix it', status: 'running', archivedAt: null }])
+          terminalsAtMock.mockResolvedValue([
+            { id: 't', title: 'make', projectPath: '/app', busy: true, exitCode: null },
+          ])
+          expect(await check()).toEqual({ ...nothing, turns: ['Fix it'], terminals: ['make'] })
+          expect(read).toHaveBeenCalledOnce()
+        })
+
+        it('never reads failed lists of an older version as idle', async () => {
+          const { check } = await setupHost(kind, () => {
+            throw coded('unknown_method')
+          })
+          terminalsAtMock.mockRejectedValue(coded('timeout'))
+          expect(await check()).toBeNull()
+        })
+
+        it.each([
+          ['a timeout', () => Promise.reject(coded('timeout'))],
+          ['a dropped connection', () => Promise.reject(coded('host_offline'))],
+          ['an answer it cannot read', () => ({ sessions: 'none' })],
+        ])('says it could not check after %s, until a later check works', async (_name, fail) => {
+          let work: unknown = null
+          const { check, read } = await setupHost(kind, () => work ?? fail())
+          expect(await check()).toBeNull()
+          expect(read).toHaveBeenCalledTimes(3)
+          expect(hostAtMock).not.toHaveBeenCalled()
+
+          work = { sessions: [], terminals: [] }
+          expect(await check()).toEqual(nothing)
+        })
+
+        it('names a background terminal once trying again succeeds', async () => {
+          let failures = 1
+          const { check } = await setupHost(kind, () => {
+            if (failures-- > 0) throw coded('timeout')
+            return {
+              sessions: [],
+              terminals: [{ id: 't', projectPath: '/app', title: 'serve', background: true }],
+            }
+          })
+          expect(await check()).toEqual({ ...nothing, backgroundProcesses: ['serve'] })
+        })
+
+        it('never reads a computer that is not connected as idle', async () => {
+          const { check, setConnection } = await setupHost(kind, () => ({
+            sessions: [],
+            terminals: [],
+          }))
+          setConnection({ state: 'connecting' })
+          expect(await check()).toBeNull()
+        })
       })
     })
   })
@@ -19989,6 +21637,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         const thirdPartyState = (
           marketVersion = '1.0.0',
           manifestVersion = '1.0.0',
+          edits = 0,
         ): import('@shared/themes').ThemesState => ({
           installed: [
             {
@@ -20004,6 +21653,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
                 dark: { colors: { 'bg-app': '#101218', 'text-primary': '#eef2f6' } },
               },
               ignored: [],
+              edits,
               hasCss: true,
               assets: ['assets/aurora.woff2'],
               marketplace: {
@@ -20026,7 +21676,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         const themesGet = vi.fn(async () => nextGetState)
         const installMarketplace = vi.fn(async () => {
           activeCss = '.surface { opacity: 0.99; }'
-          nextGetState = thirdPartyState('1.1.0', '1.0.0')
+          nextGetState = thirdPartyState('1.1.0', '1.0.0', 1)
           listenerRef.current?.(nextGetState)
           return { status: 'installed' as const, id: 'aurora-pack', ignored: [] }
         })
@@ -20056,6 +21706,9 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         expect(fontLoads).toHaveLength(1)
         fontLoads[0]!.gate.resolve(fontLoads[0]!.face)
         await flushMicrotasks()
+        // The theme's CSS parser loads with the first theme that has CSS.
+        await vi.dynamicImportSettled()
+        await flushMicrotasks()
 
         const customEl = fakeHead.children.find(
           (el) => el.attrs.get('data-kettu-theme-style') === 'custom',
@@ -20083,7 +21736,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         expect(customEl.textWrites).toEqual(['.surface { opacity: 0.96; }'])
         expect(fontEl.textWrites).toHaveLength(1)
 
-        // 3. Updating the active third-party theme (even when only marketplace.version & CSS changed)
+        // 3. Updating the active third-party theme (even when only its CSS changed)
         // keeps the old bundled FontFace and font CSS active while the replacement font loads,
         // and skips redundant themes.get() because themes:changed already delivered the update.
         const getCallsBeforeUpdate = themesGet.mock.calls.length
@@ -20104,6 +21757,8 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
 
         fontLoads[1]!.gate.resolve(fontLoads[1]!.face)
         await flushMicrotasks()
+        await vi.dynamicImportSettled()
+        await flushMicrotasks()
         expect(fakeDoc.fonts.faces.has(fontLoads[1]!.face)).toBe(true)
         expect(fakeDoc.fonts.deleted).toEqual([fontLoads[0]!.face])
         expect(customEl.textContent).toContain('opacity: 0.99')
@@ -20114,7 +21769,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         const staleRead = deferred<import('@shared/themes').ThemesState>()
         themesGet.mockImplementationOnce(() => staleRead.promise)
         const refreshInFlight = themesMod.loadLocalThemes({ force: true })
-        listenerRef.current?.(thirdPartyState('1.2.0', '1.0.0'))
+        listenerRef.current?.(thirdPartyState('1.2.0', '1.0.0', 2))
         staleRead.resolve({
           installed: [],
           chosen: 'aurora-pack',
@@ -24282,6 +25937,8 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const { PanoramaView } = await import('@renderer/features/overview/panorama-view')
 
       const remoteHostId = 'b'.repeat(32)
+      const remoteProjId = mockBotKey(remoteHostId, 'r-remote-proj')
+      const remoteScratchId = mockBotKey(remoteHostId, 'r-remote-scratch')
       hostsMod.useHostsStore.setState({
         status: {
           self: {
@@ -24320,14 +25977,14 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       })
 
       const remoteRoutine = makeRunningRoutine(
-        'r-remote-proj',
+        remoteProjId,
         'Remote Nightly Check',
         'run-remote-starting',
         onHost(remoteHostId, '/work/remote-repo'),
         'starting',
       )
       const remoteScratchRoutine = makeRunningRoutine(
-        'r-remote-scratch',
+        remoteScratchId,
         'Remote Scratch Job',
         'run-remote-scratch',
         null,
@@ -24348,16 +26005,16 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const jobsHook = mountComponent(() => usePanoramaLiveJobs(null))
       const liveJobs = jobsHook.current
       const jobByRoutine = new Map(liveJobs.map((j) => [j.targetId, j]))
-      expect(jobByRoutine.get('r-remote-proj')).toMatchObject({
+      expect(jobByRoutine.get(remoteProjId)).toMatchObject({
         kind: 'routine',
-        targetId: 'r-remote-proj',
+        targetId: remoteProjId,
         runId: 'run-remote-starting',
         hostId: remoteHostId,
         canStop: true,
       })
-      expect(jobByRoutine.get('r-remote-scratch')).toMatchObject({
+      expect(jobByRoutine.get(remoteScratchId)).toMatchObject({
         kind: 'routine',
-        targetId: 'r-remote-scratch',
+        targetId: remoteScratchId,
         runId: 'run-remote-scratch',
         hostId: remoteHostId,
         canStop: true,
@@ -24383,7 +26040,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const findStopButtonFor = (jobId: string): ReactEl => {
         const rows = collectElements(
           view.current,
-          (el) => el.type === 'div' && el.props.className === 'k-ov-live-row' && el.key === jobId,
+          (el) => el.props.place === 'live' && el.key === jobId,
         )
         expect(rows).toHaveLength(1)
         const buttons = collectElements(
@@ -24399,7 +26056,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         hostAtMock.mockClear()
 
         // 1. Stopping a remote project routine routes routines.cancelRun to remoteHostId.
-        const remoteStopBtn = findStopButtonFor(jobByRoutine.get('r-remote-proj')!.id)
+        const remoteStopBtn = findStopButtonFor(jobByRoutine.get(remoteProjId)!.id)
         ;(remoteStopBtn.props.onClick as () => void)()
         await flushMicrotasks()
 
@@ -24415,7 +26072,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
 
         // 2. Stopping a remote scratch routine (projectPath: null) also routes to remoteHostId.
         hostAtMock.mockClear()
-        const remoteScratchStopBtn = findStopButtonFor(jobByRoutine.get('r-remote-scratch')!.id)
+        const remoteScratchStopBtn = findStopButtonFor(jobByRoutine.get(remoteScratchId)!.id)
         ;(remoteScratchStopBtn.props.onClick as () => void)()
         await flushMicrotasks()
 
@@ -24449,7 +26106,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         })
         toastMock.mockClear()
         hostAtMock.mockClear()
-        ;(findStopButtonFor(jobByRoutine.get('r-remote-proj')!.id).props.onClick as () => void)()
+        ;(findStopButtonFor(jobByRoutine.get(remoteProjId)!.id).props.onClick as () => void)()
         await flushMicrotasks()
 
         expect(toastMock).toHaveBeenCalledWith('Remote host busy')
@@ -24458,7 +26115,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         ])
 
         hostAtMock.mockClear()
-        ;(findStopButtonFor(jobByRoutine.get('r-remote-proj')!.id).props.onClick as () => void)()
+        ;(findStopButtonFor(jobByRoutine.get(remoteProjId)!.id).props.onClick as () => void)()
         await flushMicrotasks()
 
         expect(hostAtMock.mock.calls.filter((call) => call[1] === 'routines.cancelRun')).toEqual([
@@ -24632,7 +26289,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const findLiveActionButton = (jobId: string, label: string): ReactEl => {
         const rows = collectElements(
           view.current,
-          (el) => el.type === 'div' && el.props.className === 'k-ov-live-row' && el.key === jobId,
+          (el) => el.props.place === 'live' && el.key === jobId,
         )
         expect(rows).toHaveLength(1)
         const buttons = collectElements(rows[0]!, (el) => el.props.children === label)
@@ -24643,8 +26300,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const findRunNowButton = (routineId: string): ReactEl => {
         const rows = collectElements(
           view.current,
-          (el) =>
-            el.type === 'div' && el.props.className === 'k-ov-routine-row' && el.key === routineId,
+          (el) => el.props.place === 'routines' && el.key === routineId,
         )
         expect(rows).toHaveLength(1)
         const buttons = collectElements(
@@ -24967,10 +26623,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const findWorkflowRow = (taskId: string): ReactEl => {
         const rows = collectElements(
           mounted.current.tree,
-          (el) =>
-            el.type === 'div' &&
-            el.props.className === 'k-ov-live-row' &&
-            el.key === `task:${taskId}`,
+          (el) => el.props.place === 'live' && el.key === `task:${taskId}`,
         )
         expect(rows).toHaveLength(1)
         return rows[0]!
@@ -26476,6 +28129,102 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const afterClosedBack = viewMod.useViewStore.getState()
       expect(layoutMod.allPanes(afterClosedBack.layout)).toHaveLength(1)
       expect(afterClosedBack.main).toEqual({ kind: 'session', sessionId: 'A' })
+    })
+
+    it("steps back and forward through the pages of a Bot's settings (#9096)", async () => {
+      stubWideWindow()
+      const [viewMod, panelMod, botsMod, historyMod, layoutMod] = await Promise.all([
+        import('./view'),
+        import('./bot-panel'),
+        import('./bots'),
+        import('@renderer/app/history'),
+        import('@renderer/features/split/layout'),
+      ])
+      const { useViewStore, openBot, openBotManage, closeBotManage, openSession } = viewMod
+      const botId = 'bot-history'
+      const place = () => viewMod.placeOf(useViewStore.getState())
+      const settingsAt = (page: string) => ({ kind: 'bot-settings', botId, page })
+      const chat = { kind: 'bot', botId }
+      const session = { kind: 'session', sessionId: 'A' }
+      const backPlaces = () => useViewStore.getState().history.back.map((step) => step.place)
+      const alwaysShow = () => true
+      const reset = () => {
+        viewMod.restoreLayout(
+          layoutMod.createLayout({ kind: 'session', sessionId: 'A', projectPath: PROJECT }),
+        )
+        useViewStore.setState({ history: { back: [], forward: [] }, botManage: null })
+      }
+
+      // View files leaves the settings: Back returns to their page, Forward to the chat.
+      reset()
+      openBot(botId)
+      openBotManage(botId, 'role')
+      openBotManage(botId, 'space')
+      openBotManage(botId, 'space')
+      panelMod.openBotColumn(botId, 'space')
+      expect(place()).toEqual(chat)
+      expect(backPlaces()).toEqual([session, chat, settingsAt('role'), settingsAt('space')])
+      const shown = [settingsAt('space'), settingsAt('role'), chat, session]
+      for (const expected of shown) {
+        viewMod.goBack(alwaysShow)
+        expect(place()).toEqual(expected)
+      }
+      for (const expected of [...shown.slice(0, -1).reverse(), chat]) {
+        viewMod.goForward(alwaysShow)
+        expect(place()).toEqual(expected)
+      }
+      expect(useViewStore.getState().history.forward).toEqual([])
+
+      // Opened from elsewhere, closed, and left for a session: one step each.
+      reset()
+      openBotManage(botId, 'limits')
+      expect(backPlaces()).toEqual([session])
+      openSession('B', PROJECT)
+      expect(backPlaces()).toEqual([session, settingsAt('limits')])
+      // A page's own Back to the Bot's chat does not land on its settings.
+      expect(viewMod.stepBackTo({ kind: 'bot', botId }, alwaysShow)).toBe(false)
+      viewMod.goBack(alwaysShow)
+      expect(place()).toEqual(settingsAt('limits'))
+      closeBotManage()
+      expect(place()).toEqual(chat)
+
+      // Settings over a Bot's settings closes back onto them.
+      reset()
+      openBotManage(botId, 'limits')
+      viewMod.openSettings('general')
+      openBotManage(botId, 'space')
+      expect(backPlaces()).toEqual([
+        session,
+        settingsAt('limits'),
+        { kind: 'settings', section: 'general', item: null },
+      ])
+      viewMod.goBack(alwaysShow)
+      viewMod.closeSettings()
+      expect(place()).toEqual(settingsAt('limits'))
+
+      // A memory document opened since does not stay over the settings Back shows.
+      reset()
+      openBotManage(botId, 'space')
+      panelMod.openBotColumn(botId, 'memory')
+      panelMod.openBotMemoryDoc({ botId, mode: 'create', from: 'chat' })
+      viewMod.goBack(alwaysShow)
+      expect(place()).toEqual(settingsAt('space'))
+      expect(panelMod.useBotPanelStore.getState().memoryDoc).toBeNull()
+
+      // The steps of a deleted Bot are skipped and not listed.
+      reset()
+      const before = botsMod.useBotsStore.getState()
+      botsMod.useBotsStore.setState({ byId: {}, loaded: true })
+      useViewStore.setState((s) => ({ layout: s.layout, main: { kind: 'usage' } }))
+      openBotManage(botId, 'space')
+      closeBotManage()
+      viewMod.openOverview()
+      expect(historyMod.historyPlaces(useViewStore.getState().history, 'back')).toEqual([
+        expect.objectContaining({ place: { kind: 'usage' } }),
+      ])
+      historyMod.back()
+      expect(place()).toEqual({ kind: 'usage' })
+      botsMod.useBotsStore.setState(before, true)
     })
 
     it('creates a terminal on first explicit open for split session B while session A retains a side panel (#7165)', async () => {
@@ -28732,6 +30481,174 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       expect(draftsMod.readDraft(`bot:${localBot.id}:chat-new-1`)).toBe('')
       const paneAfter = layoutMod.findPane(viewMod.useViewStore.getState().layout, paneId)
       expect(paneAfter?.view.kind === 'new' ? paneAfter.view.botId : undefined).toBeUndefined()
+    })
+
+    describe('session references a Bot is not granted (#9134)', () => {
+      const PROJECT = '/repo/refs-a'
+      const setup = async (grants: import('@shared/bots').BotGrant[]) => {
+        const bots = await import('./bots')
+        const sessions = await import('./sessions')
+        const drafts = await import('@renderer/features/session/composer/drafts')
+        const mentions = await import('@renderer/features/session/composer/session-mentions')
+        const transfer = await import('@renderer/features/session/new-session/draft-transfer')
+        const { startNewSessionBotChat } =
+          await import('@renderer/features/session/new-session/send-bot-chat')
+
+        const bot = makeBotView('bot-refs', { name: 'Refs', grants })
+        bots.useBotsStore.getState().receiveBot(bot, null)
+        const session = (id: string, overrides: Partial<SessionSummary>): SessionSummary => ({
+          id,
+          agentId: 'claude-code',
+          projectPath: PROJECT,
+          scratch: false,
+          title: `Title ${id}`,
+          status: 'ready',
+          attention: 'none',
+          permissionCount: 0,
+          createdAt: 100,
+          updatedAt: 100,
+          parentId: null,
+          origin: 'user',
+          routine: null,
+          description: null,
+          missing: false,
+          branch: null,
+          pr: null,
+          cache: null,
+          model: null,
+          pinnedAt: null,
+          archivedAt: null,
+          acpSessionId: null,
+          ...overrides,
+        })
+        const all = [
+          session('refs-a', {}),
+          session('refs-b', { projectPath: '/repo/refs-b' }),
+          session('refs-scratch', { projectPath: `${PROJECT}/scratch`, scratch: true }),
+          session('refs-archived', { projectPath: '/repo/refs-b', archivedAt: 200 }),
+        ]
+        sessions.useSessionsStore.setState((s) => ({
+          byId: { ...s.byId, ...Object.fromEntries(all.map((item) => [item.id, item])) },
+        }))
+
+        const projectKey = drafts.newSessionDraftId({ projectPath: PROJECT })
+        const botKey = drafts.newSessionDraftId({ botId: bot.id })
+        // The last one is a session this window has not loaded.
+        const ids = [...all.map((item) => item.id), 'refs-unknown']
+        const token = (id: string) => `[[session:${id}]]`
+        const text = `Compare ${ids.map(token).join(', ')} now`
+        const fill = (key: string) => {
+          mentions.setDraftSessionMentions(
+            key,
+            ids.map((id) => ({
+              kind: 'session' as const,
+              id,
+              sessionId: id,
+              hostId: null,
+              clientHostId: null,
+              projectPath: PROJECT,
+              projectName: 'refs',
+              title: `Title ${id}`,
+            })),
+          )
+          drafts.writeDraft(key, text)
+          drafts.flushDraft(key)
+        }
+        const move = (from: string, to: string, toBotId: string | null) =>
+          transfer.transferNewSessionDraft({
+            fromDraftKey: from,
+            fromHostId: null,
+            toDraftKey: to,
+            toHostId: null,
+            toBotId,
+          })
+        const refIds = (key: string) => mentions.draftSessionMentions(key).map((ref) => ref.id)
+        return {
+          bots,
+          bot,
+          drafts,
+          projectKey,
+          botKey,
+          ids,
+          text,
+          token,
+          fill,
+          move,
+          refIds,
+          startNewSessionBotChat,
+        }
+      }
+      const grantA = {
+        kind: 'project' as const,
+        hostId: null,
+        path: PROJECT,
+        level: 'read' as const,
+      }
+
+      it('removes every reference for a Bot without grants and restores them on the way back', async () => {
+        const s = await setup([])
+        s.fill(s.projectKey)
+        const moved = s.move(s.projectKey, s.botKey, s.bot.id)
+        expect(moved.withheldMentions?.tokens).toHaveLength(5)
+        expect(s.drafts.readDraft(s.botKey)).toBe('Compare , , , ,  now')
+        expect(s.refIds(s.botKey)).toEqual([])
+
+        s.move(s.botKey, s.projectKey, null)
+        expect(s.drafts.readDraft(s.projectKey)).toBe(s.text)
+        expect(s.refIds(s.projectKey)).toEqual(s.ids)
+      })
+
+      it('keeps only the granted project and brings the others back after an edit', async () => {
+        const s = await setup([grantA])
+        s.fill(s.projectKey)
+        s.move(s.projectKey, s.botKey, s.bot.id)
+        expect(s.drafts.readDraft(s.botKey)).toBe('Compare [[session:refs-a]], , , ,  now')
+        expect(s.refIds(s.botKey)).toEqual(['refs-a'])
+
+        s.drafts.writeDraft(s.botKey, `${s.drafts.readDraft(s.botKey)} please`)
+        s.move(s.botKey, s.projectKey, null)
+        expect(s.drafts.readDraft(s.projectKey)).toBe(`${s.text} please`)
+        expect([...s.refIds(s.projectKey)].sort()).toEqual([...s.ids].sort())
+      })
+
+      it('checks again before the first message is sent', async () => {
+        const s = await setup([grantA])
+        s.fill(s.botKey)
+        const sent: string[] = []
+        hostAtMock.mockImplementation((_host: string | null, method: string, params?: unknown) => {
+          if (method === 'bots.newChat') {
+            // The grant is withdrawn while the chat opens.
+            const bot = makeBotView(s.bot.id, {
+              name: 'Refs',
+              grants: [],
+              chats: [
+                ...s.bot.chats!,
+                {
+                  id: 'chat-refs',
+                  kind: 'user',
+                  sessionId: null,
+                  title: '',
+                  archived: false,
+                  createdAt: 2_000,
+                  updatedAt: 2_000,
+                },
+              ],
+            })
+            return Promise.resolve({ chatId: 'chat-refs', bot })
+          }
+          if (method === 'bots.sendChat') {
+            sent.push(JSON.stringify(params))
+            return Promise.resolve({ sessionId: 'sess-refs', bot: s.bot })
+          }
+          return Promise.resolve(undefined)
+        })
+        await s.startNewSessionBotChat({ botId: s.bot.id, draftKey: s.botKey, paneId: null })
+        expect(sent).toHaveLength(1)
+        expect(sent[0]).toContain('Compare')
+        expect(sent[0]).not.toContain('Title refs-')
+        expect(sent[0]).not.toContain('/repo/refs-')
+        expect(sent[0]).not.toContain('session:')
+      })
     })
 
     it('routes remote Bot chats through their home host and preserves moved draft on sendChat failure', async () => {
@@ -31098,6 +33015,30 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       expect(useTasksStore.getState().summaries).toEqual({})
     })
 
+    it.each([
+      ['this computer', null],
+      ['another host', 'host-a'],
+    ])('drops a task %s no longer lists and its late answer (#9110)', async (_name, hostId) => {
+      const { useTasksStore } = await import('./tasks')
+      useTasksStore.getState().receive(taskView('t1', 'before', 100), hostId)
+      useTasksStore.getState().receive(taskView('t2', 'kept', 100), hostId)
+      useTasksStore.getState().receive(taskView('t3', 'elsewhere', 100), 'host-b')
+      let answerAction!: (view: TaskView) => void
+      const sent = new Promise<TaskView>((resolve) => (answerAction = resolve))
+      const action = useTasksStore.getState().request(hostId, () => sent)
+      const { load, answer } = await pendingList(hostId)
+      answer([taskView('t2', 'kept', 100)])
+      await load
+      expect(Object.keys(useTasksStore.getState().views)).toEqual(['t2', 't3'])
+
+      answerAction(taskView('t1', 'stale', 400))
+      await action
+      const { summaries, views, hosts } = useTasksStore.getState()
+      expect(Object.keys(summaries)).toEqual(['t2', 't3'])
+      expect(Object.keys(views)).toEqual(['t2', 't3'])
+      expect(hosts).toEqual({ t2: hostId, t3: 'host-b' })
+    })
+
     it('does not bring back a task whose host disconnected while the action ran', async () => {
       const { tasksHostClosed, useTasksStore } = await import('./tasks')
       useTasksStore.getState().receive(taskView('t1', 'before', 100), 'host-a')
@@ -31109,5 +33050,342 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       await action
       expect(useTasksStore.getState().summaries).toEqual({})
     })
+  })
+
+  describe('New session from an artifact opens where the artifact is (#9000)', () => {
+    const REMOTE_HOST = '0123456789abcdef0123456789abcdef'
+
+    const setup = async () => {
+      const view = await import('./view')
+      const projects = await import('./projects')
+      const drafts = await import('@renderer/features/session/composer/drafts')
+      const actions = await import('@renderer/app/actions')
+      const targets = await import('@renderer/features/artifacts/send-targets')
+      const other: Project = { path: '/repo/other', name: 'Other', lastOpenedAt: 2, missing: false }
+      projects.useProjectsStore.setState({ projects: [other], loaded: true })
+      const shownDraft = () => drafts.readDraft(actions.currentNewSessionDraft())
+      return { view, projects, actions, targets, other, shownDraft }
+    }
+
+    it('lists an archived project again and drafts the text in it', async () => {
+      const { view, projects, targets, other, shownDraft } = await setup()
+      const own: Project = {
+        path: '/repo/own',
+        name: 'Own',
+        lastOpenedAt: 1,
+        missing: false,
+        archivedAt: 5,
+      }
+      projects.useProjectsStore.setState({ projects: [other, own] })
+      hostMock.mockImplementation((method: string) =>
+        Promise.resolve(method === 'projects.add' ? { ...own, archivedAt: null } : undefined),
+      )
+
+      await expect(targets.sendToSession(own.path, targets.NEW_SESSION, 'Ask')).resolves.toBe(
+        'drafted',
+      )
+      expect(hostMock).toHaveBeenCalledWith('projects.add', { path: own.path })
+      expect(view.useViewStore.getState().projectPath).toBe(own.path)
+      expect(shownDraft()).toBe('Ask')
+    })
+
+    it.each([
+      ['this computer', null, '/data/scratch/scratch-2026-12-01-abcdef'],
+      [
+        'another host',
+        REMOTE_HOST,
+        `kettu-host:${REMOTE_HOST}:/data/scratch/scratch-2026-12-01-abcdef`,
+      ],
+    ])('starts with No project in the scratch folder on %s', async (_name, hostId, folder) => {
+      const { view, actions, targets, shownDraft } = await setup()
+      const artifacts = await import('./artifacts')
+      artifacts.useArtifactsStore.setState({
+        list: [{ id: 'a1', project: folder, scratch: true }] as never,
+      })
+
+      await targets.sendToSession(folder, targets.NEW_SESSION, 'Ask')
+      expect(view.useViewStore.getState().main).toMatchObject({
+        kind: 'new',
+        noProject: true,
+        hostId,
+        scratchFolder: folder,
+      })
+      expect(shownDraft()).toBe('Ask')
+
+      hostMock.mockReset()
+      hostMock.mockRejectedValue(new Error('stop here'))
+      await actions.createSession(
+        'claude-code',
+        null,
+        null,
+        [{ type: 'text', text: 'Ask' }],
+        null,
+        null,
+        undefined,
+        null,
+        null,
+        hostId,
+        { draft: actions.currentNewSessionDraft(), text: 'Ask', scratchFolder: folder },
+      )
+      expect(hostMock).toHaveBeenCalledWith(
+        'sessions.create',
+        expect.objectContaining({ projectPath: folder }),
+      )
+
+      // Choosing No project again asks for a folder of its own.
+      view.chooseNewSessionProject(null, hostId)
+      expect(view.useViewStore.getState().main).not.toHaveProperty('scratchFolder')
+    })
+
+    it.each([
+      ['this computer', 'bot-1', '/data/bots/bot-1/workspace'],
+      [
+        'another host',
+        `kettu-host:${REMOTE_HOST}:bot-1`,
+        `kettu-host:${REMOTE_HOST}:C:\\data\\bots\\bot-1\\workspace`,
+      ],
+    ])('chooses the Bot whose space it is on %s', async (_name, botId, folder) => {
+      const { view, targets, shownDraft } = await setup()
+      const bots = await import('./bots')
+      bots.useBotsStore.setState({ byId: { [botId]: { id: botId } } as never })
+
+      await targets.sendToSession(folder, targets.NEW_SESSION, 'Ask')
+      expect(view.useViewStore.getState().main).toMatchObject({ kind: 'new', botId })
+      expect(shownDraft()).toBe('Ask')
+      expect(hostMock).not.toHaveBeenCalledWith('projects.add', expect.anything())
+    })
+  })
+
+  describe('side chat reading place (#8973)', () => {
+    const place = { item: 'e3', entry: 'e3', offset: -12, from: null, older: null }
+
+    it('keeps the place apart from the thread, drops it for a new question or a gone session', async () => {
+      const rp = await import('@renderer/features/session/reading-position')
+      const side = await import('./side-chat')
+      const threads = await import('./threads')
+      const key = rp.sideChatPlace('s1')
+      const thread = { ...place, item: 't1', entry: 't1' }
+
+      rp.leaveThread('s1', thread)
+      rp.leaveThread(key, place)
+      expect(rp.readingPosition(key)).toEqual(place)
+      expect(rp.readingPosition('s1')).toEqual(thread)
+
+      hostMock.mockResolvedValue({ outcome: 'asked' })
+      await side.askSide('s1', 'Why?', null)
+      expect(rp.readingPosition(key)).toBeNull()
+      expect(rp.readingPosition('s1')).toEqual(thread)
+
+      rp.leaveThread(key, place)
+      threads.forgetSession('s1')
+      expect(rp.readingPosition(key)).toBeNull()
+      expect(rp.readingPosition('s1')).toBeNull()
+    })
+  })
+
+  describe('side panel an agent terminal opened (#8935)', () => {
+    const S = 's-8935'
+
+    const setup = async (placement: 'side' | 'bottom' = 'side') => {
+      const view = await import('./view')
+      const terms = await import('./terminals')
+      const settings = await import('./settings')
+      settings.useSettingsStore.setState((s) => ({
+        settings: {
+          ...s.settings,
+          appearance: { ...s.settings.appearance, closeSidePanelWithLastTab: false },
+        },
+      }))
+      terms.useTerminalsStore.setState({ byId: {}, active: {}, order: {}, split: {} })
+      view.openSession(S, '/repo')
+      view.useViewStore.setState({
+        terminalPlacement: placement,
+        sidePane: {},
+        sideOrder: {},
+        sideTabs: {},
+        sideDocs: {},
+        bottomTerminalOpen: {},
+      })
+      const arrive = (id: string, by: 'agent' | 'user' | 'reply' = 'agent') =>
+        terms.takeTerminalEvent({
+          type: 'terminal.info',
+          info: {
+            id,
+            projectPath: '/repo',
+            sessionId: S,
+            shell: 'zsh',
+            title: 'zsh',
+            name: null,
+            namedBy: null,
+            createdAt: 1,
+            busy: false,
+            exitCode: null,
+            owner:
+              by === 'user'
+                ? null
+                : {
+                    agentId: 'claude-code',
+                    sessionId: S,
+                    ...(by === 'reply' ? { fromReply: true as const } : {}),
+                  },
+            agentAllowed: false,
+            control: { kind: 'idle' },
+            waiting: null,
+            waitingSource: null,
+            localUrl: null,
+          },
+        })
+      const remove = (id: string) => terms.takeTerminalEvent({ type: 'terminal.removed', id })
+      const shown = () => view.useViewStore.getState().sidePane[S]
+      return { view, terms, arrive, remove, shown }
+    }
+
+    it('closes with the last such terminal, also while another session shows', async () => {
+      const { view, arrive, remove, shown } = await setup()
+      arrive('a')
+      arrive('b')
+      remove('a')
+      expect(shown()).toBe('terminal')
+      remove('b')
+      expect(shown()).toBeUndefined()
+
+      arrive('c')
+      expect(shown()).toBe('terminal')
+      view.openSession('s-other', '/repo')
+      remove('c')
+      expect(shown()).toBeUndefined()
+    })
+
+    it('stays once the user used it, opened it, or ran a code block in it', async () => {
+      const { view, arrive, remove, shown } = await setup()
+      arrive('a')
+      view.keepSidePanelOpen(S)
+      remove('a')
+      expect(shown()).toBe('surfaces')
+
+      arrive('b')
+      remove('b')
+      expect(shown()).toBe('surfaces')
+
+      view.closeSidePanel(S)
+      arrive('c')
+      view.closeSidePanel(S)
+      view.toggleTerminal(S, true)
+      remove('c')
+      expect(shown()).toBe('surfaces')
+
+      view.closeSidePanel(S)
+      arrive('d', 'reply')
+      remove('d')
+      expect(shown()).toBe('surfaces')
+    })
+
+    it('goes back to closed with the tabs it had, and stays on one the user picked', async () => {
+      const { view, terms, arrive, remove, shown } = await setup()
+      view.toggleSidePane(S, 'git', true)
+      view.closeSidePanel(S)
+      arrive('own', 'user')
+      arrive('a')
+      remove('a')
+      expect(shown()).toBeUndefined()
+      expect(view.useViewStore.getState().sideTabs[S]).toEqual(['git'])
+      expect(view.useViewStore.getState().sideLast[S]).toBe('git')
+      expect(terms.useTerminalsStore.getState().byId['own']).toBeDefined()
+
+      arrive('b')
+      view.toggleSidePane(S, 'git', true)
+      remove('b')
+      expect(shown()).toBe('git')
+    })
+
+    it('folds the bottom dock and leaves the side panel alone', async () => {
+      const { view, arrive, remove, shown } = await setup('bottom')
+      view.toggleSidePane(S, 'git', true)
+      arrive('a')
+      expect(view.useViewStore.getState().bottomTerminalOpen[S]).toBe(true)
+      remove('a')
+      expect(view.useViewStore.getState().bottomTerminalOpen[S]).toBeUndefined()
+      expect(shown()).toBe('git')
+    })
+
+    // What the panel's effect does each time the terminal pane or its panel changes.
+    const loadPane = (
+      terms: typeof import('./terminals'),
+      before: { panel: string; open: boolean } = { panel: S, open: false },
+      opening = false,
+    ) => {
+      const tracked = terms.trackTerminalOpen(before, { panel: S, open: true }, opening)
+      terms.finishTerminalLoad('/repo', S, {
+        explicitOpen: tracked.explicitOpen,
+        stale: false,
+        loaded: true,
+      })
+      return tracked.opening
+    }
+
+    it.each(['side', 'bottom'] as const)(
+      'leaves the keyboard where it is when an agent opens the %s terminal (#9247)',
+      async (placement) => {
+        const { view, terms, arrive, remove } = await setup(placement)
+        const focusing = () => terms.useTerminalsStore.getState().focusing
+        terms.useTerminalsStore.setState({ focusing: null })
+        terminalsMock.mockClear()
+
+        arrive('a')
+        const opening = loadPane(terms)
+        arrive('b')
+        loadPane(terms, { panel: S, open: true }, opening)
+        expect(terms.useTerminalsStore.getState().active[S]).toBe('b')
+        expect(focusing()).toBeNull()
+
+        // Used by the user, hidden and shown again, or back from another session.
+        view.keepSidePanelOpen(S)
+        loadPane(terms)
+        loadPane(terms, { panel: 's-other', open: true })
+        expect(focusing()).toBeNull()
+
+        // Picking a tab is the user's.
+        terms.showTerminal(S, 'a')
+        expect(focusing()).toBe('a')
+
+        // Over another pane, and gone before the list came back: no terminal starts in its place.
+        terms.useTerminalsStore.setState({ focusing: null })
+        remove('a')
+        remove('b')
+        view.toggleSidePane(S, 'git', true)
+        arrive('c')
+        loadPane(terms)
+        expect(focusing()).toBeNull()
+        terms.useTerminalsStore.setState({ byId: {}, active: {} })
+        loadPane(terms)
+        expect(terminalsMock).not.toHaveBeenCalledWith('terminals.create', expect.anything())
+      },
+    )
+
+    it.each(['side', 'bottom'] as const)(
+      'gives the keyboard to the %s terminal the user opens (#9247)',
+      async (placement) => {
+        const { view, terms, arrive } = await setup(placement)
+        const focusing = () => terms.useTerminalsStore.getState().focusing
+        terms.useTerminalsStore.setState({ focusing: null })
+
+        arrive('a')
+        loadPane(terms)
+        expect(focusing()).toBeNull()
+
+        view.toggleTerminal(S, false)
+        view.toggleTerminal(S, true)
+        loadPane(terms)
+        expect(focusing()).toBe('a')
+
+        // The panel's own button shows the pane without asking for the terminal.
+        if (placement === 'bottom') return
+        terms.useTerminalsStore.setState({ focusing: null })
+        view.closeSidePanel(S)
+        view.toggleSidePane(S, 'terminal', true)
+        loadPane(terms)
+        expect(focusing()).toBe('a')
+      },
+    )
   })
 })

@@ -13,7 +13,7 @@ import {
   type Terminated,
   type ToolOptions,
 } from './process-tree'
-import { quoteCmd } from './quote'
+import { QUIT_KILL_WAIT_MS } from './quit'
 import {
   DEFAULT_SPAWN_BUSY_RETRY_DELAYS_MS,
   SpawnRetryAbortedError,
@@ -22,6 +22,7 @@ import {
   transientSpawnBusyFailureCode,
 } from './spawn-retry'
 import { ChildOutputDecoder } from './stderr-decode'
+import { spawnWords, type SpawnWords } from './windows-batch'
 
 export type SpawnImpl = typeof spawn
 
@@ -45,10 +46,6 @@ export interface StopTimings {
 
 export const STOP_TIMINGS: StopTimings = { eofMs: 2_000, termMs: 3_000 }
 
-// How long a quit's kill waits for the exit, so that the reap of what is left starts before the
-// record's last write: the longest quit adds up to 5.25 s of the 6 s main allows.
-const KILL_WAIT_MS = 500
-
 /** What runs for a started agent and a stop ends: its process, or what it spawned. */
 export interface AgentRun {
   /** Null for a run with no process of its own. */
@@ -66,7 +63,7 @@ export interface AgentRun {
   /**
    * Ends it now, for a quit that cannot wait for `stop` any longer, wherever the stop has got to:
    * `SIGKILL` to the groups its stop listed, else to its own, or `taskkill /T /F` with the quit's
-   * limit on Windows. Resolves once it has exited, or after KILL_WAIT_MS.
+   * limit on Windows. Resolves once it has exited, or after QUIT_KILL_WAIT_MS.
    */
   kill(): Promise<void>
 }
@@ -100,13 +97,11 @@ export interface SpawnRetryOptions extends SpawnOptions {
 }
 
 /**
- * Node.js refuses to spawn `.cmd` and `.bat` files without a shell (CVE-2024-27980), so
- * those go through cmd.exe as one quoted line. Every word comes from the catalog or a
- * program the user picked in a native dialog, never from typed text.
+ * What to spawn for `spec`: the program itself, or cmd.exe for a `.cmd` or `.bat` on Windows.
+ * Throws when an argument cannot reach such a script as it is.
  */
-export function spawnArguments(spec: LaunchSpec): { file: string; args: string[]; shell: boolean } {
-  if (!spec.shell) return { file: spec.command, args: spec.args, shell: false }
-  return { file: [spec.command, ...spec.args].map(quoteCmd).join(' '), args: [], shell: true }
+export function spawnArguments(spec: Pick<LaunchSpec, 'command' | 'args' | 'shell'>): SpawnWords {
+  return spawnWords(spec.command, spec.args, spec.shell)
 }
 
 function waitForExit(exited: Promise<ExitInfo>, ms: number): Promise<boolean> {
@@ -122,7 +117,7 @@ function waitForExit(exited: Promise<ExitInfo>, ms: number): Promise<boolean> {
 export function spawnAgent(spec: LaunchSpec, options: SpawnOptions): SpawnedAgent {
   const { platform } = options
   const timings = options.timings ?? STOP_TIMINGS
-  const { file, args, shell } = spawnArguments(spec)
+  const { file, args, windowsVerbatimArguments } = spawnArguments(spec)
   const control = options.control ?? processControl(platform)
   const spawnFn = options.spawnImpl ?? spawn
   const child = spawnFn(file, args, {
@@ -132,7 +127,7 @@ export function spawnAgent(spec: LaunchSpec, options: SpawnOptions): SpawnedAgen
     // Its own process group on macOS and Linux, so the whole tree can be stopped together.
     detached: platform !== 'win32',
     windowsHide: true,
-    shell,
+    windowsVerbatimArguments,
   })
   const startedAt = Date.now()
   let hasExited = false
@@ -250,7 +245,8 @@ export function spawnAgent(spec: LaunchSpec, options: SpawnOptions): SpawnedAgen
       if (terminated) killSurvivors(control, terminated)
       else signalGroup(control, child.pid, 'SIGKILL')
     }
-    await waitForExit(exited, KILL_WAIT_MS)
+    // The reap of what is left then starts before the process record's last write.
+    await waitForExit(exited, QUIT_KILL_WAIT_MS)
   }
 
   return {

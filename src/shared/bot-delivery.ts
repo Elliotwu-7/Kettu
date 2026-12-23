@@ -1,3 +1,4 @@
+import { cutText } from './whole-text'
 // How a Bot's code change is delivered: what its work session reports once it checked its change,
 // the steps its role file asks for, and what the user chose when the role file says nothing.
 
@@ -100,7 +101,7 @@ const count = (value: unknown): number | null =>
 const text = (value: unknown, max: number): string | null => {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
-  return trimmed ? trimmed.slice(0, max) : null
+  return trimmed ? cutText(trimmed, max) : null
 }
 
 export function parseBotDeliveryStep(raw: unknown): BotDeliveryStep | null {
@@ -230,6 +231,11 @@ export function botDeliveryWaits(delivery: BotDelivery | null | undefined): bool
 /** The pull request a delivery opened, from its `pr` step. */
 export function botDeliveryPr(delivery: BotDelivery | null | undefined): number | null {
   return delivery?.steps.find((step) => step.kind === 'pr')?.pr ?? null
+}
+
+/** Whether a delivery is behind the work: its change was thrown away, or merged and cleaned up. */
+export function botDeliveryOver(delivery: BotDelivery): boolean {
+  return delivery.cleanedAt !== undefined || delivery.choice === 'discard'
 }
 
 /** Whether a delivery's change is merged, by its `merge` step. */

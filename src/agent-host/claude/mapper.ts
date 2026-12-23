@@ -11,9 +11,15 @@ import {
   type ToolEntry,
   type UserContent,
 } from '@shared/thread'
-import { formatHookFailureMarkdown, formatHookFailureTitle } from '@shared/hook-failure'
+import {
+  describeHook,
+  formatHookFailureMarkdown,
+  formatHookFailureTitle,
+} from '@shared/hook-failure'
+import { canonicalClaudeModel } from '@shared/agents'
 import { kettuGatewayCallOf } from '@shared/mcp-call'
 import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
+import { agentEntryBefore } from '../artifacts/entries'
 import { t } from '../i18n'
 import { isSleepToolName } from '../interruptible-wait'
 import {
@@ -37,6 +43,7 @@ import {
   messageEntryId,
   rateLimitEffects,
   rawInputText,
+  renamedByMessage,
   repeatsFirstMessage,
   sessionMessageEntryId,
   titleWithoutAhead,
@@ -53,11 +60,13 @@ import {
 import type {
   AssistantMessage,
   ContentBlock,
+  ModelRefusalFallbackMessage,
   SdkMessage,
   SlashCommandInfo,
   StoredMessage,
   StreamEvent,
   SystemMessage,
+  ThinkingTokensMessage,
   ToolResultBlock,
   ToolUseBlock,
   ToolUseSummaryMessage,
@@ -67,6 +76,7 @@ import { isClaudeRowlessCall, isClaudeRowWhenFailed } from '../plan-tool'
 import { SERVICE_NAME } from '../service-name'
 import { workflowToolStructured } from '../workflow/tools'
 import type { ResolvedContextWindow } from './compact-window'
+import { ThinkingTokens } from './thinking-tokens'
 import { PLAN_TOOLS, resultContent, startsBackgroundWork, SUBAGENT_TOOLS, toolView } from './tools'
 
 /** When a main-thread request went out and started its output, and its output tokens. */
@@ -278,6 +288,44 @@ interface StreamLane {
   streamed: Set<'agent' | 'thought'>
 }
 
+/** A model id as Anthropic writes the name, such as `Opus 5.6`; another id stays as it is. */
+function claudeModelName(id: string): string {
+  const match = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(canonicalClaudeModel(id))
+  if (!match) return id
+  const [, family, major, minor] = match
+  const version = minor === undefined ? major : `${major}.${minor}`
+  return `${family!.charAt(0).toUpperCase()}${family!.slice(1)} ${version}`
+}
+
+/** Why safeguards refused, in Kettu's words, then in the API's when it explains itself. */
+function refusalReasons(message: Readonly<Record<string, unknown>>): string[] {
+  const explanation = nonEmptyString(message.api_refusal_explanation)?.trim()
+  return [refusalReason(message.api_refusal_category), ...(explanation ? [explanation] : [])]
+}
+
+/** The API may name categories added after this version, or none. */
+function refusalReason(category: unknown): string {
+  switch (category) {
+    case 'cyber':
+      return t('claude.refusal.reason.cyber')
+    case 'cryptanalysis':
+      return t('claude.refusal.reason.cryptanalysis')
+    case 'bio':
+      return t('claude.refusal.reason.bio')
+    case 'frontier_llm':
+      return t('claude.refusal.reason.frontierLlm')
+    case 'reasoning_extraction':
+      return t('claude.refusal.reason.reasoningExtraction')
+    default:
+      return t('claude.refusal.reason.other')
+  }
+}
+
+function refusalDetails(reasons: readonly string[], text: string | null): string {
+  const said = text?.trim()
+  return [...reasons, ...(said ? [said] : [])].join('\n\n')
+}
+
 /** One open session's mapping state, across its turns. */
 export class ClaudeMapper {
   /** The API message each lane streams now; the main thread's lane is ''. */
@@ -338,6 +386,9 @@ export class ClaudeMapper {
   private readonly activeHooks = new Map<string, ActiveHook>()
   /** Deduplicated failed hook entries within the current turn, keyed by failure signature. */
   private readonly failedHooks = new Map<string, { entryId: string; count: number }>()
+  /** A refusal no other model took over, until the message that says what to do about it. */
+  private refusal: { entryId: string | null; reasons: string[] } | null = null
+  private readonly thinking: ThinkingTokens
 
   constructor(
     /** The session's own id, Claude Code's. */
@@ -350,7 +401,9 @@ export class ClaudeMapper {
     }),
     /** The folder Claude Code keeps its Plan mode plans in, outside the project; null if unknown. */
     private readonly plans: string | null = null,
-  ) {}
+  ) {
+    this.thinking = new ThinkingTokens(sessionId, (id) => this.running.has(id))
+  }
 
   /** The session a message belongs to: a subagent's, or this one. */
   private route(message: { agent_id?: string; parent_tool_use_id?: string | null }): string {
@@ -361,6 +414,16 @@ export class ClaudeMapper {
 
   /** What one live message adds to the sessions it belongs to; null for one Kettu does not know. */
   live(message: SdkMessage): Delivery[] | null {
+    const ended = this.thinking.follow(message, this.route(message as StreamEvent))
+    const deliveries = this.mapped(message)
+    return ended.length > 0 ? [...ended, ...(deliveries ?? [])] : deliveries
+  }
+
+  private thinkingTokens(message: ThinkingTokensMessage): Delivery[] {
+    return this.thinking.estimate(message, this.route(message))
+  }
+
+  private mapped(message: SdkMessage): Delivery[] | null {
     switch (message.type) {
       case 'stream_event':
         return this.streamEvent(message as StreamEvent)
@@ -369,6 +432,12 @@ export class ClaudeMapper {
       case 'user': {
         const user = message as UserMessage
         if (!user.parent_tool_use_id && !user.agent_id) this.lastSentAt = Date.now()
+        if (user.refusal_retry === true) {
+          return [
+            this.notice(this.route(user), 'info', t('claude.refusal.retrying')),
+            ...this.user(user, false),
+          ]
+        }
         return this.user(user, false)
       }
       case 'system':
@@ -687,7 +756,7 @@ export class ClaudeMapper {
       message.message.model === SYNTHETIC_MODEL &&
       (replaying || message.error || sessionId !== this.sessionId)
     ) {
-      return []
+      return replaying || sessionId !== this.sessionId ? [] : this.refused(message)
     }
     const lane = message.agent_id ?? message.parent_tool_use_id ?? ''
     const rawMessageId = nonEmptyString(message.message.id)
@@ -788,7 +857,8 @@ export class ClaudeMapper {
     const out = output()
     const session = ctx.thread.session
     const sentAt = latestTime(timing.sentAt, session.turnStartedAt)
-    const sample = timeRequest(timing.tokens, sentAt, timing.startedAt, endedAt)
+    // message_start comes before any thinking, so nothing was written ahead of it.
+    const sample = timeRequest(timing.tokens, sentAt, timing.startedAt, endedAt, 0)
     const speed = sample && addSpeedSample(session.speed, sample, session.turnStartedAt)
     const last = session.lastRequest
     const lastRequest =
@@ -1362,10 +1432,25 @@ export class ClaudeMapper {
           },
         ]
       }
+      case 'thinking_tokens':
+        return this.thinkingTokens(message as ThinkingTokensMessage)
       case 'init':
         // A process that just started sends its first request now, not when the turn began.
         this.lastSentAt = Date.now()
+        this.refusal = null
         return []
+      case 'model_refusal_fallback':
+        return this.refusalFallback(message as ModelRefusalFallbackMessage)
+      case 'model_refusal_no_fallback': {
+        const refusal = { entryId: null as string | null, reasons: refusalReasons(message) }
+        this.refusal = refusal
+        return [this.refusalNotice(refusal, nonEmptyString(message.content))]
+      }
+      case 'informational': {
+        // The quieter levels are status lines Claude Code shows dimmed or not at all.
+        const text = nonEmptyString(message.content)?.trim()
+        return message.level === 'warning' && text ? [this.notice(parent, 'warning', text)] : null
+      }
       case 'session_state_changed':
         return []
       case 'hook_started':
@@ -1467,6 +1552,91 @@ export class ClaudeMapper {
     }
   }
 
+  /**
+   * A notice from Claude Code, which its history does not repeat: `after` has a replay keep it,
+   * and keeps it out of the folded steps.
+   */
+  private notice(
+    sessionId: string,
+    severity: 'info' | 'warning',
+    title: string,
+    description?: string,
+    added?: (id: string) => void,
+  ): Delivery {
+    return {
+      sessionId,
+      map: (ctx) => {
+        const out = output()
+        const id = ctx.nextId()
+        addEntry(ctx, out, {
+          kind: 'notice',
+          id,
+          severity,
+          title,
+          ...(description ? { description } : {}),
+          after: agentEntryBefore(ctx.thread),
+        })
+        added?.(id)
+        return out
+      },
+    }
+  }
+
+  /** Safeguards refused the request and another model answers it, from here on or just once. */
+  private refusalFallback(message: ModelRefusalFallbackMessage): Delivery[] | null {
+    const from = nonEmptyString(message.original_model)
+    const to = nonEmptyString(message.fallback_model)
+    if (!from || !to || message.direction === 'revert') return null
+    const names = { from: claudeModelName(from), to: claudeModelName(to) }
+    const title =
+      message.scope === 'local'
+        ? t('claude.refusal.switchedOnce', names)
+        : t('claude.refusal.switched', names)
+    const details = refusalDetails(refusalReasons(message), nonEmptyString(message.content))
+    return [this.notice(this.sessionId, 'info', title, details)]
+  }
+
+  private refusalNotice(
+    refusal: { entryId: string | null; reasons: string[] },
+    text: string | null,
+  ): Delivery {
+    return this.notice(
+      this.sessionId,
+      'warning',
+      t('claude.refusal.declined'),
+      refusalDetails(refusal.reasons, text),
+      (id) => (refusal.entryId = id),
+    )
+  }
+
+  /** Claude Code's own message for a refusal that ended the turn: what happened and what to do. */
+  private refused(message: AssistantMessage): Delivery[] {
+    const refusal = this.refusal
+    this.refusal = null
+    if (message.message.stop_reason !== 'refusal') return []
+    const text = blocksOf(message.message.content)
+      .flatMap((block) =>
+        block.type === 'text' ? [String((block as { text?: unknown }).text)] : [],
+      )
+      .join('\n')
+      .replace(/^API Error: /, '')
+    // A Claude Code that sends no `model_refusal_no_fallback` has only this message.
+    if (!refusal) return [this.refusalNotice({ entryId: null, reasons: refusalReasons({}) }, text)]
+    return [
+      {
+        sessionId: this.sessionId,
+        map: (ctx) => {
+          const out = output()
+          const id = refusal.entryId
+          if (id === null || ctx.thread.byId[id]?.kind !== 'notice') return out
+          const description = refusalDetails(refusal.reasons, text)
+          out.patches.push({ op: 'entry.update', id, changes: { description } })
+          return out
+        },
+      },
+    ]
+  }
+
   private trackHook(hookId: string, hook: ActiveHook): void {
     this.activeHooks.delete(hookId)
     this.activeHooks.set(hookId, hook)
@@ -1523,16 +1693,13 @@ export class ClaudeMapper {
       outcome === 'error' || (outcome !== 'cancelled' && exitCode !== null && exitCode !== 0)
     if (!failed) return []
 
-    const hookEvent = hookString(message.hook_event) ?? tracked?.hookEvent ?? null
     const hookName = hookString(message.hook_name) ?? tracked?.hookName ?? null
-    let command = hookString(message.command) ?? tracked?.command ?? null
-    if (!command && hookName) {
-      if (hookEvent && hookName.startsWith(`${hookEvent}:`)) {
-        command = hookString(hookName.slice(hookEvent.length + 1)) ?? hookName
-      } else {
-        command = hookName
-      }
-    }
+    const hook = describeHook({
+      hookEvent: hookString(message.hook_event) ?? tracked?.hookEvent,
+      hookName,
+      command: hookString(message.command) ?? tracked?.command,
+    })
+    const { hookEvent, command } = hook
     const source = hookString(message.source) ?? tracked?.source ?? null
     const stderr = hookString(message.stderr) ?? (tracked?.stderr.trim() ? tracked.stderr : null)
     const stdout = hookString(message.stdout) ?? (tracked?.stdout.trim() ? tracked.stdout : null)
@@ -1546,7 +1713,8 @@ export class ClaudeMapper {
     const dedupeKey = JSON.stringify([
       targetSession,
       hookEvent ?? '',
-      command ?? hookName ?? '',
+      hookName ?? '',
+      command ?? '',
       exitCode,
       stderr?.trim() ?? '',
       error?.trim() ?? '',
@@ -1565,15 +1733,12 @@ export class ClaudeMapper {
           ) {
             previous.count += 1
             const title = formatHookFailureTitle({
-              hookEvent,
-              hookName,
-              command,
+              ...hook,
               repeatCount: previous.count,
             })
             const markdown = formatHookFailureMarkdown({
-              hookEvent,
+              ...hook,
               hookName,
-              command,
               source,
               exitCode,
               stderr,
@@ -1595,11 +1760,10 @@ export class ClaudeMapper {
           }
 
           const id = ctx.nextId()
-          const title = formatHookFailureTitle({ hookEvent, hookName, command })
+          const title = formatHookFailureTitle(hook)
           const markdown = formatHookFailureMarkdown({
-            hookEvent,
+            ...hook,
             hookName,
-            command,
             source,
             exitCode,
             stderr,
@@ -1659,7 +1823,13 @@ export class ClaudeMapper {
           if (ctx.thread.session.title === title) return output()
           return {
             patches: [{ op: 'session.update', changes: { title, updatedAt: ctx.now } }],
-            effects: [{ kind: 'title', title }],
+            effects: [
+              {
+                kind: 'title',
+                title,
+                ...(renamedByMessage(title, ctx.thread) ? { byUser: true as const } : {}),
+              },
+            ],
           }
         },
       },
@@ -2120,10 +2290,18 @@ export class ClaudeMapper {
     messages: readonly StoredMessage[],
     prompter: { parentId: string; messageId: string } | null = null,
   ): Delivery[] {
+    return [...this.replayBatches(messages, prompter)].flat()
+  }
+
+  /** What `replay` gives, message by message. */
+  *replayBatches(
+    messages: readonly StoredMessage[],
+    prompter: { parentId: string; messageId: string } | null = null,
+  ): Generator<Delivery[]> {
     this.prompter = prompter
-    const deliveries: Delivery[] = []
     for (const message of messages) {
       if (message.parent_tool_use_id && !prompter) continue
+      const deliveries: Delivery[] = []
       const common = {
         parent_tool_use_id: null,
         uuid: message.uuid,
@@ -2136,8 +2314,8 @@ export class ClaudeMapper {
         const inner = message.message as UserMessage['message']
         deliveries.push(...this.user({ type: 'user', message: inner, ...common }, true))
       }
+      yield deliveries.filter((delivery) => delivery.sessionId === this.sessionId)
     }
-    return deliveries.filter((delivery) => delivery.sessionId === this.sessionId)
   }
 }
 

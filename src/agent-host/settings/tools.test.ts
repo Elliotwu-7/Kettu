@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { gateFor, type AccessTier } from '../permission-gates'
 import type { SettingsSnapshot } from '@shared/host-control'
+import type { ModeRank } from '@shared/permission-modes'
 import { DEFAULT_SETTINGS, type SettingsFile, type SettingsPatch } from '@shared/settings'
 import {
   CATALOG,
@@ -9,6 +10,8 @@ import {
   SETTINGS_SECTIONS,
   settingsPlace,
 } from '@shared/settings-catalog'
+import type { SettingChangeItem } from '@shared/thread'
+import { mergeSettings } from '../../main/settings-schema'
 import zhSettings from '@shared/locales/zh-CN/settings.json'
 import {
   CHANGE_SETTINGS,
@@ -152,6 +155,7 @@ describe('SettingsTools change_settings runtime value validation (#5289)', () =>
     expect(readFile().general.sessionTitles).toBe(false)
     expect(readFile().general.sendKey).toBe('mod-enter')
     expect(readFile().general.defaultAgent).toBeNull()
+    expect(readFile().general.defaultAgentUnset).toBe('ask')
     expect(readFile().startedSessions.working).toBe(5)
   })
 
@@ -396,6 +400,78 @@ describe('24-entry Settings nav regrouping, aliases, and zh-CN Model providers r
   })
 })
 
+describe('SettingsTools changes to several rows of one list', () => {
+  const caller = { sessionId: 's1', agentId: 'codex' as const, project: '/project' }
+
+  function makeStoredTools(directAccess: boolean, appearance: Partial<SettingsFile['appearance']>) {
+    let file: SettingsFile = structuredClone(DEFAULT_SETTINGS)
+    file.appearance = { ...file.appearance, ...appearance }
+    const recorded: SettingChangeItem[] = []
+    const snapshot = (): SettingsSnapshot => ({ file, facts: {}, desktop: true })
+    const tools = new SettingsTools({
+      platform: 'darwin',
+      read: async () => snapshot(),
+      apply: async (patch) => {
+        file = mergeSettings(file, patch)
+        return snapshot()
+      },
+      setPluginSetting: async () => {},
+      local: async () => ({
+        agents: [
+          { id: 'codex', name: 'Codex', harnessId: 'codex' },
+          { id: 'pi', name: 'Pi', harnessId: 'pi' },
+        ],
+        harnesses: [],
+        modes: {},
+        plugins: [],
+        facts: {},
+      }),
+      directAccess: () => directAccess,
+      ask: (_sessionId, { items }) => {
+        recorded.push(...items)
+        return { entryId: 'ask-1', answer: Promise.resolve({ decision: 'change' }) }
+      },
+      recorded: (_sessionId, items) => {
+        recorded.push(...items)
+        return 'rec-1'
+      },
+      settle: () => {},
+      open: () => true,
+      words: (key) => key,
+      english: (key) => key,
+    })
+    return { tools, recorded, file: () => file }
+  }
+
+  it.each([true, false])('applies and undoes every row (direct access: %s)', async (direct) => {
+    const h = makeStoredTools(direct, {
+      sidebarHidden: ['usage'],
+      fonts: { ui: 'Georgia' },
+    })
+    const before = structuredClone(h.file())
+    const res = await h.tools.call(caller, CHANGE_SETTINGS, {
+      changes: [
+        { id: 'appearance.sidebar-overview', value: false },
+        { id: 'appearance.sidebar-artifacts', value: false },
+        { id: 'appearance.sidebar-usage', value: true },
+        { id: 'agents.enabled:codex', value: false },
+        { id: 'agents.enabled:pi', value: false },
+        { id: 'appearance.font-code', value: 'Menlo' },
+        { id: 'appearance.font-ui', value: '' },
+      ],
+    })
+    expect(res.isError, JSON.stringify(res.content)).not.toBe(true)
+    expect(h.file().appearance.sidebarHidden).toEqual(['overview', 'artifacts'])
+    expect(h.file().disabledAgents).toEqual(['codex', 'pi'])
+    expect(h.file().appearance.fonts).toEqual({ code: 'Menlo' })
+
+    await h.tools.undo(h.recorded)
+    expect(h.file().appearance.sidebarHidden).toEqual(before.appearance.sidebarHidden)
+    expect(h.file().disabledAgents).toEqual(before.disabledAgents)
+    expect(h.file().appearance.fonts).toEqual(before.appearance.fonts)
+  })
+})
+
 describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot_work refusal', () => {
   const caller = { sessionId: 'bot-main-1', agentId: 'codex' as const, project: '/bot-space' }
 
@@ -626,5 +702,152 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
     )
     expect(h.recordedSpy).toHaveBeenCalledTimes(1)
     expect(res.structuredContent).toMatchObject({ changed: true })
+  })
+})
+
+describe('SettingsTools for a plugin, which asks nobody', () => {
+  const plugin = {
+    sessionId: 'plugin-caller:1:p0123456789ab',
+    project: '',
+    external: { starterId: 'plugin:p0123456789ab', label: 'Digest', transport: 'plugin' as const },
+  }
+
+  function setup(cloud = true, ceiling: ModeRank = 3) {
+    const applied: SettingsPatch[] = []
+    const read = async (): Promise<SettingsSnapshot> => ({
+      file: structuredClone({
+        ...DEFAULT_SETTINGS,
+        cloud: { ...DEFAULT_SETTINGS.cloud, enabled: cloud },
+      }),
+      facts: {},
+      desktop: true,
+    })
+    const tools = new SettingsTools({
+      platform: 'darwin',
+      read,
+      apply: async (patch) => {
+        applied.push(patch)
+        return read()
+      },
+      setPluginSetting: vi.fn(async () => {}),
+      pluginCeiling: async (pluginId, agentId) =>
+        pluginId === 'p0123456789ab' && agentId === 'claude-code' ? ceiling : 1,
+      local: async () => ({
+        agents: [{ id: 'claude-code', name: 'Claude Code', harnessId: 'claude-code' }],
+        harnesses: [],
+        modes: {
+          'claude-code': [
+            { value: 'default', name: 'Ask' },
+            { value: 'auto', name: 'Auto' },
+            { value: 'bypassPermissions', name: 'Full access' },
+          ],
+        },
+        plugins: [],
+        facts: {},
+      }),
+      directAccess: () => false,
+      gate: () => 'allow',
+      ask: () => {
+        throw new Error('A plugin has no session to ask in')
+      },
+      recorded: () => null,
+      settle: () => {},
+      open: () => false,
+      words: (key) => key,
+      english: (key) => key,
+    })
+    const change = async (id: string, value: unknown) => {
+      const result = await tools.call(plugin, CHANGE_SETTINGS, { changes: [{ id, value }] })
+      const [content] = result.content
+      return { failed: result.isError === true, text: content?.type === 'text' ? content.text : '' }
+    }
+    return { tools, applied, change }
+  }
+
+  it('refuses every row that is closed to plugins, with the reason, and changes nothing', async () => {
+    const { change, applied } = setup()
+    for (const [id, value] of [
+      ['remote.remote', true],
+      ['remote.direct', true],
+      ['remote.discoverable', true],
+      ['remote.relay', false],
+      ['general.strict-permissions', false],
+      ['browser.isolate-tabs', false],
+      ['browser.confirm-links', false],
+      ['computer-use.enabled', true],
+      ['general.cloud', false],
+      ['about.source', 'github'],
+    ] as const) {
+      const { failed, text } = await change(id, value)
+      expect(failed, id).toBe(true)
+      expect(text, id).toContain('closed to plugins: it is the user’s own answer')
+    }
+    // The Marketplace's catalog, which says what is recalled, has a row while the cloud is off.
+    const { text } = await setup(false).change('general.marketplace-catalog', false)
+    expect(text).toContain('closed to plugins')
+    // One closed row keeps the others of the call from changing.
+    const both = await setup().tools.call(plugin, CHANGE_SETTINGS, {
+      changes: [
+        { id: 'general.session-titles', value: false },
+        { id: 'remote.remote', value: true },
+      ],
+    })
+    expect(both.isError).toBe(true)
+    expect(applied).toEqual([])
+  })
+
+  it('takes a start mode up to Auto, and applies an open row without a card', async () => {
+    const { change, applied } = setup()
+    for (const mode of ['bypassPermissions', null]) {
+      const { failed, text } = await change('agents.start-mode:claude-code', mode)
+      expect(failed).toBe(true)
+      expect(text).toContain('a mode no wider than Auto')
+    }
+    expect(applied).toEqual([])
+    expect(await change('agents.start-mode:claude-code', 'auto')).toMatchObject({ failed: false })
+    const { failed, text } = await change('agents.idle-compact', true)
+    expect(failed).toBe(false)
+    expect(text).not.toContain('thread')
+    expect(applied).toEqual([
+      { startModes: { 'claude-code': 'auto' } },
+      { idleSessions: { compact: true } },
+    ])
+  })
+
+  // "Same as my new sessions" follows the start mode, so a plugin could let itself go further.
+  it('takes no start mode past what the user lets the plugin do, and none past Auto anyway', async () => {
+    const row = 'agents.start-mode:claude-code'
+    const asks = setup(true, 1)
+    const { failed, text } = await asks.change(row, 'auto')
+    expect(failed).toBe(true)
+    expect(text).toContain('The user lets this plugin set modes up to "ask"')
+    expect(asks.applied).toEqual([])
+    expect(await asks.change(row, 'default')).toMatchObject({ failed: false })
+
+    const full = setup(true, 4)
+    expect((await full.change(row, 'bypassPermissions')).text).toContain('no wider than Auto')
+    expect(full.applied).toEqual([])
+  })
+
+  it('lists the closed rows as ones it cannot change, and only to a plugin', async () => {
+    const { tools } = setup()
+    type Found = { id: string; change: string; access: string; values?: { value: unknown }[] }
+    const list = async (caller: Parameters<SettingsTools['call']>[0]) => {
+      const { structuredContent } = await tools.call(caller, FIND_SETTINGS, {})
+      return new Map((structuredContent as { rows: Found[] }).rows.map((row) => [row.id, row]))
+    }
+    const found = await list(plugin)
+    expect(found.get('remote.remote')).toMatchObject({
+      change: 'no',
+      access: expect.stringContaining('closed to plugins'),
+    })
+    expect(found.get('general.session-titles')).toMatchObject({ change: 'yes' })
+    expect(found.get('agents.start-mode:claude-code')).toMatchObject({
+      change: 'yes',
+      values: [{ value: 'default' }, { value: 'auto' }],
+    })
+    const session = await list({ sessionId: 's1', project: '/project' })
+    expect(session.get('remote.remote')).toMatchObject({ change: 'asks' })
+    expect(session.get('agents.start-mode:claude-code')!.values).toHaveLength(4)
   })
 })

@@ -36,6 +36,8 @@ import { Button } from '@renderer/components/ui/button'
 import { ProtectedSurface } from '@renderer/components/ui/protected-surface'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
+import { deliveryBaseName } from '@renderer/features/bots/bot-tasks'
+import { DeliveryMergeButton } from '@renderer/features/bots/delivery-merge-button'
 import { DecisionFullCard } from '@renderer/features/session/decision/decision-card'
 import { Entry } from '@renderer/features/session/entries/entry'
 import {
@@ -54,7 +56,6 @@ import { errorMessage, host } from '@renderer/lib/host'
 import { hostPath } from '@renderer/lib/host-paths'
 import { formatShortcut } from '@renderer/lib/platform'
 import { agentName } from '@renderer/stores/agents'
-import { useBotsStore } from '@renderer/stores/bots'
 import {
   focusSession,
   registerLiveViewer,
@@ -64,6 +65,7 @@ import {
 import { openTask } from '@renderer/stores/view'
 import { useHostName } from '@renderer/stores/window-host'
 import { useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
+import { answerDelivery } from '@renderer/features/bots/discard-work'
 import { HomeFacts } from './home-agent-message'
 import { blockingFactsOf } from './home-helpers'
 import {
@@ -916,7 +918,6 @@ export function NativeBotDeliveryDetail({
 }) {
   const { t } = useTranslation('overview')
   const { t: tb } = useTranslation('bots')
-  const deliveryAction = useBotsStore((s) => s.deliveryAction)
   const [busy, setBusy] = useState(false)
   const [noteText, setNoteText] = useState('')
   const delivery = request.delivery!
@@ -929,7 +930,7 @@ export function NativeBotDeliveryDetail({
     setBusy(true)
     const note = noteText.trim()
     try {
-      await deliveryAction(request.id, action)
+      if (!(await answerDelivery(request, action))) return
       if (note && request.sessionId) {
         await host('sessions.prompt', {
           sessionId: request.sessionId,
@@ -974,7 +975,7 @@ export function NativeBotDeliveryDetail({
       ? t('workbench.stage.botDeliveryContinue')
       : primaryAction === 'merge'
         ? delivery.base
-          ? t('workbench.stage.botDeliveryMerge', { base: delivery.base })
+          ? t('workbench.stage.botDeliveryMerge', { base: deliveryBaseName(delivery.base) })
           : t('workbench.stage.botDeliveryMergeAny')
         : t('workbench.stage.botDeliveryPushPr')
 
@@ -1069,26 +1070,30 @@ export function NativeBotDeliveryDetail({
           <Icon icon={Delete02Icon} size={13} />
           <span>{t('workbench.stage.botDeliveryDiscard')}</span>
         </Button>
-        <Button
+        <DeliveryMergeButton
           variant="default"
           size="sm"
           data-ov-primary=""
+          className="max-w-60"
           disabled={busy}
           onClick={() => void runAction(primaryAction)}
+          base={primaryAction === 'merge' ? delivery.base : null}
+          icon={
+            <Icon
+              icon={
+                primaryAction === 'continue'
+                  ? PlayIcon
+                  : primaryAction === 'merge'
+                    ? GitMergeIcon
+                    : GitPullRequestIcon
+              }
+              size={13}
+            />
+          }
+          label={primaryLabel}
         >
-          <Icon
-            icon={
-              primaryAction === 'continue'
-                ? PlayIcon
-                : primaryAction === 'merge'
-                  ? GitMergeIcon
-                  : GitPullRequestIcon
-            }
-            size={13}
-          />
-          <span>{primaryLabel}</span>
           <kbd className="k-ov-kbd">{shortcut}</kbd>
-        </Button>
+        </DeliveryMergeButton>
       </StageActionDock>
     </div>
   )

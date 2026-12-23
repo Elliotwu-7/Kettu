@@ -68,6 +68,8 @@ export {
 /** Bot 工作台单卡片容器的派生布局状态（仅在真正跨阈值或宽度被夹紧变化时才需要重渲）。 */
 export interface BotSheetLayout {
   floating: boolean
+  /** Whether the browser and Swarm drawers float over the chat too, by their own threshold. */
+  drawerFloating: boolean
   dockedWidth: number
   floatWidth: number
 }
@@ -103,12 +105,14 @@ export function resolveBotSheetLayout(sheetWidth: number, preferredWidth: number
   if (!Number.isFinite(sheetWidth) || sheetWidth <= 0) {
     return {
       floating: false,
+      drawerFloating: false,
       dockedWidth: preferredWidth,
       floatWidth: preferredWidth,
     }
   }
   return {
     floating: sheetWidth - preferredWidth < MIN_BOT_CHAT_WIDTH,
+    drawerFloating: resolveBotBrowserLayout(sheetWidth).overlay,
     dockedWidth: clampBotPanelWidth(preferredWidth, sheetWidth),
     floatWidth: Math.min(preferredWidth, Math.max(MIN_BOT_PANEL_WIDTH, sheetWidth - 12)),
   }
@@ -117,7 +121,10 @@ export function resolveBotSheetLayout(sheetWidth: number, preferredWidth: number
 /** 判断两次 Bot 单卡片派生布局是否视觉等价。 */
 export function sameBotSheetLayout(a: BotSheetLayout, b: BotSheetLayout): boolean {
   return (
-    a.floating === b.floating && a.dockedWidth === b.dockedWidth && a.floatWidth === b.floatWidth
+    a.floating === b.floating &&
+    a.drawerFloating === b.drawerFloating &&
+    a.dockedWidth === b.dockedWidth &&
+    a.floatWidth === b.floatWidth
   )
 }
 
@@ -327,6 +334,15 @@ export function setBotPanelView(botId: string, view: BotPanelView): void {
   useBotPanelStore.setState((s) => ({ view: { ...s.view, [botId]: view } }))
   save()
 }
+
+// The memory document covers the Bot's settings, so it closes when Back, Forward or a link shows them.
+useViewStore.subscribe((state, previous) => {
+  const { botManage } = state
+  if (!botManage || botManage === previous.botManage) return
+  useBotPanelStore.setState((s) =>
+    s.memoryDoc?.botId === botManage.botId ? { memoryDoc: null } : s,
+  )
+})
 
 function guardDismissingMemoryDoc(botId: string | null | undefined, proceed: () => void): void {
   const current = useBotPanelStore.getState().memoryDoc

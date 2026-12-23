@@ -21,6 +21,7 @@ import {
   type SkippedItem,
 } from '@shared/migration-contract'
 import { Icon } from '@renderer/components/affect/app-shell'
+import { Bar } from '@renderer/components/ui/bar'
 import { Dialog } from '@renderer/components/ui/dialog'
 import { RingSpinner } from '@renderer/components/ui/spinner'
 import { SetButton, SettingSwitch } from '@renderer/features/settings/controls'
@@ -50,6 +51,15 @@ type StepState = 'pending' | 'active' | 'done' | 'error'
 function newScanId(): string {
   return `mig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }
+
+/** Why an item was skipped, in the app's language; only `unsupported` needs its own reason. */
+const SKIP_REASONS = {
+  credential: 'settings:migration.wizard.skipReasons.credential',
+  'secret-memory': 'settings:migration.wizard.skipReasons.secret',
+  'auth-home': 'settings:migration.wizard.skipReasons.authHome',
+  'symlink-escape': 'settings:migration.wizard.skipReasons.outside',
+  unsupported: null,
+} as const satisfies Record<SkippedItem['category'], string | null>
 
 function summarizeSkipped(items: readonly SkippedItem[]): string {
   const labels = items.slice(0, 3).map((item) => item.label)
@@ -84,6 +94,31 @@ function MigrationWizardDialog({ wizard }: { wizard: MigrationWizardState }) {
   const [applyError, setApplyError] = useState<string | null>(null)
   const [receipt, setReceipt] = useState<MigrationApplyResult | null>(null)
   const [showSkippedDetails, setShowSkippedDetails] = useState(false)
+
+  const notImported = useMemo((): { label: string | null; reason: string }[] => {
+    if (!receipt) return []
+    return [
+      ...receipt.warnings.map((warning) => ({
+        label: warning.label ?? null,
+        reason: warning.message,
+      })),
+      ...receipt.skippedItems.map((item) => {
+        const key = SKIP_REASONS[item.category]
+        return { label: item.label, reason: key ? t(key) : item.reason }
+      }),
+    ]
+  }, [receipt, t])
+
+  /** A count's text, with how many were not imported, Kettu already had and came up again. */
+  const receiptValue = (imported: string, failed: number, existing: number, repeated = 0): string =>
+    [
+      imported,
+      failed > 0 ? t('settings:migration.wizard.receiptNotImported', { count: failed }) : null,
+      existing > 0 ? t('settings:migration.wizard.receiptExisting', { count: existing }) : null,
+      repeated > 0 ? t('settings:migration.wizard.receiptRepeated', { count: repeated }) : null,
+    ]
+      .filter((part) => part !== null)
+      .join(' · ')
 
   const activeScanRef = useRef<string | null>(null)
   const mountedRef = useRef(true)
@@ -264,22 +299,18 @@ function MigrationWizardDialog({ wizard }: { wizard: MigrationWizardState }) {
               {t('settings:migration.wizard.preparingSubtitle')}
             </SettingsDialogHeader>
             <SettingsDialogBody>
-              <div
-                className="k-mig-progress-track"
-                role="progressbar"
-                aria-valuenow={stepStates.percent}
-                aria-valuemin={0}
-                aria-valuemax={100}
-              >
-                <div className="k-mig-progress-fill" style={{ width: `${stepStates.percent}%` }} />
-              </div>
+              <Bar
+                className="k-mig-progress"
+                value={stepStates.percent}
+                label={t('settings:migration.wizard.preparingTitle', { tool: toolLabel })}
+              />
 
               <RowGroup>
                 <div className="k-mig-steps">
                   <ScanStepLine
                     state={stepStates.download}
                     label={
-                      progress?.version && progress.sizeBytes
+                      stepStates.download !== 'error' && progress?.version && progress.sizeBytes
                         ? t('settings:migration.wizard.stepDownloadDone', {
                             version: progress.version,
                             size: storageBytes(progress.sizeBytes),
@@ -290,7 +321,7 @@ function MigrationWizardDialog({ wizard }: { wizard: MigrationWizardState }) {
                   <ScanStepLine
                     state={stepStates.verify}
                     label={
-                      progress?.sha256Prefix
+                      stepStates.verify !== 'error' && progress?.sha256Prefix
                         ? t('settings:migration.wizard.stepVerifyDone', {
                             hash: progress.sha256Prefix,
                           })
@@ -389,6 +420,13 @@ function MigrationWizardDialog({ wizard }: { wizard: MigrationWizardState }) {
                                         <span className="k-mig-wizard__inline-note">
                                           {t('settings:migration.wizard.projectsAlreadyAdded', {
                                             count: preview.summary.projectsAlreadyAdded,
+                                          })}
+                                        </span>
+                                      )}
+                                      {(preview.summary.projectsRepeated ?? 0) > 0 && (
+                                        <span className="k-mig-wizard__inline-note">
+                                          {t('settings:migration.wizard.projectsRepeated', {
+                                            count: preview.summary.projectsRepeated,
                                           })}
                                         </span>
                                       )}
@@ -632,9 +670,15 @@ function MigrationWizardDialog({ wizard }: { wizard: MigrationWizardState }) {
                     {t('settings:migration.wizard.receiptProjects')}
                   </span>
                   <span className="k-mig-receipt-value">
-                    {t('settings:migration.wizard.receiptCount', {
-                      count: receipt.projectsAdded,
-                    })}
+                    {receiptValue(
+                      t('settings:migration.wizard.receiptCount', {
+                        count: receipt.projectsAdded,
+                      }),
+                      receipt.projectsFailed ?? 0,
+                      // An older host counts projects it could not find among these.
+                      receipt.projectsFailed === undefined ? 0 : receipt.projectsSkipped,
+                      receipt.projectsRepeated,
+                    )}
                   </span>
                 </div>
                 <div className="k-mig-receipt-row">
@@ -642,13 +686,17 @@ function MigrationWizardDialog({ wizard }: { wizard: MigrationWizardState }) {
                     {t('settings:migration.wizard.receiptSessions')}
                   </span>
                   <span className="k-mig-receipt-value">
-                    {receipt.sessionsImported > 0
-                      ? t('settings:migration.wizard.receiptSessionsDetail', {
-                          count: receipt.sessionsImported,
-                          native: receipt.sessionsNativeImported,
-                          replica: receipt.sessionsReplicaImported,
-                        })
-                      : t('settings:migration.wizard.receiptCount', { count: 0 })}
+                    {receiptValue(
+                      receipt.sessionsImported > 0
+                        ? t('settings:migration.wizard.receiptSessionsDetail', {
+                            count: receipt.sessionsImported,
+                            native: receipt.sessionsNativeImported,
+                            replica: receipt.sessionsReplicaImported,
+                          })
+                        : t('settings:migration.wizard.receiptCount', { count: 0 }),
+                      receipt.sessionsFailed,
+                      receipt.sessionsSkipped,
+                    )}
                   </span>
                 </div>
                 {receipt.botsCreated > 0 && (
@@ -691,18 +739,15 @@ function MigrationWizardDialog({ wizard }: { wizard: MigrationWizardState }) {
                 </div>
               </RowGroup>
 
-              {showSkippedDetails && receipt.skippedItems.length > 0 && (
+              {showSkippedDetails && notImported.length > 0 && (
                 <div
                   className="k-mig-skipped-list"
                   role="region"
                   aria-label={t('settings:migration.wizard.viewSkipped')}
                 >
-                  {receipt.skippedItems.map((item, idx) => (
-                    <div
-                      key={`${item.category}-${item.label}-${idx}`}
-                      className="k-mig-skipped-item"
-                    >
-                      <b>{item.label}</b>
+                  {notImported.map((item, idx) => (
+                    <div key={idx} className="k-mig-skipped-item">
+                      {item.label && <b>{item.label}</b>}
                       <small>{item.reason}</small>
                     </div>
                   ))}
@@ -719,7 +764,7 @@ function MigrationWizardDialog({ wizard }: { wizard: MigrationWizardState }) {
             <SettingsDialogFooter
               start={t('settings:migration.wizard.sourceUntouchedFooter', { tool: toolLabel })}
             >
-              {receipt.skippedItems.length > 0 && (
+              {notImported.length > 0 && (
                 <SetButton
                   variant="secondary"
                   onClick={() => setShowSkippedDetails((prev) => !prev)}

@@ -1,5 +1,8 @@
 // In-app events between parts of the interface that do not share a store.
 
+/** What a composer did with a captured area of the screen, or why it could not take it. */
+export type CaptureAnswer = { kind: 'attached' } | { kind: 'refused'; reason: string }
+
 export type AppEvent =
   | { kind: 'focus-composer'; sessionId?: string | null; paneId?: string | null }
   | { kind: 'focus-browser-address'; sessionId: string } // Mod+L typed in a session's browser page
@@ -8,6 +11,7 @@ export type AppEvent =
   | { kind: 'close-side-tab' } // Mod+W with the side panel used last
   | { kind: 'close-bottom-terminal-tab' } // Mod+W with the bottom terminal dock used last
   | { kind: 'close-host-file-browser' } // Mod+W while the remote host file browser dialog is open
+  | { kind: 'edit-folder-path' } // Mod+L while the folder dialog is open
   | { kind: 'new-browser-tab' } // Mod+T with the browser used last
   | { kind: 'insert-into-composer'; sessionId: string | null; text: string; paneId?: string | null }
   // A selected passage quoted into the session's composer as an inline quote chip.
@@ -46,6 +50,8 @@ export type AppEvent =
   | { kind: 'command-into-composer'; sessionId: string; name: string; skill?: boolean } // a sent command or skill, clicked
   // Sends what the session's composer holds, comments included, in the pane `paneId` or any.
   | { kind: 'send-composer'; sessionId: string; paneId: string | null }
+  // Continue at the end of a turn that stopped early, which the session's composer carries out.
+  | { kind: 'continue-turn'; sessionId: string; paneId: string | null }
   // Scrolls the thread to the passage a comment in the composer is on.
   | { kind: 'reveal-comment'; sessionId: string; paneId: string | null; commentId: string }
   // Scrolls the thread to a quoted passage and briefly highlights it.
@@ -63,6 +69,8 @@ export type AppEvent =
   // Written from outside its composer, which reloads it, and with `focus` takes the focus.
   | { kind: 'draft-written'; draft: string; focus?: true }
   | { kind: 'add-attachments' } // Mod+U: the composer's Add files or photos…
+  // A captured area of the screen: the composer in use passes `take` what it does with it.
+  | { kind: 'attach-capture'; file: File; take: (decide: () => CaptureAnswer) => void }
   | { kind: 'open-add-menu' } // Mod+Shift+A: the composer's plus menu
   | { kind: 'stash-prompt' } // Alt+Shift+S: stash focused draft or toggle its composer's stash tray
   | {
@@ -86,6 +94,8 @@ export type AppEvent =
   | { kind: 'sign-in-terminal'; panel: string; command: string; agentId: string }
   // The sign-in command's terminal exited, on the host `hostId` (null for this computer).
   | { kind: 'sign-in-finished'; agentId: string; hostId: string | null }
+  // The account was read again after it, or could not be.
+  | { kind: 'sign-in-checked'; agentId: string; hostId: string | null }
 
 const listeners = new Set<(event: AppEvent) => void>()
 

@@ -44,6 +44,7 @@ import {
   type TaskStatus,
   type TaskStepModelPolicy,
 } from '@shared/workflow'
+import type { WorktreeHold } from '@shared/git'
 import type { AgentId } from '@shared/thread'
 import type { WorktreeRecord } from '../storage'
 
@@ -58,6 +59,8 @@ export interface LaneRecord {
   /** The commit a parallel branch's worktree is cut from when its first step starts. */
   base: string | null
   state: 'open' | 'merged' | 'abandoned' | 'removed'
+  /** Why its worktree is still there although the branch is done with. */
+  kept?: WorktreeHold[]
   createdAt: number
 }
 
@@ -68,6 +71,16 @@ export interface PathBase {
   prefix: string
   /** The Git tree that holds them. */
   tree: string
+}
+
+export function isPathBases(value: unknown): value is PathBase[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (base) =>
+        isRecord(base) && isString(base.cwd) && isString(base.prefix) && isString(base.tree),
+    )
+  )
 }
 
 /** A pick held for a step that has not started: made by an agent ahead of it. */
@@ -114,6 +127,8 @@ export interface RoundRecord {
   merge: { lanes: string[]; conflicts: string[]; error: string | null } | null
   /** What the files it changed are found against; only on a step with `allowed_paths`, in Git. */
   pathBase?: PathBase[]
+  /** The paired computer recorded the files again for this round, which reuses its session. */
+  pathsRecorded?: boolean
   /** It was reminded once to report or pick after a turn ended without it. */
   reminded: boolean
   /** A turn started in its session since it began or was reminded. */
@@ -219,9 +234,18 @@ export interface TaskRecord {
   /** It needed the person when last looked at, so a notification went out. */
   needing: boolean
   from: { sessionId: string } | null
+  /**
+   * Whether the turn that started it was set off by someone else's text, which every step keeps;
+   * absent from records stored before 0.1.97.
+   */
+  outside?: boolean
+  /** Whether the session that started it had come through a channel, which every step keeps. */
+  channel?: true
   pinnedAt: number | null
   archivedAt: number | null
   unread: boolean
+  /** The user marked it unread, which only opening it, or writing in it, takes back. */
+  manualUnread?: true
   createdAt: number
   updatedAt: number
   endedAt: number | null
@@ -430,12 +454,8 @@ function isRound(value: unknown): value is RoundRecord {
         isStringList(merge.lanes) &&
         isStringList(merge.conflicts) &&
         isNullableString(merge.error))) &&
-    (value.pathBase === undefined ||
-      (Array.isArray(value.pathBase) &&
-        value.pathBase.every(
-          (base) =>
-            isRecord(base) && isString(base.cwd) && isString(base.prefix) && isString(base.tree),
-        ))) &&
+    (value.pathBase === undefined || isPathBases(value.pathBase)) &&
+    (value.pathsRecorded === undefined || typeof value.pathsRecorded === 'boolean') &&
     typeof value.reminded === 'boolean' &&
     typeof value.turned === 'boolean' &&
     (picks === null ||
@@ -600,9 +620,12 @@ export function taskRecordOf(value: unknown): TaskRecord | null {
         isNullableString(ending.error))) &&
     typeof value.needing === 'boolean' &&
     (value.from === null || (isRecord(value.from) && isString(value.from.sessionId))) &&
+    (value.outside === undefined || typeof value.outside === 'boolean') &&
+    (value.channel === undefined || value.channel === true) &&
     isNullableTime(value.pinnedAt) &&
     isNullableTime(value.archivedAt) &&
     typeof value.unread === 'boolean' &&
+    (value.manualUnread === undefined || value.manualUnread === true) &&
     isTime(value.createdAt) &&
     isTime(value.updatedAt) &&
     isNullableTime(value.endedAt)

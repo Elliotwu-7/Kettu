@@ -1,7 +1,15 @@
 // The Requests pane: each request the session made to its model, by turn, as the agent recorded
 // it. A row opens in place to its parameters, tokens, what it sent and received, and its records.
 
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  Component,
+  Fragment,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import {
   Alert02Icon,
   ArrowDown01Icon,
@@ -39,6 +47,7 @@ import {
 import type { SessionView } from '@shared/thread'
 import { Button } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
+import { RingSpinner } from '@renderer/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { KIND_GLYPH } from '@renderer/features/session/entries/tool-call-model'
 import {
@@ -64,11 +73,11 @@ import {
 import { cn } from '@renderer/lib/utils'
 import { panelSession } from '@renderer/stores/view'
 import { REQUESTS_ICON } from './icon'
-import { useModelRequests, useRequestRaw } from './use-model-requests'
+import { useModelRequests, useOlderInView, useRequestRaw } from './use-model-requests'
 import './requests-pane.css'
-import { paneGlide } from '@renderer/features/shell/pane-glide'
+import { rowGlide } from '@renderer/lib/row-glide'
 
-const REQUESTS_GLIDE = paneGlide('.kr-row', { own: '[data-open]' })
+const REQUESTS_GLIDE = rowGlide('.kr-row', '[data-open]')
 
 const ACTION_GLYPH: Record<RequestActionKind, IconSvgElement> = {
   thinking: KIND_GLYPH.think,
@@ -116,11 +125,11 @@ export default function RequestsPane({ panel }: { panel: string }) {
   const data = useModelRequests(sessionId)
   const running = session?.status === 'running'
   // An agent that does not count its requests has them all counted once every page is read.
-  const count =
-    data.overview?.requests ??
-    (data.overview && !data.more
-      ? data.turns.reduce((n, turn) => n + turn.requests.length, 0)
-      : null)
+  const held = data.turns.reduce((n, turn) => n + turn.requests.length, 0)
+  // A source that answers whole may have dropped some since its overview was read.
+  const count = data.whole
+    ? held
+    : (data.overview?.requests ?? (data.overview && !data.more ? held : null))
 
   let body: ReactNode
   if (data.available === false) {
@@ -163,6 +172,7 @@ export default function RequestsPane({ panel }: { panel: string }) {
         requests={count}
         more={data.more}
         loadingOlder={data.loadingOlder}
+        olderFailed={data.olderFailed}
         onOlder={data.loadOlder}
       />
     )
@@ -173,7 +183,7 @@ export default function RequestsPane({ panel }: { panel: string }) {
       {count !== null && data.source && (
         <p className="kr-head">
           {data.source === 'acp'
-            ? t('acp.summary', { count })
+            ? t(data.latest ? 'acp.summaryLatest' : 'acp.summary', { count })
             : running
               ? t('summaryLive', { count })
               : t('summary', { count, source: t(`source.${data.source}`) })}
@@ -207,6 +217,7 @@ function RequestList({
   requests,
   more,
   loadingOlder,
+  olderFailed,
   onOlder,
 }: {
   sessionId: string
@@ -220,12 +231,15 @@ function RequestList({
   requests: number | null
   more: boolean
   loadingOlder: boolean
+  olderFailed: boolean
   onOlder: () => void
 }) {
   const { t } = useTranslation('requests')
   const scroller = useRef<HTMLDivElement>(null)
   const sentinel = useRef<HTMLDivElement>(null)
   const [openRequest, setOpenRequest] = useState<string | null>(null)
+  // A request the source no longer holds closes with its row.
+  if (openRequest !== null && !holdsRequest(turns, openRequest)) setOpenRequest(null)
   const [systemOpen, setSystemOpen] = useState(false)
   const newest = turns.at(-1)?.id
   const [folded, setFolded] = useState<Record<string, boolean>>({})
@@ -240,30 +254,48 @@ function RequestList({
     scroller.current.scrollTop = scroller.current.scrollHeight
   }, [turns])
 
-  useEffect(() => {
+  // Older turns go in above the rows in view, which stay where they are. The browser's own scroll
+  // anchoring does not do this at the top of the list, or while what is above the turns shows.
+  const lastTop = useRef(0)
+  const firstRow = useRef<{ element: Element; offset: number } | null>(null)
+  useLayoutEffect(() => {
     const root = scroller.current
-    const target = sentinel.current
-    if (!root || !target || !more) return
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) onOlder()
-      },
-      { root, rootMargin: '200px 0px 0px 0px' },
-    )
-    observer.observe(target)
-    return () => observer.disconnect()
-  }, [more, onOlder])
+    const start = sentinel.current
+    if (!root || !start) return
+    const offsetOf = (element: Element) =>
+      element.getBoundingClientRect().top - start.getBoundingClientRect().bottom
+    // A page cut within a turn adds rows inside it, so an open turn is followed by its first row.
+    const turn = root.querySelector('.kr-turn')
+    const element = turn?.querySelector('.kr-row') ?? turn
+    const last = firstRow.current
+    if (last?.element.isConnected && last.element !== element) {
+      const added = offsetOf(last.element) - last.offset
+      if (added > 0) root.scrollTop = lastTop.current + added
+    }
+    lastTop.current = root.scrollTop
+    firstRow.current = element ? { element, offset: offsetOf(element) } : null
+  }, [turns, folded])
+
+  useOlderInView(scroller, sentinel, { more, loadingOlder, olderFailed, loadOlder: onOlder })
 
   return (
-    <div ref={scroller} className="kr-scroll">
+    <div
+      ref={scroller}
+      className="kr-scroll"
+      onScroll={(event) => {
+        lastTop.current = event.currentTarget.scrollTop
+      }}
+    >
       {source === 'acp' && (
-        <AcpBody
-          sessionId={sessionId}
-          turns={turns}
-          running={session?.status === 'running'}
-          openRequest={openRequest}
-          onToggle={(id) => setOpenRequest(openRequest === id ? null : id)}
-        />
+        <KeepPlace scroller={scroller} rows={turns}>
+          <AcpBody
+            sessionId={sessionId}
+            turns={turns}
+            running={session?.status === 'running'}
+            openRequest={openRequest}
+            onToggle={(id) => setOpenRequest(openRequest === id ? null : id)}
+          />
+        </KeepPlace>
       )}
       {source !== 'acp' && (
         <>
@@ -284,7 +316,22 @@ function RequestList({
             />
           )}
           <div ref={sentinel} className="kr-older">
-            {more ? (loadingOlder ? t('loadingOlder') : t('older')) : t('start')}
+            {olderFailed ? (
+              <span role="alert" className="kr-older__error">
+                {t('olderFailed')}
+                <Button size="xs" variant="outline" onClick={onOlder}>
+                  {t('error.retry')}
+                </Button>
+              </span>
+            ) : more ? (
+              loadingOlder ? (
+                t('loadingOlder')
+              ) : (
+                t('older')
+              )
+            ) : (
+              t('start')
+            )}
           </div>
           {turns.map((turn) => {
             const open = !isFolded(turn)
@@ -338,6 +385,47 @@ function RequestList({
   )
 }
 
+const holdsRequest = (turns: RequestTurn[], id: string): boolean =>
+  turns.some((turn) => turn.requests.some((request) => request.id === id))
+
+type Place = { element: Element; top: number }[]
+
+/**
+ * Keeps the rows in view where they are when `rows` changes, as when a source drops its oldest
+ * ones above them. Not every browser anchors the scroll itself. A class, since only a snapshot
+ * sees where the rows were just before the change.
+ */
+class KeepPlace extends Component<{
+  scroller: RefObject<Element | null>
+  rows: unknown
+  children: ReactNode
+}> {
+  override getSnapshotBeforeUpdate(previous: { rows: unknown }): Place | null {
+    const root = this.props.scroller.current
+    if (!root || previous.rows === this.props.rows) return null
+    const view = root.getBoundingClientRect()
+    const place: Place = []
+    for (const element of root.querySelectorAll('.kr-row, .kr-table-wrap > .kr-detail')) {
+      const { top, bottom } = element.getBoundingClientRect()
+      if (top >= view.bottom) break
+      if (bottom > view.top) place.push({ element, top })
+    }
+    return place
+  }
+
+  override componentDidUpdate(_props: unknown, _state: unknown, place: Place | null): void {
+    const root = this.props.scroller.current
+    const kept = place?.find(({ element }) => element.isConnected)
+    if (!root || !kept) return
+    const moved = kept.element.getBoundingClientRect().top - kept.top
+    if (moved !== 0) root.scrollTop += moved
+  }
+
+  override render(): ReactNode {
+    return this.props.children
+  }
+}
+
 /**
  * An ACP session: ACP reports each turn but not each request to the model, so a row is a turn,
  * read from the messages Kettu exchanged since it started.
@@ -370,6 +458,11 @@ function AcpBody({
   const usedTokens = all.some((r) => inputTotal(r.tokens) !== null)
     ? all.reduce((sum, r) => sum + (inputTotal(r.tokens) ?? 0) + (r.tokens.output ?? 0), 0)
     : null
+  // A count that leaves out what is no longer kept is only the least it can be.
+  const counted = (n: number, cut: boolean) =>
+    cut ? (n > 0 ? `${exactCount(n)}+` : '—') : exactCount(n)
+  const anyCut = all.some((r) => r.dropped)
+  const tokensCut = all.some((r) => r.dropped && inputTotal(r.tokens) === null)
   const cell = (label: string, value: ReactNode) => (
     <div>
       <small>{label}</small>
@@ -384,10 +477,22 @@ function AcpBody({
       </p>
       <div className="kr-totals">
         {cell(t('acp.turns'), exactCount(rows.length))}
-        {cell(t('acp.messages'), exactCount(all.reduce((sum, r) => sum + r.records, 0)))}
-        {cell(t('acp.tools'), exactCount(all.reduce((sum, r) => sum + tools(r), 0)))}
+        {cell(
+          t('acp.messages'),
+          exactCount(all.reduce((sum, r) => sum + r.records + (r.dropped ?? 0), 0)),
+        )}
+        {cell(
+          t('acp.tools'),
+          counted(
+            all.reduce((sum, r) => sum + tools(r), 0),
+            anyCut,
+          ),
+        )}
         {cell(t('acp.took'), spent > 0 ? shortDuration(spent) : null)}
-        {cell(t('acp.tokens'), usedTokens === null ? null : tokens(usedTokens, tokenUnit))}
+        {cell(
+          t('acp.tokens'),
+          usedTokens === null ? null : `${tokens(usedTokens, tokenUnit)}${tokensCut ? '+' : ''}`,
+        )}
       </div>
       <div ref={REQUESTS_GLIDE} className="kr-table-wrap">
         <div className="kr-cols" aria-hidden>
@@ -402,6 +507,7 @@ function AcpBody({
         {rows.map(({ turn, request }) => {
           const open = openRequest === request.id
           const live = request.status === 'running' && running
+          const cut = !!request.dropped
           return (
             <Fragment key={request.id}>
               <button
@@ -413,7 +519,7 @@ function AcpBody({
                 onClick={() => onToggle(request.id)}
               >
                 {live ? (
-                  <span className="kr-spin" aria-hidden />
+                  <RingSpinner aria-hidden />
                 ) : (
                   <Glyph icon={ArrowRight01Icon} size={12} className="kr-row__chev" />
                 )}
@@ -425,10 +531,15 @@ function AcpBody({
                     <Glyph icon={Alert02Icon} size={13} className="kr-bad" />
                   )}
                   <span className="kr-row__words">{turn.prompt || t('turnEarlier')}</span>
+                  {cut && (
+                    <span className="kr-more" title={t('acp.dropped', { count: request.dropped })}>
+                      {t('acp.cut')}
+                    </span>
+                  )}
                 </span>
-                <span className="kr-num tabular">{count(request.sent)}</span>
-                <span className="kr-num tabular">{count(request.received)}</span>
-                <span className="kr-num tabular">{tools(request)}</span>
+                <span className="kr-num tabular">{counted(count(request.sent), cut)}</span>
+                <span className="kr-num tabular">{counted(count(request.received), cut)}</span>
+                <span className="kr-num tabular">{counted(tools(request), cut)}</span>
                 <span className="kr-num tabular kr-faint">
                   {took(request) > 0 ? shortDuration(took(request)) : live ? '\u2026' : '\u2014'}
                 </span>
@@ -468,6 +579,12 @@ function AcpDetail({ sessionId, request }: { sessionId: string; request: ModelRe
         <p role="alert" className="kr-error">
           <Glyph icon={Alert02Icon} size={13} />
           {request.error}
+        </p>
+      )}
+      {!!request.dropped && (
+        <p className="kr-note">
+          <Glyph icon={InformationCircleIcon} size={14} />
+          {t('acp.dropped', { count: request.dropped })}
         </p>
       )}
       {inputTotal(request.tokens) !== null && <TokenSplit tokens={request.tokens} />}
@@ -771,7 +888,7 @@ function RequestRow({
         onClick={onToggle}
       >
         {running ? (
-          <span className="kr-spin" aria-hidden />
+          <RingSpinner aria-hidden />
         ) : (
           <Glyph icon={ArrowRight01Icon} size={12} className="kr-row__chev" />
         )}
@@ -1030,24 +1147,14 @@ function rawText(records: unknown[], folded: (n: number) => string): string {
 function RawJson({ sessionId, raw }: { sessionId: string; raw: string }) {
   const { t } = useTranslation('requests')
   const { t: ts } = useTranslation('session')
-  const { value, error, fullError, loadingFull, full, showFull } = useRequestRaw(sessionId, raw)
+  const { value, error, fullError, loadingFull, copying, copied, copyError, showFull, copy } =
+    useRequestRaw(sessionId, raw)
   const [linesFolded, setLinesFolded] = useState(true)
-  const [copied, setCopied] = useState(false)
   const view = resolveRequestRawView({ value, error, fullError, loadingFull })
   if (view.kind === 'error') return <p className="kr-error">{view.error}</p>
   if (view.kind === 'loading') return <Skeleton className="kr-skel-raw" />
   const code = rawText(view.value.records, (n) => `… ${bytes(n)} folded`)
   const { shown, hidden } = foldLines(code, linesFolded)
-  const copy = () => {
-    const loadWhole = view.value.folded ? full() : Promise.resolve(view.value)
-    loadWhole
-      .then((whole) => navigator.clipboard.writeText(JSON.stringify(whole.records, null, 2)))
-      .then(() => {
-        setCopied(true)
-        setTimeout(() => setCopied(false), 1500)
-      })
-      .catch(() => {})
-  }
   return (
     <BlockFrame
       className="kr-raw"
@@ -1071,8 +1178,17 @@ function RawJson({ sessionId, raw }: { sessionId: string; raw: string }) {
                   : t('detail.showFull')}
             </Button>
           )}
-          <BlockAction label={copied ? t('detail.copied') : t('detail.copy')} onClick={copy}>
-            <Glyph icon={copied ? Tick02Icon : Copy01Icon} size={14} />
+          <BlockAction
+            label={copying ? t('detail.copying') : copied ? t('detail.copied') : t('detail.copy')}
+            aria-busy={copying || undefined}
+            aria-disabled={copying || undefined}
+            onClick={copy}
+          >
+            {copying ? (
+              <RingSpinner aria-hidden />
+            ) : (
+              <Glyph icon={copied ? Tick02Icon : Copy01Icon} size={14} />
+            )}
           </BlockAction>
         </>
       }
@@ -1082,6 +1198,19 @@ function RawJson({ sessionId, raw }: { sessionId: string; raw: string }) {
           <Glyph icon={Alert02Icon} size={13} />
           <span>{t('detail.showFullFailed', { error: view.fullError })}</span>
         </p>
+      )}
+      {copyError !== null && (
+        <div role="alert" className="kr-raw-error" data-retry="">
+          <Glyph icon={Alert02Icon} size={13} />
+          <span>
+            {copyError.kind === 'read'
+              ? t('detail.copyReadFailed', { error: copyError.error })
+              : t('detail.copyWriteFailed')}
+          </span>
+          <Button size="xs" variant="outline" onClick={copy}>
+            {t('error.retry')}
+          </Button>
+        </div>
       )}
       <CodeBlock code={shown} language="json" lineNumbers />
       {hidden > 0 || !linesFolded ? (

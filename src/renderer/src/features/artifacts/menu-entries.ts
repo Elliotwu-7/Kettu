@@ -1,12 +1,14 @@
 import {
   ArrowRight01Icon,
   Clock01Icon,
+  Copy01Icon,
   Delete02Icon,
   Download04Icon,
   FolderOpenIcon,
   Image01Icon,
   LinkSquare02Icon,
   MessageAdd01Icon,
+  MessageEdit01Icon,
   PencilEdit02Icon,
   RefreshIcon,
   FolderExportIcon,
@@ -18,8 +20,10 @@ import { useTranslation } from 'react-i18next'
 import { NO_SESSION } from '@shared/artifacts'
 import type { ArtifactOfficeFile } from '@shared/artifact-office-file'
 import { EXPORT_FORMATS, type ArtifactTypeName } from '@shared/artifact-types'
+import { copyText } from '@renderer/features/settings/remote-web-admin'
 import { basename } from '@renderer/lib/format'
-import { artifactRefOf, errorMessage } from '@renderer/lib/host'
+import { useArtifactFormats } from '@renderer/features/slots/export-slot'
+import { artifactHost, artifactRefOf, errorMessage } from '@renderer/lib/host'
 import { i18n } from '@renderer/lib/i18n'
 import type { MenuItem } from '@renderer/components/affect/app-shell'
 import { progressToast, toast } from '@renderer/components/ui/toast'
@@ -29,8 +33,11 @@ import { useHostHas } from '@renderer/lib/host-features'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { openSessionWithArtifact } from '@renderer/stores/view'
 import { useArtifactPublished } from './artifact-host'
+import { savedVersion, takeVersion } from './canvas-unsaved'
 import { removeCard } from './card-dust'
-import { saveBack, stopSaveBackSync } from './save-back'
+import type { ArtifactKind } from './model'
+import { saveBack, saveBackBlocked, stopSaveBackSync } from './save-back'
+import { editInNewSession, referenceText } from './send-targets'
 
 /** Whether this browser can save a folder, which exporting a version of several files needs. */
 export function canSaveFolders(): boolean {
@@ -110,11 +117,17 @@ export interface MenuTarget {
   title: string
   /** The version the copies take: the latest on a card, the one shown in the viewer. */
   version: number
+  /** `version` is the latest, not an earlier one picked in the history. */
+  latest: boolean
   /** All its versions, for the permanent delete's warning. */
   versions: number
   /** The files of `version`, which a browser without a folder picker cannot export as several. */
   files: number
   sessionId: string
+  kind: ArtifactKind
+  /** The folder it is in: its project's, a Bot's space, or a scratch folder for No project. */
+  project: string
+  scratch: boolean
   deletedAt: number | null
   /** The type it was made from, which exports to its own formats; null for a page. */
   type?: ArtifactTypeName | null
@@ -178,6 +191,12 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
   const { onOpen, onReload, onVersionHistory, historyOpen, onDeleted, onDownloadPng, onShare } =
     options
 
+  const formats = useArtifactFormats(
+    target.deletedAt === null
+      ? { ...target, type: typed ?? (target.kind === 'web' ? 'page' : null) }
+      : null,
+  )
+
   if (target.deletedAt !== null) {
     return [
       {
@@ -204,6 +223,7 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
     ]
   }
 
+  const taken = { ...target, canvas: target.kind === 'canvas' }
   const noFolder = target.files > 1 && !canSaveFolders()
   const exports: Entry[] = typed
     ? EXPORT_FORMATS[typed]
@@ -236,19 +256,31 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
           icon: Download04Icon,
           disabled: noFolder,
           run: () =>
-            exportWith(target.title, () =>
-              window.kettu.artifacts.export(artifactRefOf(target.id), target.version),
+            exportWith(target.title, async () =>
+              window.kettu.artifacts.export(artifactRefOf(target.id), await savedVersion(taken)),
             ),
         },
       ]
+  for (const format of formats) {
+    exports.push({
+      key: `export-${format.key}`,
+      label: format.label,
+      note: format.plugin.title,
+      icon: format.icon,
+      run: format.open,
+    })
+  }
   const office = target.officeFile ?? null
   if (office) {
+    const blocked = saveBackBlocked(office)
     exports.push(
       {
         key: 'save-back',
         label: t('saveBack.menu', { file: basename(office.path) }),
         icon: FolderExportIcon,
         divider: true,
+        disabled: blocked !== undefined,
+        note: blocked,
         run: () => saveBack(target.id, target.version, office, office.sync),
       },
       {
@@ -256,6 +288,7 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
         label: t('saveBack.sync'),
         icon: RefreshIcon,
         checked: office.sync,
+        disabled: blocked !== undefined,
         note:
           !office.sync && office.stopped === 'changed' ? t('saveBack.stoppedChanged') : undefined,
         run: () =>
@@ -285,21 +318,38 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
       label: t('menu.openInBrowser'),
       icon: LinkSquare02Icon,
       run: () =>
-        void window.kettu.artifacts
-          .openExternal(artifactRefOf(target.id), target.version)
-          .catch(failed),
+        takeVersion(
+          taken,
+          (version) => window.kettu.artifacts.openExternal(artifactRefOf(target.id), version),
+          failed,
+        ),
     })
     entries.push({
       key: 'reveal',
       label: t('menu.showIn', { name: fileManagerName() }),
       icon: FolderOpenIcon,
       run: () =>
-        void window.kettu.artifacts.reveal(artifactRefOf(target.id), target.version).catch(failed),
+        takeVersion(
+          taken,
+          (version) => window.kettu.artifacts.reveal(artifactRefOf(target.id), version),
+          failed,
+        ),
     })
   }
   if (onShare) {
     entries.push({ key: 'share', label: t('menu.share'), icon: Share08Icon, run: onShare })
   }
+  entries.push({
+    key: 'copy-reference',
+    label: t('menu.copyReference'),
+    icon: Copy01Icon,
+    run: () =>
+      void copyText(referenceText(target, target.project, target.scratch)).then((copied) =>
+        copied
+          ? toast(t('menu.referenceCopied'))
+          : toast(t('menu.referenceCopyFailed'), undefined, { tone: 'warning' }),
+      ),
+  })
   entries.push(
     exports.length > 1
       ? {
@@ -342,6 +392,20 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
       run: () => openSessionWithArtifact(session.id, session.projectPath, target.id),
     })
   }
+  entries.push({
+    key: 'edit-new-session',
+    label: t('menu.editInNewSession'),
+    icon: MessageEdit01Icon,
+    run: () => {
+      const hostId = artifactHost(target.id)
+      void editInNewSession(target.project, {
+        id: target.id,
+        title: target.title,
+        kind: target.kind,
+        ...(hostId ? { hostId } : {}),
+      }).catch(failed)
+    },
+  })
   entries.push({
     key: 'delete',
     label: asks ? t('menu.deleteAsk') : t('menu.delete'),

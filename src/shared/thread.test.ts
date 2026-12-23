@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { continueResends, stoppedTurn, type StoppedTurnInput } from './continue-turn'
 import {
   applyPatchInPlace,
   applyPatches,
@@ -8,6 +9,7 @@ import {
   entryMessageId,
   failedAfterTurnEnd,
   failedTurnRetryContent,
+  fenceToolOutput,
   hasTrailingRetryableNotice,
   isAttachment,
   isDiffHunk,
@@ -20,6 +22,7 @@ import {
   isToolAutoReview,
   isToolContent,
   lastVisibleEntry,
+  OUTPUT_FENCE_RUN,
   kettuEventFrom,
   latestErrorNotice,
   outOfCreditTurn,
@@ -721,6 +724,8 @@ describe('isThreadEntry', () => {
       after: 'm:1',
     },
     { kind: 'compaction', id: 'c:1', status: 'completed', summary: '' },
+    { kind: 'compaction', id: 'c:2', status: 'completed', summary: '', trigger: 'idle' },
+    { kind: 'compaction', id: 'c:3', status: 'completed', summary: '', trigger: 'user' },
     { kind: 'turn_end', id: 'e:4', stopReason: 'end_turn', durationMs: 5 },
     { kind: 'turn_end', id: 'e:8', stopReason: 'cancelled', durationMs: 5, after: 't:1' },
     { kind: 'git', id: 'g:1', event: 'commit', commits: [{ oid: 'a', subject: 'b' }], more: 0 },
@@ -1165,6 +1170,9 @@ describe('isThreadEntry', () => {
     expect(isThreadEntry({ ...botTargetAccess, registerProjectOnly: false })).toBe(false)
     expect(isThreadEntry({ ...botTargetAccess, unregisterProjectOnly: true })).toBe(true)
     expect(isThreadEntry({ ...botTargetAccess, unregisterProjectOnly: false })).toBe(false)
+    const handoff = { botId: 'bot-2', name: 'Ops', handle: 'ops', text: 'Restart staging' }
+    expect(isThreadEntry({ ...botTargetAccess, handoff })).toBe(true)
+    expect(isThreadEntry({ ...botTargetAccess, handoff: { ...handoff, text: 1 } })).toBe(false)
     expect(
       isThreadEntry({
         ...botTargetAccess,
@@ -1699,6 +1707,70 @@ describe('retryableTurn', () => {
       session: { ...singleCardState.session, origin: 'subagent' },
     }
     expect(failedTurnRetryContent({ state: subagentState, older: null }, 'e:32')).toBeNull()
+  })
+})
+
+describe('a turn that stopped early (#9357)', () => {
+  const input = (overrides: Partial<StoppedTurnInput> = {}): StoppedTurnInput => ({
+    status: 'ready',
+    origin: 'user',
+    lastTurn: { reason: 'cancelled', endedAt: 5 },
+    ...overrides,
+  })
+
+  it('is one that was stopped, failed, hit a limit or was cut by a restart', () => {
+    expect(stoppedTurn(input())?.reason).toBe('cancelled')
+    expect(stoppedTurn(input({ lastTurn: { reason: 'failed', endedAt: 5 } }))?.reason).toBe(
+      'failed',
+    )
+    expect(stoppedTurn(input({ lastTurn: { reason: 'limit', endedAt: 5 } }))).toEqual({
+      key: 'limit:5',
+      reason: 'limit',
+      continuesAt: null,
+    })
+    expect(
+      stoppedTurn(input({ lastTurn: null, interrupted: { at: 7, reason: 'update' } }))?.reason,
+    ).toBe('interrupted')
+  })
+
+  it('is none that ended normally, still runs or waits for the user', () => {
+    expect(stoppedTurn(input({ lastTurn: { reason: 'end_turn', endedAt: 5 } }))).toBeNull()
+    expect(stoppedTurn(input({ lastTurn: undefined }))).toBeNull()
+    for (const status of ['running', 'awaiting_permission', 'starting'] as const) {
+      expect(stoppedTurn(input({ status }))).toBeNull()
+    }
+  })
+
+  it('leaves the button to Send once the composer holds a message', () => {
+    expect(stoppedTurn(input({ holdsMessage: true }))).toBeNull()
+  })
+
+  it('names the planned time, unless another agent takes over', () => {
+    const lastTurn = { reason: 'limit', endedAt: 5, continuesAt: 900 } as const
+    expect(stoppedTurn(input({ lastTurn }))?.continuesAt).toBe(900)
+    expect(stoppedTurn(input({ lastTurn, hasPendingSwitch: true }))?.continuesAt).toBeNull()
+  })
+
+  it('needs a session that takes a message', () => {
+    expect(stoppedTurn(input({ origin: 'subagent' }))).toBeNull()
+    expect(stoppedTurn(input({ heldOutside: true }))).toBeNull()
+    expect(stoppedTurn(input({ mustSwitch: true }))).toBeNull()
+    expect(stoppedTurn(input({ mustSwitch: true, hasPendingSwitch: true }))).not.toBeNull()
+    expect(stoppedTurn(input({ status: 'auth_required' }))).toBeNull()
+    expect(stoppedTurn(input({ status: 'auth_required', hasPendingSwitch: true }))).not.toBeNull()
+  })
+
+  it('sends the message again only when the failed turn left no work', () => {
+    const failed: ThreadEntry = {
+      kind: 'notice',
+      id: 'e:9',
+      severity: 'error',
+      title: 'The turn failed',
+      cause: 'turn_failed',
+    }
+    expect(continueResends(state([user, failed]))).toBe(true)
+    expect(continueResends(state([user, agent, failed]))).toBe(false)
+    expect(continueResends(state([user, agent]))).toBe(false)
   })
 })
 
@@ -3183,5 +3255,28 @@ describe('PendingPermission mcpTool validation (#8541)', () => {
         },
       }),
     ).toBe(false)
+  })
+})
+
+describe('fenceToolOutput', () => {
+  it.each([
+    ['plain text', 'a\nb', 3],
+    ['a fence of the same length', '```\na\n```', 4],
+    ['an indented fence after blank lines', 'a\n\n \t\n  `````\nb', 6],
+    ['a fence after each kind of line end', 'a\r```\u2028````\u2029`````\r\n``````', 7],
+    ['backticks inside a line', 'a ````` b', 3],
+    ['blank lines alone', '\n'.repeat(50), 3],
+  ])('puts a fence longer than any it holds around %s', (_name, text, length) => {
+    const fence = '`'.repeat(length)
+    expect(fenceToolOutput(text)).toBe(`${fence}\n${text.replace(/\n$/, '')}\n${fence}`)
+  })
+
+  it('reads each blank line once in its search for a fence', () => {
+    // An attempt starts at every line, so one that went on into the next lines would make output
+    // of blank lines take the square of its length.
+    for (const blank of ['\n', '  \n', '\t\n', '\r\n']) {
+      const [match] = `${blank.repeat(1_000)}  \`\`\``.matchAll(OUTPUT_FENCE_RUN)
+      expect(match?.[0]).toBe('  ```')
+    }
   })
 })

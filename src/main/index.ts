@@ -1,4 +1,4 @@
-import { mkdir, statfs } from 'node:fs/promises'
+import { access, mkdir, statfs } from 'node:fs/promises'
 import { homedir, hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -62,6 +62,7 @@ import type {
   PluginRemoteHostSummary,
   PluginRemoteInboxStatus,
 } from '@shared/plugin-remote'
+import type { PluginSlotKey } from '@shared/plugin-slot-key'
 import { parsePluginSyncBackendId } from '@shared/plugin-sync'
 import { PortRequestError } from '@shared/port-rpc'
 import { protocolBridgeFile } from '@shared/protocol-bridge'
@@ -89,13 +90,21 @@ import {
 } from './account/service'
 import { accountFile, loadAccountDeviceId } from './account/store'
 import { AgentFolders } from './agent-folders'
-import { AgentHost } from './agent-host'
+import { AgentHost, followProjectMoves } from './agent-host'
 import { Artifacts, disableDnsPrefetching } from './artifacts'
 import { artifactScheme } from './artifacts/protocol'
 import { RemoteArtifacts } from './artifacts/remote'
-import { GenUiFrames, genUiScheme, guardGenUiFrames, serveGenUiFrames } from './genui/frames'
+import {
+  GenUiFrames,
+  genUiHost,
+  genUiScheme,
+  guardGenUiFrames,
+  serveGenUiFrames,
+} from './genui/frames'
 import { renderDecisionHtmlPng } from './genui/render-png'
+import { appPageUrl, appScheme, serveAppPage } from './app-page'
 import { AppStateStore } from './app-state'
+import { cleanStaleMounts } from './appimage'
 import { BetaVerificationService } from './beta-verification'
 import {
   APP_USER_MODEL_ID,
@@ -134,13 +143,15 @@ import {
 } from './deep-link'
 import { findKettuDeepLinkInArgv } from '@shared/provider-links'
 import { broadcast, sendCommand } from './events'
-import { GlobalToggleShortcut, toggleMainWindow } from './global-shortcut'
+import { fullDiskAccessStatus } from './file-access'
+import { AreaCapture } from './area-capture'
+import { GlobalShortcut, toggleMainWindow } from './global-shortcut'
 import { HostAdmin } from './host-admin'
 import { HostMedia } from './host-media'
 import { HostSessions } from './host-sessions'
 import type { BotRemoteAnswer, BotRemoteCall } from '@shared/bots'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
-import type { HostEvent } from '@shared/agent-host'
+import { MAX_PINNED_MODELS, type HostEvent } from '@shared/agent-host'
 import {
   DYNAMIC_ISLAND_PLUGIN_ID,
   PROTOCOL_BRIDGE_PLUGIN_ID,
@@ -160,6 +171,8 @@ import {
   type NativePluginFetchResponse,
 } from './native-plugins/manifest'
 import { ensureProtocolBridge, registerProtocolBridge } from './native-plugins/protocol-bridge'
+import { keptRecalls, recallReader } from './native-plugins/recalls'
+import type { LogFn } from '../agent-host/storage'
 import {
   RemoteDesktopHostService,
   type RemoteDesktopLanePortMessage,
@@ -178,15 +191,14 @@ import { RELEASE_NOTES_CACHE_FILE } from './release-notes-cache'
 import { Reports } from './report'
 import { createStorageCleanupService } from './storage-cleanup'
 import { MediaGrants, mediaScheme, serveMedia } from './media'
+import { liveContents } from './live-contents'
 import { createLogger } from './log'
 import { installMenu, syncAlwaysOnTopMenu } from './menu'
+import { applyLoginItemChange, loginStart, syncLoginItemOnStartup } from './login-item'
+import { moveLocalState } from './local-state'
 import {
-  applyLoginItemChange,
-  isOpenedAtLogin,
-  startMode,
-  syncLoginItemOnStartup,
-} from './login-item'
-import {
+  closeReminder,
+  closeRemoteReminder,
   configureThemeSoundResolver,
   notifyAttention,
   notifyDiscovery,
@@ -254,7 +266,7 @@ import { computerModelForRun, readComputerModel as readSystemComputerModel } fro
 import { ComputerOverlay } from './computer-overlay'
 import { computerAppIcon, computerUseStatus, serveComputerCapture } from './computer-use'
 import { devicePlatformForRun, systemReleaseForRun } from './system-name'
-import { rendererPage } from './renderer'
+import { isBuiltRenderer, rendererPage, rendererRoot, switchToAppScheme } from './renderer'
 import { SettingsStore } from './settings'
 import { answerSettingsCall } from './settings-call'
 import { answerThemeCall } from './theme-call'
@@ -270,8 +282,9 @@ import {
 import { hasPendingFrame, isRevoked, watchSubframes } from './subframes'
 import { DeviceHost } from './device-host'
 import { PluginHost } from './plugin-host'
+import { desktopPluginSystem } from './plugin-system-desktop'
 import { TerminalHost } from './terminal-host'
-import { serveThemeAssets, themeScheme } from './theme-protocol'
+import { drawsThemes, serveThemeAssets, themeScheme } from './theme-protocol'
 import {
   hasSafeThemeFlag,
   THEME_STABILITY_MS,
@@ -281,11 +294,18 @@ import {
 import {
   readPluginThemes,
   readThemeFolder,
+  setThemeAppVersion,
   readThemeSources,
   readThemeTweaksFolder,
   ThemeStore,
 } from './themes'
-import { collectAllowedThemeIds, readThemeMix, resolveMixOwner } from '@shared/theme-mix'
+import { watchThemeFolder } from './theme-watch'
+import {
+  collectAllowedThemeIds,
+  readThemeMix,
+  resolveMixOwner,
+  themeChoice,
+} from '@shared/theme-mix'
 import { BUILTIN_THEME_ID, resolveThemeIcons } from '@shared/themes'
 import type { PowerState } from '@shared/ipc'
 import { KettuTray } from './tray'
@@ -311,12 +331,11 @@ import {
 } from './app-log'
 import { attachWindowsSessionEndListeners, WindowsSessionEndWatcher } from './windows-session-end'
 import { addLogSecret, flushLogSync, redactLogText } from '@shared/log/process-log'
-import { writeReport } from '@shared/log/report-bundle'
+import { settingsPatchForLog, writeReport } from '@shared/log/report-bundle'
 import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import {
   appFocused,
   applyAlwaysOnTop,
-  applySidebarStyle,
   applyTheme,
   applyWindowTheme,
   applyZoom,
@@ -329,14 +348,18 @@ import {
   isAppHidden,
   isAuxiliaryWindow,
   isHiddenOnClose,
+  isOverlayWindow,
+  isPanelWindow,
   reloadMainWindow,
   setBeforeShowWindow,
   setWindowHistoryHandler,
+  setTrayIcon,
   showMainWindow,
   watchTheme,
   watchWindowVisibility,
   WindowStateStore,
 } from './window'
+import { allowCallStacks, createWindowHangWatch, watchWindowHangs } from './window-hang'
 import { attachWindowShortcuts } from './window-shortcuts'
 
 // Outbound patch pace (ms) requested from remote hosts while all desktop windows are hidden/minimized.
@@ -347,12 +370,16 @@ const HIDDEN_LOCAL_PACE_MS = 2_000
 const log = createLogger('main')
 const actionLog = createLogger('action')
 
-// Chromium draws classic scrollbars with arrow buttons on Linux; overlay ones take no room and
-// fade when idle, as on macOS. Windows reads the feature before this code runs, so the renderer
-// draws its scrollbars there (globals.css).
-if (process.platform === 'linux') {
-  app.commandLine.appendSwitch('enable-features', 'OverlayScrollbar')
-}
+const chromiumFeatures = [
+  // Lets the app refuse a frame the keyboard by its `allow`, which this Chromium has off: a
+  // plugin's page may not take the focus from where the user types.
+  'BlockingFocusWithoutUserActivation',
+  // Chromium draws classic scrollbars with arrow buttons on Linux; overlay ones take no room and
+  // fade when idle, as on macOS. Windows reads the feature before this code runs, so the renderer
+  // draws its scrollbars there (globals.css).
+  ...(process.platform === 'linux' ? ['OverlayScrollbar'] : []),
+]
+app.commandLine.appendSwitch('enable-features', chromiumFeatures.join(','))
 
 // Set before anything reads the data folder and before the single-instance lock, which Electron
 // keys on it.
@@ -369,6 +396,30 @@ if (devUserData) {
   log.info(`Development run: data in ${devUserData}`)
 }
 
+/**
+ * Has the main window's page load over the app's scheme, once what it kept under its file's address
+ * has moved there. When that fails, this run opens the page from its file, where all of it still is.
+ */
+async function openWindowOverAppScheme(appState: AppStateStore): Promise<void> {
+  if (!isBuiltRenderer) return
+  try {
+    if (!appState.get().localStateMoved) {
+      const keptBefore = await access(join(app.getPath('sessionData'), 'Local Storage')).then(
+        () => true,
+        () => false,
+      )
+      const moved = keptBefore
+        ? await moveLocalState(join(rendererRoot, 'storage.html'), appPageUrl('storage.html'))
+        : 0
+      if (moved > 0) log.info(`Moved ${moved} items the window keeps on this device`)
+      appState.update({ localStateMoved: true })
+    }
+    switchToAppScheme()
+  } catch (error) {
+    log.error('Could not move what the window keeps on this device', error)
+  }
+}
+
 async function start(): Promise<void> {
   const userDataPath = app.getPath('userData')
   const themesDir = join(userDataPath, 'themes')
@@ -376,6 +427,7 @@ async function start(): Promise<void> {
   const themeSourcesFile = join(userDataPath, 'theme-sources.json')
   const pluginThemesFile = join(userDataPath, PLUGIN_THEMES_FILE)
   // Read while Electron starts, so the first window already has the right theme and bounds.
+  setThemeAppVersion(app.getVersion())
   const loading = Promise.all([
     SettingsStore.load(userDataPath),
     WindowStateStore.load(userDataPath),
@@ -447,7 +499,13 @@ async function start(): Promise<void> {
     (contents) => isRevoked(contents) || hasPendingFrame(contents),
     () => !!computerHold?.window,
   )
+  allowCallStacks(session.defaultSession, (url) => rendererPage(url) !== null)
+  const windowHangs = createWindowHangWatch(app.commandLine.hasSwitch('remote-debugging-port'))
   const [settings, windowState, appState, themeFolder, themeSources, pluginThemes] = await loading
+  if (isBuiltRenderer) {
+    serveAppPage(session.defaultSession, rendererRoot, (url) => rendererPage(url) === 'index')
+  }
+  const windowPageReady = openWindowOverAppScheme(appState)
   const themeTweaks = await readThemeTweaksFolder(
     themeTweaksDir,
     (id) =>
@@ -456,11 +514,7 @@ async function start(): Promise<void> {
       null,
     (id) => themeFolder.packageRoots?.get(id) ?? pluginThemes.packageRoots?.get(id) ?? null,
   )
-  const start = startMode(
-    process.platform,
-    isOpenedAtLogin(process.platform, process.argv, wasOpenedAtLogin),
-    settings.get().general.background,
-  )
+  const start = loginStart(settings.get(), wasOpenedAtLogin)
 
   // The system's languages are read once; macOS and Windows ask for a restart to change them.
   const systemLocale = matchLocale(app.getPreferredSystemLanguages())
@@ -480,7 +534,6 @@ async function start(): Promise<void> {
   })
   applyTheme(settings.get().appearance.theme)
   applyZoom(settings.get().appearance.zoom)
-  applySidebarStyle(settings.get().appearance.sidebarStyle)
   applyAlwaysOnTop(settings.get().appearance.alwaysOnTop)
   let browserSessionForProxyAuth: Electron.Session | null = null
   const proxyAuth = new CustomProxyAuthHandler({
@@ -632,6 +685,8 @@ async function start(): Promise<void> {
     })()
   }
   let trackedThemeId = settings.get().appearance.colorTheme
+  let configSyncRef: ConfigSyncService | null = null
+  let systemShuttingDown = false
   const themes = new ThemeStore(
     themeFolder,
     themeSources,
@@ -648,7 +703,10 @@ async function start(): Promise<void> {
         cloudEnabled: marketCatalogOn,
         signedIn: () => cloudOn() && accountRef?.status().state === 'signed-in',
       },
-      select: (id) => settings.update({ appearance: { colorTheme: id } }),
+      select: (id) => {
+        const { themeComponents } = settings.get().appearance
+        settings.update({ appearance: themeChoice(id, themes.state().installed, themeComponents) })
+      },
       changed: (state, chosen) => {
         if (!themes.isSafeMode() && state.chosen !== trackedThemeId) {
           trackedThemeId = state.chosen
@@ -663,6 +721,7 @@ async function start(): Promise<void> {
         applyWindowTheme(chosen)
         syncThemeDesktopIcons()
         broadcast('themes:changed', state)
+        configSyncRef?.localChanged()
         browserViewsRef.current?.lookChanged()
         computerOverlayRef.current?.settingsChanged()
         hostAdmin?.themesChanged(themes.hostThemes())
@@ -757,7 +816,7 @@ async function start(): Promise<void> {
     },
   })
   setBadgeEnabled(settings.get().notifications.badge)
-  // Shown while general.trayIcon is on, whatever Run in the background says. The updater is made later.
+  // Shown while general.trayIcon is on, whatever closing the window does. The updater is made later.
   let checkForUpdates = (): void => {}
   // Bound to hide covering BrowserViews once BrowserViews is created below.
   let reloadAppWindow = (target: BrowserWindow | null): boolean => reloadMainWindow(target)
@@ -805,7 +864,11 @@ async function start(): Promise<void> {
     },
     reloadWindow: () => {
       if (isAppQuitting()) return
-      const target = appWindows().find((win) => isRevoked(win.webContents)) ?? currentWindow()
+      const target =
+        appWindows().find((win) => {
+          const contents = liveContents(win)
+          return contents !== null && isRevoked(contents)
+        }) ?? currentWindow()
       if (!target) {
         showMainWindow()
         return
@@ -1137,13 +1200,19 @@ async function start(): Promise<void> {
     cipher: identityCipher,
     plainTextAllowed: false,
     servers: () => settings.get().marketplace.mcp,
-    changed: (contents) => hostRef.current?.pushMarketKeys(contents),
+    changed: (contents) => {
+      hostRef.current?.pushMarketKeys(contents)
+      configSyncRef?.localChanged()
+    },
     log: createLogger('market-keys'),
   })
   const sshSecrets = await SshSecretsStore.load({
     file: sshSecretsFile(userDataPath),
     cipher: identityCipher,
-    changed: (secrets) => hostRef.current?.pushSshSecrets(secrets),
+    changed: (secrets) => {
+      hostRef.current?.pushSshSecrets(secrets)
+      configSyncRef?.localChanged()
+    },
     log: createLogger('ssh-secrets'),
   })
   const sshVault = await SshVault.load({
@@ -1151,6 +1220,7 @@ async function start(): Promise<void> {
     secrets: sshSecrets,
     changed: (snapshot) => {
       hostRef.current?.pushSshVault(snapshot)
+      configSyncRef?.localChanged()
       broadcast('ssh-vault:changed', snapshot)
       hostAdmin?.sshVaultChanged(snapshot)
     },
@@ -1183,6 +1253,7 @@ async function start(): Promise<void> {
   let updaterMade: Updater | null = null
   const islandLog = createLogger('island')
   const nativePluginsLog = createLogger('native-plugins')
+  const logNativePlugins: LogFn = (level, message) => nativePluginsLog[level](message)
   // 客户端原生插件（Tier 3）通用宿主：负责按 OS 过滤目录、受管目录装卸、验签与生命周期管理。
   const nativePlugins = new ClientNativePluginHost({
     baseDir: join(app.getPath('userData'), 'native-plugins'),
@@ -1212,6 +1283,8 @@ async function start(): Promise<void> {
             : null,
     legacyDynamicIslandEnabled: () => settings.get().notifications.island,
     log: nativePluginsLog,
+    recalls: recallReader({ call: callMarket, allowed: marketCatalogOn, log: logNativePlugins }),
+    keptRecalls: () => keptRecalls(userDataPath, logNativePlugins),
     onChanged: (snapshot) => broadcast('native-plugins:changed', snapshot),
   })
   // 防止 nativePlugins 与 settings.notifications.island 双向同步时产生重入循环。
@@ -1284,7 +1357,15 @@ async function start(): Promise<void> {
       )
     },
     updateStatus: () => updaterMade?.getStatus() ?? null,
+    pluginLines: () =>
+      Object.entries(settings.get().appearance.pluginSlots)
+        .filter(([, shown]) => shown)
+        .map(([key]) => key as PluginSlotKey),
     noticeAction: (action) => {
+      if (typeof action === 'object') {
+        openTrayTarget(action)
+        return
+      }
       if (action !== 'restart') {
         sendCommand({ kind: action === 'usage' ? 'open-usage' : 'open-updates' })
         return
@@ -1341,7 +1422,10 @@ async function start(): Promise<void> {
       await island.stopAndWait()
     },
   })
-  registerProtocolBridge(nativePlugins, { appVersion: app.getVersion() })
+  registerProtocolBridge(nativePlugins, {
+    appVersion: app.getVersion(),
+    stop: () => agentHost.stopProtocolBridge(),
+  })
   const remoteDesktopSupported = process.platform === 'darwin' || process.platform === 'win32'
   const remoteDesktop = new RemoteDesktopHostService({
     supported: remoteDesktopSupported,
@@ -1415,7 +1499,9 @@ async function start(): Promise<void> {
   nativePluginsUpdateInterval.unref?.()
   nativeTheme.on('updated', () => island.appearanceChanged())
   nativeTheme.on('updated', () => agentHost.pushColorMode(colorMode()))
+  const stopWatchingThemes = watchThemeFolder(themesDir, () => themes.refresh({ rescan: true }))
   app.on('will-quit', () => {
+    stopWatchingThemes()
     clearTimeout(nativePluginsUpdateTimer)
     clearInterval(nativePluginsUpdateInterval)
     island.quit()
@@ -1433,7 +1519,6 @@ async function start(): Promise<void> {
   })
   let remoteHostRef: RemoteHost | null = null
   let inboxStatusRef: (() => Promise<HostInboxStatus>) | null = null
-  let configSyncRef: ConfigSyncService | null = null
   let sharingRef: Sharing | null = null
   const ownRelayCaps = new OwnRelayCapabilities()
   let ownRelayKeysRef: () => Readonly<Record<string, string>> = () => ({})
@@ -1518,6 +1603,7 @@ async function start(): Promise<void> {
     sshSecrets: () => sshSecrets.pushPayload(),
     onSshAudit: (record) => void sshAudit.append(record),
     onSshProbeResults: (results) => void sshVault.applyProbeResults(results),
+    onSyncedDataChanged: () => configSyncRef?.localChanged(),
     onBattery: () => (process.platform === 'win32' ? powerMonitor.isOnBatteryPower() : null),
     browserTabs: () => browserTabsReporter.takeLocalSnapshot(),
     browserBoundSessions: () =>
@@ -1526,6 +1612,8 @@ async function start(): Promise<void> {
         .filter((id) => !isDraftBrowserSession(id) && browserSessionHostOf(id) === null),
     onMarketOAuth: (serverId, state) => void marketKeys.setOAuth(serverId, state),
     openBrowser: (url) => shell.openExternal(url),
+    pluginSystem: (tell) =>
+      desktopPluginSystem({ settings: () => settings.get(), showKettu: showMainWindow, tell }),
     focusWindow: () => {
       showMainWindow()
       if (process.platform === 'darwin') app.focus({ steal: true })
@@ -1551,16 +1639,18 @@ async function start(): Promise<void> {
         () => null,
         (error: unknown) => (error as Error).message,
       ),
-    providerKey: (providerId, value) =>
-      marketKeys.setProviderKey(providerId, value).then(
+    providerKey: (providerId, value, addresses) =>
+      marketKeys.setProviderKey(providerId, value, addresses).then(
         () => null,
         (error: unknown) => (error as Error).message,
       ),
     onFirstStart: (harnesses) => settings.firstStart(harnesses),
+    onAgentUsed: (agentId) => settings.agentUsed(agentId),
     onPluginThemes: () =>
       void themes.refresh({ rescan: true }).catch((error: unknown) => {
         log.error('Could not read the themes plugins bring', error)
       }),
+    onPluginRecalls: (list) => void nativePluginsReady.then(() => nativePlugins.applyRecalls(list)),
     onPluginStateChanged: () => {
       const snapshot = agentHost.pluginPermissionSnapshot()
       remoteHostRef?.pushPluginPermissions(snapshot.permissions, snapshot.titles)
@@ -1645,7 +1735,10 @@ async function start(): Promise<void> {
     onSound: (scenario) => playScenarioSound(scenario, settings.get()),
     onWaiting: (sessions) => remoteHost.setWaiting(sessions),
     onLiveActivity: (activity) => remoteHost.setLiveActivity(activity),
-    onSeen: (sessionId) => remoteHost.seen(sessionId),
+    onSeen: (sessionId) => {
+      closeReminder(sessionId)
+      remoteHost.seen(sessionId)
+    },
     onBadge: (count) => setBadgeCount(count),
     onBusy: (counts) => tray.setBusy(counts),
     onProjects: (paths) => terminalHost.setProjects(paths),
@@ -1660,6 +1753,7 @@ async function start(): Promise<void> {
     onAuthCommands: (commands) => terminalHost.setAuthCommands(commands),
     onMediaGrant: (grant) => mediaGrants.add(grant),
     onMediaRevoke: (sessionId) => mediaGrants.revoke(sessionId),
+    onProjectMoves: followProjectMoves(settings, browserOrigins, terminalHost),
     onRoutinesWorking: (working) => idleSleepBlocker.setRoutinesWorking(working),
     onBotWorkWorking: (working) => idleSleepBlocker.setBotWorkWorking(working),
     onReady: () => {
@@ -1742,7 +1836,8 @@ async function start(): Promise<void> {
             await applyLoginItemChange(validated.general.openAtLogin, settings)
           }
         },
-        changed: (patch) => actionLog.info('settings.update', { patch, by: 'agent' }),
+        changed: (patch) =>
+          actionLog.info('settings.update', { patch: settingsPatchForLog(patch), by: 'agent' }),
         addAgent: async (harnessId, name, configDir) => {
           if (!agentFoldersRef) throw new Error('Agent registry is still starting.')
           agentFoldersRef.remember(configDir)
@@ -2111,6 +2206,7 @@ async function start(): Promise<void> {
     },
     event: (hostId, event) => {
       island.remoteEvent(hostId, event)
+      closeRemoteReminder(hostId, event)
       trayHostAgents?.event(hostId, event)
       const wantsBot = agentHost.wantsBotRemoteEvents
       const wantsBridge = agentHost.wantsHostBridgeEvents
@@ -2287,6 +2383,7 @@ async function start(): Promise<void> {
     broadcast('hosts:changed', hostsStatus())
     relayToken.update()
     configSyncRef?.onOnlinePeersChanged()
+    configSyncRef?.localChanged()
   }
   const readComputerModel = (): Promise<string> =>
     readSystemComputerModel(computerModelForRun, (model) => {
@@ -2700,6 +2797,7 @@ async function start(): Promise<void> {
         name: backend.name,
         kind: 'plugin',
         pluginId: backend.pluginId,
+        settingsRevision: backend.settingsRevision,
         ...(backend.description ? { description: backend.description } : {}),
         requiresPro: false,
       })),
@@ -2754,9 +2852,18 @@ async function start(): Promise<void> {
     broadcast('config-sync:changed', state)
     hostAdmin?.syncChanged(state)
   })
-  void configSync.start().catch((error: unknown) => {
-    configSyncLog.warn(`配置云同步初始化失败: ${String(error)}`)
-  })
+  void configSync
+    .start()
+    .then(() =>
+      configSync.startAutomatic({
+        hostReady: () => agentHost.state === 'ready',
+        online: () => net.isOnline(),
+      }),
+    )
+    .catch((error: unknown) => {
+      configSyncLog.warn(`配置云同步初始化失败: ${String(error)}`)
+    })
+  const genUiFrames = new GenUiFrames()
   const artifacts = new Artifacts({
     content: (ref, version) => {
       const { hostId, id } = artifactOn(ref)
@@ -2780,6 +2887,8 @@ async function start(): Promise<void> {
     },
     viewersDir: join(__dirname, '../viewers'),
     shortcuts: () => settings.get().shortcuts.overrides,
+    captureArea: () => settings.get().shortcuts.captureArea,
+    passesKeys: (frame) => genUiFrames.isPluginFrame(frame),
     exportVersion: (ref, version, format, sheet, results) => {
       const { hostId, id } = artifactOn(ref)
       return hostId === null
@@ -2789,7 +2898,6 @@ async function start(): Promise<void> {
   })
   await artifacts.install(session.defaultSession)
   renderArtifactFrame = (id, version, frame) => artifacts.renderFramePng(id, version, frame)
-  const genUiFrames = new GenUiFrames()
   serveGenUiFrames(session.defaultSession, genUiFrames)
   artifactsAccountChanged = () => artifacts.accountChanged()
   // The window's page only: the menu bar panel's shows no media.
@@ -2801,7 +2909,7 @@ async function start(): Promise<void> {
       isPreviewAsset: (id, asset) => themes.isPreviewAsset(id, asset),
       resolveAssetPath: (id, asset) => themes.resolvePackageAssetPath(id, asset),
     },
-    (url) => rendererPage(url) === 'index',
+    (url) => drawsThemes(rendererPage(url)),
   )
   // A session of its own, so publishing follows the proxy setting rather than the artifacts'
   // window proxy, and keeps no cookies or storage of its own.
@@ -2926,6 +3034,8 @@ async function start(): Promise<void> {
       browserTabsReporter.dispose()
       clockJump?.stop()
       betaVerificationRef?.stop()
+      // While the hosts still run, and never when the system is what waits.
+      if (!systemShuttingDown) await configSync.flushAutomatic()
       configSync.stop()
       account.stop()
       relayToken.stop()
@@ -3116,7 +3226,6 @@ async function start(): Promise<void> {
       ])
     },
     rebuildSearchIndex: () => agentHost.rebuildSearchIndex(),
-    pruneArchivedBotWork: (options) => agentHost.pruneArchivedBotWork(options),
     log: createLogger('storage-cleanup'),
   })
 
@@ -3152,9 +3261,12 @@ async function start(): Promise<void> {
         thumbnails: true,
         partThumbnails: true,
         pinnedModels: true,
+        refreshOptions: true,
+        maxPinnedModels: MAX_PINNED_MODELS,
         sessionImportV2: true,
         migration: true,
         drives: true,
+        places: true,
         mkdir: true,
         folderAttachments: true,
         fileAttachments: true,
@@ -3224,7 +3336,9 @@ async function start(): Promise<void> {
     toggleBrowserDevTools: () =>
       browserViews.toggleFocusedDevTools(webContents.getFocusedWebContents()),
     zoom: (step: ZoomStep) => {
-      settings.update({ appearance: { zoom: stepZoom(settings.get().appearance.zoom, step) } })
+      const zoom = stepZoom(settings.get().appearance.zoom, step)
+      settings.update({ appearance: { zoom } })
+      return zoom
     },
     alwaysOnTop: () => settings.get().appearance.alwaysOnTop,
     toggleAlwaysOnTop: () => {
@@ -3246,7 +3360,8 @@ async function start(): Promise<void> {
       (level, verbose) => agentHost.setLogLevel(level, verbose),
     )
   applyDiagnostics(settings.get().diagnostics.verboseUntil)
-  const globalToggleShortcut = new GlobalToggleShortcut({
+  const globalToggleShortcut = new GlobalShortcut({
+    name: 'toggle',
     registry: globalShortcut,
     onTrigger: () => {
       toggleMainWindow({
@@ -3265,11 +3380,39 @@ async function start(): Promise<void> {
         },
       })
     },
-    onStatusChange: (status) => broadcast('shortcuts:global-status-changed', status),
+    onStatusChange: (status) =>
+      broadcast('shortcuts:global-status-changed', { id: 'toggleWindow', status }),
   })
   globalToggleShortcut.sync(settings.get().shortcuts.toggleWindow)
+  const areaCapture = new AreaCapture({
+    platform: process.platform,
+    tempDir: app.getPath('temp'),
+    mayRecordScreen: () => systemPreferences.getMediaAccessStatus('screen') === 'granted',
+    onResult: () => {
+      if (isAppQuitting()) return
+      if (isAppHidden()) app.show()
+      sendCommand({ kind: 'area-captured' })
+      app.focus({ steal: true })
+    },
+  })
+  const globalCaptureShortcut = new GlobalShortcut({
+    name: 'area capture',
+    registry: globalShortcut,
+    onTrigger: () => {
+      if (!isAppQuitting()) void areaCapture.start()
+    },
+    onStatusChange: (status) =>
+      broadcast('shortcuts:global-status-changed', { id: 'captureArea', status }),
+  })
+  // Without the background switch the page handles the key itself, while Kettu has the focus.
+  const syncCaptureShortcut = ({ captureArea, captureAreaGlobal }: SettingsFile['shortcuts']) =>
+    globalCaptureShortcut.sync(
+      process.platform === 'darwin' && captureAreaGlobal ? captureArea : '',
+    )
+  syncCaptureShortcut(settings.get().shortcuts)
   settings.onChange((next, changed) => {
     broadcast('settings:changed', next)
+    configSync.localChanged()
     if (changed.has('appearance') || changed.has('general')) {
       browserViews.lookChanged()
       externalBrowser.lookChanged()
@@ -3291,6 +3434,7 @@ async function start(): Promise<void> {
     }
     if (changed.has('shortcuts')) {
       globalToggleShortcut.sync(next.shortcuts.toggleWindow)
+      syncCaptureShortcut(next.shortcuts)
     }
     if (
       !syncingIslandSetting &&
@@ -3379,7 +3523,6 @@ async function start(): Promise<void> {
       tray.setAppearance(next.appearance)
       applyTheme(next.appearance.theme)
       applyZoom(next.appearance.zoom)
-      applySidebarStyle(next.appearance.sidebarStyle)
       applyAlwaysOnTop(next.appearance.alwaysOnTop)
       syncAlwaysOnTopMenu(next.appearance.alwaysOnTop)
       themes.choose(next.appearance.colorTheme)
@@ -3387,7 +3530,7 @@ async function start(): Promise<void> {
     }
     if (changed.has('notifications')) setBadgeEnabled(next.notifications.badge)
     if (changed.has('general')) {
-      tray.setVisible(next.general.trayIcon)
+      setTrayIcon(tray, next.general.trayIcon, quitFlow.quitting)
     }
     if (changed.has('proxy')) {
       terminalHost.pushProxy(next.proxy)
@@ -3503,7 +3646,8 @@ async function start(): Promise<void> {
     storage: storageCleanup,
     island,
     nativePlugins,
-    globalShortcut: globalToggleShortcut,
+    globalShortcuts: { toggleWindow: globalToggleShortcut, captureArea: globalCaptureShortcut },
+    areaCapture,
     onRetryRelay: () => {
       avatars.resetRetryState()
       accountAvatars.resetRetryState()
@@ -3514,12 +3658,12 @@ async function start(): Promise<void> {
       pageHiddenByWindow.set(windowId, hidden)
       syncAllWindowPaces()
     },
+    onWindowContent: (contents, content) => windowHangs.setContent(contents, content),
   })
   if (trayPanel && trayHostAgents) registerTrayIpc(trayPanel, trayHostAgents)
   ipcReady = true
   installMenu(menuDeps)
 
-  let systemShuttingDown = false
   const handleQuerySessionEnd = (reasons?: readonly string[]): void => {
     markPendingSessionEnd(reasons)
   }
@@ -3551,6 +3695,8 @@ async function start(): Promise<void> {
   let stopWindowVisibilityWatch: (() => void) | null = null
   app.on('will-quit', () => {
     globalToggleShortcut.dispose()
+    globalCaptureShortcut.dispose()
+    areaCapture.dispose()
     stopWindowVisibilityWatch?.()
     stopWindowVisibilityWatch = null
     idleSleepBlocker.dispose()
@@ -3607,6 +3753,9 @@ async function start(): Promise<void> {
   })
 
   app.on('browser-window-created', (_, window) => {
+    if (isPanelWindow(window)) watchWindowHangs(windowHangs, window, 'panel')
+    else if (isOverlayWindow(window)) watchWindowHangs(windowHangs, window, 'floating')
+    else if (!isAuxiliaryWindow(window)) watchWindowHangs(windowHangs, window, 'main')
     // Skip offscreen windows, the menu bar tray panel, computer-use overlays, hidden browser hosts,
     // and detached DevTools windows.
     if (isAuxiliaryWindow(window)) {
@@ -3621,18 +3770,19 @@ async function start(): Promise<void> {
     windowsSessionEnd?.dispose()
     // Handle revoked-window recovery reloads and dev/debug DevTools shortcuts without globally
     // suppressing Ctrl+R in packaged builds so terminals keep shell reverse history search (^R).
-    attachWindowShortcuts(window.webContents, {
+    const contents = window.webContents
+    attachWindowShortcuts(contents, {
       isPackaged: app.isPackaged,
       isDebugRun: isDebugRun(),
-      isRevoked: () => isRevoked(window.webContents),
+      isRevoked: () => isRevoked(contents),
       reloadWindow: () => {
         reloadAppWindow(window)
       },
       toggleDevTools: () => {
-        window.webContents.toggleDevTools()
+        contents.toggleDevTools()
       },
     })
-    watchConsole(window.webContents, 'renderer')
+    watchConsole(contents, 'renderer')
     quitFlow.watchWindow(window)
     // 在 quitFlow 之后监听 close：若最后一个主窗口真实关闭且应用留在后台，则先将活跃 Agent 浏览器迁入隐藏宿主
     window.on('close', (event) => {
@@ -3643,19 +3793,20 @@ async function start(): Promise<void> {
         browserViews.parkDrivingViews(window)
       }
     })
-    watchSubframes(window.webContents, {
-      isOpenedArtifact: (url) => artifacts.origins.isOpenedIn(window.webContents, url),
-      isOpenedIsolatedFrame: (url) => genUiFrames.isOpenedIn(window.webContents, url),
+    watchSubframes(contents, {
+      isOpenedArtifact: (url) => artifacts.origins.isOpenedIn(contents, url),
+      isOpenedIsolatedFrame: (url) => genUiFrames.isOpenedIn(contents, url),
+      mayHoldFrames: (url) => genUiFrames.kindOf(genUiHost(url) ?? '') === 'plugin',
       onRevoked: () => {
         browserViews.hideWindow(window)
-        agentHost.revoke(window.webContents)
-        terminalHost.revoke(window.webContents)
-        deviceHost.revoke(window.webContents)
+        agentHost.revoke(contents)
+        terminalHost.revoke(contents)
+        deviceHost.revoke(contents)
       },
     })
-    artifacts.watchWindow(window.webContents)
-    genUiFrames.watch(window.webContents)
-    guardGenUiFrames(window.webContents)
+    artifacts.watchWindow(contents)
+    genUiFrames.watch(contents)
+    guardGenUiFrames(contents)
     window.once('show', () => applyBadgeTo(window))
     window.on('focus', () => cancelPendingSessionEnd())
     const wakeWindow = (): void => {
@@ -3697,6 +3848,7 @@ async function start(): Promise<void> {
   })
   powerMonitor.on('shutdown', () => handleSystemShutdown())
   powerMonitor.on('suspend', () => {
+    windowHangs.setSuspended(true)
     betaVerification.pause()
     account.onSuspend()
     agentHost.power('suspend')
@@ -3726,6 +3878,7 @@ async function start(): Promise<void> {
     account.retryAvatar()
     relayToken.resume()
     remoteHost.resume()
+    configSync.resumed()
     externalBrowser.probeExtensionsOnResume()
   }
   clockJump = watchClockJump((jumpMs) => {
@@ -3733,6 +3886,7 @@ async function start(): Promise<void> {
     resumeConnections(jumpMs)
   })
   powerMonitor.on('resume', () => {
+    windowHangs.setSuspended(false)
     clockJump?.reset()
     resumeConnections()
   })
@@ -3749,6 +3903,7 @@ async function start(): Promise<void> {
   // After the paired devices are read, which an offer depends on.
   void remoteHost.setEnabled(settings.get().remote.enabled).finally(() => remoteOffers.start())
   watchPresence((present) => remoteHost.setPresent(present))
+  await windowPageReady
   const window = createMainWindow(start)
   let shortcutSyncScheduled = false
   let hiddenShortcutSyncTimer: ReturnType<typeof setTimeout> | null = null
@@ -3771,8 +3926,15 @@ async function start(): Promise<void> {
       deferredServicesTimer = null
     }
     updater.start()
+    if (process.platform === 'linux') {
+      void cleanStaleMounts({ log }).catch((error: unknown) =>
+        log.warn(`Could not look for mounts left by earlier versions: ${String(error)}`),
+      )
+    }
     browserExtensionUpdater.start()
     betaVerification.start()
+    // Remembers access that works now, so that a later refusal reads as stale.
+    void fullDiskAccessStatus()
     scheduleShortcutSync()
   }
   if (start === 'hidden') {
@@ -3823,7 +3985,13 @@ if (!app.requestSingleInstanceLock(lockData())) {
   // misleading startup headers or race on log file rotation and pruning with the primary process.
   openAppLog(devUserData ?? (userDataSwitch.trim() ? app.getPath('userData') : null), isDebugRun())
   // Before the app is ready, and only once.
-  protocol.registerSchemesAsPrivileged([artifactScheme, mediaScheme, genUiScheme, themeScheme])
+  protocol.registerSchemesAsPrivileged([
+    appScheme,
+    artifactScheme,
+    mediaScheme,
+    genUiScheme,
+    themeScheme,
+  ])
   disableDnsPrefetching()
   startDebugMode(logsFolder())
   start().catch((error: unknown) => {

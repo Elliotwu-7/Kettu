@@ -5,6 +5,7 @@ import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   AgentProtocol,
+  AgentStatus,
   HarnessReason,
   InstalledCli,
   LimitsReason,
@@ -69,6 +70,13 @@ import { VTCODE } from './agents/vtcode'
 import { ZCODE } from './agents/zcode'
 import { listArchiveInstalls, programPath, type InstalledArchive } from './archive-install'
 import type { BinaryInstalls } from './binary-install'
+import {
+  commandOf,
+  fileState,
+  installedPackages,
+  locateChosen,
+  type InstalledPackage,
+} from './chosen-program'
 import type { AdapterLookup } from './codex-binary'
 import { isDesktopAppBinary } from './desktop-app-binary'
 import { findCommand, findCommands, needsShell, type Env } from './find-command'
@@ -183,6 +191,10 @@ export interface AgentDefinition {
   id: HarnessId
   name: string
   registryId: string
+  /** The plugin that added it, for one that is not Kettu's own. */
+  plugin?: NonNullable<AgentStatus['plugin']>
+  /** Variables its process gets and no command line shows, since they may hold secrets. */
+  launchEnv?: Readonly<Record<string, string>>
   /** The protocol it speaks; ACP when not given. */
   protocol?: AgentProtocol
   /**
@@ -285,9 +297,10 @@ export interface AgentDefinition {
   sharesSignIn?: true
   /**
    * A sign-in method that reads a key Kettu keeps from `variable`: shown as a key, and run once the
-   * key is set, since the agent switches to the key only through `authenticate`.
+   * key is set, since the agent switches to the key only through `authenticate`. `name` is what the
+   * agent calls it, for before its first start, when it has declared no methods yet.
    */
-  keySignIn?: { method: string; variable: string }
+  keySignIn?: { method: string; variable: string; name: string }
   /** Its sign-in runs the program itself in a terminal, in place of the declared `replaces`. */
   terminalSignIn?: { replaces: readonly string[] }
   /**
@@ -295,6 +308,12 @@ export interface AgentDefinition {
    * declare, offered first, each with the agent's folder.
    */
   terminalLogins?: readonly TerminalLogin[]
+  /**
+   * Its own commands that only add instructions to the prompt and that it takes together at the
+   * start of one message, so the composer stacks them. List one only when the harness's own
+   * documents or files show both; every other command stays one at a time.
+   */
+  stackableCommands?: readonly string[]
   /** 是否支持从本地会话存储直接读取精确上下文分类构成（无需中断当前回合）。 */
   readsContext?: boolean
   /** 是否在上下文弹窗中展示可加载 Skills 与 MCP 工具定义的 token 估算。 */
@@ -619,6 +638,9 @@ export interface UnusedProgram {
   why: UnusedProgramReason
 }
 
+/** The program picked in Settings, in an app package whose update moved it, and where it is now. */
+export type MovedBinary = NonNullable<AgentStatus['movedBinary']>
+
 export type Detection =
   // `spec` is null for a package agent until its pinned version, or a newer one, is installed.
   | {
@@ -638,6 +660,7 @@ export type Detection =
        */
       release?: { version: string; dir: string | null }
       unused?: UnusedProgram
+      movedBinary?: MovedBinary
     }
   | {
       state: 'not-installed' | 'node-missing' | 'node-outdated'
@@ -648,6 +671,7 @@ export type Detection =
       /** True when `cli` is a custom launcher/wrapper rather than the harness's own CLI binary. */
       cliCustomLauncher?: true
       unused?: UnusedProgram
+      movedBinary?: MovedBinary
     }
 
 /**
@@ -764,6 +788,8 @@ export interface DetectContext {
   /** Asks a CLI its version; without it, no installed CLI is looked for. */
   probeCli?: CliProbe
   cliFiles?: CliFiles
+  /** The installed versions of a Windows app package; asked of Windows when not given. */
+  packages?(name: string): Promise<InstalledPackage[]>
 }
 
 async function isFile(file: string): Promise<boolean> {
@@ -1152,6 +1178,48 @@ function chosenUnusable(def: AgentDefinition, chosen: string): Unavailable {
   }
 }
 
+/** The program picked in Settings is no longer where it was; one of its name may be on PATH. */
+async function chosenGone(
+  def: AgentDefinition,
+  chosen: string,
+  ctx: DetectContext,
+): Promise<Unavailable> {
+  const found = await sameNameOnPath(def, chosen, ctx)
+  const words = { agent: def.name, path: chosen }
+  return {
+    state: 'not-installed',
+    detail: found
+      ? t('detect.programGoneFound', { ...words, found })
+      : t('detect.programGone', words),
+    reason: {
+      kind: 'cannot-run',
+      why: t('detect.why.chosenGone', { path: chosen }),
+      missing: { path: chosen, found },
+    },
+  }
+}
+
+/** The first program on PATH of the picked one's name that the harness could run. */
+async function sameNameOnPath(
+  def: AgentDefinition,
+  chosen: string,
+  ctx: DetectContext,
+): Promise<string | null> {
+  const files = ctx.cliFiles ?? CLI_FILES
+  for await (const file of findCommands(commandOf(chosen, ctx.platform), ctx)) {
+    if (await isDesktopApp(file, ctx)) continue
+    if (
+      def.cli?.requiresNativeWindowsBinary &&
+      needsShell(file, ctx.platform) &&
+      !(await def.cli.resolve(file, ctx.platform, files, ctx.node.nodePath, ctx.env))
+    ) {
+      continue
+    }
+    return file
+  }
+  return null
+}
+
 /** Whether `file` is a desktop GUI application binary rather than a CLI executable. */
 function isDesktopApp(file: string, ctx: DetectContext): Promise<boolean> {
   return ctx.isDesktopApp ? ctx.isDesktopApp(file) : isDesktopAppBinary(file, ctx.platform)
@@ -1234,6 +1302,24 @@ function nodeMissing(
  * install of its command when Kettu runs its version.
  */
 export async function detectAgent(def: AgentDefinition, ctx: DetectContext): Promise<Detection> {
+  const chosen = ctx.binaryOverride
+  if (!chosen) return detectProgram(def, ctx)
+  const files = ctx.cliFiles ?? CLI_FILES
+  const located = await locateChosen(chosen, {
+    platform: ctx.platform,
+    fileState: async (file) =>
+      (await ctx.isExecutable(file)) || (await files.isFile(file)) ? 'there' : fileState(file),
+    packages: ctx.packages ?? ((name) => installedPackages(name, ctx.env)),
+  })
+  if (located === null) return chosenGone(def, chosen, ctx)
+  const detection = await detectProgram(def, { ...ctx, binaryOverride: located })
+  return located === chosen
+    ? detection
+    : { ...detection, movedBinary: { from: chosen, to: located } }
+}
+
+/** Finds what the harness needs, with the program picked in Settings where it is now. */
+async function detectProgram(def: AgentDefinition, ctx: DetectContext): Promise<Detection> {
   const { launch } = def
   const chosen = ctx.binaryOverride
   if (chosen && (launch.kind === 'package' || launch.kind === 'uvx')) {

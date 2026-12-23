@@ -24,6 +24,7 @@ import {
   type BotRequestSourceKind,
   type BotSshGrantLevel,
   type BotTemporaryGrant,
+  type BotWorkOrigin,
   upgradeBotGrantLevel,
 } from './bots'
 import {
@@ -299,6 +300,35 @@ export function scopeLevelOf(level: Exclude<BotGrantLevel, 'full'>): PermissionS
 
 export function grantLevelOfScope(level: PermissionScope['level']): BotGrantLevel {
   return level === 'edit' ? 'write' : level
+}
+
+/**
+ * What a Bot's routine runs at: its chosen mode capped to the Bot's grant for the target, or without
+ * one its scope capped to the grant, which is `BOT_WORKSPACE_LEVEL` in the Bot's own workspace.
+ */
+export function botRoutineLevel(input: {
+  permissionMode: WorkflowPermissionMode | null | undefined
+  scope: PermissionScope
+  grantLevel: BotGrantLevel
+  workspace: boolean
+}): {
+  permissionMode: WorkflowPermissionMode | null
+  level: BotGrantLevel
+  scope: PermissionScope
+} {
+  const permissionMode = capBotRoutinePermissionMode(input.permissionMode, input.grantLevel)
+  const level =
+    permissionMode !== null
+      ? grantLevelOfWorkflowPermission(permissionMode)
+      : minGrantLevel(
+          input.workspace ? BOT_WORKSPACE_LEVEL : input.grantLevel,
+          grantLevelOfScope(input.scope.level),
+        )
+  return {
+    permissionMode,
+    level,
+    scope: { level: scopeLevelOf(level === 'full' ? 'commands' : level), web: input.scope.web },
+  }
 }
 
 /** The scope a non-full level is gated by; network is not a grant, so web is always on. */
@@ -632,7 +662,7 @@ export function grantLevelForTarget(
 export type BotEntry =
   | { kind: 'owner' }
   | { kind: 'external'; maxLevel?: BotGrantLevel }
-  | { kind: 'handoff'; callerLevel: BotGrantLevel; origin?: 'owner' | 'routine' }
+  | { kind: 'handoff'; callerLevel: BotGrantLevel; origin?: BotWorkOrigin }
 
 /**
  * 返回任务来源入口允许的最高权限级别：主人及定时任务为 full，外部渠道与 Webhook 按用户配置的 `maxLevel`（缺省 read，可放开至 full），Bot 交接不超过调用方级别。

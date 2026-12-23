@@ -1,10 +1,12 @@
 import {
   useCallback,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type Ref,
   type WheelEvent as ReactWheelEvent,
 } from 'react'
 import {
@@ -47,6 +49,7 @@ import {
   DialogTitle,
 } from '@renderer/components/ui/dialog'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
+import { Ring } from '@renderer/components/ui/ring'
 import { Glyph } from '@renderer/features/shell/glyph'
 import {
   headOf,
@@ -59,12 +62,14 @@ import {
 } from '@renderer/features/tasks/flow-layout'
 import { outcomeTitle } from '@renderer/features/tasks/model'
 import { cn } from '@renderer/lib/utils'
+import { rowGlide } from '@renderer/lib/row-glide'
 import { useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { agentName } from '@renderer/stores/agents'
 import { useLocalHostLabel, useOtherHosts } from '@renderer/stores/hosts'
 import { hostScope, LOCAL_SCOPE } from '@renderer/stores/host-scope'
 import { openWorkflowEditor } from '@renderer/stores/view'
 import { useHostWorkflows } from '@renderer/stores/workflows'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { computeAutoPoolPreflight, useAutoPoolCatalog } from './workflow-auto-pool'
 import { AutoModelPoolPicker } from './workflow-auto-pool-picker'
 import {
@@ -82,6 +87,8 @@ import {
   useWorkflowChoice,
 } from './workflow-choice'
 import { WorkflowStepInspector } from './workflow-step-inspector'
+
+const glideSteps = rowGlide('[data-step-row]')
 
 /** 常规流程竖版蓝图指标（单排 ≤ 2 节点，宽裕舒展、完整显示 Harness · Agent · Model · Effort）。 */
 const STANDARD_METRICS: FlowMetrics = {
@@ -126,43 +133,20 @@ function EffortArcIcon({ level }: { level: string }) {
         : norm.includes('xhigh') || norm.includes('max') || norm.includes('ultra')
           ? 1
           : 0.8
-  const r = 5.1
-  const fullArc = 2 * Math.PI * r * 0.72
-  const activeArc = fullArc * pct
   return (
-    <svg
-      width="12.5"
-      height="12.5"
-      viewBox="0 0 14 14"
-      aria-hidden="true"
-      className="shrink-0 text-current"
-    >
-      <circle
-        cx="7"
-        cy="7"
-        r={r}
-        fill="none"
-        stroke="currentColor"
-        strokeOpacity="0.22"
-        strokeWidth="1.6"
-        strokeDasharray={`${fullArc.toFixed(1)} 24`}
-        strokeLinecap="round"
-        transform="rotate(140 7 7)"
-      />
-      <circle
-        cx="7"
-        cy="7"
-        r={r}
-        fill="none"
-        stroke="currentColor"
-        strokeOpacity="0.88"
-        strokeWidth="1.6"
-        strokeDasharray={`${activeArc.toFixed(1)} 40`}
-        strokeLinecap="round"
-        transform="rotate(140 7 7)"
-      />
-    </svg>
+    <Ring
+      value={pct}
+      size={10.6}
+      width={1.4}
+      open={0.28}
+      className="m-[0.95px] [--ring-fill:color-mix(in_srgb,currentColor_88%,transparent)] [--ring-track:color-mix(in_srgb,currentColor_22%,transparent)]"
+    />
   )
+}
+
+export interface WorkflowBlueprintHandle {
+  /** Brings a step into view and opens its settings. */
+  showStep(stepId: string): void
 }
 
 /**
@@ -173,6 +157,7 @@ function EffortArcIcon({ level }: { level: string }) {
  * 4. 顶栏支持一键切换 `[DAG | 清单]` 核对视图与 `⤢ Expand` 全屏大图审配弹窗。
  */
 export function WorkflowBlueprint({
+  ref,
   workflow,
   workflowId,
   workflowLabel,
@@ -182,6 +167,7 @@ export function WorkflowBlueprint({
   workflowPins,
   draftPins,
 }: {
+  ref?: Ref<WorkflowBlueprintHandle>
   workflow: Workflow
   workflowId: string | null
   workflowLabel: string
@@ -191,6 +177,7 @@ export function WorkflowBlueprint({
   workflowPins: Record<string, StepPick>
   draftPins: Record<string, StepPick>
 }) {
+  const levelName = useLevelName()
   const { t } = useTranslation(['session', 'tasks', 'common'])
   const otherHosts = useOtherHosts()
   const localHostLabel = useLocalHostLabel(t('tasks:pin.thisComputer'))
@@ -297,6 +284,24 @@ export function WorkflowBlueprint({
   )
   const isComplex = workflow.steps.length >= 6 || maxParallel >= 3 || layout.height > 460
 
+  const root = useRef<HTMLDivElement>(null)
+  useImperativeHandle(
+    ref,
+    () => ({
+      showStep: (stepId) => {
+        // A step of a large flow may be outside the canvas, while the list has a row for each.
+        if (isComplex) setViewMode('list')
+        requestAnimationFrame(() => {
+          root.current
+            ?.querySelector(`[data-step-id="${CSS.escape(stepId)}"]`)
+            ?.scrollIntoView({ block: 'nearest' })
+          setSelectedStepId(stepId)
+        })
+      },
+    }),
+    [isComplex, setSelectedStepId],
+  )
+
   // 按行分组步骤，供「执行核对清单 List 视图」展示清晰并行组。
   const groupedRows = useMemo(() => {
     const byRow = new Map<number, WorkflowStep[]>()
@@ -376,11 +381,11 @@ export function WorkflowBlueprint({
       return {
         agent: agentName(spec.agentId, effectiveHostId),
         model: names.model,
-        effort: names.effort,
+        effort: spec.effort ? levelName(spec.effort, names.effort) : null,
         effectiveHostId,
       }
     },
-    [hostId, otherHosts, localAgentOptions, remoteAgentOptions],
+    [hostId, otherHosts, localAgentOptions, remoteAgentOptions, levelName],
   )
 
   const selectedStep = selectedStepId ? (stepById.get(selectedStepId) ?? null) : null
@@ -403,6 +408,7 @@ export function WorkflowBlueprint({
   return (
     <>
       <div
+        ref={root}
         className={cn(
           'kettu-wf-blueprint mt-3.5 flex w-full flex-col rounded-2xl',
           isComplex && 'kettu-wf-blueprint--wide',
@@ -447,7 +453,7 @@ export function WorkflowBlueprint({
                     title={t('newSession.workflow.executionSettingsTitle')}
                     aria-label={t('newSession.workflow.executionSettingsTitle')}
                     className={cn(
-                      'inline-flex h-6 items-center gap-1 rounded-[7px] px-2 text-[11px] font-medium transition-colors',
+                      'inline-flex h-6 items-center gap-1 rounded-[7px] px-2 text-[calc(11px*var(--ui-scale))] font-medium transition-colors',
                       hasPoolWarning
                         ? 'bg-(--warning-tint) text-warning hover:opacity-90'
                         : customSettingsCount > 0
@@ -464,7 +470,7 @@ export function WorkflowBlueprint({
                 />
                 <span>{t('newSession.workflow.executionSettings')}</span>
                 {customSettingsCount > 0 && !hasPoolWarning && (
-                  <span className="inline-flex size-3.75 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--control-on)_18%,transparent)] text-[10px] tabular-nums">
+                  <span className="inline-flex size-3.75 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--control-on)_18%,transparent)] text-[calc(10px*var(--ui-scale))] tabular-nums">
                     {customSettingsCount}
                   </span>
                 )}
@@ -658,7 +664,7 @@ export function WorkflowBlueprint({
                   aria-selected={viewMode === 'dag'}
                   onClick={() => setViewMode('dag')}
                   className={cn(
-                    'inline-flex h-5 items-center justify-center gap-1 rounded-[5px] px-1.5 text-[11px] font-medium transition-colors',
+                    'inline-flex h-5 items-center justify-center gap-1 rounded-[5px] px-1.5 text-[calc(11px*var(--ui-scale))] font-medium transition-colors',
                     viewMode === 'dag'
                       ? 'bg-surface text-primary shadow-xs'
                       : 'text-tertiary hover:text-primary',
@@ -673,7 +679,7 @@ export function WorkflowBlueprint({
                   aria-selected={viewMode === 'list'}
                   onClick={() => setViewMode('list')}
                   className={cn(
-                    'inline-flex h-5 items-center justify-center gap-1 rounded-[5px] px-1.5 text-[11px] font-medium transition-colors',
+                    'inline-flex h-5 items-center justify-center gap-1 rounded-[5px] px-1.5 text-[calc(11px*var(--ui-scale))] font-medium transition-colors',
                     viewMode === 'list'
                       ? 'bg-surface text-primary shadow-xs'
                       : 'text-tertiary hover:text-primary',
@@ -730,7 +736,10 @@ export function WorkflowBlueprint({
           />
         ) : (
           /* 紧凑执行核对清单 List 视图：一屏核对所有步骤的 Harness · Agent · Model · Effort · Host */
-          <div className="flex flex-col gap-0.5 rounded-b-2xl bg-surface p-2">
+          <div
+            ref={glideSteps}
+            className="relative isolate flex flex-col gap-0.5 rounded-b-2xl bg-surface p-2 [--glide-fill-bg:var(--bg-hover)]"
+          >
             {groupedRows.map((rowSteps, rowIdx) => {
               const isParallelRow = rowSteps.length > 1
               const renderRow = (step: WorkflowStep) => {
@@ -770,7 +779,9 @@ export function WorkflowBlueprint({
                       render={
                         <button
                           type="button"
-                          className="grid min-h-9 w-full grid-cols-[24px_minmax(130px,1.1fr)_minmax(160px,1.5fr)_auto] items-center gap-2.5 rounded-[9px] px-2.5 py-1.5 text-left transition-colors hover:bg-hover"
+                          data-step-row=""
+                          data-step-id={step.id}
+                          className="grid min-h-9 w-full grid-cols-[24px_minmax(130px,1.1fr)_minmax(160px,1.5fr)_auto] items-center gap-2.5 rounded-[9px] px-2.5 py-1.5 text-left"
                         />
                       }
                     >
@@ -778,7 +789,7 @@ export function WorkflowBlueprint({
                       <span className="flex min-w-0 items-center gap-1.5">
                         <span className="truncate text-meta font-medium text-primary">{title}</span>
                         {step.reviewOf.length > 0 && (
-                          <span className="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--agent-violet)_11%,transparent)] px-1.5 py-0.5 text-[10px] font-medium text-(--agent-violet)">
+                          <span className="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--agent-violet)_11%,transparent)] px-1.5 py-0.5 text-[calc(10px*var(--ui-scale))] font-medium text-(--agent-violet)">
                             {t('newSession.workflow.freshReviewShort')}
                           </span>
                         )}
@@ -800,7 +811,7 @@ export function WorkflowBlueprint({
                             )}
                             {names.effort && (
                               <span className="ml-1 inline-flex shrink-0 items-center gap-1 text-tertiary">
-                                <EffortArcIcon level={names.effort} />
+                                <EffortArcIcon level={spec.effort ?? names.effort} />
                                 <span>{names.effort}</span>
                               </span>
                             )}
@@ -814,7 +825,7 @@ export function WorkflowBlueprint({
                       </span>
                       <span className="flex shrink-0 items-center justify-end gap-1.5 text-small text-tertiary">
                         {remoteHost ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-(--control-on-tint) px-2 py-0.5 text-[10.5px] font-medium text-(--control-on)">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-(--control-on-tint) px-2 py-0.5 text-[calc(10.5px*var(--ui-scale))] font-medium text-(--control-on)">
                             <Glyph icon={ComputerIcon} size={10} />
                             <span>{remoteHost}</span>
                           </span>
@@ -832,7 +843,7 @@ export function WorkflowBlueprint({
                       side="bottom"
                       align="end"
                       sideOffset={6}
-                      className="w-[316px] max-w-[92vw] overflow-hidden p-0 shadow-(--thread-float-shadow)"
+                      className="w-[calc(316px*var(--ui-scale))] max-w-[92vw] overflow-hidden p-0 shadow-(--thread-float-shadow)"
                     >
                       <WorkflowStepInspector
                         key={`${draftScopeKey ?? ''}:${step.id}`}
@@ -858,7 +869,7 @@ export function WorkflowBlueprint({
                   key={`row-${rowIdx}`}
                   className="kettu-wf-parallel-group my-1 flex flex-col gap-0.5 rounded-xl px-2 py-1.5"
                 >
-                  <div className="flex items-center justify-between px-1.5 pb-0.5 text-[10.5px] font-medium text-(--thread-done)">
+                  <div className="flex items-center justify-between px-1.5 pb-0.5 text-[calc(10.5px*var(--ui-scale))] font-medium text-(--thread-done)">
                     <span>
                       {t('newSession.workflow.parallelGroupLabel', { count: rowSteps.length })}
                     </span>
@@ -876,7 +887,7 @@ export function WorkflowBlueprint({
         <DialogContent
           size="viewer"
           showCloseButton={false}
-          className="flex h-[min(86dvh,820px)] flex-col overflow-hidden"
+          className="flex h-[min(86dvh,820px,var(--dialog-room))] flex-col overflow-hidden"
         >
           <DialogHeader>
             <DialogTitle className="truncate">{workflowLabel}</DialogTitle>
@@ -1242,7 +1253,7 @@ function DagViewport({
                   <span className="kettu-wf-node__title">{title}</span>
                   <span
                     className={cn(
-                      'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+                      'shrink-0 rounded-full px-1.5 py-0.5 text-[calc(10px*var(--ui-scale))] font-medium',
                       modeTone,
                     )}
                   >
@@ -1261,6 +1272,7 @@ function DagViewport({
           const nodeCard = (
             <button
               type="button"
+              data-step-id={step.id}
               onMouseEnter={() => onHoverStep(step.id)}
               onMouseLeave={() => onHoverStep(null)}
               onClick={inlinePopover ? undefined : () => onSelectStep(selected ? null : step.id)}
@@ -1277,12 +1289,15 @@ function DagViewport({
                 <span className="kettu-wf-node__title">{title}</span>
                 <span className="flex shrink-0 items-center gap-1">
                   <span
-                    className={cn('rounded-full px-1.5 py-0.5 text-[10px] font-medium', modeTone)}
+                    className={cn(
+                      'rounded-full px-1.5 py-0.5 text-[calc(10px*var(--ui-scale))] font-medium',
+                      modeTone,
+                    )}
                   >
                     {t(`newSession.workflow.mode.${stepMode}`)}
                   </span>
                   {remoteHost && (
-                    <span className="inline-flex max-w-22 items-center gap-0.5 rounded-full bg-(--control-on-tint) px-1.5 py-0.5 text-[10px] font-medium text-(--control-on)">
+                    <span className="inline-flex max-w-22 items-center gap-0.5 rounded-full bg-(--control-on-tint) px-1.5 py-0.5 text-[calc(10px*var(--ui-scale))] font-medium text-(--control-on)">
                       <Glyph icon={ComputerIcon} size={9.5} className="shrink-0" />
                       <span className="truncate">{remoteHost}</span>
                     </span>
@@ -1321,13 +1336,13 @@ function DagViewport({
                       />
                     )}
                   </div>
-                  <div className="flex items-center justify-between gap-1.5 text-[10.5px]">
+                  <div className="flex items-center justify-between gap-1.5 text-[calc(10.5px*var(--ui-scale))]">
                     <span className="truncate text-secondary">
                       {names.model ?? t('newSession.workflow.defaultModelShort')}
                     </span>
                     {names.effort && (
                       <span className="inline-flex shrink-0 items-center gap-1 text-tertiary">
-                        <EffortArcIcon level={names.effort} />
+                        <EffortArcIcon level={spec.effort ?? names.effort} />
                         <span>{names.effort}</span>
                       </span>
                     )}
@@ -1356,8 +1371,8 @@ function DagViewport({
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5">
                     {names.effort && (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-tertiary">
-                        <EffortArcIcon level={names.effort} />
+                      <span className="inline-flex items-center gap-1 text-[calc(11px*var(--ui-scale))] text-tertiary">
+                        <EffortArcIcon level={spec.effort ?? names.effort} />
                         <span>{names.effort}</span>
                       </span>
                     )}
@@ -1392,7 +1407,7 @@ function DagViewport({
                 side="right"
                 align="center"
                 sideOffset={10}
-                className="w-[316px] max-w-[92vw] overflow-hidden p-0 shadow-(--thread-float-shadow)"
+                className="w-[calc(316px*var(--ui-scale))] max-w-[92vw] overflow-hidden p-0 shadow-(--thread-float-shadow)"
               >
                 <WorkflowStepInspector
                   key={`${draftScopeKey ?? ''}:${step.id}`}
@@ -1445,7 +1460,7 @@ function DagViewport({
           >
             <Glyph icon={MinusSignIcon} size={11} />
           </button>
-          <span className="min-w-9 text-center text-[11px] font-medium text-secondary tabular-nums">
+          <span className="min-w-9 text-center text-[calc(11px*var(--ui-scale))] font-medium text-secondary tabular-nums">
             {Math.round(zoom * 100)}%
           </span>
           <button

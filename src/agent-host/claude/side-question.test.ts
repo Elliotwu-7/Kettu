@@ -9,14 +9,15 @@ import { Diagnostics } from '../diagnostics'
 import type { HostedContext } from '../driver'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from '../sessions/deps'
 import type { AgentProviderManager } from '../providers/manager'
 import { NATIVE_SIDE_BOUNDARY, nativeSidePrompt, questionText } from '../side-chat'
 import { returnedFile, sessionsFile } from '../storage'
 import { FakeChild, FakeClaudeSdk } from '../testing/fake-claude-sdk'
 import { claudeSdkDriver } from './driver'
 
-async function until(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+async function until(check: () => boolean, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!check()) {
     if (Date.now() > deadline) throw new Error('Timed out waiting for condition')

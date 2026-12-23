@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentStatus } from '@shared/agent-host'
 import { browserExtensionDismissId } from './browser-extension-updates'
-import { updateOffer } from './agent-update-offer'
+import { skippedAgentVersion, updateAgents, updateOffer } from './agent-update-offer'
 import {
   collectCancellableHarnessTargets,
   collectFleetProgramCommands,
@@ -12,6 +12,7 @@ import {
   FLEET_UPDATE_ROW,
   fleetClientDismissId,
   fleetHarnessDismissId,
+  fleetHarnessRowId,
   fleetHarnessKey,
   fleetHarnessNowTargetOf,
   fleetNodeRowId,
@@ -1950,6 +1951,203 @@ describe('pendingConfirmKeys dismissibility (#6499)', () => {
       batchActive: true,
     })
     expect(hidden.shouldShowSidebar).toBe(false)
+  })
+})
+
+describe('a harness used through added agents only (#10057, #10128)', () => {
+  const codex = (id: string, overrides: Partial<AgentStatus> = {}, path = '/usr/bin/codex') =>
+    makeAgent(id as AgentId, {
+      harnessName: 'Codex',
+      cli: {
+        command: 'codex',
+        installed: { path, version: '0.30.0', variable: null, problem: null },
+        method: 'npm',
+        update: { version: '0.31.0', command: 'npm install -g @openai/codex@latest' },
+      },
+      ...overrides,
+    })
+  const unregistered = { registered: false }
+  const running = {
+    task: { kind: 'update', state: 'running', command: 'x', progress: [], error: null },
+  } as unknown as Partial<AgentStatus>
+  const ids = (statuses: AgentStatus[]) => updateAgents(statuses).map((s) => s.id)
+  const summaryOf = (
+    local: AgentStatus[],
+    extra: Partial<Parameters<typeof deriveFleetHarnessSummary>[0]> = {},
+  ) =>
+    deriveFleetHarnessSummary({
+      hosts: [makeHostInput({ hostId: null, hostName: 'Mac', statuses: local })],
+      waiting: [],
+      queued: [],
+      installing: [],
+      batch: [],
+      ...extra,
+    })
+
+  it('lists each program once, through the default agent or else the first that is on', () => {
+    expect(ids([codex('codex', unregistered), codex('codex~1')])).toEqual(['codex~1'])
+    expect(ids([codex('codex', { disabled: true }), codex('codex~1')])).toEqual(['codex~1'])
+    expect(ids([codex('codex~1'), codex('codex')])).toEqual(['codex'])
+    expect(ids([codex('codex~1', { disabled: true }), codex('codex~2'), codex('codex~3')])).toEqual(
+      ['codex~2'],
+    )
+    expect(ids([codex('codex', unregistered), codex('codex~1', { disabled: true })])).toEqual([])
+  })
+
+  it('leaves out an agent whose checks are off, but not another of its harness', () => {
+    const off = { updateChecksOff: true as const }
+    expect(ids([codex('codex', off), codex('codex~1')])).toEqual(['codex~1'])
+    expect(ids([codex('codex', off), codex('codex~1', off)])).toEqual([])
+  })
+
+  it('has one row when agents name different files, as an update is the harness its own', () => {
+    const summary = summaryOf([codex('codex~1'), codex('codex~2', {}, '/opt/codex')])
+    expect(summary.items.map((item) => item.agentId)).toEqual(['codex~1'])
+  })
+
+  it('offers the update to Update all, at the row every agent of the harness leads to', () => {
+    const summary = summaryOf([codex('codex', unregistered), codex('codex~1'), codex('codex~2')])
+    expect(summary.triggerableItems).toHaveLength(1)
+    const [item] = summary.triggerableItems
+    expect(item).toMatchObject({ agentId: 'codex~1', harnessId: 'codex', to: '0.31.0' })
+    const row = fleetHarnessRowId(null, item!.agentId)
+    expect(row).toBe(fleetHarnessRowId(null, 'codex'))
+    expect(row).toBe(fleetHarnessRowId(null, 'codex~2' as AgentId))
+  })
+
+  it('keeps one row, and its dismissal, when the default agent is turned on or off', () => {
+    const work = 'codex~1' as AgentId
+    expect(fleetHarnessDismissId(null, work, '0.31.0')).toBe(
+      fleetHarnessDismissId(null, 'codex', '0.31.0'),
+    )
+    const waiting = summaryOf([codex('codex'), codex(work)], {
+      waiting: [fleetHarnessKey(null, work)],
+    })
+    expect(waiting.items.map((item) => [item.agentId, item.phase])).toEqual([[work, 'waiting']])
+
+    const entry: FleetHarnessBatchEntry = {
+      key: fleetHarnessKey(null, 'codex'),
+      hostId: null,
+      hostName: 'Mac',
+      agentId: 'codex',
+      harnessId: 'codex',
+      name: 'Codex',
+      from: '0.30.0',
+      to: '0.31.0',
+      command: null,
+      ended: null,
+    }
+    const switched = summaryOf([codex('codex', unregistered), codex(work, running)], {
+      installing: [entry.key],
+      batch: [entry],
+    })
+    expect(switched.items.map((item) => [item.agentId, item.phase])).toEqual([[work, 'installing']])
+  })
+
+  it('goes by the agents of each computer', () => {
+    const summary = summaryOf([], {
+      hosts: [
+        makeHostInput({ hostId: null, hostName: 'Mac', statuses: [codex('codex')] }),
+        makeHostInput({
+          hostId: 'h1',
+          hostName: 'Ubuntu',
+          statuses: [codex('codex', unregistered), codex('codex~1'), codex('codex~2')],
+        }),
+        makeHostInput({
+          hostId: 'h2',
+          hostName: 'Windows',
+          statuses: [codex('codex', { disabled: true })],
+        }),
+      ],
+    })
+    expect(summary.items.map((item) => [item.hostId, item.agentId])).toEqual([
+      [null, 'codex'],
+      ['h1', 'codex~1'],
+    ])
+  })
+})
+
+describe('skipped harness versions (#9397)', () => {
+  const agy = (to: string, updateSkipped: boolean, overrides: Partial<AgentStatus> = {}) =>
+    makeAgent('antigravity', {
+      harnessName: 'Google Antigravity',
+      cli: {
+        command: 'agy',
+        installed: { path: '/usr/bin/agy', version: '1.6.1', variable: null, problem: null },
+        method: 'script',
+        update: { version: to, command: 'agy update' },
+      },
+      updateSkipped,
+      ...overrides,
+    })
+  const clients = deriveFleetSummary([], { checkingAll: false, batchActive: false })
+  const viewOf = (local: AgentStatus[], remote: AgentStatus[] = []) => {
+    const harnesses = deriveFleetHarnessSummary({
+      hosts: [
+        makeHostInput({ hostId: null, hostName: 'Mac', statuses: local }),
+        makeHostInput({ hostId: 'h1', hostName: 'Ubuntu', statuses: remote }),
+      ],
+      waiting: [],
+      queued: [],
+      installing: [],
+      batch: [],
+    })
+    const combined = deriveFleetCombinedView(clients, harnesses, {
+      dismissedKey: null,
+      batchActive: false,
+    })
+    const groups = deriveFleetCardGroups(clients, harnesses, {
+      cardState: 'available',
+      canUpdateAll: combined.totalTriggerable > 0,
+    })
+    return {
+      offered: groups.harnessItems.map((item) => [item.hostId, item.to]),
+      skipped: groups.skippedHarnessItems.map((item) => [item.hostId, item.to]),
+      triggerable: combined.totalTriggerable,
+      attention: combined.totalAttention + harnesses.counts.manual,
+      sidebar: combined.shouldShowSidebar,
+    }
+  }
+
+  it('lists a skipped version apart and counts it nowhere, until the skip is stopped', () => {
+    expect(skippedAgentVersion(agy('1.6.2', true))).toBe('1.6.2')
+    expect(viewOf([agy('1.6.2', true)])).toEqual({
+      offered: [],
+      skipped: [[null, '1.6.2']],
+      triggerable: 0,
+      attention: 0,
+      sidebar: false,
+    })
+    expect(skippedAgentVersion(agy('1.6.2', false))).toBeNull()
+    expect(viewOf([agy('1.6.2', false)])).toMatchObject({
+      offered: [[null, '1.6.2']],
+      skipped: [],
+      triggerable: 1,
+    })
+  })
+
+  it('goes by the skip of each computer', () => {
+    expect(viewOf([agy('1.6.2', true)], [agy('1.6.2', false)])).toMatchObject({
+      offered: [['h1', '1.6.2']],
+      skipped: [[null, '1.6.2']],
+      triggerable: 1,
+    })
+    expect(viewOf([agy('1.6.3', false)], [agy('1.6.2', true)])).toMatchObject({
+      offered: [[null, '1.6.3']],
+      skipped: [['h1', '1.6.2']],
+      triggerable: 1,
+    })
+  })
+
+  it('names a skipped version no command installs, and none with the checks off', () => {
+    const manual = agy('1.6.2', true)
+    manual.cli = { ...manual.cli!, update: null, newerVersion: '1.6.2' }
+    expect(skippedAgentVersion(manual)).toBe('1.6.2')
+    expect(viewOf([manual])).toMatchObject({ skipped: [[null, '1.6.2']], attention: 0 })
+
+    const off = agy('1.6.2', true, { updateChecksOff: true })
+    expect(skippedAgentVersion(off)).toBeNull()
+    expect(viewOf([off])).toMatchObject({ offered: [], skipped: [], triggerable: 0 })
   })
 })
 

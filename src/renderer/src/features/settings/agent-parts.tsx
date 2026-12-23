@@ -12,7 +12,13 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { AgentStatus, AgentTask, LimitsErrorAction, PlanLimit } from '@shared/agent-host'
+import type {
+  AgentAuthMethod,
+  AgentStatus,
+  AgentTask,
+  LimitsErrorAction,
+  PlanLimit,
+} from '@shared/agent-host'
 import { signsInWithKeyOnly } from '@shared/agents'
 import { fleetHarnessRowId } from '@shared/fleet-harness-updates'
 import { summarizeAgentPlanLimits } from '@shared/plan-limits'
@@ -20,7 +26,7 @@ import { resolveSignInRecovery } from '@shared/sign-in-recovery'
 import type { HarnessId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { useRefresh } from '@renderer/components/refresh'
-import { FIX_URLS, type ProblemFix } from '@renderer/features/agents/harness-problem'
+import { FIX_URLS, foundBinary, type ProblemFix } from '@renderer/features/agents/harness-problem'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
 import { codeSpans } from '@renderer/features/session/entries/helpers'
 import { planReset } from '@renderer/features/sidebar/plan-usage'
@@ -186,6 +192,33 @@ export function ProblemFixButton({
 }
 
 /**
+ * The program of the same name found on PATH for a picked one that is gone, and the button that
+ * runs it from now on. Nothing when none was found.
+ */
+export function FoundProgram({ status }: { status: AgentStatus }) {
+  const { api } = useHostScope()
+  const { t } = useTranslation('agents')
+  const [act, busy, error] = useAction()
+  const found = foundBinary(status)
+  if (!found) return null
+  return (
+    <span className="k-end k-wrap">
+      <span className="k-break" data-selectable="">
+        {t('problem.foundOnPath', { path: found })}
+      </span>
+      <SetButton
+        variant="primary"
+        loading={busy}
+        onClick={() => act(() => api.dialogs.useFoundBinary(status.harnessId, found))}
+      >
+        {t('problem.fix.useFound')}
+      </SetButton>
+      <ControlError error={error} />
+    </span>
+  )
+}
+
+/**
  * What an agent that needs a sign-in asks: its command in a terminal, or a way it signs in itself.
  * Without `onTerminal`, as for another host whose terminal this window cannot open, the command is
  * only shown to copy. While the page a sign-in handed over is open here, it says so, with Cancel.
@@ -224,6 +257,7 @@ export function MovedAccountsNotice({ status }: { status: AgentStatus }) {
 
 export function SignInNotice({
   status,
+  methods,
   busy,
   page,
   remote,
@@ -235,6 +269,8 @@ export function SignInNotice({
   onCancel,
 }: {
   status: AgentStatus
+  /** The agent's sign-in methods, in the order to offer them. */
+  methods: readonly AgentAuthMethod[]
   busy: boolean
   /** The sign-in page this window opened, while the agent waits for it. */
   page: string | null
@@ -298,12 +334,12 @@ export function SignInNotice({
       </Notice>
     )
   }
-  const inTerminal = status.authMethods.filter((m) => m.type === 'terminal' && m.command)
+  const inTerminal = methods.filter((m) => m.type === 'terminal' && m.command)
   const first = inTerminal[0]
   // A method that opens a browser where the agent runs cannot be finished from here.
-  const elsewhere = status.authMethods.find((m) => remote && m.type === 'agent' && !m.delegated)
+  const elsewhere = methods.find((m) => remote && m.type === 'agent' && !m.delegated)
   // An `env` method is filled in on the agent's page; the agent has nothing to authenticate.
-  const others = status.authMethods.filter(
+  const others = methods.filter(
     (m) =>
       m !== first &&
       m.type !== 'env' &&
@@ -312,12 +348,12 @@ export function SignInNotice({
   )
   const envFallback =
     !first && others.length === 0
-      ? status.authMethods.find((m) => m.type === 'env' && m.description)
+      ? methods.find((m) => m.type === 'env' && m.description)
       : undefined
   const modelProviders = usesModelProviders(status)
   const recovery = resolveSignInRecovery({
     status,
-    methods: status.authMethods,
+    methods,
     remote,
     canRunTerminal: Boolean(onTerminal),
     keyOnly: signsInWithKeyOnly(status.id),

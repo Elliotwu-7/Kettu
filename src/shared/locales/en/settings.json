@@ -53,7 +53,8 @@
     "results": "Search results",
     "resultsLine_one": "{{count}} setting matches “{{query}}”. Esc clears the search.",
     "resultsLine_other": "{{count}} settings match “{{query}}”. Esc clears the search.",
-    "close": "Close settings"
+    "close": "Close settings",
+    "hostUnread": "Couldn’t read the settings of {{name}}"
   },
   "hostPicker": {
     "label": "Settings for",
@@ -69,6 +70,7 @@
     "defaultAgent": {
       "name": "Default agent",
       "description": "Which agent New session starts with.",
+      "lastUsed": "Last used",
       "askEachTime": "Ask each time",
       "disabledFallback": "Default agent is turned off. New sessions currently use {{fallback}}, and it will restore automatically once turned back on.",
       "disabledNoFallback": "Default agent is turned off and no other agent is available. It will restore automatically once turned back on."
@@ -159,7 +161,8 @@
       "name": "Session title naming constraints (optional)",
       "description": "Leave empty to keep the default prompt. When set, appended to the lightweight model’s title prompt for new sessions, upstream title localization, and manual AI title regeneration.",
       "placeholder": "Always use English, max 6 words, keep technical terms",
-      "keywords": "title session naming prompt constraint style language format custom light model"
+      "dateHint": "Dates filled in when the title is generated: {{formats}}. Other placeholders stay as typed.",
+      "keywords": "title session naming prompt constraint style language format custom date placeholder light model"
     },
     "thinkingTranslationModel": {
       "name": "Thinking translation model",
@@ -172,11 +175,21 @@
     },
     "background": {
       "name": "Run in the background",
-      "descriptionMac": "Keeps sessions and routines running in the menu bar after you close the window.",
-      "descriptionWindows": "Keeps sessions and routines running in the notification area after you close the window.",
-      "descriptionLinux": "Keeps sessions and routines running in the system tray after you close the window.",
-      "keywords": "background tray menu bar notification area close window keep running",
+      "description": "Keeps sessions and routines running in the menu bar after you close the window.",
+      "keywords": "background tray menu bar close window keep running",
       "lockedByRemote": "On while remote access is on."
+    },
+    "closeWindow": {
+      "name": "When you close the window",
+      "description": "Sessions and routines keep running unless Kettu quits.",
+      "quit": "Quit Kettu",
+      "hide": "Hide to notification area",
+      "hideLinux": "Hide to system tray",
+      "minimize": "Minimize to taskbar",
+      "remoteNote": "Kettu can’t quit when you close the window while remote access is on, because your devices reach this computer only while Kettu runs.",
+      "trayNote": "Turn on the notification area icon in Appearance to hide the window there.",
+      "trayNoteLinux": "Turn on the system tray icon in Appearance to hide the window there.",
+      "keywords": "close window quit exit hide minimize taskbar tray notification area background keep running"
     },
     "openAtLogin": {
       "name": "Open at login",
@@ -190,8 +203,8 @@
       "nameWindows": "Show notification area icon",
       "nameLinux": "Show system tray icon",
       "descriptionMac": "Show Kettu’s icon and panel in the menu bar. Turn off to remove it; you can still open Kettu from the Dock.",
-      "descriptionWindows": "Show Kettu’s icon in the notification area. Turn off to remove it; if Kettu runs in the background, open Kettu again to bring the window back.",
-      "descriptionLinux": "Show Kettu’s icon in the system tray. Turn off to remove it; if Kettu runs in the background, open Kettu again to bring the window back.",
+      "descriptionWindows": "Show Kettu’s icon in the notification area. Turn off to remove it; a window that hides there when closed is minimized to the taskbar instead.",
+      "descriptionLinux": "Show Kettu’s icon in the system tray. Turn off to remove it; a window that hides there when closed is minimized to the taskbar instead.",
       "keywords": "menu bar menubar status bar tray notification area icon hide remove show"
     },
     "outlineSummaries": {
@@ -370,6 +383,12 @@
       "description": "Picking a single choice advances to the next question, and multi-question cards open a final review before submitting.",
       "keywords": "question card ask single select auto advance next review summary"
     },
+    "autoTranslateThoughts": {
+      "name": "Translate thinking automatically",
+      "description": "Translates each thought once it is finished, when it is not in the app’s language. Every translation uses the thinking translation model’s tokens.",
+      "keywords": "thinking thought auto automatic translate translation reasoning summary language tokens usage credits",
+      "noAgent": "No agent can translate thinking"
+    },
     "restorePromptOnCancel": {
       "name": "Restore last prompt to composer after interrupting",
       "description": "Off by default. When you stop a running turn, puts the prompt you just sent back into the composer for quick editing without resending. If the composer already has a draft, keeps your draft and saves the interrupted prompt to Prompt Stash.",
@@ -398,8 +417,22 @@
     },
     "autoArchiveFinishedSessions": {
       "name": "Allow agents to archive sessions",
-      "description": "On by default. Grants agents permission to archive finished sessions when needed—finished sessions are not automatically archived after every task. Turn off to block agents from archiving regular sessions.",
+      "description": "On by default. Grants agents permission to archive finished sessions when needed—finished sessions are not automatically archived after every task. Turn off to block agents from archiving regular sessions. Sub-sessions an agent started itself are not affected.",
       "keywords": "archive agent session permission sidebar keep manual auto archive finished"
+    },
+    "archiveInactive": {
+      "name": "Auto-archive inactive sessions",
+      "description": "Archives sessions without activity for this long. Sessions that are running, waiting for you, unread, pinned, open on a device, or that hold a draft or unmerged changes stay. Nothing is deleted, and you can restore a session at any time.",
+      "keywords": "archive auto archive inactive idle old sessions days sidebar clean up",
+      "off": "Off",
+      "days": "After {{days}} days",
+      "waiting": "Set to {{days}} days on another computer. Nothing is archived on this one until you review how many sessions that takes.",
+      "review": "Review",
+      "dialogTitle": "Archive sessions inactive for {{days}} days?",
+      "dialogCount_one": "{{count}} session will be archived shortly, together with its sub-sessions. From then on, Kettu archives sessions as they reach that age. Nothing is deleted, worktrees stay, and you can restore a session at any time.",
+      "dialogCount_other": "{{count}} sessions will be archived shortly, together with their sub-sessions. From then on, Kettu archives sessions as they reach that age. Nothing is deleted, worktrees stay, and you can restore a session at any time.",
+      "dialogNone": "No session to archive has been inactive that long yet. From then on, Kettu archives sessions as they reach that age. Nothing is deleted, worktrees stay, and you can restore a session at any time.",
+      "confirm": "Turn on"
     }
   },
   "appearance": {
@@ -449,6 +482,7 @@
         "not-theme": "it isn’t a Kettu theme",
         "not-package": "it is not a valid theme package",
         "newer-format": "it needs a newer version of Kettu",
+        "newer-kettu": "it needs Kettu {{version}} or later",
         "reserved-name": "its name is the built-in theme’s",
         "missing-variant": "it has no {{variant}} variant",
         "invalid-field": "{{path}} isn’t valid",
@@ -490,7 +524,7 @@
       "descriptionWindows": "Shown on the taskbar, window and inside Kettu.",
       "descriptionLinux": "Shown on the Dock, taskbar, window and inside Kettu. Some Linux desktop environments may require restarting Kettu to refresh the Dock icon.",
       "syncBundleTitle": "Also sync to Finder and Applications",
-      "syncBundleDescription": "Writes custom icon metadata to Kettu.app so Finder, Applications, and Spotlight show the chosen icon. Breaks strict signature checks (codesign --strict) until reset, reapplies on launch after auto-updates, and resets when turned off or returned to default. System icon caches may take a moment to refresh.",
+      "syncBundleDescription": "Writes custom icon metadata to Kettu.app so Finder, Applications, Spotlight, and notifications show the chosen icon. Breaks strict signature checks (codesign --strict) until reset, reapplies on launch after auto-updates, and resets when turned off or returned to default. System icon caches may take a moment to refresh.",
       "syncBundleKeywords": "finder applications launchpad spotlight app bundle icon sync",
       "bundleUnwritableTitle": "Could not write the app bundle icon — Dock only",
       "bundleUnwritableHint": "Kettu.app is on a read-only volume (such as a mounted disk image) or is not writable by this user. Move Kettu to a writable Applications folder and try again.",
@@ -602,13 +636,6 @@
       "previewModel": "Gemini 4 Neon",
       "previewModelDesc": "Flagship reasoning and code architecture",
       "previewEffortLabel": "Thinking Level",
-      "previewFastMode": "Fast mode",
-      "previewLevels": {
-        "low": "Low",
-        "medium": "Medium",
-        "high": "High",
-        "extra": "Extra"
-      },
       "options": {
         "morph": "Hover Capsule",
         "vernier": "Vernier Fader",
@@ -628,6 +655,16 @@
       "name": "Card ambient glow",
       "description": "Cast a subtle blue-to-violet depth glow along the bottom of the model picker at higher effort levels.",
       "keywords": "effort ambient glow bottom light model picker blue violet"
+    },
+    "effortTranslated": {
+      "name": "Show effort levels in the interface's language",
+      "description": "Levels keep the agent's own names, such as Low, High and Max. When on, the ones Kettu knows are translated, and the others keep their names.",
+      "keywords": "effort level thinking name translate translation language original Low High Xhigh Max"
+    },
+    "uiSize": {
+      "name": "Interface text size",
+      "description": "The sidebar, title bar, Settings, menus, dialogs, tips and buttons. Replies, code and the terminal have sizes of their own.",
+      "keywords": "font text size interface ui bigger smaller sidebar menu button settings px"
     },
     "textSize": {
       "name": "Text size",
@@ -678,6 +715,16 @@
       "system": "System",
       "always": "Always",
       "descriptionOther": "System follows your operating system. Always removes movement everywhere."
+    },
+    "backgroundMotion": {
+      "name": "Keep animations in the background",
+      "description": "Off, animations pause while another app is in front, which saves power. They always pause while the window is out of sight.",
+      "keywords": "animation focus blur unfocused inactive window pause performance battery gpu"
+    },
+    "trustInKettuLook": {
+      "name": "Keep approvals and sign-in in Kettu's look",
+      "description": "Off, a theme also restyles approvals, sign-in, installing and deleting. Their words and buttons always come from Kettu.",
+      "keywords": "theme approval permission sign in dialog secure trust protected default look"
     },
     "alwaysOnTop": {
       "name": "Always on top",
@@ -738,6 +785,7 @@
       "headingActivity": "Pages in Activity bar",
       "descriptionClassic": "Listed at the top of the sidebar; drag to reorder. Hidden pages still open from Search.",
       "descriptionActivity": "Shown as icons in the Activity bar; drag to reorder. Hidden pages still open from Search. New session stays at the top.",
+      "plugins": "Pages from plugins",
       "overview": "Overview",
       "artifacts": "Artifacts",
       "routines": "Routines",
@@ -757,13 +805,14 @@
       "leftNote": "Beside the traffic lights; stays shown when the sidebar is collapsed",
       "leftNoteBand": "At the left edge; stays shown when the sidebar is collapsed",
       "right": "Right",
-      "rightNote": "At the sidebar’s right edge; hides with the sidebar",
+      "rightNote": "At the sidebar’s right edge; stays in place when the sidebar is collapsed",
       "alwaysShown": "Always shown",
       "alwaysShownDescription": "Always shown in the toolbar.",
       "rowDescription": "Shown in the title bar toolbar. Drag in Settings to reorder or move between sides.",
       "keywords": "toolbar title bar buttons icons customize order left right show hide more",
       "move": "Move {{name}}",
       "restore": "Restore default",
+      "plugins": "Buttons from plugins",
       "items": {
         "toggle": "Sidebar",
         "history": "Back and Forward",
@@ -794,9 +843,9 @@
       "text": "Text"
     },
     "zoom": {
-      "name": "Zoom",
-      "description": "How large the whole window draws. {{zoomIn}} and {{zoomOut}} work anywhere.",
-      "keywords": "zoom scale size bigger smaller",
+      "name": "Window zoom",
+      "description": "How large the whole window draws. {{zoomIn}} and {{zoomOut}} work anywhere; over a conversation, scrolling with {{mod}} held works too.",
+      "keywords": "zoom scale size bigger smaller interface window",
       "zoomIn": "Zoom in",
       "zoomOut": "Zoom out",
       "reset": "Reset"
@@ -893,6 +942,7 @@
       "keywords": "gh github pull request",
       "install": "Install the GitHub CLI",
       "signedOut": "Not signed in",
+      "invalidToken": "{{variable}} is invalid",
       "copyCommand": "Copy command",
       "signedInAs": "Signed in as {{account}}",
       "signedIn": "Signed in",
@@ -991,6 +1041,26 @@
       "description": "A plan limit at 90%, used up, or reset after it was used up.",
       "keywords": "limit quota plan usage"
     },
+    "plugins": {
+      "name": "Plugins",
+      "description": "What your plugins have to say. Each shows under the plugin’s name.",
+      "keywords": "plugin extension notice alert"
+    },
+    "pluginKinds": {
+      "name": "Kinds from plugins",
+      "description": "What each plugin notifies you of. Turn a kind off, or choose its sound and when it shows.",
+      "keywords": "plugin extension kind notice sound mute background",
+      "badge": "Plugin",
+      "how": "How {{kind}} shows",
+      "when": {
+        "always": "Always",
+        "alwaysHint": "Shows even while a Kettu window is in front.",
+        "background": "Background",
+        "backgroundHint": "Shows only while no Kettu window is in front."
+      },
+      "sound": "Sound",
+      "sameSound": "Same as a finished turn"
+    },
     "sound": {
       "name": "Play a sound",
       "description": "Configure subtle per-scenario sounds for approvals, finished turns, Bots, subtasks, and errors, with inline preview.",
@@ -1088,6 +1158,7 @@
     "description": "Not signed in. Signing in opens your browser.",
     "keywords": "account sign in log in login sign out log out kettu cloud profile email",
     "signIn": "Sign in",
+    "signInOnHost": "This page cannot sign in to a Kettu account. Sign in on the host, in the Kettu desktop app or with kettu login.",
     "signOut": "Sign out",
     "cancel": "Cancel",
     "manage": "Manage account",
@@ -1804,7 +1875,8 @@
       "description": "The models you choose lead the model menu’s first page in this order; the rest are under More models.",
       "keywords": "favorite models model menu first page more models order reorder pin customize automatic",
       "reset": "Reset to automatic",
-      "full": "Up to {{count}} favorite models. Turn one off to choose another.",
+      "full": "Up to {{count}}. Turn one off to choose another.",
+      "fullOldHost": "Up to {{count}}. Turn one off to choose another. This computer runs an older Kettu; update it to choose up to {{max}}.",
       "move": "Move {{name}}"
     },
     "piPermissionModes": {
@@ -1905,6 +1977,8 @@
       }
     },
     "advanced": "Advanced",
+    "readingList": "Reading the agents…",
+    "listUnread": "Couldn’t read the agents",
     "readingAccount": "Reading the account…",
     "readingUsage": "Reading plan usage…",
     "usageOnceRunning": "Plan usage shows once it runs",
@@ -2285,9 +2359,6 @@
       "again": "Sign in again",
       "logOut": "Log out",
       "setKey": "Add key…",
-      "copyCommand": "Copy command",
-      "copied": "Sign-in command copied",
-      "copyFailed": "Couldn’t copy the command",
       "command": "Copy sign-in command",
       "unavailable": "No sign-in method",
       "methods": {
@@ -2320,14 +2391,27 @@
         "balancesStaleNoTime": "Showing the last balances; a refresh failed."
       }
     },
-    "signInCopied": "No project is open, so the sign-in command was copied.",
-    "signInCopyFailed": "No project is open and the sign-in command could not be copied.",
+    "signInTerminal": {
+      "title": "Sign in to {{name}}",
+      "here": "The sign-in command runs in your home folder on this computer.",
+      "onHost": "The sign-in command runs in the home folder on {{host}}.",
+      "opening": "Opening a terminal…",
+      "running": "The status updates when the command ends.",
+      "checking": "Checking the sign-in…",
+      "signedIn": "{{name}} is signed in.",
+      "notSignedIn": "The command ended, but {{name}} is not signed in.",
+      "unknown": "The command ended. {{name}} does not report whether it is signed in.",
+      "stopped": "The terminal stopped before the sign-in ended.",
+      "copied": "Couldn’t open a terminal, so the sign-in command was copied. {{reason}}",
+      "copyFailed": "Couldn’t open a terminal or copy the sign-in command. {{reason}}",
+      "hostTooOld": "Update Kettu on that computer to sign in from here."
+    },
     "idle": {
       "group": "Idle sessions",
-      "keywords": "idle release memory process prompt cache Claude Code",
+      "keywords": "idle release memory process limit prompt cache Claude Code Google Antigravity Codebuddy Pi DeepSeek",
       "release": {
         "name": "Release idle sessions’ agents",
-        "description": "Ending an idle session’s agent process frees memory. Your next message brings it back, and its first reply comes a few seconds later. Sessions with running work are not affected. For Claude Code for now.",
+        "description": "Ending an idle session’s agent process frees memory. Your next message brings it back, and its first reply comes a few seconds later. Sessions with running work are not affected. The times apply to every agent. A limit on idle processes counts only Claude Code, Google Antigravity, Codebuddy Code, Pi and DeepSeek Harness.",
         "auto": "Auto",
         "custom": "Custom",
         "never": "Never"
@@ -2339,7 +2423,7 @@
         "tightLimit": "Memory is tight: released {{outOfView}} after leaving view or after {{inView}} idle in view, at most {{limit}} idle.",
         "unknown": "The memory state could not be read: released {{outOfView}} after leaving view or after {{inView}} idle in view.",
         "critical": "Memory is critical: idle sessions are released now.",
-        "noneKept": "This computer has little memory: idle sessions are released now."
+        "noneKept": "This computer has little memory: agents the idle process limit counts are released as soon as they are idle, others {{outOfView}} after leaving view or after {{inView}} idle in view."
       },
       "outOfView": {
         "name": "After leaving view",
@@ -2354,8 +2438,14 @@
         "description": "Beyond it, the session used least recently is released first.",
         "none": "No limit"
       },
-      "cacheNote": "Neither waits past a session’s prompt cache, after which its next turn writes the cache again anyway.",
+      "cacheNote": "With Claude Code, neither time waits past a session’s prompt cache, after which its next turn writes the cache again anyway. Other agents do not report how long their cache lasts, so they follow the times as set.",
       "never": "Idle sessions keep their agent. Archiving, deleting, switching agent and quitting Kettu still end it.",
+      "compact": {
+        "name": "Compact context while idle",
+        "description": "Compacts an idle session once, shortly before its prompt cache expires, when at least half of its context is in use. It uses some of your quota, and early details become a summary. The full record stays viewable.",
+        "support": "Works with Claude Code. Other agents do not report how long their cache lasts, so they are not supported. Google Antigravity keeps its own automatic compaction as its context fills up, with this on or off.",
+        "keywords": "idle compact context summary prompt cache quota Claude Code"
+      },
       "minutes_one": "{{count}} minute",
       "minutes_other": "{{count}} minutes",
       "hours_one": "{{count}} hour",
@@ -2534,14 +2624,14 @@
       "unread": "Shows once {{name}} has started.",
       "hint": "{{name}} signs in to each provider itself: Add provider opens {{name}} in a terminal, where /login signs in to a subscription or an API key is set. Kettu never sees the credentials.",
       "title": "Model providers",
-      "sectionSubtitle": "Toggle providers on to show their models in {{agent}}’s model menu",
+      "sectionSubtitle": "All on by default. Turn off what you do not want in {{agent}}",
       "pickButton": "Choose providers",
       "emptyTitle": "No model providers selected",
       "emptyCatalogLead": "No model providers added yet. Pick one to add and enable it right here:",
       "emptyHintPick": "Choose from your added model providers to use them in sessions with this agent.",
       "emptyHintLibrary": "Add a model provider right here, or manage your library in Settings › Model providers.",
       "addNewProvider": "Add new provider",
-      "manageLibrary": "Manage all providers",
+      "manageLibrary": "Manage providers",
       "fastTag": "fast {{model}}",
       "terminalDirectShort": "in terminal config",
       "notRunning": "Not running",
@@ -2564,12 +2654,12 @@
       "noModelsHint": "0 models · click to add",
       "noneTicked": "No models ticked",
       "emptyModelsDesc": "No models yet. Sync from the API or add a model ID manually.",
-      "openDetail": "Full settings",
+      "openDetail": "Models, key and addresses are on the provider’s page",
       "editConnection": "Edit connection",
       "setApiKey": "Set API key",
       "replaceApiKey": "Replace API key",
       "convertedBadge": "Converted",
-      "conversionFootnote": "Converted: {{agent}} speaks {{agentProto}}, so Kettu converts locally. Thinking signatures do not carry across protocols, prompt caching uses the upstream cache, and provider-specific server tools are omitted.",
+      "conversionFootnote": "Converted: its interface differs from {{agent}}’s, so Kettu converts on this computer.",
       "bridge": {
         "downloading": "Downloading the protocol converter… {{percent}}%",
         "verifying": "Checking the protocol converter…",
@@ -2628,11 +2718,19 @@
       "onlyApiLine": "Model API only · {{names}}",
       "noSourcesLine": "No model sources enabled",
       "noSourcesPill": "No sources",
+      "reading": "Reading model providers…",
+      "readFailed": {
+        "title": "Couldn’t read the model providers",
+        "tooOld": "Kettu on that computer is too old to show them here. Update it there."
+      },
       "expandAccount": "Manage",
       "collapseAccount": "Collapse",
       "accountBypassedTitle": "Official source disabled · Runs only via Model APIs below",
       "accountBypassedDesc": "Skips official sign-in checks and plan limit polls; existing terminal login files stay untouched.",
-      "officialDisabledPill": "Disabled"
+      "officialDisabledPill": "Disabled",
+      "emptyLead": "No providers yet. ",
+      "emptyAdd": "Add one",
+      "emptyTail": " and its models show up here and in the model menu."
     },
     "capabilities": {
       "title": "Integration capabilities",
@@ -2693,6 +2791,7 @@
       "group": "Models",
       "description": "Choose which models appear on the model menu home, set auto-compact windows, and add custom model IDs.",
       "customOnlyDescription": "Add custom or relay model IDs for this agent.",
+      "readFailed": "Couldn’t read this agent’s models.",
       "columns": {
         "model": "Model",
         "menuHome": "Menu home",
@@ -2703,7 +2802,11 @@
         "description": "Add custom or relay model IDs that do not appear in the built-in list.",
         "addButton": "Add model ID…"
       }
-    }
+    },
+    "fromPlugin": "From {{plugin}}",
+    "plugin": "Plugin",
+    "pluginNote": "It added this agent, which leaves with it.",
+    "openPlugin": "Open plugin"
   },
   "about": {
     "version": {
@@ -2769,19 +2872,24 @@
       "readyWaitingSoon": "Restarts by itself in a moment.",
       "awaitingConfirmation": "Waiting for confirmation before restarting…",
       "awaitingHostConfirmation": "Waiting for system confirmation on the host…",
-      "restarting": "Restarting to install the update…"
+      "restarting": "Restarting to install the update…",
+      "skip": "Skip this version",
+      "stopSkipping": "Stop skipping",
+      "skippedNote": "Skipped · you’ll hear about the next version",
+      "skippedVersion": "{{version}} is skipped",
+      "skippedInstalls": "Skipped, but already prepared: it installs when Kettu quits"
     },
     "channel": {
-      "name": "Release channel",
-      "description": "Try new features early and help verify stability. Applies to this computer only and does not sync across devices.",
-      "keywords": "release channel stable beta preview prerelease updates testing points",
+      "name": "Update mode",
+      "description": "Stable checks for updates once a day. Early access brings every version as soon as it is out, betas included. Applies to this computer only.",
+      "keywords": "update mode release channel frequency daily stable early access beta preview prerelease updates testing points",
       "stable": "Stable",
-      "beta": "Beta",
+      "beta": "Early access",
       "pointsTag": "Earn points testing",
       "calloutLead": "Earn points for beta testing (settled after release finalization):",
-      "calloutBody": "Switch to Beta and use a build for at least {{minutes}} minutes, then submit your feedback from the sidebar card or here. Accurate feedback earns {{points}} points once the release finalizes, and you can update your vote until then. Accepted bug reports earn additional tiered points.",
+      "calloutBody": "Switch to Early access and use a beta build for at least {{minutes}} minutes, then submit your feedback from the sidebar card or here. Accurate feedback earns {{points}} points once the release finalizes, and you can update your vote until then. Accepted bug reports earn additional tiered points.",
       "nonDowngradeNote": "Switched to Stable: keeping current version {{version}} without downgrading until a newer Stable release arrives.",
-      "switchedToBetaToast": "Switched to Beta. Checking for the latest beta build in the background.",
+      "switchedToBetaToast": "Switched to Early access. Checking for the latest version in the background.",
       "switchedToStableToast": "Switched to Stable. Keeping {{version}} without downgrading."
     },
     "automatic": {
@@ -2816,7 +2924,8 @@
       "name": "Bugs and suggestions",
       "description": "Open an issue on GitHub, in any language.",
       "keywords": "feedback contact bug feature request suggestion issue",
-      "open": "New issue"
+      "reportBug": "Report a bug",
+      "suggestFeature": "Suggest a feature"
     },
     "email": {
       "name": "Email",
@@ -2863,7 +2972,7 @@
     "updates": "Manage Kettu and agent harness updates across this computer and paired computers, plus update preferences.",
     "updates_web": "View Kettu version and update status on {{host}}.",
     "about": "Kettu’s version, repository and how to reach us.",
-    "archived": "Off the sidebar but kept. Restore a project or session to put it back where it was.",
+    "archived": "Off the sidebar but kept. Restore a project, workflow or session to put it back where it was.",
     "artifacts": "Pages ask before they read project files or ask your agent. Pages that only keep their own data don’t ask.",
     "sharing": "Publish artifacts to links, on Kettu or through your own Cloudflare account; choose who can open a page on Kettu.",
     "remote": "Let phones and other computers reach this computer: devices, relays, direct connections, port tunnels and the file inbox.",
@@ -2871,8 +2980,8 @@
     "browser": "The built-in browser, the desktop browser connection, sign-ins, how links open and site data.",
     "browserWeb": "Links in agents’ replies open in a new tab.",
     "harnesses": "The programs agents run on: Claude Code, Codex and the rest. Kettu uses what is already on your computer, and installs a copy only when there is none.",
-    "providers": "Third-party APIs and local proxies live here. Turn one on inside an agent to show its models in the menu.",
-    "providers_web": "Connect third-party APIs or local proxies on {{host}}. Define them once for every agent there; API keys stay encrypted on {{host}}.",
+    "providers": "Ready once added: the models of every provider that is on show up in each agent’s model menu.",
+    "providers_web": "Ready once added: the models of every provider that is on show up in each agent’s model menu on {{host}}. API keys stay encrypted on {{host}}.",
     "memory": "What agents learn about you and about each project, kept on this computer and handed to every agent.",
     "memory_web": "What agents learn about you and about each project, kept on {{host}} and handed to every agent there.",
     "hosts": "Other computers running Kettu that this one connects to. Their sessions show up in your sidebar.",
@@ -2940,6 +3049,8 @@
     "selectAllInGroup": "Select all {{count}} in {{group}}",
     "selectAll": "Select all {{count}}",
     "clearSelection": "Clear selection",
+    "botMoved": "Moved away",
+    "botMovedHint": "This Bot lives on another computer now. The chat stays here to read, export or delete.",
     "restore": "Restore",
     "restored": "Restored to {{project}}",
     "restoredUnder": "Restored under “{{title}}”",
@@ -2979,8 +3090,9 @@
     "noMatchProjectAgent": "No archived sessions in {{project}} with {{agent}}.",
     "noMatchGeneric": "Try clearing or changing your filters.",
     "emptyTitle": "Nothing archived",
-    "emptyHint": "Archive a project or session from its menu in the sidebar.",
+    "emptyHint": "Archive a project, workflow or session from its menu in the sidebar.",
     "projectsHeading": "Archived projects",
+    "workflowsHeading": "Archived workflows",
     "sessionsHeading": "Archived sessions",
     "restoreProject": "Restore",
     "removeProject": "Remove project…",
@@ -3279,6 +3391,7 @@
       "connecting": "Connecting…",
       "offline": "Offline",
       "offlineSince": "Offline · {{ago}}",
+      "disconnected": "Disconnected",
       "removed": "Removed",
       "update_client": "Update Kettu here",
       "update_host": "Update Kettu on it",
@@ -3306,7 +3419,7 @@
     "add": {
       "button": "Add computer…",
       "title": "Add computer",
-      "hint": "In Kettu on that host, open Settings › Remote control › Add device, or run <code>kettu pair</code> on a Linux server, and enter the 8-character code or paste the link it shows here.",
+      "hint": "In Kettu on that host, open Settings › Remote control › Add device, or run <code>kettu pair</code> on a Linux server, and paste the link it shows here, or enter an 8-character code made there (<code>kettu pair --code</code>).",
       "label": "Pairing link or 8-character code",
       "placeholder": "K7M9-P4X2 or https://kettu.sh/pair#…",
       "add": "Add",
@@ -3316,7 +3429,7 @@
       "confirmBody": "Connected, and waiting for Add on the host. Nothing is added until then, and anyone else with this link cannot get in.",
       "confirmBodyCode": "Check that the host shows this same 6-digit code before choosing Add there. Nothing is added until then.",
       "invalid": "Enter a valid 8-character pairing code (such as K7M9-P4X2) or a full Kettu pairing link.",
-      "code_not_found": "This pairing code is invalid, expired, or has already been used. Open Add device or run kettu pair on the host for a new code.",
+      "code_not_found": "This pairing code is invalid, expired, or has already been used. Get a new code in Add device, or run kettu pair --code on the host.",
       "code_rate_limited": "Too many pairing code attempts. Wait a moment and try again.",
       "void": "This pairing code no longer works: it expired, was used, or the host made a new one. Click Add device on the host for a new code and paste that.",
       "rejected": "The host did not add this computer.",
@@ -3631,6 +3744,9 @@
         "turns_one": "This turn runs on {{name}} and stops:",
         "turns_other": "These turns run on {{name}} and stop:",
         "activeWork": "The following sessions, built-in terminals, or background processes run on {{name}} and will stop:",
+        "checking": "Checking what is running on {{name}}…",
+        "checkFailed": "Couldn’t check what is running on {{name}}. Anything still running there will stop.",
+        "checkAgain": "Check again",
         "confirm": "Uninstall and remove",
         "working": "Uninstalling…",
         "removeOnly": "Remove without uninstalling",
@@ -3692,6 +3808,8 @@
       "discoveredViaOwn": "Discovered via {{relay}}",
       "computer": {
         "added": "Added",
+        "addedOtherAccount": "Added, signed in to another account",
+        "addedOtherAccountHint": "It is signed in to another Kettu account now, so it is not in the list above. Sign in to this account on it to bring it back.",
         "remoteOff": "Remote access off",
         "remoteOffHint": "Remote access is off on it, it is hidden from this account’s devices, or it uses only a self-hosted relay. Check its Settings › Remote control.",
         "lastSeen": "Last seen {{ago}}"
@@ -3959,10 +4077,13 @@
       "failed": "Remote access could not start",
       "failedHint": "The system could not unlock this computer’s key. Turn remote access off and on again to retry.",
       "cannotListen": "Could not listen on port {{port}}",
+      "notListening": "Not listening for direct connections",
       "cannotListenHint": {
         "port_in_use": "Another program is using this port. Pick another port, or close that program and retry.",
         "not_permitted": "The system did not allow listening on this port. Pick another port, or retry.",
-        "other": "Something on this computer kept Kettu from listening on this port. Pick another port, or retry."
+        "other": "Something on this computer kept Kettu from listening on this port. Pick another port, or retry.",
+        "address_missing": "Not on this computer now: {{targets}}. Kettu listens again by itself once it is back, and never on all addresses instead.",
+        "nothing_picked": "No interface or address is picked to listen on."
       },
       "changePort": "Change port",
       "retry": "Retry",
@@ -4059,6 +4180,27 @@
         "confirmBody": "Online devices pick up the new port; offline devices must be added again. Update any port forwarding you set up too.",
         "confirm": "Change port"
       },
+      "listen": {
+        "name": "Listen on",
+        "description": "Every address of this computer, or only the interfaces and addresses you pick, such as Tailscale. Connections already open go on.",
+        "description_web": "Every address of {{host}}, or only the interfaces and addresses picked there.",
+        "keywords": "listen bind address interface network card nic tailscale vpn ipv4 ipv6 firewall",
+        "all": "All addresses",
+        "picked": "Only picked",
+        "pick": "Pick at least one. Until you do, Kettu listens on all addresses.",
+        "keepOne": "At least one stays picked. To listen everywhere, choose All addresses.",
+        "full": "You can pick up to {{count}}.",
+        "whole": "All its addresses, also after they change",
+        "none": "Nothing is picked, so nothing listens.",
+        "noChoices": "No network interface found.",
+        "unavailable": {
+          "address_missing": "Not there now",
+          "port_in_use": "Port in use",
+          "not_permitted": "Not allowed",
+          "other": "Not listening"
+        },
+        "waiting": "Kettu does not listen on what is not there now, and starts by itself once it is back."
+      },
       "found": {
         "name": "Addresses devices try",
         "description": "Private and VPN addresses found on this computer.",
@@ -4111,9 +4253,13 @@
       "title": "Add device",
       "titleFor": "Add device to {{host}}",
       "scan": "Scan this code with Kettu on an iPhone, iPad, Android phone, or HarmonyOS device.",
-      "otherComputer": "Or enter the 8-character code or paste the link in the app or Settings › Computers › Add computer.",
+      "otherComputer": "Or paste the link, or enter an 8-character code, in the app or Settings › Computers › Add computer.",
       "shortCodeLabel": "8-character pairing code {{code}}",
       "copyCode": "Copy code",
+      "shortCodeMake": "Get an 8-character code",
+      "shortCodeFailed": "Could not get a code. Try again, or use the QR code or the link.",
+      "linkPrivacy": "What follows # is only read on the phone, never sent to the website.",
+      "linkPrivacyCode": "What follows # is only read on the phone, never sent to the website. Getting an 8-character code hands the link to the Kettu account service for a while.",
       "target": "Open with",
       "targets": {
         "app": "App",
@@ -4316,6 +4462,8 @@
       "signInHint": "Sign in to your Kettu account to reach this computer from anywhere. Direct connections still work.",
       "signInHint_web": "Sign in to a Kettu account on {{host}} to reach it from anywhere. Direct connections still work.",
       "group": "Relay",
+      "directOnly": "Only direct connections are used, through no relay.",
+      "turnedOn": "Relays turned on: {{relays}}.",
       "groupDescription": "How your devices reach this computer from other networks: Kettu relay, a relay you run yourself, or both at once.",
       "groupDescription_web": "How your devices reach {{host}} from other networks: Kettu relay, a relay you run yourself, or both at once.",
       "onlyKettu": "Only while the Kettu relay is on.",
@@ -4586,6 +4734,7 @@
     "topology": {
       "group": "Connection topology",
       "description": "Who connects to this computer, which computers it connects to, and the path each connection takes.",
+      "description_web": "Who connects to {{host}}, which computers it connects to, and the path each connection takes.",
       "keywords": "topology, network, graph, path, relay, latency, connections, map",
       "hint": "Click any one to see how it connects. A line that goes up through a relay is relayed; one that stays below is direct.",
       "expand": "Expand",
@@ -4598,7 +4747,17 @@
       "oldHost": "Older version",
       "cloud": "Cloud · relays",
       "noRelays": "Not signed in to any relay",
+      "allDirect": "All direct now, through no relay",
+      "noneRelayed": "No connection runs through a relay now",
+      "moreRelays_one": "{{count}} more relay",
+      "moreRelays_other": "{{count}} more relays",
+      "idleRelays_one": "{{count}} relay on standby",
+      "idleRelays_other": "{{count}} relays on standby",
+      "twoRelays": "{{first}}, {{second}}",
+      "relaysAndMore_one": "{{name}} and {{count}} more",
+      "relaysAndMore_other": "{{name}} and {{count}} more",
       "zoneIn": "Devices connected to this computer",
+      "zoneInOther": "Devices connected to <name>{{name}}</name>",
       "zoneOut": "Your other computers",
       "accountComputer": "Computer of the same account",
       "account": {
@@ -4609,21 +4768,21 @@
       "zoneDevices": "Devices",
       "more_one": "{{count}} more",
       "more_other": "{{count}} more",
-      "relayChip_one": "{{pool}} · {{count}} more",
-      "relayChip_other": "{{pool}} · {{count}} more",
-      "relayChipAll_one": "{{pool}} · {{count}}",
-      "relayChipAll_other": "{{pool}} · {{count}}",
-      "relayChipAllLabel_one": "{{pool}}: {{count}} relay. Show it in a list.",
-      "relayChipAllLabel_other": "{{pool}}: {{count}} relays. Show them in a list.",
-      "relayChipLabel_one": "{{pool}}: {{count}} more relay. Show it in a list.",
-      "relayChipLabel_other": "{{pool}}: {{count}} more relays. Show them in a list.",
+      "offlineCount_one": "{{count}} offline",
+      "offlineCount_other": "{{count}} offline",
+      "fold": "Show less",
       "empty": "No device is connected right now.",
       "remoteOff": "Remote access is off, so no device connects here; only the connections this computer makes are drawn.",
+      "remoteOffOther": "Remote access is off on {{name}}, so no device connects to it; only this computer's connection to it is drawn.",
       "ms": "{{ms}} ms",
       "relayMs": "relay {{ms}} ms",
       "standby": "standby",
       "failed": "Not responding",
       "close": "Close",
+      "details": "Details",
+      "viewDetails": "View details",
+      "hideDetails": "Hide details",
+      "allDetails": "All details",
       "showStandby": "Show standby paths",
       "testAll": "Test all",
       "zoom": "Zoom",
@@ -4642,25 +4801,11 @@
         "computers_one": "{{count}} computer",
         "computers_other": "{{count}} computers",
         "devices_one": "{{count}} device online",
-        "devices_other": "{{count}} devices online",
-        "links_one": "{{count}} connection",
-        "links_other": "{{count}} connections"
+        "devices_other": "{{count}} devices online"
       },
       "meta": {
-        "devices_one": "{{count}} device online",
-        "devices_other": "{{count}} devices online",
-        "computers_one": "{{count}} computer",
-        "computers_other": "{{count}} computers",
         "relays_one": "{{count}} relay",
         "relays_other": "{{count}} relays"
-      },
-      "stats": {
-        "devices_one": "device online",
-        "devices_other": "devices online",
-        "computers_one": "computer online",
-        "computers_other": "computers online",
-        "links_one": "connection",
-        "links_other": "connections"
       },
       "path": {
         "lan": "LAN direct",
@@ -4684,12 +4829,6 @@
         "community": "Sponsor",
         "main": "Main relay"
       },
-      "pool": {
-        "own": "Self-hosted",
-        "official": "Premium",
-        "community": "Sponsor",
-        "main": "Fallback"
-      },
       "legend": {
         "direct": "Direct",
         "p2p": "P2P",
@@ -4699,15 +4838,6 @@
         "community": "Sponsor pool",
         "main": "Main relay",
         "standby": "Standby"
-      },
-      "breakdown": {
-        "direct": "Direct (LAN or VPN)",
-        "p2p": "P2P",
-        "ssh": "SSH",
-        "own": "Self-hosted relay",
-        "official": "Premium relay pool",
-        "community": "Sponsor relay pool",
-        "main": "Fallback main relay"
       },
       "how": {
         "lan": "Straight across the same network, through no relay.",
@@ -4727,12 +4857,11 @@
       },
       "tip": {
         "in": "Connects to this computer",
-        "out": "This computer connects to it",
+        "to": "Connects to {{name}}",
         "both": "Connected both ways",
         "e2e": "End-to-end encrypted",
         "relayLinks_one": "{{count}} connection through it",
         "relayLinks_other": "{{count}} connections through it",
-        "relayIdle": "Signed in, on standby",
         "hostOn": "Remote access is on",
         "hostOff": "Remote access is off"
       },
@@ -4749,7 +4878,7 @@
         "community": "Free, with no quality guarantee; it does not carry Remote Desktop video.",
         "main": "The fallback relay for when none of the others connect; it does not carry Remote Desktop video.",
         "own": "Your own server, signed in to with its access key and needing no Kettu account; Remote Desktop and heavy traffic may use it.",
-        "ciphertext": "A relay only forwards end-to-end encrypted ciphertext."
+        "ciphertext": "{{rule}} A relay only forwards end-to-end encrypted ciphertext."
       },
       "signIn": {
         "official": "Kettu account",
@@ -4763,16 +4892,28 @@
           "available": "It is signed in to the same account but not connected to this computer yet. Connect to open its projects and sessions here.",
           "remote_off": "It is on, but its remote access is off or hidden from the account. Turn it on there to connect to it."
         },
-        "byPath": "How these connections run",
+        "links": "Connections",
         "noLinks": "No connections right now.",
         "count_one": "{{count}} connection",
         "count_other": "{{count}} connections",
-        "relays": "Relays this computer signs in to",
-        "relaysFleet": "Relays",
+        "allLinks_one": "Show {{count}} connection",
+        "allLinks_other": "Show all {{count}} connections",
+        "relays": "Relays",
+        "relayCount_one": "{{count}}",
+        "relayCount_other": "{{count}}",
+        "nowThrough": "Now through {{relays}}",
+        "fastest": "fastest {{ms}} ms",
+        "relayNote": "When the relay in use cannot be reached, the connection moves to the next one on standby by itself.",
+        "find": "Find a relay by name",
+        "found_one": "{{count}} found",
+        "found_other": "{{count}} found",
+        "noneFound": "No relay has this name.",
+        "inUse": "In use",
+        "fastestOnes_one": "On standby, the fastest",
+        "fastestOnes_other": "On standby, the {{count}} fastest",
+        "allRelays_one": "Show {{count}} relay",
+        "allRelays_other": "Show all {{count}} relays",
         "relaySettings": "Relay settings",
-        "relayNote": "This computer stays signed in to these relays at once: when one cannot be reached, devices move to the next without reconnecting from scratch.",
-        "howTo": "How to read it",
-        "howToText": "A line that goes up through the cloud went through a relay; one that stays below is direct, P2P or SSH and passes no relay. Moving dots are data on its way; dashed lines are standby paths. Click any node to see how it connects.",
         "how": "How this connection runs",
         "ciphertext": "Only forwards ciphertext and cannot read it",
         "natPunched": "NAT punched · peer to peer",
@@ -4803,13 +4944,14 @@
         "lastSeenAgo": "Last connected {{time}} ago.",
         "notConnected": "Not connected right now.",
         "fromHere": "From this computer",
+        "fromOther": "From {{name}}",
         "through": "Through it",
         "signedIn": "Computers signed in",
         "signIn": "Signs in with",
         "throughIt": "Connections through it",
         "relayIdle": "No connection goes through it right now. This computer stays signed in to it on standby, ready if the main path drops.",
+        "relayIdleOther": "No connection goes through it right now. {{name}} stays signed in to it on standby, ready if the main path drops.",
         "signalOf": "P2P signaling of {{name}}",
-        "fastestFirst": "Fastest first",
         "openRelay": "Open in relay settings",
         "rules": "Rules",
         "report": {
@@ -4823,6 +4965,22 @@
         "failing": "{{relay}} is not responding: looking for the next path in the failover order",
         "failedOver": "{{name}} failed over to {{path}}",
         "failBack": "It moves back to {{relay}} about a minute after that relay is stable again."
+      },
+      "disconnect": {
+        "button": "Disconnect…",
+        "confirm": "Disconnect",
+        "reconnect": "Reconnect",
+        "deviceTitle": "Disconnect “{{name}}”?",
+        "deviceBody": "All of its connections to this computer end now. It stays paired, so it can connect again after about 30 seconds, and an open app does so on its own. To keep it out for good, remove it in Settings › Remote control.",
+        "computerTitle": "Disconnect from {{name}}?",
+        "computerBody": "This computer stays disconnected from {{name}} until you reconnect it here or restart Kettu. Work already running on {{name}} goes on. To remove it for good, go to Settings › Computers.",
+        "computerAlso": "Its own connection to this computer ends too, and can come back after about 30 seconds. To keep it out for good, remove it in Settings › Remote control.",
+        "self": "You are using this one now, so it cannot be disconnected here.",
+        "elsewhere": "Only {{name}} itself can disconnect this device.",
+        "old": "Only {{name}} itself can disconnect this device, once Kettu there is updated to {{version}} or later.",
+        "failed": "It could not be disconnected. Try again in a moment.",
+        "deviceDone": "You disconnected it. It can connect again after about 30 seconds, and an open app does so on its own.",
+        "computerDone": "You disconnected it. This computer connects to it again once you reconnect it or restart Kettu."
       }
     }
   },
@@ -4987,10 +5145,18 @@
     },
     "removedLine": "Removed from Kettu",
     "updateAvailable": "Update available {{version}}",
-    "updateAvailableGeneric": "Update available"
+    "updateAvailableGeneric": "Update available",
+    "checkUpdates": {
+      "group": "Updates",
+      "name": "Check for agent updates",
+      "description": "Kettu looks for new versions of your agents once a day and tells you when there is one. Turned off, it does not check, notify you or show badges, and the copies it installed stay on their version. You can still check here yourself.",
+      "keywords": "update version check notify badge reminder harness agent"
+    }
   },
   "memory": {
     "keywords": "memory remember forget notes facts preferences global project",
+    "forgotten_one": "{{plugin}} removed a memory",
+    "forgotten_other": "{{plugin}} removed {{count}} memories",
     "switch": {
       "name": "Use memory",
       "on": "Every agent is handed memory when its session starts and can add to it. In Kettu’s sessions, each harness’s own memory is turned off.",
@@ -5019,7 +5185,7 @@
       "supportsLayers": "Supports {{layers}}",
       "routedPartialToast": "{{name}} only supports {{layers}} — applied as a per-layer override; other layers stay on {{defaultName}}.",
       "syncBoundaryNote": "Managed by {{provider}}. This layer is excluded from Kettu E2EE Cloud Sync.",
-      "syncBoundaryShort": "Managed by {{provider}}; excluded from Kettu E2EE Cloud Sync.",
+      "syncBoundaryShort": "{{provider}} receives the text of these memories; excluded from Kettu E2EE Cloud Sync.",
       "warning": "Changing the memory backend redirects where new and existing memory reads and writes go.",
       "states": {
         "needsSetup": "Needs setup",
@@ -5036,7 +5202,8 @@
         "name": "Default memory backend",
         "description": "The storage backend used by default across memory layers without an explicit override.",
         "label": "Default provider",
-        "hint": "Used across memory layers unless overridden below."
+        "hint": "Used across memory layers unless overridden below.",
+        "receives": "{{name}} receives the text of your memories."
       },
       "perLayer": {
         "label": "Per-layer provider",
@@ -5085,6 +5252,8 @@
       "all": "All projects",
       "addTarget": "Add to project",
       "filterBy": "Show only {{project}}",
+      "failed_one": "Couldn’t read the latest memory of {{count}} project",
+      "failed_other": "Couldn’t read the latest memory of {{count}} projects",
       "count_one": "{{count}} entry",
       "count_other": "{{count}} entries"
     },
@@ -5241,7 +5410,8 @@
       "agentProxy": "This agent’s network traffic will be routed using this proxy setting.",
       "browserProxy": "Kettu’s built-in browser traffic will be routed using this proxy setting.",
       "source": "Changes where Kettu downloads its updates from.",
-      "startedLimits": "Agents will be able to start more sessions and use more of your plan."
+      "startedLimits": "Agents will be able to start more sessions and use more of your plan.",
+      "idleCompact": "Kettu will compact idle sessions on its own, which uses some of your quota and turns early details into a summary."
     }
   },
   "fonts": {
@@ -5567,6 +5737,9 @@
       "selectNone": "Select none",
       "added": "Added",
       "gitOnly": "Git only",
+      "nonAscii_one": "Not listed: {{names}}. Its Host name in ~/.ssh/config has characters other than English letters and digits. Put an English name first on its Host line, or add it by hand.",
+      "nonAscii_other": "{{count}} not listed: {{names}}. Their Host names in ~/.ssh/config have characters other than English letters and digits. Put an English name first on each Host line, or add them by hand.",
+      "nameSeparator": ", ",
       "group": "Put in group",
       "production": "Mark as production",
       "foot": "They sign in the way ssh does in your terminal, no password needed. Each is checked once added.",
@@ -5603,9 +5776,7 @@
     },
     "badges": {
       "localProxy": "Local proxy",
-      "recommended": "Recommended",
-      "added": "Added",
-      "remove": "Remove"
+      "recommended": "Recommended"
     },
     "list": {
       "group": "On this computer",
@@ -5613,17 +5784,9 @@
       "addProvider": "Add provider",
       "addShort": "Add",
       "colProvider": "Provider",
-      "colStatus": "Status",
-      "colModels": "Models",
-      "colBalance": "Balance / quota",
+      "colBalance": "Balance",
       "localInline": "Local",
       "statusConnected": "Connected",
-      "statusAuthError": "Invalid key",
-      "statusLocalDown": "Not running",
-      "statusUnreachable": "Unreachable",
-      "statusError": "Error",
-      "statusUntested": "Not tested",
-      "actionRetry": "Retry",
       "actionChangeKey": "Change key",
       "empty": "No model providers yet. Agents currently use their own sign-ins.",
       "quickCustom": "Custom",
@@ -5631,9 +5794,22 @@
       "modelCount_one": "{{count}} model",
       "modelCount_other": "{{count}} models",
       "usedBy": "Used by {{agents}}",
-      "notConnected": "Not assigned to an agent",
+      "notConnected": "No agent uses it yet",
       "localStopped": "Not running",
-      "noBalance": "—"
+      "noBalance": "—",
+      "turnedOn_one": "No agent used {{names}} before. It is in the model menu now.",
+      "turnedOn_other": "No agent used {{names}} before. They are in the model menu now.",
+      "turnedOnRead": "Got it",
+      "switchedOff": "Off",
+      "noneInMenu": "No models in the menu",
+      "modelsNamed_one": "{{model}}",
+      "modelsNamed_other": "{{model}} +{{more}}",
+      "goneCount_one": "{{count}} gone",
+      "goneCount_other": "{{count}} gone",
+      "newCount_one": "{{count}} new",
+      "newCount_other": "{{count}} new",
+      "colInMenu": "Models in the menu",
+      "emptySubtitle": "Use your own API keys or a local proxy. Once added, the models show up in every agent’s model menu."
     },
     "catalog": {
       "searchPlaceholder": "Search {{count}} providers or model names (e.g. deepseek, claude, gemini)…",
@@ -5644,13 +5820,10 @@
       "groupCodingPlans": "Coding plans",
       "groupCodingPlansHint": "Flat-rate plans · no balance API",
       "groupMore": "More",
-      "groupCount": "{{count}}",
       "groupLocal": "Run locally",
       "groupLocalHint": "Runs on this computer · API key optional",
       "addedCount": "{{count}} added",
-      "emptyCommonHint": "Pick a provider to add, or enter a custom address:",
       "viewAll": "All {{count}} providers",
-      "allCount": "All {{count}} providers",
       "customAddress": "Custom address or local proxy",
       "customAddressHint": "Self-hosted API, company gateway, or local proxy",
       "footerLead": "Not listed?",
@@ -5659,10 +5832,8 @@
       "footerTail": "(self-hosted API, company gateway, or local proxy)",
       "searchNameMatches": "Matching providers",
       "searchModelMatches": "Providers offering “{{query}}”",
-      "searchModelCountHint": "Model count",
-      "modelCountBadge": "{{count}} models",
       "searchFootnote": "Counts come from each provider’s catalog; exact availability depends on your account.",
-      "noResults": "No matching providers or models. Enter a custom address below."
+      "noResults": "No matching provider. You can "
     },
     "errors": {
       "authInvalidTitle": "API key invalid",
@@ -5688,22 +5859,10 @@
       "actionProxySettings": "Proxy settings"
     },
     "test": {
-      "sectionTitle": "Connection test",
-      "testBtn": "Test",
-      "testingBtn": "Testing…",
       "statusConnected": "Connected",
-      "statusFailed": "Failed",
-      "summaryIdle": "Paste an API key to test automatically, or click Test",
-      "summaryIdleLocal": "Click Test to check the local endpoint",
-      "summaryTesting": "Testing {{count}} protocol endpoints…",
-      "summaryAllConnected": "All {{count}} protocols connected",
-      "summaryConnected": "{{count}} direct",
-      "summaryDetected": "{{count}} direct detected",
-      "summaryModels": "{{count}} models found",
       "summaryBalance": "Balance {{amount}}",
       "summaryKeyQuota": "Key quota {{amount}}",
       "summaryKeyUnlimited": "No key limit",
-      "summaryFailed": "Connection failed",
       "okShort": "Connected",
       "skipped": "Skipped",
       "timeoutShort": "Timed out",
@@ -5717,34 +5876,48 @@
       "convertedTooltipNoEndpoint": "No native endpoint; converted via {{upstream}} when used"
     },
     "models": {
-      "inMenuCount": "{{selected}} of {{total}} in menu",
-      "filterPlaceholder": "Filter {{count}} models…",
+      "inMenuCount": "{{selected}} of {{total}} in the menu",
       "tabAll": "All",
-      "tabSelected": "Selected",
-      "tabNew": "New",
-      "matchCount": "{{count}} matched",
-      "selectAllFiltered": "Select all {{count}}",
-      "clearAllFiltered": "Clear all {{count}}",
-      "selectAll": "Select all models",
-      "deselectAll": "Deselect all models",
-      "invertSelection": "Invert model selection",
-      "selectAllShort": "Select all",
-      "deselectAllShort": "Deselect all",
-      "invertShort": "Invert",
-      "toggleFamilyHint": "Click to toggle all models in {{family}}",
-      "olderFamilies": "{{families}} older families · {{models}} models",
-      "olderFamiliesShort": "{{families}} more families · {{models}} models",
-      "moreVendors": "{{vendors}} more vendors · {{models}} models",
-      "noMatches": "No models match this filter.",
-      "legendSelectedChip": "Selected",
-      "legendInMenu": "Shown in model menu",
-      "legendNew": "New on sync",
-      "legendUnknownContext": "Context length unknown",
-      "legendEditModel": "Edit context & pricing",
-      "tipClickAdd": "Click to add to model menu",
-      "tipClickRemove": "Click to remove from model menu",
+      "selectAll": "Select all",
       "tipRightClickEdit": "Right-click to edit or delete",
-      "tipEditAction": "Click edit or right-click to edit context & pricing"
+      "tabInMenu": "In the menu",
+      "new": "New",
+      "gone": "No longer offered",
+      "show": "Show",
+      "showPrice": "Price",
+      "showPriceHint": "Input / output, per million tokens",
+      "showContext": "Context length",
+      "perMillion": "{{amount}} / 1M tokens",
+      "context": "Context",
+      "inputPrice": "Input",
+      "outputPrice": "Output",
+      "editNamed": "Edit {{model}}",
+      "otherMakers": "Other",
+      "matches_one": "{{count}} match",
+      "matches_other": "{{count}} matches",
+      "moreModels_one": "{{count}} more",
+      "moreModels_other": "{{count}} more",
+      "fewer": "Show fewer",
+      "moreMakers_one": "{{count}} more maker",
+      "moreMakers_other": "{{count}} more makers",
+      "selectNone": "Select none",
+      "search_one": "Search {{count}} model",
+      "search_other": "Search {{count}} models",
+      "empty": "No models yet. Update the list, or add a model ID.",
+      "notFound": "No “{{query}}” here. ",
+      "addFound": "Add it by this ID",
+      "noneInMenu": "Nothing in the menu yet. Pick from All, or search in the model menu.",
+      "goneNamed": "{{model}} is no longer offered",
+      "goneCount_one": "{{count}} model is no longer offered",
+      "goneCount_other": "{{count}} models are no longer offered",
+      "goneHint": "Still in the menu, but it no longer works.",
+      "replaceWith": "Use {{model}}",
+      "takeOut": "Remove from menu",
+      "refreshFailed": "Could not update the models. Try again later.",
+      "update": "Update models",
+      "updating": "Updating",
+      "updatedNow": "Updated just now",
+      "updatedAgo": "Updated {{ago}}"
     },
     "empty": {
       "title": "No model providers yet",
@@ -5763,7 +5936,6 @@
       "fieldInFile": "{{field}} in {{path}}",
       "recognized": "Recognized as {{preset}}",
       "localRecognized": "Local proxy",
-      "import": "Import",
       "dialog": {
         "title": "Import provider",
         "descriptionRecognized": "Found in {{agent}}’s {{path}} and recognized as {{preset}}.",
@@ -5788,8 +5960,6 @@
       "sourceLocal": "Local proxy",
       "testConnection": "Test connection",
       "testing": "Testing…",
-      "testedJustNow": "Tested just now",
-      "testedAgo": "Tested {{ago}}",
       "moreActions": "More actions",
       "stateConnected": "Connected · tested {{ago}} · {{ms}} ms",
       "stateConnectedNoTime": "Connected · {{ms}} ms",
@@ -5798,6 +5968,11 @@
       "stateLocalDown": "Not running · start the local proxy and test again",
       "stateError": "Connection failed · {{error}}",
       "stateUntested": "Not tested yet",
+      "unconfirmedKey": {
+        "title": "The address changed, so the saved key is not used",
+        "detail": "Use it only if the key belongs to the address below. Otherwise change the key.",
+        "confirm": "Use saved key"
+      },
       "connection": {
         "group": "Connection",
         "apiKey": "API key",
@@ -5822,6 +5997,7 @@
         "refresh": "Refresh balance",
         "refreshKeyQuota": "Refresh key quota",
         "readAt": "Read {{ago}}",
+        "stale": "Read {{ago}}, refresh failed",
         "justNow": "Read just now",
         "notRead": "Not read yet",
         "recharge": "Recharge balance",
@@ -5832,9 +6008,6 @@
         "keyUnlimitedHint": "Uses account balance",
         "keyUnlimitedTooltip": "This API key has no per-key cap; spending still draws from your account balance.",
         "viewAccountBalance": "View balance",
-        "notConfigured": "Balance query not configured",
-        "configure": "Configure",
-        "noBalanceApi": "{{name}} does not provide a balance API.",
         "openDashboard": "Open {{name}}"
       },
       "quota": {
@@ -5842,28 +6015,17 @@
         "cardsCount_one": "{{count}} quota card",
         "cardsCount_other": "{{count}} quota cards",
         "openUsage": "Open in Usage",
-        "refresh": "Refresh plan quota",
-        "notConfigured": "Off"
+        "refresh": "Refresh plan quota"
       },
       "models": {
         "group": "Models",
         "description": "Only enabled models appear in the model menu.",
-        "sync": "Sync models",
-        "add": "Add model",
         "addId": "Add model ID",
-        "empty": "No models yet. Sync from /v1/models or add one manually.",
-        "contextKnown": "Context {{size}}",
-        "contextUnknown": "Context length unknown",
-        "pricing": "{{input}} in, {{output}} out per 1M tokens",
         "noPricing": "no pricing",
         "sourcePreset": "Preset",
         "sourceSynced": "Synced",
         "sourceCustom": "Custom",
-        "reasoning": "Reasoning",
-        "edit": "Edit",
-        "editModel": "Edit context and pricing for {{model}}",
-        "fillContext": "Set context",
-        "fillContextModel": "Set context and pricing for {{model}}"
+        "reasoning": "Reasoning"
       },
       "usedBy": {
         "group": "Used in",
@@ -5874,38 +6036,26 @@
       "remove": {
         "group": "Remove",
         "label": "Remove this provider",
-        "description": "Agents using it stop right away; conversations and usage records are kept.",
-        "button": "Remove",
+        "description": "Its models leave every menu at once. Conversations and usage records stay.",
         "namedButton": "Remove {{name}}",
         "confirmTitle": "Remove {{name}}?",
         "confirmAction": "Remove"
-      }
-    },
-    "sync": {
-      "title": "Sync model list",
-      "description": "Read {{count}} models from {{name}}’s model list endpoint. Checked items will be applied.",
-      "noChanges": "Your model list already matches {{name}}’s {{count}} models.",
-      "addedGroup": "{{count}} added",
-      "addedHint": "The endpoint only returned the model ID; fill context length and pricing later. Added disabled first.",
-      "removedGroup": "{{count}} no longer listed",
-      "removedHintGeneric": "No active sessions use this model.",
-      "unchanged": "{{count}} unchanged: {{models}}.",
-      "noCost": "Does not incur API cost",
-      "apply": "Apply"
+      },
+      "offEverywhere": "Off, in no menu",
+      "rename": "Rename",
+      "pluginNote": "Its key and address are set in the plugin. An agent uses it once you turn it on for that agent."
     },
     "add": {
       "title": "Add provider",
-      "catalogDesc": "Official providers, coding plans, cloud platforms, and local servers.",
       "changeProvider": "Change",
       "paste": "Paste",
       "keyPlaceholderNamed": "Paste {{name}} API key",
       "createAtConsole": "Create a key in {{console}}",
-      "keychainNote": "Stored encrypted in this computer’s keychain",
-      "localKeyOptionalHint": "Optional — fill in only if your local proxy or server requires a token",
+      "keychainNote": "Connects once pasted. The key is stored encrypted in this computer’s keychain",
       "routeLabel": "Route",
       "addressLabel": "Address",
       "addressPlaceholder": "http://127.0.0.1:8317 or https://api.example.com/v1",
-      "addressAutoDetectHint": "Enter one base address. Testing probes Anthropic, OpenAI Chat, and OpenAI Responses automatically.",
+      "addressAutoDetectHint": "One base address is enough; Kettu detects which interfaces it has.",
       "localPresetAddressHint": "Changing the host or port updates the protocol endpoints below; adjust individual protocols in Advanced.",
       "customNamePlaceholder": "Magpie / Company gateway",
       "nameRequired": "Enter a name.",
@@ -5940,14 +6090,14 @@
       "quotaProbeOk_other": "Quota endpoint responded with {{count}} cards.",
       "quotaProbeError": "Quota endpoint check failed: {{error}}",
       "optionalEndpointPlaceholder": "Optional — leave blank to auto-detect",
-      "nextFromAgent": "Adding enables {{provider}} in {{agent}} right away.",
-      "nextFromSettings": "After adding, turn it on inside any agent’s settings page to show its models in the menu.",
       "disableOfficialTitle": "Also turn off {{agent}}’s official account",
       "disableNativeTitle": "Also turn off {{agent}}’s CLI native models",
       "disableOfficialDesc": "Hide all official native models and run only with Model APIs. Your terminal sign-in stays intact and can be turned back on anytime.",
       "disableOfficialSignedOutDesc": "Official account is not signed in. Hides all official native models and runs only with Model APIs (your terminal sign-in stays intact and can be turned back on anytime).",
       "disableNativeDesc": "Hide all CLI native models and run only with Model APIs. Your terminal configuration stays intact and can be turned back on anytime.",
       "submitNamed": "Add {{name}}",
+      "addAnyway": "Add anyway",
+      "addAnywayHint": "The model list was read, but these endpoints did not pass the test: {{endpoints}}. You can add it anyway, but sessions may fail until they work.",
       "retryBind": "Retry binding",
       "bindFailed": "{{provider}} was created, but binding it to {{agent}} failed: {{error}}. Click Retry binding to finish without creating a duplicate.",
       "disableOfficialFailed": "{{provider}} was created and enabled for {{agent}}, but turning off {{agent}}’s official account failed: {{error}}. Retry or close this dialog.",
@@ -5958,8 +6108,8 @@
         "bannerTitle": "Prefilled from an external link",
         "bannerTitlePartner": "Prefilled from partner preset",
         "bannerTitlePreset": "Prefilled from built-in preset",
-        "bannerDesc": "Verify the target host below before clicking Test or Add.",
-        "bannerDescNoHost": "Verify the endpoint address below before clicking Test or Add.",
+        "bannerDesc": "Check the target host below before you connect.",
+        "bannerDescNoHost": "Check the address below before you connect.",
         "bannerDescPartner": "Matched a signed Kettu partner preset. Endpoints are verified; click Test or Add to continue.",
         "bannerDescPreset": "Matched a signed Kettu catalog preset. Endpoints are verified; click Test or Add to continue.",
         "bannerTargetHost": "Target host",
@@ -6037,25 +6187,37 @@
       "pickContext": "Context",
       "nextStepHint": "After adding, enable {{name}} on an agent’s page: Settings › Agents › an agent › Model providers.",
       "back": "Back",
-      "next": "Next",
-      "finish": "Done"
+      "finish": "Done",
+      "connect": "Connect",
+      "connecting": "Connecting",
+      "connectingNote": "Reading interfaces, models and balance",
+      "notConnected": "Failed",
+      "keyWorks": "Key works",
+      "keyPlaceholderOptional": "Optional, only if it asks for one",
+      "outOfBalanceDetail": "The key is right and works once you top up. Add it now; it recovers by itself.",
+      "showInterfaces": "Show interfaces",
+      "hideInterfaces": "Hide",
+      "modelsChosen": "{{selected}} of {{total}} go in the menu",
+      "startersHint_one": "The {{count}} most used one is in. ",
+      "startersHint_other": "The {{count}} most used ones are in. ",
+      "restHint": "No need to pick the rest now: search for one in the model menu to use it.",
+      "whereLead": "Ready in the model menus of",
+      "whereTail": ""
     },
     "dialogs": {
-      "updateKeyTitle": "API key for {{name}}",
-      "updateKeyDesc": "Stored encrypted on this computer. Leaving it empty does not change the saved key unless you choose Clear.",
+      "updateKeyTitle": "Change the key for {{name}}",
+      "updateKeyDesc": "Only the key changes; models and settings stay. The key is stored encrypted.",
       "clearKey": "Clear key",
       "save": "Save",
       "editEndpointsTitle": "Edit connection for {{name}}",
       "editEndpointsDesc": "Update per-protocol base URLs, authentication, extra headers and balance query.",
       "baseAddressLabel": "Base address",
       "baseAddressHint": "Changing the host or port updates all protocol endpoints below.",
-      "modelMetaAddTitle": "Add model",
-      "modelMetaEditTitle": "Edit {{id}}",
-      "modelMetaDesc": "Set context length and optional pricing per million tokens for usage estimates.",
       "modelIdLabel": "Model ID",
       "modelIdPlaceholder": "deepseek-chat",
+      "modelIdTaken": "“{{name}}” already has this ID.",
+      "editTakenModel": "Edit that model",
       "contextLengthLabel": "Context length",
-      "contextCustomPlaceholder": "e.g. 128000",
       "reasoningLabel": "Reasoning model",
       "reasoningLevelsLabel": "Reasoning effort levels",
       "reasoningLevelsHint": "Leave empty to use the harness defaults",
@@ -6063,7 +6225,14 @@
       "inputPriceLabel": "Input price / 1M tokens",
       "outputPriceLabel": "Output price / 1M tokens",
       "pricePlaceholder": "Optional",
-      "currencyLabel": "Currency"
+      "currencyLabel": "Currency",
+      "contextAuto": "Automatic",
+      "modelNameLabel": "Display name",
+      "contextTokensLabel": "Context length in tokens",
+      "restoreModel": "Restore original details",
+      "editModel": "Edit model",
+      "addModel": "Add model ID",
+      "setKeyTitle": "Set the key for {{name}}"
     },
     "presetNames": {
       "zhipu": "Zhipu GLM",
@@ -6074,9 +6243,42 @@
       "siliconflow": "SiliconFlow"
     },
     "toast": {
-      "providerAdded": "Provider added.",
-      "providerRemoved": "Provider removed.",
-      "modelsSynced": "Model list updated."
+      "providerRemoved": "{{name}} removed",
+      "providerAdded_one": "{{name}} added. {{count}} model is in the menu.",
+      "providerAdded_other": "{{name}} added. {{count}} models are in the menu.",
+      "chooseModel": "Choose a model"
+    },
+    "newModels": {
+      "title": "When new models come out",
+      "all": "Add them to the menu",
+      "series": "Add those of the same series",
+      "none": "Only point them out",
+      "allHint": "They are in the menu as soon as the provider has them.",
+      "seriesHint": "With Opus 5.5 in the menu, Opus 5.6 joins it by itself. Nothing else changes.",
+      "noneHint": "They are marked New here for you to turn on."
+    },
+    "connection": {
+      "direct": "{{names}} direct, the rest converted",
+      "directAll": "{{names}} direct",
+      "interfaces": "Interfaces",
+      "advanced": "Advanced",
+      "advancedHint": "Addresses, authentication, headers, balance and quota queries",
+      "advancedHintLocal": "Addresses, authentication, headers, quota query"
+    },
+    "problem": {
+      "keyUnconfirmed": "Confirm key",
+      "keyInvalid": "Invalid key",
+      "outOfBalance": "Out of balance",
+      "rateLimited": "Rate limited",
+      "notRunning": "Not running",
+      "unreachable": "Unreachable",
+      "failed": "Error"
+    },
+    "fix": {
+      "changeKey": "Change key",
+      "confirmKey": "Review",
+      "topUp": "Top up",
+      "retry": "Retry"
     }
   },
   "sync": {
@@ -6104,6 +6306,9 @@
       "syncedWithRelay": "Synced · {{age}} · Live push over relay · Official cloud for offline",
       "syncedCloudOnly": "Synced · {{age}} · Synced via encrypted cloud vault",
       "error": "Sync failed: {{message}}",
+      "withLastSync": "{{headline}} · Last synced {{age}}",
+      "keyMismatch": "This computer’s sync key doesn’t match the data in the cloud. Replace it with the key of a computer that syncs normally.",
+      "replaceKey": "Replace key",
       "quotaName": "Encrypted vault storage",
       "quotaCatalogDesc": "Encrypted object count and zero-knowledge vault quota usage.",
       "quotaDesc": "{{objects}} encrypted objects ({{domains}} domains) · Zero-knowledge server, AES-256-GCM ciphertext only"
@@ -6123,6 +6328,7 @@
       "conflictTitle": "{{count}} concurrent text conflict(s)",
       "badgeDualCopy": "Both copies kept",
       "conflictSummary": "{{title}} was edited both here and on “{{remote}}”",
+      "unnamedComputer": "another computer",
       "compareConflicts": "Compare",
       "handoffTitle": "Key transfer request from another device",
       "handoffSummary": "From {{device}} · Security code {{code}}",
@@ -6227,7 +6433,7 @@
       "executableGateDesc": "Off by default for your own paired devices. Turn on to review synced stdio MCP commands, scripts and workflows before activating them.",
       "snapshotsName": "Pre-sync local snapshots",
       "snapshotsCatalogDesc": "Automatic local rollback backups saved before applying remote changes.",
-      "snapshotsDesc": "Keeps the latest {{max}} automatic local backups before applying remote changes so you can roll back anytime.",
+      "snapshotsDesc": "Keeps a local backup before a sync replaces or deletes anything here: the latest {{max}} from syncs you start and {{max}} from automatic ones.",
       "manageSnapshots": "Snapshots & rollback"
     },
     "backend": {
@@ -6355,6 +6561,7 @@
         "handoffToNewDesc": "Start “Transfer key from online computer” on the new device and a 6-digit security code will appear here for approval.",
         "handoffFromPeerTitle": "Request master key from an online paired computer",
         "handoffFromPeerDesc": "Choose an online paired computer that already has sync enabled to perform a one-time transfer over Noise.",
+        "receiveWarn": "The transferred key replaces this computer’s sync key. Data encrypted with the old key can then be read only with its recovery code. Local files will not be deleted.",
         "sasHintOutgoing": "Confirm that “{{device}}” shows this same 6-digit security code and approve:",
         "handoffDone": "Master key transfer completed and saved to your OS keychain.",
         "handoffFailed": "Key transfer did not complete. Retry or use your recovery code instead.",
@@ -6367,24 +6574,53 @@
       },
       "conflict": {
         "title": "Conflicts & local rollback snapshots",
-        "description": "Concurrent edits to text items keep both copies and never overwrite silently. An automatic local snapshot is created before applying remote updates.",
+        "description": "Concurrent edits to text items keep both copies and never overwrite silently. A local snapshot is taken before a sync replaces or deletes anything here.",
         "noConflicts": "No concurrent text conflicts need attention.",
-        "badgeCommand": "Slash command conflict",
-        "badgeWorkflow": "Workflow conflict",
+        "badge": {
+          "setting": "Setting conflict",
+          "theme": "Theme conflict",
+          "skill": "Skill conflict",
+          "mcp": "MCP server conflict",
+          "workflow": "Workflow conflict",
+          "command": "Slash command conflict",
+          "role": "Role conflict",
+          "plugin": "Plugin conflict",
+          "memory": "Memory conflict",
+          "secret": "Credential conflict",
+          "project": "Project conflict",
+          "bot": "Bot conflict",
+          "routine": "Routine conflict",
+          "provider": "Model provider conflict",
+          "ssh": "SSH server conflict",
+          "network": "Host or network conflict"
+        },
         "occurredAt": "Detected {{age}}",
         "localVersion": "This computer ({{device}})",
         "remoteVersion": "Remote ({{device}})",
+        "remoteVersionUnnamed": "Remote (another computer)",
         "keepLocal": "Keep local",
         "useRemote": "Use remote",
         "keepBoth": "Keep both",
-        "snapshotsTitle": "Automatic pre-sync local snapshots (keeps latest {{max}})",
+        "snapshotsTitle": "Local snapshots (latest {{max}} of each kind)",
         "noSnapshots": "No local pre-sync snapshots yet.",
         "snapshotMeta": "Domains: {{domains}} · {{size}}",
         "restoreSnapshot": "Restore snapshot",
-        "snapshotCount": "{{count}} / {{max}} local snapshots kept",
+        "snapshotCount": "Manual {{manual}} / {{max}} · Automatic {{automatic}} / {{max}}",
+        "entryTitle": "{{setting}}: {{entry}}",
+        "settings": {
+          "modelTiers": "Custom model tier",
+          "linkSites": "Where links of a site open",
+          "trayWidgets": "Menu bar panel widget",
+          "startModes": "Start mode"
+        },
+        "kind": {
+          "automatic": "Before an automatic sync",
+          "manual": "Before a sync you started",
+          "approval": "Before approved items were installed"
+        },
         "close": "Close",
         "confirmRestoreTitle": "Restore this local snapshot?",
-        "confirmRestoreDesc": "Reverts local settings to before “{{reason}}” and overwrites current local changes.",
+        "confirmRestoreDesc": "Reverts this computer to its state in “{{kind}}” and overwrites current local changes.",
         "confirmRestoreAction": "Restore"
       }
     }
@@ -6404,6 +6640,7 @@
     "conflictBadge": "Conflict",
     "groups": {
       "global": "Global",
+      "captureArea": "Screenshot",
       "general": "General",
       "sessions": "Sessions",
       "composer": "Composer",
@@ -6425,11 +6662,23 @@
       "waylandHint": "On Linux Wayland, compositors may restrict global shortcuts while other apps are focused.",
       "waylandLimited": "Registered, though Linux Wayland compositors may block global shortcuts while another app is focused."
     },
+    "captureArea": {
+      "clearTitle": "Clear shortcut"
+    },
     "items": {
       "toggleWindow": {
         "name": "Show or hide Kettu",
         "description": "Bring Kettu’s main window to the front from any app, or hide it when already focused.",
         "keywords": "global shortcut hotkey toggle show hide summon bring front window"
+      },
+      "captureArea": {
+        "name": "Capture an area to the composer",
+        "description": "Opens the macOS area picker and attaches the picture to the current session. Esc cancels. Needs Screen Recording permission.",
+        "keywords": "screenshot screen capture area region grab snip shortcut hotkey attach composer"
+      },
+      "captureAreaGlobal": {
+        "name": "Also in the background",
+        "description": "The shortcut works while another app is in front, then brings Kettu forward with the picture."
       },
       "newSession": {
         "name": "New session",
@@ -6513,7 +6762,8 @@
       "conflictCustom": "Conflicts with “{{name}}”. Change it first or pick another shortcut.",
       "conflictBuiltin": "Conflicts with built-in shortcut “{{name}}”. Pick another shortcut.",
       "conflictStopShortcut": "Conflicts with the Computer use emergency stop shortcut.",
-      "conflictToggleWindow": "Conflicts with the global “Show or hide Kettu” shortcut."
+      "conflictToggleWindow": "Conflicts with the global “Show or hide Kettu” shortcut.",
+      "conflictCaptureArea": "Conflicts with the “Capture an area to the composer” shortcut."
     },
     "filterPlaceholder": "Filter shortcuts…",
     "fixedHint": "Fixed shortcut, cannot be changed",
@@ -6763,8 +7013,11 @@
       "emptyDescription": "No projects, sessions, Bots, or init scripts were found in the selected directory.",
       "willMigrateHeading": "Will migrate (switches choose what to bring)",
       "autoDeduplicated": "Auto-deduplicated",
-      "projectsCount": "{{count}} projects",
+      "projectsCount_one": "{{count}} project",
+      "projectsCount_other": "{{count}} projects",
       "projectsAlreadyAdded": "({{count}} already in sidebar, will skip)",
+      "projectsRepeated_one": "({{count}} duplicate, will skip)",
+      "projectsRepeated_other": "({{count}} duplicates, will skip)",
       "projectsDescWithWorktrees": "{{names}} (auto-detected & preserved {{worktrees}} external worktrees)",
       "projectsToggleLabel": "Migrate projects",
       "sessionsCount": "{{count}} sessions",
@@ -6800,6 +7053,16 @@
       "receiptSkipped": "Sensitive items skipped",
       "receiptSkippedValue": "{{count}} (credentials & secret-flagged memories)",
       "receiptCount": "{{count}}",
+      "receiptNotImported": "{{count}} not imported",
+      "receiptExisting": "{{count}} already in Kettu",
+      "receiptRepeated_one": "{{count}} duplicate in this migration",
+      "receiptRepeated_other": "{{count}} duplicates in this migration",
+      "skipReasons": {
+        "credential": "Left out because it holds or points to sign-in details.",
+        "secret": "Left out because it may contain a password or key.",
+        "authHome": "Left out because it is a sign-in folder.",
+        "outside": "Left out because it is a link or points outside the chosen folder or package."
+      },
       "partialErrorsTitle": "Some items could not be imported",
       "sourceUntouchedFooter": "Original {{tool}} folder was not modified",
       "viewSkipped": "View skipped items",
@@ -6834,12 +7097,18 @@
       "new": "New role",
       "edit": "Edit",
       "copyAsCustom": "Copy as custom",
-      "deleteAria": "Delete role {{title}}"
+      "duplicate": "Duplicate",
+      "delete": "Delete",
+      "moreAria": "More actions for {{title}}"
     },
     "editor": {
       "newTitle": "New role",
       "editTitle": "Edit role",
       "copyTitle": "Copy role as custom",
+      "duplicateTitle": "Duplicate role",
+      "duplicateSubtitle": "Prefilled from “{{title}}”. Nothing is created until you save, and the original stays as it is.",
+      "copyName": "{{name}} (Copy)",
+      "copyNameNumbered": "{{name}} (Copy {{n}})",
       "subtitle": "Saved as a Markdown file with YAML frontmatter in marketplace/roles/.",
       "copySubtitle": "Prefilled from plugin “{{plugin}}”. Saving creates an editable custom copy.",
       "titleLabel": "Name",
@@ -6872,7 +7141,7 @@
       "instructionsRequired": "Enter role instructions.",
       "byteCount": "{{used}} / {{limit}} KiB",
       "tooLarge": "Role file exceeds the 32 KiB size limit.",
-      "previewTitle": "Markdown frontmatter preview",
+      "previewTitle": "File contents",
       "save": "Save role",
       "saving": "Saving…",
       "delete": "Delete role"

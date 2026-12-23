@@ -10,7 +10,7 @@ import { Skeleton } from '@renderer/components/ui/skeleton'
 import { longAgo } from '@renderer/lib/format'
 import { BoundedMap } from '@renderer/lib/bounded-map'
 import { host } from '@renderer/lib/host'
-import { pageGlide } from '@renderer/lib/page-glide'
+import { pageGlide } from '@renderer/lib/row-glide'
 import { useNow } from '@renderer/lib/use-now'
 import { setViewerState } from '@renderer/stores/artifact-viewer'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
@@ -230,7 +230,7 @@ function VersionRow({
 }) {
   const { t } = useTranslation('artifacts')
   const now = useNow()
-  const author = useAuthor()
+  const author = useAuthor(id)
   const session = useSessionsStore((s) =>
     version.author === null ? null : (s.byId[version.author] ?? null),
   )

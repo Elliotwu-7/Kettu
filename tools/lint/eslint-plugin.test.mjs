@@ -1,6 +1,9 @@
 // @ts-check
 // The store selector and hook-as-state rules guard against crashes TypeScript accepts and only
-// React reports at runtime (error #185, and hooks called as initializers or updaters).
+// React reports at runtime (error #185, and hooks called as initializers or updaters), and the
+// window contents rule against one that ends the app. The error text rule guards against a failed
+// host request shown as "[object Object]", and the replacement text rule against content that
+// breaks an exported file.
 import { RuleTester } from 'eslint'
 import tseslint from 'typescript-eslint'
 import { describe, it } from 'vitest'
@@ -242,5 +245,126 @@ tester.run('no-hook-as-state', rules['no-hook-as-state'], {
       'useReducer',
       'which calls it as the initializer',
     ),
+  ],
+})
+
+/** @param {string} code */
+const unguarded = (code) => ({ code, errors: [{ messageId: 'unguarded' }] })
+
+tester.run('no-unguarded-window-contents', rules['no-unguarded-window-contents'], {
+  valid: [
+    'liveContents(window)?.send(channel, payload)',
+    "window.webContents.on('did-finish-load', () => sync(window))",
+    'const contents = window.webContents',
+    // A tab's own view, which the browser checks.
+    'tab.view?.webContents.stop()',
+    'const focused = webContents.getFocusedWebContents()',
+  ],
+  invalid: [
+    // The crash of #9262: the window is checked, its page is not.
+    unguarded(
+      'getAllWindows().filter((window) => !window.isDestroyed() && !window.webContents?.isOffscreen?.())',
+    ),
+    unguarded("page.window.webContents.send('state', state)"),
+    unguarded('(win as BrowserWindow).webContents!.focus()'),
+    unguarded("sendEvent(window.webContents, 'app:command', command)"),
+    unguarded('const own = window.webContents === event.sender'),
+  ],
+})
+
+/** @param {string} code */
+const rawError = (code) => ({ code, errors: [{ messageId: 'raw' }] })
+
+tester.run('no-raw-error-text', rules['no-raw-error-text'], {
+  valid: [
+    'try { run() } catch (error) { toast(errorMessage(error)) }',
+    'request().catch((error: unknown) => console.warn(`No draft: ${errorLogSummary(error)}`))',
+    // Names that hold a known reason or a message, not what was thrown.
+    'toast(t(`hosts.failed.${reason}`))',
+    'const label = (error: string | null) => `${name} failed: ${error}`',
+    'run().then((reason) => t(`ended.${reason}`), noop)',
+    'ids.map((error) => String(error))',
+    'try { run() } catch (error) { return `failed.${error.code}` }',
+    'try { run() } catch (error) { return (error: string) => String(error) }',
+    // An Error is made of it, or a fixed text stands in for it.
+    'const toError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)))',
+    "const text = error instanceof Error ? error.message : ''",
+    'const text = error instanceof Error ? error.message : String(other)',
+  ],
+  invalid: [
+    // #9557: the reason a translation failed was shown as "[object Object]".
+    rawError(`scope.request('market.translateListing', params).catch((error: unknown) =>
+      setTranslation({ state: 'failed', error: error instanceof Error ? error.message : String(error) }),
+    )`),
+    rawError(
+      'const format = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason))',
+    ),
+    rawError(
+      'const text = result.reason instanceof Error ? result.reason.message : `${result.reason}`',
+    ),
+    rawError(
+      'try { run() } catch (e) { log(e instanceof Error ? e.message || e.name : String(e)) }',
+    ),
+    rawError('try { await run() } catch (error) { setState({ error: String(error) }) }'),
+    rawError('try { await run() } catch (error) { toast((error as Error).toString()) }'),
+    rawError('try { await run() } catch (error) { toast(`Failed: ${error}`) }'),
+    rawError("try { await run() } catch (error) { toast('Failed: ' + error) }"),
+    rawError('run().then(done, (reason) => toast(String(reason)))'),
+    rawError('run().catch(function (reason) { toast(String(reason)) })'),
+  ],
+})
+
+/** @param {string} code @param {string} messageId */
+const handMade = (code, messageId) => ({ code, errors: [{ messageId }] })
+
+tester.run('shared-parts', rules['shared-parts'], {
+  valid: [
+    '<Ring value={share} className="meter" />',
+    '<circle cx="8" cy="8" r="6" strokeDasharray="4 4" />',
+    // A donut chart, one of its parts.
+    '<circle r={r} strokeDasharray={`${part} ${length}`} strokeDashoffset={-start} />',
+    '<path d={line} strokeDasharray={dashed ? "4 3" : undefined} />',
+    '<Glyph icon={RefreshIcon} spin={busy ? "animate-spin" : undefined} />',
+    '<div role="radiogroup" className="theme-cards">{cards}</div>',
+    '<span className="limit-segments">{parts}</span>',
+  ],
+  invalid: [
+    handMade('<circle r={r} strokeDasharray={`${share * c} ${c}`} />', 'ring'),
+    handMade(
+      '<div role="progressbar" aria-valuenow={percent}><i style={{ width }} /></div>',
+      'bar',
+    ),
+    handMade('<span className="size-3 animate-spin rounded-full border" />', 'spinner'),
+    handMade("<span className={cn('inline-flex', busy && 'animate-spin')} />", 'spinner'),
+    handMade('<div className="diag__seg" role="group">{levels}</div>', 'segmented'),
+    handMade('<div role="tablist" className="logs-segmented">{tabs}</div>', 'segmented'),
+  ],
+})
+
+/** @param {string} code */
+const expands = (code) => ({ code, errors: [{ messageId: 'text' }] })
+
+tester.run('no-replacement-text', rules['no-replacement-text'], {
+  valid: [
+    'xml = xml.replace(/<a\\/>/, () => filter)',
+    'xml.replaceAll(short, function () { return long })',
+    "text.replace(/&/g, '&amp;').replace(/(a)(b)/, '$2$1')",
+    'types.replace("</Types>", `<Override PartName="x"/></Types>`)',
+    "const END = '</Types>'; types.replace(/x/, `<Override/>${END}`)",
+    'const mark = (c) => `<${c}>`; text.replace(/x/g, mark)',
+    'function mark(c) { return c } text.replace(/x/g, mark)',
+    'href.replace(/[()]/g, encodeURIComponent)',
+    // A store's own replace, with one argument.
+    'history.replace(entry)',
+  ],
+  invalid: [
+    // #9842: a filter's text, already escaped for XML.
+    expands('const filter = filterXml(sheet.filter); xml = xml.replace(/<a\\/>/, filter)'),
+    expands('function put(xml, part) { return xml.replace("</Types>", part) }'),
+    expands('types.replace("</Types>", `<Override PartName="/${part.path}"/></Types>`)'),
+    expands("xml.replaceAll('NAME', escapeXml(name))"),
+    expands("xml?.replace('NAME', '<b>' + sheet.name)"),
+    expands("let end = '</a>'; xml.replace('x', end)"),
+    expands("xml.replace('x', (on ? name.text : '') as string)"),
   ],
 })

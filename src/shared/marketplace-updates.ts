@@ -6,7 +6,7 @@
 import { listingIdOf, type CommunityStanding } from './market-community'
 import { compareVersions } from './market-publish'
 import {
-  displayTitle,
+  skillTitle,
   type MarketConnection,
   type MarketServer,
   type MarketSkill,
@@ -133,6 +133,18 @@ export function communityUpdateVersion(
     : null
 }
 
+/**
+ * The newest version of its listing the user has settled on for a workflow, by taking it or by
+ * keeping their own file over it, which is what an update must be newer than. Null for a workflow
+ * from elsewhere.
+ */
+export function settledVersion(entry: Pick<WireWorkflowEntry, 'origin' | 'kept'>): string | null {
+  if (entry.origin?.kind !== 'community') return null
+  const { version } = entry.origin
+  const kept = entry.kept?.version
+  return kept && compareVersions(kept, version) > 0 ? kept : version
+}
+
 /** Aggregates blocking attention counts and routine update counts across all 6 extension kinds. */
 export function deriveMarketplaceUpdateSummary(
   input: MarketplaceUpdateSummaryInput,
@@ -200,7 +212,7 @@ export function deriveMarketplaceUpdateSummary(
       : null
     if (hasSkillUpdate || communityVer) {
       skillsUpdates++
-      updateNames.push(displayTitle(skill.name))
+      updateNames.push(skillTitle(skill))
     }
   }
 
@@ -215,7 +227,7 @@ export function deriveMarketplaceUpdateSummary(
       pluginsNeedsSetup++
       attentionNames.push(title)
     }
-    if (state === 'error') {
+    if (state === 'error' || state === 'recalled') {
       pluginsError++
       attentionNames.push(title)
     }
@@ -234,7 +246,7 @@ export function deriveMarketplaceUpdateSummary(
   for (const native of nativePlugins) {
     if (native.installState === 'not-installed') continue
     const title = nativePluginLocaleText(native.manifest, locale).title
-    if (native.runState.state === 'failed') {
+    if (native.runState.state === 'failed' || native.recall?.stopped) {
       nativePluginsError++
       attentionNames.push(title)
     }
@@ -265,7 +277,7 @@ export function deriveMarketplaceUpdateSummary(
     }
     const nextVer =
       entry.origin?.kind === 'community'
-        ? communityUpdateVersion(standings?.[entry.origin.listingId], entry.origin.version)
+        ? communityUpdateVersion(standings?.[entry.origin.listingId], settledVersion(entry))
         : null
     // A new version, waiting beside the approved one or still on its listing, runs only once the
     // user approves it.

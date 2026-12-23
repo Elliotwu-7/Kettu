@@ -10,12 +10,15 @@ import type { Platform } from '@shared/platform'
 import type { PreviewTurn } from '@shared/session-import'
 import { AGY_APP_DATA_DIRS } from '../acp/agy-store'
 import { claudeEntrypoint } from '../claude/entrypoint'
+import { HostError } from '../errors'
 import { getEnv } from '../find-command'
+import { t } from '../i18n'
 import { mapLimit } from '../map-limit'
 import { findHolder, readLastRequest } from '../outside-sessions'
 import { normalizeLocalPath } from '../paths'
 import { piSessionsDir } from '../pi/session-files'
 import { parsePiSessionHeader, piModelName, sessionIdFromPiFile } from '../pi/usage'
+import { readWorkspaceMap } from '../usage/readers/antigravity'
 import { ompSessionsFolder, opensWithOmpTitleSlot } from '../usage/readers/omp'
 import {
   DEFAULT_HEAD_BYTES,
@@ -34,6 +37,18 @@ import {
   tailLines,
   toIsoTimestamp,
 } from './bounded-io'
+import {
+  checkCompressedRollout,
+  isCompressedRollout,
+  isNewerRollout,
+  newestRollout,
+  readRolloutHead,
+  readRolloutHeadTail,
+  readRolloutText,
+} from './codex-rollouts'
+import { codexPromptOfLine, readCodexFirstPrompt, readCodexThreadNames } from './codex-titles'
+import { groupClaudeTranscripts, type ClaudeTranscript } from './claude-versions'
+import { firstPromptText, takeNewestTurns, withOlderTurns, type NewestTurns } from './newest-turns'
 import type {
   DiskListResult,
   DiskPreviewData,
@@ -171,6 +186,9 @@ function parseClaudeTurnLine(line: string): {
   cwd?: string
   title?: string
   model?: string
+  uuid?: string
+  /** On a compaction's line, the last message before it. */
+  logicalParentUuid?: string
 } | null {
   let rec: unknown
   try {
@@ -179,6 +197,7 @@ function parseClaudeTurnLine(line: string): {
     return null
   }
   if (!isRecord(rec) || rec.isSidechain === true) return null
+  const uuid = nonEmptyString(rec.uuid) ?? undefined
   const sessionId = nonEmptyString(rec.sessionId) ?? undefined
   const cwd = nonEmptyString(rec.cwd) ?? undefined
   const at = parseTimestampMs(rec.timestamp) ?? undefined
@@ -190,7 +209,7 @@ function parseClaudeTurnLine(line: string): {
   if (isClaudePromptRecord(rec)) {
     const msg = isRecord(rec.message) ? rec.message : null
     const text = extractBlockText(msg?.content).trim()
-    return { role: 'user', text, at, sessionId, cwd }
+    return { role: 'user', text, at, sessionId, cwd, uuid }
   }
   if (rec.type === 'assistant' && isRecord(rec.message)) {
     const text = extractBlockText(rec.message.content).trim()
@@ -201,9 +220,14 @@ function parseClaudeTurnLine(line: string): {
       at,
       sessionId,
       cwd,
+      uuid,
     }
   }
-  return { sessionId, cwd, at }
+  const logicalParentUuid =
+    rec.subtype === 'compact_boundary'
+      ? (nonEmptyString(rec.logicalParentUuid) ?? undefined)
+      : undefined
+  return { sessionId, cwd, at, uuid, logicalParentUuid }
 }
 
 async function listClaudeProjectFiles(configDir: string, platform: Platform): Promise<string[]> {
@@ -250,10 +274,13 @@ export const claudeDiskReader: DiskSessionReader = {
     const records = await mapLimit(
       files,
       FILE_CONCURRENCY,
-      async (file): Promise<DiskSessionRecord | null> => {
+      async (file): Promise<{ record: DiskSessionRecord; transcript: ClaudeTranscript } | null> => {
         const slice = await readBoundedHeadTail(file, DEFAULT_HEAD_BYTES, DEFAULT_TAIL_BYTES)
         if (!slice || slice.size === 0) return null
         const stem = p.basename(file, '.jsonl')
+        const headUuids: string[] = []
+        const tailUuids: string[] = []
+        let compactStart: ClaudeTranscript['compactStart'] = null
         let sessionId = stem
         let cwd: string | null = null
         let title: string | null = null
@@ -272,6 +299,16 @@ export const claudeDiskReader: DiskSessionReader = {
           if (parsed.title) title = parsed.title
           if (parsed.model && !model) model = parsed.model
           if (parsed.at !== undefined && createdAtMs === null) createdAtMs = parsed.at
+          if (parsed.uuid) {
+            headUuids.push(parsed.uuid)
+            if (parsed.logicalParentUuid && parsed.at !== undefined && headMessages === 0) {
+              compactStart ??= {
+                uuid: parsed.uuid,
+                parentUuid: parsed.logicalParentUuid,
+                at: parsed.at,
+              }
+            }
+          }
           if (parsed.role === 'user') {
             headMessages++
             if (!firstPrompt && parsed.text) firstPrompt = sanitizeSnippet(parsed.text)
@@ -287,6 +324,7 @@ export const claudeDiskReader: DiskSessionReader = {
             if (parsed.cwd && !cwd) cwd = parsed.cwd
             if (parsed.title) title = parsed.title
             if (parsed.model) model = parsed.model
+            if (parsed.uuid) tailUuids.push(parsed.uuid)
             if (parsed.at !== undefined) updatedAtMs = Math.max(updatedAtMs ?? 0, parsed.at)
             if (parsed.role === 'user' || parsed.role === 'assistant') tailMessages++
           }
@@ -324,7 +362,7 @@ export const claudeDiskReader: DiskSessionReader = {
             ? headMessages + tailMessages
             : null
 
-        return {
+        const record: DiskSessionRecord = {
           nativeSessionId: sessionId,
           title: sanitizeSnippet(title ?? firstPrompt, MAX_TITLE_CHARS),
           firstPrompt,
@@ -338,11 +376,27 @@ export const claudeDiskReader: DiskSessionReader = {
           preferredTier: 'native',
           sourceFile: file,
         }
+        const transcript: ClaudeTranscript = {
+          file,
+          size: slice.size,
+          mtimeMs: slice.mtimeMs,
+          createdAtMs: createdAtMs ?? slice.birthtimeMs,
+          updatedAtMs: finalUpdated,
+          headUuids,
+          tailUuids,
+          compactStart,
+        }
+        return { record, transcript }
       },
     )
 
+    const found = records.filter((item) => item !== null)
+    const groups = await groupClaudeTranscripts(found.map((item) => item.transcript))
     return {
-      sessions: records.filter((item): item is DiskSessionRecord => item !== null),
+      sessions: found.map(({ record, transcript }) => {
+        const versionGroup = groups.get(transcript.file)
+        return versionGroup === undefined ? record : { ...record, versionGroup }
+      }),
     }
   },
 
@@ -502,79 +556,184 @@ function parseCodexLine(line: string): {
   return { at }
 }
 
+const CODEX_ROLLOUT = /\.jsonl(?:\.zst)?$/
+
 async function listCodexFiles(configDir: string, platform: Platform): Promise<string[]> {
   const p = pathApi(platform)
   const roots = [p.join(configDir, 'sessions'), p.join(configDir, 'archived_sessions')]
   const lists = await Promise.all(
-    roots.map((root) => collectFilesRecursive(root, (entry) => entry.name.endsWith('.jsonl'), 4)),
+    roots.map((root) => collectFilesRecursive(root, (entry) => CODEX_ROLLOUT.test(entry.name), 4)),
   )
   return lists.flat()
 }
 
 function sessionIdFromCodexFilename(file: string, platform: Platform): string {
-  const base = pathApi(platform).basename(file, '.jsonl')
+  const base = pathApi(platform).basename(file).replace(CODEX_ROLLOUT, '')
   const match = UUID_RE.exec(base)
   return match ? match[0] : base
+}
+
+interface CodexFile {
+  file: string
+  mtimeMs: number
+  sessionId: string
+  cwd: string | null
+  model: string | null
+  firstPrompt: string | null
+  createdAtMs: number
+  updatedAtMs: number
+  messageCount: number | null
+  /** The part read had the whole rollout. */
+  whole: boolean
+  tooLarge: boolean
+}
+
+/** What a listing read from compressed rollouts, which Codex replaces but never writes to. */
+const compressedFiles = new Map<string, { size: number; read: CodexFile }>()
+const COMPRESSED_FILES_LIMIT = 10_000
+
+/** What a listing says of a rollout: null for an empty or just removed one. */
+async function readCodexFile(
+  file: string,
+  platform: Platform,
+): Promise<CodexFile | 'unreadable' | null> {
+  const compressed = isCompressedRollout(file)
+  let tooLarge = false
+  if (compressed) {
+    const info = await stat(file).catch(() => null)
+    const known = compressedFiles.get(file)
+    if (info && known?.size === info.size && known.read.mtimeMs === info.mtimeMs) return known.read
+    const state = await checkCompressedRollout(file)
+    if (state === 'unreadable') return unreadableUnlessGone(file)
+    tooLarge = state === 'too_large'
+  }
+  const slice = compressed
+    ? await readRolloutHead(file, DEFAULT_HEAD_BYTES)
+    : await readBoundedHeadTail(file, DEFAULT_HEAD_BYTES, DEFAULT_TAIL_BYTES)
+  if (!slice) return unreadableUnlessGone(file)
+  if (slice.size === 0) return null
+  let sessionId = sessionIdFromCodexFilename(file, platform)
+  let cwd: string | null = null
+  let model: string | null = null
+  let firstPrompt: string | null = null
+  let createdAtMs: number | null = null
+  let updatedAtMs: number | null = null
+  let headMsgs = 0
+  let tailMsgs = 0
+
+  for (const line of headLines(slice)) {
+    const parsed = parseCodexLine(line)
+    if (!parsed) continue
+    if (parsed.sessionId) sessionId = parsed.sessionId
+    if (parsed.cwd && !cwd) cwd = parsed.cwd
+    if (parsed.model && !model) model = parsed.model
+    if (parsed.at !== undefined && createdAtMs === null) createdAtMs = parsed.at
+    if (!firstPrompt) firstPrompt = sanitizeSnippet(codexPromptOfLine(line))
+    if (parsed.role === 'user' || parsed.role === 'assistant') headMsgs++
+  }
+
+  for (const line of slice.whole ? headLines(slice) : tailLines(slice)) {
+    const parsed = parseCodexLine(line)
+    if (!parsed) continue
+    if (parsed.model) model = parsed.model
+    if (parsed.at !== undefined) updatedAtMs = Math.max(updatedAtMs ?? 0, parsed.at)
+    if (!slice.whole && (parsed.role === 'user' || parsed.role === 'assistant')) tailMsgs++
+  }
+
+  const messages = headMsgs + tailMsgs
+  const read: CodexFile = {
+    file,
+    mtimeMs: slice.mtimeMs,
+    sessionId,
+    cwd: normalizeCwd(cwd, platform),
+    model,
+    firstPrompt,
+    createdAtMs: createdAtMs ?? slice.birthtimeMs,
+    // Codex gives a compressed rollout the time of the plain one, so its end need not be inflated.
+    updatedAtMs: updatedAtMs ?? slice.mtimeMs,
+    // A compressed one's end is not read, and the messages of its start alone say nothing.
+    messageCount: messages > 0 && (slice.whole || !compressed) ? messages : null,
+    whole: slice.whole,
+    tooLarge,
+  }
+  if (compressed) {
+    compressedFiles.delete(file)
+    compressedFiles.set(file, { size: slice.size, read })
+    if (compressedFiles.size > COMPRESSED_FILES_LIMIT) {
+      compressedFiles.delete(compressedFiles.keys().next().value!)
+    }
+  }
+  return read
+}
+
+async function unreadableUnlessGone(file: string): Promise<'unreadable' | null> {
+  const gone = await stat(file).then(
+    () => false,
+    (error: NodeJS.ErrnoException) => error.code === 'ENOENT',
+  )
+  return gone ? null : 'unreadable'
+}
+
+/** Leaves the newer of two rollouts of one session, one of them compressed. */
+function withoutOlderForms(files: readonly CodexFile[]): CodexFile[] {
+  const newest = new Map<string, CodexFile>()
+  const mixed = new Set<string>()
+  for (const item of files) {
+    const other = newest.get(item.sessionId)
+    if (other && isCompressedRollout(other.file) !== isCompressedRollout(item.file)) {
+      mixed.add(item.sessionId)
+    }
+    if (!other || isNewerRollout(item, other)) newest.set(item.sessionId, item)
+  }
+  return files.filter((item) => !mixed.has(item.sessionId) || newest.get(item.sessionId) === item)
+}
+
+/** The rollout a listing found, or the session's newest one, since Codex may have compressed it. */
+async function findCodexFile(
+  ctx: DiskReaderContext,
+  nativeSessionId: string,
+  hintFile: string | undefined,
+): Promise<string | undefined> {
+  if (hintFile && (await stat(hintFile).catch(() => null))) return hintFile
+  const files = await listCodexFiles(ctx.configDir, ctx.platform)
+  return newestRollout(files.filter((file) => file.includes(nativeSessionId)))
 }
 
 export const codexDiskReader: DiskSessionReader = {
   harnessId: 'codex',
 
   async list(ctx: DiskReaderContext): Promise<DiskListResult> {
-    const files = await listCodexFiles(ctx.configDir, ctx.platform)
-    const records = await mapLimit(
-      files,
-      FILE_CONCURRENCY,
-      async (file): Promise<DiskSessionRecord | null> => {
-        const slice = await readBoundedHeadTail(file, DEFAULT_HEAD_BYTES, DEFAULT_TAIL_BYTES)
-        if (!slice || slice.size === 0) return null
-        let sessionId = sessionIdFromCodexFilename(file, ctx.platform)
-        let cwd: string | null = null
-        let model: string | null = null
-        let firstPrompt: string | null = null
-        let createdAtMs: number | null = null
-        let updatedAtMs: number | null = null
-        let headMsgs = 0
-        let tailMsgs = 0
-
-        for (const line of headLines(slice)) {
-          const parsed = parseCodexLine(line)
-          if (!parsed) continue
-          if (parsed.sessionId) sessionId = parsed.sessionId
-          if (parsed.cwd && !cwd) cwd = parsed.cwd
-          if (parsed.model && !model) model = parsed.model
-          if (parsed.at !== undefined && createdAtMs === null) createdAtMs = parsed.at
-          if (parsed.role === 'user') {
-            headMsgs++
-            if (!firstPrompt && parsed.text) firstPrompt = sanitizeSnippet(parsed.text)
-          } else if (parsed.role === 'assistant') {
-            headMsgs++
-          }
-        }
-
-        for (const line of slice.whole ? headLines(slice) : tailLines(slice)) {
-          const parsed = parseCodexLine(line)
-          if (!parsed) continue
-          if (parsed.model) model = parsed.model
-          if (parsed.at !== undefined) updatedAtMs = Math.max(updatedAtMs ?? 0, parsed.at)
-          if (!slice.whole && (parsed.role === 'user' || parsed.role === 'assistant')) tailMsgs++
-        }
-
-        return {
-          nativeSessionId: sessionId,
-          title: sanitizeSnippet(firstPrompt, MAX_TITLE_CHARS),
-          firstPrompt,
-          createdAtMs: createdAtMs ?? slice.birthtimeMs,
-          updatedAtMs: updatedAtMs ?? slice.mtimeMs,
-          model,
-          messageCount: headMsgs + tailMsgs > 0 ? headMsgs + tailMsgs : null,
-          cwd: normalizeCwd(cwd, ctx.platform),
-          preferredTier: 'native',
-          sourceFile: file,
-        }
-      },
+    const [files, names] = await Promise.all([
+      listCodexFiles(ctx.configDir, ctx.platform),
+      readCodexThreadNames(ctx.configDir, ctx.platform),
+    ])
+    const read = await mapLimit(files, FILE_CONCURRENCY, (file) =>
+      readCodexFile(file, ctx.platform),
     )
-    return { sessions: records.filter((item): item is DiskSessionRecord => item !== null) }
+    const readable = read.filter((item) => item !== null && item !== 'unreadable')
+    const shown = new Set(readable.map((item) => item.file.replace(/\.zst$/, '')))
+    // One that can still be read in its other form is not missing from the list.
+    const unreadable = files.filter(
+      (file, index) => read[index] === 'unreadable' && !shown.has(file.replace(/\.zst$/, '')),
+    ).length
+    const sessions = withoutOlderForms(readable).map((item): DiskSessionRecord => {
+      const title = sanitizeSnippet(names.get(item.sessionId) ?? item.firstPrompt, MAX_TITLE_CHARS)
+      return {
+        nativeSessionId: item.sessionId,
+        title,
+        ...(title === null && !item.whole ? { titlePending: true as const } : {}),
+        firstPrompt: item.firstPrompt,
+        createdAtMs: item.createdAtMs,
+        updatedAtMs: item.updatedAtMs,
+        model: item.model,
+        messageCount: item.messageCount,
+        cwd: item.cwd,
+        ...(item.tooLarge ? { tooLarge: true as const } : {}),
+        preferredTier: 'native',
+        sourceFile: item.file,
+      }
+    })
+    return { sessions, ...(unreadable > 0 ? { unreadable } : {}) }
   },
 
   async preview(
@@ -582,13 +741,9 @@ export const codexDiskReader: DiskSessionReader = {
     nativeSessionId: string,
     hintFile?: string,
   ): Promise<DiskPreviewData | null> {
-    let file = hintFile
-    if (!file) {
-      const files = await listCodexFiles(ctx.configDir, ctx.platform)
-      file = files.find((f) => f.includes(nativeSessionId))
-    }
+    const file = await findCodexFile(ctx, nativeSessionId, hintFile)
     if (!file) return null
-    const slice = await readBoundedHeadTail(file, PREVIEW_SLICE_BYTES, PREVIEW_SLICE_BYTES)
+    const slice = await readRolloutHeadTail(file, PREVIEW_SLICE_BYTES, PREVIEW_SLICE_BYTES)
     if (!slice) return null
     const turns: DiskReplicaTurn[] = []
     let model: string | null = null
@@ -620,12 +775,27 @@ export const codexDiskReader: DiskSessionReader = {
     }
     ingest(headLines(slice))
     if (!slice.whole) ingest(tailLines(slice))
-    return buildPreviewFromTurns(turns, {
-      model,
-      cwd,
-      createdAtMs: createdAtMs ?? slice.birthtimeMs,
-      updatedAtMs: updatedAtMs ?? slice.mtimeMs,
-    })
+    const [names, firstPrompt] = await Promise.all([
+      readCodexThreadNames(ctx.configDir, ctx.platform),
+      readCodexFirstPrompt(file),
+    ])
+    return {
+      ...buildPreviewFromTurns(turns, {
+        model,
+        cwd,
+        createdAtMs: createdAtMs ?? slice.birthtimeMs,
+        updatedAtMs: updatedAtMs ?? slice.mtimeMs,
+      }),
+      title: sanitizeSnippet(names.get(nativeSessionId) ?? firstPrompt, MAX_TITLE_CHARS),
+      firstPrompt: sanitizePreviewText(firstPrompt),
+    }
+  },
+
+  async readTitle(file: string): Promise<{ title: string; firstPrompt: string } | null> {
+    const prompt = await readCodexFirstPrompt(file)
+    const title = sanitizeSnippet(prompt, MAX_TITLE_CHARS)
+    const firstPrompt = sanitizeSnippet(prompt)
+    return title && firstPrompt ? { title, firstPrompt } : null
   },
 
   async extractTurns(
@@ -633,13 +803,13 @@ export const codexDiskReader: DiskSessionReader = {
     nativeSessionId: string,
     hintFile?: string,
   ): Promise<DiskReplicaTurn[]> {
-    let file = hintFile
-    if (!file) {
-      const files = await listCodexFiles(ctx.configDir, ctx.platform)
-      file = files.find((f) => f.includes(nativeSessionId))
-    }
+    const file = await findCodexFile(ctx, nativeSessionId, hintFile)
     if (!file) return []
-    const content = await readTextBounded(file)
+    const content = await readRolloutText(file)
+    // An import without the history would look like a session that had none.
+    if (content === null && isCompressedRollout(file)) {
+      throw new HostError('internal', t('session.importUnreadable'))
+    }
     if (!content) return []
     const turns: DiskReplicaTurn[] = []
     for (const line of content.split(/\r?\n/)) {
@@ -680,6 +850,81 @@ function extractOpenCodeMessageText(rawData: string): string {
   } catch {
     return ''
   }
+}
+
+async function readOpenCodeTurns(
+  ctx: DiskReaderContext,
+  nativeSessionId: string,
+): Promise<NewestTurns> {
+  const none: NewestTurns = { turns: [], firstPrompt: null }
+  const dbFile = opencodeDbFile(ctx)
+  if (!dbFile) return none
+  const res = await withReadOnlySqlite(
+    dbFile,
+    (db) => {
+      const tables = sqliteTables(db)
+      const v2 = tables.has('session_v2') && tables.has('session_message')
+      const v1 = !v2 && tables.has('session') && tables.has('message')
+      if (!v2 && !v1) return none
+      const mTable = v2 ? 'session_message' : 'message'
+      const partStmt = tables.has('part')
+        ? db.prepare(
+            `SELECT data FROM part WHERE message_id = ? AND json_valid(data) ORDER BY time_created ASC`,
+          )
+        : null
+
+      const toTurn = (row: Record<string, SQLOutputValue>): DiskReplicaTurn | null => {
+        const rawData = sqlText(row.data)
+        if (!rawData) return null
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(rawData)
+        } catch {
+          return null
+        }
+        if (!isRecord(parsed)) return null
+        const role = (sqlText(row.type) ?? nonEmptyString(parsed.role))?.toLowerCase()
+        if (role !== 'user' && role !== 'assistant') return null
+        let text = extractOpenCodeMessageText(rawData)
+        const msgId = sqlText(row.id)
+        if (!text && partStmt && msgId) {
+          const partRows = partStmt.all(msgId) as { data?: SQLOutputValue }[]
+          const parts: string[] = []
+          for (const pr of partRows) {
+            const pStr = sqlText(pr.data)
+            if (!pStr) continue
+            try {
+              const pObj = JSON.parse(pStr) as unknown
+              if (isRecord(pObj) && pObj.type === 'text' && nonEmptyString(pObj.text)) {
+                parts.push(nonEmptyString(pObj.text)!)
+              }
+            } catch {
+              continue
+            }
+          }
+          text = parts.join('\n').trim()
+        }
+        if (!text) return null
+        const at = parseTimestampMs(row.time_created) ?? undefined
+        return { role, text, ...(at !== undefined ? { at } : {}) }
+      }
+      const rows = (order: 'ASC' | 'DESC') =>
+        db
+          .prepare(
+            `SELECT id, ${v2 ? 'type' : 'NULL'} AS type, time_created, data
+             FROM ${mTable}
+             WHERE session_id = ? AND json_valid(data)
+             ORDER BY time_created ${order}, id ${order}`,
+          )
+          .iterate(nativeSessionId)
+
+      const turns = takeNewestTurns(rows('DESC'), toTurn)
+      const firstPrompt = turns[0]?.olderOmitted ? firstPromptText(rows('ASC'), toTurn) : null
+      return { turns, firstPrompt }
+    },
+    { platform: ctx.platform },
+  )
+  return res.value ?? none
 }
 
 export const opencodeDiskReader: DiskSessionReader = {
@@ -752,83 +997,15 @@ export const opencodeDiskReader: DiskSessionReader = {
   },
 
   async preview(ctx: DiskReaderContext, nativeSessionId: string): Promise<DiskPreviewData | null> {
-    const turns = await this.extractTurns!(ctx, nativeSessionId)
+    const read = await readOpenCodeTurns(ctx, nativeSessionId)
     const listed = await this.list(ctx)
     const meta = listed.sessions.find((s) => s.nativeSessionId === nativeSessionId)
-    if (!meta && turns.length === 0) return null
-    return buildPreviewFromTurns(turns, meta ?? null)
+    if (!meta && read.turns.length === 0) return null
+    return withOlderTurns(buildPreviewFromTurns(read.turns, meta ?? null), read, meta?.messageCount)
   },
 
   async extractTurns(ctx: DiskReaderContext, nativeSessionId: string): Promise<DiskReplicaTurn[]> {
-    const dbFile = opencodeDbFile(ctx)
-    if (!dbFile) return []
-    const res = await withReadOnlySqlite(
-      dbFile,
-      (db) => {
-        const tables = sqliteTables(db)
-        const v2 = tables.has('session_v2') && tables.has('session_message')
-        const v1 = !v2 && tables.has('session') && tables.has('message')
-        if (!v2 && !v1) return [] as DiskReplicaTurn[]
-        const mTable = v2 ? 'session_message' : 'message'
-        const hasPart = tables.has('part')
-        const rows = db
-          .prepare(
-            `SELECT id, ${v2 ? 'type' : 'NULL'} AS type, time_created, data
-             FROM ${mTable}
-             WHERE session_id = ? AND json_valid(data)
-             ORDER BY time_created ASC
-             LIMIT 400`,
-          )
-          .all(nativeSessionId) as Record<string, SQLOutputValue>[]
-        const partStmt = hasPart
-          ? db.prepare(
-              `SELECT data FROM part WHERE message_id = ? AND json_valid(data) ORDER BY time_created ASC`,
-            )
-          : null
-
-        const out: DiskReplicaTurn[] = []
-        for (const row of rows) {
-          const rawData = sqlText(row.data)
-          if (!rawData) continue
-          let parsed: Record<string, unknown> | null
-          try {
-            const p = JSON.parse(rawData) as unknown
-            parsed = isRecord(p) ? p : null
-          } catch {
-            continue
-          }
-          if (!parsed) continue
-          const roleRaw = (sqlText(row.type) ?? nonEmptyString(parsed.role))?.toLowerCase()
-          const role = roleRaw === 'user' ? 'user' : roleRaw === 'assistant' ? 'assistant' : null
-          if (!role) continue
-          let text = extractOpenCodeMessageText(rawData)
-          const msgId = sqlText(row.id)
-          if (!text && partStmt && msgId) {
-            const partRows = partStmt.all(msgId) as { data?: SQLOutputValue }[]
-            const parts: string[] = []
-            for (const pr of partRows) {
-              const pStr = sqlText(pr.data)
-              if (!pStr) continue
-              try {
-                const pObj = JSON.parse(pStr) as unknown
-                if (isRecord(pObj) && pObj.type === 'text' && nonEmptyString(pObj.text)) {
-                  parts.push(nonEmptyString(pObj.text)!)
-                }
-              } catch {
-                continue
-              }
-            }
-            text = parts.join('\n').trim()
-          }
-          if (!text) continue
-          const at = parseTimestampMs(row.time_created) ?? undefined
-          out.push({ role, text, ...(at !== undefined ? { at } : {}) })
-        }
-        return out
-      },
-      { platform: ctx.platform },
-    )
-    return res.value ?? []
+    return (await readOpenCodeTurns(ctx, nativeSessionId)).turns
   },
 }
 
@@ -1065,6 +1242,13 @@ function agyGeminiDir(configDir: string, platform: Platform): string {
   return p.basename(resolved) === '.gemini' ? resolved : p.join(resolved, '.gemini')
 }
 
+/** The project folders Antigravity's own session index names, by session id in lower case. */
+function agyIndexedFolders(ctx: DiskReaderContext): Promise<Map<string, string>> {
+  const geminiDir = agyGeminiDir(ctx.configDir, ctx.platform)
+  const roots = AGY_APP_DATA_DIRS.map((dir) => pathApi(ctx.platform).join(geminiDir, dir))
+  return readWorkspaceMap(roots, ctx.platform, () => {})
+}
+
 async function listAgyTranscripts(
   configDir: string,
   platform: Platform,
@@ -1142,6 +1326,7 @@ export const antigravityDiskReader: DiskSessionReader = {
 
   async list(ctx: DiskReaderContext): Promise<DiskListResult> {
     const items = await listAgyTranscripts(ctx.configDir, ctx.platform)
+    const indexed = await agyIndexedFolders(ctx)
     const records = await mapLimit(
       items,
       FILE_CONCURRENCY,
@@ -1184,7 +1369,7 @@ export const antigravityDiskReader: DiskSessionReader = {
           updatedAtMs: updatedAtMs ?? slice.mtimeMs,
           model,
           messageCount: msgs > 0 ? msgs : null,
-          cwd: normalizeCwd(cwd, ctx.platform),
+          cwd: normalizeCwd(cwd, ctx.platform) ?? indexed.get(sessionId.toLowerCase()) ?? null,
           preferredTier: 'native',
           sourceFile: file,
         }
@@ -1230,6 +1415,7 @@ export const antigravityDiskReader: DiskSessionReader = {
     }
     ingest(headLines(slice))
     if (!slice.whole) ingest(tailLines(slice))
+    cwd ??= (await agyIndexedFolders(ctx)).get(nativeSessionId.toLowerCase()) ?? null
     return buildPreviewFromTurns(turns, {
       title,
       model,

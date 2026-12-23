@@ -39,6 +39,7 @@ import {
   reconcileProjectSortPreference,
   type ProjectSortMode,
 } from '@shared/project-sort'
+import { defaultAgentChoice, startingAgent } from '@shared/agent-availability'
 import { DEFAULT_SETTINGS } from '@shared/settings'
 import {
   readActivityViewCollapsed,
@@ -107,7 +108,7 @@ import { getReenterableRemoteDesktopSession } from '@renderer/stores/remote-desk
 import type { RoutineExampleId } from '@renderer/features/routines/examples'
 import type { RoutineDuplicateDraft } from '@renderer/features/routines/model'
 import type { BotAvatar, BotCreatedBy, BotExampleId, BotGrant, BotLimits } from '@shared/bots'
-import { isPhoneWindow, NARROW_WINDOW } from '@renderer/features/shell/narrow'
+import { isNarrowWindow, isPhoneWindow, NARROW_WINDOW } from '@renderer/features/shell/narrow'
 import { armStopGuard } from '@renderer/features/session/composer/stop-guard'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { readJson, writeRaw } from '@renderer/lib/storage'
@@ -145,13 +146,15 @@ type PageView =
   | { kind: 'session'; sessionId: string }
   // The New session screen; the session is created on the first send. With `noProject`, in a
   // scratch folder of its own rather than the selected project; with `hostId`, on the host chosen
-  // before a project (null being this computer); with `parentId`, as a sub-session of that
+  // before a project (null being this computer); with `scratchFolder`, in that existing scratch
+  // folder instead of one of its own; with `parentId`, as a sub-session of that
   // session, in its project.
   | {
       kind: 'new'
       agentId: AgentId | null
       agentChosen?: boolean
       noProject: boolean
+      scratchFolder?: string
       hostId?: string | null
       parentId?: string
       botId?: string | null
@@ -181,6 +184,8 @@ type PageView =
       prefill?: BotPrefillDraft
       /** The host a new Bot is made on, null being this computer. */
       hostId?: string | null
+      /** The name of the sidebar group the new Bot goes into. */
+      groupName?: string
     }
   // The Artifacts page, opened from the sidebar; with `deleted`, its Recently deleted view.
   | { kind: 'artifacts'; deleted?: true }
@@ -205,6 +210,14 @@ type PageView =
   | { kind: 'remote-desktop-hub' }
   // Built-in desktop & web Remote Desktop viewer targeting a paired host (or connected host on web).
   | { kind: 'remote-desktop'; hostId: string | null; hostName?: string }
+  // A view of a plugin on a page of its own; `hostId` is the computer the plugin is on.
+  | {
+      kind: 'plugin-page'
+      hostId: string | null
+      pluginId: string
+      viewId: string
+      params?: PluginViewParams
+    }
 
 /** A session as a place to return to. */
 export type SessionView = Extract<PaneView, { kind: 'session' }>
@@ -297,13 +310,23 @@ export interface SettingsPlace {
   item: string | null
 }
 
-/** What the window showed: Settings' page while it was open, else what the main area showed. */
-export type HistoryPlace = MainView | SettingsPlace
+/** A page of a Bot's settings as a place of the history. */
+export interface BotSettingsPlace {
+  kind: 'bot-settings'
+  botId: string
+  page: BotSettingsPageId
+}
+
+/**
+ * What the window showed: Settings' page while it was open, else a Bot's settings, else what the
+ * main area showed.
+ */
+export type HistoryPlace = MainView | SettingsPlace | BotSettingsPlace
 
 /**
  * A step of the history: what the window showed before a change, as much as the change replaced:
- * the page shown alone, the views of the panes it changed, the pane in focus, and Settings when
- * the change opened, closed or moved it. `place` names what showed, for the history's lists, and
+ * the page shown alone, the settings page a Bot showed on it, the views of the panes it changed,
+ * the pane in focus, and Settings when the change opened, closed or moved it. `place` names what showed, for the history's lists, and
  * `at` is when it was left.
  */
 export interface Step {
@@ -311,6 +334,7 @@ export interface Step {
   panes: { id: string; view: PaneView }[]
   focus: string
   settings?: ViewStore['settings']
+  botManage?: NonNullable<ViewStore['botManage']>
   place: HistoryPlace
   at: number
 }
@@ -581,6 +605,8 @@ interface ViewStore {
    * device, separate from per-host `botOrder`.
    */
   globalBotOrder: string[]
+  /** Where the user put the merged list's Bot groups, by the keys of their computers' groups. */
+  globalBotGroupOrder: string[]
   /** 用户在侧边栏中手动展开子对话列表的 Bot ID 集合。 */
   expandedBots: Record<string, boolean>
   /** Parent sessions the user collapsed or expanded; others follow activity. */
@@ -665,6 +691,7 @@ interface Persisted {
   hostOrder?: string[]
   botOrder?: Record<string, string[]>
   globalBotOrder?: string[]
+  globalBotGroupOrder?: string[]
   expandedBots?: Record<string, boolean>
   expandedParents: Record<string, boolean>
   familyFinishedExpanded?: Record<string, boolean>
@@ -745,6 +772,9 @@ export const useViewStore = create<ViewStore>()(() => ({
   botOrder: savedBotOrder(saved.botOrder),
   globalBotOrder: Array.isArray(saved.globalBotOrder)
     ? saved.globalBotOrder.filter((id): id is string => typeof id === 'string')
+    : [],
+  globalBotGroupOrder: Array.isArray(saved.globalBotGroupOrder)
+    ? saved.globalBotGroupOrder.filter((id): id is string => typeof id === 'string')
     : [],
   expandedBots: savedBooleanMap(saved.expandedBots),
   expandedParents: saved.expandedParents ?? {},
@@ -1162,6 +1192,7 @@ function serializePersistedView(state: ViewStore): string {
     hostOrder: state.hostOrder,
     botOrder: state.botOrder,
     globalBotOrder: state.globalBotOrder,
+    globalBotGroupOrder: state.globalBotGroupOrder,
     expandedBots: state.expandedBots,
     // Limit persisted expanded parents so 500+ parent sessions do not bloat localStorage.
     expandedParents: remembered(state.expandedParents),
@@ -1225,6 +1256,7 @@ useViewStore.subscribe((state, previous) => {
     state.hostOrder === previous.hostOrder &&
     state.botOrder === previous.botOrder &&
     state.globalBotOrder === previous.globalBotOrder &&
+    state.globalBotGroupOrder === previous.globalBotGroupOrder &&
     state.expandedBots === previous.expandedBots &&
     state.expandedParents === previous.expandedParents &&
     state.familyFinishedExpanded === previous.familyFinishedExpanded &&
@@ -1312,6 +1344,22 @@ useViewStore.subscribe((state, previous) => {
       }
     }
   }
+  if (agentOpenedPanels.size > 0) {
+    if (
+      state.sidePane !== previous.sidePane ||
+      state.bottomTerminalOpen !== previous.bottomTerminalOpen
+    ) {
+      for (const panel of agentOpenedPanels.keys()) {
+        if (state.sidePane[panel] === 'terminal') continue
+        if (state.bottomTerminalOpen[panel]) keepSidePanelOpen(panel)
+        else agentOpenedPanels.delete(panel)
+      }
+    }
+    if (state.sidePaneMaximized && !previous.sidePaneMaximized) {
+      const panel = shownPanel(state)
+      if (panel) keepSidePanelOpen(panel)
+    }
+  }
   if (state.retainedSidePanel === null) return
   if (
     state.sidePane === previous.sidePane &&
@@ -1353,12 +1401,14 @@ useSettingsStore.subscribe((state, previous) => {
       return floatingBoardAutoHidden === s.floatingBoardAutoHidden ? s : { floatingBoardAutoHidden }
     })
   }
+  const starting = startingAgent(state.settings.general)
   if (
     previous.loaded &&
-    (state.settings.general.defaultAgent !== previous.settings.general.defaultAgent ||
-      (state.settings.general.defaultAgent !== null &&
-        state.settings.disabledAgents.includes(state.settings.general.defaultAgent) !==
-          previous.settings.disabledAgents.includes(state.settings.general.defaultAgent)))
+    // A session started elsewhere changes the last used agent, which leaves an open draft alone.
+    (defaultAgentChoice(state.settings.general) !== defaultAgentChoice(previous.settings.general) ||
+      (starting !== null &&
+        state.settings.disabledAgents.includes(starting) !==
+          previous.settings.disabledAgents.includes(starting)))
   ) {
     resetNewSessionDefaultAgent(null)
   }
@@ -1388,6 +1438,7 @@ function mirror(s: ViewStore, layout: Layout): Pick<ViewStore, 'main' | 'project
       agentId: view.agentId,
       ...(view.agentChosen ? { agentChosen: true } : {}),
       noProject: view.noProject,
+      ...(view.scratchFolder ? { scratchFolder: view.scratchFolder } : {}),
       ...(view.hostId !== undefined ? { hostId: view.hostId } : {}),
       ...(view.parentId ? { parentId: view.parentId } : {}),
       ...(view.botId ? { botId: view.botId } : {}),
@@ -1950,7 +2001,16 @@ export function registerOpenSessionHydrator(hydrator: OpenSessionHydrator): void
   openSessionHydrator = hydrator
 }
 
-function guardViewChange(
+type OpenAgainListener = (view: { sessionId: string } | { taskId: string }) => void
+
+let openAgainListener: OpenAgainListener | null = null
+
+/** Registers what follows opening a session or task that is in view already, which changes no view. */
+export function registerOpenAgainListener(listener: OpenAgainListener): void {
+  openAgainListener = listener
+}
+
+export function guardViewChange(
   proceed: () => void,
   options?: { leavesSettings?: boolean; leavesMain?: boolean },
 ): boolean {
@@ -1976,6 +2036,7 @@ export function openSession(
     () => {
       openSessionHydrator?.(sessionId, projectPath)
       const current = useViewStore.getState()
+      if (shownLayoutSessions(current).includes(sessionId)) openAgainListener?.({ sessionId })
       if (
         current.sidebarDrawer ||
         current.main.kind !== 'session' ||
@@ -3005,9 +3066,14 @@ export function openBotManage(botId: string, page: BotManagePage = 'role'): void
   const leavesMain = before.main.kind !== 'bot' || before.main.botId !== botId
   guardViewChange(
     () => {
-      const { main, settings } = useViewStore.getState()
-      if (main.kind !== 'bot' || main.botId !== botId || settings.open) openBot(botId)
-      useViewStore.setState({ botManage: { botId, page: normalizeBotManagePage(page) } })
+      // One change, so the history gets no step for the Bot's chat, which never showed.
+      useViewStore.setState((s) => ({
+        ...(s.main.kind === 'bot' && s.main.botId === botId
+          ? {}
+          : { main: { kind: 'bot', botId } }),
+        ...(s.settings.open ? { settings: { ...s.settings, open: false } } : {}),
+        botManage: { botId, page: normalizeBotManagePage(page) },
+      }))
     },
     { leavesMain },
   )
@@ -3023,6 +3089,10 @@ export function clearBotAvatarPick(): void {
   useViewStore.setState((s) => (s.botAvatarPick === null ? s : { botAvatarPick: null }))
 }
 
+/**
+ * Back to the Bot's chat from its settings. What opens another page from there leaves this out: the
+ * page takes the settings' place in one step, and Back returns to them.
+ */
 export function closeBotManage(): void {
   useViewStore.setState({ botManage: null })
 }
@@ -3035,11 +3105,13 @@ export function openBotEditor(
     example,
     prefill,
     hostId = null,
+    groupName,
   }: {
     replace?: boolean
     example?: BotExampleId
     prefill?: BotPrefillDraft
     hostId?: string | null
+    groupName?: string
   } = {},
 ): void {
   if (botId !== null) {
@@ -3055,6 +3127,7 @@ export function openBotEditor(
           ...(example ? { example } : {}),
           ...(prefill ? { prefill } : {}),
           ...(botId === null && hostId !== null ? { hostId } : {}),
+          ...(groupName ? { groupName } : {}),
         },
         settings: { ...s.settings, open: false },
       }))
@@ -3237,6 +3310,18 @@ export function unpinMarketplaceHost(): void {
   )
 }
 
+/** Shows `next` in place of the listing `item`, as no step of the history; nothing once it was left. */
+export function replaceMarketplaceItem(item: string, next: string): void {
+  inPlace(() =>
+    useViewStore.setState((s) => {
+      const swap = <V extends { item?: string }>(view: V): V => ({ ...view, item: next })
+      const main = s.main.kind === 'marketplace' && s.main.item === item ? swap(s.main) : s.main
+      const last = s.lastMarketplaceView
+      return { main, lastMarketplaceView: last?.item === item ? swap(last) : last }
+    }),
+  )
+}
+
 function marketplaceView(
   item: string | undefined,
   tab: MarketplaceTab | undefined,
@@ -3257,6 +3342,7 @@ export function openTask(taskId: string, { flow = true }: { flow?: boolean } = {
   const before = useViewStore.getState()
   guardViewChange(
     () => {
+      if (shownTaskId(useViewStore.getState()) === taskId) openAgainListener?.({ taskId })
       useViewStore.setState((s) => ({
         main: flow ? { kind: 'task', taskId, flow: true } : { kind: 'task', taskId },
         settings: { ...s.settings, open: false },
@@ -3556,20 +3642,22 @@ export function closeHiddenArtifacts(hidden: ReadonlySet<string>): void {
 /**
  * The New session screen, in the given project, with No project, or in the selected project; a
  * shown one keeps its agent, and its No project unless given a project. `hostId` targets a host
- * when opening without a project (null for this computer).
+ * when opening without a project (null for this computer). `target` opens it on a Bot, or with No
+ * project in an existing scratch folder.
  */
 export function openNewSession(
   projectPath: string | null,
   agentId: AgentId | null,
   noProject = false,
   hostId?: string | null,
+  target: NewSessionTarget = {},
 ): void {
   guardViewChange(() => {
     let targetPaneId: string | null = null
     useViewStore.setState((s) => {
       const nextLayout = showViewInLayout(
         s.layout,
-        newSessionView(s, projectPath, agentId, noProject, hostId),
+        newSessionView(s, projectPath, agentId, noProject, hostId, target),
       )
       targetPaneId = focusedPane(nextLayout).id
       return {
@@ -3627,6 +3715,11 @@ export function placeNewSession(
   detachPendingPane(targetPaneId)
 }
 
+interface NewSessionTarget {
+  botId?: string
+  scratchFolder?: string
+}
+
 /** The regular draft's choices, with an explicitly requested project taking precedence. */
 function newSessionView(
   s: ViewStore,
@@ -3634,6 +3727,7 @@ function newSessionView(
   agentId: AgentId | null,
   noProject: boolean,
   requestedHostId?: string | null,
+  target: NewSessionTarget = {},
 ): PaneView {
   const draft =
     s.main.kind === 'new' ? { ...s.main, projectPath: s.projectPath } : s.newSessionDraft
@@ -3672,15 +3766,17 @@ function newSessionView(
     nextHost,
     defaultAgentId: agentId,
   })
-  const keepBot =
-    projectPath === null && !noProject && requestedHostId === undefined && !!draft?.botId
+  const keepTarget = projectPath === null && !noProject && requestedHostId === undefined
+  const botId = target.botId ?? (keepTarget ? draft?.botId : undefined)
+  const scratchFolder = target.scratchFolder ?? (keepTarget ? draft?.scratchFolder : undefined)
   return {
     kind: 'new',
     ...resolvedAgent,
     noProject: kept,
     projectPath: nextProjectPath,
     ...(hostId !== undefined ? { hostId } : {}),
-    ...(keepBot && draft?.botId ? { botId: draft.botId } : {}),
+    ...(kept && scratchFolder ? { scratchFolder } : {}),
+    ...(botId ? { botId } : {}),
   }
 }
 
@@ -3705,6 +3801,7 @@ function chooseNewSession(change: {
     }
     if (change.hostId !== prevHost) delete view.agentChosen
     delete view.botId
+    delete view.scratchFolder
     const focused = pane.id === s.layout.focus
     return {
       ...withLayout(s, setPaneViewInLayout(s.layout, pane.id, view)),
@@ -4038,9 +4135,23 @@ export function setSidebarView(sidebarView: SidebarView): void {
 
 /** Toggles the sidebar body between the Activity view and the project list. */
 export function toggleSidebarActivity(): void {
+  // Out of sight, the sidebar opens on Activity whatever it showed before.
+  if (!sidebarInView(useViewStore.getState(), isNarrowWindow())) {
+    setSidebarView('activity')
+    setSidebarPanelOpen(true)
+    return
+  }
   useViewStore.setState((s) => ({
     sidebarView: s.sidebarView === 'activity' ? 'projects' : 'activity',
   }))
+}
+
+/** Whether the sidebar's list is on screen: shown for good, floating, or as a narrow window's drawer. */
+export function sidebarInView(
+  s: Pick<ViewStore, 'sidebarCollapsed' | 'sidebarDrawer' | 'sidebarPeek'>,
+  narrow: boolean,
+): boolean {
+  return narrow ? s.sidebarDrawer : !s.sidebarCollapsed || s.sidebarPeek !== null
 }
 
 /** The panes with `panel` set to `pane`, or closed when null; the last changed comes last. */
@@ -5344,11 +5455,59 @@ export function clearTerminalOpenRequest(panel: string): void {
   explicitTerminalOpenRequests.delete(panel)
 }
 
+// Panels whose terminals an agent's terminal opened, on the side or at the bottom, until they are
+// hidden or the user opens them. True for a side panel that was closed and that the user has not
+// touched since: it closes again with the last such terminal.
+const agentOpenedPanels = new Map<string, boolean>()
+
+/**
+ * Opens `panel` on an agent's terminal, remembering that the user did not, and a closed side panel
+ * to close it again.
+ */
+export function openAgentTerminal(panel: string): void {
+  const before = useViewStore.getState()
+  toggleTerminal(panel, true, { explicit: false })
+  const after = useViewStore.getState()
+  if (after.sidePane[panel] !== before.sidePane[panel]) {
+    agentOpenedPanels.set(panel, !before.sidePane[panel])
+  } else if (after.bottomTerminalOpen[panel] !== before.bottomTerminalOpen[panel]) {
+    agentOpenedPanels.set(panel, false)
+  }
+}
+
+/** Whether an agent, not the user, opened the terminals `panel` shows. */
+export function agentOpenedTerminals(panel: string): boolean {
+  return agentOpenedPanels.has(panel)
+}
+
+/** The user used `panel` or one of its tabs, so it stays open whoever opened it. */
+export function keepSidePanelOpen(panel: string): void {
+  if (agentOpenedPanels.has(panel)) agentOpenedPanels.set(panel, false)
+}
+
+/**
+ * The last of an agent's terminals in `panel` closed: a panel open only for them closes again, its
+ * other tabs and what its button shows as they were before. False when it is not such a panel.
+ */
+export function closeAgentOpenedPanel(panel: string): boolean {
+  if (!agentOpenedPanels.get(panel)) return false
+  useViewStore.setState((s) => {
+    const sidePane = withPane(s.sidePane, panel, null)
+    return {
+      sidePane,
+      ...clearedRetained(s, panel, false),
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
+    }
+  })
+  return true
+}
+
 export function toggleTerminal(
   panel: string,
   open?: boolean,
   options?: { explicit?: boolean },
 ): void {
+  if (options?.explicit !== false) agentOpenedPanels.delete(panel)
   const state = useViewStore.getState()
   const botPanelActive = state.main.kind === 'bot' || isBotBoardPanel(state, panel)
   if ((state.terminalPlacement === 'bottom' && !isPhoneViewport()) || botPanelActive) {
@@ -5473,6 +5632,8 @@ export function viewKey(view: HistoryView): string {
       return 'remote-desktop-hub'
     case 'remote-desktop':
       return `remote-desktop:${view.hostId ?? 'self'}`
+    case 'plugin-page':
+      return `plugin-page:${view.hostId ?? ''}/${view.pluginId}/${view.viewId}`
     default:
       return view.kind
   }
@@ -5489,10 +5650,22 @@ function settingsKey(settings: ViewStore['settings']): string | null {
   return settings.open ? `${settings.section ?? 'general'}/${settings.item ?? ''}` : null
 }
 
+/** The settings page the Bot in the main area shows; `botManage` outlasts leaving that Bot. */
+function shownBotManage(s: Pick<ViewStore, 'main' | 'botManage'>): ViewStore['botManage'] {
+  return s.main.kind === 'bot' && s.main.botId === s.botManage?.botId ? s.botManage : null
+}
+
+function botManageKey(s: Pick<ViewStore, 'main' | 'botManage'>): string | null {
+  const shown = shownBotManage(s)
+  return shown && `${shown.botId}/${shown.page}`
+}
+
 /** What the window shows now, as the history names it. */
-export function placeOf(s: Pick<ViewStore, 'main' | 'settings'>): HistoryPlace {
+export function placeOf(s: Pick<ViewStore, 'main' | 'settings' | 'botManage'>): HistoryPlace {
   const { open, section, item } = s.settings
-  return open ? { kind: 'settings', section: section ?? 'general', item } : s.main
+  if (open) return { kind: 'settings', section: section ?? 'general', item }
+  const manage = shownBotManage(s)
+  return manage ? { kind: 'bot-settings', ...manage } : s.main
 }
 
 /** Shows a view in place of the one it replaces, which stays the same step. */
@@ -5507,7 +5680,7 @@ function inPlace(change: () => void): void {
 
 /**
  * The step back from `after` to `before`, left at `at`: the page and the views of the panes there
- * both times that changed, and Settings when its page changed. Null when nothing that shows
+ * both times that changed, and Settings or a Bot's settings when their page changed. Null when nothing that shows
  * changed, as when only the focus moved.
  */
 function stepBetween(before: ViewStore, after: ViewStore, at: number): Step | null {
@@ -5517,12 +5690,21 @@ function stepBetween(before: ViewStore, after: ViewStore, at: number): Step | nu
     return now && viewKey(now.view) !== viewKey(pane.view) ? [{ id: pane.id, view: pane.view }] : []
   })
   const settings = settingsKey(before.settings) !== settingsKey(after.settings)
-  if (!panes.length && !settings && pageKey(page) === pageKey(pageOf(after.main))) return null
+  const botManage = shownBotManage(before)
+  if (
+    !panes.length &&
+    !settings &&
+    botManageKey(before) === botManageKey(after) &&
+    pageKey(page) === pageKey(pageOf(after.main))
+  ) {
+    return null
+  }
   return {
     page,
     panes,
     focus: before.layout.focus,
     ...(settings && { settings: before.settings }),
+    ...(botManage && { botManage }),
     place: placeOf(before),
     at,
   }
@@ -5536,7 +5718,8 @@ useViewStore.subscribe((state, previous) => {
   if (
     state.main === previous.main &&
     state.layout === previous.layout &&
-    state.settings === previous.settings
+    state.settings === previous.settings &&
+    state.botManage === previous.botManage
   ) {
     return
   }
@@ -5572,8 +5755,8 @@ function sameSlotView(a: PaneView, b: PaneView): boolean {
  * are restored from one snapshot so mutual swaps are not skipped as duplicates. A view that is
  * already shown in a pane outside the step's restoration set redirects focus there instead of
  * duplicating it; a closed pane falls back to the focused pane. Focus follows the recorded focus
- * pane (or its fallback/redirect). Settings shows the page it showed then, and closes for a step
- * taken with it closed.
+ * pane (or its fallback/redirect). Settings and a Bot's settings show the page they showed then,
+ * and close for a step taken with them closed.
  */
 function applyStep(s: ViewStore, step: Step): Partial<ViewStore> {
   let layout = s.layout
@@ -5643,6 +5826,7 @@ function applyStep(s: ViewStore, step: Step): Partial<ViewStore> {
   return {
     ...main,
     settings,
+    botManage: step.botManage ?? null,
     ...(settings !== s.settings ? { archivedFilter: null } : {}),
   }
 }
@@ -5675,10 +5859,12 @@ function stepped(
       : null
   }
   const changes = applyStep(s, step)
+  const botManage = shownBotManage(s)
   const undo = stepBetween(s, { ...s, ...changes }, leftAt) ?? {
     page: pageOf(s.main),
     panes: [],
     focus: s.layout.focus,
+    ...(botManage && { botManage }),
     place: placeOf(s),
     at: leftAt,
   }
@@ -5699,7 +5885,8 @@ function historyMoveScopes(s: ViewStore, changes: Partial<ViewStore>): UnsavedGu
   ) {
     scopes.push('settings')
   }
-  if (changes.main && viewKey(changes.main) !== viewKey(s.main)) {
+  const next = { ...s, ...changes }
+  if (viewKey(next.main) !== viewKey(s.main) || botManageKey(next) !== botManageKey(s)) {
     scopes.push('main')
   }
   return scopes
@@ -5734,7 +5921,8 @@ function showAgain(s: ViewStore, changes: Partial<ViewStore>, shown: boolean): v
 }
 
 /**
- * Back to what the window showed before, a page of Settings or what the main area showed. Steps
+ * Back to what the window showed before, a page of Settings, of a Bot's settings or what the main
+ * area showed. Steps
  * whose view can no longer show are skipped.
  */
 export function goBack(canShow: CanShow): void {
@@ -5792,6 +5980,8 @@ export function stepBackTo(view: HistoryView, canShow: CanShow): boolean {
   const s = useViewStore.getState()
   const step = s.history.back.at(-1)
   if (s.settings.open || !step || step.settings?.open || !stepShows(step, canShow)) return false
+  // A Bot's settings are not the chat a page goes back to.
+  if (step.botManage) return false
   if (viewKey(applyStep(s, step).main ?? s.main) !== viewKey(view)) return false
   move('back', canShow)
   return true

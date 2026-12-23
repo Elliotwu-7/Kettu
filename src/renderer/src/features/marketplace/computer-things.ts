@@ -4,7 +4,7 @@
 import { useEffect, useMemo } from 'react'
 import { listingIdOf } from '@shared/market-community'
 import {
-  displayTitle,
+  skillTitle,
   type MarketServer,
   type MarketSkill,
   type SkillSource,
@@ -18,7 +18,7 @@ import {
   type ThingState,
 } from '@shared/marketplace-computers'
 import type { MarketplaceTargetHost } from '@shared/marketplace-multi-host'
-import { communityUpdateVersion } from '@shared/marketplace-updates'
+import { communityUpdateVersion, settledVersion } from '@shared/marketplace-updates'
 import { nativePluginLocaleText, type NativePluginId } from '@shared/native-plugins'
 import {
   missingSettings,
@@ -41,7 +41,7 @@ import {
   type MultiHostChannel,
 } from './multi-host'
 import { nativePluginItemKey, useNativePlugins } from './native-plugin-hooks'
-import { pluginTitle } from './plugin-model'
+import { pluginTitle, programDown } from './plugin-model'
 import { kettuPluginSubject, serverSubject, skillSubject, workflowSubject } from './tile-art'
 import type { TileSubject } from './tile-art'
 import { listingOrigin, workflowName, workflowState } from './workflow-model'
@@ -213,7 +213,7 @@ function readHost(
       thing: {
         key: thingKey('skills', skill.id),
         kind: 'skills',
-        name: displayTitle(skill.name),
+        name: skillTitle(skill),
         meta: skillMeta(skill),
         state: latest ? 'update' : skill.on ? 'ok' : 'off',
         version: skill.version,
@@ -242,7 +242,8 @@ function readHost(
           : (plugin.contents.author ?? tm('computers.thing.addedByYou'))
     let shaped: ThingState = plugin.enabled ? 'ok' : 'off'
     if (hasUpdate) shaped = plugin.held ? 'review' : 'update'
-    if (plugin.enabled && state === 'error') shaped = 'failed'
+    if (state === 'recalled') shaped = 'recalled'
+    else if ((plugin.enabled && state === 'error') || programDown(plugin)) shaped = 'failed'
     else if (plugin.enabled && missingSettings(plugin).length > 0) shaped = 'setup'
     reads.push({
       thing: {
@@ -271,7 +272,7 @@ function readHost(
     const origin = listingOrigin(entry)
     const wfState = workflowState(entry)
     const latest = origin
-      ? communityUpdateVersion(standings?.[origin.listingId], origin.version)
+      ? communityUpdateVersion(standings?.[origin.listingId], settledVersion(entry))
       : null
     let state: ThingState = entry.enabled === false ? 'off' : 'ok'
     // Every new workflow version waits for the user's approval.
@@ -316,7 +317,7 @@ function readHost(
           kind: 'plugins',
           name: text.title,
           meta: tm('computers.thing.desktopApp', { system: record.platformLabel }),
-          state: failed ? 'failed' : update ? 'update' : 'ok',
+          state: record.recall?.stopped ? 'recalled' : failed ? 'failed' : update ? 'update' : 'ok',
           version: record.installedVersion ?? record.manifest.version,
           latest: update ? (record.latestVersion ?? null) : null,
           portable: true,

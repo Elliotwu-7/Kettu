@@ -11,11 +11,15 @@ import {
   UNKNOWN_LANGUAGE,
   type ListingTextIssue,
 } from './listing-locale'
+import type { PublishPlan } from './agent-host'
+import type { ListingOrigins } from './market-inspect'
 import {
   CATEGORY_SLUG,
   LISTING_LOCALES_MAX,
   type ListingLocales,
   type MarketLocaleText,
+  type MineListing,
+  type UnsavedListing,
 } from './market-publish'
 
 /**
@@ -155,6 +159,40 @@ export function withDraftText(
   return { original: draft.language, texts }
 }
 
+/** The listing's text with the changes laid over it that are not on the listing yet. */
+export function withUnsavedText(base: ListingText, unsaved: UnsavedListing): ListingText {
+  const texts = { ...base.texts }
+  const own = texts[base.original]
+  texts[base.original] = {
+    name: unsaved.name ?? own?.name ?? '',
+    description: unsaved.description ?? own?.description ?? '',
+    origin: 'original',
+  }
+  for (const [code, text] of Object.entries(unsaved.locales ?? {})) {
+    if (!sameCode(code, base.original)) texts[code] = { ...text, origin: 'confirmed' }
+  }
+  return { original: base.original, texts }
+}
+
+/**
+ * The text with the parts of one language that were left empty as `source`, the listing, has them;
+ * a language the listing does not have goes again unless some of it was written.
+ */
+export function restoreEmptyText(now: ListingText, source: ListingText, code: string): ListingText {
+  const was = now.texts[code]
+  if (!was || (was.name.trim() !== '' && was.description.trim() !== '')) return now
+  const own = source.texts[code]
+  const originalName = now.texts[now.original]?.name ?? ''
+  const name = was.name.trim() === '' ? (own?.name ?? originalName) : was.name
+  const description = was.description.trim() === '' ? (own?.description ?? '') : was.description
+  const texts = { ...now.texts }
+  if (own && name === own.name && description === own.description) texts[code] = own
+  else if (!own && description === '' && name === originalName) delete texts[code]
+  else if (name === was.name && description === was.description) return now
+  else texts[code] = { ...was, name, description }
+  return { ...now, texts }
+}
+
 /** The languages other than the original the publisher wrote, as the service takes them. */
 export function localesOf(listing: ListingText): ListingLocales {
   const out: ListingLocales = {}
@@ -185,6 +223,11 @@ export interface LeftInput {
   /** The listing's longer text in the original language, which can be empty. */
   readme: string
   /**
+   * The README in the interface language, empty when there is none yet; left out where the
+   * listing has the one README in its original language.
+   */
+  ownReadme?: string
+  /**
    * The issues a check of the folder found, while the publisher has not changed its text; once
    * they have, the issues are worked out from the page's text the same way.
    */
@@ -193,8 +236,8 @@ export interface LeftInput {
 
 /**
  * What still blocks a publish, and what is only suggested: an empty name or one line, English
- * missing, text too long, a category and failed checks block; a README only in the original, or
- * none, is suggested only. Languages left out are the Marketplace's to machine-translate.
+ * missing, text too long, a category and failed checks block; a README only in the original, where
+ * each language can have its own, or none, is suggested only. Languages left out are the Marketplace's to machine-translate.
  */
 export function publishLeft(input: LeftInput): { blocking: LeftItem[]; suggested: LeftItem[] } {
   const { listing } = input
@@ -220,8 +263,81 @@ export function publishLeft(input: LeftInput): { blocking: LeftItem[]; suggested
   if (input.failedChecks > 0) blocking.push({ id: 'checks' })
 
   if (input.readme.trim() === '') suggested.push({ id: 'readme' })
-  else if (base(input.interfaceLanguage) !== base(listing.original)) {
+  else if (
+    input.ownReadme?.trim() === '' &&
+    base(input.interfaceLanguage) !== base(listing.original)
+  ) {
     suggested.push({ id: 'readme-original', language: listing.original })
   }
   return { blocking, suggested }
+}
+
+/**
+ * An existing listing as it will read once a version of its repository is out: every field its
+ * publisher has not changed takes what the repository gives, field by field and language by
+ * language, and what the repository leaves out stays.
+ */
+export function followedListing(
+  listing: MineListing,
+  item: { name: string; description: string },
+  given: Pick<PublishPlan, 'about' | 'listing' | 'readmes'>,
+): MineListing {
+  const follows = (path: string) => !listing.pins?.includes(path)
+  const facts = given.listing
+  const next: MineListing = { ...listing }
+  if (follows('name')) next.name = item.name
+  if (follows('description') && item.description) next.description = item.description
+  if (follows('readme') && given.about) next.about = given.about
+  if (follows('category') && facts?.category) {
+    next.category = facts.category
+    next.categories = [facts.category]
+  }
+  if (follows('homepage') && facts?.homepage) next.homepage = facts.homepage
+  if (follows('license') && facts?.license) next.license = facts.license
+  const examples = facts?.examples?.[listing.language ?? facts.language ?? 'en']
+  if (follows('examples') && examples) next.examples = examples
+  const locales = { ...listing.locales }
+  const languages = new Set([
+    ...Object.keys(facts?.locales ?? {}),
+    ...Object.keys(given.readmes ?? {}).filter((language) => language !== ''),
+  ])
+  for (const language of languages) {
+    const own = facts?.locales?.[language]
+    const readme = given.readmes?.[language]
+    const name = follows(`locales.${language}.name`) ? own?.name : undefined
+    const line = follows(`locales.${language}.description`) ? own?.description : undefined
+    const { origin, ...was } = locales[language] ?? {}
+    locales[language] = {
+      ...was,
+      ...(name ? { name, title: name } : {}),
+      ...(line ? { description: line } : {}),
+      ...(readme && follows(`locales.${language}.readme`) ? { readme } : {}),
+      ...(name || line ? { origin: 'author' as const } : origin ? { origin } : {}),
+    }
+  }
+  if (languages.size > 0) next.locales = locales
+  return next
+}
+
+/** Where the repository gave each block of such a listing, without the ones that are pinned. */
+export function followedOrigins(origins: ListingOrigins, pins: readonly string[]): ListingOrigins {
+  const follows = (path: string) => !pins.includes(path)
+  const { locales, readmes, ...rest } = origins
+  return {
+    ...Object.fromEntries(Object.entries(rest).filter(([field]) => follows(field))),
+    ...(locales
+      ? {
+          locales: Object.fromEntries(
+            Object.entries(locales).filter(([code]) => follows(`locales.${code}.description`)),
+          ),
+        }
+      : {}),
+    ...(readmes
+      ? {
+          readmes: Object.fromEntries(
+            Object.entries(readmes).filter(([code]) => follows(`locales.${code}.readme`)),
+          ),
+        }
+      : {}),
+  }
 }

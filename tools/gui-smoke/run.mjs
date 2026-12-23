@@ -8,9 +8,17 @@
 //     [--sidebar classic|activity] [--out <folder>] [--no-sandbox]
 //
 // The app gets its own temporary HOME and data folder, a mock keychain and a free debugging port,
-// so it never touches the data of the user or of another Kettu on the machine.
+// so it never touches the data of the user or of another Kettu on the machine. On Windows it keeps
+// the user's HOME, since Electron finds no appData folder with another USERPROFILE.
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, createWriteStream } from 'node:fs'
+import {
+  createWriteStream,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -36,6 +44,7 @@ if (!values.app) {
 const locale = values.locale === 'zh-CN' ? 'zh-CN' : 'en'
 const sidebar = values.sidebar === 'activity' ? 'activity' : 'classic'
 const out = resolve(values.out ?? join('gui-smoke-results', `${locale}-${sidebar}`))
+const onWindows = process.platform === 'win32'
 const settleMs = Number(values['settle-ms'])
 const deadline = Date.now() + Number(values['timeout-ms'])
 
@@ -95,10 +104,10 @@ const child = spawn(
     ...(values['no-sandbox'] ? ['--no-sandbox'] : []),
   ],
   {
-    env: { ...process.env, HOME: home, USERPROFILE: home },
+    env: onWindows ? process.env : { ...process.env, HOME: home, USERPROFILE: home },
     stdio: ['ignore', 'pipe', 'pipe'],
     // Its own process group, so the helpers and hosts it starts go with it at the end.
-    detached: process.platform !== 'win32',
+    detached: !onWindows,
   },
 )
 /** @type {string | null} */
@@ -122,6 +131,23 @@ const endpoint = await new Promise((resolveEndpoint, reject) => {
       clearTimeout(timer)
       resolveEndpoint(match[1])
     }
+  }
+  // A packaged Windows app may print nothing, so its port is read from the file Chromium leaves in
+  // the profile: the port, then the path of the browser's address.
+  if (onWindows) {
+    const poll = setInterval(() => {
+      let text = ''
+      try {
+        text = readFileSync(join(data, 'DevToolsActivePort'), 'utf8')
+      } catch {
+        // Not written yet.
+      }
+      const match = /^(\d+)\r?\n(\/devtools\/browser\/\S+)/.exec(text)
+      if (!match) return
+      clearInterval(poll)
+      clearTimeout(timer)
+      resolveEndpoint(`ws://127.0.0.1:${match[1]}${match[2]}`)
+    }, 250)
   }
   child.stdout?.on('data', read)
   child.stderr?.on('data', read)
@@ -305,9 +331,29 @@ async function walkSettings() {
       await page.locator(`[data-settings-section="${id}"][aria-current="page"]`).waitFor()
     })
     if (id === 'remote') await walkTopology()
+    if (id === 'advanced') await walkToast()
   }
   await walkSshAddDialog(ids)
   await step('settings: close', () => page.keyboard.press('Escape'))
+}
+
+/**
+ * A toast raised from Settings shows above its window, and its button takes the click without
+ * closing Settings.
+ */
+async function walkToast() {
+  // Deleting the detailed records, of which this profile has none, always answers with a toast.
+  const remove = page.locator('[data-setting-row="detailed-records"] button:not([role="switch"])')
+  await step('settings: advanced › toast', async () => {
+    await remove.first().click()
+    const toast = page.locator('[data-toast-id]:not([data-removing])').first()
+    // Playwright clicks only what no other element covers, so a toast under the window fails here.
+    await toast.locator('button').last().click()
+    await toast.waitFor({ state: 'detached' })
+    if (!(await page.locator('[data-settings-dialog]').isVisible())) {
+      throw new Error('clicking a toast closed Settings')
+    }
+  })
 }
 
 /** Network topology over Settings: opened from its card, in both of its views. */
@@ -317,6 +363,10 @@ async function walkTopology() {
   await step('settings: remote › network topology', async () => {
     await expand.click()
     await page.locator('.topo-sheet').first().waitFor()
+  })
+  await step('settings: remote › network topology › details', async () => {
+    await page.locator('[data-topology-details]').click()
+    await page.locator('.topo-side').waitFor()
   })
   const fleet = page.locator('.topo-head [role="radio"]').nth(1)
   if ((await fleet.count()) > 0) {
@@ -428,7 +478,7 @@ async function findMainWindow() {
   while (Date.now() < until) {
     for (const context of browser.contexts()) {
       for (const candidate of context.pages()) {
-        if (/\/renderer\/index\.html/.test(candidate.url())) return candidate
+        if (/(?:\/renderer|^kettu-app:\/\/app)\/index\.html/.test(candidate.url())) return candidate
       }
     }
     if (appExit) break
@@ -471,7 +521,7 @@ function fail(name, error) {
 function stop() {
   if (child.exitCode === null && child.pid) {
     try {
-      if (process.platform === 'win32') {
+      if (onWindows) {
         spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'])
       } else {
         process.kill(-child.pid, 'SIGKILL')
@@ -489,7 +539,13 @@ function stop() {
     )
   }
   appLog.end()
-  rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: onWindows ? 10 : 3 })
+  } catch (error) {
+    // Windows can hold files of a process that just ended; a folder left behind is no crash.
+    if (!onWindows) throw error
+    console.warn(`left ${root} behind: ${describe(error)}`)
+  }
 }
 
 /** @param {unknown} error */

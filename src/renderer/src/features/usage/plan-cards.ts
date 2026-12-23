@@ -4,6 +4,9 @@ import type { AgentId, HarnessId } from '@shared/thread'
 import {
   collectAccountPlaces,
   mergedAccountTitle,
+  planAccountKeys,
+  workspaceNames,
+  type PlanAccountKeys,
   type PlanAccountPlace,
 } from '@shared/plan-accounts'
 import { windowParts } from '@shared/plan-limits'
@@ -102,11 +105,13 @@ export interface UsageCard {
   hostId: string | null
   /**
    * The agent's name, or the account's email when its computers call it by different names, the
-   * one thing they agree on.
+   * one thing they agree on; followed by the plan when that email has another workspace here.
    */
   name: string
   /** The account's email when its card stands for an account on every computer. */
   email: string | null
+  /** The vendor's own id for the account, hashed; null when only the email tells it. */
+  accountId?: string | null
   /** The whole plan, such as "Claude Ultra", for the tooltip; null when unknown. */
   plan: string | null
   /** The plan without the brand its mark shows, such as "Ultra"; null when unknown. */
@@ -204,8 +209,12 @@ function isLimitsOff(agent: AgentStatus): boolean {
  * Whether `agent` is already represented among `cards`, so listing it again as unreported or
  * turned off would contradict the card shown right beside the notice.
  */
-function representedInCards(agent: AgentStatus, cards: readonly UsageCard[]): boolean {
-  const account = accountKey(agent)
+function representedInCards(
+  agent: AgentStatus,
+  cards: readonly UsageCard[],
+  keys: PlanAccountKeys,
+): boolean {
+  const account = keys.of(agent)
   const cardKey = account === null ? null : accountCardKey(account)
   const name = normalizeName(agent.name)
   return cards.some((card) => {
@@ -253,12 +262,13 @@ export function usageCards(
   // can mark cards that appear on more than one shown host with an explicit host label.
   const unidentifiedGroups: { card: UsageCard; group: string }[] = []
   const accountPlaces = collectAccountPlaces(hosts)
+  const keys = planAccountKeys(hosts.flatMap(({ agents }) => agents))
   const accountByCardKey = new Map<string, string>()
   const agentsByAccount = new Map<string, { hostId: string | null; agent: AgentStatus }[]>()
   for (const { hostId, agents } of hosts) {
     for (const agent of agents) {
       if (agent.disabled || agent.registered === false || agent.officialDisabled === true) continue
-      const account = accountKey(agent)
+      const account = keys.of(agent)
       if (account === null) continue
       const list = agentsByAccount.get(account)
       if (list) list.push({ hostId, agent })
@@ -310,7 +320,7 @@ export function usageCards(
         }
         continue
       }
-      const account = accountKey(agent)
+      const account = keys.of(agent)
       const limits = newestLimits(readings, agent)
       const balances = agent.balances ?? []
       const shown = limits.length > 0 || balances.length > 0 || usedHere.includes(agent.id)
@@ -368,6 +378,7 @@ export function usageCards(
         hostId,
         name: agent.name,
         email: account === null ? null : (agent.account?.email ?? null),
+        accountId: account === null ? null : (agent.account?.id ?? null),
         plan: signedIn ? joinPlanTier(signedIn.label, signedIn.tier) : null,
         tier: planTier(agent.account),
         rings,
@@ -414,6 +425,15 @@ export function usageCards(
     }
     card.name = mergedAccountTitle(card.name, card.email, card.places)
   }
+  const workspaces = workspaceNames(
+    cards.flatMap((card) => {
+      const agent = agentsByAccount.get(accountByCardKey.get(card.key) ?? '')?.[0]?.agent
+      return agent
+        ? [{ ...card, harnessId: agent.harnessId, account: agent.account, plan: card.tier }]
+        : []
+    }),
+  )
+  for (const card of cards) card.name = workspaces.get(card.key) ?? card.name
   const hostsByGroup = new Map<string, Set<string | null>>()
   const addGroupHost = (group: string, hostId: string | null) => {
     let set = hostsByGroup.get(group)
@@ -435,13 +455,13 @@ export function usageCards(
   }
   const limitsOff: AgentStatus[] = []
   for (const agent of limitsOffCandidates) {
-    if (representedInCards(agent, cards)) continue
+    if (representedInCards(agent, cards, keys)) continue
     const name = normalizeName(agent.name)
     if (!limitsOff.some((other) => normalizeName(other.name) === name)) limitsOff.push(agent)
   }
   const unreported: AgentStatus[] = []
   for (const agent of unreportedCandidates) {
-    if (representedInCards(agent, cards)) continue
+    if (representedInCards(agent, cards, keys)) continue
     if (limitsOff.some((other) => sameListedAgent(agent, other))) continue
     const name = normalizeName(agent.name)
     if (!unreported.some((other) => normalizeName(other.name) === name)) unreported.push(agent)

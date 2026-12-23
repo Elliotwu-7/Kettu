@@ -18,8 +18,11 @@ import {
   type GitOperation,
   type GitStatus,
   type GitHubReference,
+  type GhTokenVariable,
   type GitTools,
   type Issue,
+  type MergeFailure,
+  type MergeMethod,
   type PullRequest,
   type PullRequestStack,
   type PushTag,
@@ -85,6 +88,23 @@ export type GitOperationRequest =
   | { kind: 'stashPop'; ref: string; oid?: string }
   | { kind: 'stashDrop'; ref: string; oid?: string }
 
+/** The merge of a pull request as the user saw it. */
+export interface MergeRequest {
+  url: string
+  headOid: string
+  base: string
+  method: MergeMethod
+}
+
+/** The last merge the user asked for in a project: running, or why it failed. */
+export interface MergeAttempt {
+  url: string
+  /** The head the failure is about; a later push leaves it behind. */
+  headOid: string | null
+  startedAt: number
+  problem: string | null
+}
+
 /** A dialog the branch popover, the Git pane or the Files pane opens; it lives outside them. */
 export type GitDialog =
   | { kind: 'publishRepo' }
@@ -100,6 +120,7 @@ export type GitDialog =
     }
   | { kind: 'discard'; paths?: string[]; entries?: ChangeSelection[] }
   | { kind: 'dropStash'; entry: StashEntry }
+  | { kind: 'merge'; pr: PullRequest; request: MergeRequest }
   | {
       kind: 'dirtyConflict'
       operation: Extract<GitOperationRequest, { kind: 'switch' | 'pull' }>
@@ -230,6 +251,7 @@ export interface GitStore {
   /** By project, the last operation that failed, until the next one starts. */
   failed: Record<string, FailedOperation>
   dialogs: Record<string, GitDialog>
+  merges: Record<string, MergeAttempt>
   /** By panel, the page the Git pane shows. */
   paneTab: Record<string, GitPaneTab>
   /** By project, the changed files the user left out of the next commit; the rest are ticked. */
@@ -266,6 +288,7 @@ export const useGitStore = create<GitStore>()(() => ({
   checkingPush: {},
   failed: {},
   dialogs: {},
+  merges: {},
   paneTab: {},
   leftOut: {},
   box: {},
@@ -297,6 +320,14 @@ export function ghStateOf(
   hostId: string | null,
 ): GitTools['gh']['state'] | null {
   return hostGitOf(s, hostId).tools?.gh.state ?? null
+}
+
+/** The variable whose invalid token keeps gh on `hostId` from the account it stores, if any. */
+export function ghInvalidTokenOf(
+  s: Pick<GitStore, 'byHost'>,
+  hostId: string | null,
+): GhTokenVariable | null {
+  return hostGitOf(s, hostId).tools?.gh.invalidTokenVariable ?? null
 }
 
 /** The Gitee token state of `hostId` (null for this computer), or null before detection completes. */
@@ -1778,15 +1809,53 @@ function send(projectPath: string, request: GitOperationRequest): Promise<GitOpe
   }
 }
 
-/** Opens a pull request with gh; it shows in the popover and the top bar at once. */
+/**
+ * Opens a pull request with gh, or takes the one already open; it shows in the popover and the
+ * top bar at once.
+ */
 export async function createPullRequest(
   projectPath: string,
   draft: { title: string; body: string; base: string; draft: boolean },
-): Promise<PullRequest> {
-  const pr = await host('git.createPullRequest', { projectPath, ...draft })
+): Promise<{ pr: PullRequest; existing: boolean }> {
+  const { existing = false, ...pr } = await host('git.createPullRequest', { projectPath, ...draft })
   receiveCurrentPr(projectPath, pr)
   receivePullRequest(pr, pr.url, hostOfPath(projectPath))
-  return pr
+  return { pr, existing }
+}
+
+function mergeProblem(error: unknown): string {
+  const { data } = error as { data?: MergeFailure }
+  return data?.reason === 'blocked' && data.blocker
+    ? i18n.t(`git:merge.blocker.${data.blocker}`)
+    : errorMessage(error)
+}
+
+/** Merges the pull request the user confirmed; returns why it failed, or null once merged. */
+export async function mergePullRequest(
+  projectPath: string,
+  request: MergeRequest,
+): Promise<string | null> {
+  const { url, headOid } = request
+  const running = useGitStore.getState().merges[projectPath]
+  if (running && running.problem === null) return i18n.t('git:failure.busy')
+  const attempt: MergeAttempt = { url, headOid, startedAt: Date.now(), problem: null }
+  useGitStore.setState((s) => ({ merges: { ...s.merges, [projectPath]: attempt } }))
+  try {
+    const pr = await host('git.mergePullRequest', { projectPath, ...request })
+    receiveCurrentPr(projectPath, pr)
+    useGitStore.setState((s) => ({ merges: without(s.merges, projectPath) }))
+    return null
+  } catch (error) {
+    const problem = mergeProblem(error)
+    // A refusal over a new commit comes with the pull request as it is now.
+    const shown = useGitStore.getState().currentPr[projectPath]
+    const now = shown?.url === url ? (shown.headOid ?? null) : headOid
+    useGitStore.setState((s) => ({
+      merges: { ...s.merges, [projectPath]: { ...attempt, headOid: now, problem } },
+    }))
+    refreshGitProject(projectPath)
+    return problem
+  }
 }
 
 /** Reads the project's repository and pull request again, as opening the popover or pane does. */

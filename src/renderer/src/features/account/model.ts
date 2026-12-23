@@ -3,7 +3,7 @@ import type { AgentAccount, PlanLimit, ProviderBalance } from '@shared/agent-hos
 import type { ExternalQuotaCardRoute, ReconciledExternalCard } from '@shared/external-quotas'
 import { resolveChosenHostFilter, type HostWorkspace } from '@shared/host-workspaces'
 import type { AgentId, ConfigOption, HarnessId } from '@shared/thread'
-import type { UpdateStatus } from '@shared/updates'
+import { isUpdateSkipped, type UpdateStatus } from '@shared/updates'
 import { platformName } from '@shared/platform'
 import {
   formatPlanPoolTitle,
@@ -421,6 +421,8 @@ export interface RingCardRef {
   hostId: string | null
   agentId: AgentId
   email: string | null
+  /** The vendor's own id for the account, hashed; absent when only the email tells it. */
+  accountId?: string
   /** True when the kept card originates from an external quota source (matched strictly by key). */
   external?: boolean
 }
@@ -442,6 +444,7 @@ export function ringCardRef(card: PlanCard): RingCardRef {
     hostId: card.hostId,
     agentId: card.agentId,
     email: normalizedEmail(card.account),
+    ...(card.account?.id ? { accountId: card.account.id } : {}),
     ...(card.externalSourceTitle ? { external: true } : {}),
   }
 }
@@ -475,6 +478,8 @@ export function ringCard(
     if (card.agentId !== kept.agentId || !card.hostIds.includes(kept.hostId)) continue
     const email = normalizedEmail(card.account)
     if (kept.email !== null && email !== null && email !== kept.email) continue
+    const accountId = card.account?.id
+    if (kept.accountId && accountId && accountId !== kept.accountId) continue
     if (!enriched || cardRank(card) > cardRank(enriched)) enriched = card
   }
   return enriched
@@ -591,12 +596,12 @@ export function settingsAttention({
   if (!dot) return false
   const state = status?.state
   const appDismissed =
-    (state?.kind === 'ready' || state?.kind === 'available') && status?.dismissed === state.version
+    (state?.kind === 'ready' || state?.kind === 'available') &&
+    status?.dismissed === state.version &&
+    !isUpdateSkipped(status, state.version)
   return (
     appDismissed ||
     fleetPending ||
-    items.some(
-      (item) => (item.kind === 'harness' || item.kind === 'browser-extension') && item.skipped,
-    )
+    items.some((item) => item.kind === 'browser-extension' && item.skipped)
   )
 }

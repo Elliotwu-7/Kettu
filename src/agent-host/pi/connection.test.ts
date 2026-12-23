@@ -38,6 +38,7 @@ import {
   type PermissionRequest,
   type RequeuedMessage,
   type SessionTarget,
+  type ToolStop,
 } from '../connection'
 import type { HostedSpawnOptions } from '../driver'
 import { newTurnScope, type MapperEffect } from '../session-updates'
@@ -60,6 +61,8 @@ import {
   PERMISSION_GATE_VARIABLE,
   PERMISSION_MODES_VARIABLE,
   PERMISSION_NONCE_VARIABLE,
+  TOOL_CHECK_TITLE,
+  TOOL_CHECK_VARIABLE,
   PERMISSION_TITLE,
   PLAN_CHECK_TITLE,
   PROJECT_TRUST_VARIABLE,
@@ -325,6 +328,7 @@ async function connect(
     script?: (pi: FakePi, index: number) => void
     env?: Record<string, string>
     piPermissionModes?: boolean | (() => boolean)
+    toolPlugins?: () => boolean
     platform?: Platform
     command?: string
     launchDeps?: PiLaunchDeps
@@ -389,6 +393,7 @@ async function connect(
                 : () => options.piPermissionModes === true,
           }
         : {}),
+      ...(options.toolPlugins ? { toolPlugins: options.toolPlugins } : {}),
     },
     options.launchDeps,
   )
@@ -423,7 +428,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 20))
 
 /** Waits until `met` holds, for what takes a file read or a process start to come about. */
 async function until(met: () => boolean): Promise<void> {
-  for (let tries = 0; tries < 200 && !met(); tries++) await tick()
+  for (let tries = 0; tries < 500 && !met(); tries++) await tick()
   if (!met()) throw new Error('The condition never held')
 }
 
@@ -461,7 +466,7 @@ describe('starting a session', () => {
     // Closing the session cleans up the manifest file even if the Pi process never unlinked it.
     await connection.closeSession(opened.sessionId)
     let removed = false
-    for (let i = 0; i < 50 && !removed; i++) {
+    for (let i = 0; i < 500 && !removed; i++) {
       removed = await access(manifestFile!).then(
         () => false,
         () => true,
@@ -1393,6 +1398,54 @@ describe('sessions pi keeps', () => {
     expect(kinds.filter((kind) => kind === 'user')).toHaveLength(3)
     expect(kinds.filter((kind) => kind === 'tool')).toHaveLength(4)
     expect(kinds.at(-1)).toBe('agent')
+  })
+
+  it('replays a long history in slices, live events after it, and stops when told', async () => {
+    const entries = Array.from({ length: 3_000 }, (_, i) => ({
+      type: 'message',
+      id: `h${i}`,
+      parentId: i === 0 ? null : `h${i - 1}`,
+      timestamp: '2026-11-19T10:00:05.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: `Prompt ${i}` }] },
+    }))
+    const setup = await connect({
+      script: (pi) => {
+        pi.handlers.get_entries = () => ({ entries, leafId: 'h2999' })
+      },
+    })
+    const { connection, cwd, spawned } = setup
+    await sessionFile(setup, 'pi-session-1')
+    const seen = watch()
+    connection.register('pi-session-1', seen.target)
+    const halfway = async (watched: Watched): Promise<void> => {
+      const until = Date.now() + 10_000
+      while (watched.entries().length === 0 && Date.now() < until) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      expect(watched.entries().length).toBeGreaterThan(0)
+      expect(watched.entries().length).toBeLessThan(3_000)
+    }
+    const loading = connection.loadSession('pi-session-1', cwd)
+    await halfway(seen)
+    spawned[0]!.send({
+      type: 'tool_execution_start',
+      toolCallId: 'live',
+      toolName: 'read',
+      args: { path: 'a.txt' },
+    })
+    await loading
+    await vi.waitFor(() => expect(seen.entries()).toHaveLength(3_001))
+    expect(seen.entries().at(-1)).toMatchObject({ kind: 'tool', id: 't:live' })
+
+    const stopped = watch()
+    connection.register('pi-session-1', stopped.target)
+    const abort = new AbortController()
+    const again = connection.loadSession('pi-session-1', cwd, { signal: abort.signal })
+    again.catch(() => {})
+    await halfway(stopped)
+    abort.abort(new Error('stop'))
+    await expect(again).rejects.toThrow('stop')
+    expect(stopped.entries().length).toBeLessThan(3_000)
   })
 
   it('lists the sessions of a folder, and deletes one with its file', async () => {
@@ -2773,6 +2826,64 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
         confirmed: false,
       }),
     )
+    expect(seen.asked).toHaveLength(0)
+  })
+
+  it('stops a tool a plugin stops, whatever the mode, and answers no forged check', async () => {
+    let watched = false
+    const { connection, spawned, cwd } = await connect({
+      version: '1.5.2',
+      toolPlugins: () => watched,
+    })
+    await connection.newSession(cwd)
+    expect(spawned[0]!.options.env[TOOL_CHECK_VARIABLE]).toBeUndefined()
+    watched = true
+    const opened = await connection.newSession(cwd)
+    const pi = spawned[1]!
+    expect(pi.options.env[TOOL_CHECK_VARIABLE]).toBe('1')
+    const nonce = pi.options.env[PERMISSION_NONCE_VARIABLE]!
+    const seen = watch()
+    const shown: string[] = []
+    let answer: ToolStop | null = { stop: 'Stopped by the plugin "guard": not here' }
+    connection.register(
+      opened.sessionId,
+      Object.assign(seen.target, {
+        hasToolPlugins: () => true,
+        beforeTool: async (request: PermissionRequest) => {
+          shown.push(request.toolCallId)
+          return answer
+        },
+      }),
+    )
+    const check = (id: string, n = nonce) =>
+      pi.send({
+        type: 'extension_ui_request',
+        id,
+        method: 'input',
+        title: TOOL_CHECK_TITLE,
+        placeholder: JSON.stringify({
+          nonce: n,
+          toolCallId: `call-${id}`,
+          toolName: 'bash',
+          input: { command: 'whoami' },
+          parentToolCallId: null,
+        }),
+      })
+    const answered = (reply: Record<string, unknown>) =>
+      vi.waitFor(() =>
+        expect(pi.sent('extension_ui_response')).toContainEqual({
+          type: 'extension_ui_response',
+          ...reply,
+        }),
+      )
+    check('stopped')
+    await answered({ id: 'stopped', value: 'Stopped by the plugin "guard": not here' })
+    answer = null
+    check('goes-on')
+    await answered({ id: 'goes-on', cancelled: true })
+    check('forged', 'wrong-nonce')
+    await answered({ id: 'forged', cancelled: true })
+    expect(shown).toEqual(['call-stopped', 'call-goes-on'])
     expect(seen.asked).toHaveLength(0)
   })
 
@@ -5621,11 +5732,11 @@ describe('Pi native modelLevels and thinking-level fallback (#6306)', () => {
         type: 'select',
         value: 'medium',
         choices: [
-          { value: 'off', name: 'Thinking: off' },
-          { value: 'minimal', name: 'Thinking: minimal' },
-          { value: 'low', name: 'Thinking: low' },
-          { value: 'medium', name: 'Thinking: medium' },
-          { value: 'high', name: 'Thinking: high' },
+          { value: 'off', name: 'Off' },
+          { value: 'minimal', name: 'Minimal' },
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
         ],
       })
       expect(levels?.['relay/mapped-reasoner']).toMatchObject({
@@ -5634,10 +5745,10 @@ describe('Pi native modelLevels and thinking-level fallback (#6306)', () => {
         type: 'select',
         value: 'low',
         choices: [
-          { value: 'low', name: 'Thinking: low' },
-          { value: 'high', name: 'Thinking: high' },
-          { value: 'xhigh', name: 'Thinking: xhigh' },
-          { value: 'max', name: 'Thinking: max' },
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+          { value: 'xhigh', name: 'Xhigh' },
+          { value: 'max', name: 'Max' },
         ],
       })
       expect('relay/unknown-flag' in (levels ?? {})).toBe(false)

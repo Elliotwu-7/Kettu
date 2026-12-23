@@ -1,7 +1,9 @@
+import { defaultAgentPatch, startingAgent } from '@shared/agent-availability'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { closeBehavior, closeBehaviorPatch } from '@shared/close-behavior'
 import { resolveLocale, type Locale } from '@shared/locale'
 import {
   assertRemoteSettingsPatchAllowed,
@@ -31,13 +33,14 @@ import {
   TEXT_SIZE_PRESETS,
   TOKEN_UNITS,
 } from '@shared/settings'
-import { asksAlways, CATALOG, coerce, lockedNow, mergePatches } from '@shared/settings-catalog'
+import { lockedNow } from '@shared/proxy-text'
+import { asksAlways, CATALOG, coerce, mergePatches } from '@shared/settings-catalog'
 import { readThemeMix } from '@shared/theme-mix'
 import enHostsLocale from '@shared/locales/en/hosts.json'
 import zhHostsLocale from '@shared/locales/zh-CN/hosts.json'
 import enSettingsLocale from '@shared/locales/en/settings.json'
 import zhSettingsLocale from '@shared/locales/zh-CN/settings.json'
-import { extractPortableSettings } from './sync/provider'
+import { extractPortableSettings, PORTABLE_SETTINGS_KEYS } from './sync/provider'
 import { setLocale } from './i18n'
 import { SettingsStore } from './settings'
 import {
@@ -171,6 +174,54 @@ describe('the onboarding and the cloud switch on load', () => {
   })
 })
 
+describe('the last used agent', () => {
+  it('starts new sessions while no default agent was ever set, and never replaces a chosen one', async () => {
+    await save({ version: 1, general: { defaultAgent: null } })
+    const unset = await SettingsStore.load(dir)
+    expect(startingAgent(unset.get().general)).toBeNull()
+    unset.agentUsed('codex~work')
+    expect(hostSettings(unset.get(), 'en').defaultAgent).toBe('codex~work')
+    await unset.flush()
+    expect((await SettingsStore.load(dir)).get().general.lastUsedAgent).toBe('codex~work')
+
+    await save({ version: 1, general: { defaultAgent: 'claude-code' } })
+    const chosen = await SettingsStore.load(dir)
+    const { general } = chosen.agentUsed('codex')
+    expect(general.defaultAgent).toBe('claude-code')
+    expect(startingAgent(general)).toBe('claude-code')
+    await chosen.flush()
+  })
+
+  it('asks each time once the user chose that, and takes nothing but an agent id', async () => {
+    const store = await SettingsStore.load(dir)
+    store.agentUsed('codex')
+    store.agentUsed({ id: 'claude-code' })
+    store.agentUsed('not an agent')
+    expect(store.get().general.lastUsedAgent).toBe('codex')
+    store.update({ general: defaultAgentPatch('ask', store.get().general) })
+    expect(startingAgent(store.get().general)).toBeNull()
+    store.update({ general: defaultAgentPatch('last', store.get().general) })
+    expect(startingAgent(store.get().general)).toBe('codex')
+    expect(() => validateSettingsPatch({ general: { defaultAgentUnset: 'other' } })).toThrow()
+    await store.flush()
+  })
+
+  it('is kept by each computer for itself, and an older one goes on asking', () => {
+    const here = mergeSettings(DEFAULT_SETTINGS, { general: { lastUsedAgent: 'codex' } })
+    const there = mergeSettings(DEFAULT_SETTINGS, { general: { lastUsedAgent: 'pi' } })
+    const shown = withHostSettings(here, hostSettingsPart(there))
+    expect(startingAgent(shown.general)).toBe('pi')
+    expect(startingAgent(here.general)).toBe('codex')
+
+    const older = hostSettingsPart(there)
+    delete older.general.defaultAgentUnset
+    delete older.general.lastUsedAgent
+    const { general } = withHostSettings(here, older)
+    expect(startingAgent(general)).toBeNull()
+    expect(defaultAgentPatch('ask', general)).toEqual({ defaultAgent: null })
+  })
+})
+
 describe('adding the agents the first start found', () => {
   it('adds the default agents in the list order and records them once', async () => {
     const store = await SettingsStore.load(dir)
@@ -182,9 +233,12 @@ describe('adding the agents the first start found', () => {
     await store.flush()
   })
 
-  it('makes the first agent added the default when none is chosen', async () => {
+  it('starts with the first agent added until the user uses another, when none is chosen', async () => {
     const store = await SettingsStore.load(dir)
-    expect(store.firstStart(['codex', 'claude-code']).general.defaultAgent).toBe('claude-code')
+    const { general } = store.firstStart(['codex', 'claude-code'])
+    expect(general.defaultAgent).toBeNull()
+    expect(startingAgent(general)).toBe('claude-code')
+    expect(startingAgent(store.agentUsed('codex').general)).toBe('codex')
     await store.flush()
   })
 
@@ -211,7 +265,7 @@ describe('adding the agents the first start found', () => {
     expect(next.agents.deepseek).toEqual({ enabled: true })
     expect(next.agents.gemini).toEqual({ enabled: true })
     expect(next.agents.opencode).toEqual({ enabled: true })
-    expect(next.general.defaultAgent).toBe('opencode')
+    expect(startingAgent(next.general)).toBe('opencode')
     await store.flush()
   })
 
@@ -225,7 +279,7 @@ describe('adding the agents the first start found', () => {
     const store = await SettingsStore.load(dir)
     const next = store.firstStart(['antigravity', 'codex'])
     expect(next.agents.antigravity).toEqual({ enabled: true })
-    expect(next.general.defaultAgent).toBe('codex')
+    expect(startingAgent(next.general)).toBe('codex')
     await store.flush()
   })
 
@@ -1107,6 +1161,7 @@ describe('when idle sessions let their agent go', () => {
       outOfView: 5,
       inView: 30,
       limit: null,
+      compact: false,
     })
     expect(hostSettings(store.get(), 'en').idleSessions).toEqual(store.get().idleSessions)
   })
@@ -1126,6 +1181,9 @@ describe('when idle sessions let their agent go', () => {
     for (const limit of [null, 1, 2, 3, 5]) {
       expect(() => validateSettingsPatch({ idleSessions: { limit } })).not.toThrow()
     }
+    for (const compact of [true, false]) {
+      expect(() => validateSettingsPatch({ idleSessions: { compact } })).not.toThrow()
+    }
     for (const bad of [
       { release: 'always' },
       { release: null },
@@ -1139,6 +1197,8 @@ describe('when idle sessions let their agent go', () => {
       { limit: 4 },
       { limit: 'none' },
       { limit: 1.5 },
+      { compact: 'on' },
+      { compact: null },
       { other: true },
     ]) {
       expect(() => validateSettingsPatch({ idleSessions: bad })).toThrow()
@@ -1154,6 +1214,7 @@ describe('when idle sessions let their agent go', () => {
       outOfView: 5,
       inView: 30,
       limit: 2,
+      compact: false,
     })
     expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
   })
@@ -1168,6 +1229,7 @@ describe('when idle sessions let their agent go', () => {
       outOfView: 60,
       inView: 30,
       limit: 3,
+      compact: false,
     })
     await save({ version: 1, idleSessions: 'never' })
     expect((await SettingsStore.load(dir)).get().idleSessions.release).toBe('auto')
@@ -1203,6 +1265,18 @@ describe("a plugin's items in a patch", () => {
     expect(validateSettingsPatch({ marketplace: { mcpEdit: { put: [server] } } })).toEqual({
       marketplace: { mcpEdit: { put: [server] } },
     })
+  })
+
+  it('keeps the name a skill shows, and refuses one that is empty, long or has line breaks', () => {
+    const shown = { ...skill, displayName: 'Review \u8bc4\u5ba1' }
+    expect(validateSettingsPatch({ marketplace: { skills: [shown] } })).toEqual({
+      marketplace: { skills: [shown] },
+    })
+    for (const displayName of ['', 'x'.repeat(241), 'a\nb', 1]) {
+      expect(() =>
+        validateSettingsPatch({ marketplace: { skills: [{ ...skill, displayName }] } }),
+      ).toThrow()
+    }
   })
 
   it('refuses an id that names no plugin, and an origin that is no plugin name', () => {
@@ -1343,6 +1417,43 @@ describe('removing what a plugin brought', () => {
     expect(
       mergeSettings(base, add, { plugins: true }).marketplace.skills.map((i) => i.id),
     ).toContain(added.id)
+  })
+})
+
+describe('the copy of a skill synced with its local folder', () => {
+  const copy = '0123456789abcdef'
+  const skill = {
+    id: 'local:01234567-89ab-4cde-8f01-23456789abcd',
+    name: 'alpha',
+    description: 'Alpha.',
+    source: 'local' as const,
+    origin: process.platform === 'win32' ? 'C:\\skills\\alpha' : '/skills/alpha',
+    version: null,
+    agents: 'all' as const,
+    on: true,
+  }
+  const put = (item: unknown) =>
+    validateSettingsPatch({ marketplace: { skillsEdit: { put: [item] } } })
+  const base = mergeSettings(DEFAULT_SETTINGS, put({ ...skill, copy }), { copies: true })
+
+  it('changes for the skill service alone, whatever a client sends', () => {
+    expect(base.marketplace.skills).toEqual([{ ...skill, copy }])
+    // One client does not know the field, and one read the entry before the last sync.
+    for (const sent of [skill, { ...skill, copy: 'f'.repeat(16) }]) {
+      const whole = validateSettingsPatch({ marketplace: { skills: [{ ...sent, on: false }] } })
+      for (const patch of [put({ ...sent, on: false }), whole]) {
+        expect(mergeSettings(base, patch).marketplace.skills).toEqual([
+          { ...skill, on: false, copy },
+        ])
+      }
+    }
+    expect(mergeSettings(base, put(skill), { copies: true }).marketplace.skills).toEqual([skill])
+  })
+
+  it('names a folder of the host, so nothing else passes', () => {
+    for (const bad of ['../../x', 'ABCDEF0123456789', '', 1]) {
+      expect(() => put({ ...skill, copy: bad })).toThrow(/copy/)
+    }
   })
 })
 
@@ -1720,6 +1831,68 @@ describe('the pages the sidebar lists', () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual(order)
     expect(appearance.sidebarHidden).toEqual(['usage'])
+  })
+
+  it('keeps the pages plugins add where the user put them, on load and in a change', async () => {
+    const page = 'p0123456789ab/board'
+    const order = ['usage', page, 'marketplace', 'overview', 'routines', 'artifacts']
+    await save({ version: 1, appearance: { sidebarOrder: order, sidebarHidden: [page] } })
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    const all = ['usage', 'remoteDesktop', ...order.slice(1)]
+    expect(appearance.sidebarOrder).toEqual(all)
+    expect(appearance.sidebarHidden).toEqual([page])
+    const change = { appearance: { sidebarOrder: all, sidebarHidden: [page] } }
+    expect(validateSettingsPatch(change)).toEqual(change)
+  })
+
+  it('keeps which entries of plugins the user turned on, and none of a file without them', async () => {
+    const old = { version: 1, appearance: { sidebarHidden: ['usage'] } }
+    await save(old)
+    expect((await SettingsStore.load(dir)).get().appearance.pluginSlots).toEqual({})
+    const pluginSlots = { 'p0123456789ab/line': false, 'p0123456789ab/tile': true }
+    await save({
+      ...old,
+      appearance: { pluginSlots: { ...pluginSlots, tile: true, 'p0123456789ab/a': 'yes' } },
+    })
+    expect((await SettingsStore.load(dir)).get().appearance.pluginSlots).toEqual(pluginSlots)
+    const change = { appearance: { pluginSlots } }
+    expect(validateSettingsPatch(change)).toEqual(change)
+    for (const bad of [[], null, { line: true }, { 'p0123456789ab/line': 1 }]) {
+      expect(() => validateSettingsPatch({ appearance: { pluginSlots: bad } })).toThrow()
+    }
+  })
+
+  it('keeps how the kinds of plugins’ notifications show, and drops what it does not know', async () => {
+    await save({ version: 1, notifications: { plugins: false } })
+    expect((await SettingsStore.load(dir)).get().notifications.pluginKinds).toEqual({})
+    const pluginKinds = { 'p0123456789ab/failed': { sound: 'chime', when: 'background' } }
+    const stored = { ...pluginKinds, 'p0123456789ab/a': { sound: 'gong' }, failed: {} }
+    await save({ version: 1, notifications: { pluginKinds: stored } })
+    expect((await SettingsStore.load(dir)).get().notifications.pluginKinds).toEqual(pluginKinds)
+    const change = { notifications: { pluginKinds } }
+    expect(validateSettingsPatch(change)).toEqual(change)
+    for (const bad of [[], null, stored]) {
+      expect(() => validateSettingsPatch({ notifications: { pluginKinds: bad } })).toThrow()
+    }
+  })
+
+  it('keeps a plugin’s button and tile where the user put them, also while it is gone', async () => {
+    const own = 'p0123456789ab/open'
+    const toolbarLeft = ['pin', own]
+    const trayWidgets = [{ kind: own, size: '4x1' }]
+    const toolbarRight = (await SettingsStore.load(dir)).get().appearance.toolbarRight
+    await save({ version: 1, appearance: { toolbarLeft, toolbarRight, trayWidgets } })
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    expect(appearance).toMatchObject({ toolbarLeft, toolbarRight, trayWidgets })
+    const change = { appearance: { toolbarLeft, toolbarRight, trayWidgets } }
+    expect(validateSettingsPatch(change)).toEqual(change)
+    for (const bad of [
+      [...toolbarLeft, own],
+      ['pin', 'p0123456789ab/'],
+    ]) {
+      const patch = { appearance: { toolbarLeft: bad, toolbarRight } }
+      expect(() => validateSettingsPatch(patch)).toThrow()
+    }
   })
 
   it('drops unknown and repeated pages and puts a missing one at its default place', async () => {
@@ -2637,6 +2810,57 @@ describe('tray icon visibility', () => {
   })
 })
 
+describe('what closing the window does (#8675)', () => {
+  const platform = process.platform
+  const setPlatform = (value: NodeJS.Platform) =>
+    Object.defineProperty(process, 'platform', { value, configurable: true })
+  afterEach(() => setPlatform(platform))
+
+  it.each([
+    [true, true, 'hide'],
+    [false, true, 'quit'],
+    [undefined, true, 'quit'],
+    // Its window could only be found again by opening Kettu anew.
+    [true, false, 'minimize'],
+  ] as const)(
+    'takes over running in the background: %s, with a tray icon: %s',
+    async (background, trayIcon, expected) => {
+      await save({ version: 1, general: { background, trayIcon } })
+      expect(closeBehavior((await SettingsStore.load(dir)).get())).toBe(expected)
+    },
+  )
+
+  it('validates, persists and keeps the choice on the client', async () => {
+    const patch = validateSettingsPatch(closeBehaviorPatch('minimize'))
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect(closeBehavior((await SettingsStore.load(dir)).get())).toBe('minimize')
+    for (const bad of ['true', 1, null, []]) {
+      expect(() => validateSettingsPatch({ general: { minimizeOnClose: bad } })).toThrow()
+    }
+    // An unreadable value falls back to hiding, not to quitting.
+    await save({ version: 1, general: { background: true, minimizeOnClose: 'yes' } })
+    expect(closeBehavior((await SettingsStore.load(dir)).get())).toBe('hide')
+  })
+
+  it.each(['win32', 'linux', 'darwin'] as const)(
+    'survives remote access being on for a while, on %s',
+    async (system) => {
+      setPlatform(system)
+      const on = mergeSettings(
+        DEFAULT_SETTINGS,
+        validateSettingsPatch({ remote: { enabled: true } }),
+      )
+      expect(closeBehavior(on)).toBe('hide')
+      const off = mergeSettings(on, validateSettingsPatch({ remote: { enabled: false } }))
+      // macOS turns its own switch on with remote access, as it did before.
+      expect(off.general.background).toBe(system === 'darwin')
+    },
+  )
+})
+
 describe('selectable desktop app icon', () => {
   it('defaults to kettu, accepts all six icons and legacy default alias, and falls back on invalid values', async () => {
     expect((await SettingsStore.load(dir)).get().appearance.appIcon).toBe('kettu')
@@ -2798,6 +3022,25 @@ describe('conversation width preset', () => {
 })
 
 describe('size settings and legacy migrations (#8601)', () => {
+  it('keeps the interface text size on this computer, 13 px unless 12 to 16 is chosen', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.uiSize).toBe(13)
+    for (const bad of ['13', 11, 17, 13.5, null, {}]) {
+      await save({ version: 1, appearance: { uiSize: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.uiSize).toBe(13)
+      expect(() => validateSettingsPatch({ appearance: { uiSize: bad } })).toThrow()
+    }
+    for (const size of [12, 16]) {
+      const patch = validateSettingsPatch({ appearance: { uiSize: size } })
+      expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+      const store = await SettingsStore.load(dir)
+      store.update(patch)
+      await store.flush()
+      const reloaded = (await SettingsStore.load(dir)).get().appearance
+      expect(reloaded.uiSize).toBe(size)
+      expect(reloaded.zoom).toBe(1)
+    }
+  })
+
   it('defaults textSize/codeSize/terminal.fontSize/zoom, migrates legacy values without quarantine, and sanitizes invalid values', async () => {
     const fresh = (await SettingsStore.load(dir)).get()
     expect(fresh.appearance.textSize).toBe(15)
@@ -4989,6 +5232,33 @@ describe('global toggle window shortcut setting (#4242)', () => {
   })
 })
 
+describe('area capture shortcut setting', () => {
+  it('starts unset and in the foreground only, and keeps valid values across a restart', async () => {
+    expect(DEFAULT_SETTINGS.shortcuts).toMatchObject({ captureArea: '', captureAreaGlobal: false })
+    const store = await SettingsStore.load(dir)
+    store.update(
+      validateSettingsPatch({ shortcuts: { captureArea: 'cmd+alt+4', captureAreaGlobal: true } }),
+    )
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().shortcuts).toMatchObject({
+      captureArea: 'Mod+Alt+4',
+      captureAreaGlobal: true,
+    })
+  })
+
+  it('refuses a key alone, a system key and a switch that is no switch', () => {
+    for (const captureArea of ['K', 'F12', 'Mod+C']) {
+      expect(() => validateSettingsPatch({ shortcuts: { captureArea } })).toThrow()
+      const read = parseSettingsFile({ version: 1, shortcuts: { captureArea } })
+      expect(read.settings.shortcuts.captureArea).toBe('')
+      expect(read.problems).toHaveLength(1)
+    }
+    expect(() =>
+      validateSettingsPatch({ shortcuts: { captureAreaGlobal: 'yes' as never } }),
+    ).toThrow()
+  })
+})
+
 describe('appearance.zoom 默认缩放与重置行为', () => {
   it('默认界面缩放为 100%，且重置步进（step = 0）回到 100%', async () => {
     expect(DEFAULT_SETTINGS.appearance.zoom).toBe(1)
@@ -5156,6 +5426,9 @@ describe('usage.indicators setting', () => {
     ])
     expect(validateSettingsPatch({ usage: { indicators: ['context', 'reset'] } })).toEqual({
       usage: { indicators: ['context', 'reset'] },
+    })
+    expect(validateSettingsPatch({ usage: { indicators: ['context', 'cacheHit'] } })).toEqual({
+      usage: { indicators: ['context', 'cacheHit'] },
     })
     expect(validateSettingsPatch({ usage: { indicators: [] } })).toEqual({
       usage: { indicators: [] },
@@ -5451,6 +5724,7 @@ describe('model menu count removed (#5311)', () => {
       code: 'theme',
       appIcon: true,
       trayIcon: false,
+      components: {},
     })
 
     // Updating themeMix replaces the whole map so clearing a part removes its key.
@@ -5532,6 +5806,7 @@ describe('appearance effort picker settings', () => {
     const store = await SettingsStore.load(dir)
     expect(store.get().appearance.effortStyle).toBe('morph')
     expect(store.get().appearance.effortGlow).toBe(false)
+    expect(store.get().appearance.effortTranslated).toBe(false)
 
     for (const effortStyle of ['morph', 'vernier', 'spectrum', 'harmonic', 'classic'] as const) {
       expect(validateSettingsPatch({ appearance: { effortStyle } })).toEqual({
@@ -5544,11 +5819,15 @@ describe('appearance effort picker settings', () => {
 
     expect(() => validateSettingsPatch({ appearance: { effortStyle: 'dial' as never } })).toThrow()
     expect(() => validateSettingsPatch({ appearance: { effortGlow: 'yes' as never } })).toThrow()
+    expect(() =>
+      validateSettingsPatch({ appearance: { effortTranslated: 'zh' as never } }),
+    ).toThrow()
 
     store.update({
       appearance: {
         effortStyle: 'vernier',
         effortGlow: true,
+        effortTranslated: true,
       },
     })
     await store.flush()
@@ -5558,6 +5837,7 @@ describe('appearance effort picker settings', () => {
     const reloaded = (await SettingsStore.load(dir)).get().appearance
     expect(reloaded.effortStyle).toBe('vernier')
     expect(reloaded.effortGlow).toBe(true)
+    expect(reloaded.effortTranslated).toBe(true)
 
     const legacy = parseSettingsFile({
       version: 1,
@@ -5784,6 +6064,53 @@ describe('notifications.botWork setting (#5503)', () => {
     expect(DEFAULT_SETTINGS.usage.fromComputer).toBe(true)
   })
 
+  it("has a project's servers follow it to its new folder, once for each move", async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-moves-'))
+    const at = (name: string) => resolve('/w', name)
+    const server = (id: string, mode: 'only' | 'except', project: string) => ({
+      id: `manual:00000000-0000-4000-8000-00000000000${id === 'p' ? 1 : 2}`,
+      name: id,
+      title: id,
+      source: 'manual' as const,
+      version: null,
+      spec: { type: 'stdio' as const, command: at('app'), args: [at('app')], env: [] },
+      agents: 'all' as const,
+      on: true,
+      importedFrom: [{ path: join(at(project), '.mcp.json'), project: at(project) }],
+      projects: { mode, paths: [at(project), at('app-2')] },
+    })
+    const P = { id: '1', from: at('app'), to: at('app-old'), at: 1 }
+    const D = { id: '2', from: at('app-new'), to: at('app'), at: 2 }
+    const platform = process.platform as 'darwin' | 'win32' | 'linux'
+    try {
+      let store = await SettingsStore.load(dir)
+      store.update({
+        marketplace: {
+          mcpEdit: { put: [server('p', 'only', 'app'), server('d', 'except', 'app-new')] },
+        },
+      })
+      const changes: string[][] = []
+      store.onChange((_, changed) => changes.push([...changed]))
+      store.followMoves([P], platform)
+      expect(changes).toEqual([['marketplace']])
+      for (let start = 0; start < 3; start++) {
+        await store.flush()
+        store = await SettingsStore.load(dir)
+        store.followMoves([P, D], platform)
+        const [p, d] = store.get().marketplace.mcp
+        expect(p!.projects).toEqual({ mode: 'only', paths: [at('app-old'), at('app-2')] })
+        expect(p!.importedFrom).toEqual([
+          { path: join(at('app-old'), '.mcp.json'), project: at('app-old') },
+        ])
+        expect(p!.spec).toMatchObject({ command: at('app'), args: [at('app')] })
+        expect(d!.projects).toEqual({ mode: 'except', paths: [at('app'), at('app-2')] })
+      }
+      expect(() => store.update({ projectMoves: [] })).toThrow()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('loads persisted settings referencing retired harn without quarantine, clears defaultAgent, and skips it on first start (#7461)', async () => {
     const retiredDir = await mkdtemp(join(tmpdir(), 'kettu-settings-retired-harn-'))
     try {
@@ -5811,7 +6138,7 @@ describe('notifications.botWork setting (#5503)', () => {
     const first = withFirstStart(DEFAULT_SETTINGS, ['harn', 'codex'])
     expect(first.agents.harn).toBeUndefined()
     expect(first.agents.codex).toEqual({ enabled: true })
-    expect(first.general.defaultAgent).toBe('codex')
+    expect(startingAgent(first.general)).toBe('codex')
   })
 
   it('scopes bots settings and autoArchiveFinishedBotWork to the remote host (#6429)', () => {
@@ -5841,39 +6168,60 @@ describe('notifications.botWork setting (#5503)', () => {
     )
   })
 
-  it('validates and forwards optional bots search exclusion and archived work retention settings', () => {
-    const patch = validateSettingsPatch({
-      bots: {
-        excludeArchivedWorkFromSearch: false,
-        archivedWorkRetentionDays: 30,
-      },
-    })
-    const updated = mergeSettings(DEFAULT_SETTINGS, patch)
-    expect(updated.bots.excludeArchivedWorkFromSearch).toBe(false)
-    expect(updated.bots.archivedWorkRetentionDays).toBe(30)
-    expect(hostSettings(updated, 'en').bots).toMatchObject({
-      excludeArchivedWorkFromSearch: false,
-      archivedWorkRetentionDays: 30,
-    })
-    expect(hostSettingsPart(updated).bots).toMatchObject({
-      excludeArchivedWorkFromSearch: false,
-      archivedWorkRetentionDays: 30,
-    })
+  it('takes only the offered days to archive inactive sessions, and keeps the answer here', () => {
+    const patch = {
+      general: { archiveInactiveDays: 30, archiveInactiveConfirmedDays: 30 },
+    } as const
+    expect(validateSettingsPatch(patch)).toEqual(patch)
+    for (const days of [0, 8, '7', true]) {
+      expect(() => validateSettingsPatch({ general: { archiveInactiveDays: days } })).toThrow()
+      expect(() =>
+        validateSettingsPatch({ general: { archiveInactiveConfirmedDays: days } }),
+      ).toThrow()
+    }
+    expect(DEFAULT_SETTINGS.general.archiveInactiveDays).toBeNull()
+    expect(DEFAULT_SETTINGS.general.archiveInactiveConfirmedDays).toBeNull()
 
-    // Null disables retention pruning cleanly.
-    const disabled = mergeSettings(
-      updated,
-      validateSettingsPatch({ bots: { archivedWorkRetentionDays: null } }),
+    const remote = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(withHostSettings(DEFAULT_SETTINGS, hostSettingsPart(remote)).general).toMatchObject(
+      patch.general,
     )
-    expect(disabled.bots.archivedWorkRetentionDays).toBeNull()
+    const older = hostSettingsPart(DEFAULT_SETTINGS)
+    delete older.general.archiveInactiveDays
+    delete older.general.archiveInactiveConfirmedDays
+    expect(withHostSettings(remote, older).general.archiveInactiveDays).toBeNull()
 
-    // Invalid retention values or non-boolean search exclusion flags are rejected.
-    expect(() => validateSettingsPatch({ bots: { archivedWorkRetentionDays: 0 } })).toThrow()
-    expect(() => validateSettingsPatch({ bots: { archivedWorkRetentionDays: 366 } })).toThrow()
-    expect(() => validateSettingsPatch({ bots: { archivedWorkRetentionDays: 14.5 } })).toThrow()
+    // The choice syncs; that its user saw what goes does not.
+    expect(PORTABLE_SETTINGS_KEYS).toContain('general.archiveInactiveDays')
+    expect(PORTABLE_SETTINGS_KEYS).not.toContain('general.archiveInactiveConfirmedDays')
+  })
+
+  it('validates and forwards the optional search exclusion of archived Bot work', () => {
+    const updated = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({ bots: { excludeArchivedWorkFromSearch: false } }),
+    )
+    expect(hostSettings(updated, 'en').bots?.excludeArchivedWorkFromSearch).toBe(false)
+    expect(hostSettingsPart(updated).bots?.excludeArchivedWorkFromSearch).toBe(false)
     expect(() =>
       validateSettingsPatch({ bots: { excludeArchivedWorkFromSearch: 'yes' } }),
     ).toThrow()
+  })
+
+  it.each([3, 90, null])('passes on %s days of the removed Bot work cleanup unchanged', (days) => {
+    const { settings, problems } = parseSettingsFile({
+      ...DEFAULT_SETTINGS,
+      bots: { ...DEFAULT_SETTINGS.bots, maxConcurrent: 4, archivedWorkRetentionDays: days },
+    })
+    expect(problems).toEqual([])
+    const bots = { maxConcurrent: 4, archivedWorkRetentionDays: days }
+    expect(settings.bots).toMatchObject(bots)
+    expect(hostSettingsPart(settings).bots).toMatchObject(bots)
+    expect(extractPortableSettings(settings).bots).toMatchObject(bots)
+
+    const patch = validateSettingsPatch({ bots: { archivedWorkRetentionDays: days } })
+    expect(mergeSettings(DEFAULT_SETTINGS, patch).bots).toMatchObject(patch.bots!)
+    expect(DEFAULT_SETTINGS.bots).not.toHaveProperty('archivedWorkRetentionDays')
   })
 })
 
@@ -6332,5 +6680,62 @@ describe('saved multi-host workspaces (#5003)', () => {
 
     expect(enSettingsLocale.hosts.workspaces.group).toBe('Workspaces')
     expect(zhSettingsLocale.hosts.workspaces.group).toBe('工作区')
+  })
+})
+
+describe('where direct connections listen, on load', () => {
+  const picked = [{ interface: 'tailscale0' }]
+  const listenOf = async (): Promise<unknown> =>
+    (await SettingsStore.load(dir)).get().remote.direct.listen
+
+  /** Picks where to listen and saves it, as the owner does. */
+  const pick = async (): Promise<void> => {
+    await save({ version: 1, remote: { direct: { enabled: true, port: 4567 } } })
+    const store = await SettingsStore.load(dir)
+    store.update({ remote: { direct: { listen: picked } } })
+    await store.flush()
+  }
+
+  it('listens on every address for a file from before the pick', async () => {
+    await save({ version: 1, remote: { direct: { enabled: true, port: 4567 } } })
+    expect(await listenOf()).toBeNull()
+  })
+
+  it('keeps the pick when settings.json is damaged or gone', async () => {
+    await pick()
+    expect(await listenOf()).toEqual(picked)
+    for (const damaged of ['{ not json', '[]', { version: 1, remote: 'x' }]) {
+      await save(damaged)
+      const store = await SettingsStore.load(dir)
+      expect(store.get().remote.direct.listen).toEqual(picked)
+      await store.flush()
+    }
+    await rm(join(dir, 'settings.json'))
+    expect(await listenOf()).toEqual(picked)
+  })
+
+  it('listens nowhere when the pick or its copy is damaged too', async () => {
+    await pick()
+    await save({ version: 1, remote: { direct: { listen: 'all' } } })
+    await writeFile(join(dir, 'direct-listen.json'), '{ not json')
+    expect(await listenOf()).toEqual([])
+  })
+
+  it('goes back to every address once the owner says so, for the copy too', async () => {
+    await pick()
+    const store = await SettingsStore.load(dir)
+    store.update({ remote: { direct: { listen: null } } })
+    await store.flush()
+    await save('{ not json')
+    expect(await listenOf()).toBeNull()
+  })
+
+  it('takes no wildcard from a patch', () => {
+    const patch = (listen: unknown) => () =>
+      validateSettingsPatch({ remote: { direct: { listen } } })
+    expect(patch(picked)).not.toThrow()
+    expect(patch(null)).not.toThrow()
+    expect(patch([{ address: '0.0.0.0' }])).toThrow()
+    expect(patch('all')).toThrow()
   })
 })

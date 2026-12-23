@@ -10,8 +10,8 @@ import {
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Button } from '@renderer/components/ui/button'
 import { AccountMovedAlert } from '@renderer/features/agents/moved-accounts'
-import { HarnessPageButton } from '@renderer/features/agents/fix-button'
-import { harnessAtFault } from '@renderer/features/agents/problem-fix'
+import { FixButton, HarnessPageButton } from '@renderer/features/agents/fix-button'
+import { foundBinaryAction, harnessAtFault } from '@renderer/features/agents/problem-fix'
 import { openHostSettings } from '@renderer/features/settings/host-sections'
 import { FloatingBoardStage } from '@renderer/features/board/floating-board-stage'
 import { HeaderTools } from '@renderer/features/shell/header-tools'
@@ -37,6 +37,7 @@ import {
   ThreadSkeleton,
 } from './session-states'
 import { SignIn } from './sign-in'
+import { useStartAccessFix } from './use-start-access-fix'
 
 /** A session being created: the agent starts, asks you to sign in, or fails. */
 export function PendingSessionView({ pending }: { pending: PendingSession }) {
@@ -62,6 +63,7 @@ export function PendingSessionView({ pending }: { pending: PendingSession }) {
   const composerGutterRef = useRef<HTMLDivElement>(null)
   const error = pending.error
   const missing = useMissingCopy(pending.agentId, hostId)
+  const accessFix = useStartAccessFix(error?.message ?? null, hostId)
   const panel =
     pending.projectPath !== null
       ? newSessionPanel(pending.projectPath)
@@ -99,18 +101,29 @@ export function PendingSessionView({ pending }: { pending: PendingSession }) {
   } else if (error) {
     const fromHarness =
       !!status && (error.code === 'agent_unavailable' || harnessAtFault(status)) ? status : null
+    const useFound = fromHarness && foundBinaryAction(fromHarness, hostId)
     body = (
       <ColumnScroller>
         <div className="ks-thread__column mx-auto w-full px-8 pt-8">
           <FailedState
             title={t('pending.couldntStart', { agent: name })}
             message={error.message}
+            note={accessFix?.note}
             onRetry={retry}
             action={
-              missing ? (
+              accessFix ? (
+                <Button size="compact" onClick={accessFix.run}>
+                  {accessFix.label}
+                </Button>
+              ) : missing ? (
                 <InstallCopyButton missing={missing} />
               ) : (
-                fromHarness && <HarnessPageButton status={fromHarness} hostId={hostId} />
+                fromHarness && (
+                  <>
+                    {useFound && <FixButton action={useFound} size="compact" />}
+                    <HarnessPageButton status={fromHarness} hostId={hostId} />
+                  </>
+                )
               )
             }
             report={{

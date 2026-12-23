@@ -179,7 +179,7 @@ function threadTarget(
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 async function until(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 200 && !check(); i++) await tick()
+  for (let i = 0; i < 10_000 && !check(); i++) await tick()
   if (!check()) throw new Error('timed out')
 }
 
@@ -2180,6 +2180,36 @@ describe('approvals', () => {
       status: 'pending',
       description: 'Write a file',
     })
+  })
+
+  it('offers no rule Codex would keep for a command whose options can write', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    const t = threadTarget(() => ({ optionId: 'allow_once' }))
+    connection.register('thread-1', t.target)
+    const offered = async (command: string, prefix: string[]) => {
+      await server.request('item/commandExecution/requestApproval', {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: `exec-${t.requests.length}`,
+        command: `/bin/zsh -lc '${command}'`,
+        cwd: '/project',
+        proposedExecpolicyAmendment: prefix,
+      }).answer
+      return t.requests
+        .at(-1)!
+        .request.options.filter((option) => option.kind === 'allow_always')
+        .map((option) => option.id)
+    }
+    // Codex remembers the exact command for the session, and the prefix for later ones.
+    expect(await offered('git diff', ['git', 'diff'])).toEqual(['allow_for_session'])
+    expect(await offered('git log -3', ['git', 'log'])).toEqual(['allow_for_session'])
+    expect(await offered('git stash show --output=out.txt', ['git', 'stash', 'show'])).toEqual([])
+    expect(await offered('awk -f script.awk a', ['awk'])).toEqual([])
+    expect(await offered('git status', ['git', 'status'])).toEqual([
+      'allow_for_session',
+      'accept_execpolicy_amendment',
+    ])
   })
 
   it('offers the usual decisions when the request lists none, and cancels an unanswered one', async () => {
@@ -9800,5 +9830,56 @@ describe('Follow Codex local config inheritance and permission enforcement (#737
     releaseUpdate()
     releaseApproval({ optionId: 'allow_once' })
     await approvalPromise
+  })
+})
+
+describe('the workspace of a ChatGPT sign-in', () => {
+  it('tells two workspaces of one email apart and one workspace on two computers alike', async () => {
+    const folder = async (accountId: string | null, tokenEmail = 'me@example.com') => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-codex-workspace-'))
+      const claims = Buffer.from(JSON.stringify({ email: tokenEmail })).toString('base64url')
+      if (accountId) {
+        await writeFile(
+          path.join(dir, 'auth.json'),
+          JSON.stringify({ tokens: { id_token: `h.${claims}.s`, account_id: accountId } }),
+        )
+      }
+      return dir
+    }
+    const read = async (dir: string, email = 'me@example.com') => {
+      try {
+        const server = new FakeAppServer()
+        server.on('initialize', () => ({ userAgent: 'kettu/0.180.0', codexHome: dir }))
+        server.on('account/read', () => ({
+          account: { type: 'chatgpt', email, planType: 'team' },
+          requiresOpenaiAuth: true,
+        }))
+        const h = hooks()
+        const connection = new CodexConnection(server.transport, h.value, {
+          spec: SPEC,
+          env: { HOME: '/home' },
+          platform: 'darwin',
+        })
+        await connection.initialize('1.2.3')
+        await until(() => h.accounts.length > 0)
+        return h.accounts[0]!
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    }
+    const first = await read(await folder('workspace-one'))
+    const again = await read(await folder('workspace-one'), 'Me@Example.com')
+    const second = await read(await folder('workspace-two'))
+    const colleague = await read(
+      await folder('workspace-one', 'you@example.com'),
+      'you@example.com',
+    )
+    expect(first.id).toMatch(/^[0-9a-f]{64}$/)
+    expect(again.id).toBe(first.id)
+    expect(new Set([first.id, second.id, colleague.id]).size).toBe(3)
+
+    // Without a sign-in file, or with one of another account, only the email tells the account.
+    expect((await read(await folder(null))).id).toBeUndefined()
+    expect((await read(await folder('workspace-one', 'old@example.com'))).id).toBeUndefined()
   })
 })

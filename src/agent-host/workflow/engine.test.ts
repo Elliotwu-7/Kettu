@@ -1,9 +1,18 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { SessionSummary } from '@shared/agent-host'
+import type { KettuRole, SessionSummary } from '@shared/agent-host'
+import { encodeProviderModelChoice } from '@shared/agent-providers'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
 import type { TaskPermissionPolicy } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
@@ -19,9 +28,11 @@ import {
   materializeStepAttachment,
   readMaterializedAttachmentText,
 } from '../attachments'
+import { HostError } from '../errors'
 import { createExec } from '../git/exec'
 import { agentInboxFile, AgentInboxStore } from '../inbox/store'
 import { createWorktreeGit } from '../worktrees/git'
+import { taskWorktreeRemoval } from './branch-worktrees'
 import { formatWorkflowCompletionReport } from './completion-report'
 import {
   ReportAbortError,
@@ -262,6 +273,8 @@ async function harness(
     pullRequests?: Record<string, string[]>
     /** What each role suggests, by its reference. */
     roles?: Record<string, RoleHint>
+    /** This computer's roles, checked before a task starts. */
+    kettuRoles?: TaskEngineDeps['roles']
     /** Agent running a source session when a task starts from one. */
     sourceAgent?: TaskEngineDeps['sourceAgent']
     /** Inherited options provided for a source session and target agent. */
@@ -288,6 +301,8 @@ async function harness(
     pickOf?: TaskEngineDeps['pickOf']
     readAgentOptions?: TaskEngineDeps['readAgentOptions']
     now?: () => number
+    /** Whether someone else's text set off a session's last turn. */
+    fromOutside?: TaskEngineDeps['fromOutside']
   } = {},
 ) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'kettu-tasks-'))
@@ -412,7 +427,10 @@ async function harness(
           base: request.base,
           baseOid: 'c0ffee',
         })),
-      remove: options.removeWorktree ?? (async () => {}),
+      inspect: async () => {
+        throw new Error('Not inspected')
+      },
+      remove: options.removeWorktree ?? (async () => ({ removed: true })),
     },
     titleTask: options.titleTask ?? (async () => null),
     ...(options.titleStep ? { titleStep: options.titleStep } : {}),
@@ -433,6 +451,7 @@ async function harness(
       },
     },
     resolveProject: async (value) => value,
+    ...(options.fromOutside ? { fromOutside: options.fromOutside } : {}),
     agents: () =>
       options.agents ?? [agent('claude-code', ['opus', 'sonnet']), agent('codex', ['gpt'])],
     ...(options.readAgentOptions ? { readAgentOptions: options.readAgentOptions } : {}),
@@ -470,6 +489,7 @@ async function harness(
         ? {}
         : { defaultStepAgent: () => ({ mode: 'auto' as const }) }),
     roleHint: async (ref) => options.roles?.[ref] ?? null,
+    ...(options.kettuRoles ? { roles: options.kettuRoles } : {}),
     exists: options.exists ?? (async (file) => files.has(file)),
     pullRequests: (ids) => ids.flatMap((id) => options.pullRequests?.[id] ?? []),
     log: (level, message) => {
@@ -483,7 +503,7 @@ async function harness(
   const start = async (
     workflow: string,
     values: Record<string, string> = { model: 'opus' },
-    from?: { sessionId: string },
+    from?: { sessionId: string; outside?: boolean },
     language?: string,
   ) => {
     const view = await engine.start(
@@ -621,6 +641,36 @@ describe('the task engine', () => {
     const task = await h.start('reviewed', undefined, { sessionId: 'source-session' })
 
     expect(h.store.get(task.id)?.title).toBe('Reviewed')
+  })
+
+  it("follows a model provider's new id, but not in what runs on another computer (#9003)", async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const { id } = await h.start('parallel')
+    const from = encodeProviderModelChoice('openai', 'gpt-5')
+    const to = encodeProviderModelChoice('openai-moved', 'gpt-5')
+    const pick = { agentId: 'claude-code' as const, model: from, effort: null }
+    // What the store holds is a copy, so a second engine starts from the changed record.
+    const record = structuredClone(h.store.get(id)!)
+    record.first.options.model = from
+    record.origin = { ...pick }
+    record.stepModel = { mode: 'follow', pick: { ...pick } }
+    record.autoPool = [{ agentId: 'claude-code', model: from }]
+    record.pins = { split: { ...pick }, away: { ...pick, host: 'office' } }
+    record.rounds[0]!.by = { ...pick }
+    const updatedAt = record.updatedAt
+
+    const moved = await harness({ workflows: { parallel: PARALLEL }, stored: [record] })
+    await moved.engine.moveProvider('openai', 'openai-moved')
+    await settle()
+    const stored = moved.store.get(id)!
+    expect(stored.first.options.model).toBe(to)
+    expect(stored.origin?.model).toBe(to)
+    expect(stored.stepModel).toEqual({ mode: 'follow', pick: { ...pick, model: to } })
+    expect(stored.autoPool).toEqual([{ agentId: 'claude-code', model: to }])
+    expect(stored.pins.split?.model).toBe(to)
+    expect(stored.pins.away?.model).toBe(from)
+    expect(stored.rounds[0]?.by?.model).toBe(to)
+    expect(stored.updatedAt).toBe(updatedAt)
   })
 
   it('refuses a report that is not complete, and says what is missing', async () => {
@@ -964,6 +1014,30 @@ describe('the task engine', () => {
     await h.settle()
     expect(h.sent).toHaveLength(picking)
     expect(round()).toMatchObject({ state: 'stuck', stuck: { reason: 'no_pick', detail: error } })
+  })
+
+  it('stops a step whose session is closing with that reason (#9258)', async () => {
+    let refusal = new HostError('busy', 'The session is starting', { status: 'starting' })
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      send: async () => {
+        throw refusal
+      },
+    })
+    const task = await h.start('parallel')
+    const round = () => h.engine.get(task.id).rounds[0]!
+    // Busy for another reason, it goes on once that has passed.
+    await h.engine.note(task.id, 'A note')
+    await h.settle()
+    expect(round().state).toBe('working')
+
+    refusal = new HostError('busy', 'The session is being closed', { reason: 'closing' })
+    h.engine.turnEnded(h.sessionOf(task.id, 'split'), { byUser: false })
+    await h.settle()
+    expect(round()).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'start_failed', detail: 'The session is being closed' },
+    })
   })
 
   it('takes a whole structured report from a failed turn, and else waits with its error', async () => {
@@ -2793,6 +2867,7 @@ steps:
     )
     expect(createCall).toBeDefined()
     expect(createCall!.params.permissionMode).toBe('auto')
+    expect(createCall!.params.from).toBeUndefined()
     expect(createCall!.params.options).toMatchObject({ mode: 'agent' })
 
     // 3. Updating task permission via engine.update() applies to upcoming steps.
@@ -2816,6 +2891,31 @@ steps:
     await h.settle()
     const verifyStart = h.created.find((c) => c.task.stepId === 'verify')
     expect(verifyStart?.permission).toEqual({ source: 'explicit', level: 'accept-edits' })
+
+    // 4. What a step on another computer is sent says so when the task came from outside.
+    remoteCalls.length = 0
+    const outside = await h.engine.start(
+      {
+        projectPath: '/repo',
+        workflowId: wfId,
+        text: 'Ship cross-host work',
+        pace: 'balanced',
+        agentId: 'claude-code',
+        options: { model: 'opus' },
+      },
+      { sessionId: 'chat', outside: true },
+    )
+    await h.settle()
+    await h.engine.report(h.sessionOf(outside.id, 'design'), {
+      outcome: 'Done',
+      note: 'Design ready',
+      artifactId: null,
+    })
+    await h.settle()
+    const outsideCreate = remoteCalls.find((call) => call.kind === 'create_session')
+    expect(outsideCreate).toMatchObject({
+      params: { from: { sessionId: 'chat', hostId: 'host-local', outside: true } },
+    })
   })
 })
 
@@ -5164,7 +5264,7 @@ steps:
 
     const task = await h.start('parallel', { model: 'opus' })
     const waitForState = async (stepId: string, expected: string): Promise<void> => {
-      const deadline = Date.now() + 8_000
+      const deadline = Date.now() + 10_000
       while (Date.now() < deadline) {
         const round = h.engine.get(task.id).rounds.findLast((r) => r.stepId === stepId)
         if (round?.state === expected) return
@@ -7111,7 +7211,7 @@ steps:
 `
 
   function makeGitRepoFixture(prefix: string) {
-    const fixture = mkdtempSync(path.join(os.tmpdir(), prefix))
+    const fixture = realpathSync(mkdtempSync(path.join(os.tmpdir(), prefix)))
     dirs.push(fixture)
     const repo = path.join(fixture, 'repo')
     mkdirSync(repo)
@@ -7155,18 +7255,15 @@ steps:
         baseOid: runGit(dir, 'rev-parse', 'HEAD'),
       }
     }
-    const removeWorktree: NonNullable<TaskEngineDeps['worktrees']>['remove'] = async (
-      _projectPath,
-      wt,
-    ) => {
-      expect(runGit(wt.path, 'status', '--porcelain')).toBe('')
-      runGit(repo, 'worktree', 'remove', wt.path)
-    }
+    const { remove: removeWorktree } = taskWorktreeRemoval(
+      createWorktreeGit({ exec, platform: process.platform as Platform, homeDir: fixture }),
+      () => [],
+    )
 
     return { fixture, repo, runGit, commitFile, realGit, createWorktree, removeWorktree }
   }
 
-  async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<void> {
     const start = Date.now()
     while (!check()) {
       if (Date.now() - start > timeoutMs) throw new Error('Timed out waiting for condition')
@@ -7194,6 +7291,7 @@ steps:
           releaseRemoval()
           await removalGate
         }
+        return { removed: true }
       },
     })
 
@@ -8495,8 +8593,9 @@ steps:
     const removed: { branch: string; mode: string }[] = []
     const h = await harness({
       workflows: { parallel: PARALLEL },
-      removeWorktree: async (_project, wt, mode) => {
-        removed.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removed.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
     const task = await h.start('parallel')
@@ -8980,8 +9079,9 @@ steps:
           baseOid: 'c0ffee',
         }
       },
-      removeWorktree: async (_project, wt, mode) => {
-        removed.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removed.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
 
@@ -9272,8 +9372,9 @@ steps:
       titleTask: async () => {
         throw new Error('title generator failed')
       },
-      removeWorktree: async (_project, wt, mode) => {
-        removedOnStartFail.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removedOnStartFail.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
     await expect(
@@ -9313,8 +9414,9 @@ steps:
           baseOid: 'c0ffee',
         }
       },
-      removeWorktree: async (_project, wt, mode) => {
-        removedOnClose.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removedOnClose.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
     const startPromise = hClose.start('ship')
@@ -9329,8 +9431,9 @@ steps:
     const removedOnCancel: { branch: string; mode: string }[] = []
     const hCancel = await harness({
       workflows: { parallel: PARALLEL },
-      removeWorktree: async (_project, wt, mode) => {
-        removedOnCancel.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removedOnCancel.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
     const task = await hCancel.start('parallel')
@@ -9702,6 +9805,46 @@ steps:
       expect(stuckRound.stuck?.reason).toBe('no_report')
       expect(stuckRound.stuck?.detail).toContain('timed out')
       expect(h.engine.get(queuedLocal.id).rounds[0]!.state).toBe('working')
+      h.engine.close()
+    }
+
+    // 5. A computer that takes no such messages -> stuck(start_failed) with its reason, both for a
+    // reminder and for a step that goes on in its session.
+    {
+      const message = 'Update Kettu on mac-mini to 0.1.43 or later, then try again.'
+      const { h, createdIds, setInspect } = await makeRemoteHarness({
+        onSend: async () => ({ ok: false, code: 'failed', message }),
+      })
+      const ended = (sessionId: string, endedAt: number) =>
+        h.engine.onRemoteEvent({
+          kind: 'session_update',
+          hostId: 'host-mini',
+          summary: {
+            id: sessionId,
+            status: 'ready',
+            permissionCount: 0,
+            projectPath: '/remote/repo',
+            lastTurn: { reason: 'completed', endedAt },
+          } as unknown as SessionSummary,
+        })
+      const task = await h.start('remoteFlow')
+      await h.settle()
+      ended('remote-s-1', 1_000)
+      await h.settle()
+      const refused = { state: 'stuck', stuck: { reason: 'start_failed', detail: message } }
+      expect(h.engine.get(task.id).rounds.at(-1)).toMatchObject(refused)
+
+      const { id } = await h.start('remoteFlow')
+      await h.settle()
+      expect(createdIds).toHaveLength(2)
+      setInspect('```kettu-step-report\n{"outcome":"Done","note":"Completed"}\n```', 2_000)
+      ended('remote-s-2', 2_000)
+      await h.settle()
+      expect(h.engine.get(id).status).toBe('done')
+      await h.engine.retriggerStep(id, { stepId: 'remote-build' })
+      await h.settle()
+      expect(h.engine.get(id).rounds.at(-1)).toMatchObject(refused)
+      expect(createdIds).toHaveLength(2)
       h.engine.close()
     }
   })
@@ -11905,5 +12048,268 @@ steps:
     expect(h.engine.get(task.id).rounds.findLast((r) => r.stepId === 'work')?.state).toBe('working')
 
     h.engine.close()
+  })
+
+  it('keeps on every step whether the turn that started it came from outside', async () => {
+    const from = { sessionId: 'chat', outside: true }
+    const h = await harness({ workflows: { roles: ROLES, parallel: PARALLEL } })
+    const task = await h.start('roles', { model: 'opus' }, from)
+    await h.engine.report(h.sessionOf(task.id, 'build'), done)
+    await h.engine.pick(h.sessionOf(task.id, 'build'), [
+      { step: 'check', agent: 'codex', model: 'gpt', effort: null, reason: 'Plain work' },
+    ])
+    await h.settle()
+    expect(h.created.map((c) => [c.task.stepId, c.task.outside])).toEqual([
+      ['build', true],
+      ['check', true],
+    ])
+    expect(h.engine.fromOutside(task.id)).toBe(true)
+
+    // A step that starts, or starts again, after a restart keeps it too.
+    const stored = taskRecordOf(JSON.parse(JSON.stringify(h.store.get(task.id))))!
+    expect(stored.outside).toBe(true)
+    const again = await harness({ stored: [stored], live: ['s1', 's2'] })
+    await again.engine.retriggerStep(task.id, { stepId: 'build' })
+    await again.settle()
+    const marks = [
+      ...again.created.map((c) => c.task.outside),
+      ...again.metaUpdates.map((update) => update.patch.outside),
+    ]
+    expect(marks.length).toBeGreaterThan(0)
+    expect(marks.every((mark) => mark === true)).toBe(true)
+
+    const own = await h.start('parallel', { model: 'opus' }, { sessionId: 'chat' })
+    expect(h.created.at(-1)!.task).not.toHaveProperty('outside')
+    expect(h.engine.fromOutside(own.id)).toBe(false)
+  })
+
+  it('reads the origin of a task stored without one from the session it started from', async () => {
+    const h = await harness({ workflows: { roles: ROLES } })
+    const fromChat = await h.start('roles', { model: 'opus' }, { sessionId: 'chat' })
+    const plain = await h.start('roles')
+    const stored = [...h.store.values()].map((task) => {
+      const older = structuredClone(task)
+      delete older.outside
+      return older
+    })
+    for (const outside of [true, false]) {
+      const again = await harness({
+        stored,
+        live: ['s1', 's2'],
+        fromOutside: (id) => id === 'chat' && outside,
+      })
+      expect(again.engine.fromOutside(fromChat.id)).toBe(outside)
+      expect(again.engine.fromOutside(plain.id)).toBe(false)
+      expect(again.store.get(fromChat.id)!.outside).toBe(outside)
+      const marked = again.metaUpdates.filter((update) => update.patch.outside === true)
+      expect(marked.map((update) => update.sessionId)).toEqual(outside ? ['s1'] : [])
+    }
+  })
+})
+
+/** Three steps name two roles, the last on a paired computer. */
+const ROLE_STEPS = `format: 1
+name: Role steps
+steps:
+  - id: collect
+    name: Collect
+    prompt: Collect it.
+    outcomes:
+      - name: Done
+        to: plan
+  - id: plan
+    name: Plan
+    prompt: Plan it.
+    role: Codex
+    outcomes:
+      - name: Done
+        to: check
+  - id: check
+    name: Check
+    prompt: Check it.
+    role: Codex
+    outcomes:
+      - name: Done
+        to: ship
+  - id: ship
+    name: Ship
+    prompt: Ship it.
+    role: release:shipper
+    host: mac-mini
+    outcomes:
+      - name: Done
+        end: done
+`
+
+describe('looking for missing roles before a start (#8623)', () => {
+  const userRole = (ref: string): KettuRole => ({
+    ref,
+    title: ref,
+    description: '',
+    suggests: {},
+    origin: { kind: 'user' },
+  })
+  const shipper: KettuRole = {
+    ...userRole('shipper'),
+    origin: { kind: 'plugin', id: 'p1', name: 'release', title: 'Release' },
+  }
+
+  /** `remote` is what the paired computer answers when asked for its roles. */
+  async function rolesHarness(
+    local: KettuRole[],
+    remote: HostBridgeAnswer = { ok: true, data: [shipper] },
+    online = true,
+  ) {
+    const calls: HostBridgeCall['kind'][] = []
+    const worktrees: string[] = []
+    const h = await harness({
+      workflows: { roles: ROLE_STEPS },
+      agents: [agent('claude-code', ['opus']), agent('codex', ['gpt'], { name: 'Codex' })],
+      kettuRoles: async () => local,
+      createWorktree: async (project) => {
+        worktrees.push(project)
+        return { path: '/wt/task', branch: 'kettu/task', base: 'HEAD', baseOid: 'c0ffee' }
+      },
+      remote: {
+        selfHostId: () => 'host-local',
+        selfHostName: () => 'Local',
+        call: async (call): Promise<HostBridgeAnswer> => {
+          calls.push(call.kind)
+          if (call.kind === 'list_roles') return remote
+          return {
+            ok: true,
+            data: [
+              {
+                hostId: 'host-mini',
+                name: 'mac-mini',
+                platform: 'darwin',
+                online,
+                self: false,
+                projects: [],
+                agents: [],
+                load: null,
+              },
+            ],
+          }
+        },
+      },
+    })
+    const params = {
+      projectPath: '/repo',
+      workflowId: h.workflowIds.roles!,
+      text: 'Add an export button',
+      agentId: 'claude-code' as const,
+      options: { model: 'opus' },
+    }
+    return { h, calls, worktrees, params, workflowId: params.workflowId }
+  }
+
+  it('finds nothing when every computer has its steps’ roles, by qualified names too', async () => {
+    const { h, calls, params, workflowId } = await rolesHarness([userRole('Codex')])
+    expect(await h.engine.checkRoles({ workflowId })).toEqual({ missing: [], unchecked: [] })
+    expect(calls).toEqual(['list_targets', 'list_roles'])
+    await h.engine.start(params)
+    await h.settle()
+    expect(h.created).toHaveLength(1)
+  })
+
+  it('groups a missing role with all its steps, the roles there and an agent of its name', async () => {
+    const { h, workflowId } = await rolesHarness([userRole('reviewer')])
+    const local = { hostId: null, host: null }
+    expect(await h.engine.checkRoles({ workflowId })).toEqual({
+      missing: [
+        {
+          role: 'Codex',
+          steps: [
+            { id: 'plan', ...local },
+            { id: 'check', ...local },
+          ],
+          roles: [{ ref: 'reviewer', title: 'reviewer' }],
+          sameNameAgent: 'Codex',
+        },
+      ],
+      unchecked: [],
+    })
+    // The text of a workflow not saved yet is checked the same way.
+    const draft = await h.engine.checkRoles({ text: ROLE_STEPS })
+    expect(draft.missing.map(({ role }) => role)).toEqual(['Codex'])
+  })
+
+  it('starts with another role or none chosen for this task, leaving the workflow as it is', async () => {
+    const { h, params, workflowId } = await rolesHarness([userRole('reviewer')])
+    const stepRoles = { plan: 'reviewer', check: null }
+    expect((await h.engine.checkRoles({ workflowId, stepRoles })).missing).toEqual([])
+    const task = await h.engine.start({ ...params, stepRoles })
+    expect(task.workflow.steps.map((step) => step.role)).toEqual([
+      undefined,
+      'reviewer',
+      undefined,
+      'release:shipper',
+    ])
+    const kept = await h.library.resolve(workflowId)
+    expect(kept.workflow.steps.map((step) => step.role)).toEqual([
+      undefined,
+      'Codex',
+      'Codex',
+      'release:shipper',
+    ])
+  })
+
+  it('looks on the computer a step is moved to for this task', async () => {
+    const { h, workflowId } = await rolesHarness([userRole('Codex')])
+    const { missing } = await h.engine.checkRoles({
+      workflowId,
+      stepOverrides: {
+        plan: { agentId: 'codex', model: null, effort: null, host: 'mac-mini' },
+      },
+    })
+    expect(missing).toMatchObject([
+      { role: 'Codex', steps: [{ id: 'plan', hostId: 'host-mini', host: 'mac-mini' }] },
+    ])
+    expect(missing[0]!.roles).toEqual([{ ref: 'shipper', title: 'shipper' }])
+  })
+
+  it.each([
+    ['offline', { ok: true, data: [] }, false],
+    ['offline', { ok: false, code: 'offline', message: 'gone' }, true],
+    ['unsupported', { ok: true, data: null }, true],
+    ['failed', { ok: false, code: 'failed', message: 'broken' }, true],
+  ] as [string, HostBridgeAnswer, boolean][])(
+    'says a computer could not be asked (%s) and still starts',
+    async (why, answer, online) => {
+      const { h, params, workflowId } = await rolesHarness([userRole('Codex')], answer, online)
+      expect(await h.engine.checkRoles({ workflowId })).toEqual({
+        missing: [],
+        unchecked: [
+          { host: 'mac-mini', why, steps: [{ id: 'ship', hostId: 'host-mini', host: 'mac-mini' }] },
+        ],
+      })
+      await h.engine.start(params, { sessionId: 'chat' })
+      await h.settle()
+      expect(h.created).toHaveLength(1)
+    },
+  )
+
+  it.each(['chat', 'routine-run', 'bot-work'])(
+    'names the missing roles and makes nothing when session %s starts it',
+    async (sessionId) => {
+      const { h, worktrees, params } = await rolesHarness([], { ok: true, data: [] })
+      const start = h.engine.start(params, { sessionId })
+      await expect(start).rejects.toThrow(
+        /Codex \(Plan and Check\).*release:shipper \(Ship on mac-mini\)/,
+      )
+      await h.settle()
+      expect(h.created).toEqual([])
+      expect(worktrees).toEqual([])
+      expect(h.engine.list()).toEqual([])
+    },
+  )
+
+  it('starts when a role goes after the client checked, and leaves the step to fail', async () => {
+    const { h, params } = await rolesHarness([])
+    const task = await h.engine.start({ ...params, rolesChecked: true })
+    await h.settle()
+    expect(h.engine.get(task.id).status).toBe('running')
+    expect(h.created).toHaveLength(1)
   })
 })

@@ -46,7 +46,7 @@ import type {
 } from '@shared/themes'
 import type { UsageStatus } from '@shared/usage'
 import { copyPath } from '@renderer/lib/copy-path'
-import { host, hostAt, type HostRequest } from '@renderer/lib/host'
+import { errorMessage, host, hostAt, type HostRequest } from '@renderer/lib/host'
 import { folderOf, homeStart } from '@renderer/web/host-path'
 import { askHostPath, type HostPathPurpose } from '@renderer/web/host-path-request'
 import {
@@ -64,6 +64,7 @@ import {
   createMarketplaceStore,
   marketConnectionChanged,
   marketKeysChanged,
+  skillProgressed,
   marketPluginsChanged,
   useMarketplaceStore,
   type MarketplaceStoreHook,
@@ -71,10 +72,11 @@ import {
 import { marketPublishedChanged } from './market-published'
 import { createMcpStore, useMcpStore, type McpStoreHook } from './mcp'
 import { useRemoteStore, type RemoteStore } from './remote'
+import { startingAgent } from '@shared/agent-availability'
 import { useSettingsStore, type SettingsStore } from './settings'
 import { createSharing, localSharing, type Sharing } from './sharing'
 import { receiveSshForwards, receiveSshLeases, receiveSshVault } from './ssh-vault'
-import { receiveProvidersChanged } from './providers'
+import { providersHostOpened, receiveProvidersChanged } from './providers'
 import { notifyProjectConfigConsentsChanged } from './project-config-events'
 import {
   loadLocalThemes,
@@ -98,7 +100,9 @@ export interface ScopeApi {
     | 'chooseMcpbFile'
     | 'chooseExtensionFile'
     | 'choosePublishZip'
+    | 'choosePath'
     | 'chooseAgentBinary'
+    | 'useFoundBinary'
     | 'chooseShell'
     | 'openProject'
     | 'chooseScratchRoot'
@@ -512,7 +516,7 @@ export function cachedHostSettingsStateOf(hostId: string | null): {
   return { settings: state.settings, loaded: state.loaded }
 }
 
-/** Reactive read of a target host's configured `defaultAgent` and whether it is disabled. */
+/** Reactive read of the agent a target host's settings start new sessions with, and whether it is off. */
 export function useHostDefaultAgent(hostId: string | null): {
   defaultAgent: AgentId | null
   loaded: boolean
@@ -521,7 +525,7 @@ export function useHostDefaultAgent(hostId: string | null): {
   const scope = hostId === null ? LOCAL_SCOPE : hostScope(hostId)
   return scope.useSettingsStore(
     useShallow((s) => {
-      const defaultAgent = s.settings.general.defaultAgent
+      const defaultAgent = startingAgent(s.settings.general)
       return {
         defaultAgent,
         loaded: s.loaded,
@@ -570,6 +574,9 @@ export function hostScopeEvent(hostId: string, event: HostEvent | HostAdminEvent
       if (other.scope.useMarketplaceStore.getState().terminal)
         void other.scope.useMarketplaceStore.getState().loadTerminal()
       break
+    case 'market.skillProgress':
+      skillProgressed(event, other.scope.useMarketplaceStore)
+      break
     case 'market.skillTerminalChanged':
       if (other.scope.useMarketplaceStore.getState().skillTerminal)
         void other.scope.useMarketplaceStore.getState().loadSkillTerminal()
@@ -611,6 +618,13 @@ export function hostScopeEvent(hostId: string, event: HostEvent | HostAdminEvent
 export function hostScopeOpened(hostId: string): void {
   const other = scopes.get(hostId)
   if (other) void load(other)
+  providersHostOpened(hostId)
+}
+
+/** Reads another host's settings again after they could not be read. */
+export async function retryHostScope(hostId: string): Promise<void> {
+  const other = scopes.get(hostId)
+  if (other) await load(other)
 }
 
 function adminEvent(other: OtherScope, event: HostAdminEvent): void {
@@ -637,8 +651,10 @@ async function load(other: OtherScope): Promise<void> {
     admin('settings.get').then(
       (part) => other.part.setState({ part }),
       (error: unknown) => {
-        // Settings shows the defaults, as before it waited, rather than wait for good.
-        scope.useSettingsStore.setState({ loaded: true })
+        // Settings says why instead of showing the defaults as what the host has.
+        if (other.part.getState().part === null) {
+          scope.useSettingsStore.setState({ loaded: true, error: errorMessage(error) })
+        }
         throw error
       },
     ),
@@ -815,6 +831,7 @@ function createScope(hostId: string): OtherScope {
     settings.setState({
       settings: nextSettings,
       loaded: part.getState().part !== null || settings.getState().loaded,
+      ...(part.getState().part !== null ? { error: null } : {}),
     })
     if (hasRemoteSettings) {
       agents.getState().setAgentOrder(nextSettings.agentOrder)
@@ -914,9 +931,12 @@ function createScope(hostId: string): OtherScope {
       return failed
     },
     removeDevice: (id) => admin('remote.removeDevice', { id }),
+    disconnectDevice: (id) => admin('remote.disconnectDevice', { id }),
     activity: (id) => admin('remote.activity', { id }),
     reset: () => done(admin('remote.reset')),
     retryDirect: () => done(admin('remote.retryDirect')),
+    // Where another computer listens is only shown here, never changed.
+    listenChoices: () => Promise.resolve([]),
     retryRelay: () => done(admin('remote.retryRelay')),
     measureRelays: () => done(admin('remote.measureRelays')),
     useOwnRelay: (input) => admin('remote.useOwnRelay', input),
@@ -1020,6 +1040,7 @@ function createScope(hostId: string): OtherScope {
         chooseMcpbFile: () => Promise.resolve(null),
         chooseExtensionFile: () => Promise.resolve(null),
         choosePublishZip: () => Promise.resolve(null),
+        choosePath: (kind, current = null) => askPath(kind, current),
         openProject: () => askPath('project', null),
         chooseScratchRoot: (defaultPath = null) => askPath('scratchRoot', defaultPath ?? null),
         chooseAgentBinary: (harnessId: HarnessId) =>
@@ -1028,6 +1049,8 @@ function createScope(hostId: string): OtherScope {
             settings.getState().settings.agents[harnessId]?.binaryPath ?? null,
             async (path) => takePart(await admin('settings.setAgentBinary', { harnessId, path })),
           ),
+        useFoundBinary: async (harnessId, path) =>
+          takePart(await admin('settings.setAgentBinary', { harnessId, path })),
         chooseShell: () =>
           askPath('shell', settings.getState().settings.terminal.shellPath ?? null, async (path) =>
             takePart(await admin('settings.setShellPath', { path })),

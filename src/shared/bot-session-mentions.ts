@@ -36,12 +36,14 @@ const LEGACY_SINGLE_HEADER =
 const LEGACY_PLURAL_HEADER =
   'Referenced project sessions (use `get_session`, `read_session_history`, or `send_message` with exact `id`):'
 
-const KNOWN_HEADERS = new Set([
+/** The lines a block of referenced sessions starts with. */
+export const SESSION_MENTION_HEADERS: readonly string[] = [
   GENERAL_HEADER,
   GENERAL_HEADER_BACKTICKED,
   LEGACY_SINGLE_HEADER,
   LEGACY_PLURAL_HEADER,
-])
+]
+const KNOWN_HEADERS = new Set(SESSION_MENTION_HEADERS)
 
 const SESSION_LINE_RE =
   /^- \[(.+)\]\(kettu:\/\/session\/([^)\s]+)\) \(`sessionId`: `([^`\r\n]+)`, `project`: `([^`\r\n]+)`(?:, `host`: `([^`\r\n]+)`)?(?:, `hostName`: `([^`\r\n]+)`)?(?:, `status`: `([^`\r\n]+)`)?\)$/
@@ -91,12 +93,24 @@ export interface MatchedSessionMentionToken {
   label: string
 }
 
+/** What a sub-session's reference needs to know of the session it belongs to. */
+export interface ParentSessionInfo {
+  title: string | null
+  /** Belongs to a Bot chat or to a Bot's private work, at any depth, or that cannot be told. */
+  private: boolean
+}
+
 /** Input candidate representing a known session before regular or Bot grant filtering. */
 export interface BotSessionMentionCandidate {
   sessionId: string
   title: string | null
   origin: SessionSummary['origin']
   parentId?: string | null
+  /**
+   * The session a sub-session belongs to, from `resolveParentSession`. Without it a sub-session
+   * cannot be referenced.
+   */
+  parent?: ParentSessionInfo | null
   agentId?: AgentId
   status: SessionSummary['status']
   attention?: SessionSummary['attention']
@@ -142,6 +156,8 @@ export interface GrantedBotSessionRow {
   archived?: boolean
   offline?: boolean
   scratch?: boolean
+  /** Set on an ordinary sub-session: its parent's title, empty when the parent has none. */
+  parentTitle?: string
   updatedAt: number
   grantLevel: BotGrantLevel
 }
@@ -440,6 +456,71 @@ export function rebaseSessionMentions(
   return { text: next, refs: kept }
 }
 
+/** References taken out of a draft, with where their tokens stood in the text that was left. */
+export interface WithheldSessionMentions {
+  text: string
+  /** In the order of the text; `at` is an offset into `text`. */
+  tokens: { at: number; ref: SessionMentionRef }[]
+}
+
+/**
+ * Takes the tokens of the references `withhold` names out of `text`, leaving everything else as it
+ * was. `withheld` is null when there was none.
+ */
+export function withholdSessionMentions(
+  text: string,
+  refs: readonly SessionMentionRef[],
+  withhold: (ref: SessionMentionRef) => boolean,
+): { text: string; refs: SessionMentionRef[]; withheld: WithheldSessionMentions | null } {
+  const taken = new Map(refs.filter(withhold).map((ref) => [ref.id, ref]))
+  const matches = findSessionMentionTokens(text, (id) => taken.get(id) ?? null)
+  const kept = refs.filter((ref) => !taken.has(ref.id))
+  if (matches.length === 0) return { text, refs: kept, withheld: null }
+  const tokens: WithheldSessionMentions['tokens'] = []
+  let left = ''
+  let cursor = 0
+  for (const match of matches) {
+    left += text.slice(cursor, match.from)
+    cursor = match.to
+    tokens.push({ at: left.length, ref: match.session })
+  }
+  left += text.slice(cursor)
+  return { text: left, refs: kept, withheld: { text: left, tokens } }
+}
+
+/**
+ * Puts withheld references back into `text`, which may have been edited since: each returns to its
+ * place in the unchanged parts, or to the end of the edited part. A text the user emptied gets none.
+ */
+export function restoreWithheldSessionMentions(
+  text: string,
+  refs: readonly SessionMentionRef[],
+  withheld: WithheldSessionMentions,
+): { text: string; refs: SessionMentionRef[] } {
+  const before = withheld.text
+  if (!text.trim() && before.trim()) return { text, refs: [...refs] }
+  const shorter = Math.min(before.length, text.length)
+  let start = 0
+  while (start < shorter && before[start] === text[start]) start++
+  let end = 0
+  while (end < shorter - start && before[before.length - 1 - end] === text[text.length - 1 - end]) {
+    end++
+  }
+  let restored = ''
+  let cursor = 0
+  for (const { at, ref } of withheld.tokens) {
+    const place = at <= start ? at : text.length - Math.min(end, before.length - at)
+    restored += text.slice(cursor, place) + sessionMentionToken(ref.id)
+    cursor = place
+  }
+  const known = new Set(refs.map((ref) => ref.id))
+  const returned = new Map(withheld.tokens.map(({ ref }) => [ref.id, ref]))
+  return {
+    text: restored + text.slice(cursor),
+    refs: [...refs, ...[...returned.values()].filter((ref) => !known.has(ref.id))],
+  }
+}
+
 /** The quoted title a reference's token becomes in the sent text. */
 function sessionMentionMarker(ref: SessionMentionRef): string {
   return `"${singleLineText(ref.title) || ref.sessionId}"`
@@ -590,10 +671,46 @@ export function isSameSessionProject(
 }
 
 /**
- * Whether a candidate is eligible to appear in a regular (non-Bot) composer's session list:
- * user's own top-level sessions (including no-project sessions) and Bot work sessions shown in a
- * project. Excludes current session, sub-agents, Bot main chats, Bot-private work, routines,
- * tasks, prepared/missing sessions, and archived sessions unless `includeArchived` is true.
+ * The parent of a sub-session, with whether the sub-session is part of what a Bot keeps to itself.
+ * A Bot's sessions start ordinary sub-sessions, so their own origin does not tell. An ancestor
+ * `lookup` does not know counts as private. Null for a session without a parent.
+ */
+export function resolveParentSession<
+  T extends Pick<SessionSummary, 'title' | 'parentId' | 'origin'>,
+>(
+  session: Pick<SessionSummary, 'parentId'>,
+  lookup: (sessionId: string) => T | undefined,
+  isProjectWork: (work: T) => boolean,
+): ParentSessionInfo | null {
+  if (session.parentId === null) return null
+  const parent = lookup(session.parentId)
+  const title = parent?.title ?? null
+  const seen = new Set<string>()
+  let id: string | null = session.parentId
+  while (id !== null) {
+    const ancestor: T | undefined = seen.has(id) ? undefined : lookup(id)
+    if (!ancestor || ancestor.origin === 'bot_main') return { title, private: true }
+    // Work shown in its project can be referenced itself, whatever chat it was given from.
+    if (ancestor.origin === 'bot_work') return { title, private: !isProjectWork(ancestor) }
+    seen.add(id)
+    id = ancestor.parentId
+  }
+  return { title, private: false }
+}
+
+function subSessionFields(
+  candidate: Pick<BotSessionMentionCandidate, 'origin' | 'parentId' | 'parent'>,
+): Pick<GrantedBotSessionRow, 'parentTitle'> {
+  if (candidate.origin !== 'user' || !candidate.parentId) return {}
+  return { parentTitle: singleLineText(candidate.parent?.title ?? '') }
+}
+
+/**
+ * Whether a candidate is eligible to be referenced from a regular (non-Bot) composer: the user's
+ * own sessions and their sub-sessions (including no-project ones) and Bot work sessions shown in a
+ * project. Excludes current session, sub-agents, Bot main chats, Bot-private work and the
+ * sub-sessions of both, routines, tasks, prepared/missing sessions, and archived sessions unless
+ * `includeArchived` is true.
  */
 export function isMentionableRegularCandidate(
   candidate: BotSessionMentionCandidate,
@@ -603,8 +720,7 @@ export function isMentionableRegularCandidate(
   if (options.excludeSessionId && candidate.sessionId === options.excludeSessionId) return false
   if (candidate.archivedAt !== null && !options.includeArchived) return false
   if (candidate.origin === 'user') {
-    if (candidate.parentId !== undefined && candidate.parentId !== null) return false
-    return true
+    return !candidate.parentId || candidate.parent?.private === false
   }
   if (candidate.origin === 'bot_work' && candidate.botWorkVisibility === 'project') {
     return true
@@ -627,6 +743,8 @@ export interface FilterMentionableSessionsOptions {
   includeArchived?: boolean
   /** Optional free-text filter matched against session title and project name. */
   query?: string
+  /** Sessions their host found for `query`, which it matches on more than is read here. */
+  matchedIds?: ReadonlySet<string>
   /** Fallback title when a session has no title yet. */
   untitledLabel?: string
   /** Fallback project label for no-project sessions. */
@@ -659,6 +777,7 @@ export function filterMentionableSessions(
     currentProjectPlatform = 'linux',
     includeArchived = false,
     query = '',
+    matchedIds,
     untitledLabel = 'Untitled session',
     noProjectLabel = 'No project',
   } = options
@@ -684,7 +803,7 @@ export function filterMentionableSessions(
         noProjectLabel
     const hostName = candidate.hostName ? singleLineText(candidate.hostName) || null : null
 
-    if (needle !== '') {
+    if (needle !== '' && !matchedIds?.has(candidate.sessionId)) {
       const hay = `${title}\n${projectName}`.toLowerCase()
       if (!hay.includes(needle)) continue
     }
@@ -715,6 +834,7 @@ export function filterMentionableSessions(
       archived: candidate.archivedAt !== null,
       offline,
       scratch: candidate.scratch,
+      ...subSessionFields(candidate),
       updatedAt: candidate.updatedAt,
       grantLevel: 'full',
       isThisProject,
@@ -837,6 +957,7 @@ export function filterGrantedBotSessions(
       archived: false,
       offline,
       scratch: false,
+      ...subSessionFields(candidate),
       updatedAt: candidate.updatedAt,
       grantLevel,
     })

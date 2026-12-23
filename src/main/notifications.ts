@@ -1,9 +1,12 @@
 import { Notification, type BrowserWindow } from 'electron'
+import type { HostEvent } from '@shared/agent-host'
 import type { HostToMain } from '@shared/host-control'
 import type { DiscoveryRequestEvent } from '@shared/remote/discovery'
 import {
-  ATTENTION_SETTING,
+  attentionBackgroundTasks,
   attentionNotice,
+  attentionReminder,
+  attentionSetting,
   attentionSoundScenario,
   attentionTarget,
   attentionText,
@@ -15,12 +18,15 @@ import {
   type NotificationSoundPreset,
   type NotificationSoundScenario,
 } from '@shared/notification-sounds'
+import { pluginNoticeShown } from '@shared/plugin-notice-choices'
 import type { HostAttention } from '@shared/remote/host-admin'
 import type { SettingsFile } from '@shared/settings'
 import { sendCommand, sendEvent } from './events'
 import { t } from './i18n'
+import { liveContents } from './live-contents'
 import { createLogger } from './log'
 import { notificationSoundPlayer } from './notification-sound'
+import type { PluginNoticeWords } from './plugin-system'
 import { appFocused, currentWindow } from './window'
 
 const log = createLogger('notifications')
@@ -73,6 +79,18 @@ export function playScenarioSound(
     })
 }
 
+/** Plays a sound picked for one kind of notice, when Kettu's sounds are on and it is time for one. */
+function playOwnSound(
+  sound: NotificationSoundPreset,
+  settings: SettingsFile,
+  focused: boolean,
+): void {
+  const { sounds, ...rest } = settings.notifications
+  const own = { ...rest, sounds: { ...sounds, turnEnded: sound } }
+  const preset = resolveNotificationSound(own, 'turnEnded', { focused })
+  if (preset) void notificationSoundPlayer.play(preset)
+}
+
 /**
  * Plays the scenario sound for an attention event if its category switch, master sound switch,
  * trigger timing, and scenario preset all allow it.
@@ -83,7 +101,7 @@ export function playAttentionSound(
   options?: { focused?: boolean },
 ): void {
   if (!attentionTarget(message)) return
-  if (!settings.notifications[ATTENTION_SETTING[message.kind]]) return
+  if (!settings.notifications[attentionSetting(message)]) return
   playScenarioSound(attentionSoundScenario(message), settings, options)
 }
 
@@ -119,8 +137,7 @@ export async function previewNotificationSound(
 function focusedAppWindow(): BrowserWindow | null {
   if (!appFocused()) return null
   const window = currentWindow()
-  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return null
-  return window
+  return liveContents(window) ? window : null
 }
 
 /**
@@ -142,14 +159,14 @@ export function notifyAttention(
     log.warn('Ignored a malformed attention message')
     return
   }
-  if (!settings.notifications[ATTENTION_SETTING[message.kind]]) return
+  if (!settings.notifications[attentionSetting(message)]) return
   const title = host
     ? t('notifications.onHost', { host: host.name, title: message.title })
     : message.title
   const window = focusedAppWindow()
   if (window) {
     const notice = attentionNotice(message, title)
-    if (notice) sendEvent(window.webContents, 'app:attention', notice)
+    if (notice) sendEvent(liveContents(window), 'app:attention', notice)
     playScenarioSound(attentionSoundScenario(message), settings, { focused: true })
     return
   }
@@ -160,9 +177,17 @@ export function notifyAttention(
   // Agent ids repeat across hosts, so a pause on one never replaces another's.
   const key = host ? `${host.id}:${target.key}` : target.key
   const answer = message.kind === 'permission' ? validAnswer(message.allowOnce) : null
+  const reminder = attentionReminder(message)
+  const text = attentionText({ ...message, title })
+  const background = attentionBackgroundTasks(message)
   shown.get(key)?.close()
   const notification = new Notification({
-    ...attentionText({ ...message, title }),
+    title: text.title,
+    // First, since the system cuts a long body at its end.
+    body:
+      background > 0
+        ? t('notifications.stillRunning', { count: background, body: text.body })
+        : text.body,
     // Custom per-scenario audio plays through notificationSoundPlayer; keep OS chime silent.
     silent: true,
     ...(answer
@@ -172,7 +197,14 @@ export function notifyAttention(
             { type: 'button' as const, text: t('notifications.open') },
           ],
         }
-      : {}),
+      : reminder
+        ? {
+            actions: [
+              { type: 'button' as const, text: t('notifications.open') },
+              { type: 'button' as const, text: t('notifications.remindAgain') },
+            ],
+          }
+        : {}),
   })
   const forget = (): void => {
     if (shown.get(key) === notification) shown.delete(key)
@@ -183,6 +215,11 @@ export function notifyAttention(
   })
   notification.on('action', (details) => {
     forget()
+    if (reminder && details.actionIndex === 1 && command.kind === 'open-session') {
+      const { sessionId } = command
+      sendCommand({ kind: 'snooze-reminder', sessionId, reminder, title })
+      return
+    }
     const allowed =
       details.actionIndex === 0 &&
       answer !== null &&
@@ -197,6 +234,21 @@ export function notifyAttention(
   })
   shown.set(key, notification)
   notification.show()
+}
+
+/** A session's reminder was handled or put off, on whichever computer: its notification goes. */
+export function closeReminder(sessionId: string, hostId: string | null = null): void {
+  const key = `reminder:${sessionId}`
+  shown.get(hostId === null ? key : `${hostId}:${key}`)?.close()
+}
+
+/** Another computer said what became of one of its reminders. */
+export function closeRemoteReminder(hostId: string, event: unknown): void {
+  const { type, reminder } = (event ?? {}) as Partial<
+    Extract<HostEvent, { type: 'reminder.changed' }>
+  >
+  if (type !== 'reminder.changed' || !reminder || reminder.status === 'due') return
+  closeReminder(reminder.sessionId, hostId)
 }
 
 /** The request a notification may allow once, when the host sent one that reads as one. */
@@ -335,6 +387,36 @@ export function notifyNotice(
   })
   shown.set(key, notification)
   notification.show()
+}
+
+/**
+ * A plugin's notification, under its name, shown focused or not since nothing in the window says
+ * it; null while the user keeps plugins' notifications, or those of its kind, away.
+ */
+export function notifyPlugin(
+  words: PluginNoticeWords,
+  settings: SettingsFile,
+  done: { clicked(): void; closed(): void },
+): Notification | null {
+  const focused = appFocused()
+  const how = pluginNoticeShown(settings, words.kind, focused)
+  if (!how) return null
+  if (how.sound === undefined) playScenarioSound('turnEnded', settings, { focused })
+  else playOwnSound(how.sound, settings, focused)
+  const { plugin, title, body } = words
+  const notification = new Notification({
+    title: t('notifications.fromPlugin', { plugin, title }),
+    body,
+    silent: true,
+  })
+  notification.on('click', done.clicked)
+  notification.on('close', done.closed)
+  notification.on('failed', (_, error) => {
+    done.closed()
+    log.warn(`Notification failed: ${error}`)
+  })
+  notification.show()
+  return notification
 }
 
 /** How long a plan limit notice another host also says counts as the same one. */

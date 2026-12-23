@@ -3,12 +3,11 @@ import { errorMessage } from '@renderer/lib/host'
 import { closeBotMemoryDoc, setBotRecord } from '@renderer/stores/bot-panel'
 import { useBotsStore } from '@renderer/stores/bots'
 import { guardNavigation } from '@renderer/stores/unsaved-guard'
-import { closeBotManage, openBot } from '@renderer/stores/view'
+import { openBot } from '@renderer/stores/view'
 
 /** 从侧边栏为指定 Bot 创建新对话并直接切入该对话。 */
 export function startNewBotChat(botId: string): void {
   guardNavigation(['settings', 'main'], () => {
-    closeBotManage()
     closeBotMemoryDoc()
     setBotRecord(botId, false)
     openBot(botId)
@@ -21,7 +20,14 @@ export function startNewBotChat(botId: string): void {
 
 /** 侧边栏 Bot 行的菜单项标识。 */
 export type BotMenuItem =
-  'newChat' | 'edit' | 'toggleChats' | 'showInFileManager' | 'export' | 'togglePause' | 'delete'
+  | 'newChat'
+  | 'edit'
+  | 'group'
+  | 'toggleChats'
+  | 'showInFileManager'
+  | 'export'
+  | 'togglePause'
+  | 'delete'
 
 /** 决定侧边栏 Bot 菜单展示哪些分组与禁用状态的上下文。 */
 export interface BotMenuContext {
@@ -34,12 +40,12 @@ export interface BotMenuContext {
 }
 
 /**
- * A Bot row's menu in groups: start and edit, its files, then pause and delete. Expand
+ * A Bot row's menu in groups: start, edit and file, its files, then pause and delete. Expand
  * conversations shows only with several chats, Show workspace only where it can be revealed.
  */
 export function botMenuGroups(ctx: BotMenuContext): BotMenuItem[][] {
   return [
-    ['newChat', 'edit', ...(ctx.hasMultipleChats ? (['toggleChats'] as const) : [])],
+    ['newChat', 'edit', 'group', ...(ctx.hasMultipleChats ? (['toggleChats'] as const) : [])],
     [...(ctx.revealable ? (['showInFileManager'] as const) : []), 'export'],
     ['togglePause', 'delete'],
   ]
@@ -55,6 +61,7 @@ export function isBotMenuItemDisabled(
 ): boolean {
   switch (item) {
     case 'newChat':
+    case 'group':
     case 'showInFileManager':
     case 'export':
     case 'togglePause':

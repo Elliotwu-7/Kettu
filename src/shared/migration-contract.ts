@@ -198,6 +198,8 @@ export interface SkippedItem {
 export interface MigrationWarning {
   source: MigrationSourceId
   code: string
+  /** What the message is about; without one, the message says it itself. */
+  label?: string
   message: string
   path?: string
 }
@@ -264,9 +266,13 @@ export interface MigrationInspectOfflineParams {
 }
 
 export interface MigrationPreviewSummary {
+  /** Projects in the plan, each counted once however often the plan names it. */
   projectsTotal: number
   projectsNew: number
+  /** Those of the total Kettu already has. */
   projectsAlreadyAdded: number
+  /** Further entries for a project already counted; missing from a host older than this count. */
+  projectsRepeated?: number
   projectNames: string[]
   externalWorktreesCount: number
   sessionsTotal: number
@@ -335,7 +341,12 @@ export interface MigrationApplyParams {
 
 export interface MigrationApplyResult {
   projectsAdded: number
+  /** Projects Kettu already had. */
   projectsSkipped: number
+  /** Entries for a project the plan had already named; an older host counts them as skipped. */
+  projectsRepeated?: number
+  /** Projects that could not be added; missing from a host older than this count. */
+  projectsFailed?: number
   sessionsImported: number
   sessionsNativeImported: number
   sessionsReplicaImported: number
@@ -346,6 +357,7 @@ export interface MigrationApplyResult {
   botRoutinesCreatedPaused: number
   repoInitScriptsSaved: number
   skippedItems: SkippedItem[]
+  /** Everything that was not imported and why, what `errors` names included. */
   warnings: MigrationWarning[]
   cacheCleared: boolean
   errors: string[]
@@ -930,11 +942,13 @@ export function validateMigrationPlanV1(raw: unknown): PlanValidationResult {
     if (!code || !message) {
       return { ok: false, error: `warnings[${i}] is missing code or message` }
     }
+    const warnLabel = readNonEmptyString(entry.label, 512)
     const warnPath =
       entry.path === undefined ? undefined : (readString(entry.path, 4096) ?? undefined)
     warnings.push({
       source: entry.source,
       code,
+      ...(warnLabel ? { label: warnLabel } : {}),
       message,
       ...(warnPath !== undefined ? { path: warnPath } : {}),
     })

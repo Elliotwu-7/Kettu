@@ -22,13 +22,17 @@ import {
   LICENSE_ID,
   LISTING_CATEGORIES_MAX,
   LISTING_ID,
+  LISTING_NOTES_CHARS,
   LISTING_SCREENSHOTS,
   LOCALE_CODE,
   MARKET_ICON_LIMITS,
   MARKET_ICON_TYPES,
   MARKET_PREVIEW_LIMITS,
   MARKET_THEME_PARTS,
+  PIN_PATH,
   VERSION,
+  type GithubAccess,
+  type GithubSource,
   type ListingChange,
   type ListingTextWrite,
   type ListingVisibility,
@@ -44,7 +48,9 @@ import {
   type MarketMine,
   type MarketProblem,
   type MarketPublisher,
+  type MarketRecalls,
   type MarketRuntimeTier,
+  type MarketSharedListing,
   type MarketStandingRecord,
   type MarketThemePart,
   type MarketThemeSummary,
@@ -57,12 +63,22 @@ import {
   type PublishManifest,
   type PublishResult,
   type PublishableKind,
+  type SourceDraft,
   type VersionCheck,
   type VersionFile,
   type VersionFinding,
   type VersionHoldReason,
   type VersionStatus,
 } from '@shared/market-publish'
+import { marketplaceAddress, marketplaceShareUrl } from '@shared/marketplace-links'
+import { reportEntriesOf, type PluginReportEntry } from '@shared/plugin-activity'
+import {
+  FINGERPRINT,
+  isPluginReportCategory,
+  repositoryAddress,
+  type PluginReportBody,
+  type PluginReportCategory,
+} from '@shared/plugin-recalls'
 import {
   isThemeBackgroundToken,
   parseColor,
@@ -73,9 +89,12 @@ import {
 } from '@shared/themes'
 import { languageTag } from '@shared/listing-locale'
 import { locale, t } from './i18n'
+import { parseListedNative } from './market-native'
 import { readBody } from './read-body'
 
 const TIMEOUT_MS = 120_000
+/** The programs a plugin's new version names are read and checked before the answer comes. */
+const PUBLISH_TIMEOUT_MS = 20 * 60_000
 const ICON_TIMEOUT_MS = 20_000
 const API = '/api/v1/marketplace'
 const SHA256 = /^[0-9a-f]{64}$/
@@ -371,9 +390,17 @@ function parseMineListingText(fields: Record<string, unknown>): Partial<MineList
           ...(typeof source.repository === 'string' ? { repository: source.repository } : {}),
           ...(typeof source.folder === 'string' ? { folder: source.folder } : {}),
           ...(source.private === true ? { private: true as const } : {}),
+          ...(source.follow === 'release' || source.follow === 'branch'
+            ? { follow: source.follow }
+            : {}),
+          ...(source.authorization === 'revoked' ? { authorization: 'revoked' as const } : {}),
         }
       : null
   }
+  if (Array.isArray(fields.pins)) {
+    out.pins = fields.pins.filter((pin): pin is string => typeof pin === 'string')
+  }
+  if (Array.isArray(fields.drafts)) out.drafts = parseDrafts(fields.drafts)
   if (Array.isArray(fields.screenshots)) {
     out.screenshots = fields.screenshots
       .map(parseIcon)
@@ -381,6 +408,50 @@ function parseMineListingText(fields: Record<string, unknown>): Partial<MineList
       .slice(0, LISTING_SCREENSHOTS.max)
   }
   return out
+}
+
+const COMMIT = /^[0-9a-f]{40}$/
+const DRAFT_ID = /^[A-Za-z0-9_-]{1,64}$/
+const MAX_DRAFTS = 50
+
+function parseDrafts(value: unknown): SourceDraft[] {
+  if (!Array.isArray(value)) throw unexpected('listing')
+  return value.slice(0, MAX_DRAFTS).flatMap((item: unknown) => {
+    const fields = record(item)
+    const id = text(fields?.id)
+    if (!fields || id === null || !DRAFT_ID.test(id)) return []
+    const commit = text(fields.commit)
+    const tag = nonEmpty(fields.tag, 200)
+    const notes = nonEmpty(fields.notes, 100_000)
+    return [
+      {
+        id,
+        reason: fields.reason === 'release' ? ('release' as const) : ('request' as const),
+        ...(tag !== null ? { tag } : {}),
+        ...(commit !== null && COMMIT.test(commit) ? { commit } : {}),
+        ...(notes !== null ? { notes: notes.slice(0, LISTING_NOTES_CHARS) } : {}),
+        createdAt: text(fields.createdAt) ?? '',
+      },
+    ]
+  })
+}
+
+const GITHUB_REPOSITORY = /^[\w.-]{1,100}\/[\w.-]{1,100}$/
+
+function parseVersionSource(value: unknown): Pick<MineVersion, 'source'> {
+  const fields = record(value)
+  const commit = text(fields?.commit)
+  if (!fields || commit === null || !COMMIT.test(commit)) return {}
+  const repository = text(fields.repository)
+  const tag = text(fields.tag)
+  return {
+    source: {
+      ...(repository !== null && GITHUB_REPOSITORY.test(repository) ? { repository } : {}),
+      folder: (text(fields.folder) ?? '').slice(0, 300),
+      ...(tag !== null && tag !== '' ? { tag: tag.slice(0, 200) } : {}),
+      commit,
+    },
+  }
 }
 
 function parseVersion(value: unknown): MineVersion {
@@ -405,6 +476,7 @@ function parseVersion(value: unknown): MineVersion {
     ...(status === 'held' ? parseHoldReason(fields.holdReason) : {}),
     ...parseFindings(fields.findings),
     ...(status === 'refused' ? parseRefusal(fields.refusal) : {}),
+    ...parseVersionSource(fields.source),
     publishedAt,
   }
 }
@@ -435,6 +507,7 @@ export function parseMineListing(value: unknown): MineListing {
       : null,
     createdAt: text(fields.createdAt) ?? '',
     updatedAt: text(fields.updatedAt) ?? '',
+    shareUrl: marketplaceShareUrl(fields.shareUrl),
   }
 }
 
@@ -760,10 +833,34 @@ function parseListing(value: unknown): MarketListing {
     ...(base.kind === 'theme' ? parseThemeSummary(fields.theme) : {}),
     ...(base.kind === 'avatar-pack' ? parseAvatarPackSummary(fields.avatarPack) : {}),
     ...parseAdds(fields.adds),
+    ...(base.kind === 'agent-plugin' ? parseListedNative(fields.native) : {}),
     ...parseServer(fields.server),
     installs: isCount(fields.installs) ? fields.installs : 0,
     updatedAt: text(fields.updatedAt) ?? '',
     mine: fields.mine === true,
+    shareUrl: marketplaceShareUrl(fields.shareUrl),
+  }
+}
+
+/** What a shared address names, as the service answers anyone who asks; gone when it reads as none. */
+function parseShared(value: unknown): MarketSharedListing {
+  const fields = record(value)
+  const id = text(fields?.id)
+  const kind = text(fields?.kind)
+  const name = text(fields?.name)
+  const handle = text(fields?.handle)
+  const version = text(fields?.version)
+  if (!fields || id === null || !LISTING_ID.test(id) || kind === null) return { state: 'gone' }
+  if (kindOf(kind) !== null) return { state: 'found', id }
+  if (name === null || handle === null || !HANDLE.test(handle)) return { state: 'gone' }
+  return {
+    state: 'newer',
+    name: name.slice(0, MAX_MESSAGE),
+    handle,
+    official: fields.official === true,
+    description: (text(fields.description) ?? '').slice(0, MAX_MESSAGE),
+    version: version !== null && VERSION.test(version) ? version : '',
+    shareUrl: marketplaceShareUrl(fields.shareUrl),
   }
 }
 
@@ -872,6 +969,26 @@ function failureText(
       return t('market.failure.scriptNotAllowed')
     case 'kind_closed':
       return t('market.failure.kindClosed')
+    case 'github_unavailable':
+      return t('market.failure.githubUnavailable')
+    case 'github_app_not_installed':
+      return t('market.failure.githubApp')
+    case 'github_not_linked':
+      return t('market.failure.githubNotLinked')
+    case 'github_permission':
+      return t('market.failure.githubPermission')
+    case 'github_revoked':
+      return t('market.failure.githubRevoked')
+    case 'github_ref':
+      return t('market.failure.githubRef')
+    case 'source_taken':
+      return t('market.failure.sourceTaken')
+    case 'source_changed':
+      return t('market.failure.sourceChanged')
+    case 'slug_taken':
+      return t('market.failure.slugTaken')
+    case 'already_yours':
+      return t('market.failure.alreadyYours')
     default:
       return null
   }
@@ -898,6 +1015,32 @@ function failureOf(status: number, body: Fields | null, sent: Sent = {}): Market
     ...(problems ? { problems } : {}),
     ...(bytes !== undefined ? { bytes } : {}),
     ...(limit !== undefined ? { limit } : {}),
+    ...parseGithubFailure(body),
+  }
+}
+
+/** Where the App is installed: GitHub's own pages alone, since the interface opens it. */
+const INSTALL_URL = /^https:\/\/github\.com\/apps\/[A-Za-z0-9-]+\/installations\/[\w/?=&-]{1,200}$/
+
+/** What a refused publish from GitHub says of the way on. */
+function parseGithubFailure(body: Fields | null): Partial<MarketFailure> {
+  const installUrl = text(body?.installUrl)
+  const role = text(body?.role)
+  const own = text(body?.listing)
+  const other = record(body?.claim)
+  const [listing, handle, slug] = [text(other?.listing), text(other?.handle), text(other?.slug)]
+  return {
+    ...(installUrl !== null && INSTALL_URL.test(installUrl) ? { installUrl } : {}),
+    ...(role !== null && /^[a-z]{1,20}$/.test(role) ? { role } : {}),
+    ...(own !== null && LISTING_ID.test(own) ? { listing: own } : {}),
+    ...(listing !== null &&
+    LISTING_ID.test(listing) &&
+    handle !== null &&
+    HANDLE.test(handle) &&
+    slug !== null &&
+    HANDLE.test(slug)
+      ? { claim: { listing, handle, slug } }
+      : {}),
   }
 }
 
@@ -920,6 +1063,22 @@ function version(value: string): string {
     throw new MarketApiError({ code: 'invalid', status: null, message: 'Not a version.' })
   }
   return value
+}
+
+function draft(id: string): string {
+  if (!DRAFT_ID.test(id)) {
+    throw new MarketApiError({ code: 'invalid', status: null, message: 'Not a draft id.' })
+  }
+  return id
+}
+
+/** The listing a publish answers, and the version it holds for review when it does. */
+function publishedOf(status: number, body: Fields | null): PublishResult {
+  const listing = parseMineListing(body?.listing)
+  if (status !== 202) return listing
+  const held = text(body?.held)
+  if (held === null || !VERSION.test(held)) throw unexpected('listing')
+  return { ...listing, held, ...parseHoldReason(body?.holdReason) }
 }
 
 export interface MarketApiDeps {
@@ -970,12 +1129,78 @@ export class MarketApi {
         body: bodyBytes,
       },
       { version: manifest.version },
+      PUBLISH_TIMEOUT_MS,
     )
-    const listing = parseMineListing(body?.listing)
-    if (status !== 202) return listing
-    const held = text(body?.held)
-    if (held === null || !VERSION.test(held)) throw unexpected('listing')
-    return { ...listing, held, ...parseHoldReason(body?.holdReason) }
+    return publishedOf(status, body)
+  }
+
+  /** The same, of a repository folder the service reads by itself at the commit `source` names. */
+  async publishGithub(manifest: PublishManifest, source: GithubSource): Promise<PublishResult> {
+    const { status, body } = await this.answer(
+      '/versions/github',
+      { method: 'POST', json: { manifest, source } },
+      { version: manifest.version },
+      PUBLISH_TIMEOUT_MS,
+    )
+    return publishedOf(status, body)
+  }
+
+  /**
+   * Whether the account may publish `repository`. The service has no call that only says so, so
+   * this sends a version with no number, which it refuses after every check of the repository.
+   */
+  async githubAccess(repository: string): Promise<GithubAccess> {
+    try {
+      const source: GithubSource = { repository, ref: 'HEAD' }
+      await this.answer('/versions/github', { method: 'POST', json: { manifest: {}, source } })
+    } catch (error) {
+      if (!(error instanceof MarketApiError) || error instanceof MarketUnauthorized) throw error
+      const { code, status, installUrl } = error.failure
+      if (status === 503 || status === 404) return { state: 'unsupported' }
+      if (code === 'check_failed') return { state: 'ok' }
+      if (code === 'github_app_not_installed') {
+        return { state: 'install', ...(installUrl ? { installUrl } : {}) }
+      }
+      if (code === 'github_not_linked') return { state: 'connect' }
+      if (code === 'github_permission') return { state: 'only-you' }
+    }
+    return { state: 'unknown' }
+  }
+
+  /** Takes over a listing of a repository the account manages, with its versions and installs. */
+  async claim(id: string): Promise<MineListing> {
+    const body = await this.json(`/listings/${listing(id)}/claim`, { method: 'POST' })
+    return parseMineListing(body?.listing)
+  }
+
+  /** Makes a draft of the branch a listing follows as it is now; answers every one waiting. */
+  async createDraft(id: string): Promise<SourceDraft[]> {
+    const body = await this.json(`/listings/${listing(id)}/drafts`, { method: 'POST' })
+    return parseDrafts(body?.drafts)
+  }
+
+  async publishDraft(id: string, of: string, manifest: PublishManifest): Promise<PublishResult> {
+    const { status, body } = await this.answer(
+      `/listings/${listing(id)}/drafts/${draft(of)}/publish`,
+      { method: 'POST', json: { manifest } },
+      { version: manifest.version },
+      PUBLISH_TIMEOUT_MS,
+    )
+    return publishedOf(status, body)
+  }
+
+  async dismissDraft(id: string, of: string): Promise<SourceDraft[]> {
+    const path = `/listings/${listing(id)}/drafts/${draft(of)}`
+    return parseDrafts((await this.json(path, { method: 'DELETE' }))?.drafts)
+  }
+
+  /** Has a field its publisher changed follow the repository again, from its current version on. */
+  async unpin(id: string, path: string): Promise<MineListing> {
+    if (!PIN_PATH.test(path)) {
+      throw new MarketApiError({ code: 'invalid', status: null, message: 'Not a field.' })
+    }
+    const at = `/listings/${listing(id)}/pins/${encodeURIComponent(path)}`
+    return parseMineListing((await this.json(at, { method: 'DELETE' }))?.listing)
   }
 
   async update(id: string, change: ListingChange): Promise<MineListing> {
@@ -1181,8 +1406,75 @@ export class MarketApi {
     })
   }
 
-  async report(id: string, message: string): Promise<void> {
-    await this.json(`/listings/${listing(id)}/reports`, { method: 'POST', json: { message } })
+  /** A service older than the reasons and the activity reads only the message. */
+  async report(
+    id: string,
+    report: { message: string; category?: PluginReportCategory; activity?: PluginReportEntry[] },
+  ): Promise<void> {
+    await this.json(`/listings/${listing(id)}/reports`, { method: 'POST', json: report })
+  }
+
+  /** A report of a plugin that no listing names. */
+  async reportPlugin(report: PluginReportBody): Promise<void> {
+    try {
+      await this.json('/plugin-reports', { method: 'POST', json: report })
+    } catch (error) {
+      const status = error instanceof MarketApiError ? error.failure.status : null
+      if (status !== 404 && status !== 405) throw error
+      throw new MarketApiError({
+        code: 'not_found',
+        status,
+        message: t('market.failure.noPluginReports'),
+      })
+    }
+  }
+
+  /** The recalls of malicious plugins, unless they are still the ones `etag` names. */
+  /**
+   * The listing a shared address names. A service without shared addresses refuses the path one way
+   * or another, which reads as nothing being there; only being busy or down is a failure.
+   */
+  async shared(address: string): Promise<MarketSharedListing> {
+    const valid = marketplaceAddress(address)
+    if (valid === null) return { state: 'gone' }
+    const response = await this.send(`/share/${valid}`, {
+      method: 'GET',
+      credentials: 'omit',
+      headers: { accept: 'application/json' },
+    })
+    if (response.status === 410) return { state: 'taken-down' }
+    if (response.status === 429 || response.status >= 500) return this.refused(response)
+    if (!response.ok) return { state: 'gone' }
+    const body: unknown = await response.json().catch(() => null)
+    return parseShared(record(body)?.listing)
+  }
+
+  async recalls(etag: string | null): Promise<MarketRecalls> {
+    const response = await this.send(
+      '/plugin-recalls',
+      {
+        method: 'GET',
+        credentials: 'omit',
+        headers: { accept: 'application/json', ...(etag ? { 'if-none-match': etag } : {}) },
+      },
+      RECALLS_TIMEOUT_MS,
+    )
+    if (response.status === 304) return { changed: false }
+    if (!response.ok) await this.refused(response)
+    const bytes = await readBody(response, RECALLS_MAX_BYTES)
+    if (bytes === null) {
+      throw new MarketApiError({
+        code: 'too_large',
+        status: null,
+        message: 'The list of recalls is too large.',
+      })
+    }
+    try {
+      const list: unknown = JSON.parse(new TextDecoder().decode(bytes))
+      return { changed: true, list, etag: response.headers.get('etag')?.slice(0, 256) ?? null }
+    } catch {
+      throw unexpected('request')
+    }
   }
 
   private async send(path: string, init: RequestInit, timeout = TIMEOUT_MS): Promise<Response> {
@@ -1236,17 +1528,15 @@ export class MarketApi {
     path: string,
     { json, ...init }: RequestInit & { json?: unknown },
     sent: Sent = {},
+    timeout = TIMEOUT_MS,
   ): Promise<{ status: number; body: Fields | null }> {
     const headers: Record<string, string> = {
       ...Object.fromEntries(new Headers(init.headers)),
       accept: 'application/json',
     }
     if (json !== undefined) headers['content-type'] = 'application/json'
-    const response = await this.send(path, {
-      ...init,
-      headers,
-      ...(json !== undefined ? { body: JSON.stringify(json) } : {}),
-    })
+    const content = json !== undefined ? { body: JSON.stringify(json) } : {}
+    const response = await this.send(path, { ...init, headers, ...content }, timeout)
     if (!response.ok) return this.refused(response, sent)
     const raw = await response.text().catch(() => '')
     if (!raw) return { status: response.status, body: null }
@@ -1276,6 +1566,9 @@ export interface MarketCallsDeps {
   allowAnonymous?: () => boolean
 }
 
+const RECALLS_TIMEOUT_MS = 15_000
+const RECALLS_MAX_BYTES = 8 * 1024 * 1024
+
 const PUBLIC_MARKET_CALLS = new Set<MarketCall['kind']>([
   'directory',
   'listing',
@@ -1289,6 +1582,42 @@ const SORTS: readonly MarketDirectorySort[] = ['popular', 'recent', 'official']
 
 const isText = (value: unknown, max: number): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= max
+
+/** A repository or a release of one, always at a full commit, so what was checked is published. */
+function isGithubSource(value: unknown): boolean {
+  const source = record(value)
+  const optional = (item: unknown, max: number) => item === undefined || isText(item, max)
+  return (
+    source !== null &&
+    isText(source.repository, 512) &&
+    /^(?:https:\/\/github\.com\/)?[\w.-]{1,100}\/[\w.-]{1,100}(?:\/releases\/tag\/\S+)?$/.test(
+      source.repository,
+    ) &&
+    typeof source.ref === 'string' &&
+    COMMIT.test(source.ref) &&
+    optional(source.folder, 512) &&
+    optional(source.branch, 255) &&
+    (source.follow === undefined || source.follow === 'release' || source.follow === 'branch')
+  )
+}
+
+function isPluginReport(value: unknown): boolean {
+  const report = record(value)
+  return (
+    report !== null &&
+    (report.source === 'github' || report.source === 'local') &&
+    (report.repository === undefined ||
+      (typeof report.repository === 'string' &&
+        repositoryAddress(report.repository) === report.repository)) &&
+    typeof report.fingerprint === 'string' &&
+    FINGERPRINT.test(report.fingerprint) &&
+    isText(report.name, 200) &&
+    (report.version === null || isText(report.version, 200)) &&
+    isPluginReportCategory(report.category) &&
+    isText(report.reason, 4000) &&
+    (report.activity === undefined || reportEntriesOf(report.activity) !== null)
+  )
+}
 
 /**
  * A call as the agent host sent it, with each argument of the type its kind takes; null for any
@@ -1313,6 +1642,21 @@ export function marketCallOf(value: unknown): MarketCall | null {
         )
         ? (call as MarketCall)
         : null
+    case 'publish-github':
+      return record(call.manifest) && isGithubSource(call.source) ? (call as MarketCall) : null
+    case 'github-access':
+      return typeof call.repository === 'string' && GITHUB_REPOSITORY.test(call.repository)
+        ? (call as MarketCall)
+        : null
+    case 'claim':
+    case 'create-draft':
+      return id() ? (call as MarketCall) : null
+    case 'publish-draft':
+      return id() && isText(call.draft, 64) && record(call.manifest) ? (call as MarketCall) : null
+    case 'dismiss-draft':
+      return id() && isText(call.draft, 64) ? (call as MarketCall) : null
+    case 'unpin':
+      return id() && isText(call.path, 64) ? (call as MarketCall) : null
     case 'update':
       return id() && record(call.change) ? (call as MarketCall) : null
     case 'text':
@@ -1330,6 +1674,8 @@ export function marketCallOf(value: unknown): MarketCall | null {
     case 'delete':
     case 'listing':
       return id() ? (call as MarketCall) : null
+    case 'shared':
+      return marketplaceAddress(call.address) !== null ? (call as MarketCall) : null
     case 'featured':
       return call as MarketCall
     case 'standings':
@@ -1365,7 +1711,16 @@ export function marketCallOf(value: unknown): MarketCall | null {
         ? (call as MarketCall)
         : null
     case 'report':
-      return id() && isText(call.message, 4000) ? (call as MarketCall) : null
+      return id() &&
+        isText(call.message, 4000) &&
+        (call.category === undefined || isPluginReportCategory(call.category)) &&
+        (call.activity === undefined || reportEntriesOf(call.activity) !== null)
+        ? (call as MarketCall)
+        : null
+    case 'plugin-report':
+      return isPluginReport(call.report) ? (call as MarketCall) : null
+    case 'recalls':
+      return call.etag === null || isText(call.etag, 256) ? (call as MarketCall) : null
     default:
       return null
   }
@@ -1384,6 +1739,8 @@ export async function runMarketCall(
   call: MarketCall,
   deps: MarketCallsDeps,
 ): Promise<MarketCallAnswer> {
+  if (call.kind === 'recalls') return readPublic((api) => api.recalls(call.etag), deps)
+  if (call.kind === 'shared') return readPublic((api) => api.shared(call.address), deps)
   try {
     const result = await deps.withToken((token) =>
       perform(new MarketApi({ base: deps.base, token, fetch: deps.fetch }), call),
@@ -1432,6 +1789,21 @@ export async function runMarketCall(
   }
 }
 
+/** What is the same for everyone is asked for without the account, always. */
+async function readPublic(
+  read: (api: MarketApi) => Promise<unknown>,
+  deps: MarketCallsDeps,
+): Promise<MarketCallAnswer> {
+  try {
+    if (!(deps.allowAnonymous?.() ?? true)) throw new Error('The Marketplace catalog is off')
+    const fetch = deps.anonymousFetch ?? deps.fetch
+    return { result: await read(new MarketApi({ base: deps.base, token: null, fetch })) }
+  } catch (error) {
+    if (error instanceof MarketApiError) return { error: error.failure }
+    return { error: { code: 'failed', status: null, message: (error as Error).message } }
+  }
+}
+
 async function perform(api: MarketApi, call: MarketCall): Promise<unknown> {
   switch (call.kind) {
     case 'publisher':
@@ -1445,6 +1817,20 @@ async function perform(api: MarketApi, call: MarketCall): Promise<unknown> {
         call.manifest,
         call.files.map((file) => ({ path: file.path, bytes: bytesOf(file.data) })),
       )
+    case 'publish-github':
+      return api.publishGithub(call.manifest, call.source)
+    case 'github-access':
+      return api.githubAccess(call.repository)
+    case 'claim':
+      return api.claim(call.id)
+    case 'create-draft':
+      return api.createDraft(call.id)
+    case 'publish-draft':
+      return api.publishDraft(call.id, call.draft, call.manifest)
+    case 'dismiss-draft':
+      return api.dismissDraft(call.id, call.draft)
+    case 'unpin':
+      return api.unpin(call.id, call.path)
     case 'update':
       return api.update(call.id, call.change)
     case 'text':
@@ -1494,7 +1880,14 @@ async function perform(api: MarketApi, call: MarketCall): Promise<unknown> {
       await api.countInstall(call.id, call.version, call.reason)
       return null
     case 'report':
-      await api.report(call.id, call.message)
+      await api.report(call.id, {
+        message: call.message,
+        ...(call.category ? { category: call.category } : {}),
+        ...(call.activity ? { activity: call.activity } : {}),
+      })
+      return null
+    case 'plugin-report':
+      await api.reportPlugin(call.report)
       return null
     default:
       throw new MarketApiError({ code: 'invalid', status: null, message: 'Unknown call.' })

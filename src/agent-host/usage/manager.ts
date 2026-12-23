@@ -12,6 +12,7 @@ import {
 } from '@shared/thread'
 import {
   partsTotal,
+  projectPlugin,
   type ClockRequest,
   type ScanProgress,
   type UsageLogStatus,
@@ -29,7 +30,14 @@ import {
   type AntigravitySessionUsageTarget,
   type AntigravitySubagentUsageTarget,
 } from './antigravity-subagents'
-import type { DbSummaryFilter, SourceMap, SourceStats, UsageDbStatus } from './db'
+import type {
+  BucketPage,
+  BucketQuery,
+  DbSummaryFilter,
+  SourceMap,
+  SourceStats,
+  UsageDbStatus,
+} from './db'
 import { deduplicateReaderLocations, type RealpathFn } from './locations'
 import { PRICES, type LogReader, type UsageRow } from './model'
 import type { ScanResult } from './protocol'
@@ -83,6 +91,8 @@ export interface UsageManagerDeps {
   isScratch(path: string): boolean
   /** The project a session's worktree belongs to, so its usage counts there; null for others. */
   worktreeProject?(path: string): string | null
+  /** A plugin's name, for what it asked models; one that was removed has a name too. */
+  pluginName?(pluginId: string): string
   log: LogFn
   changed(): void
   status(status: UsageStatus): void
@@ -133,6 +143,8 @@ export class UsageManager {
   /** The one scan that waits to start, which later asks join; null `agents` stands for all. */
   private waitingScan: { agents: Set<AgentId> | null } | null = null
   private stopped = false
+  /** The database is closing: what an agent still reports while the host quits is not recorded. */
+  private closed = false
   /** The environments the locations are shown with, by agent; the readers see the same ones. */
   private envs: Partial<Record<AgentId, Record<string, string | undefined>>> = {}
   /** Deduplicated instances mapped to the earlier instance of the same harness that scans their folder. */
@@ -241,6 +253,7 @@ export class UsageManager {
   /** Stops the timers and any scan, and closes the database. */
   async close(): Promise<void> {
     this.stop()
+    this.closed = true
     await this.deps.store?.close()
   }
 
@@ -355,6 +368,14 @@ export class UsageManager {
       )
   }
 
+  /** The agents that read the same log format as these, whose files may change owner with them. */
+  private peersOf(agentIds: Iterable<AgentId>): AgentId[] {
+    const peers = new Set([...agentIds].map((id) => LOG_FORMAT_PEERS[harnessOf(id)]))
+    return this.activeReaders
+      .map((reader) => reader.agentId)
+      .filter((id) => peers.has(harnessOf(id)))
+  }
+
   private scheduleTurnSync(agentIds: readonly AgentId[]): void {
     if (!this.fromComputer || this.stopped || !this.deps.store) return
     let added = false
@@ -415,6 +436,7 @@ export class UsageManager {
     if (!disabledChanged && !customChanged) return
 
     const toScan = new Set<AgentId>()
+    const moved: AgentId[] = []
     const reenabled: AgentId[] = []
     for (const reader of this.activeReaders) {
       const id = reader.agentId
@@ -423,6 +445,7 @@ export class UsageManager {
       const pathsChanged =
         JSON.stringify(prevCustom[id] ?? []) !== JSON.stringify(nextCustom[id] ?? [])
       if (!isDisabled && (wasDisabled || pathsChanged)) toScan.add(id)
+      if (pathsChanged) moved.push(id)
       if (!isDisabled && wasDisabled) reenabled.push(id)
     }
 
@@ -441,6 +464,7 @@ export class UsageManager {
     for (const id of [...diff.changedLocations, ...diff.unshared]) {
       if (!nextDisabled.has(id)) toScan.add(id)
     }
+    for (const id of this.peersOf([...moved, ...diff.changedLocations])) toScan.add(id)
     this.publish()
     this.deps.changed()
     const scannable = [...toScan].filter(
@@ -452,7 +476,7 @@ export class UsageManager {
 
   /** Adds Kettu's rows for a turn; a failure is logged and the turn goes on. */
   record(rows: UsageRow[]): void {
-    if (rows.length === 0 || !this.deps.store) return
+    if (rows.length === 0 || !this.deps.store || this.closed) return
     this.deps.store
       .write(rows)
       .catch((error: unknown) =>
@@ -591,7 +615,8 @@ export class UsageManager {
       this.deps.changed()
     }
     const toScan = new Set<AgentId>()
-    for (const id of [...added, ...refreshAgentIds, ...diff.changedLocations, ...diff.unshared]) {
+    const changed = [...added, ...refreshAgentIds, ...diff.changedLocations, ...diff.unshared]
+    for (const id of [...changed, ...this.peersOf([...changed, ...removed])]) {
       if (this.readerById.has(id) && !this.sharedWith.has(id) && !this.disabledLogAgents.has(id)) {
         toScan.add(id)
       }
@@ -609,7 +634,8 @@ export class UsageManager {
     this.publish()
     if (diff.sharedChanged) this.deps.changed()
     const scannable = new Set<AgentId>()
-    for (const id of [...targets, ...diff.changedLocations, ...diff.unshared]) {
+    const peers = this.peersOf(diff.changedLocations)
+    for (const id of [...targets, ...diff.changedLocations, ...diff.unshared, ...peers]) {
       if (this.readerById.has(id) && !this.sharedWith.has(id) && !this.disabledLogAgents.has(id)) {
         scannable.add(id)
       }
@@ -672,6 +698,7 @@ export class UsageManager {
           const peers = this.peerPathsFor(id)
           if (peers.length > 0) peerPaths[id] = peers
         }
+        const sharesFormat = scanned.some((id) => LOG_FORMAT_PEERS[harnessOf(id)])
         const ignoreCursors = scanned.filter((id) => this.pendingFullScan.has(id))
         const scanDedupeGen = this.dedupeGen
         const outcome = await store.scan({
@@ -680,6 +707,9 @@ export class UsageManager {
           extraPaths,
           ...(Object.keys(excludePaths).length > 0 ? { excludePaths } : {}),
           ...(Object.keys(peerPaths).length > 0 ? { peerPaths } : {}),
+          ...(sharesFormat
+            ? { peerFolders: { pi: this.peerPathsFor('omp'), omp: this.peerPathsFor('pi') } }
+            : {}),
           ...(ignoreCursors.length > 0 ? { ignoreCursors } : {}),
           home: this.deps.home,
           platform: this.deps.platform,
@@ -972,13 +1002,40 @@ export class UsageManager {
     }
     const summary = await store.summary(dayStarts, from, to, sources, clock, dbFilter)
     const projects = mergeProjects(
-      summary.projects.map((p) => ({
-        ...p,
-        project: (p.project !== null && this.deps.worktreeProject?.(p.project)) || p.project,
-        scratch: p.project !== null && this.deps.isScratch(p.project),
-      })),
+      summary.projects.map((p) => {
+        const plugin = projectPlugin(p.project)
+        if (plugin !== null) {
+          return { ...p, scratch: false, plugin: this.deps.pluginName?.(plugin) ?? plugin }
+        }
+        return {
+          ...p,
+          project: (p.project !== null && this.deps.worktreeProject?.(p.project)) || p.project,
+          scratch: p.project !== null && this.deps.isScratch(p.project),
+        }
+      }),
     )
     return { ...summary, projects, sources, first, agents }
+  }
+
+  /**
+   * The folders use is stored under, each with the project it counts for: null for a folder of a
+   * session without one, and the project itself for a session's worktree.
+   */
+  async storedFolders(): Promise<{ folder: string; project: string | null }[]> {
+    const { store } = this.deps
+    if (!store || this.unavailable) return []
+    return (await store.projects()).map((folder) => ({ folder, project: this.projectOf(folder) }))
+  }
+
+  projectOf(folder: string): string | null {
+    if (folder === '' || projectPlugin(folder) !== null || this.deps.isScratch(folder)) return null
+    return this.deps.worktreeProject?.(folder) || folder
+  }
+
+  /** The stored quarter hours of a range, both sources of an agent as they are. */
+  async buckets(query: BucketQuery): Promise<BucketPage> {
+    const { store } = this.deps
+    return !store || this.unavailable ? { rows: [], next: null } : store.buckets(query)
   }
 
   private agentsWithUsage(): AgentId[] {

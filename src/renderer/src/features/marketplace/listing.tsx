@@ -20,6 +20,7 @@ import { formatCatalogPublisher } from '@shared/marketplace-discover'
 import { cleanItemCopy } from '@shared/marketplace-item'
 import { specInputs, specRuns, type MarketServer, type McpSpec } from '@shared/marketplace'
 import { thingKey } from '@shared/marketplace-computers'
+import { authorLinks } from '@shared/listing-links'
 import { guessLanguage } from '@shared/listing-locale'
 import { backTo } from '@renderer/app/history'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
@@ -54,7 +55,7 @@ import {
   SingleColumnMoreSection,
   TryAskingSection,
 } from './item-page-parts'
-import { listingFacts, repoLabel } from './item-page-facts'
+import { listingFacts } from './item-page-facts'
 import { ListingReadme, WhatHappensSection } from './item-page-sections'
 import { useMarketplaceScopeInfo, useMultiHostMcpStatus } from './multi-host'
 import { ComputerRail } from './computer-rail'
@@ -79,7 +80,14 @@ import { isPluginItem } from './plugin-model'
 import { PublishReviewPage } from './publish-review'
 import { PublishedListingPage } from './published-listing'
 import { PublisherPage } from './publisher-page'
-import { previewIdOf, publishIdOf, publishedIdOf, publisherHandleOf } from './published-keys'
+import {
+  previewIdOf,
+  publishIdOf,
+  publishedIdOf,
+  publisherHandleOf,
+  sharedAddressOf,
+} from './published-keys'
+import { SharedLinkPage } from './shared-link-page'
 import { SkillListing } from './skills'
 import { ThemeHome } from './theme-home'
 import { useListingWorkflow } from './workflow-actions'
@@ -134,6 +142,8 @@ export function ListingPage({
   const { t } = useTranslation('marketplace')
   const ref = parseItem(item)
   const back = () => leave(tab, subtab)
+  const shared = sharedAddressOf(item)
+  if (shared) return <SharedLinkPage address={shared} back={back} />
   const publishedId = publishedIdOf(item)
   if (publishedId) return <PublishedListingPage id={publishedId} back={back} />
   const publishId = publishIdOf(item)
@@ -232,10 +242,7 @@ function McpListing({ id, tab, back }: { id: string; tab: MarketplaceTab; back: 
     {
       version: listing.version,
       updated: Number.isNaN(updated) ? null : updated,
-      source: listing.repository
-        ? { label: repoLabel(listing.repository), href: listing.repository }
-        : null,
-      homepage: listing.website,
+      links: authorLinks({ homepage: listing.website, repository: listing.repository }),
       swap: {
         size: {
           label: t('itemPage.v5.facts.runsOn'),
@@ -286,6 +293,7 @@ function McpListing({ id, tab, back }: { id: string; tab: MarketplaceTab; back: 
   return (
     <ListingFrame back={back} label={backLabel} crumb={listing.title} rise>
       <ItemHero
+        kind="mcp"
         tile={<ItemTile subject={serverSubject(listing)} size="big" />}
         name={listing.title}
         publisher={publisherName}

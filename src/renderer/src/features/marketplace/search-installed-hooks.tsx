@@ -3,7 +3,7 @@
 import { useMemo, type ReactNode } from 'react'
 import { Alert02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { displayTitle } from '@shared/marketplace'
+import { skillTitle } from '@shared/marketplace'
 import { nativePluginLocaleText } from '@shared/native-plugins'
 import { pluginState } from '@shared/plugins'
 import { BUILTIN_THEME_ID } from '@shared/themes'
@@ -21,7 +21,7 @@ import { nativePluginItemKey, useNativePlugins } from './native-plugin-hooks'
 import { NativePluginIcon } from './native-plugin-icon'
 import { useInstalledPlugins, usePluginPublisher } from './plugin-hooks'
 import { openPluginPage } from './plugin-landing'
-import { pluginDescription, pluginTitle } from './plugin-model'
+import { missingWords, pluginDescription, pluginTitle, waitingSecrets } from './plugin-model'
 import { useInstalledThemesForHost } from './theme-hooks'
 import { kettuPluginSubject, serverSubject, skillSubject, workflowSubject } from './tile-art'
 import { ItemTile } from './tiles'
@@ -86,13 +86,15 @@ export function useInstalledSearchMatches(query: string): InstalledSearchMatches
       if (!matchesText([title, desc, plugin.contents.name, pluginPublisher(plugin)], q)) continue
       const state = pluginState(plugin)
       const warnText =
-        state === 'needsSetup'
-          ? t('redesign.installed.needsSetup')
-          : state === 'error'
-            ? t('redesign.installed.stopped')
-            : plugin.held
-              ? t('redesign.installed.updateNeedsReview')
-              : null
+        state === 'recalled'
+          ? t('recall.mark')
+          : state === 'needsSetup'
+            ? t('redesign.installed.needsSetup')
+            : state === 'error'
+              ? t('redesign.installed.stopped')
+              : plugin.held
+                ? t('redesign.installed.updateNeedsReview')
+                : null
       items.push({
         key: `plugin:${plugin.id}`,
         kind: 'plugins',
@@ -149,7 +151,8 @@ export function useInstalledSearchMatches(query: string): InstalledSearchMatches
         ) {
           continue
         }
-        const failed = native.runState.state === 'failed'
+        const recalled = native.recall?.stopped === true
+        const failed = recalled || native.runState.state === 'failed'
         items.push({
           key: `native:${native.id}`,
           kind: 'plugins',
@@ -160,7 +163,7 @@ export function useInstalledSearchMatches(query: string): InstalledSearchMatches
             <>
               <span className="mk4-r__warn">
                 <Icon icon={Alert02Icon} size={13} />
-                <span>{t('nativePlugins.state.failed')}</span>
+                <span>{t(recalled ? 'recall.mark' : 'nativePlugins.state.failed')}</span>
               </span>
               <span>· {t('kind.plugin')}</span>
             </>
@@ -200,15 +203,18 @@ export function useInstalledSearchMatches(query: string): InstalledSearchMatches
         (check?.state === 'needs-sign-in' ||
           (Boolean(oauthFlow(server.spec)) && Boolean(conn) && conn!.state !== 'connected'))
       const hasError = server.on && check?.state === 'error'
-      const warnText = hasError
-        ? t('redesign.installed.connError')
-        : needsSignIn
-          ? t(
-              conn?.state === 'needs-reconnect'
-                ? 'redesign.installed.signInExpired'
-                : 'redesign.installed.needsSignIn',
-            )
-          : null
+      const waiting = waitingSecrets(server, installedPlugins)
+      const warnText = waiting
+        ? t('redesign.installed.waitingFor', { what: missingWords(waiting.settings) })
+        : hasError
+          ? t('redesign.installed.connError')
+          : needsSignIn
+            ? t(
+                conn?.state === 'needs-reconnect'
+                  ? 'redesign.installed.signInExpired'
+                  : 'redesign.installed.needsSignIn',
+              )
+            : null
 
       const okDetails =
         toolCount > 0
@@ -245,7 +251,7 @@ export function useInstalledSearchMatches(query: string): InstalledSearchMatches
 
     // Installed skills
     for (const skill of keptSkills) {
-      const title = displayTitle(skill.name)
+      const title = skillTitle(skill)
       if (!matchesText([title, skill.name, skill.description, skill.origin], q)) continue
       items.push({
         key: `skill:${skill.id}`,

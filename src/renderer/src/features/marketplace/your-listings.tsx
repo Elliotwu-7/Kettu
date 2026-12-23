@@ -29,18 +29,20 @@ import {
   type PublishDraft,
   type PublishKind,
   type ReadyMarketPublished,
+  type SourceDraft,
 } from '@shared/market-publish'
-import { displayTitle } from '@shared/marketplace'
+import { skillTitle } from '@shared/marketplace'
 import { LEGACY_OFFICIAL } from '@shared/workflow'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { Bar } from '@renderer/components/ui/bar'
 import { toast } from '@renderer/components/ui/toast'
 import { identityOf, type Identity } from '@renderer/features/account/model'
 import { bytes, count, monthDay } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
-import { pageGlide } from '@renderer/lib/page-glide'
+import { pageGlide } from '@renderer/lib/row-glide'
 import { isWeb } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useAccountStore } from '@renderer/stores/account'
@@ -55,11 +57,13 @@ import { useInstalledPlugins } from './plugin-hooks'
 import { isPluginItem, pluginTitle } from './plugin-model'
 import { ListingDialogs, type ListingDialog } from './publish-dialogs'
 import { openPublishFolder, openPublishReview, openPublishSheet } from './publish-flow'
+import { problemLine } from './publish-review-model'
 import { usePublishedIcon, usePublishedStore } from './published-hooks'
 import { publishedItem } from './published-keys'
 import { askAgent, folderShown, harnessName, isHarness, listingSubject } from './published-model'
 import { PublishedSignedOut, PublishedSkeleton, ReadFailed } from './published'
 import { kettuPluginSubject, skillSubject, workflowSubject } from './tile-art'
+import { draftName, useSourceDrafts } from './use-source-drafts'
 import { ItemTile } from './tiles'
 import { useWorkflows } from './workflow-actions'
 import { workflowName } from './workflow-model'
@@ -374,12 +378,40 @@ function RefusedVersionCard({
   )
 }
 
+/** A version of the listing's repository that waits for its publisher. */
+function SourceDraftCard({ listing, draft }: { listing: MineListing; draft: SourceDraft }) {
+  const { t } = useTranslation('marketplace')
+  const icon = usePublishedIcon(listing.id)
+  const { busy, open } = useSourceDrafts(listing)
+  // What this computer cannot check opens the listing, which says why.
+  const review = () =>
+    listing.source?.private || listing.source?.authorization === 'revoked'
+      ? openMarketplace({ item: publishedItem(listing.id), tab: 'published' })
+      : open(draft)
+  return (
+    <NeedsCard
+      tile={<ItemTile subject={listingSubject(listing, icon)} />}
+      title={listing.name}
+      status={t('publishFlow.listings.ready', { version: draftName(draft) })}
+      detail={draft.tag ? t('githubSource.fromRelease') : t('githubSource.fromBranch')}
+      action={
+        <Button size="sm" variant="primary" loading={busy === draft.id} onClick={review}>
+          {t('publishFlow.listings.review')}
+        </Button>
+      }
+      onOpen={review}
+    />
+  )
+}
+
 function DraftCard({ draft, listing }: { draft: PublishDraft; listing: MineListing | null }) {
   const { t } = useTranslation('marketplace')
   const { hostId } = useHostScope()
   const icon = usePublishedIcon(draft.listingId)
   const { manifest } = draft
   const refused = draft.error !== null
+  const [first, ...others] = draft.problems
+  const reason = first ? problemLine(first) : draft.error
   const agentId = manifest.agent ?? draft.agentId?.split('~')[0]
   const agent = harnessName(agentId)
   const shown = folderShown(hostId, draft.path)
@@ -405,11 +437,9 @@ function DraftCard({ draft, listing }: { draft: PublishDraft; listing: MineListi
         </>
       }
       detail={
-        draft.error || draft.problems[0]?.text || draft.problems[0]?.message
-          ? t('publishPage.list.reason', {
-              reason: draft.error || draft.problems[0]?.text || draft.problems[0]?.message,
-            })
-          : null
+        others.length > 0
+          ? t('publishPage.list.reasons', { reason, count: others.length })
+          : reason && t('publishPage.list.reason', { reason })
       }
       action={
         <Button size="sm" variant="primary" onClick={review}>
@@ -588,7 +618,7 @@ function useLocalPublishCandidates(): LocalPublishCandidate[] {
       items.push({
         key: `skill:${skill.id}`,
         tile: <ItemTile subject={skillSubject(skill.name)} />,
-        name: displayTitle(skill.name),
+        name: skillTitle(skill),
         subtitle: [t('yourListings.kindSkill'), t('yourListings.youMadeIt'), usedPart]
           .filter(Boolean)
           .join(' · '),
@@ -702,7 +732,10 @@ function Listings({ published, error }: { published: ReadyMarketPublished; error
       .filter((version) => version.status === 'refused')
       .map((version) => ({ listing, version })),
   )
-  const needs = refusedVersions.length + drafts.length
+  const sourceDrafts = listings.flatMap((listing) =>
+    (listing.drafts ?? []).map((draft) => ({ listing, draft })),
+  )
+  const needs = refusedVersions.length + sourceDrafts.length + drafts.length
   const inReview = listings.flatMap((listing) => {
     const held = reviewVersions(listing).find((version) => version.status === 'held')
     return held ? [{ listing, version: held }] : []
@@ -970,13 +1003,11 @@ function Listings({ published, error }: { published: ReadyMarketPublished; error
                   <Stat
                     label={t('publishFlow.listings.storage')}
                     below={
-                      <span className="pf-meter" aria-hidden="true">
-                        <i
-                          style={{
-                            width: `${Math.max(2, Math.min(100, (storage.bytes / storage.limit) * 100))}%`,
-                          }}
-                        />
-                      </span>
+                      <Bar
+                        className="pf-meter"
+                        value={(storage.bytes / storage.limit) * 100}
+                        least={2}
+                      />
                     }
                   >
                     {bytes(storage.bytes)}{' '}
@@ -1002,6 +1033,9 @@ function Listings({ published, error }: { published: ReadyMarketPublished; error
                         version={version}
                         originPath={published.origins[listing.id]?.path ?? null}
                       />
+                    ))}
+                    {sourceDrafts.map(({ listing, draft }) => (
+                      <SourceDraftCard key={draft.id} listing={listing} draft={draft} />
                     ))}
                     {[...drafts]
                       .sort((a, b) => Number(b.error !== null) - Number(a.error !== null))

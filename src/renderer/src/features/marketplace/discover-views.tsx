@@ -15,6 +15,7 @@ import {
   ArrowRight01Icon,
   InformationCircleIcon,
   LaptopIcon,
+  Search01Icon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
@@ -42,11 +43,12 @@ import { EmptyState, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { Skeleton } from '@renderer/components/ui/skeleton'
+import { RingSpinner } from '@renderer/components/ui/spinner'
 import { toast } from '@renderer/components/ui/toast'
 import { ThemePreview } from '@renderer/features/settings/theme-preview'
 import { useMarketplaceCatalogOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import { errorMessage } from '@renderer/lib/host'
-import { pageGlide } from '@renderer/lib/page-glide'
+import { pageGlide } from '@renderer/lib/row-glide'
 import { isWeb } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { busyKey } from '@renderer/stores/marketplace'
@@ -78,9 +80,11 @@ import {
 } from './discover-model'
 import { buildSearchKindChips, summarizeListDescription } from '@shared/marketplace-discover'
 import { getVerb } from '@shared/marketplace-get'
+import { settledVersion } from '@shared/marketplace-updates'
 import { useBusy, useConnectFlow, useInstalling, useKeptSkill, useMatchedServer } from './hooks'
 import { McpInstallDialog } from './install-dialogs'
 import { MarketPageHead } from './market-rail'
+import { useMarketRailContext } from './market-rail-context'
 import { SearchInstalledSection } from './search-installed'
 import type { InstalledSearchMatches } from './search-installed-hooks'
 import { PublisherField } from './market-card'
@@ -93,6 +97,7 @@ import { useMarketPagination } from './pagination-model'
 import { applyAvailablePluginUpdate, pluginBusy } from './plugin-actions'
 import { usePluginInstall, usePluginOfListing, useSourceReading } from './plugin-hooks'
 import { PluginUpdateDialog } from './plugin-install'
+import { needsDesktopApp } from './plugin-model'
 import { requestQuickAgents } from './quick-agents'
 import { useMarketplaceThemeAction } from './theme-hooks'
 import {
@@ -114,6 +119,7 @@ import {
   workflowName,
 } from './workflow-model'
 import { WorkflowUpdateButton } from './workflows'
+import { MarketCardPart, type MarketCardKind } from './item-parts'
 import { catalogSkillGet, getSkill, listingSkillGet } from './skill-get'
 
 const glideRows = pageGlide('.mx-drow:not(.mx-drow--skeleton)')
@@ -199,7 +205,7 @@ export function GetPill({
         onClick()
       }}
     >
-      {state === 'busy' && <span className="mx-get__spin" aria-hidden="true" />}
+      {state === 'busy' && <RingSpinner aria-hidden className="border-[1.6px] border-t-current" />}
       {state === 'done' && <Icon icon={Tick02Icon} size={13} />}
       <span>{label}</span>
     </button>
@@ -209,6 +215,7 @@ export function GetPill({
 type PresentationVariant = 'featured' | 'row' | 'hit'
 
 interface PresentationFrameProps {
+  kind: MarketCardKind
   variant: PresentationVariant
   tile: ReactNode
   cover?: FeaturedCoverArt
@@ -287,7 +294,39 @@ function FeaturedCover({
   )
 }
 
-function EntryPresentationFrame({
+/** Something to add, as a row, a search hit or a featured card; a theme may draw all three. */
+function EntryPresentationFrame(props: PresentationFrameProps) {
+  const { kind, variant, tile, cover, name, verified, publisher, kindLabel, whyText } = props
+  const { t } = useTranslation('marketplace')
+  const also = props.alsoCount ?? 0
+  return (
+    <MarketCardPart
+      place={variant === 'hit' ? 'card' : variant}
+      kind={kind}
+      kindName={kindLabel}
+      name={name}
+      publisher={publisher}
+      verified={verified}
+      description={summarizeListDescription(props.description)}
+      also={also > 0 ? t('computers.search.onYourComputers', { count: also }) : null}
+      why={whyText}
+      icon={tile}
+      picture={
+        cover && (
+          <div style={{ '--c': cover.color } as CSSProperties}>
+            <FeaturedCover cover={cover} kindLabel={kindLabel} />
+          </div>
+        )
+      }
+      action={props.action}
+      onOpen={props.onOpen}
+    >
+      <EntryDrawing {...props} />
+    </MarketCardPart>
+  )
+}
+
+function EntryDrawing({
   variant,
   tile,
   cover,
@@ -439,6 +478,7 @@ function EntryPresentationFrame({
  * shows how a listing will look; it can be neither opened nor focused.
  */
 export function DiscoverRowPreview({
+  kind,
   tile,
   name,
   publisher,
@@ -446,6 +486,7 @@ export function DiscoverRowPreview({
   kindLabel,
   description,
 }: {
+  kind: PublishKind
   tile: ReactNode
   name: string
   publisher: string
@@ -456,6 +497,7 @@ export function DiscoverRowPreview({
   return (
     <div className="mx-rowpreview" inert>
       <EntryPresentationFrame
+        kind={COMMUNITY_KIND_KEY[kind]}
         variant="row"
         first
         tile={tile}
@@ -565,6 +607,7 @@ function McpDiscoverItem({
   return (
     <>
       <EntryPresentationFrame
+        kind="mcp"
         variant={variant}
         tile={<ItemTile subject={subject} />}
         cover={variant === 'featured' ? featuredCoverArt(subject) : undefined}
@@ -655,16 +698,17 @@ function SkillDiscoverItem({
 
   return (
     <EntryPresentationFrame
+      kind="skill"
       variant={variant}
       tile={<ItemTile subject={subject} />}
       cover={variant === 'featured' ? featuredCoverArt(subject) : undefined}
       name={title}
       verified={verified}
       publisher={formatCatalogPublisher(skill.publisher)}
-      kindLabel={hideKind ? null : t('kind.skill')}
+      kindLabel={(variant !== 'featured' && skill.blocked) || (hideKind ? null : t('kind.skill'))}
       alsoCount={alsoCount}
       description={skill.description || null}
-      whyText={whyText}
+      whyText={skill.blocked ?? whyText}
       query={query}
       first={first}
       onOpen={open}
@@ -691,7 +735,7 @@ function SkillDiscoverItem({
             state={busy ? 'busy' : 'install'}
             label={busy ? t('row.installing') : t('row.install')}
             ariaLabel={t('row.action', { action: t('row.install'), name: title })}
-            disabled={offline}
+            disabled={offline || Boolean(skill.blocked)}
             onClick={handleInstall}
           />
         )
@@ -734,6 +778,7 @@ function WorkflowDiscoverItem({
 
   return (
     <EntryPresentationFrame
+      kind="workflow"
       variant={variant}
       tile={<ItemTile subject={subject} />}
       cover={variant === 'featured' ? featuredCoverArt(subject) : undefined}
@@ -838,6 +883,7 @@ function CommunityThemeDiscoverItem({
 
   return (
     <EntryPresentationFrame
+      kind="theme"
       variant={variant}
       tile={<CommunityThemeCompactTile item={item} installedTheme={action.installed?.theme} />}
       cover={variant === 'featured' ? featuredCoverArt(subject) : undefined}
@@ -982,6 +1028,7 @@ function CommunityNonThemeDiscoverItem({
 
   return (
     <EntryPresentationFrame
+      kind={kindKey}
       variant={variant}
       tile={<ItemTile subject={subject} />}
       cover={variant === 'featured' ? featuredCoverArt(subject) : undefined}
@@ -1095,8 +1142,7 @@ function CommunityWorkflowPill({
   const busy = useBusy(busyKey('community', item.id))
 
   if (added) {
-    const installedVer = added.origin?.kind === 'community' ? added.origin.version : null
-    const nextVer = updateFor(standing, installedVer)
+    const nextVer = updateFor(standing, settledVersion(added))
     if (nextVer) {
       return <WorkflowUpdateButton entry={added} name={name} tab={tab} size="sm" />
     }
@@ -1140,7 +1186,7 @@ function CommunityPluginPill({
   const reading = useSourceReading(source)
   const updating = useBusy(plugin ? pluginBusy(plugin.id) : '')
 
-  if (hasMultipleComputers && item.runtimeTier === 3 && chosen.desktop === false) {
+  if (hasMultipleComputers && needsDesktopApp(item) && chosen.desktop === false) {
     return (
       <span className="mk4-cant">
         {t('computers.notOnPlatform', { system: platformName(chosen.platform) })}
@@ -1331,6 +1377,7 @@ function NativePluginDiscoverItem({
   return (
     <>
       <EntryPresentationFrame
+        kind="plugin"
         variant={variant}
         tile={<NativePluginIcon id={plugin.id} size="row" />}
         cover={
@@ -1661,6 +1708,77 @@ export function SortDropdown({
   )
 }
 
+const NO_COMMUNITY = {}
+
+/** Entries that are all here already, a page at a time: a list may hold several hundred. */
+export function PagedRows({
+  entries,
+  scopeKey,
+  tab,
+  presenceCounts,
+  query,
+}: {
+  entries: readonly DiscoverEntry[]
+  scopeKey: string
+  tab: MarketplaceTab
+  presenceCounts?: ReadonlyMap<string, { total: number; otherCount: number }>
+  query?: string
+}) {
+  const sectionRef = useRef<HTMLDivElement | null>(null)
+  const pager = useMarketPagination({
+    scopeKey,
+    entries,
+    totalCount: entries.length,
+    totalIsOpen: false,
+    hasMorePages: false,
+    loadingMore: false,
+    moreError: null,
+    pageSize: KIND_PAGE_SIZE,
+    localCount: entries.length,
+    loadedCommunityCount: 0,
+    communityScope: NO_COMMUNITY,
+    sectionRef,
+  })
+  return (
+    <div ref={sectionRef}>
+      <DiscoverRowColumns
+        entries={pager.shown}
+        tab={tab}
+        presenceCounts={presenceCounts}
+        query={query}
+      />
+      <MarketPagination
+        page={pager.page}
+        totalPages={pager.totalPages}
+        totalCount={pager.totalCount}
+        totalIsOpen={false}
+        hasMorePages={false}
+        rangeStart={pager.rangeStart}
+        rangeEnd={pager.rangeEnd}
+        loading={false}
+        error={null}
+        onPageChange={pager.goToPage}
+        onRetry={pager.retryLoad}
+      />
+    </div>
+  )
+}
+
+/** Ends the MCP servers page: the Registry has far more, reached by searching. */
+function RegistrySearchRow() {
+  const { t } = useTranslation('marketplace')
+  const { focusSearch } = useMarketRailContext()
+  return (
+    <div className="mx-tailnote">
+      <Icon icon={Search01Icon} size={16} />
+      <span className="mx-tailnote__text">{t('mcpPage.searchRegistry')}</span>
+      <Button size="sm" variant="secondary" onClick={focusSearch}>
+        {t('mcpPage.searchRegistryAction')}
+      </Button>
+    </div>
+  )
+}
+
 /** MCP servers kind page: Sort menu, use filter chips with counts, one 2-col list, pagination. */
 export function McpKindPage({ src }: { src: DiscoverSources }) {
   const { t, i18n } = useTranslation('marketplace')
@@ -1668,7 +1786,10 @@ export function McpKindPage({ src }: { src: DiscoverSources }) {
   const [category, setCategory] = useState<McpCategory | 'all'>('all')
   const [sort, setSort] = useState<CatalogSort>('popular')
 
-  const model = buildMcpPageModel(src, { category, sort }, i18n.language)
+  const model = useMemo(
+    () => buildMcpPageModel(src, { category, sort }, i18n.language),
+    [src, category, sort, i18n.language],
+  )
   const pager = useMarketPagination({
     scopeKey: `${category}|${sort}`,
     entries: model.entries,
@@ -1762,6 +1883,8 @@ export function McpKindPage({ src }: { src: DiscoverSources }) {
           )}
         </section>
       )}
+
+      {!model.pending && <RegistrySearchRow />}
     </>
   )
 }
@@ -1930,7 +2053,10 @@ export function SkillsKindPage({ src }: { src: DiscoverSources }) {
   const [sort, setSort] = useState<CatalogSort>('popular')
   const [pubOpen, setPubOpen] = useState(false)
 
-  const model = buildSkillsPageModel(src, { scenario, publisher, sort }, i18n.language)
+  const model = useMemo(
+    () => buildSkillsPageModel(src, { scenario, publisher, sort }, i18n.language),
+    [src, scenario, publisher, sort, i18n.language],
+  )
   const pager = useMarketPagination({
     scopeKey: `${scenario}|${publisher}|${sort}`,
     entries: model.entries,
@@ -2185,6 +2311,16 @@ export function DiscoverSearchView({
     return buckets.pending ? undefined : t('search.noneTitle')
   })()
 
+  // Says where it looked too, since the Registry takes no short query and may not answer.
+  const noneText = (() => {
+    if (effectiveKind === 'all' || effectiveKind === 'mcp') {
+      if (buckets.registry === 'searched') return t('search.searchedRegistry', { query })
+      if (buckets.registry === 'short') return t('search.searchedShort', { query })
+      if (buckets.registry === 'failed') return t('search.searchedFailed', { query })
+    }
+    return t('search.none', { query })
+  })()
+
   const hasAnyMatches =
     buckets.counts.all > 0 ||
     installedMatches.total > 0 ||
@@ -2235,7 +2371,7 @@ export function DiscoverSearchView({
                 ? effectiveKind === 'all'
                   ? t('search.noneLoadedYetAll', { query })
                   : t('search.noneLoadedYet', { kind: kindTitle(effectiveKind), query })
-                : t('search.none', { query })
+                : noneText
             }
           />
         </div>
@@ -2306,8 +2442,9 @@ export function DiscoverSearchView({
               {formatCount(activeEntries.length, buckets.hasMorePages && activeEntries.length > 0)}
             </span>
           </div>
-          <DiscoverRowColumns
+          <PagedRows
             entries={activeEntries}
+            scopeKey={`${effectiveKind}|${query}`}
             tab={effectiveKind}
             presenceCounts={presenceCounts}
             query={query}

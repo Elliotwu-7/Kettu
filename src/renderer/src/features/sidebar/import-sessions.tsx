@@ -1,4 +1,4 @@
-import { useEffect, useRef, type KeyboardEvent, type MouseEvent } from 'react'
+import { Fragment, useEffect, useRef, type KeyboardEvent, type MouseEvent } from 'react'
 import {
   Alert02Icon,
   ArrowRight01Icon,
@@ -20,6 +20,7 @@ import type { AgentId, PromptCache } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { RefreshIcon } from '@renderer/components/refresh-icon'
 import { SegmentedControl } from '@renderer/components/segmented-control'
+import { Bar } from '@renderer/components/ui/bar'
 import { Button } from '@renderer/components/ui/button'
 import { Dialog, DialogClose, DialogDescription, DialogTitle } from '@renderer/components/ui/dialog'
 import {
@@ -34,7 +35,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui
 import { useCacheLeft } from '@renderer/features/prompt-cache/cache-phase'
 import { SettingsDialogContent } from '@renderer/features/settings/settings-dialog'
 import { SETTINGS_CORE_STYLES } from '@renderer/features/settings/settings-styles'
-import { attachGlideFill, supportsFineHover, type GlideFillOptions } from '@renderer/lib/glide-fill'
+import { glideRef } from '@renderer/lib/row-glide'
 import { usePersistentStyles } from '@renderer/lib/persistent-styles'
 import { isMac, isMod } from '@renderer/lib/platform'
 import { closeSessionImportDialog, useSessionImportStore } from '@renderer/stores/session-import'
@@ -60,25 +61,17 @@ export interface ImportSessionsDialogProps {
   requestId?: number
 }
 
-const SESSIONS_GLIDE: GlideFillOptions = {
+const attachSessionsGlide = glideRef({
   // The gap between two rows keeps the fill; a project's heading and the space around hide it.
   resolve: (target) =>
     target.closest('.kettu-imp__row') ??
     (target.closest('.kettu-imp__group-rows') ? undefined : null),
   ownsFill: (row) => row.matches('[data-active], [data-picked]'),
-}
+})
 
-const BATCH_GLIDE: GlideFillOptions = {
+const attachBatchGlide = glideRef({
   resolve: (target) => target.closest('.kettu-imp__batch-row[data-clickable]'),
-}
-
-function attachSessionsGlide(el: HTMLDivElement | null): (() => void) | undefined {
-  return el && supportsFineHover() ? attachGlideFill(el, SESSIONS_GLIDE) : undefined
-}
-
-function attachBatchGlide(el: HTMLDivElement | null): (() => void) | undefined {
-  return el && supportsFineHover() ? attachGlideFill(el, BATCH_GLIDE) : undefined
-}
+})
 
 /**
  * Global Session Import 2.0 modal: unified read-only local CLI discovery, text-only Agent filter
@@ -90,6 +83,7 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
   const storeRequestId = useSessionImportStore((s) => s.requestId)
   const storeScope = useSessionImportStore((s) => s.scope)
   const storeProjectPath = useSessionImportStore((s) => s.projectPath)
+  const storeNoProject = useSessionImportStore((s) => s.noProject)
   const storeHostId = useSessionImportStore((s) => s.hostId)
 
   const isControlled = props.open !== undefined
@@ -97,6 +91,7 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
   const requestId = isControlled ? (props.requestId ?? 0) : storeRequestId
   const initialScope = isControlled ? (props.initialScope ?? 'all') : storeScope
   const initialProjectPath = isControlled ? (props.initialProjectPath ?? null) : storeProjectPath
+  const noProject = isControlled ? false : storeNoProject
   const hostId = isControlled ? (props.hostId ?? null) : storeHostId
   const onOpenChange = isControlled
     ? (props.onOpenChange ?? (() => undefined))
@@ -114,6 +109,7 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
     requestId,
     initialScope,
     initialProjectPath,
+    noProject,
     hostId,
     onOpenChange,
   })
@@ -140,7 +136,10 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
     } else if (event.key === 'ArrowUp') {
       event.preventDefault()
       state.moveFocusBy(-1)
-    } else if (event.key === ' ') {
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault()
+      state.expandFocused(event.key === 'ArrowRight')
+    } else if (event.key === ' ' && event.target === event.currentTarget) {
       event.preventDefault()
       state.toggleFocusedSelection()
     }
@@ -156,28 +155,19 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
     state.batchItems.length > 0 ? completedBatchCount / state.batchItems.length : 0
 
   const subtitle = state.batchActive
-    ? t('import.batchSubtitle')
+    ? t(state.batchNoProject ? 'import.batchSubtitleNoProject' : 'import.batchSubtitle')
     : state.viewState === 'empty'
       ? t('import.emptySubtitle')
       : state.remoteHostName
         ? t('import.subtitleRemote', { host: state.remoteHostName })
         : t('import.subtitle')
 
-  const showToolbar = !state.batchActive && state.viewState !== 'empty'
+  const showToolbar = !state.batchActive
   const showChips =
     showToolbar && state.harnessSummary.total > 0 && state.harnessSummary.chips.length > 0
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next, details) => {
-        if (!next && state.batchRunning && details.reason === 'escape-key') {
-          details.cancel()
-          return
-        }
-        state.handleOpenChange(next)
-      }}
-    >
+    <Dialog open={open} onOpenChange={state.handleOpenChange}>
       <SettingsDialogContent data-session-import-dialog="" className="kettu-imp-dialog">
         <div className="kettu-imp__head">
           <div className="kettu-imp__head-row">
@@ -187,38 +177,34 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
                     done: completedBatchCount,
                     total: state.batchItems.length,
                   })
-                : t('import.dialogTitle')}
+                : noProject
+                  ? t('import.title', { project: t('project.noProject') })
+                  : t('import.dialogTitle')}
             </DialogTitle>
-            {!state.batchActive && (
-              <DialogClose
-                render={
-                  <button
-                    type="button"
-                    className="ui-as-icon-btn"
-                    aria-label={t('common:actions.close')}
-                  />
-                }
-              >
-                <HugeiconsIcon icon={Cancel01Icon} strokeWidth={1.9} className="size-4" />
-              </DialogClose>
-            )}
+            <DialogClose
+              render={
+                <button
+                  type="button"
+                  className="ui-as-icon-btn"
+                  aria-label={t('common:actions.close')}
+                />
+              }
+            >
+              <HugeiconsIcon icon={Cancel01Icon} strokeWidth={1.9} className="size-4" />
+            </DialogClose>
           </div>
           <DialogDescription className="kettu-imp__subtitle">{subtitle}</DialogDescription>
         </div>
 
         {state.batchActive && (
-          <div
-            className="kettu-imp__progress-track"
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={state.batchItems.length}
-            aria-valuenow={completedBatchCount}
-          >
-            <div
-              className="kettu-imp__progress-fill"
-              style={{ transform: `scaleX(${Math.max(0.04, Math.min(1, batchProgress))})` }}
-            />
-          </div>
+          <Bar
+            className="kettu-imp__progress"
+            value={batchProgress * 100}
+            least={4}
+            label={t('import.dialogTitle')}
+            now={completedBatchCount}
+            max={state.batchItems.length}
+          />
         )}
 
         {showToolbar && (
@@ -256,24 +242,26 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
                 )}
               </div>
 
-              <SegmentedControl
-                size="small"
-                value={state.scope}
-                onChange={state.changeScope}
-                aria-label={t('import.scopeLabel')}
-                className="kettu-imp__scope"
-                segments={[
-                  { value: 'all', label: t('import.scopeAll') },
-                  {
-                    value: 'project',
-                    label: t('import.scopeProject'),
-                    disabled: !state.canScopeToProject,
-                    tooltip: !state.canScopeToProject
-                      ? t('import.scopeProjectDisabled')
-                      : undefined,
-                  },
-                ]}
-              />
+              {!noProject && (
+                <SegmentedControl
+                  size="small"
+                  value={state.scope}
+                  onChange={state.changeScope}
+                  aria-label={t('import.scopeLabel')}
+                  className="kettu-imp__scope"
+                  segments={[
+                    { value: 'all', label: t('import.scopeAll') },
+                    {
+                      value: 'project',
+                      label: t('import.scopeProject'),
+                      disabled: !state.canScopeToProject,
+                      tooltip: !state.canScopeToProject
+                        ? t('import.scopeProjectDisabled')
+                        : undefined,
+                    },
+                  ]}
+                />
+              )}
 
               <Tooltip>
                 <TooltipTrigger
@@ -334,6 +322,7 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
         {state.viewState === 'batch' ? (
           <BatchImportBody
             items={state.batchItems}
+            titleOf={state.sessionTitle}
             onRetry={(key) => void state.retryBatchItem(key)}
             onOpenImported={state.openBatchImportedSession}
           />
@@ -378,6 +367,37 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
                 {t('import.migrateFromAnotherTool')}
               </Button>
             </div>
+            <UnreadableNote count={state.unreadableCount} />
+          </div>
+        ) : state.viewState === 'search_error' ? (
+          <div className="kettu-imp__center" role="alert">
+            <div className="kettu-imp__icon-tile">
+              <HugeiconsIcon icon={Alert02Icon} strokeWidth={1.9} className="size-5 text-danger" />
+            </div>
+            <h3 className="kettu-imp__center-title">
+              {t('import.searchErrorTitle', { query: state.query.trim() })}
+            </h3>
+            <p className="kettu-imp__center-desc">{state.searchError}</p>
+            <div className="kettu-imp__center-actions">
+              <Button variant="outline" size="md" onClick={state.clearFilters}>
+                {t('import.clearSearch')}
+              </Button>
+              <Button variant="default" size="md" onClick={state.retrySearch}>
+                {t('common:actions.retry')}
+              </Button>
+            </div>
+          </div>
+        ) : state.viewState === 'searching_more' ? (
+          <div className="kettu-imp__center" role="status">
+            <div className="kettu-imp__icon-tile">
+              <Spinner className="size-5" />
+            </div>
+            <h3 className="kettu-imp__center-title">
+              {state.query.trim()
+                ? t('import.stillLookingTitle', { query: state.query.trim() })
+                : t('import.stillLookingFilterTitle')}
+            </h3>
+            <p className="kettu-imp__center-desc">{t('import.stillLookingDescription')}</p>
           </div>
         ) : state.viewState === 'no_match' ? (
           <div className="kettu-imp__center">
@@ -386,10 +406,14 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
             </div>
             <h3 className="kettu-imp__center-title">
               {state.query.trim()
-                ? t('import.noMatchTitle', { query: state.query.trim() })
-                : t('import.noFilterMatchTitle')}
+                ? t(state.hasMore ? 'import.noMatchYetTitle' : 'import.noMatchTitle', {
+                    query: state.query.trim(),
+                  })
+                : t(state.hasMore ? 'import.noFilterMatchYetTitle' : 'import.noFilterMatchTitle')}
             </h3>
-            <p className="kettu-imp__center-desc">{t('import.noMatchDescription')}</p>
+            <p className="kettu-imp__center-desc">
+              {t(state.hasMore ? 'import.noMatchYetDescription' : 'import.noMatchDescription')}
+            </p>
             <div className="kettu-imp__center-actions">
               {state.scope === 'project' && (
                 <Button variant="outline" size="md" onClick={() => state.changeScope('all')}>
@@ -399,7 +423,13 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
               <Button variant="outline" size="md" onClick={state.clearFilters}>
                 {t('import.clearSearch')}
               </Button>
+              {state.hasMore && (
+                <Button variant="default" size="md" onClick={state.showMore}>
+                  {t('import.showMore')}
+                </Button>
+              )}
             </div>
+            <UnreadableNote count={state.unreadableCount} />
           </div>
         ) : (
           <div className="kettu-imp__split">
@@ -412,6 +442,14 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
               tabIndex={0}
               onKeyDown={handleListKeyDown}
             >
+              {state.searchError !== null && (
+                <div className="kettu-imp__notice-card kettu-imp__incomplete" role="alert">
+                  <span>{t('import.searchIncomplete', { reason: state.searchError })}</span>
+                  <Button variant="outline" size="xs" onClick={state.retrySearch}>
+                    {t('common:actions.retry')}
+                  </Button>
+                </div>
+              )}
               {state.projectGroups.map((group) => (
                 <section key={group.key} className="kettu-imp__group" aria-label={group.name}>
                   <div className="kettu-imp__group-head">
@@ -419,56 +457,103 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
                       <span className="kettu-imp__group-name" title={group.path ?? undefined}>
                         {group.name}
                       </span>
-                      {!group.registered && group.path && (
+                      {!group.registered && group.path && !noProject && (
                         <span className="kettu-imp__auto-add-pill">
                           {t('import.autoAddToSidebar')}
                         </span>
                       )}
                     </div>
                     <span className="kettu-imp__group-count">
-                      {t('import.groupCount', { count: group.sessions.length })}
+                      {t('import.groupCount', { count: group.rows.length })}
                     </span>
                   </div>
                   <div className="kettu-imp__group-rows">
-                    {group.sessions.map((session) => {
-                      const focused = session.dedupeKey === state.effectiveFocusedKey
-                      const picked = state.selectedKeys.has(session.dedupeKey)
+                    {group.rows.map((row) => {
+                      const expanded =
+                        row.session.versionGroup !== undefined &&
+                        state.expandedVersions.has(row.session.versionGroup)
+                      const candidate = (session: DiscoveredImportSession, nested: boolean) => {
+                        const focused = session.dedupeKey === state.effectiveFocusedKey
+                        return (
+                          <SessionCandidateRow
+                            key={session.dedupeKey}
+                            session={session}
+                            title={state.sessionTitle(session)}
+                            nested={nested}
+                            versions={
+                              !nested && row.earlier.length > 0
+                                ? {
+                                    count: row.earlier.length,
+                                    expanded,
+                                    picked: row.earlier.some((s) =>
+                                      state.selectedKeys.has(s.dedupeKey),
+                                    ),
+                                    onToggle: () => state.toggleVersions(row),
+                                  }
+                                : null
+                            }
+                            tier={state.importTier(session)}
+                            focused={focused}
+                            picked={state.selectedKeys.has(session.dedupeKey)}
+                            busy={state.busyRowKey === session.dedupeKey}
+                            locked={state.busyRowKey !== null}
+                            inlinePreviewText={
+                              focused
+                                ? (state.preview?.firstPrompt ?? session.firstPrompt ?? null)
+                                : null
+                            }
+                            onSelectRow={(event) =>
+                              state.handleRowClick(session, { shiftKey: event.shiftKey })
+                            }
+                            onImportAndOpen={() => void state.importAndOpen(session)}
+                            onFork={() => void state.forkSession(session)}
+                            onOpenImported={() => state.openImportedSession(session)}
+                          />
+                        )
+                      }
                       return (
-                        <SessionCandidateRow
-                          key={session.dedupeKey}
-                          session={session}
-                          focused={focused}
-                          picked={picked}
-                          busy={state.busyRowKey === session.dedupeKey}
-                          locked={state.busyRowKey !== null}
-                          inlinePreviewText={
-                            focused
-                              ? (state.preview?.firstPrompt ?? session.firstPrompt ?? null)
-                              : null
-                          }
-                          onSelectRow={(event) =>
-                            state.handleRowClick(session, { shiftKey: event.shiftKey })
-                          }
-                          onImportAndOpen={() => void state.importAndOpen(session)}
-                          onFork={() => void state.forkSession(session)}
-                          onOpenImported={() => state.openImportedSession(session)}
-                        />
+                        <Fragment key={row.session.dedupeKey}>
+                          {candidate(row.session, false)}
+                          {expanded && row.earlier.map((session) => candidate(session, true))}
+                        </Fragment>
                       )
                     })}
                   </div>
                 </section>
               ))}
+              {state.hasMore && state.searchError === null && (
+                <div className="kettu-imp__more">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={state.loadingMore}
+                    onClick={state.showMore}
+                  >
+                    {state.loadingMore && <Spinner className="size-3" />}
+                    {t('import.showMore')}
+                  </Button>
+                </div>
+              )}
+              <UnreadableNote count={state.unreadableCount} />
             </div>
 
             <aside className="kettu-imp__preview-col" aria-label={t('import.previewLabel')}>
               {state.focusedSession && (
                 <SessionPreviewPane
                   session={state.focusedSession}
+                  title={state.sessionTitle(state.focusedSession)}
                   preview={state.preview}
                   loading={state.previewLoading}
                   error={state.previewError}
+                  tier={state.importTier(state.focusedSession)}
+                  noProject={
+                    noProject ||
+                    !(state.focusedSession.attributedProjectPath ?? state.focusedSession.cwd)
+                  }
                   projectName={state.projectDisplayName(
-                    state.focusedSession.attributedProjectPath ?? state.focusedSession.cwd,
+                    noProject
+                      ? null
+                      : (state.focusedSession.attributedProjectPath ?? state.focusedSession.cwd),
                   )}
                   continueAgents={state.continueAgents}
                   continuingAgent={state.continuingAgent}
@@ -502,9 +587,12 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
                         })
                       : t('import.batchStatusDone', { count: importedBatchCount })}
               </span>
+              {state.batchRunning && (
+                <span className="kettu-imp__foot-note">{t('import.batchBackground')}</span>
+              )}
             </div>
             <div className="kettu-imp__foot-actions">
-              {state.batchRunning && (
+              {state.batchItems.some((item) => item.status === 'pending') && (
                 <Button variant="outline" size="md" onClick={state.stopRemainingBatch}>
                   {t('import.stopRemaining')}
                 </Button>
@@ -561,8 +649,18 @@ export function ImportSessionsDialog(props: ImportSessionsDialogProps = {}) {
   )
 }
 
+function UnreadableNote({ count }: { count: number }) {
+  const { t } = useTranslation('sidebar')
+  if (count === 0) return null
+  return <p className="kettu-imp__unreadable">{t('import.unreadable', { count })}</p>
+}
+
 function SessionCandidateRow({
   session,
+  title,
+  nested,
+  versions,
+  tier,
   focused,
   picked,
   busy,
@@ -574,6 +672,12 @@ function SessionCandidateRow({
   onOpenImported,
 }: {
   session: DiscoveredImportSession
+  title: string
+  /** Shown under the newer version it was folded into. */
+  nested: boolean
+  /** The earlier versions folded under this row, if any. */
+  versions: { count: number; expanded: boolean; picked: boolean; onToggle: () => void } | null
+  tier: DiscoveredImportSession['tier']
   focused: boolean
   picked: boolean
   busy: boolean
@@ -601,12 +705,13 @@ function SessionCandidateRow({
       data-pickable={pickable ? 'true' : undefined}
       data-busy={busy ? 'true' : undefined}
       data-imported={session.imported ? 'true' : undefined}
+      data-nested={nested ? 'true' : undefined}
       className="kettu-imp__row"
       onClick={onSelectRow}
     >
       <div className="kettu-imp__row-top">
         <AgentMark agent={markAgent} size={14} dot={session.agentId ? undefined : null} />
-        <span className="kettu-imp__row-title">{session.title ?? t('common:untitledSession')}</span>
+        <span className="kettu-imp__row-title">{title}</span>
 
         {held ? (
           <Button
@@ -680,6 +785,35 @@ function SessionCandidateRow({
       </div>
 
       <div className="kettu-imp__row-meta">
+        {versions && (
+          <button
+            type="button"
+            className="kettu-imp__versions"
+            aria-expanded={versions.expanded}
+            // Focus would keep the row's quick action showing after the pointer leaves.
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => {
+              event.stopPropagation()
+              versions.onToggle()
+            }}
+          >
+            <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={1.9} aria-hidden />
+            {t('import.earlierVersions', { count: versions.count })}
+            {versions.picked && !versions.expanded && (
+              <HugeiconsIcon
+                icon={Tick02Icon}
+                strokeWidth={1.9}
+                aria-hidden
+                className="kettu-imp__row-tick"
+              />
+            )}
+          </button>
+        )}
+        {(nested || session.earlierVersion) && (
+          <span className="kettu-imp__pill kettu-imp__pill--muted">
+            {t('import.earlierVersion')}
+          </span>
+        )}
         {held ? (
           <>
             <span className="kettu-imp__pill kettu-imp__pill--held">
@@ -730,6 +864,11 @@ function SessionCandidateRow({
                 {t('import.unregisteredProfile')}
               </span>
             )}
+            {session.tooLarge && !session.imported && (
+              <span className="kettu-imp__pill kettu-imp__pill--danger">
+                {t('import.tooLarge')}
+              </span>
+            )}
             {!session.cwdExists && session.cwd && (
               <span className="kettu-imp__pill kettu-imp__pill--danger">
                 {t('import.folderMissing')}
@@ -745,7 +884,7 @@ function SessionCandidateRow({
                     session.messageCount != null && session.messageCount > 0
                       ? t('import.turnCount', { count: session.messageCount })
                       : null,
-                    !session.worktreeBranch && session.tier === 'native'
+                    !session.worktreeBranch && tier === 'native' && !session.tooLarge
                       ? t('import.nativeHotResume')
                       : null,
                   ]
@@ -813,6 +952,9 @@ function PreviewCacheStatus({
 
 function SessionPreviewPane({
   session,
+  title,
+  tier,
+  noProject,
   preview,
   loading,
   error,
@@ -825,6 +967,10 @@ function SessionPreviewPane({
   onContinueWithAgent,
 }: {
   session: DiscoveredImportSession
+  title: string
+  tier: DiscoveredImportSession['tier']
+  /** The session goes to No project, where it works in a scratch folder. */
+  noProject: boolean
   preview: SessionImportPreview | null
   loading: boolean
   error: string | null
@@ -837,7 +983,7 @@ function SessionPreviewPane({
   onContinueWithAgent: (agentId: AgentId) => void
 }) {
   const { t } = useTranslation(['sidebar', 'common'])
-  const displayTitle = preview?.title ?? session.title ?? t('common:untitledSession')
+  const displayTitle = preview?.title ?? title
   const execCwd = preview?.cwd ?? session.cwd
   const model = preview?.model ?? session.model
   const configDir = preview?.configDir ?? session.configDir
@@ -861,19 +1007,25 @@ function SessionPreviewPane({
           <dt>{t('import.factProject')}</dt>
           <dd>
             <span className="kettu-imp__fact-strong">{projectName}</span>
-            {session.externalWorktree && (
+            {session.externalWorktree && !noProject && (
               <span className="kettu-imp__fact-muted"> {t('import.fromExternalWorktree')}</span>
             )}
           </dd>
 
           <dt>{t('import.factExecDir')}</dt>
-          <dd className="kettu-imp__fact-mono" title={execCwd ?? undefined}>
-            {execCwd ? formatImportCwd(execCwd) : t('import.unknownPath')}
-          </dd>
+          {noProject ? (
+            <dd>{t('import.noProjectFolder')}</dd>
+          ) : (
+            <dd className="kettu-imp__fact-mono" title={execCwd ?? undefined}>
+              {execCwd ? formatImportCwd(execCwd) : t('import.unknownPath')}
+            </dd>
+          )}
 
           <dt>{t('import.factSafety')}</dt>
           <dd>
-            {session.externalWorktree ? t('import.safetyWorktree') : t('import.safetyReadOnly')}
+            {session.externalWorktree && !noProject
+              ? t('import.safetyWorktree')
+              : t('import.safetyReadOnly')}
           </dd>
 
           <dt>{t('import.factSource')}</dt>
@@ -883,7 +1035,7 @@ function SessionPreviewPane({
 
           <dt>{t('import.factMode')}</dt>
           <dd>
-            <PreviewCacheStatus tier={session.tier} cache={preview?.cache ?? session.cache} />
+            <PreviewCacheStatus tier={tier} cache={preview?.cache ?? session.cache} />
           </dd>
         </dl>
 
@@ -909,6 +1061,10 @@ function SessionPreviewPane({
               </div>
             )}
           </div>
+        )}
+
+        {session.tooLarge && (
+          <div className="kettu-imp__notice-card">{t('import.tooLargeHint')}</div>
         )}
 
         <div className="kettu-imp__block">
@@ -969,7 +1125,7 @@ function SessionPreviewPane({
         </div>
       </div>
 
-      {continueAgents.length > 0 && (
+      {continueAgents.length > 0 && !session.tooLarge && (
         <div className="kettu-imp__preview-foot">
           <span>{t('import.switchAgentPrompt')}</span>
           <DropdownMenu>
@@ -1020,10 +1176,12 @@ function FormattedPreviewText({ text }: { text: string }) {
 
 function BatchImportBody({
   items,
+  titleOf,
   onRetry,
   onOpenImported,
 }: {
   items: readonly BatchImportItemState[]
+  titleOf: (session: DiscoveredImportSession) => string
   onRetry: (key: string) => void
   onOpenImported: (item: BatchImportItemState) => void
 }) {
@@ -1032,7 +1190,7 @@ function BatchImportBody({
     <div className="kettu-imp__batch-body">
       <div ref={attachBatchGlide} className="kettu-imp__batch-list" role="list">
         {items.map((item) => {
-          const title = item.session.title ?? t('common:untitledSession')
+          const title = titleOf(item.session)
           const clickable = item.status === 'imported' && Boolean(item.importedSessionId)
           return (
             <div

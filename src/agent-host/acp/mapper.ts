@@ -13,6 +13,7 @@ import {
 import { WORKFLOW_CARD_TOOLS, workflowToolOfCall } from '@shared/mcp-call'
 import type { Platform } from '@shared/platform'
 import {
+  isSkillCommand,
   isToolContent,
   type AgentId,
   type ConfigOption,
@@ -845,6 +846,7 @@ export function isAcpCommandSkill(
 export function mapCommands(
   commands: readonly acp.AvailableCommand[],
   skills?: ReadonlySet<string>,
+  stackable?: readonly string[],
 ): SlashCommand[] {
   const listed = new Map<string, SlashCommand>()
   for (const command of commands) {
@@ -863,7 +865,20 @@ export function mapCommands(
       ...(isSkill ? { kind: 'skill' as const } : {}),
     })
   }
-  return [...listed.values()]
+  return markStackable([...listed.values()], stackable)
+}
+
+/** The commands with those `names` lists, what their agent stacks, marked; a skill already stacks. */
+export function markStackable(
+  commands: SlashCommand[],
+  names: readonly string[] | undefined,
+): SlashCommand[] {
+  if (!names || names.length === 0) return commands
+  return commands.map((command) =>
+    names.includes(command.name) && !isSkillCommand(command)
+      ? { ...command, stackable: true }
+      : command,
+  )
 }
 
 function parseTime(value: string | null | undefined, fallback: number): number {
@@ -1214,6 +1229,7 @@ export function mapSessionUpdate(
   update: acp.SessionUpdate,
   ctx: MapperContext,
   skills?: ReadonlySet<string>,
+  stackable?: readonly string[],
 ): MapperOutput {
   const out = new Output()
   switch (update.sessionUpdate) {
@@ -1236,7 +1252,7 @@ export function mapSessionUpdate(
     case 'available_commands_update':
       out.patches.push({
         op: 'session.update',
-        changes: { commands: mapCommands(update.availableCommands, skills) },
+        changes: { commands: mapCommands(update.availableCommands, skills, stackable) },
       })
       break
     case 'config_option_update':

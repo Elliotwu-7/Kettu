@@ -17,7 +17,7 @@ import {
 import { harnessOf } from '@shared/agents'
 import { carriedLevel, modelHasNoLevels } from '@shared/effort'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
-import { limitsForModel, modelOptionForValue } from '@shared/plan-limits'
+import { limitsHoldingModel, modelOptionForValue } from '@shared/plan-limits'
 import {
   defaultProviderModelId,
   offeredProviderModels,
@@ -148,6 +148,9 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
 
       const providerModels: WorkflowModel[] = []
       const seenProviderChoices = new Set<string>()
+      // Signed in to its own account, the agent has models to pick from without paying by the token.
+      const hasOwnModels =
+        listedModels.length > 0 && status.signIn !== 'required' && status.account?.kind !== 'none'
       if (providerCapable && providerCfg?.bindings.length) {
         for (const binding of providerCfg.bindings) {
           const provider = providersById.get(binding.providerId)
@@ -184,6 +187,7 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
               note: null,
               efforts: levels,
               ...(tier ? { tier } : {}),
+              ...(binding.auto && hasOwnModels ? { byDefault: true } : {}),
             })
           }
         }
@@ -278,7 +282,7 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
           if (officialDisabled) return []
           if (value !== null && decodeProviderModelChoice(value) !== null) return []
           const selected = modelOptionForValue(model, value)
-          return selected ? limitsForModel(status.limits, selected) : [...status.limits]
+          return selected ? limitsHoldingModel(status.limits, selected) : [...status.limits]
         },
         // A step names a tool by its name or its Marketplace entry's id.
         skills: new Set(

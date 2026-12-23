@@ -5,6 +5,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Alert02Icon, Cancel01Icon, ImageUploadIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { authorLink } from '@shared/listing-links'
+import { CATEGORIES } from '@shared/market-categories'
 import {
   LICENSE_ID,
   LISTING_EXAMPLES_MAX,
@@ -16,9 +18,9 @@ import {
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
-import { pageGlide } from '@renderer/lib/page-glide'
+import { sessionLinkProps } from '@renderer/features/session/open-link'
+import { pageGlide } from '@renderer/lib/row-glide'
 import { useHostScope } from '@renderer/stores/host-scope'
-import { CATEGORIES } from './publish-categories'
 import { Editable, type PublishMode } from './publish-page'
 
 const glideOptions = pageGlide('.pp-pop__r:not(:disabled)', '[data-on], :focus-visible')
@@ -216,6 +218,7 @@ function LinkLine({
   valid,
   invalidText,
   onChange,
+  tag,
   show,
 }: {
   mode: PublishMode
@@ -225,6 +228,7 @@ function LinkLine({
   valid: (text: string) => boolean
   invalidText: string
   onChange: (next: string | null) => void
+  tag: ReactNode
   show: (value: string) => ReactNode
 }) {
   const { t } = useTranslation('marketplace')
@@ -272,6 +276,7 @@ function LinkLine({
           {value ? show(value) : <span className="pp-ph">{t('publishPage.links.none')}</span>}
         </Editable>
       )}
+      {!editing && mode === 'edit' && value && tag}
     </div>
   )
 }
@@ -283,12 +288,15 @@ export function LinksBlock({
   homepage,
   onLicense,
   onHomepage,
+  tags,
 }: {
   mode: PublishMode
   license: string | null
   homepage: string | null
   onLicense: (next: string | null) => void
   onHomepage: (next: string | null) => void
+  /** What says where each came from. */
+  tags: Record<'license' | 'homepage', ReactNode>
 }) {
   const { t } = useTranslation('marketplace')
   return (
@@ -301,6 +309,7 @@ export function LinksBlock({
         valid={(text) => LICENSE_ID.test(text)}
         invalidText={t('publishPage.links.badLicense')}
         onChange={onLicense}
+        tag={tags.license}
         show={(value) => <span>{value}</span>}
       />
       <LinkLine
@@ -311,11 +320,17 @@ export function LinksBlock({
         valid={(text) => /^https:\/\/\S+$/.test(text) && text.length <= 2048}
         invalidText={t('publishPage.links.badHomepage')}
         onChange={onHomepage}
-        show={(value) => (
-          <a href={value} target="_blank" rel="noreferrer" data-selectable="">
-            {value}
-          </a>
-        )}
+        tag={tags.homepage}
+        show={(value) => {
+          const href = authorLink(value)
+          return href ? (
+            <a {...sessionLinkProps(href, null)} data-selectable="">
+              {href}
+            </a>
+          ) : (
+            <span data-selectable="">{value}</span>
+          )
+        }}
       />
     </div>
   )

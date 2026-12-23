@@ -1,6 +1,7 @@
 // Repository status and pull requests, as the git service in the agent host reports them.
 
 import type { Platform } from './platform'
+import type { ShownDiffEncoding } from './text-encoding'
 import {
   DEFAULT_PROJECT_NEW_SESSION_WORKSPACE,
   isProjectNewSessionWorkspace,
@@ -214,6 +215,11 @@ export interface GitStatus {
      */
     untrackedExact?: boolean
     conflicted: number
+    /**
+     * Distinct changed files, conflicts included: one with staged and unstaged changes counts
+     * once. Absent on older hosts; read it through `changedFileCount`.
+     */
+    changed?: number
     insertions: number
     deletions: number
   }
@@ -253,7 +259,13 @@ export type PushTarget =
   | { kind: 'noRemote' } // the repository has no remote at all
   | { kind: 'unknownRemote' } // several remotes and nothing says which one
   | { kind: 'localUpstream' } // the upstream is a branch of this repository
-  | { kind: 'otherName'; upstream: string } // push.default refuses an upstream of another name
+  | {
+      kind: 'otherName' // push.default refuses an upstream of another name
+      upstream: string
+      /** Set when the remote is pushed to another repository than it is fetched from. */
+      github?: { owner: string; repo: string } | null
+      gitlab?: GitLabRepository | null
+    }
 
 export interface CommitSummary {
   oid: string
@@ -338,6 +350,47 @@ export function isPullRequestReadyToMerge(
     pr.review !== 'review_required' &&
     pr.review !== 'changes_requested'
   )
+}
+
+export const MERGE_METHODS = ['squash', 'merge', 'rebase'] as const
+/** How a pull request is merged; `rebase` is a fast-forward merge on GitLab. */
+export type MergeMethod = (typeof MERGE_METHODS)[number]
+
+/** What keeps a pull request from being merged from Kettu. */
+export type MergeBlocker =
+  | 'notOpen'
+  | 'draft'
+  | 'conflicts'
+  | 'checksFailed'
+  | 'checksPending'
+  | 'checksUnknown'
+  | 'changesRequested'
+  | 'reviewRequired'
+  | 'discussions'
+  | 'behind'
+  | 'permission'
+  | 'queued' // already in the merge queue
+  | 'queue' // the repository merges through a queue
+  | 'methods' // no method is allowed
+  | 'blocked' // another rule of the repository
+  | 'unknown' // the platform has not worked it out yet
+
+/** How a pull request can be merged now, or what is missing. */
+export interface MergeOptions {
+  url: string
+  headOid: string | null
+  base: string
+  /** The methods the repository allows for this pull request. */
+  methods: MergeMethod[]
+  defaultMethod: MergeMethod | null
+  blocker: MergeBlocker | null
+}
+
+/** `data` of the error a refused or failed merge answers with. */
+export interface MergeFailure {
+  /** `stale`: it changed since the user saw it. `unconfirmed`: no answer says whether it merged. */
+  reason: 'stale' | 'blocked' | 'method' | 'permission' | 'rejected' | 'unconfirmed'
+  blocker?: MergeBlocker
 }
 
 export interface PullRequestAuthor {
@@ -465,6 +518,8 @@ export interface FileDiff {
   patch?: string
   /** Specific reason why no bounded patch preview could be built when `tooLarge` is true. */
   tooLargeReason?: FileDiffTooLargeReason
+  /** How the text was read; an older host leaves it out. */
+  encoding?: ShownDiffEncoding
 }
 
 /** A local branch, as the branch switcher lists it. */
@@ -580,6 +635,13 @@ export interface GlabHostAuthState {
   account: string | null
 }
 
+/**
+ * The variables gh takes a github.com token from, before any account it stores. Its
+ * `*_ENTERPRISE_TOKEN` ones only reach other hosts, which Kettu never asks gh about.
+ */
+export const GH_TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN'] as const
+export type GhTokenVariable = (typeof GH_TOKEN_VARIABLES)[number]
+
 /** Whether git, the GitHub/GitLab CLIs, and Gitee token are usable, for Settings > Git and the popover. */
 export interface GitTools {
   git: { found: boolean; version: string | null }
@@ -587,6 +649,11 @@ export interface GitTools {
     state: 'not-installed' | 'signed-out' | 'ready'
     version: string | null
     account: string | null
+    /**
+     * With `signed-out`, the variable whose invalid token hides an account gh stores that works.
+     * Older hosts never send it.
+     */
+    invalidTokenVariable?: GhTokenVariable
   }
   glab?: {
     state: 'not-installed' | 'signed-out' | 'ready'
@@ -1145,6 +1212,8 @@ export interface SessionWorktree {
   repositories?: WorktreeRepositoryRecord[]
   /** Repositories left behind after a partial removal (e.g. uncommitted changes). */
   kept?: WorktreeKeptRepository[]
+  /** Commits its removal left no branch for, until the app restarts. */
+  saved?: WorktreeSavedCommits[]
   state: WorktreeState
   failure?: WorktreeFailure // with state 'setup-failed'
   /**
@@ -1171,6 +1240,50 @@ export interface WorktreeRepositoryInspection {
   uncommitted: number
   unpushed: number
   merged: boolean
+  checkout?: string
+  commits?: WorktreeCommit[]
+  unsavedHead?: true
+  unsaved?: WorktreeUnsavedCommits
+  unlisted?: true
+  unreachable?: true
+}
+
+/** A commit as the question about removing a worktree lists it. */
+export interface WorktreeCommit {
+  oid: string
+  subject: string
+}
+
+/** The commits only the folder's own checkout leads to. */
+export interface WorktreeUnsavedCommits {
+  /** The other local branch checked out there, which keeps them; null when no branch does. */
+  branch: string | null
+  count: number
+  /** The newest of them. */
+  commits: WorktreeCommit[]
+}
+
+/** Commits a removal left no branch for, under a ref of Kettu's own until `until`. */
+export interface WorktreeSavedCommits {
+  repo: string
+  ref: string
+  count: number
+  until: number
+}
+
+/** How long removed commits stay reachable. */
+export const SAVED_COMMITS_DAYS = 30
+
+/** Why a repository of a worktree nobody was asked about stays on disk. */
+export interface WorktreeHold {
+  repo: string
+  path: string
+  /** `unknown`: it cannot be checked, such as on a drive that is not there. */
+  why: 'uncommitted' | 'unpushed' | 'unknown' | 'failed'
+  /** The files or commits. */
+  count?: number
+  /** What Git said, with `failed`. */
+  message?: string
 }
 
 /** A worktree's state when the user is asked what to remove. */
@@ -1187,6 +1300,21 @@ export interface WorktreeInspection {
   unpushed: number
   /** Every change of the branch is already in its base, by ancestry or as a squash merge. */
   merged: boolean
+  /** The commit checked out in the folder; absent when it cannot be read and from older hosts. */
+  checkout?: string
+  /** The newest of the branch's commits that are neither pushed nor merged. */
+  commits?: WorktreeCommit[]
+  /**
+   * Set when the folder has a commit checked out that is not the branch's and is neither pushed
+   * nor merged, or cannot be read.
+   */
+  unsavedHead?: true
+  /** With `unsavedHead`, when it can be read: the commits. */
+  unsaved?: WorktreeUnsavedCommits
+  /** Set when the folder is there but git no longer lists it, so its files cannot be checked. */
+  unlisted?: true
+  /** Set when the folder may be on a drive that is not there, so nothing says it is gone. */
+  unreachable?: true
   /** Per-repository inspection entries for a task-folder worktree. */
   repositories?: WorktreeRepositoryInspection[]
 }
@@ -1204,6 +1332,12 @@ export interface ProjectWorktreeSettings {
   repositories?: 'all' | string[]
   /** Project-level override for new sessions' default workspace; omitted or 'inherit' follows global. */
   defaultWorkspace?: ProjectNewSessionWorkspace
+  /**
+   * Lets a Bot start work that changes files on the project's current branch, without a worktree,
+   * when it asks for that. Hosts that know it always answer it; when a client leaves it out of a
+   * save, the host keeps what it has.
+   */
+  botsOnCurrentBranch?: boolean
 }
 
 export const DEFAULT_BRANCH_TEMPLATE = 'kettu/{slug}'
@@ -1276,20 +1410,101 @@ export function isValidBranchName(name: string): boolean {
   return name.split('/').every((part) => !part.startsWith('.') && !part.endsWith('.lock'))
 }
 
+interface GithubRepository {
+  owner: string
+  repo: string
+}
+
+/** Whether two remotes name one GitHub repository; GitHub ignores the case of both parts. */
+export function sameGithubRepository(a: GithubRepository, b: GithubRepository): boolean {
+  return (
+    a.owner.toLowerCase() === b.owner.toLowerCase() && a.repo.toLowerCase() === b.repo.toLowerCase()
+  )
+}
+
+/** Whether two remotes name one GitLab project. */
+export function sameGitlabProject(a: GitLabRepository, b: GitLabRepository): boolean {
+  return a.host === b.host && a.projectPath.toLowerCase() === b.projectPath.toLowerCase()
+}
+
+/** Where the branch is on its remote, also when a plain push would refuse its other name. */
+function pushedBranchOf(
+  status: Pick<GitStatus, 'remote' | 'push'>,
+): Pick<Extract<PushTarget, { kind: 'remote' }>, 'github' | 'gitlab' | 'branch'> | null {
+  const { push, remote } = status
+  if (push?.kind === 'remote') return push
+  if (push?.kind === 'otherName' && remote && push.upstream.startsWith(`${remote.name}/`)) {
+    const elsewhere = push.github || push.gitlab
+    return {
+      github: elsewhere ? (push.github ?? null) : remote.github,
+      gitlab: (elsewhere ? push.gitlab : remote.gitlab) ?? null,
+      branch: push.upstream.slice(remote.name.length + 1),
+    }
+  }
+  return null
+}
+
+/** The repository a branch's pull request belongs to, and its head there. */
+export interface PullRequestTarget {
+  repository: GithubRepository
+  /** The head as gh and GitHub name it: `branch`, or `owner:branch` from another repository. */
+  head: string
+  headOwner: string
+  branch: string
+  crossRepository: boolean
+}
+
+/**
+ * The pull request target of the checked out branch, for creating one and for finding it alike:
+ * the repository of the branch's remote unless `repository` names another. Null when the branch is
+ * pushed to no GitHub repository.
+ */
+export function pullRequestTargetOf(
+  status: Pick<GitStatus, 'remote' | 'push'>,
+  repository: GithubRepository | null = status.remote?.github ?? null,
+): PullRequestTarget | null {
+  const pushed = pushedBranchOf(status)
+  if (!repository || !pushed?.github) return null
+  const crossRepository = !sameGithubRepository(repository, pushed.github)
+  return {
+    repository,
+    head: crossRepository ? `${pushed.github.owner}:${pushed.branch}` : pushed.branch,
+    headOwner: pushed.github.owner,
+    branch: pushed.branch,
+    crossRepository,
+  }
+}
+
+/** The GitLab counterpart of `PullRequestTarget`. */
+export interface MergeRequestTarget {
+  project: GitLabRepository
+  branch: string
+  /** Whether the source branch is in another project; null when either may be. */
+  crossProject: boolean | null
+}
+
+export function mergeRequestTargetOf(
+  status: Pick<GitStatus, 'remote' | 'push' | 'head'>,
+): MergeRequestTarget | null {
+  const project = status.remote?.gitlab
+  if (!project || status.head.branch === null) return null
+  const pushed = pushedBranchOf(status)
+  if (!pushed?.gitlab) return { project, branch: status.head.branch, crossProject: null }
+  return {
+    project,
+    branch: pushed.branch,
+    crossProject: !sameGitlabProject(project, pushed.gitlab),
+  }
+}
+
 function isCrossRepoForkPush(status: Pick<GitStatus, 'remote' | 'push'>): boolean {
   const target = status.push?.kind === 'remote' ? status.push : null
   if (!target) return false
   if (status.remote?.github && target.github) {
-    return (
-      target.github.owner !== status.remote.github.owner ||
-      target.github.repo !== status.remote.github.repo
-    )
+    return !sameGithubRepository(target.github, status.remote.github)
   }
   if (status.remote?.gitlab && target.gitlab) {
-    return (
-      target.gitlab.host !== status.remote.gitlab.host ||
-      target.gitlab.projectPath !== status.remote.gitlab.projectPath
-    )
+    return !sameGitlabProject(target.gitlab, status.remote.gitlab)
   }
   return false
 }
@@ -1325,6 +1540,13 @@ export function isSamePullRequestBranch(
   return trimmedBase === trimmedHead
 }
 
+/** Distinct changed files, or the sum of the counts from an older host that sends no total. */
+export function changedFileCount(changes: GitStatus['changes']): number {
+  return (
+    changes.changed ?? changes.staged + changes.unstaged + changes.untracked + changes.conflicted
+  )
+}
+
 export interface DefaultBranchPendingWork {
   dirtyCount: number
   committableCount: number
@@ -1337,9 +1559,9 @@ export interface DefaultBranchPendingWork {
 export function defaultBranchPendingWork(
   status: Pick<GitStatus, 'changes' | 'upstream' | 'base' | 'operation'>,
 ): DefaultBranchPendingWork {
-  const { staged, unstaged, untracked, conflicted } = status.changes
-  const committableCount = staged + unstaged + untracked
-  const dirtyCount = committableCount + conflicted
+  const { conflicted } = status.changes
+  const dirtyCount = changedFileCount(status.changes)
+  const committableCount = dirtyCount - conflicted
   const aheadCount = status.upstream?.ahead ?? status.base?.ahead ?? 0
   return {
     dirtyCount,

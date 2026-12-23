@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ProxyHealthStatus } from '@shared/proxy-health'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { AgentManager } from './agents'
-import { isClaudeSignInError } from './claude/connection'
+import { isClaudeSignInError } from './claude/request-errors'
 import { AgentRequestError } from './connection'
 import { Diagnostics } from './diagnostics'
 import {
@@ -48,6 +48,14 @@ async function allocateClosedPort(): Promise<number> {
   const { port, close } = await startTcpServer()
   await close()
   return port
+}
+
+// The manager's own reads go straight to its limits part, past AgentManager.refreshLimits.
+function limitsSpy(agents: AgentManager) {
+  const { usageLimits } = agents as unknown as {
+    usageLimits: Pick<AgentManager, 'refreshLimits'>
+  }
+  return vi.spyOn(usageLimits, 'refreshLimits').mockResolvedValue(undefined)
 }
 
 function makeHostSettings(overrides: Partial<HostSettings> = {}): HostSettings {
@@ -1268,7 +1276,7 @@ describe('AgentManager false sign-in suppression during proxy outage', () => {
       proxyHealth: monitor,
     })
     agentsRef = agents
-    const refreshLimitsSpy = vi.spyOn(agents, 'refreshLimits').mockResolvedValue(undefined)
+    const refreshLimitsSpy = limitsSpy(agents)
 
     try {
       agents.signedIn('codex', { verified: true })
@@ -1397,7 +1405,7 @@ describe('AgentManager false sign-in suppression during proxy outage', () => {
       proxyHealth: monitor,
     })
     agentsRef = agents
-    const refreshLimitsSpy = vi.spyOn(agents, 'refreshLimits').mockResolvedValue(undefined)
+    const refreshLimitsSpy = limitsSpy(agents)
 
     try {
       agents.signedIn('codex', { verified: true })

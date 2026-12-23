@@ -15,7 +15,8 @@ import {
   resolveVirtualRowHeight,
   shouldTriggerVirtualReveal,
 } from '@shared/virtual-rows'
-import { paneGlide, VIRTUAL_GAPS } from '@renderer/features/shell/pane-glide'
+import { rowGlide, virtualGaps } from '@renderer/lib/row-glide'
+import { useUiScale } from '@renderer/lib/ui-scale'
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { cn } from '@renderer/lib/utils'
 
@@ -26,10 +27,11 @@ import { cn } from '@renderer/lib/utils'
 export type RowKey = (index: number, event: KeyboardEvent) => number | null
 
 /** The hover fill the file rows of a list share. */
-const FILE_ROWS_GLIDE = paneGlide('.kp-node:not(.kp-node--edit)', {
-  own: '[aria-current], [data-chosen], [data-drop]',
-  gaps: VIRTUAL_GAPS,
-})
+const FILE_ROWS_GLIDE = rowGlide(
+  '.kp-node:not(.kp-node--edit)',
+  '[aria-current], [data-chosen], [data-drop]',
+  virtualGaps,
+)
 
 /** Scrolls the list just enough to show the row. */
 function revealRow(el: HTMLElement, index: number, rowHeight: number, count: number): void {
@@ -72,7 +74,7 @@ export function VirtualRows({
   scrollTo?: number | null
   /** Monotonic reveal token; when provided, `scrollTo` only scrolls once per non-null key. */
   scrollKey?: string | number | null
-  /** Every row's height, when it is not the tree's. */
+  /** Every row's height at the default interface text size, when it is not the tree's. */
   rowHeight?: number
   className?: string
   /** Where the list starts scrolled to, as `onScrollTop` reported it before. */
@@ -83,10 +85,10 @@ export function VirtualRows({
   role?: 'tree'
   label?: string
   /** Attaches the rows' hover fill, when they are not file rows; it must keep its identity. */
-  glide?: ReturnType<typeof paneGlide>
+  glide?: ReturnType<typeof rowGlide>
   children: (index: number, tabIndex: number | undefined) => ReactNode
 }) {
-  const effectiveRowHeight = resolveVirtualRowHeight(rowHeight)
+  const effectiveRowHeight = resolveVirtualRowHeight(rowHeight) * useUiScale()
   const box = useRef<HTMLDivElement>(null)
   const rowsBox = useRef<HTMLDivElement>(null)
   const rowHeightRef = useRef(effectiveRowHeight)
@@ -95,6 +97,16 @@ export function VirtualRows({
   const revealedKeyRef = useRef<string | number | null>(null)
   useLayoutEffect(() => {
     rowHeightRef.current = effectiveRowHeight
+  }, [effectiveRowHeight])
+  // A new row height keeps the rows in view where they were.
+  const drawnRowHeight = useRef(effectiveRowHeight)
+  useLayoutEffect(() => {
+    const el = box.current
+    const previous = drawnRowHeight.current
+    drawnRowHeight.current = effectiveRowHeight
+    if (el && previous !== effectiveRowHeight) {
+      el.scrollTop = (el.scrollTop * effectiveRowHeight) / previous
+    }
   }, [effectiveRowHeight])
   const [startTop] = useState(initialScroll)
   const [view, setView] = useState({ top: initialScroll, height: 0 })

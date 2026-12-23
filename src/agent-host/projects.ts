@@ -37,6 +37,7 @@ import {
 import { validateProjectScripts, type ProjectScript } from '@shared/project-scripts'
 import { DEFAULT_WORKTREE_SETTINGS, type ProjectWorktreeSettings } from '@shared/git'
 import type { Platform } from '@shared/platform'
+import type { LinkFolderAdd } from '@shared/files'
 import { invalidParams, notFound } from './errors'
 import type { Exec } from './git/exec'
 import { t } from './i18n'
@@ -56,6 +57,8 @@ import {
   type WatchFolder,
 } from './project-repositories'
 import { detectProjectIcons, prepareProjectIconImage, ProjectIconCache } from './project-icons'
+import { moveClientPath } from '@shared/client-moves'
+import { newMoves, type ProjectFolderMove } from '@shared/project-move'
 import type { JsonFile, ProjectRecord, ProjectsFile } from './storage'
 
 export const PROJECT_NAME_MAX = 200
@@ -74,6 +77,8 @@ export interface ProjectsDeps {
   /** Replaces the folder watching that keeps the found repositories current, for tests. */
   watchFolder?: WatchFolder
   rescanDebounceMs?: number
+  /** The changes of a project's folder made here, for the clients that keep something by it. */
+  moves?: readonly ProjectFolderMove[]
   /** Optional guard run before registering a new project or adding a new project folder. */
   checkFolder?: (canonical: string) => void
 }
@@ -85,6 +90,8 @@ export interface ProjectUpdate {
   ignoreRepositories?: string[]
   scripts?: ProjectScript[]
   groupId?: string | null
+  /** Checks the canonical path of each folder `folders` adds, and throws to refuse it. */
+  checkNewFolder?: (canonical: string) => Promise<void>
 }
 
 /** Most recent real activity timestamp (ms) per normalized project key and for scratch sessions. */
@@ -113,6 +120,7 @@ export class Projects {
   private pinnedSessionSort: PinnedSessionSortMode | undefined
   private pinnedSessionOrder: string[] | undefined
   private pinnedProjectOrder: string[] | undefined
+  private followedMoves: string[] = []
   private missing = new Map<string, boolean>()
   private listeners = new Set<
     (projects: Project[], noProject: NoProject, projectGroups: ProjectGroup[]) => void
@@ -259,6 +267,7 @@ export class Projects {
     this.pinnedSessionOrder = file.pinnedSessionOrder ? [...file.pinnedSessionOrder] : undefined
     const loadedPinnedOrder = this.normalizePinnedProjectOrder(file.pinnedProjectOrder ?? [])
     this.pinnedProjectOrder = loadedPinnedOrder.length > 0 ? loadedPinnedOrder : undefined
+    this.followedMoves = [...(file.followedMoves ?? [])]
     this.iconDataUrls.clear()
     await Promise.all([this.hydrateIcons(), this.refreshMissing(false)])
   }
@@ -349,6 +358,9 @@ export class Projects {
         : Array.isArray(record.worktree?.repositories)
           ? { worktreeRepositories: [...record.worktree.repositories] }
           : {}),
+      ...(record.worktree?.botsOnCurrentBranch === true
+        ? { botsOnCurrentBranch: true as const }
+        : {}),
       ...this.repositoryField(record),
     }
   }
@@ -457,6 +469,11 @@ export class Projects {
   list(snapshot?: ProjectActivitySnapshot): Project[] {
     const effectiveSnapshot = snapshot ?? this.activityLookup?.()
     return this.ordered().map((record) => this.toProject(record, effectiveSnapshot))
+  }
+
+  /** Every project's folder and name, archived ones included, without working out anything else. */
+  named(): { path: string; name: string }[] {
+    return this.records.map(({ path, name }) => ({ path, name }))
   }
 
   /** The list with each project's repositories, scanning the projects not scanned yet. */
@@ -881,6 +898,7 @@ export class Projects {
         this.pinnedProjectOrder && this.pinnedProjectOrder.length > 0
           ? [...this.pinnedProjectOrder]
           : null,
+      ...(this.deps.moves?.length ? { folderMoves: [...this.deps.moves] } : {}),
     }
   }
 
@@ -1025,6 +1043,20 @@ export class Projects {
     return this.toProject(created)
   }
 
+  /** The projects as they are stored, archived ones too. */
+  known(): { path: string; name: string; folders?: string[] }[] {
+    return this.records.map(({ path, name, folders }) => ({
+      path,
+      name,
+      ...(folders ? { folders } : {}),
+    }))
+  }
+
+  /** Throws when a folder may not be a project's, as adding it would. */
+  assertAllowed(canonical: string): void {
+    this.deps.checkFolder?.(canonical)
+  }
+
   /** The stored project for a primary path that may no longer exist, matched without realpath. */
   matchPrimary(value: string): ProjectRecord {
     if (!isAbsolutePath(value, this.deps.platform)) {
@@ -1045,6 +1077,25 @@ export class Projects {
     const record = this.find(api.resolve(value))
     if (!record) throw notFound(t('project.noProject', { path: value }))
     return record
+  }
+
+  /** Whether the canonical folder `target`, which a link in the folder `root` leads to, can join its project. */
+  linkFolderAdd(root: string, target: string): LinkFolderAdd {
+    const record = this.find(root)
+    if (!record) return { state: 'no-project' }
+    const { platform } = this.deps
+    const within = this.foldersOf(record).find(
+      (folder) => samePath(target, folder, platform) || isInside(target, folder, platform),
+    )
+    if (within !== undefined) return { state: 'added', within }
+    const owner = this.find(target)
+    if (owner) return { state: 'other-project', name: owner.name }
+    try {
+      this.deps.checkFolder?.(target)
+    } catch {
+      return { state: 'restricted' }
+    }
+    return { state: 'ok' }
   }
 
   /**
@@ -1101,6 +1152,7 @@ export class Projects {
         }
         if (existing === undefined) {
           this.deps.checkFolder?.(canonical)
+          await changes.checkNewFolder?.(canonical)
         }
         seen.add(key)
         nextMissing.set(key, isMissing)
@@ -1288,6 +1340,7 @@ export class Projects {
       ...(storedDefault === 'local' || storedDefault === 'worktree'
         ? { defaultWorkspace: storedDefault }
         : {}),
+      botsOnCurrentBranch: stored.botsOnCurrentBranch === true,
     }
   }
 
@@ -1307,9 +1360,22 @@ export class Projects {
     if (settings.defaultWorkspace === 'local' || settings.defaultWorkspace === 'worktree') {
       differs.defaultWorkspace = settings.defaultWorkspace
     }
+    // A client that does not know the setting leaves it out, which must not change it.
+    if (settings.botsOnCurrentBranch ?? record.worktree?.botsOnCurrentBranch) {
+      differs.botsOnCurrentBranch = true
+    }
     if (Object.keys(differs).length > 0) record.worktree = differs
     else delete record.worktree
     this.changed()
+  }
+
+  /** Changes only the settings given, and gives them all as they are then. */
+  updateWorktreeSettings(
+    value: string,
+    changes: Partial<ProjectWorktreeSettings>,
+  ): ProjectWorktreeSettings {
+    this.setWorktreeSettings(value, { ...this.worktreeSettings(value), ...changes })
+    return this.worktreeSettings(value)
   }
 
   /** Scans common logo and favicon paths inside the project's primary folder. */
@@ -1490,6 +1556,18 @@ export class Projects {
     this.changed()
   }
 
+  /** Has the pinned projects of other hosts follow the moves made there, each once. */
+  followMoves(moves: readonly ProjectFolderMove[]): void {
+    const fresh = newMoves(moves, this.followedMoves)
+    if (fresh.length === 0) return
+    for (const move of fresh) {
+      const next = this.pinnedProjectOrder?.map((entry) => moveClientPath(entry, move) ?? entry)
+      this.pinnedProjectOrder = next && [...new Set(next)]
+    }
+    this.followedMoves = [...this.followedMoves, ...fresh.map(({ id }) => id)]
+    this.changed()
+  }
+
   private canonicalPinnedOrderEntry(entry: string): string {
     if (isSpecialPinnedKey(entry)) return entry
     const api = this.deps.platform === 'win32' ? path.win32 : path.posix
@@ -1634,6 +1712,7 @@ export class Projects {
       ...(this.pinnedProjectOrder && this.pinnedProjectOrder.length > 0
         ? { pinnedProjectOrder: [...this.pinnedProjectOrder] }
         : {}),
+      ...(this.followedMoves.length > 0 ? { followedMoves: [...this.followedMoves] } : {}),
     })
     this.notify()
   }

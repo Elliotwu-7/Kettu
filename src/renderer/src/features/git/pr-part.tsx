@@ -25,7 +25,12 @@ import { longAgo, shortDuration } from '@renderer/lib/format'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { forgeToolStateOf, glabStateOf, useGitStore } from '@renderer/stores/git'
+import {
+  forgeToolStateOf,
+  ghInvalidTokenOf,
+  glabStateOf,
+  useGitStore,
+} from '@renderer/stores/git'
 import { openSettings } from '@renderer/stores/view'
 import { CopyButton } from './copy-button'
 import { PrIcon } from './pr-icon'
@@ -53,6 +58,7 @@ export function PullRequestPart({
   const sessionId = useLinkSessionId()
   const hostId = hostOfPath(status.projectPath)
   const gh = useGitStore((s) => forgeToolStateOf(s, hostId, status))
+  const invalidToken = useGitStore((s) => ghInvalidTokenOf(s, hostId))
   const glab = useGitStore((s) => glabStateOf(s, hostId, status.remote?.gitlab))
   const remoteHost = remoteHostOf(status.remote)
   if (!remoteHost) return null
@@ -183,6 +189,7 @@ export function PullRequestPart({
     )
   }
   if (gh === 'signed-out') {
+    if (invalidToken) return <Note>{t('prPart.invalidToken', { variable: invalidToken })}</Note>
     return (
       <Note
         action={

@@ -236,6 +236,37 @@ export function limitsForModel(
     .map((entry) => entry.limit)
 }
 
+/**
+ * Whether the agent itself says using its current model takes nothing from the plan, as Devin's
+ * model selector does with "Free" in a model's description. Which models are free depends on the
+ * plan and on promotions, so no names are listed here; without such a word the answer is no, and
+ * only a turn the limit really stopped tells.
+ */
+export function modelOutsidePlan(model: ConfigOption | undefined): boolean {
+  const value = typeof model?.value === 'string' ? model.value.trim() : ''
+  if (!value) return false
+  const choice = model?.choices?.find((c) => c.value === value)
+  return (choice?.description ?? '')
+    .split(/[\n|,;()\u00b7\u2022]/)
+    .some((part) => part.trim().toLowerCase() === 'free')
+}
+
+/**
+ * The windows of `limitsForModel` that can stop the model: a plan-wide window cannot stop one the
+ * plan does not count, while a window of the model's own still can. For showing how full a plan
+ * is, use `limitsForModel`.
+ */
+export function limitsHoldingModel(
+  limits: readonly PlanLimit[],
+  model: ConfigOption | undefined,
+): PlanLimit[] {
+  const applicable = limitsForModel(limits, model)
+  if (!model || !modelOutsidePlan(model)) return applicable
+  // Without a chosen model only the plan-wide windows apply.
+  const planWide = new Set(limitsForModel(limits, { ...model, value: '' }))
+  return applicable.filter((limit) => !planWide.has(limit))
+}
+
 /** Explicit network, transport, proxy, DNS, timeout, or EOF errors that are never plan limits. */
 const NON_LIMIT_NETWORK_ERROR_RE =
   /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EPIPE|ERR_SOCKET_CLOSED|ERR_SSL|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET)\b|\b(?:unexpected\s+eof|eof)\b|network\s+(?:error|is\s+unreachable|unreachable|changed|offline|timeout)|host\s+is\s+unreachable|no\s+route\s+to\s+host|no\s+such\s+host|temporary\s+failure\s+in\s+name\s+resolution|getaddrinfo|dns\s+(?:lookup|resolution|error|fail)|dial\s+tcp|connection\s+(?:reset|refused|closed|aborted|timed\s*out|dropped|lost|failed|terminated)|socket\s+(?:hang\s+up|closed|reset|timeout)|broken\s+pipe|fetch\s+failed|error\s+connecting\s+to|timed\s+out|i\/o\s+timeout|tls\s+handshake\s+timeout|context\s+deadline\s+exceeded|client\.timeout|request\s+timeout|gateway\s+timeout|proxyconnect|proxy\s+(?:error|connection|timeout)|tunneling\s+socket\s+could\s+not\s+be\s+established|unable\s+to\s+verify\s+the\s+first\s+certificate|self[- ]signed\s+certificate|certificate\s+has\s+expired|internet\s+connection|网络连接|网络异常|网络错误|网络不可达|连接超时|请求超时|连接中断|连接已断开|连接被拒绝|无法连接|代理连接|没有在\s*\d+\s*秒内给出回复/i
@@ -285,7 +316,7 @@ const QUOTA_EXHAUSTED_CODE_RE =
   /^(?:.*_quota_(?:exceeded|exhausted|reached)|quota_(?:exceeded|exhausted|reached)|insufficient_quota|.*_usage_limit_(?:reached|exceeded)|usage_limit_(?:reached|exceeded)|usageLimitExceeded|plan_limit_(?:reached|exceeded)|sessionBudgetExceeded|projectSpendLimitExceeded|organizationSpendLimitExceeded)$/i
 
 const EXPLICIT_QUOTA_EXHAUSTED_RE =
-  /\b(?:individual|third[- ]party|model|plan|weekly|daily|monthly|5[- ]?hour|usage|api\s*key)?\s*quota\s+(?:reached|exhausted|exceeded|depleted|limit\s+(?:reached|exceeded))\b|\b(?:you(?:'ve| have)\s+)?(?:hit|reached|exceeded)\s+(?:your\s+)?(?:(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage|current)\s+)?(?:usage\s+)?(?:limit|quota)\b|\b(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage)\s+limit\s+(?:reached|exceeded|hit|exhausted)\b|(?:API\s*key|账号|套餐|模型|周期|今日|本周|本月|5\s*小时|五小时)?(?:额度|配额|用量限额|套餐限额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|超限|用尽)|已达(?:到)?(?:套餐|使用|用量|周期|5\s*小时|每周)?限额/i
+  /\b(?:individual|third[- ]party|model|plan|weekly|daily|monthly|5[- ]?hour|usage|api\s*key)?\s*quota\s+(?:reached|exhausted|exceeded|depleted|limit\s+(?:reached|exceeded))\b|\b(?:you(?:'ve| have)\s+)?(?:hit|reached|exceeded)\s+(?:your\s+)?(?:(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage|current)\s+)?(?:usage\s+)?(?:limit|quota)\b|\b(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage)\s+limit\s+(?:(?:has\s+been|is|was)\s+)?(?:reached|exceeded|hit|exhausted)\b|(?:API\s*key|账号|套餐|模型|周期|今日|本周|本月|5\s*小时|五小时)?(?:额度|配额|用量限额|套餐限额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|超限|用尽)|已达(?:到)?(?:套餐|使用|用量|周期|5\s*小时|每周)?限额/i
 
 const ACCOUNT_DISABLED_CODE_RE =
   /^(?:account_disabled|account_suspended|account_deactivated|account_banned|account_terminated|account_closed|user_disabled|organization_disabled|api_key_disabled)$/i
@@ -305,7 +336,7 @@ const AGY_OUT_OF_CREDIT_RE =
   /ai\s+credits?\s+balance\s+is\s+too\s+low|credit\s+balance\s+is\s+too\s+low|insufficient\s+balance/i
 
 const AGY_QUOTA_REACHED_RE =
-  /\b(?:individual|third[- ]party|model|plan|weekly|daily|5[- ]?hour|usage)?\s*quota\s+(?:reached|exhausted|exceeded|limit\s+(?:reached|exceeded))\b|(?:API\s*key|账号|套餐|模型)?(?:额度|配额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|用尽)/i
+  /\b(?:individual|third[- ]party|model|plan|weekly|daily|5[- ]?hour|usage)?\s*quota\s+(?:reached|exhausted|exceeded|limit\s+(?:reached|exceeded))\b|\b(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage)\s+limit\s+(?:(?:has\s+been|is|was)\s+)?(?:reached|exceeded|hit|exhausted)\b|(?:API\s*key|账号|套餐|模型)?(?:额度|配额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|用尽)/i
 
 const AGY_RESOURCE_EXHAUSTED_RE = /\b(?:RESOURCE_EXHAUSTED|ResourceExhausted)\b/i
 const AGY_HTTP_429_RE = /\b429\b/
@@ -904,7 +935,7 @@ export function holdingLimit(
   model: ConfigOption | undefined,
   now: number,
 ): { limit: PlanLimit; reached: boolean } | null {
-  const current = limitsForModel(limits, model).filter(
+  const current = limitsHoldingModel(limits, model).filter(
     (limit) => limit.resetsAt === null || limit.resetsAt > now,
   )
   const anyHasCapacity = current.some(hasActiveCapacity)

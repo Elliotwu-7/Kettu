@@ -39,6 +39,7 @@ import { loadSiteIcons, useSiteIcon } from '@renderer/stores/site-icons'
 import { shortLinkPath, type Chip } from './chips'
 import { MODE_GLYPH, modeLook } from './modes'
 import { useSessionMentionDeleted } from './session-mentions'
+import { useLevelName } from './level-name'
 import { Glyph } from '@renderer/features/shell/glyph'
 
 /** How a chip stands: as typed, under the pointer, chosen in the text, or naming what is gone. */
@@ -47,7 +48,8 @@ export type ChipState = 'default' | 'selected'
 /**
  * A chip as the composer and the thread draw it: raised in the card's white with an icon that
  * says what it is, 24 px high in the composer and 22 px in a sent message (`surface`), whose
- * lines are tighter. The command is no box: text in the control blue, without an icon.
+ * lines are tighter. A command is no box: text in the control blue, without an icon, unless it
+ * stacks with others, when each is a capsule of its own to remove.
  */
 export function ChipView({
   chip,
@@ -83,11 +85,11 @@ export function ChipView({
         // instead of shifting it out of the line box with `-top-px`, so `Clamp` (`overflow-hidden`)
         // never clips the top edge and inset hairlines keep all four strokes inside the box.
         'relative inline-flex items-center align-middle text-ui leading-5 whitespace-nowrap text-primary transition-[background-color,border-color,box-shadow] duration-(--duration-fast)',
-        chip.kind === 'command'
+        chip.kind === 'command' && !chip.stackable
           ? 'max-w-65 gap-1.25 font-medium text-control-on'
           : chip.kind === 'quote'
             ? cn(
-                'mx-0.5 mb-0.5 h-6 max-w-62 gap-1.25 rounded-md border pr-1.25 pl-1.75 text-[12.5px] leading-5',
+                'mx-0.5 mb-0.5 h-6 max-w-62 gap-1.25 rounded-md border pr-1.25 pl-1.75 text-[calc(12.5px*var(--ui-scale))] leading-5',
                 chip.quote.entryId ? 'cursor-pointer' : 'cursor-default',
                 state === 'selected'
                   ? 'border-transparent bg-[color-mix(in_srgb,var(--control-on)_6%,var(--bg-subtle))] shadow-[inset_0_0_0_1.5px_var(--control-on)]'
@@ -96,7 +98,13 @@ export function ChipView({
             : cn(
                 'mx-0.5 mb-0.5 gap-1.5 rounded-[7px]',
                 chip.kind === 'model' ? 'max-w-110 pr-1.5 pl-1.25' : 'max-w-80',
-                chip.kind === 'bot' ? 'pr-2 pl-1' : chip.kind === 'model' ? '' : 'pr-2 pl-1.5',
+                chip.kind === 'bot'
+                  ? 'pr-2 pl-1'
+                  : chip.kind === 'model'
+                    ? ''
+                    : chip.kind === 'command'
+                      ? 'pr-1.25 pl-2'
+                      : 'pr-2 pl-1.5',
                 surface ? 'h-5.5' : 'h-6',
                 missing
                   ? 'text-tertiary outline-1 -outline-offset-1 outline-border-strong outline-dashed'
@@ -104,7 +112,7 @@ export function ChipView({
                     ? 'bg-[color-mix(in_srgb,var(--control-on)_6%,var(--bg-raised))] shadow-[inset_0_0_0_1.5px_var(--control-on)]'
                     : chip.kind === 'bot' || chip.kind === 'session' || chip.kind === 'model'
                       ? 'bg-[color-mix(in_srgb,var(--control-on)_9%,var(--bg-raised))] shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--control-on)_34%,var(--border-default)),var(--elevation-raised)] hover:shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--control-on)_52%,var(--border-strong)),var(--elevation-raised)]'
-                      : chip.kind === 'skill'
+                      : chip.kind === 'skill' || chip.kind === 'command'
                         ? 'bg-[color-mix(in_srgb,var(--control-on)_6%,var(--bg-raised))] shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--control-on)_28%,var(--border-default)),var(--elevation-raised)] hover:shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--control-on)_45%,var(--border-strong)),var(--elevation-raised)]'
                         : 'bg-raised shadow-[inset_0_0_0_0.5px_var(--border-default),var(--elevation-raised)] hover:shadow-[inset_0_0_0_0.5px_var(--border-strong),var(--elevation-raised)]',
               ),
@@ -181,6 +189,27 @@ function QuoteBody({ chip }: { chip: Extract<Chip, { kind: 'quote' }> }) {
         tabIndex={-1}
         data-chip-remove=""
         aria-label={t('chips.removeQuote')}
+        className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-tertiary transition-colors hover:bg-selected hover:text-primary"
+      >
+        <Glyph icon={Cancel01Icon} className="size-2.75" />
+      </button>
+    </>
+  )
+}
+
+function StackedCommandBody({ name }: { name: string }) {
+  const { t } = useTranslation('composer')
+  return (
+    <>
+      <span className="min-w-0 truncate font-medium text-control-on">
+        <span className="text-control-on/55">/</span>
+        {name}
+      </span>
+      <button
+        type="button"
+        tabIndex={-1}
+        data-chip-remove=""
+        aria-label={t('chips.removeCommand', { name })}
         className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-tertiary transition-colors hover:bg-selected hover:text-primary"
       >
         <Glyph icon={Cancel01Icon} className="size-2.75" />
@@ -277,7 +306,9 @@ function ModelBody({
   const modeLabel = chip.model.modeLabel ?? modeId
   const look = modeId ? modeLook(modeId) : null
   const modeIsFull = Boolean(modeId && (look === 'full' || isFullAccessMode(modeId)))
-  const effortLabel = chip.model.effortLabel ?? chip.model.effort ?? null
+  const levelName = useLevelName()
+  const effort = chip.model.effort ?? chip.model.effortLabel
+  const effortLabel = effort ? levelName(effort, chip.model.effortLabel) : null
 
   return (
     <>
@@ -323,6 +354,7 @@ function ChipBody({ chip, missing, surface }: { chip: Chip; missing: boolean; su
     return <SessionBody chip={chip} missing={missing} surface={surface} />
   if (chip.kind === 'model') return <ModelBody chip={chip} surface={surface} />
   if (chip.kind === 'command') {
+    if (chip.stackable) return <StackedCommandBody name={chip.name} />
     return (
       <span>
         <span className="text-control-on/55">/</span>

@@ -12,6 +12,7 @@ import {
   type AgentOwnPlugins,
   type BuiltinSkillInfo,
   type CatalogServer,
+  type CatalogSkill,
   type CommandsAndRolesResult,
   type ConnectStart,
   type MarketCatalog,
@@ -20,6 +21,7 @@ import {
   type MarketKeyState,
   type MarketKeysPatch,
   type MarketSearch,
+  type LocalSkillSource,
   type MarketSkillRepository,
   type MarketSkills,
   type SkillRecentUpdate,
@@ -90,6 +92,7 @@ export interface CommunityListingState {
 
 /** The registry's search shortest and longest query, as the host takes it. */
 export const SEARCH_MIN = 3
+const REPOSITORIES_AT_ONCE = 4
 export const SEARCH_MAX = 100
 
 /** Runtime filter value for Discover > Plugins. */
@@ -176,6 +179,11 @@ export interface MarketplaceStore {
   /** Upstream update check results for managed skills, indexed by skill ID. */
   skillUpdates: Record<string, SkillUpdateInfo>
   skillUpdatesLoading: boolean
+  /**
+   * How the skills added from local folders compare with them, by skill id. One without such a
+   * folder is absent, and so is every one of a host too old to compare.
+   */
+  localSkillSources: Record<string, LocalSkillSource>
   /** Host-tracked Skill last-used timestamps; null until loaded or on older hosts. */
   skillUsage: SkillUsageSnapshot | null
   /** Recent 7-day Skill updates that can be rolled back on the host. */
@@ -199,6 +207,8 @@ export interface MarketplaceStore {
   communityInstalled: CommunityInstalled | null
   /** What is being installed or changed, by `busyKey`. */
   busy: string[]
+  /** How many files of a skill being installed are read, by its `busyKey`, once the host says. */
+  skillProgress: Record<string, { done: number; total: number }>
   /** What the directory's search field holds, kept while a listing shows. */
   query: string
   /** Active publisher filter for Discover > Skills (defaults to `all`), preserved across navigation. */
@@ -256,6 +266,10 @@ export interface MarketplaceStore {
   loadCommunityInstalled(refresh?: boolean): Promise<void>
   /** Checks upstream updates for managed skills in batch. */
   checkSkillUpdates(ids?: string[]): Promise<void>
+  /** Compares the skills added from local folders with them, on the host; all without `ids`. */
+  loadLocalSkillSources(ids?: string[]): Promise<void>
+  /** Notes that skills match their folders, over any comparison still on its way. */
+  markLocalSkillsSynced(ids: readonly string[]): void
   /** Clears a skill's cached update entry and supersedes any earlier in-flight check for it. */
   clearSkillUpdate(skillId: string): void
   /** Loads per-skill usage timestamps and recent 7-day rollbackable updates from the host. */
@@ -278,15 +292,26 @@ function withRepository(skills: MarketSkills, read: MarketSkillRepository): Mark
   const repositories = (skills.repositories ?? []).map((r) =>
     r.id === read.repository.id ? read.repository : r,
   )
-  const of = (id: string) => skills.catalog.filter((skill) => skill.id.startsWith(`${id}:`))
+  const byRepository = new Map<string, CatalogSkill[]>()
+  for (const skill of skills.catalog) {
+    const id = skill.id.slice(0, skill.id.indexOf(':'))
+    const listed = byRepository.get(id)
+    if (listed) listed.push(skill)
+    else byRepository.set(id, [skill])
+  }
   const failed = repositories.filter((r) => r.error !== null)
   return {
     ...skills,
     repositories,
-    catalog: repositories.flatMap((r) => (r.id === read.repository.id ? read.skills : of(r.id))),
+    catalog: repositories.flatMap((r) =>
+      r.id === read.repository.id ? read.skills : (byRepository.get(r.id) ?? []),
+    ),
     error: failed.length === 0 ? null : failed.map((r) => `${r.id}: ${r.error ?? ''}`).join('; '),
   }
 }
+
+/** The least wait before repositories GitHub's limit refused are read again. */
+const RETRY_AT_LEAST_MS = 60_000
 
 /** The key of an install or change under way: an MCP server's, a skill's or a plugin's. */
 export const busyKey = (kind: 'mcp' | 'skill' | 'community' | 'plugin', id: string): string =>
@@ -324,6 +349,24 @@ export function createMarketplaceStore(
   let pluginsRead = 0
   let skillsRead = 0
   const skillRepoReads = new Map<string, number>()
+  let skillsRetry: ReturnType<typeof setTimeout> | undefined
+  /** Reads the repositories GitHub's limit refused again once it resets. */
+  const retrySkillsLater = (get: () => MarketplaceStore) => {
+    clearTimeout(skillsRetry)
+    const limited = () => (get().skills?.repositories ?? []).filter((r) => r.retryAt !== undefined)
+    const first = Math.min(...limited().map((r) => r.retryAt!))
+    if (first === Infinity) return
+    // A computer whose clock is behind refuses once more, so never ask in quick succession.
+    skillsRetry = setTimeout(
+      () => {
+        void (async () => {
+          for (const r of limited()) await get().loadSkillRepository(r.id)
+          retrySkillsLater(get)
+        })()
+      },
+      Math.max(first - Date.now(), RETRY_AT_LEAST_MS),
+    )
+  }
   const listingReads = new Map<string, number>()
   // By scope key; a first page read voids any read of the same scope still on its way.
   const communityReads = new Map<string, number>()
@@ -339,6 +382,9 @@ export function createMarketplaceStore(
   // never overwrites a newer targeted check or resurrects a cleared entry.
   const skillUpdateVersions = new Map<string, number>()
   let skillUpdatesAt = 0
+  let localSourcesRead = 0
+  // The latest comparison or sync of each skill, so an answer from before a sync is dropped.
+  const localSourceVersions = new Map<string, number>()
   let skillUsageRead = 0
   let commandsAndRolesRead = 0
   let builtinSkillsRead = 0
@@ -550,6 +596,7 @@ export function createMarketplaceStore(
     skillsLoading: false,
     skillUpdates: {},
     skillUpdatesLoading: false,
+    localSkillSources: {},
     skillUsage: null,
     recentSkillUpdates: [],
     lastCheckedAt: null,
@@ -562,6 +609,7 @@ export function createMarketplaceStore(
     featuredPicks: null,
     communityInstalled: null,
     busy: [],
+    skillProgress: {},
     query: '',
     skillPublisher: 'all',
     pluginRuntime: 'all',
@@ -577,7 +625,7 @@ export function createMarketplaceStore(
       }
       if (!s.skillsLoading) {
         if (!s.skills) void s.loadSkills(false, true)
-        else if (s.skills.error || old('skills')) void s.loadSkills()
+        else if (s.skills.error || old('skills')) void s.loadSkills(false, true)
       }
       if (s.plugins === null) void s.loadPlugins()
       s.ensureCommunity({})
@@ -999,20 +1047,32 @@ export function createMarketplaceStore(
       const id = ++skillsRead
       set({ skillsLoading: true, skillsError: null })
       try {
-        const skills = await request('market.skills', params(refresh, cached))
+        let skills = await request('market.skills', params(false, cached || refresh))
+        // A host that reads no repository on its own reads them all again.
+        if (refresh && !skills.repositories)
+          skills = await request('market.skills', params(true, false))
         if (id !== skillsRead) return
-        set({ skills, skillsLoading: !!skills.stale })
-        if (!skills.stale) {
+        const again = refresh && !!skills.repositories
+        set({ skills, skillsLoading: again || !!skills.stale })
+        retrySkillsLater(get)
+        if (!again && !skills.stale) {
           readAt.skills = Date.now()
           return
         }
         // Each repository is listed as soon as it is read, instead of once the slowest is.
-        const behind = skills.repositories?.filter((r) => !r.read || r.stale)
+        const behind = skills.repositories?.filter((r) => again || !r.read || r.stale)
         if (!behind) {
           void get().loadSkills()
           return
         }
-        await Promise.all(behind.map((r) => get().loadSkillRepository(r.id)))
+        // As many at once as the host reads, so none waits for its turn past the request's time.
+        const queue = [...behind]
+        const next = async (): Promise<void> => {
+          for (let r = queue.shift(); r && id === skillsRead; r = queue.shift()) {
+            await get().loadSkillRepository(r.id, again)
+          }
+        }
+        await Promise.all(Array.from({ length: REPOSITORIES_AT_ONCE }, next))
         if (id !== skillsRead) return
         set({ skillsLoading: false })
         readAt.skills = Date.now()
@@ -1041,7 +1101,9 @@ export function createMarketplaceStore(
       }
       if (skillRepoReads.get(repositoryId) !== read || skillsVersion !== skillsRead) return
       const skills = get().skills
-      if (skills) set({ skills: withRepository(skills, result) })
+      if (!skills) return
+      set({ skills: withRepository(skills, result) })
+      if (result.repository.retryAt !== undefined) retrySkillsLater(get)
     },
     async checkSkillUpdates(ids) {
       const read = ++skillUpdatesRead
@@ -1109,6 +1171,37 @@ export function createMarketplaceStore(
         }
       }
     },
+    async loadLocalSkillSources(ids) {
+      const read = ++localSourcesRead
+      try {
+        const { sources } = await request('market.localSkillSources', ids ? { ids } : {})
+        set((s) => {
+          const next = { ...s.localSkillSources }
+          for (const id of new Set(ids ?? [...Object.keys(next), ...Object.keys(sources)])) {
+            if ((localSourceVersions.get(id) ?? 0) > read) continue
+            localSourceVersions.set(id, read)
+            const source = sources[id]
+            if (source) next[id] = source
+            else delete next[id]
+          }
+          return { localSkillSources: next }
+        })
+      } catch {
+        // A host too old to compare shows nothing of it.
+      }
+    },
+    markLocalSkillsSynced(ids) {
+      if (ids.length === 0) return
+      const version = ++localSourcesRead
+      set((s) => {
+        const next = { ...s.localSkillSources }
+        for (const id of ids) {
+          localSourceVersions.set(id, version)
+          next[id] = { state: 'same' }
+        }
+        return { localSkillSources: next }
+      })
+    },
     clearSkillUpdate(skillId) {
       const version = ++skillUpdatesRead
       skillUpdateVersions.set(skillId, version)
@@ -1151,7 +1244,7 @@ export function createMarketplaceStore(
           get().loadCommunityInstalled(true),
         ]
         if (options?.hasSkills !== false) {
-          tasks.push(get().checkSkillUpdates())
+          tasks.push(get().checkSkillUpdates(), get().loadLocalSkillSources())
         }
         tasks.push(get().loadSkillUsage())
         if (options?.checkNative) {
@@ -1199,7 +1292,22 @@ export const useMarketplaceStore = createMarketplaceStore(host, (patch) =>
 export function setBusy(store: MarketplaceStoreHook, key: string, busy: boolean): void {
   store.setState((s) => ({
     busy: busy ? [...s.busy.filter((x) => x !== key), key] : s.busy.filter((x) => x !== key),
+    ...(key in s.skillProgress && {
+      skillProgress: Object.fromEntries(
+        Object.entries(s.skillProgress).filter(([item]) => item !== key),
+      ),
+    }),
   }))
+}
+
+/** The host read more files of a skill, which shows while this window installs it. */
+export function skillProgressed(
+  { id, done, total }: { id: string; done: number; total: number },
+  store: MarketplaceStoreHook = useMarketplaceStore,
+): void {
+  const key = busyKey('skill', id)
+  if (!store.getState().busy.includes(key)) return
+  store.setState((s) => ({ skillProgress: { ...s.skillProgress, [key]: { done, total } } }))
 }
 
 /** The host says the keys changed: a page that read them reads them again. */

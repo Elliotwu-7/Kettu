@@ -1,7 +1,9 @@
-import { lazy, Suspense, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { BubbleChatIcon, File01Icon, Link01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { readTextThumb } from '@shared/attachments'
 import { ATTACHMENT_IMAGE_TILE_LAYOUT } from '@shared/attachment-tile-layout'
 import {
@@ -18,6 +20,7 @@ import {
 import type { PluginMentionRef } from '@shared/plugin-refs'
 import {
   isSkillCommand,
+  isStackableCommand,
   stripLegacyBotContext,
   type Attachment,
   type ContentRef,
@@ -62,6 +65,7 @@ import { useThreadsStore } from '@renderer/stores/threads'
 import { artifactListShown, useArtifactsStore } from '@renderer/stores/artifacts'
 import { hasSessionSidePanel, openBot, openSession } from '@renderer/stores/view'
 import { openViewer } from '@renderer/stores/viewer'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { AttachmentTile, type TileView } from '../attachments/attachment-tile'
 import { openAttachmentPath } from '../attachments/open-attachment'
 import { TextDialog, type TextDialogTarget } from '../attachments/text-dialog'
@@ -86,12 +90,13 @@ import { useLinkOpener } from '../composer/link-opener'
 import { projectOf } from '../composer/prompt-chips'
 import { ArtifactLink } from '../markdown/artifact-link'
 import { CarriedImage } from '../media/carried-image'
+import { MessagePicture } from '../media/message-picture'
 import { CarriedMedia } from '../media/carried-media'
 import { SessionIdContext } from '../media/grants'
 import { attachmentKey } from '../media/viewer-items'
 import { SentText } from './sent-text'
 
-const SentMarkdown = lazy(() => import('./sent-markdown'))
+const SentMarkdown = lazyPart(() => import('./sent-markdown'))
 
 const EMPTY_PLUGINS: readonly PluginMentionRef[] = []
 const NOOP_RESOLVER = (): MentionTarget | null => null
@@ -520,6 +525,7 @@ function ChipText({
   models: readonly ModelMentionRef[]
   sessions: readonly SessionMentionRef[]
 }) {
+  const levelName = useLevelName()
   const projectPath = useContext(ProjectPathContext)
   const ownerProject = useProjectsStore((s) =>
     projectPath ? findProjectForRepoPath(s.projects, projectPath) : undefined,
@@ -647,6 +653,7 @@ function ChipText({
         ...(commands?.filter((c) => !isSkillCommand(c)).map((c) => c.name) ?? []),
         ...(command === null ? [] : [command]),
       ],
+      stackable: commands?.filter(isStackableCommand).map((c) => c.name) ?? [],
       skills: commands?.filter(isSkillCommand).map((c) => c.name) ?? [],
       resolve,
       ...(resolveModel ? { resolveModel } : {}),
@@ -663,7 +670,8 @@ function ChipText({
       return () => {
         const summary = useSessionsStore.getState().byId[chip.session.sessionId]
         const targetPath =
-          summary?.projectPath ?? onHost(chip.session.hostId, chip.session.projectPath)
+          summary?.projectPath ??
+          onHost(chip.session.clientHostId ?? null, chip.session.projectPath)
         openSession(chip.session.sessionId, targetPath)
       }
     }
@@ -785,7 +793,9 @@ function ChipText({
         `${m.agentName} · ${m.modelName}`,
         `${m.agentId} / ${m.modelId}`,
         m.providerName ? `${m.providerName}` : null,
-        m.effortLabel || m.effort ? `${m.effortLabel ?? m.effort}` : null,
+        m.effortLabel || m.effort
+          ? levelName(m.effort ?? m.effortLabel ?? '', m.effortLabel)
+          : null,
         m.modeLabel || m.mode ? `${m.modeLabel ?? m.mode}` : null,
       ].filter(Boolean)
       return (
@@ -847,9 +857,9 @@ function ChipText({
     <div className="min-w-0" data-selectable="">
       <SessionIdContext value={sessionId ?? null}>
         {markdown ? (
-          <Suspense fallback={<div className="whitespace-pre-wrap">{text}</div>}>
+          <PartBoundary fallback={<div className="whitespace-pre-wrap">{text}</div>}>
             <SentMarkdown text={text} context={context} renderChip={renderChip} />
-          </Suspense>
+          </PartBoundary>
         ) : (
           <SentText text={text} context={context} renderChip={renderChip} />
         )}
@@ -1046,20 +1056,37 @@ export function SentAttachments({
       role="list"
       className="ks-user__attachments flex max-w-[85%] flex-wrap justify-end gap-1.5"
     >
-      {shown.map((attachment) => (
-        <div
-          key={attachment.id}
-          role="listitem"
-          className={ATTACHMENT_IMAGE_TILE_LAYOUT.large.wrapperClass}
-        >
+      {shown.map((attachment) => {
+        const tile = (
           <SentAttachment
             sessionId={sessionId}
             attachment={attachment}
             viewerKey={attachment.type === 'image' ? viewerKey(attachment) : undefined}
             onOpen={open}
           />
-        </div>
-      ))}
+        )
+        const wrapper = ATTACHMENT_IMAGE_TILE_LAYOUT.large.wrapperClass
+        return attachment.type === 'image' && sessionId ? (
+          <MessagePicture
+            key={attachment.id}
+            role="listitem"
+            picture={{
+              source: { kind: 'attachment', attachment },
+              sessionId,
+              projectPath,
+              name: attachment.name,
+              thumb: attachment.thumb,
+            }}
+            className={wrapper}
+          >
+            {tile}
+          </MessagePicture>
+        ) : (
+          <div key={attachment.id} role="listitem" className={wrapper}>
+            {tile}
+          </div>
+        )
+      })}
       <TextDialog target={viewing} onClose={() => setViewing(null)} />
     </div>
   )

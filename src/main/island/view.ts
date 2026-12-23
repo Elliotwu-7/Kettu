@@ -3,18 +3,20 @@
 // every word in the current language. The helper sorts, counts and words nothing itself.
 
 import { basename, isAbsolute, relative } from 'node:path'
-import type {
-  AgentOptions,
-  AgentStatus,
-  PlanProgress,
-  SessionActivity,
-  SessionSummary,
+import {
+  showsFailure,
+  type AgentOptions,
+  type AgentStatus,
+  type PlanProgress,
+  type SessionActivity,
+  type SessionSummary,
 } from '@shared/agent-host'
 import { botSessionTitle } from '@shared/bots'
 import type { BrowserOriginDecision } from '@shared/browser'
 import type { ComputerAppDecision } from '@shared/computer-use'
 import type { PendingRequest, PendingTool } from '@shared/pending-requests'
 import type { LimitView } from '@shared/plan-limits'
+import type { PlacedEntry } from '@shared/plugin-placed'
 import { endingWindow, expiryOf, knownExpiry } from '@shared/prompt-cache'
 import {
   activeSubagentCount,
@@ -27,7 +29,7 @@ import {
   sessionModel,
 } from '@shared/session-groups'
 import type { AgentId, PermissionKind, ToolKind } from '@shared/thread'
-import type { TurnPhase } from '@shared/turn-phase'
+import { modelWaitKind, type TurnPhase } from '@shared/turn-phase'
 import type { StepState } from '@shared/workflow'
 import { KETTU_SERVER, mcpCallOf } from '@shared/mcp-call'
 import type { UpdateStatus } from '@shared/updates'
@@ -508,7 +510,11 @@ function runningLine(summary: SessionSummary): string {
   if (summary.phase === 'waiting_model') {
     return summary.modelWait?.attempt !== undefined
       ? islandT('line.retryingModel', { attempt: summary.modelWait.attempt })
-      : islandT('line.waitingModel')
+      : islandT(
+          modelWaitKind(summary.modelWait) === 'preparing'
+            ? 'line.preparingNext'
+            : 'line.waitingModel',
+        )
   }
   if (summary.activity) return activityLine(summary.activity, summary.projectPath)
   if (phase === 'think') return islandT('line.thinking')
@@ -559,7 +565,11 @@ function buildRow(
 ): IslandRow {
   const agent = state.agents.get(summary.agentId)
   const options = state.options.get(summary.agentId)
-  const limit = reachedLimit(agent, sessionModel(options, summary.model), now)
+  // A used-up window that let the last turn finish does not hold the session back.
+  const limit =
+    summary.lastTurn && summary.lastTurn.reason !== 'limit'
+      ? null
+      : reachedLimit(agent, sessionModel(options, summary.model), now)
   const waiting = needsYou(summary)
   const status: IslandStatus = waiting
     ? 'waiting'
@@ -569,7 +579,7 @@ function buildRow(
         ? 'starting'
         : summary.status === 'auth_required'
           ? 'sign_in'
-          : summary.attention === 'error' || summary.status === 'failed'
+          : showsFailure(summary)
             ? 'failed'
             : limit
               ? 'limited'
@@ -739,6 +749,7 @@ export function buildView(
   now: number,
   update: UpdateStatus | null = null,
   limitView: LimitView = 'used',
+  lines: readonly PlacedEntry[] = [],
 ): BuiltView {
   const owners = new Map<SessionSummary, HostState>()
   const hostsById = new Map<string, HostState>()
@@ -829,7 +840,7 @@ export function buildView(
   }
   // The oldest request first, as the island answers them in turn.
   requests.sort((a, b) => (a.askedAt ?? Infinity) - (b.askedAt ?? Infinity))
-  const notices = buildNotices(update, hosts, now, limitView)
+  const notices = buildNotices(update, hosts, now, limitView, lines)
   return {
     view: {
       rows,

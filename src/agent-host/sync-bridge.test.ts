@@ -26,7 +26,8 @@ import type { CommunityListing } from '@shared/market-community'
 import type { MarketListing } from '@shared/market-publish'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import { applyListEdit, DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
-import { BotManager, type BotSessionBridge } from './bots/manager'
+import { BotManager } from './bots/manager'
+import type { BotSessionBridge } from './bots/manager-deps'
 import { configBackupsLedgerFile, SealedConfigBackups } from './config-backup'
 import { MarketSkillsService, skillFolder, skillsCatalogFile } from './marketplace/skills'
 import { MemoryService } from './memory/service'
@@ -326,6 +327,8 @@ async function createTestHarness(options?: {
       cancel: async () => {},
       delete: async () => {},
       has: () => false,
+      runHold: () => null,
+      settledRunHold: async () => null,
       summary: () => null,
     },
     agents: {
@@ -333,6 +336,7 @@ async function createTestHarness(options?: {
       modelOption: () => undefined,
       readLimits: async () => {},
       name: (id) => id,
+      added: () => hostSettings.addedAgents,
     },
     log,
     resolveProject: async (p) => p,
@@ -429,6 +433,7 @@ async function createTestHarness(options?: {
   return {
     userDataPath,
     settings,
+    hostSettings,
     marketSkills,
     plugins,
     bots,
@@ -1040,6 +1045,78 @@ describe('AgentHostSyncBridge', () => {
       expect(
         h.events.some((e) => e.type === 'routine.removed' && e.routineId === 'r-222222222222'),
       ).toBe(true)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  it('keeps the added agent chosen here when a synced Bot or routine names its harness', async () => {
+    const h = await createTestHarness()
+    try {
+      const work = { id: 'codex~work' as const, name: 'Work', configDir: root, created: false }
+      h.hostSettings.addedAgents = [work]
+      const bot = await h.bots.create({ name: 'Reviewer', handle: 'reviewer', agentId: work.id })
+      const routine = await h.routines.create({
+        name: 'Daily check',
+        prompt: 'Old prompt',
+        agentId: work.id,
+        projectPath: null,
+        options: [],
+        trigger: { kind: 'schedule', schedule: { kind: 'weekly', days: [1], time: '09:00' } },
+        scope: { level: 'read', web: false },
+        timeLimitMinutes: 60,
+        keptRunSessions: 100,
+      })
+      const receive = async (agentId: 'codex' | 'claude-code', text: string) => {
+        const res = await h.bridge.applyChanges({
+          botUpserts: [
+            {
+              kind: 'bot_persona',
+              id: bot.id,
+              name: 'Reviewer',
+              handle: 'reviewer',
+              description: text,
+              avatar: { kind: 'preset', preset: 'fox', palette: 'amber' },
+              agentId,
+              model: null,
+              effort: null,
+              roleMarkdown: '',
+              limits: { ...DEFAULT_BOT_LIMITS },
+            },
+          ],
+          routineUpserts: [
+            {
+              kind: 'routine',
+              id: routine.id,
+              name: 'Daily check',
+              prompt: text,
+              agentId,
+              projectName: null,
+              options: [],
+              trigger: routine.trigger,
+              scope: { level: 'read', web: false },
+              timeLimitMinutes: 60,
+              keptRunSessions: 100,
+              enabled: false,
+            },
+          ],
+        })
+        expect(res.warnings).toEqual([])
+        const savedBot = await h.bots.get(bot.id)
+        const savedRoutine = (await h.routines.listRawForSync())[0]!
+        expect([savedBot.description, savedRoutine.prompt]).toEqual([text, text])
+        return [savedBot.agentId, savedRoutine.agentId]
+      }
+
+      expect(await receive('codex', 'New prompt')).toEqual(['codex~work', 'codex~work'])
+      // Removed here since: what arrives is the only agent left to run it.
+      h.hostSettings.addedAgents = []
+      expect(await receive('codex', 'After removal')).toEqual(['codex', 'codex'])
+
+      h.hostSettings.addedAgents = [work]
+      await h.bots.update(bot.id, { agentId: work.id })
+      await h.routines.update(routine.id, { agentId: work.id })
+      expect(await receive('claude-code', 'Other harness')).toEqual(['claude-code', 'claude-code'])
     } finally {
       await h.dispose()
     }
@@ -1925,6 +2002,7 @@ describe('AgentHostSyncBridge', () => {
     } finally {
       devA.projects.dispose()
       devB.projects.dispose()
+      await Promise.all([devA.file.flush(), devB.file.flush()])
     }
   }, 15_000)
 

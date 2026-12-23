@@ -27,6 +27,9 @@ import {
   type WorktreeRepositoryRecord,
 } from '@shared/git'
 import { parseBotDelivery, type BotDelivery } from '@shared/bot-delivery'
+import { BOT_ROLE_ID } from '@shared/bot-channel-roles'
+import { storedDelivery } from '@shared/routine-delivery'
+import { isRoutineHold } from '@shared/routine-hold'
 import {
   isBotGrantLevel,
   isBotRequestSourceKind,
@@ -43,11 +46,12 @@ import {
   type ModeRank,
   type TaskPermissionPolicy,
 } from '@shared/permission-modes'
-import type {
-  AgentDefaultProviderChoice,
-  AgentProviderBinding,
-  AgentProvidersConfig,
-  AgentProviderTerminalConfig,
+import {
+  mergeProviderBindings,
+  type AgentDefaultProviderChoice,
+  type AgentProviderBinding,
+  type AgentProvidersConfig,
+  type AgentProviderTerminalConfig,
 } from '@shared/agent-providers'
 import { isProviderProtocol } from '@shared/providers'
 import {
@@ -64,8 +68,10 @@ import {
   isQueuedComments,
   isUserContent,
   parseFromChannel,
+  isWebhookCallId,
   parseFromSession,
   type AgentId,
+  type FromSession,
   type InterSessionKind,
   type PromptCache,
   type QueuedPrompt,
@@ -93,9 +99,16 @@ import {
   type Routine,
   type RoutineRef,
 } from '@shared/routines'
+import { repairCutText } from '@shared/whole-text'
 import type { AgentInit, ForkPoint, RewindPoint } from './connection'
 import type { StorageWriteOutcome } from './disk-full'
+import { LAST_TURN_REASONS } from './sessions/last-turn-reasons'
+import { movedChatFields, type MovedBotChat } from './sessions/moved-chat-record'
+import { withoutCommands } from './sessions/prompt-sender'
+import { isTurnOrigin, type TurnOrigin } from './turn-origin'
+import { UnreadableEntries, type UnreadableEntry } from './unreadable'
 import { isVersion } from './versions'
+import { isPathBases, type PathBase } from './workflow/model'
 
 export type LogFn = (level: 'info' | 'warn' | 'error', message: string) => void
 
@@ -287,8 +300,13 @@ export interface JsonFileOptions<T> {
   file: string
   version: number
   migrations: Readonly<Record<number, Migration>>
-  /** Returns the parsed data, or an error message when the data is not valid. */
-  parse(data: Record<string, unknown>): T | string
+  /**
+   * Returns the parsed data, or an error message when the data is not valid. Entries it leaves out
+   * go into `left`, for a file with `unreadable`.
+   */
+  parse(data: Record<string, unknown>, left: UnreadableEntry[]): T | string
+  /** Keeps the original and what did not read of it before the file is written again. */
+  unreadable?: UnreadableEntries
   empty(): T
   log: LogFn
   debounceMs?: number
@@ -353,6 +371,10 @@ export class JsonFile<T> {
     return this.options.file
   }
 
+  get unreadable(): UnreadableEntries | undefined {
+    return this.options.unreadable
+  }
+
   /** 动态设置或清除原始 JSON 序列化回调，用于局部增量序列化缓存。 */
   setSerializeRaw(fn: ((data: T) => string) | undefined): void {
     this.serializeRawFn = fn
@@ -371,7 +393,8 @@ export class JsonFile<T> {
   }
 
   async load(): Promise<T> {
-    const { file, log } = this.options
+    const { file, log, unreadable } = this.options
+    await unreadable?.load()
     let text: string
     try {
       text = await readFile(file, 'utf8')
@@ -399,25 +422,31 @@ export class JsonFile<T> {
       return this.options.empty()
     }
     if (migrated.kind === 'invalid') return this.recover(migrated.reason)
-    const parsed = this.options.parse(migrated.data)
+    const left: UnreadableEntry[] = []
+    const parsed = this.options.parse(unreadable?.join(migrated.data) ?? migrated.data, left)
     if (typeof parsed === 'string') return this.recover(parsed)
     this.status = migrated.from === this.options.version ? 'ok' : 'migrated'
     if (this.status === 'migrated') {
       log('info', `Migrated ${path.basename(file)} from version ${migrated.from}`)
       this.save(parsed)
     }
+    const write = (): Promise<boolean> => {
+      this.save(parsed)
+      return this.flushWritten()
+    }
+    if (unreadable && !(await unreadable.settleWith(left, write))) this.readOnly = true
     return parsed
   }
 
   private async recover(reason: string): Promise<T> {
-    const { file, log } = this.options
-    const backup = corruptName(file, (this.options.now ?? Date.now)())
-    await rename(file, backup)
+    const { file, log, unreadable } = this.options
+    const backup = (await unreadable?.lose()) ?? corruptName(file, (this.options.now ?? Date.now)())
+    if (!unreadable) await rename(file, backup)
     this.status = 'corrupt'
     this.backupPath = backup
     log(
       'error',
-      `${path.basename(file)} could not be read (${reason}); it was moved to ${path.basename(backup)} and Kettu started from an empty state`,
+      `${path.basename(file)} could not be read (${reason}); it is kept as ${path.basename(backup)} and Kettu started from an empty state`,
     )
     return this.options.empty()
   }
@@ -597,6 +626,8 @@ export interface ProjectsFile {
   pinnedSessionSort?: PinnedSessionSortMode
   pinnedSessionOrder?: string[]
   pinnedProjectOrder?: string[]
+  /** The moves on other hosts that `pinnedProjectOrder` has followed, by id. */
+  followedMoves?: string[]
 }
 
 /** How many opened pull requests a session keeps; the oldest go first. */
@@ -629,9 +660,13 @@ export interface SessionRecord {
   folders?: string[]
   title: string | null
   titleSource?: 'agent' | 'written' | 'given' // absent: the cut first line (or none); 'given': set explicitly by an agent, plugin or workflow
+  /** The naming constraints had their one try at the agent's own title, or the user gave it. */
+  titleConstrained?: true
   createdAt: number
   updatedAt: number
   lastViewedAt: number | null
+  /** The user marked it unread, which only opening it, or writing in it, takes back. */
+  manualUnread?: true
   parentId: string | null
   origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work'
   routine?: RoutineRef // a routine's run, when origin is 'routine'
@@ -640,6 +675,10 @@ export interface SessionRecord {
   sessionAlwaysAllow?: true
   /** 标记用户在个人 Bot 对话中已自由选用原生权限模式，恢复会话时不再被旧作用域覆盖。 */
   botModeChosen?: true
+  /** A webhook's work session until the owner widens it: its later calls may go on in it. */
+  botOutsideOnly?: true
+  /** Webhook calls the session took but never ran, by delivery id, the latest last. */
+  botDroppedCalls?: string[]
   /** The user's mode a Bot's turn lowered, put back once that turn ends. */
   botTurnRestore?: BotTurnRestore
   /**
@@ -647,17 +686,37 @@ export interface SessionRecord {
    * session inherit the right ceiling even after an idle release or host restart.
    */
   permissionPolicy?: TaskPermissionPolicy
+  /** The user picked the mode of an unranked session with a `permissionPolicy`, which yields to it. */
+  modeChosen?: true
   /** Persisted relative file/folder allowlist constraining auto-approved edits in a workflow step session. */
   stepAllowedPaths?: string[]
+  /** The files before a paired computer's step began here, which its changes are found against. */
+  stepPathBase?: PathBase[]
+  /** Who set off the session's last turn, which the turns that carry it on keep. */
+  turnOrigin?: TurnOrigin
+  /** The level its last turn ran at, once someone outside wrote in it; `own` for the owner's. */
+  turnLevel?: BotGrantLevel | 'own'
+  /** The role of whom that turn answered, by which what carries it on is measured again. */
+  turnRole?: string
+  /**
+   * It began in an `outside` turn or came through a channel, kept once nothing else tells: its later
+   * turns do not, and neither do links to its starter that are dropped or were never kept.
+   */
+  startedOutside?: true
+  /** The user or another session wrote in a one-off session again after the message it began with. */
+  continued?: true
   /** Whether a routine session is allowed to spawn sub-sessions via `start_session`. */
   routineAllowSubsessions?: boolean
   bot?: BotSessionRef // Owning Bot metadata for bot_main and bot_work sessions
+  movedChat?: MovedBotChat // a chat whose Bot lives on another computer now
   /** Effective Bot work permission ceiling captured at dispatch time; cleared if user switches native mode. */
   botWorkPermission?: BotWorkPermissionRecord
   /** A Bot work session from another computer: what its home told it about delivering. */
   botContext?: string
   /** That session's change as last reported, with the user's answers its home sent back. */
   botDelivery?: BotDelivery
+  /** When the user last sent that session on, which its home counts as the work starting again. */
+  botResumedAt?: number
   description: string | null
   branch: string | null
   queue?: QueuedPrompt[] // prompts that were waiting when it was saved
@@ -684,6 +743,10 @@ export interface SessionRecord {
   pinnedAt?: number // when the user pinned it, which orders pinned sessions
   pinScope?: SessionPinScope // 'project' keeps it at top of its project; omitted means global Pinned group
   archivedAt?: number // when the user archived it; off the sidebar while set
+  /** When it was last restored or imported, from which its time without activity counts anew. */
+  unarchivedAt?: number
+  /** Who holds an unsent draft for it: paired devices by id, `local` for this computer's windows. */
+  draftedOn?: string[]
   /** Archived alone: the sub-sessions it left in the list, which restoring it puts back under it. */
   leftSubSessions?: string[]
   startedBy?: string // the session whose agent started it through start_session, or `plugin:<id>`
@@ -700,6 +763,8 @@ export interface SessionRecord {
   worktree?: WorktreeRecord
   /** A worktree its agent made for a subagent, which Kettu shows and never removes. */
   agentWorktree?: { path: string; branch: string | null }
+  /** Its project was given another folder, and its agent has not taken the session up there yet. */
+  folderMoved?: true
   /**
    * The agent's own session that got Kettu's guide and memory ahead of a prompt, for an agent that
    * takes them no other way; cleared when that session's context is compacted, so the next prompt
@@ -782,6 +847,12 @@ export interface SessionRecord {
   hasMessages?: true
   /** Set when an actively running turn was interrupted by a host restart, update, or crash. */
   interrupted?: SessionInterrupted
+  /** The interrupted turn's message when nothing tells whether the agent got it. */
+  unsureMessage?: UserContent[]
+  /** Who the last message that may not have got to the agent came from; kept while it goes on. */
+  unsureFrom?: FromSession
+  /** The last message of a shared app the session took, by the ID its channel gave it. */
+  channelMessage?: string
 }
 
 /** 用户主动取消自动继续时对应的限额窗口签名（窗口标识 + 重置时间）。 */
@@ -1084,7 +1155,14 @@ function routineOf(value: unknown): Routine | null {
       : {}),
     timeLimitMinutes: value.timeLimitMinutes,
     keptRunSessions,
+    ...(value.keepAllRunSessions === true ? { keepAllRunSessions: true } : {}),
+    ...(isKeptRunSessions(value.waitingKeptRunSessions)
+      ? { waitingKeptRunSessions: value.waitingKeptRunSessions }
+      : {}),
     enabled: value.enabled,
+    ...(value.startedOutside === true ? { startedOutside: true as const } : {}),
+    ...(isRoutineHold(value.hold) ? { hold: value.hold } : {}),
+    ...storedDelivery(value.deliverTo),
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     checkedThrough: value.checkedThrough,
@@ -1107,36 +1185,6 @@ export function parseRoutinesFile(data: Record<string, unknown>): RoutinesFile |
 export interface ReturnedFile {
   version: 1
   messages: { sessionId: string | null; content: UserContent[]; at: number }[]
-}
-
-/** One live session actively executing or waiting on background work when snapshotted. */
-export interface RunningSessionSnapshot {
-  sessionId: string
-  /** Epoch ms when the turn started, or when it was last recorded active. */
-  startedAt: number
-  /** True when the turn was awaiting user approval or input. */
-  waitingForUser: boolean
-  /** True when the session was waiting on background commands, timers, monitors, or subagents. */
-  waitingBackground?: boolean
-  /** Session origin when recorded (`user`, `task`, `routine`, `bot_main`, `bot_work`, `subagent`). */
-  origin?: SessionRecord['origin']
-  /** Parent session id for child sessions or native subagents when present. */
-  parentId?: string
-}
-
-/**
- * Persisted live snapshot of all actively running sessions (including workflow steps, routines,
- * Bot sessions, and child/subagent sessions) so a subsequent launch can reconcile turns
- * interrupted by a graceful quit/restart, update relaunch, or unexpected crash.
- */
-export interface RunningSessionsFile {
-  version: 1
-  updatedAt: number
-  /** True only when written during `SessionManager.shutdown()`, distinguishing restart from crash. */
-  gracefulShutdown: boolean
-  sessions: RunningSessionSnapshot[]
-  /** Epoch timestamps of recent ungraceful crashes used to trip the auto-resume crash-loop breaker. */
-  recentCrashes?: number[]
 }
 
 /** Agent processes, and what they left behind, not yet seen gone; the next host stops them. */
@@ -1329,6 +1377,7 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
   const noProjectSessionOrder = parseSessionOrder(data.noProjectSessionOrder)
   const pinnedSessionOrder = parseSessionOrder(data.pinnedSessionOrder)
   const pinnedProjectOrder = parsePinnedProjectOrder(data.pinnedProjectOrder)
+  const followedMoves = Array.isArray(data.followedMoves) ? data.followedMoves.filter(isString) : []
   return {
     version: 1,
     projects,
@@ -1343,6 +1392,7 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
       : {}),
     ...(pinnedSessionOrder.length > 0 ? { pinnedSessionOrder } : {}),
     ...(pinnedProjectOrder.length > 0 ? { pinnedProjectOrder } : {}),
+    ...(followedMoves.length > 0 ? { followedMoves } : {}),
   }
 }
 
@@ -1381,22 +1431,30 @@ function parseSessionOrder(value: unknown): string[] {
 }
 
 // A queue that does not parse is dropped rather than failing the whole index.
-function queuedItemsOf(value: unknown): QueuedPrompt[] {
+export function queuedItemsOf(value: unknown): QueuedPrompt[] {
   if (!Array.isArray(value)) return []
   return value
     .filter(
       (item): item is QueuedPrompt =>
-        isRecord(item) &&
-        isString(item.id) &&
-        isTime(item.at) &&
-        Array.isArray(item.content) &&
-        item.content.every(
-          (c) =>
-            isRecord(c) &&
-            ((c.type === 'text' && isString(c.text)) || (c.type === 'ref' && isRecord(c.ref))),
-        ),
+        isRecord(item) && isString(item.id) && isTime(item.at) && isMessageContent(item.content),
     )
     .flatMap(withFrom)
+}
+
+export function isMessageContent(value: unknown): value is UserContent[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (c) =>
+        isRecord(c) &&
+        ((c.type === 'text' && isString(c.text)) || (c.type === 'ref' && isRecord(c.ref))),
+    )
+  )
+}
+
+function unsureFromOf(value: unknown): { unsureFrom?: FromSession } {
+  const unsureFrom = parseFromSession(value)
+  return unsureFrom ? { unsureFrom } : {}
 }
 
 function queueOf(value: unknown): { queue?: QueuedPrompt[] } {
@@ -1422,7 +1480,10 @@ function withFrom(item: QueuedPrompt): QueuedPrompt[] {
   }
   const withComments = isQueuedComments(comments) ? { ...kept, comments } : kept
   const parsedChannel = parseFromChannel(channel)
-  const withChannel = parsedChannel ? { ...withComments, channel: parsedChannel } : withComments
+  // One kept by an older version may still hold what a command of the owner's expanded to.
+  const withChannel = parsedChannel
+    ? { ...withComments, content: withoutCommands(kept.content), channel: parsedChannel }
+    : withComments
   const rest: QueuedPrompt =
     interSessionKind === 'notification' || interSessionKind === 'directive'
       ? { ...withChannel, interSessionKind: interSessionKind as InterSessionKind }
@@ -1468,16 +1529,6 @@ function cacheOf(value: unknown): { cache?: PromptCache } {
   return { cache: { lastRequestAt: value.lastRequestAt, ttl: value.ttl } }
 }
 
-const LAST_TURN_REASONS: ReadonlySet<unknown> = new Set<LastTurn['reason']>([
-  'end_turn',
-  'max_tokens',
-  'max_turn_requests',
-  'refusal',
-  'cancelled',
-  'failed',
-  'limit',
-])
-
 function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
   if (!isRecord(value) || !LAST_TURN_REASONS.has(value.reason) || !isTime(value.endedAt)) return {}
   const limit = value.limit
@@ -1505,7 +1556,7 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
       value.changedFiles > 0
         ? { changedFiles: value.changedFiles }
         : {}),
-      ...(isString(value.summary) ? { summary: value.summary } : {}),
+      ...(isString(value.summary) ? { summary: repairCutText(value.summary) } : {}),
       ...(typeof value.exitCode === 'number' && Number.isInteger(value.exitCode)
         ? { exitCode: value.exitCode }
         : {}),
@@ -1578,28 +1629,18 @@ function taskRefOf(value: unknown): { task?: SessionTaskRef } {
       ? { generatedTitle: value.generatedTitle }
       : {}),
     ...(typeof value.titleLocked === 'boolean' ? { titleLocked: value.titleLocked } : {}),
+    ...(value.outside === true ? { outside: true as const } : {}),
   }
   return { task: ref }
 }
 
 function routineRefOf(value: unknown): { routine?: RoutineRef } {
-  if (
-    !isRecord(value) ||
-    !isString(value.routineId) ||
-    !isString(value.runId) ||
-    !isRunTrigger(value.trigger) ||
-    !isNullable(isTime)(value.scheduledFor)
-  ) {
-    return {}
-  }
-  return {
-    routine: {
-      routineId: value.routineId,
-      runId: value.runId,
-      trigger: value.trigger,
-      scheduledFor: value.scheduledFor,
-    },
-  }
+  if (!isRecord(value)) return {}
+  const { routineId, runId, trigger, scheduledFor, outside } = value
+  if (!isString(routineId) || !isString(runId) || !isRunTrigger(trigger)) return {}
+  if (!isNullable(isTime)(scheduledFor)) return {}
+  const level = isBotGrantLevel(outside) ? { outside } : {}
+  return { routine: { routineId, runId, trigger, scheduledFor, ...level } }
 }
 
 function botWorkPermissionOf(value: unknown): { botWorkPermission?: BotWorkPermissionRecord } {
@@ -1902,6 +1943,7 @@ function projectWorktreeOf(value: unknown): { worktree?: Partial<ProjectWorktree
   if (defaultWorkspace === 'local' || defaultWorkspace === 'worktree') {
     worktree.defaultWorkspace = defaultWorkspace
   }
+  if (value.botsOnCurrentBranch === true) worktree.botsOnCurrentBranch = true
   return Object.keys(worktree).length > 0 ? { worktree } : {}
 }
 
@@ -2025,7 +2067,7 @@ function parseRemoteStarter(value: unknown): RemoteStarterRef | null {
   }
 }
 
-function isSessionOrigin(value: unknown): value is SessionRecord['origin'] {
+export function isSessionOrigin(value: unknown): value is SessionRecord['origin'] {
   return (
     value === 'user' ||
     value === 'subagent' ||
@@ -2036,11 +2078,14 @@ function isSessionOrigin(value: unknown): value is SessionRecord['origin'] {
   )
 }
 
-export function parseSessionsFile(data: Record<string, unknown>): SessionsFile | string {
+export function parseSessionsFile(
+  data: Record<string, unknown>,
+  left?: UnreadableEntry[],
+): SessionsFile | string {
   if (!Array.isArray(data.sessions)) return 'sessions is not a list'
   const sessions: SessionRecord[] = []
   const nullableString = isNullable(isString)
-  for (const [index, item] of data.sessions.entries()) {
+  for (const item of data.sessions as unknown[]) {
     if (
       !isRecord(item) ||
       !isString(item.id) ||
@@ -2056,7 +2101,8 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       !nullableString(item.description) ||
       !nullableString(item.branch)
     ) {
-      return `session ${index} is malformed`
+      left?.push({ list: 'sessions', value: item })
+      continue
     }
     const taskField = taskRefOf(item.task)
     // A persisted session carrying workflow task metadata must retain `origin: 'task'` so step
@@ -2078,22 +2124,39 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       item.titleSource === 'given'
         ? { titleSource: item.titleSource }
         : {}),
+      ...(item.titleConstrained === true ? { titleConstrained: true as const } : {}),
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
       lastViewedAt: item.lastViewedAt,
+      ...(item.manualUnread === true ? { manualUnread: true as const } : {}),
       parentId: item.parentId,
       origin,
       ...routineRefOf(item.routine),
       ...taskField,
       ...(item.sessionAlwaysAllow === true ? { sessionAlwaysAllow: true as const } : {}),
       ...(item.botModeChosen === true ? { botModeChosen: true as const } : {}),
+      ...(item.botOutsideOnly === true ? { botOutsideOnly: true as const } : {}),
+      ...(Array.isArray(item.botDroppedCalls) && item.botDroppedCalls.some(isWebhookCallId)
+        ? { botDroppedCalls: item.botDroppedCalls.filter(isWebhookCallId) }
+        : {}),
       ...botTurnRestoreOf(item.botTurnRestore),
       ...(isTaskPermissionPolicy(item.permissionPolicy)
         ? { permissionPolicy: item.permissionPolicy }
         : {}),
+      ...(item.modeChosen === true ? { modeChosen: true as const } : {}),
       ...(parseStepAllowedPaths(item.stepAllowedPaths)
         ? { stepAllowedPaths: parseStepAllowedPaths(item.stepAllowedPaths)! }
         : {}),
+      ...(isPathBases(item.stepPathBase) ? { stepPathBase: item.stepPathBase } : {}),
+      ...(isTurnOrigin(item.turnOrigin) ? { turnOrigin: item.turnOrigin } : {}),
+      ...(item.turnLevel === 'own' || isBotGrantLevel(item.turnLevel)
+        ? { turnLevel: item.turnLevel }
+        : {}),
+      ...(typeof item.turnRole === 'string' && BOT_ROLE_ID.test(item.turnRole)
+        ? { turnRole: item.turnRole }
+        : {}),
+      ...(item.startedOutside === true ? { startedOutside: true as const } : {}),
+      ...(item.continued === true ? { continued: true as const } : {}),
       ...(typeof item.routineAllowSubsessions === 'boolean'
         ? { routineAllowSubsessions: item.routineAllowSubsessions }
         : {}),
@@ -2103,6 +2166,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(parseBotDelivery(item.botDelivery)
         ? { botDelivery: parseBotDelivery(item.botDelivery)! }
         : {}),
+      ...(isTime(item.botResumedAt) ? { botResumedAt: item.botResumedAt } : {}),
       description: item.description,
       branch: item.branch,
       ...queueOf(item.queue),
@@ -2125,6 +2189,11 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         ? { pinScope: 'project' as const }
         : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
+      ...(origin === 'bot_main' ? movedChatFields(item.movedChat, item.archivedAt) : {}),
+      ...(isTime(item.unarchivedAt) ? { unarchivedAt: item.unarchivedAt } : {}),
+      ...(Array.isArray(item.draftedOn) && item.draftedOn.length > 0
+        ? { draftedOn: item.draftedOn.filter(isString) }
+        : {}),
       ...leftSubSessionsOf(item.leftSubSessions),
       ...(isString(item.startedBy) ? { startedBy: item.startedBy } : {}),
       ...(parseRemoteStarter(item.remoteStartedBy)
@@ -2137,6 +2206,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...carryOf(item.carry),
       ...worktreeOf(item.worktree),
       ...agentWorktreeOf(item.agentWorktree),
+      ...(item.folderMoved === true ? { folderMoved: true as const } : {}),
       ...(isString(item.memorySentTo) && item.memorySentTo !== ''
         ? { memorySentTo: item.memorySentTo }
         : {}),
@@ -2179,6 +2249,9 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...waitingDecisionsOf(item.waitingDecisions),
       ...(item.hasMessages === true ? { hasMessages: true as const } : {}),
       ...interruptedOf(item.interrupted),
+      ...(isMessageContent(item.unsureMessage) ? { unsureMessage: item.unsureMessage } : {}),
+      ...unsureFromOf(item.unsureFrom),
+      ...(isString(item.channelMessage) ? { channelMessage: item.channelMessage } : {}),
     })
   }
   return {
@@ -2267,6 +2340,7 @@ function accountOf(value: unknown): AgentAccount | null {
     label: value.label,
     email: isString(value.email) ? value.email : null,
     ...(isString(value.tier) ? { tier: value.tier } : {}),
+    ...(isString(value.id) && value.id ? { id: value.id } : {}),
   }
 }
 
@@ -2613,6 +2687,7 @@ function interruptedOf(value: unknown): { interrupted?: SessionInterrupted } {
   if (!isTime(value.at) || !INTERRUPTED_REASONS.has(value.reason)) return {}
   const waitingForUser = value.waitingForUser === true ? true : undefined
   const waitingBackground = value.waitingBackground === true ? true : undefined
+  const scheduled = value.scheduled === true ? true : undefined
   const fromVersion =
     isString(value.fromVersion) && value.fromVersion !== '' && value.fromVersion.length <= 256
       ? value.fromVersion
@@ -2623,83 +2698,10 @@ function interruptedOf(value: unknown): { interrupted?: SessionInterrupted } {
       reason: value.reason as SessionInterruptedReason,
       ...(waitingForUser ? { waitingForUser } : {}),
       ...(waitingBackground ? { waitingBackground } : {}),
+      ...(scheduled ? { scheduled } : {}),
       ...(fromVersion ? { fromVersion } : {}),
     },
   }
-}
-
-const RUNNING_SESSIONS_VERSION = 1
-const RUNNING_SESSIONS_MIGRATIONS: Record<number, Migration> = {}
-const RUNNING_SESSIONS_MAX = 200
-
-export function parseRunningSessionsFile(
-  data: Record<string, unknown>,
-): RunningSessionsFile | string {
-  if (!Array.isArray(data.sessions)) return 'sessions is not a list'
-  const updatedAt = isTime(data.updatedAt) ? data.updatedAt : 0
-  const gracefulShutdown = data.gracefulShutdown === true
-  const byId = new Map<string, RunningSessionSnapshot>()
-  for (const item of data.sessions) {
-    if (
-      !isRecord(item) ||
-      !isString(item.sessionId) ||
-      item.sessionId === '' ||
-      item.sessionId.length > 256 ||
-      typeof item.waitingForUser !== 'boolean'
-    ) {
-      continue
-    }
-    const startedAt = isTime(item.startedAt) ? item.startedAt : updatedAt
-    const waitingBackground = item.waitingBackground === true ? true : undefined
-    const origin = isSessionOrigin(item.origin) ? item.origin : undefined
-    const parentId =
-      isString(item.parentId) && item.parentId !== '' && item.parentId.length <= 256
-        ? item.parentId
-        : undefined
-    const existing = byId.get(item.sessionId)
-    if (existing) {
-      if (item.waitingForUser) existing.waitingForUser = true
-      if (waitingBackground) existing.waitingBackground = true
-      if (startedAt > existing.startedAt) existing.startedAt = startedAt
-      if (origin && !existing.origin) existing.origin = origin
-      if (parentId && !existing.parentId) existing.parentId = parentId
-    } else if (byId.size < RUNNING_SESSIONS_MAX) {
-      byId.set(item.sessionId, {
-        sessionId: item.sessionId,
-        startedAt,
-        waitingForUser: item.waitingForUser,
-        ...(waitingBackground ? { waitingBackground: true } : {}),
-        ...(origin ? { origin } : {}),
-        ...(parentId ? { parentId } : {}),
-      })
-    }
-  }
-  const recentCrashes = Array.isArray(data.recentCrashes)
-    ? data.recentCrashes.filter((t): t is number => isTime(t)).slice(-10)
-    : undefined
-  return {
-    version: 1,
-    updatedAt,
-    gracefulShutdown,
-    sessions: [...byId.values()],
-    ...(recentCrashes && recentCrashes.length > 0 ? { recentCrashes } : {}),
-  }
-}
-
-export function runningSessionsFile(
-  userDataPath: string,
-  log: LogFn,
-): JsonFile<RunningSessionsFile> {
-  return new JsonFile<RunningSessionsFile>({
-    file: path.join(userDataPath, 'state', 'running-sessions.json'),
-    version: RUNNING_SESSIONS_VERSION,
-    migrations: RUNNING_SESSIONS_MIGRATIONS,
-    parse: parseRunningSessionsFile,
-    empty: () => ({ version: 1, updatedAt: 0, gracefulShutdown: false, sessions: [] }),
-    log,
-    // Written immediately on active turn transitions so a hard crash retains the latest snapshot.
-    debounceMs: 0,
-  })
 }
 
 export function sessionsFile(
@@ -2707,8 +2709,10 @@ export function sessionsFile(
   log: LogFn,
   options?: Pick<JsonFileOptions<SessionsFile>, 'serializeRaw'>,
 ): JsonFile<SessionsFile> {
+  const file = path.join(userDataPath, 'state', 'sessions.json')
   return new JsonFile<SessionsFile>({
-    file: path.join(userDataPath, 'state', 'sessions.json'),
+    file,
+    unreadable: new UnreadableEntries(file, 'sessions', log),
     version: SESSIONS_VERSION,
     migrations: SESSIONS_MIGRATIONS,
     parse: parseSessionsFile,
@@ -2852,6 +2856,8 @@ export interface AgentProvidersFile {
   version: 1
   legacyMigrated: boolean
   agents: Partial<Record<AgentId, AgentProvidersConfig>>
+  /** The providers each agent was given by default; absent in a file from an earlier version. */
+  decided?: Partial<Record<AgentId, readonly string[]>>
 }
 
 const AGENT_PROVIDERS_VERSION = 1
@@ -2860,11 +2866,8 @@ const AGENT_PROVIDERS_MIGRATIONS: Record<number, Migration> = {}
 function parseAgentProvidersConfig(value: unknown): AgentProvidersConfig | null {
   if (!isRecord(value) || !Array.isArray(value.bindings)) return null
   const bindings: AgentProviderBinding[] = []
-  const seen = new Set<string>()
   for (const item of value.bindings) {
     if (!isRecord(item) || !isString(item.providerId) || item.providerId === '') continue
-    if (seen.has(item.providerId)) continue
-    seen.add(item.providerId)
     let terminal: AgentProviderTerminalConfig | undefined
     if (isRecord(item.terminal) && typeof item.terminal.enabled === 'boolean') {
       // 兼容旧版文件可能残留的 mode / gatewayKeyId 字段，反序列化后只保留纯静态直写字段。
@@ -2889,6 +2892,7 @@ function parseAgentProvidersConfig(value: unknown): AgentProvidersConfig | null 
         : {}),
       ...(terminal ? { terminal } : {}),
       ...(typeof item.convert === 'boolean' ? { convert: item.convert } : {}),
+      ...(item.auto === true ? { auto: true } : {}),
     })
   }
   let defaultSelection: AgentDefaultProviderChoice | null | undefined
@@ -2915,7 +2919,7 @@ function parseAgentProvidersConfig(value: unknown): AgentProvidersConfig | null 
     }
   }
   return {
-    bindings,
+    bindings: mergeProviderBindings(bindings),
     ...(defaultSelection ? { defaultSelection } : {}),
     ...(value.officialDisabled === true ? { officialDisabled: true } : {}),
   }
@@ -2931,10 +2935,18 @@ function parseAgentProvidersFile(data: Record<string, unknown>): AgentProvidersF
     const parsed = parseAgentProvidersConfig(raw)
     if (parsed) agents[id] = parsed
   }
+  let decided: AgentProvidersFile['decided']
+  if (isRecord(data.decided)) {
+    decided = {}
+    for (const [id, ids] of Object.entries(data.decided)) {
+      if (isAgentId(id) && Array.isArray(ids)) decided[id] = ids.filter(isString)
+    }
+  }
   return {
     version: 1,
     legacyMigrated: data.legacyMigrated === true,
     agents,
+    ...(decided ? { decided } : {}),
   }
 }
 

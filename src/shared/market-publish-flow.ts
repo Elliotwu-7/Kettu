@@ -4,7 +4,7 @@
 
 import type { PublishPlan } from './agent-host'
 import type { ListingText } from './market-listing-text'
-import type { PublishVisibility } from './market-publish'
+import type { PublishVisibility, UnsavedListing } from './market-publish'
 
 export interface PublishFlowEdits {
   name?: string
@@ -21,6 +21,8 @@ export interface PublishFlowEdits {
   examples?: string[]
   homepage?: string | null
   license?: string | null
+  /** What of these an existing listing does not have yet. */
+  unsaved?: UnsavedListing
   /** The lightweight model already picked a category once for this publish. */
   prepared?: boolean
 }
@@ -64,6 +66,8 @@ export interface PublishFlowRecord<TPlan = PublishPlan> {
   edits?: PublishFlowEdits
   /** The agent's card this publish answers instead of publishing the folder itself. */
   agentAsk?: PublishFlowAgentAsk | null
+  /** The other items picked of the same repository, each reviewed once the one before is out. */
+  next?: PublishFlowInit<TPlan>[]
 }
 
 export interface PublishFlowInit<TPlan = PublishPlan> {
@@ -74,6 +78,7 @@ export interface PublishFlowInit<TPlan = PublishPlan> {
   draftId?: string | null
   plan?: TPlan | null
   agentAsk?: PublishFlowAgentAsk | null
+  next?: PublishFlowInit<TPlan>[]
 }
 
 export type PublishFlowMap<TPlan = PublishPlan> = Record<string, PublishFlowRecord<TPlan>>
@@ -209,6 +214,7 @@ export function createPublishFlow<TPlan = PublishPlan>(
     plan: init.plan ?? null,
     published: false,
     ...(init.agentAsk ? { agentAsk: init.agentAsk } : {}),
+    ...(init.next?.length ? { next: init.next } : {}),
   }
   return {
     flow,

@@ -53,6 +53,7 @@
     "openProject": "Open Project",
     "chooseRepository": "Choose Repository Folder",
     "chooseAgentProgram": "Choose Agent Program",
+    "foundProgramChanged": "That program is no longer the one found on PATH. Check again, or choose the program.",
     "chooseShell": "Choose Shell",
     "saveReport": "Save Problem Report",
     "saveReportWarning": "Keep the report to yourself: anyone can download a file attached to a public GitHub issue.",
@@ -69,10 +70,14 @@
     "exportConversation": "Export Conversation",
     "exportUsage": "Export Usage",
     "exportBot": "Export Bot",
+    "exportPlugin": "Export",
+    "exportRuns": "{{name}} would run as a program, so it was not saved",
     "chooseAgentFolder": "Choose Agent Folder",
     "chooseMcpbFile": "Choose MCP Bundle (.mcpb)",
     "chooseExtensionFile": "Choose Extension File (.zip, .json, .yaml, .mcpb)",
     "choosePublishZip": "Choose Archive (.zip)",
+    "chooseFolder": "Choose Folder",
+    "chooseFile": "Choose File",
     "chooseMigrationFolder": "Choose External Tool Folder",
     "chooseMigrationPackage": "Choose Migration Folder or Bot Export (.zip)",
     "chooseEditor": "Choose Editor",
@@ -120,16 +125,20 @@
     "quit": "Quit"
   },
   "notifications": {
+    "stillRunning_one": "{{count}} background task still running · {{body}}",
+    "stillRunning_other": "{{count}} background tasks still running · {{body}}",
     "testTitle": "Kettu",
     "testBody": "Notifications are on. This is how an agent that needs you will reach you.",
     "onHost": "{{host}} · {{title}}",
+    "fromPlugin": "{{plugin}} · {{title}}",
     "allowOnce": "Allow once",
     "open": "Open",
     "discoveryTitle": "A device asks to be added",
     "discoveryBody": "{{name}}, signed in to your Kettu account, asks to be added as a device of this computer.",
     "joinedTitle": "{{name}} joined {{host}}",
     "joinedBody": "It can now use this computer. Remove it if you did not add it.",
-    "remove": "Remove"
+    "remove": "Remove",
+    "remindAgain": "Snooze"
   },
   "attachments": {
     "hostDown": "The agent host isn't running. Try again once it has restarted."
@@ -201,8 +210,22 @@
       "tooManyListings": "An account has a limit on its listings, and this one has reached it.",
       "conflict": "This listing was published at the same time. Try again.",
       "scriptNotAllowed": "A plugin with a script can only be published by Kettu’s own publisher for now.",
-      "kindClosed": "Claude Code and Codex plugins take no new versions. Convert it to a Kettu plugin instead."
+      "kindClosed": "Claude Code and Codex plugins take no new versions. Convert it to a Kettu plugin instead.",
+      "githubUnavailable": "GitHub didn’t answer. Try again in a moment.",
+      "githubApp": "Kettu’s GitHub App can’t read this repository yet. Install it there first.",
+      "githubNotLinked": "Connect GitHub to your Kettu account to publish a repository to others.",
+      "githubPermission": "Only someone who administers or maintains the repository can publish it to others. You can still publish it for only you.",
+      "githubRevoked": "Kettu’s GitHub App can no longer read this repository. Authorize it again to publish new versions.",
+      "githubRef": "GitHub has no such release, branch or commit in this repository.",
+      "sourceTaken": "This folder of the repository is already published as another listing.",
+      "sourceChanged": "This listing comes from another folder of a repository. Publish from that one, or give this one another name.",
+      "slugTaken": "You already have a listing with the same name, so you can’t claim this one.",
+      "alreadyYours": "This listing is yours already.",
+      "noPluginReports": "The Kettu Marketplace can’t take a report of a plugin from GitHub or a folder yet. Try again later."
     }
+  },
+  "nativePlugins": {
+    "recalled": "Kettu recalled this plugin: {{reason}}"
   },
   "agentHost": {
     "down": "The agent host is down",
@@ -250,6 +273,7 @@
     "noReverseHost": "This computer could not keep the other one as a host",
     "pairHostOnly": "Only the host computer can pair new devices",
     "discoveryHostOnly": "Only the host computer or a paired phone or desktop app can approve device connection requests",
+    "disconnectHostOnly": "Only the host computer can disconnect a device",
     "resetHostOnly": "Only the host computer can reset remote access",
     "ownRelayHostOnly": "Only the host computer can configure its own relay",
     "removeOtherDeviceHostOnly": "A paired device can only remove itself; remove other devices on the host computer"
@@ -257,7 +281,8 @@
   "remoteHost": {
     "notOn": "Remote access is not on",
     "resetFailed": "The remote host did not reset",
-    "noAdmin": "This host takes no such calls"
+    "noAdmin": "This host takes no such calls",
+    "messageNeedsUpdate": "Nothing was sent: Kettu on {{name}} is too old to keep who a message comes from and what it may do. Update Kettu on {{name}} to {{version}} or later, then try again."
   },
   "island": {
     "notWaiting": "Not a request that waits",
@@ -304,6 +329,7 @@
     "openFailed": "Could not open it in {{editor}}: {{reason}}"
   },
   "shell": {
+    "gone": "“{{name}}” is no longer there. It may have been moved or deleted.",
     "notFound": "Could not open “{{name}}”: the file no longer exists",
     "notFile": "Could not open “{{name}}”: only files can be opened with the default app",
     "executable": "Could not open “{{name}}”: executable files and scripts can’t be opened directly",

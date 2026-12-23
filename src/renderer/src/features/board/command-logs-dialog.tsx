@@ -19,8 +19,10 @@ import {
   Tick02Icon,
   Timer02Icon,
   ViewIcon,
+  WorkflowSquare01Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { Button } from '@renderer/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@renderer/components/ui/dialog'
 import { ansiRuns, type AnsiRun } from '@renderer/features/session/entries/shell'
@@ -49,9 +51,9 @@ import {
 import { Clock } from './row-parts'
 import { useStopTask } from './use-stop-task'
 import { useCommandLog } from './use-task-log'
-import { paneGlide } from '@renderer/features/shell/pane-glide'
+import { rowGlide } from '@renderer/lib/row-glide'
 
-const RUNS_GLIDE = paneGlide('.kl-run-item', { own: '[data-selected]' })
+const RUNS_GLIDE = rowGlide('.kl-run-item', '[data-selected]')
 
 type RunListFilter = 'all' | 'live' | 'failed'
 
@@ -74,6 +76,7 @@ function runIcon(run: SessionCommandRun) {
   if (run.kind === 'timer') return Timer02Icon
   if (run.kind === 'cron') return Clock01Icon
   if (run.status === 'running') {
+    if (run.kind === 'workflow') return WorkflowSquare01Icon
     return run.kind === 'monitor' ? ViewIcon : ComputerTerminal01Icon
   }
   if (run.status === 'failed') return Cancel01Icon
@@ -548,28 +551,21 @@ export function CommandLogsDialog({
               </Button>
             </div>
             <div className="kl-seg-wrap">
-              <div className="kl-seg" role="tablist" aria-label={t('logs.title')}>
-                {(
-                  [
-                    ['all', t('logs.filterAll'), runs.length],
-                    ['live', t('logs.filterLive'), liveCount],
-                    ['failed', t('logs.filterFailed'), failedCount],
-                  ] as const
-                ).map(([key, label, count]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    role="tab"
-                    aria-selected={listFilter === key}
-                    className="kl-seg-btn"
-                    data-active={listFilter === key || undefined}
-                    onClick={() => setListFilter(key)}
-                  >
-                    <span>{label}</span>
-                    <span className="kl-seg-num tabular">{count}</span>
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl
+                kind="tabs"
+                variant="tray"
+                size="sm"
+                fullWidth
+                className="ui-segc--row"
+                aria-label={t('logs.title')}
+                value={listFilter}
+                onChange={setListFilter}
+                options={[
+                  { value: 'all', label: t('logs.filterAll'), count: runs.length },
+                  { value: 'live', label: t('logs.filterLive'), count: liveCount },
+                  { value: 'failed', label: t('logs.filterFailed'), count: failedCount },
+                ]}
+              />
             </div>
             <div ref={RUNS_GLIDE} className="kl-list">
               {filteredRuns.length === 0 ? (

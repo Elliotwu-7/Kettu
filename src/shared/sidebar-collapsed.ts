@@ -3,6 +3,7 @@
 import {
   hasActiveBackgroundWork,
   isActivelyRunning,
+  showsFailure,
   type SessionSummary,
   type StillRunning,
 } from './agent-host'
@@ -14,7 +15,7 @@ import { buildWorkflowStepRows } from './workflow-step-rows'
 /** Minimal background activity shape aggregated across sessions inside a folder. */
 export type CollapsedFolderBackground = Pick<
   StillRunning,
-  'commands' | 'subagents' | 'monitors' | 'scheduled' | 'unnamed'
+  'commands' | 'subagents' | 'monitors' | 'workflows' | 'scheduled' | 'unnamed'
 >
 
 /** Minimal session summary fields needed by collapsed folder status and visible-order helpers. */
@@ -27,6 +28,7 @@ export type CollapsedSessionSummary = Pick<
   | 'phase'
   | 'attention'
   | 'permissionCount'
+  | 'folderAsk'
   | 'interrupted'
   | 'stillRunning'
   | 'workPending'
@@ -88,22 +90,25 @@ function hasActiveStillRunning(still: CollapsedFolderBackground | null | undefin
     still.commands > 0 ||
     still.subagents > 0 ||
     (still.monitors ?? 0) > 0 ||
+    (still.workflows ?? 0) > 0 ||
     (still.scheduled ?? 0) > 0 ||
     still.unnamed === true
   )
 }
 
-function isFailedSummary(summary: Pick<SessionSummary, 'status' | 'attention'>): boolean {
-  return summary.attention === 'error' || summary.status === 'failed'
-}
-
 function isBackgroundRunningSummary(
   summary: Pick<
     SessionSummary,
-    'status' | 'phase' | 'attention' | 'stillRunning' | 'workPending' | 'archivedAt'
+    | 'status'
+    | 'phase'
+    | 'attention'
+    | 'manualUnread'
+    | 'stillRunning'
+    | 'workPending'
+    | 'archivedAt'
   >,
 ): boolean {
-  if (summary.archivedAt != null || isFailedSummary(summary)) return false
+  if (summary.archivedAt != null || showsFailure(summary)) return false
   return summary.workPending === true || hasActiveBackgroundWork(summary)
 }
 
@@ -127,20 +132,23 @@ export function joinCollapsedBackground(
   let commands = 0
   let subagents = 0
   let monitors = 0
+  let workflows = 0
   let scheduled = 0
   let unnamed = forceUnnamed
   for (const item of items) {
     commands += item?.commands ?? 0
     subagents += item?.subagents ?? 0
     monitors += item?.monitors ?? 0
+    workflows += item?.workflows ?? 0
     scheduled += item?.scheduled ?? 0
     if (item?.unnamed) unnamed = true
   }
-  if (commands + subagents + monitors + scheduled > 0) {
+  if (commands + subagents + monitors + workflows + scheduled > 0) {
     return {
       commands,
       subagents,
       ...(monitors > 0 ? { monitors } : {}),
+      ...(workflows > 0 ? { workflows } : {}),
       ...(scheduled > 0 ? { scheduled } : {}),
     }
   }
@@ -158,10 +166,11 @@ export function classifyCollapsedFolderSession(
   // Bot work sessions are read-only for users; their own permission prompts are handled by the Bot
   // and count as running rather than waiting for user approval on the project folder.
   if (
-    summary.origin !== 'bot_work' &&
-    (ownPermissionCount > 0 ||
-      summary.attention === 'permission' ||
-      summary.status === 'awaiting_permission')
+    summary.folderAsk ||
+    (summary.origin !== 'bot_work' &&
+      (ownPermissionCount > 0 ||
+        summary.attention === 'permission' ||
+        summary.status === 'awaiting_permission'))
   ) {
     return 'waiting'
   }
@@ -182,7 +191,7 @@ export function classifyCollapsedFolderSession(
   if (isBackgroundRunningSummary(summary) || node.subagents.some(isBackgroundRunningSummary)) {
     return 'background'
   }
-  if (isFailedSummary(summary)) {
+  if (showsFailure(summary)) {
     return 'failed'
   }
   if (summary.interrupted) {
@@ -267,7 +276,7 @@ export function collectCollapsedFolderStatus(
         hasConcurrentRunning = true
       }
 
-      if (!isFailedSummary(summary)) {
+      if (!showsFailure(summary)) {
         if (hasActiveStillRunning(summary.stillRunning)) {
           backgroundItems.push(summary.stillRunning)
         } else if (hasActiveBackgroundWork(summary) || summary.workPending === true) {
@@ -275,7 +284,7 @@ export function collectCollapsedFolderStatus(
         }
       }
       for (const agent of node.subagents) {
-        if (agent.archivedAt != null || isFailedSummary(agent)) continue
+        if (agent.archivedAt != null || showsFailure(agent)) continue
         if (hasActiveStillRunning(agent.stillRunning)) {
           backgroundItems.push(agent.stillRunning)
         } else if (hasActiveBackgroundWork(agent) || agent.workPending === true) {

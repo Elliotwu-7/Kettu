@@ -40,6 +40,7 @@ import {
   NEW_SESSION_DRAFT_PREFIX,
 } from '@shared/sidebar-drafts'
 import { normalizeLineBreaks } from './editor-selection'
+import { noteDraftText } from './returned-text'
 
 // Unsent composer text, attachments, attached artifact references, browser element references,
 // passage comments, delegated agent recipient, and the items mentioned from plugins per session,
@@ -53,6 +54,8 @@ export { BOT_DRAFT_PREFIX, isNewSessionDraft, NEW_SESSION_DRAFT, NEW_SESSION_DRA
 export interface NewSessionDraftTarget {
   projectPath?: string | null
   noProject?: boolean
+  /** The scratch folder a No project session starts in, when it is not a new one. */
+  scratchFolder?: string | null
   hostId?: string | null
   parentId?: string | null
   botId?: string | null
@@ -67,7 +70,10 @@ export function newSessionDraftId(target?: NewSessionDraftTarget): string {
   if (!target) return NEW_SESSION_DRAFT
   if (target.parentId) return `${NEW_SESSION_DRAFT_PREFIX}sub:${target.parentId}`
   if (target.botId) return `${NEW_SESSION_DRAFT_PREFIX}bot:${target.botId}`
-  if (target.noProject) return `${NEW_SESSION_DRAFT_PREFIX}scratch:${target.hostId ?? 'local'}`
+  if (target.noProject) {
+    const key = `${NEW_SESSION_DRAFT_PREFIX}scratch:${target.hostId ?? 'local'}`
+    return target.scratchFolder ? `${key}:${target.scratchFolder}` : key
+  }
   if (target.projectPath) return `${NEW_SESSION_DRAFT_PREFIX}project:${target.projectPath}`
   return NEW_SESSION_DRAFT
 }
@@ -331,7 +337,9 @@ function write(sessionId: string, draft: Draft): void {
 }
 
 export function writeDraft(sessionId: string, text: string): void {
-  write(sessionId, { ...read(sessionId), text: normalizeLineBreaks(text) })
+  const next = normalizeLineBreaks(text)
+  noteDraftText(sessionId, next)
+  write(sessionId, { ...read(sessionId), text: next })
 }
 
 export function writeDraftAttachments(sessionId: string, attachments: SavedAttachment[]): void {
@@ -398,6 +406,7 @@ export function draftedSessions(): string[] {
 }
 
 export function clearDraft(sessionId: string): void {
+  noteDraftText(sessionId, '')
   store.clear(sessionId)
 }
 

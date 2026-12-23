@@ -14,6 +14,8 @@ import {
 import {
   MCP_RUN_DEFAULTS,
   displayTitle,
+  ADD_CANCELLED,
+  skillTitle,
   githubSkillUpdateUrl,
   serverName,
   type CatalogServer,
@@ -28,8 +30,11 @@ import {
 } from '@shared/marketplace'
 import type { AgentId } from '@shared/thread'
 import { listingIdOf } from '@shared/market-community'
+import type { MarketInspectItem } from '@shared/market-inspect'
 import type { BatchUpdateOutcome } from '@shared/marketplace-updates'
 import { applyMarketServerChange, type MarketServerChangeResult } from '@shared/mcp-server-edit'
+import type { PluginReportCategory, PluginReportInput } from '@shared/plugin-recalls'
+import type { InstalledKettuPlugin } from '@shared/plugins'
 import { applyListEdit, type ListEdit } from '@shared/settings'
 import { toast } from '@renderer/components/ui/toast'
 import { errorMessage } from '@renderer/lib/host'
@@ -283,6 +288,17 @@ export function goesTo(agents: AgentChoice, agentId: AgentId): boolean {
   return agents === 'all' || agents.includes(agentId)
 }
 
+/** Whether an install failed because the user stopped it, which needs no word of its own. */
+function cancelled(error: unknown): boolean {
+  const { data } = error as { data?: { reason?: unknown } }
+  return data?.reason === ADD_CANCELLED
+}
+
+/** Stops the download of a catalog skill being installed or updated. */
+export function cancelSkillInstall(scope: HostScope, id: string): void {
+  scope.request('market.cancelAddSkill', { id }).catch((e: unknown) => warn(errorMessage(e)))
+}
+
 /**
  * Adds a skill for `agents`: the host copies its files, then Kettu keeps it. `busyId` marks the
  * row or listing that asked. True once it is kept.
@@ -311,7 +327,7 @@ export async function installSkill(
     if (!options?.silentToast) {
       agentItemReady(
         scope,
-        displayTitle(entry.name),
+        skillTitle(entry),
         agents,
         () => void removeSkill(scope, entry.id, { quiet: true }).catch(() => {}),
       )
@@ -319,7 +335,7 @@ export async function installSkill(
     return true
   } catch (e) {
     options?.onError?.(errorMessage(e))
-    if (!options?.silentError) {
+    if (!options?.silentError && !cancelled(e)) {
       warnRetry(
         t('toast.skillFailed', { error: errorMessage(e) }),
         () => void installSkill(scope, source, agents, busyId, options),
@@ -343,7 +359,7 @@ async function changeSkill(
     await editSkills(scope, { put: [change(skill)] })
     return true
   } catch (e) {
-    warn(t('toast.changeFailed', { name: skill.name, error: errorMessage(e) }))
+    warn(t('toast.changeFailed', { name: skill.displayName ?? skill.name, error: errorMessage(e) }))
     return false
   }
 }
@@ -437,6 +453,14 @@ export function setSkillAgents(
   return changeSkill(scope, id, (skill) => ({ ...skill, agents }))
 }
 
+/** Removes the unpacked copies of .zip archives whose skills are not being installed. */
+export function releaseLocalItems(scope: HostScope, items: readonly MarketInspectItem[]): void {
+  // One request removes the whole copy; one that fails leaves it to the host's own time limit.
+  const copied = items.find((item) => item.unpackedFrom !== undefined && item.localPath)
+  if (!copied?.localPath) return
+  void scope.request('market.releaseLocal', { path: copied.localPath }).catch(() => {})
+}
+
 /** Where a kept skill can be installed from again, or null for one only a plugin brings. */
 function sourceOfKeptSkill(skill: MarketSkill): SkillSource | null {
   switch (skill.source) {
@@ -469,7 +493,7 @@ export async function removeSkill(
   await editSkills(scope, { remove: [id] })
   scope.useMarketplaceStore.getState().clearSkillUpdate(id)
   if (options?.quiet) return
-  const name = displayTitle(skill.name)
+  const name = skillTitle(skill)
   toast(
     t('get.uninstall.done', { name }),
     { label: t('get.ready.undo'), onClick: () => void restoreSkill(scope, skill) },
@@ -478,7 +502,7 @@ export async function removeSkill(
 }
 
 async function restoreSkill(scope: HostScope, skill: MarketSkill) {
-  const name = displayTitle(skill.name)
+  const name = skillTitle(skill)
   try {
     try {
       await scope.request('market.restoreSkill', { id: skill.id })
@@ -599,10 +623,12 @@ export async function reloadKeptSkill(scope: HostScope, skill: MarketSkill): Pro
   setBusy(market, busy, true)
   try {
     await scope.request('market.reloadSkill', { id: skill.id })
-    toast(t('skills.reloaded', { name: skill.name }), undefined, { tone: 'success' })
+    toast(t('skills.reloaded', { name: skill.displayName ?? skill.name }), undefined, {
+      tone: 'success',
+    })
     return true
   } catch (e) {
-    warn(t('toast.changeFailed', { name: skill.name, error: errorMessage(e) }))
+    warn(t('toast.changeFailed', { name: skill.displayName ?? skill.name, error: errorMessage(e) }))
     return false
   } finally {
     setBusy(market, busy, false)
@@ -632,7 +658,7 @@ export async function importExternalSkillAction(
   try {
     const res = await scope.request('market.importExternalSkill', params)
     if (res.status === 'imported' && !options?.silent) {
-      agentItemReady(scope, displayTitle(res.skill.name), res.skill.agents)
+      agentItemReady(scope, skillTitle(res.skill), res.skill.agents)
       void market.getState().loadSkills(false, true)
     }
     return res
@@ -686,7 +712,10 @@ export async function updateManagedSkill(
     void market.getState().loadSkillUsage()
     if (!options?.silentSuccess) {
       toast(
-        t('toast.updated', { name: fresh.name, version: fresh.version?.slice(0, 7) ?? '' }),
+        t('toast.updated', {
+          name: fresh.displayName ?? fresh.name,
+          version: fresh.version?.slice(0, 7) ?? '',
+        }),
         undefined,
         {
           tone: 'success',
@@ -695,8 +724,9 @@ export async function updateManagedSkill(
     }
     return 'updated'
   } catch (e) {
+    if (cancelled(e)) return 'skipped'
     warnRetry(
-      t('toast.updateFailed', { name: kept.name, error: errorMessage(e) }),
+      t('toast.updateFailed', { name: kept.displayName ?? kept.name, error: errorMessage(e) }),
       () => void updateManagedSkill(scope, kept),
     )
     return 'failed'
@@ -1031,7 +1061,22 @@ export async function reportCommunity(
   scope: HostScope,
   id: string,
   message: string,
+  category: PluginReportCategory,
 ): Promise<void> {
-  await scope.request('market.reportCommunity', { id, message })
+  await scope.request('market.reportCommunity', { id, message, category })
+  toast(t('toast.reported'), undefined, { tone: 'success' })
+}
+
+/** Reports an installed plugin, wherever it came from. Throws when it could not. */
+export async function reportPlugin(
+  scope: HostScope,
+  plugin: InstalledKettuPlugin,
+  input: PluginReportInput,
+): Promise<void> {
+  // A host older than reports of plugins takes that of the plugin's listing.
+  if (plugin.recall === undefined && plugin.source.kind === 'kettu') {
+    return reportCommunity(scope, plugin.source.id, input.reason, input.category)
+  }
+  await scope.request('plugins.report', { pluginId: plugin.id, ...input })
   toast(t('toast.reported'), undefined, { tone: 'success' })
 }

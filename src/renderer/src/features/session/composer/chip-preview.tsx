@@ -17,6 +17,7 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { compactAgo, fileUrlPath, relativePath } from '@renderer/lib/format'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { hostPlatform, isMac } from '@renderer/lib/platform'
+import { useSiteDomains } from '@renderer/lib/site-domain'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { agentName as resolveAgentName } from '@renderer/stores/agents'
@@ -33,6 +34,7 @@ import {
   useSessionMentionDeleted,
   useSessionMentionPreview,
 } from './session-mentions'
+import { useLevelName } from './level-name'
 
 function SessionChipPreview({ chip }: { chip: Extract<Chip, { kind: 'session' }> }) {
   const { t } = useTranslation('composer')
@@ -157,6 +159,7 @@ function ModelChipPreview({
   chip: Extract<Chip, { kind: 'model' }>
   hostId?: string | null
 }) {
+  const levelName = useLevelName()
   const { t } = useTranslation('composer')
   const dot = useAgentDot(chip.model.agentId, hostId)
   const modeId = chip.model.mode ?? null
@@ -187,7 +190,9 @@ function ModelChipPreview({
         {(chip.model.effortLabel || chip.model.effort) && (
           <div className="truncate">
             <span className="text-tertiary">{t('controls.effort')}: </span>
-            <span>{chip.model.effortLabel ?? chip.model.effort}</span>
+            <span>
+              {levelName(chip.model.effort ?? chip.model.effortLabel ?? '', chip.model.effortLabel)}
+            </span>
           </div>
         )}
         {modeId && modeLabel && look && (
@@ -235,6 +240,7 @@ export function ChipPreview({
 }) {
   const { t } = useTranslation('composer')
   const thread = useSettingsStore((s) => s.settings.thread)
+  useSiteDomains()
   if (chip.kind === 'command') return null
   if (chip.kind === 'quote') {
     const canJump = Boolean(chip.quote.entryId && onOpen)

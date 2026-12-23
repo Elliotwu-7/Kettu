@@ -2,23 +2,20 @@
 // page column on the right (Discover, kind pages, Search results, Installed, Publish and item
 // pages), sharing one host scope, which follows only the app's computer picker, and the Add dialog.
 
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { isPublishedReadyForAccount, reviewVersions } from '@shared/market-publish'
 import { css as integrationsCss } from '@renderer/components/affect/integrations'
+import { useTranslation } from 'react-i18next'
 import { css as generalCss } from '@renderer/components/affect/settings-general'
 import { css as securityCss } from '@renderer/components/affect/settings-security'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
+import { SHEET_BODY } from '@renderer/features/shell/sheet'
+import { PageHead } from '@renderer/features/shell/top-bar'
 import { useCloudOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import { usePersistentStyles, type PersistentStyleSheet } from '@renderer/lib/persistent-styles'
+import { cn } from '@renderer/lib/utils'
 import { useAccountStore } from '@renderer/stores/account'
 import {
   HostScopeContext,
@@ -38,13 +35,15 @@ import {
 } from '@renderer/stores/view'
 import { useHostAway } from '@renderer/stores/window-host'
 import { useWorkflowsStore, workflowsKey } from '@renderer/stores/workflows'
+import { InstalledView, YourListingsPage } from './lazy-views'
 import { Directory } from './directory'
 import { useAttentionSummary } from './hooks'
+import { useLinkHeld } from './link-held'
 import { SkillSheetHost } from './skill-sheet'
 import { BotAvatarChooserHost } from './bot-avatar-chooser'
 import { QuickAgentsHost } from './install-dialogs'
 import { useMarketAddController } from './market-add-host'
-import { MarketRail, MarketRailOverlay } from './market-rail'
+import { MarketRail, MarketRailOverlay, RailAddButton } from './market-rail'
 import {
   MarketRailContext,
   useMarketRailMode,
@@ -68,14 +67,9 @@ import './marketplace-computers.css'
 import './marketplace-rail.css'
 
 const loadListingPage = () => import('./listing')
-const loadYourListings = () => import('./your-listings')
-const loadInstalledView = () => import('./installed')
 
-const ListingPage = lazy(() =>
+const ListingPage = lazyPart(() =>
   loadListingPage().then((module) => ({ default: module.ListingPage })),
-)
-const YourListingsPage = lazy(() =>
-  loadYourListings().then((module) => ({ default: module.YourListingsPage })),
 )
 
 const MARKETPLACE_STYLES: readonly PersistentStyleSheet[] = [
@@ -144,6 +138,7 @@ function MarketplaceShell({
   hostId?: string | null
   from?: SessionView
 }) {
+  const { t } = useTranslation('marketplace')
   const scroller = useRef<HTMLDivElement>(null)
   const pendingRestore = useRef<{ key: string; top: number } | null>(null)
   const scope = useHostScope()
@@ -169,9 +164,25 @@ function MarketplaceShell({
     setFocusSearchOnMount(false)
   }, [])
 
+  const searchFocus = useRef<(() => void) | null>(null)
+  const focusSearch = useCallback(() => searchFocus.current?.(), [])
+  const onFocusSearch = useCallback((focus: () => void) => {
+    searchFocus.current = focus
+    return () => {
+      if (searchFocus.current === focus) searchFocus.current = null
+    }
+  }, [])
+
   const railContextValue = useMemo<MarketRailContextValue>(
-    () => ({ mode: railMode, drawerOpen: effectiveDrawerOpen, openDrawer, closeDrawer }),
-    [railMode, effectiveDrawerOpen, openDrawer, closeDrawer],
+    () => ({
+      mode: railMode,
+      drawerOpen: effectiveDrawerOpen,
+      openDrawer,
+      closeDrawer,
+      focusSearch,
+      onFocusSearch,
+    }),
+    [railMode, effectiveDrawerOpen, openDrawer, closeDrawer, focusSearch, onFocusSearch],
   )
 
   // Hydrate Marketplace stores for online computers so the chosen computer, an item page's
@@ -182,7 +193,11 @@ function MarketplaceShell({
     .map((h) => h.id ?? '')
     .join('\0')
 
+  // A link opened while the catalog is off is asked about first: nothing is read from the network.
+  const linkHeld = useLinkHeld(item)
+
   useEffect(() => {
+    if (linkHeld) return
     if (scopeInfo.hasMultipleComputers) {
       for (const target of scopeInfo.allHosts) {
         if (!target.online) continue
@@ -216,6 +231,7 @@ function MarketplaceShell({
     scope.hostId,
     chosenOffline,
     isListing,
+    linkHeld,
   ])
 
   // Account & publisher status for the Publishing group in the rail.
@@ -225,6 +241,7 @@ function MarketplaceShell({
   const published = publishedStore((s) => s.published)
 
   useEffect(() => {
+    if (linkHeld) return
     const state = publishedStore.getState()
     if (state.account === undefined) void state.loadAccount()
     else if (
@@ -234,7 +251,7 @@ function MarketplaceShell({
     ) {
       void state.load()
     }
-  }, [publishedStore, hostAccount])
+  }, [publishedStore, hostAccount, linkHeld])
 
   const localSignedIn = scope.hostId === null && accountStatus?.state === 'signed-in' && !cloudOff
   const signedIn = localSignedIn || Boolean(hostAccount)
@@ -288,10 +305,10 @@ function MarketplaceShell({
   }, [cloudOff, tab, item])
 
   const prefetchInstalled = useCallback(() => {
-    void loadInstalledView()
+    void InstalledView.preload().catch(() => {})
   }, [])
   const prefetchListings = useCallback(() => {
-    void loadYourListings()
+    void YourListingsPage.preload().catch(() => {})
   }, [])
 
   const scrollKey = (): string => {
@@ -425,69 +442,73 @@ function MarketplaceShell({
 
   return (
     <MarketRailContext.Provider value={railContextValue}>
-      <div data-kettu-region="marketplace" className="k-mkt-shell" data-rail-mode={railMode}>
-        <div aria-hidden className="k-mkt-drag app-region-drag" />
-        <MarketRail {...railProps} />
-        <MarketRailOverlay open={effectiveDrawerOpen} onClose={closeDrawer}>
-          <MarketRail
-            {...railProps}
-            overlay
-            onCloseOverlay={closeDrawer}
-            focusSearchOnMount={focusSearchOnMount}
-          />
-        </MarketRailOverlay>
-        <div
-          ref={scroller}
-          aria-busy={reading || undefined}
-          className="k-mkt-scroll"
-          onScroll={(event) => {
-            const key = scrollKey()
-            const top = event.currentTarget.scrollTop
-            const pending = pendingRestore.current
-            if (pending && pending.key === key && top < pending.top - 2) return
-            rememberScroll(key, top)
-          }}
-        >
-          <div className="k-mkt-page" data-width={isListWidth ? 'list' : 'wide'}>
-            {item ? (
-              <Suspense fallback={null}>
-                <ListingPage
-                  key={`${scope.hostId ?? 'local'}|${item}`}
-                  item={item}
+      <div data-kettu-region="marketplace" className="flex h-full flex-col">
+        <PageHead page="marketplace" title={t('page.title')}>
+          <RailAddButton disabled={chosenOffline} onAdd={addController.openAdd} />
+        </PageHead>
+        <div className={cn('k-mkt-shell', SHEET_BODY)} data-rail-mode={railMode}>
+          <MarketRail {...railProps} />
+          <MarketRailOverlay open={effectiveDrawerOpen} onClose={closeDrawer}>
+            <MarketRail
+              {...railProps}
+              overlay
+              onCloseOverlay={closeDrawer}
+              focusSearchOnMount={focusSearchOnMount}
+            />
+          </MarketRailOverlay>
+          <div
+            ref={scroller}
+            aria-busy={reading || undefined}
+            className="k-mkt-scroll"
+            onScroll={(event) => {
+              const key = scrollKey()
+              const top = event.currentTarget.scrollTop
+              const pending = pendingRestore.current
+              if (pending && pending.key === key && top < pending.top - 2) return
+              rememberScroll(key, top)
+            }}
+          >
+            <div className="k-mkt-page" data-width={isListWidth ? 'list' : 'wide'}>
+              {item ? (
+                <PartBoundary>
+                  <ListingPage
+                    key={`${scope.hostId ?? 'local'}|${item}`}
+                    item={item}
+                    tab={tab}
+                    subtab={subtab}
+                    hostId={hostId}
+                    from={from}
+                  />
+                </PartBoundary>
+              ) : searching ? (
+                <Directory
+                  key="search"
                   tab={tab}
-                  subtab={subtab}
-                  hostId={hostId}
-                  from={from}
+                  subtab={subtab ?? lastInstalledTab}
+                  forceSearch
+                  onOpenAddGithub={addController.openAddGithub}
                 />
-              </Suspense>
-            ) : searching ? (
-              <Directory
-                key="search"
-                tab={tab}
-                subtab={subtab ?? lastInstalledTab}
-                forceSearch
-                onOpenAddGithub={addController.openAddGithub}
-              />
-            ) : tab === 'published' && !cloudOff ? (
-              <Suspense fallback={null}>
-                <YourListingsPage key={scope.hostId ?? 'local'} />
-              </Suspense>
-            ) : (
-              <Directory
-                key={scope.hostId ?? 'local'}
-                tab={tab}
-                subtab={subtab ?? lastInstalledTab}
-                onOpenAddGithub={addController.openAddGithub}
-                onOpenImport={addController.openImportAgents}
-              />
-            )}
+              ) : tab === 'published' && !cloudOff ? (
+                <PartBoundary>
+                  <YourListingsPage key={scope.hostId ?? 'local'} />
+                </PartBoundary>
+              ) : (
+                <Directory
+                  key={scope.hostId ?? 'local'}
+                  tab={tab}
+                  subtab={subtab ?? lastInstalledTab}
+                  onOpenAddGithub={addController.openAddGithub}
+                  onOpenImport={addController.openImportAgents}
+                />
+              )}
+            </div>
+            <QuickAgentsHost />
+            <PublishSheetHost />
+            <PluginInstallHost />
+            <SkillSheetHost />
+            <BotAvatarChooserHost />
+            {addController.dialogs}
           </div>
-          <QuickAgentsHost />
-          <PublishSheetHost />
-          <PluginInstallHost />
-          <SkillSheetHost />
-          <BotAvatarChooserHost />
-          {addController.dialogs}
         </div>
       </div>
     </MarketRailContext.Provider>

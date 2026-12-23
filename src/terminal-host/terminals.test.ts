@@ -61,8 +61,11 @@ function host(
   const handedBack: [string, number][] = []
   const cwds: string[] = []
   // `/work/app/out` is a link that leads out of the project.
-  const projects = new ProjectRegistry('darwin', async (path) =>
-    path.startsWith('/work/app/out') ? path.replace('/work/app/out', '/etc') : path,
+  const projects = new ProjectRegistry(
+    'darwin',
+    async (path) =>
+      path.startsWith('/work/app/out') ? path.replace('/work/app/out', '/etc') : path,
+    () => '/home/me',
   )
   projects.set(projectPaths)
   const manager = new TerminalManager({
@@ -170,6 +173,29 @@ describe('terminals an agent starts', () => {
       })
     }
     expect(ptys).toHaveLength(0)
+  })
+
+  it('has the terminals from before a move follow it, once', async () => {
+    const { manager } = host(undefined, undefined, ['/work/app', '/work/app-new'])
+    const size = { cols: 80, rows: 24 }
+    const project = async (id: string) =>
+      (await manager.list()).find((info) => info.id === id)?.projectPath
+    vi.setSystemTime(1000)
+    const p = await manager.create('window', { ...size, projectPath: '/work/app' })
+    const d = await manager.create('window', { ...size, projectPath: '/work/app-new' })
+    const P = { id: '1', from: '/work/app', to: '/work/app-old', at: 2000 }
+    const D = { id: '2', from: '/work/app-new', to: '/work/app', at: 3000 }
+    manager.projectsMoved([P])
+    for (let start = 0; start < 2; start++) {
+      manager.projectsMoved([P, D])
+      expect([await project(p.id), await project(d.id)]).toEqual(['/work/app-old', '/work/app'])
+    }
+    // Opened after all of it, on a terminal host that has not heard of any.
+    const other = host().manager
+    vi.setSystemTime(4000)
+    const later = await other.create('window', { ...size, projectPath: '/work/app' })
+    other.projectsMoved([P, D])
+    expect(await other.list()).toMatchObject([{ id: later.id, projectPath: '/work/app' }])
   })
 
   it("reaches only its own session's terminals", async () => {
@@ -514,6 +540,69 @@ describe("a terminal's name", () => {
     expect(
       await manager.agentCall({ ...rename(user.id, 'Logs', true), sessionId: 's2' }),
     ).toMatchObject({ error: { code: 'not_found' } })
+  })
+})
+
+describe('a sign-in with no project open (#6805)', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  const LOGIN = 'fake-agent login'
+  const signIn = { command: LOGIN, cols: 80, rows: 24 }
+
+  it('runs a command the agent host built in the home folder, and no other', async () => {
+    const { manager, ptys, cwds } = host(undefined, undefined, [])
+    await expect(manager.signIn('window', signIn)).rejects.toMatchObject({ code: 'restricted' })
+    manager.setAuthCommands([LOGIN])
+    await expect(
+      manager.signIn('window', { ...signIn, command: `${LOGIN}; echo more` }),
+    ).rejects.toMatchObject({ code: 'restricted' })
+    expect(ptys).toHaveLength(0)
+    const info = await manager.signIn('window', signIn)
+    expect(info).toMatchObject({ signIn: true, sessionId: null, owner: null })
+    expect(cwds).toEqual(['/home/me'])
+    await promptShown(ptys[0]!)
+    expect(ptys[0]!.written).toEqual([`${LOGIN}\r`])
+    // The home folder is still no project.
+    await expect(
+      manager.create('window', { projectPath: '/home/me', cols: 80, rows: 24 }),
+    ).rejects.toMatchObject({ code: 'restricted' })
+  })
+
+  it('never joins a session, even when the home folder is a project', async () => {
+    const { manager, ptys } = host(undefined, undefined, ['/home/me'])
+    manager.setAuthCommands([LOGIN])
+    const { id } = await manager.signIn('window', signIn)
+    ptys[0]!.emit('code: SECRET')
+    await manager.assign('/home/me', 's1')
+    expect(await manager.list('/home/me')).toEqual([])
+    expect(await manager.list()).toMatchObject([{ id, sessionId: null }])
+    const read = await manager.agentCall({
+      kind: 'read',
+      sessionId: 's1',
+      terminalId: id,
+      lines: 10,
+    })
+    expect(read).toHaveProperty('error')
+    expect(JSON.stringify(read)).not.toContain('SECRET')
+    expect(await manager.agentCall({ kind: 'list', sessionId: 's1' })).toEqual({
+      result: { kind: 'list', terminals: [] },
+    })
+  })
+
+  it('ends once nothing has shown it for a while, unless a client comes back', async () => {
+    const { manager } = host()
+    manager.setAuthCommands([LOGIN])
+    const { id } = await manager.signIn('window', signIn)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    manager.detach('window')
+    await vi.advanceTimersByTimeAsync(60_000)
+    manager.attach('again', id)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(await manager.list()).toHaveLength(1)
+    manager.detach('again')
+    await vi.advanceTimersByTimeAsync(3 * 60_000)
+    expect(await manager.list()).toEqual([])
   })
 })
 

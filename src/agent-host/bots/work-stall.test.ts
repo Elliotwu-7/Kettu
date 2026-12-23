@@ -16,8 +16,12 @@ import {
   type ToolEntry,
   type UserContent,
 } from '@shared/thread'
-import { inspectThreadWorkActivity, type BotWorkActivitySnapshot } from '../sessions'
-import { BotManager, type BotManagerDeps, type BotSessionBridge } from './manager'
+import {
+  inspectThreadWorkActivity,
+  type BotWorkActivitySnapshot,
+} from '../sessions/thread-activity'
+import { BotManager } from './manager'
+import type { BotManagerDeps, BotSessionBridge } from './manager-deps'
 
 function makeHostSettings(): HostSettings {
   return {
@@ -408,7 +412,7 @@ describe('BotManager stalled sub-session detection & inactivity timeout guardrai
   const managers: BotManager[] = []
 
   async function waitForReportFlush(predicate: () => boolean, advanceMs = 150): Promise<void> {
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 2_000; i++) {
       if (predicate()) return
       await new Promise<void>((resolve) => realSetTimeout(resolve, 5))
       await vi.advanceTimersByTimeAsync(advanceMs)

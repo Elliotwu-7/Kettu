@@ -54,10 +54,18 @@ import { checkCommunityListingUpdate } from './detail-update-check'
 import { formatPublisherLabel } from './discover-model'
 import type { NeedItem } from './item-page-model'
 import { ItemFactsStrip, ItemHero, type FactItem } from './item-page-parts'
-import { listingFacts, listingTextLanguages, listingReadme } from './item-page-facts'
+import {
+  linkFacts,
+  listingFacts,
+  listingLinks,
+  listingReadme,
+  listingTextLanguages,
+} from './item-page-facts'
 import { ListingReadme, ScreenshotsSection, WhatHappensSection } from './item-page-sections'
 import { publisherItem } from './published-keys'
 import { ReportDialog } from './report-dialog'
+import { useInstalledLine, useNeededKettu } from './share-hooks'
+import { CopyLinkButton, UpdateKettuButton } from './share-link'
 import { SaveThemeDialog } from './save-theme-dialog'
 import {
   summaryContrastTotal,
@@ -103,6 +111,8 @@ export function ThemeListingPage({
   const action = useMarketplaceThemeAction(listing.id, localizedName)
   const installed = preview ? undefined : action.installed
   const summary = listing.theme
+  const installedLine = useInstalledLine()
+  const needsKettu = useNeededKettu(listing, !preview && !installed)
 
   const supportedModes: ThemeMode[] = useMemo(() => {
     if (summary?.modes && summary.modes.length > 0) return [...summary.modes]
@@ -197,15 +207,18 @@ export function ThemeListingPage({
             .map((part) => t(`marketplace:themes.parts.${part}`))
             .join(' · '),
         },
-        homepage: {
-          label: t('marketplace:itemPage.facts.fonts'),
-          value: hasCustomFonts
-            ? t('marketplace:itemPage.theme.fontsCustom')
-            : t('marketplace:itemPage.theme.fontsKeepsYours'),
-        },
       },
     },
     t,
+  )
+  facts.push(
+    {
+      label: t('marketplace:itemPage.facts.fonts'),
+      value: hasCustomFonts
+        ? t('marketplace:itemPage.theme.fontsCustom')
+        : t('marketplace:itemPage.theme.fontsKeepsYours'),
+    },
+    ...linkFacts(listingLinks(listing), t),
   )
   const readme = listingReadme(listing)
   const previewImages = useThemePreviewImages(
@@ -380,6 +393,7 @@ export function ThemeListingPage({
       />
 
       <ItemHero
+        kind="theme"
         tile={
           <ThemePreview
             light={lightPreview}
@@ -393,6 +407,14 @@ export function ThemeListingPage({
         verified={listing.official}
         kindLabel={t('marketplace:kind.theme')}
         description={localizedDescription}
+        note={
+          needsKettu
+            ? t('marketplace:share.needsKettu', {
+                needed: needsKettu.kettu,
+                current: needsKettu.current,
+              })
+            : installedLine(installed?.marketplace?.version, action.updateVersion)
+        }
         onPublisher={
           preview ? undefined : () => openMarketplace({ item: publisherItem(listing.handle), tab })
         }
@@ -435,6 +457,8 @@ export function ThemeListingPage({
                   {t('marketplace:listing.installed')}
                 </span>
               )
+            ) : needsKettu ? (
+              <UpdateKettuButton />
             ) : (
               <Button
                 size="md"
@@ -446,6 +470,7 @@ export function ThemeListingPage({
                 {t('marketplace:get.verb.use')}
               </Button>
             )}
+            <CopyLinkButton url={listing.shareUrl} />
             {overflowItems.length > 0 && (
               <Dropdown
                 align="end"

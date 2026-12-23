@@ -3,10 +3,8 @@ import 'streamdown/styles.css'
 import {
   createContext,
   isValidElement,
-  lazy,
   memo,
   startTransition,
-  Suspense,
   useContext,
   useDeferredValue,
   useEffect,
@@ -17,7 +15,10 @@ import {
   useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
+  type RefObject,
 } from 'react'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { createCodePlugin } from './code-plugin'
 import { Tick02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -32,6 +33,7 @@ import {
 import { useTranslation } from 'react-i18next'
 import { githubIssueUrl } from '@shared/git'
 import { parseInlineCodeWebUrl } from '@shared/inline-code-url'
+import { fenceBareJson } from '@shared/markdown-bare-json'
 import { resolveMarkdownContainCutoff, syncMarkdownChunkAttributes } from '@shared/markdown-chunks'
 import type { IconGapProps } from '@shared/markdown-icon-link-gap'
 import { shouldPreserveFileLinkLabel } from '@shared/reply-file-link'
@@ -43,12 +45,13 @@ import {
   type SettledMarkdownSlice,
 } from '@shared/thought-disclosure'
 import { Kbd } from '@renderer/components/ui/kbd'
-import { AgentFileLink, FileLink } from '@renderer/features/files/file-link'
+import { AgentFileLink, FileLink, OutsideFileLink } from '@renderer/features/files/file-link'
 import {
   PreviewFileContext,
   ProjectPathContext,
   useAgentFileRef,
   useFileRef,
+  useOutsideFile,
 } from '@renderer/features/files/file-refs'
 import { PreviewImage } from '@renderer/features/files/preview-image'
 import { useProjectRepository } from '@renderer/features/git/gh-reference-data'
@@ -63,6 +66,7 @@ import {
   namedMedia,
   type MediaClaim,
 } from '@renderer/features/session/media/named'
+import { holdCutOffElement } from '@renderer/features/session/reading-position'
 import { HAN } from '@renderer/lib/han'
 import { cn } from '@renderer/lib/utils'
 import { usePrefersReducedMotion } from '@renderer/stores/settings'
@@ -89,7 +93,7 @@ import { InsideLink, LiveContext } from './live'
 import type { MarkdownProps } from './index'
 
 // KaTeX, its styles and fonts load with the first formula, not with every reply.
-const InlineMath = lazy(() => import('./math').then((m) => ({ default: m.InlineMath })))
+const InlineMath = lazyPart(() => import('./math').then((m) => ({ default: m.InlineMath })))
 
 // Fenced blocks go through BlockCode, which picks maths, SVG, diagrams or code by language.
 function createPlugins({ light, dark }: CodeThemes) {
@@ -186,6 +190,7 @@ export function Link(props: ComponentProps<'a'> & ExtraProps & IconGapProps) {
   const href = local ?? raw
   const file = useFileRef(href, true)
   const own = useAgentFileRef(local)
+  const outside = useOutsideFile(file || own ? null : local, true)
   const labelText = textOf(props.children)
   if (file) {
     const customLabel = shouldPreserveFileLinkLabel(labelText, {
@@ -204,6 +209,15 @@ export function Link(props: ComponentProps<'a'> & ExtraProps & IconGapProps) {
       <InsideLink value>{props.children}</InsideLink>
     ) : undefined
     return <AgentFileLink file={own} label={customLabel} {...gap} />
+  }
+  if (outside) {
+    const customLabel = shouldPreserveFileLinkLabel(labelText, {
+      path: outside.path,
+      rawHref: href,
+    }) ? (
+      <InsideLink value>{props.children}</InsideLink>
+    ) : undefined
+    return <OutsideFileLink file={outside} label={customLabel} {...gap} />
   }
   // Any other local path has nowhere to go, and main opens nothing but web links.
   if (local !== null) {
@@ -316,6 +330,9 @@ function MarkdownImage(props: ComponentProps<'img'> & ExtraProps) {
   return <span title={src}>{props.alt}</span>
 }
 
+// An explicit path on one line, the only inline code with spaces that can name a file.
+const SPACED_PATH = /^(?:\/|~[\\/]|[a-z]:[\\/]|file:)[^\r\n]*$/i
+
 function canBeInlineCodeRef(text: string): boolean {
   const trimmed = text.trim()
   if (
@@ -326,12 +343,14 @@ function canBeInlineCodeRef(text: string): boolean {
   ) {
     return false
   }
-  return !/\s/.test(trimmed)
+  return !/\s/.test(trimmed) || SPACED_PATH.test(trimmed)
 }
 
 function InlineCodeRef({ raw, className }: { raw: string; className?: string }) {
   const file = useFileRef(raw)
+  const outside = useOutsideFile(file ? null : raw)
   if (file) return <FileLink file={file} />
+  if (outside) return <OutsideFileLink file={outside} />
   const webUrl = parseInlineCodeWebUrl(raw)
   if (webUrl !== null) {
     return (
@@ -359,9 +378,9 @@ function InlineCode({ className, children }: ComponentProps<'code'> & ExtraProps
   if (math) {
     const tex = textOf(children)
     return (
-      <Suspense fallback={<code data-streamdown="inline-code">{tex}</code>}>
+      <PartBoundary fallback={<code data-streamdown="inline-code">{tex}</code>}>
         <InlineMath tex={tex} />
-      </Suspense>
+      </PartBoundary>
     )
   }
   if (!insideLink && typeof children === 'string' && canBeInlineCodeRef(children)) {
@@ -501,6 +520,34 @@ const linkSafety = { enabled: false }
 // The blocks and tables draw their own actions (code-frame.tsx, markdown-table.tsx).
 const controls = false
 
+/**
+ * A finished text that is nothing but JSON as a code block, else null. One that finishes while
+ * shown changes in a second pass before the paint, for its place in the thread to be read first.
+ */
+function useBareJson(
+  markdown: string,
+  finished: boolean,
+  root: RefObject<HTMLElement | null>,
+): string | null {
+  const fenced = useMemo(() => (finished ? fenceBareJson(markdown) : null), [markdown, finished])
+  const isJson = fenced !== null
+  const [shown, setShown] = useState(isJson)
+  const putBack = useRef<(() => void) | null>(null)
+  if (shown && !isJson) setShown(false)
+  useLayoutEffect(() => {
+    if (!isJson) return
+    if (!shown) {
+      putBack.current = root.current && holdCutOffElement(root.current)
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- the place is read from the DOM
+      setShown(true)
+      return
+    }
+    putBack.current?.()
+    putBack.current = null
+  }, [isJson, shown, root])
+  return shown ? fenced : null
+}
+
 /** Preprocessed markdown (`fenceInlineSvg` + `fenceBracketMath` + `fenceBareMath`), reusing settled prefixes while streaming. */
 function usePreprocessedMarkdown(
   markdown: string,
@@ -607,6 +654,7 @@ function MarkdownImpl({
   components: customComponents,
   remarkPlugins: customRemarkPlugins,
   hardBreaks = true,
+  bareJson = false,
   progressive = false,
 }: MarkdownProps) {
   const reducedMotion = usePrefersReducedMotion()
@@ -623,7 +671,14 @@ function MarkdownImpl({
   // React split that work across frames instead of blocking one.
   const live = useDeferredValue(activeStreaming)
   const projectPath = useContext(ProjectPathContext)
-  const preprocessed = usePreprocessedMarkdown(smoothText, live, appendEpoch)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const json = useBareJson(smoothText, bareJson && !activeStreaming && !live, rootRef)
+  // The block does not continue the text it replaces, so nothing kept from that is reused.
+  const preprocessed = usePreprocessedMarkdown(
+    json ?? smoothText,
+    live,
+    json === null ? appendEpoch : -1 - appendEpoch,
+  )
   const rawChunks = useChunks(preprocessed.output, preprocessed.appendEpoch)
   const progressiveEnabled = progressive !== false
   const chunks = useMemo<readonly SettledMarkdownSlice[]>(() => {
@@ -688,7 +743,6 @@ function MarkdownImpl({
     named.setWorkspaceRoot(projectPath)
   }, [named, projectPath])
   const allowReveal = live && !reducedMotion && !multiStreaming && pace === 'normal'
-  const rootRef = useRef<HTMLDivElement>(null)
   const containCutoff = resolveMarkdownContainCutoff(visibleChunks.length, live)
   // Toggle containment and last-chunk markers on the DOM directly so settled chunks do not
   // re-render as the tail grows.
@@ -698,7 +752,11 @@ function MarkdownImpl({
     syncMarkdownChunkAttributes(root.children, containCutoff)
   }, [containCutoff, visibleChunks.length])
   return (
-    <div ref={rootRef} className={cn('markdown', className)}>
+    <div
+      ref={rootRef}
+      className={cn('markdown', className)}
+      data-bare-json={json === null ? undefined : ''}
+    >
       <NamedMediaContext value={named}>
         {visibleChunks.map((chunk, i) => {
           const isTail = i === chunks.length - 1
@@ -706,7 +764,7 @@ function MarkdownImpl({
             // By position: when the tail settles, the chunk in its place keeps its rendered blocks.
             // Disable per-word span wrapping at high TPS, with reduced motion, or during concurrent splits.
             <Chunk
-              key={i}
+              key={json === null ? i : `json-${i}`}
               markdown={chunk.text}
               continued={chunk.continued}
               live={live && isTail}

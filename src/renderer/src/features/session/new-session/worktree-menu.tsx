@@ -38,7 +38,7 @@ import {
   type ExistingWorktreeSelection,
   type WorktreeBranchResolution,
 } from '@shared/existing-worktree'
-import type { BranchInfo, BranchList, GitStatus, ProjectWorktreeSettings } from '@shared/git'
+import { changedFileCount, type BranchInfo, type BranchList, type GitStatus } from '@shared/git'
 import { createImeCompositionGuard } from '@shared/ime-guard'
 import type { WorkspaceWhere } from '@shared/worktree-workspace'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
@@ -63,7 +63,7 @@ import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { basename, shortAgo } from '@renderer/lib/format'
-import { attachGlideFill, supportsFineHover, type GlideFillOptions } from '@renderer/lib/glide-fill'
+import { glideRef } from '@renderer/lib/row-glide'
 import { errorCode, errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath, hostPath, onHost } from '@renderer/lib/host-paths'
 import { glide } from '@renderer/lib/motion'
@@ -72,7 +72,6 @@ import { cn } from '@renderer/lib/utils'
 import { openGitDialog, useGitStore } from '@renderer/stores/git'
 import { useHostSupportsExistingWorktree, useTerminalAllowed } from '@renderer/stores/hosts'
 import { sameRepoPath } from '@renderer/stores/project-repos'
-import { useProjectsStore } from '@renderer/stores/projects'
 import { sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
 import { openSession } from '@renderer/stores/view'
 import { prefersReducedMotion } from '@renderer/stores/settings'
@@ -83,11 +82,17 @@ import {
   keepTemplate,
   keepWorktreeSettings,
   namedBranch,
+  shownTemplate,
   slugFrame,
   templateFailed,
   useWorktreeChoice,
   writeSlug,
 } from '@renderer/stores/worktree-choice'
+import {
+  readWorktreeSettings,
+  saveBranchTemplate,
+  type TemplateSaveResult,
+} from '@renderer/stores/worktree-settings'
 import { shortOid, WORKTREE_ICON } from '../worktree/worktree-icon'
 import {
   buildLocalBranchModel,
@@ -98,6 +103,7 @@ import {
   type LocalBranchSwitchFailure,
 } from './local-branch'
 import { currentBase, useGitStatus, useWorktreeStatus } from './worktree-base'
+import { createPrefixEditor, type PrefixEditor, type PrefixTarget } from './prefix-editor'
 import {
   buildWorktreeBaseGroups,
   resolveSelectedWorktreeRepos,
@@ -182,8 +188,7 @@ export function WorktreeMenu({
   const [prefixSaveError, setPrefixSaveError] = useState<string | null>(null)
   const openRef = useRef(open)
   const pageRef = useRef(page)
-  const saveSeqRef = useRef(0)
-  const cancelPrefixEditRef = useRef<(() => boolean) | null>(null)
+  const prefixEditorRef = useRef<PrefixEditor | null>(null)
   const cancelBranchActionRef = useRef<(() => boolean) | null>(null)
   useEffect(() => {
     openRef.current = open
@@ -280,17 +285,15 @@ export function WorktreeMenu({
   useEffect(() => {
     if (!needTemplate) return
     let live = true
-    const seq = saveSeqRef.current
-    host('projects.worktreeSettings', { path: settingsPath }).then(
+    readWorktreeSettings(settingsPath).then(
       (settings) => {
-        if (!live || saveSeqRef.current !== seq) return
+        if (!live) return
         keepWorktreeSettings(settingsPath, settings)
         keepTemplate(projectPath, settings.branchTemplate)
         if (settingsPath !== projectPath) keepTemplate(settingsPath, settings.branchTemplate)
         keepDefaultRepositories(settingsPath, settings.repositories)
       },
-      (error: unknown) =>
-        live && saveSeqRef.current === seq && templateFailed(projectPath, errorMessage(error)),
+      (error: unknown) => live && templateFailed(projectPath, errorMessage(error)),
     )
     return () => {
       live = false
@@ -298,51 +301,28 @@ export function WorktreeMenu({
   }, [needTemplate, projectPath, settingsPath])
 
   const handleSaveTemplate = useCallback(
-    async (nextTemplate: string): Promise<boolean> => {
-      const store = useWorktreeChoice.getState()
-      const prevTemplate = store.template[projectPath]
-      if (nextTemplate === prevTemplate) return true
-      const seq = ++saveSeqRef.current
-      const projectFolders = useProjectsStore
-        .getState()
-        .projects.find((item) => item.path === settingsPath)?.folders
-      const applyLocalTemplate = (value: string) => {
-        keepTemplate(projectPath, value)
-        if (settingsPath !== projectPath) keepTemplate(settingsPath, value)
-        for (const folder of projectFolders ?? []) {
-          keepTemplate(folder, value)
-        }
-      }
-      applyLocalTemplate(nextTemplate)
+    async (template: string): Promise<TemplateSaveResult['kind']> => {
       setPrefixSaveError(null)
-      try {
-        const baseSettings: ProjectWorktreeSettings =
-          store.settings[settingsPath] ??
-          (await host('projects.worktreeSettings', { path: settingsPath }))
-        const nextSettings: ProjectWorktreeSettings = {
-          ...baseSettings,
-          branchTemplate: nextTemplate,
-        }
-        await host('projects.setWorktreeSettings', { path: settingsPath, settings: nextSettings })
-        if (saveSeqRef.current === seq) {
-          keepWorktreeSettings(settingsPath, nextSettings)
-          applyLocalTemplate(nextSettings.branchTemplate)
-        }
-        return true
-      } catch (failure) {
-        if (saveSeqRef.current !== seq) return false
-        if (prevTemplate !== undefined) applyLocalTemplate(prevTemplate)
+      const result = await saveBranchTemplate({
+        settingsPath,
+        projectPath,
+        template,
+        isEditing: () => prefixEditorRef.current?.isEditing() ?? false,
+      })
+      if (result.kind === 'failed') {
         const message =
-          errorCode(failure) === 'forbidden'
+          errorCode(result.error) === 'forbidden'
             ? t('worktree.prefixForbidden')
-            : t('worktree.prefixSaveFailed', { message: errorMessage(failure).split('\n')[0] })
+            : t('worktree.prefixSaveFailed', {
+                message: errorMessage(result.error).split('\n')[0],
+              })
         if (openRef.current && pageRef.current === 'name') {
           setPrefixSaveError(message)
         } else {
           toast(message, undefined, { tone: 'warning' })
         }
-        return false
       }
+      return result.kind
     },
     [projectPath, settingsPath, t],
   )
@@ -417,7 +397,8 @@ export function WorktreeMenu({
       onOpenChange={(next, details) => {
         if (!next && details.reason === 'escape-key' && page !== 'home') {
           details.cancel()
-          if (page === 'name' && cancelPrefixEditRef.current?.()) {
+          if (page === 'name' && prefixEditorRef.current?.cancel()) {
+            setPrefixSaveError(null)
             return
           }
           if (page === 'branch' && cancelBranchActionRef.current?.()) {
@@ -598,7 +579,7 @@ export function WorktreeMenu({
               saveError={prefixSaveError}
               onClearSaveError={() => setPrefixSaveError(null)}
               onSaveTemplate={handleSaveTemplate}
-              cancelPrefixRef={cancelPrefixEditRef}
+              editorRef={prefixEditorRef}
               onBack={() => go('home')}
             />
           )}
@@ -709,13 +690,8 @@ function Home({
   const { t } = useTranslation('session')
   const slug = useWorktreeChoice((s) => s.slug)
   const branch = useWorktreeChoice((s) => namedBranch(s, projectPath))
-  const template = useWorktreeChoice((s) => s.template[projectPath])
-  const uncommitted = status
-    ? status.changes.staged +
-      status.changes.unstaged +
-      status.changes.untracked +
-      status.changes.conflicted
-    : 0
+  const template = useWorktreeChoice((s) => shownTemplate(s, projectPath))
+  const uncommitted = status ? changedFileCount(status.changes) : 0
   const kind = hasBaseTarget ? baseKind(base, baseCurrent, baseDetached, loaded) : 'branch'
   const oid = hasBaseTarget ? baseOid(base, baseStatus, loaded) : null
   const frame = template === undefined ? null : slugFrame(template)
@@ -978,12 +954,12 @@ function TruncatedTooltipText({
   )
 }
 
-const WORKTREE_REPO_LIST_GLIDE: GlideFillOptions = {
+const attachWorktreeRepoListGlide = glideRef({
   resolve: (target) => target.closest('[data-slot="worktree-repo-row"]') ?? undefined,
   followFocus: true,
-}
+})
 
-const WORKTREE_ROWS_GLIDE: GlideFillOptions = {
+const attachWorktreeRowsGlide = glideRef({
   resolve: (target) => {
     const row = target.closest(
       '[data-slot="local-branch-row"], [data-slot="worktree-base-row"], [data-slot="worktree-name-row"]',
@@ -992,29 +968,14 @@ const WORKTREE_ROWS_GLIDE: GlideFillOptions = {
     return undefined
   },
   followFocus: true,
-}
+})
 
-const WORKTREE_ACTIONS_GLIDE: GlideFillOptions = {
+const attachWorktreeActionsGlide = glideRef({
   resolve: (target) =>
     target.closest('[data-slot="worktree-action-open"], [data-slot="worktree-action-new"]') ??
     undefined,
   followFocus: true,
-}
-
-function attachWorktreeActionsGlide(el: HTMLDivElement | null): (() => void) | void {
-  if (!el || !supportsFineHover()) return
-  return attachGlideFill(el, WORKTREE_ACTIONS_GLIDE)
-}
-
-function attachWorktreeRepoListGlide(el: HTMLDivElement | null): (() => void) | void {
-  if (!el || !supportsFineHover()) return
-  return attachGlideFill(el, WORKTREE_REPO_LIST_GLIDE)
-}
-
-function attachWorktreeRowsGlide(el: HTMLDivElement | null): (() => void) | void {
-  if (!el || !supportsFineHover()) return
-  return attachGlideFill(el, WORKTREE_ROWS_GLIDE)
-}
+})
 
 /** Shared multi-repository checklist used by WorktreeMenu and workflow suggestion cards. */
 export function WorktreeRepoChecklist({
@@ -1687,20 +1648,20 @@ function NamePage({
   saveError,
   onClearSaveError,
   onSaveTemplate,
-  cancelPrefixRef,
+  editorRef,
   onBack,
 }: {
   projectPath: string
   settingsPath: string
   saveError: string | null
   onClearSaveError: () => void
-  onSaveTemplate: (nextTemplate: string) => Promise<boolean>
-  cancelPrefixRef: RefObject<(() => boolean) | null>
+  onSaveTemplate: PrefixTarget['save']
+  editorRef: RefObject<PrefixEditor | null>
   onBack: () => void
 }) {
   const { t } = useTranslation('session')
   const slug = useWorktreeChoice((s) => s.slug)
-  const template = useWorktreeChoice((s) => s.template[projectPath])
+  const template = useWorktreeChoice((s) => shownTemplate(s, projectPath))
   const failed = useWorktreeChoice((s) => s.templateError[projectPath] ?? null)
   const remote = hostOfPath(settingsPath) !== null
   const allowed = useTerminalAllowed(settingsPath) || !remote
@@ -1711,11 +1672,11 @@ function NamePage({
     [template],
   )
   const canEditPrefix = Boolean(parts?.editable && !failed && allowed)
-  const [prefixDraft, setPrefixDraft] = useState(() => parts?.prefix ?? '')
-  const [prefixDirty, setPrefixDirty] = useState(false)
+  const [prefixDraft, setPrefixDraft] = useState<string | null>(null)
+  const [prefixEditor] = useState(() => createPrefixEditor(setPrefixDraft))
   const [ime] = useState(createImeCompositionGuard)
-  const mountedRef = useRef(true)
-  const displayedPrefix = prefixDirty ? prefixDraft : (parts?.prefix ?? '')
+  const prefixDirty = prefixDraft !== null
+  const displayedPrefix = prefixDraft ?? parts?.prefix ?? ''
 
   const effectiveTemplate = useMemo(() => {
     if (template === undefined) return undefined
@@ -1734,66 +1695,25 @@ function NamePage({
   const invalid = prefixInvalid || slugInvalid
   const example = frame ? frame.before + EXAMPLE_SLUG + frame.after(EXAMPLE_SLUG) : EXAMPLE_SLUG
 
-  const commitStateRef = useRef({
-    dirty: prefixDirty,
-    canEdit: canEditPrefix,
-    template,
-    persistedPrefix: parts?.prefix ?? '',
-    draft: displayedPrefix,
-    onSaveTemplate,
-  })
+  const prefixTargetRef = useRef<PrefixTarget>({ template: undefined, save: onSaveTemplate })
   useLayoutEffect(() => {
-    commitStateRef.current = {
-      dirty: prefixDirty,
-      canEdit: canEditPrefix,
-      template,
-      persistedPrefix: parts?.prefix ?? '',
-      draft: displayedPrefix,
-      onSaveTemplate,
+    prefixTargetRef.current = {
+      template: canEditPrefix ? template : undefined,
+      save: onSaveTemplate,
     }
-  }, [prefixDirty, canEditPrefix, template, parts?.prefix, displayedPrefix, onSaveTemplate])
+  }, [canEditPrefix, template, onSaveTemplate])
 
-  const commitPrefix = useCallback(() => {
-    const state = commitStateRef.current
-    if (!state.dirty || !state.canEdit || state.template === undefined) return
-    if (state.draft === state.persistedPrefix) {
-      commitStateRef.current.dirty = false
-      setPrefixDirty(false)
-      return
-    }
-    const nextTemplate = applyBranchTemplatePrefix(state.template, state.draft)
-    if (branchTemplateProblem(nextTemplate) !== null) return
-    const attemptedPrefix = state.draft
-    commitStateRef.current.dirty = false
-    setPrefixDirty(false)
-    void state.onSaveTemplate(nextTemplate).then((ok) => {
-      if (!ok && mountedRef.current) {
-        setPrefixDraft(attemptedPrefix)
-        setPrefixDirty(true)
-      }
-    })
-  }, [])
+  const commitPrefix = (options?: { retry?: boolean }) =>
+    prefixEditor.commit(prefixTargetRef.current, options)
 
   useEffect(() => {
-    mountedRef.current = true
+    prefixEditor.open()
+    editorRef.current = prefixEditor
     return () => {
-      mountedRef.current = false
-      commitPrefix()
+      editorRef.current = null
+      prefixEditor.close(prefixTargetRef.current)
     }
-  }, [commitPrefix])
-
-  useEffect(() => {
-    cancelPrefixRef.current = () => {
-      if (!commitStateRef.current.dirty) return false
-      commitStateRef.current.dirty = false
-      setPrefixDirty(false)
-      onClearSaveError()
-      return true
-    }
-    return () => {
-      cancelPrefixRef.current = null
-    }
-  }, [cancelPrefixRef, onClearSaveError])
+  }, [prefixEditor, editorRef])
 
   useEffect(() => {
     const element = input.current
@@ -1862,8 +1782,7 @@ function NamePage({
                   placeholder={t('worktree.prefixPlaceholder')}
                   onChange={(event) => {
                     onClearSaveError()
-                    setPrefixDirty(true)
-                    setPrefixDraft(event.target.value.trim())
+                    prefixEditor.write(event.target.value.trim())
                   }}
                   onBlur={() => {
                     ime.reset()
@@ -1875,7 +1794,7 @@ function NamePage({
                     if (ime.isComposingKeyDown(event)) return
                     if (event.key === '/') {
                       event.preventDefault()
-                      commitPrefix()
+                      commitPrefix({ retry: true })
                       focusSlugAtStart()
                       return
                     }
@@ -1891,7 +1810,7 @@ function NamePage({
                     if (event.key === 'Enter') {
                       event.preventDefault()
                       if (!invalid) {
-                        commitPrefix()
+                        commitPrefix({ retry: true })
                         onBack()
                       }
                     }

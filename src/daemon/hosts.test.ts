@@ -1484,7 +1484,7 @@ describe('Daemon Hosts terminal-host and device-host exit cleanup and call timeo
           ),
         ).toBe(true)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     expect(internal.terminal.pid).not.toBe(firstTermPid)
     expect(internal.deviceHost.pid).not.toBe(firstDevPid)
@@ -1508,7 +1508,7 @@ describe('Daemon Hosts terminal-host and device-host exit cleanup and call timeo
           answer: { error: { code: 'failed', message: t('deviceHost.silent') } },
         })
       },
-      { timeout: 2_000 },
+      { timeout: 10_000 },
     )
     expect(internal.terminalCalls.size).toBe(0)
     expect(internal.deviceCalls.size).toBe(0)

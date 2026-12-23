@@ -19,6 +19,7 @@ import {
   type NativeDedupCardInput,
 } from '@shared/external-quotas'
 import { limitsForModel, modelOptionForValue } from '@shared/plan-limits'
+import { planAccountKeys } from '@shared/plan-accounts'
 import type { ModelProvider } from '@shared/providers'
 import type { AgentId, ConfigOption, SessionProviderView } from '@shared/thread'
 import { Icon, Popover } from '@renderer/components/affect/app-shell'
@@ -37,7 +38,6 @@ import { shownPercent } from '@renderer/lib/plan-limit'
 import {
   accountAgents,
   accountCardKey,
-  accountKey,
   focusUnidentifiedAccounts,
   ownKey,
   type AccountAgent,
@@ -48,6 +48,7 @@ import {
   resolveShownSessionId,
   type ShownAgentTarget,
 } from '@renderer/lib/plan-ring-agent'
+import { uiScale } from '@renderer/lib/ui-scale'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { isSelect } from '@renderer/features/session/composer/options'
@@ -72,7 +73,7 @@ import {
 } from '@renderer/stores/external-quotas'
 import { botEmptyStartKey, resolveBotEmptyStart, useBotsStore } from '@renderer/stores/bots'
 import { useOverlayPresence } from '@renderer/stores/overlays'
-import { movePlanCard, usePlanOrderStore } from '@renderer/stores/plan-order'
+import { movePlanCard, usePlanCardOrder } from '@renderer/stores/plan-order'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { planLimitWays, readLimitsThrough, setUsageView } from '@renderer/stores/usage'
@@ -258,6 +259,7 @@ function useShownPlanTarget(): ShownPlanTarget {
     ],
   )
 
+  const shownHosts = useShownHostAgents()
   const targetHostId = target.agent?.hostId ?? null
   const targetAgentId = target.agent?.agentId ?? null
   const hasTargetAgent = target.agent !== null
@@ -352,9 +354,10 @@ function useShownPlanTarget(): ShownPlanTarget {
     if (!targetStatus || isAgentOfficialDisabled(providersByHost, targetHostId, targetStatus)) {
       return null
     }
-    const account = accountKey(targetStatus)
+    const keys = planAccountKeys(shownHosts.flatMap(({ agents }) => agents))
+    const account = keys.of(targetStatus)
     return account === null ? ownKey(targetHostId, targetAgentId) : accountCardKey(account)
-  }, [targetAgentId, isCustomProvider, targetStatus, providersByHost, targetHostId])
+  }, [targetAgentId, isCustomProvider, targetStatus, providersByHost, targetHostId, shownHosts])
 
   const model = useMemo<ConfigOption | undefined>(() => {
     if (!targetAgentId) return undefined
@@ -432,6 +435,7 @@ function sameRingCardRef(a: RingCardRef | null, b: RingCardRef | null): boolean 
     a.hostId === b.hostId &&
     a.agentId === b.agentId &&
     a.email === b.email &&
+    a.accountId === b.accountId &&
     Boolean(a.external) === Boolean(b.external)
   )
 }
@@ -473,6 +477,7 @@ function useReconciledPlanCards(
       harnessId: card.harnessId,
       name: card.name,
       email: card.account?.email ?? emailByKey.get(card.key) ?? null,
+      accountId: card.account?.id,
       hostId: card.hostId,
       limits: card.limits,
       balances: card.balances,
@@ -758,7 +763,7 @@ export function PlanRing({
           side={inBar ? 'right' : 'top'}
           align={inBar ? 'end' : 'center'}
           alignOffset={0}
-          sideOffset={inBar ? 10 : 8}
+          sideOffset={inBar ? 10 * uiScale() : 8}
           collisionPadding={8}
           className="w-77 max-w-[calc(100vw-16px)] p-3"
         >
@@ -790,7 +795,7 @@ function PlanPopover({ currentKey, close }: { currentKey: string | null; close: 
   const now = useNow()
   const { nativeCards: cards, externalSections } = useReconciledPlanCards(now)
   const current = cards.find((card) => card.key === currentKey) ?? null
-  const order = usePlanOrderStore((s) => s.order)
+  const order = usePlanCardOrder(useShownHostAgents())
   const [draggedCards, setDraggedCards] = useState<PlanCard[] | null>(null)
   const shown = draggedCards ?? popoverCards(cards, current, order)
   const wide = fullWidthCards(shown)

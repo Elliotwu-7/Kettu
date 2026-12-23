@@ -379,7 +379,9 @@ function createHostHarness(hostId: string | null, providers: ModelProvider[] = [
     ),
     updateProvider: vi.fn(() => Promise.resolve(makeProvider('updated'))),
     updateProviderModels: vi.fn(() => Promise.resolve(makeProvider('updated'))),
+    addProviderModel: vi.fn(() => Promise.resolve(makeProvider('updated'))),
     setKey: vi.fn((id: string) => Promise.resolve(makeProvider(id))),
+    confirmKey: vi.fn((provider: ModelProvider) => Promise.resolve(provider)),
     clearKey: vi.fn((id: string) => Promise.resolve(makeProvider(id))),
     removeProvider: vi.fn(() => Promise.resolve()),
     refreshBalance: vi.fn(() => Promise.resolve(null)),
@@ -464,16 +466,26 @@ vi.mock('../agent-protocol-bridge-status', () => ({
   ProtocolBridgeRowStatus: () => null,
 }))
 
-vi.mock('./model-family-picker', () => ({
-  ModelFamilyPicker: () => null,
+vi.mock('../agent-provider-row', () => ({
+  AgentProviderRow: () => null,
+}))
+
+vi.mock('@renderer/stores/model-menu-request', () => ({
+  openModelMenu: vi.fn(),
+}))
+
+vi.mock('@renderer/stores/provider-search-request', () => ({
+  clearProviderSearchRequest: vi.fn(),
+  useProviderSearchRequest: (selector: (s: { query: string | null }) => unknown) =>
+    selector({ query: null }),
 }))
 
 vi.mock('./helpers', () => ({
-  QUICK_AGENT_PRESET_IDS: [],
   enabledModelsCount: () => 0,
   formatNameList: (items: readonly string[]) => items.join(', '),
   hostOfEndpoints: () => '',
-  presetDisplayName: (preset: { name: string }) => preset.name,
+  openExternalUrl: vi.fn(),
+  protocolShortName: (protocol: string) => protocol,
 }))
 
 vi.mock('./providers.css', () => ({}))
@@ -573,9 +585,7 @@ vi.mock('./add-provider-dialog', () => ({
 
 vi.mock('./provider-detail-dialogs', () => ({
   EditEndpointsDialog: () => null,
-  ModelMetaDialog: () => null,
   RemoveProviderConfirmDialog: () => null,
-  SyncModelsDialog: () => null,
   UpdateKeyDialog: UpdateKeyDialogStub,
 }))
 
@@ -587,7 +597,7 @@ vi.mock('./providers-rows', () => ({
   DiscoveredStrip: DiscoveredStripStub,
   EmptyProvidersCatalog: EmptyProvidersCatalogStub,
   ProviderListTable: ProviderListTableStub,
-  ProviderStatusDot: () => null,
+  TurnedOnNotice: () => null,
 }))
 
 vi.mock('../controls', () => ({

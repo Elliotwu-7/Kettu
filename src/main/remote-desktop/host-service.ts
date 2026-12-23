@@ -209,6 +209,8 @@ interface ViewerRecord {
   pendingStart: RemoteDesktopHostToPluginControl | null
   /** Key codes currently pressed down by this viewer (fallback release for plugins <= 1.1.0). */
   readonly pressedKeys: Set<string>
+  /** True from a `no_active_display` notice until a display is back. */
+  noActiveDisplayNotified?: boolean
   closing: boolean
 }
 
@@ -262,6 +264,9 @@ const DEFAULT_AGENT_FRAME_TIMEOUT_MS = 8_000
 const DEFAULT_AGENT_IDLE_RELEASE_MS = 2 * 60_000
 const MAX_AGENT_SNAPSHOT_BYTES = 3_145_728
 const DEFAULT_MAC_WAKE_RETRY_DELAYS_MS: readonly number[] = [150, 250, 400, 500, 600, 700]
+// The Windows helper reports display changes every 3 s, so an empty list that outlives one report is
+// not just a display mode switch.
+const NO_ACTIVE_DISPLAY_CONFIRM_MS = 3_500
 const DISPLAY_ASLEEP_NOTICE_MESSAGE = 'Host display is asleep and could not be woken.'
 const NO_ACTIVE_DISPLAY_NOTICE_MESSAGE = 'No active display is available on the host computer.'
 
@@ -376,6 +381,7 @@ export class RemoteDesktopHostService {
   private hasProbedState: boolean
   private initialProbeInFlight: Promise<boolean> | null = null
   private displayWakeInFlight: Promise<MacDisplayWakeResult> | null = null
+  private noActiveDisplayTimer: ReturnType<typeof setTimeout> | null = null
   private displaySleepBlockerId: number | null = null
   private probeEpoch = 0
   private openingViewers = 0
@@ -422,6 +428,7 @@ export class RemoteDesktopHostService {
       if (state.version !== null) {
         this.hasProbedState = true
       }
+      this.syncNoActiveDisplayNotice()
       this.broadcastStatus()
     })
     this.unsubBridgeRunState = this.bridge.onRunStateChange((runState) => {
@@ -472,7 +479,12 @@ export class RemoteDesktopHostService {
         await this.bridge.stop()
         this.hasProbedState = this.bridge.state.version !== null
         if (installed && enabled && binaryPath && this.deps.getSettings().enabled) {
-          await this.ensurePluginStarted(binaryPath, this.deps.getInstalledBinary().version)
+          try {
+            await this.ensurePluginStarted(binaryPath, this.deps.getInstalledBinary().version)
+          } catch (error) {
+            // Turned off meanwhile is no failed start, which would roll an update back.
+            if (this.isTurnedOn()) throw error
+          }
         }
         this.broadcastStatus()
       },
@@ -696,6 +708,8 @@ export class RemoteDesktopHostService {
       pluginState = await this.ensurePluginStarted(plugin.binaryPath!, plugin.version)
       this.pluginState = pluginState
     } catch (error) {
+      const disallowed = this.checkAgentCallAllowed(key, isCrossHost, hostLabel)
+      if (disallowed) return disallowed
       return agentFailure(
         'failed',
         `Could not start Remote Desktop plugin on “${hostLabel}”: ${
@@ -1342,6 +1356,7 @@ export class RemoteDesktopHostService {
     this.probeEpoch++
     this.initialProbeInFlight = null
     this.displayWakeInFlight = null
+    this.clearNoActiveDisplayTimer()
     await this.disconnectAll('plugin_stopped')
     this.syncDisplaySleepBlocker()
     this.unsubBridgeState?.()
@@ -2055,9 +2070,14 @@ export class RemoteDesktopHostService {
   private async handleProbePermissions(): Promise<RemoteDesktopHostStatus> {
     if (!this.deps.supported) return this.getStatus()
     const plugin = this.deps.getInstalledBinary()
-    if (!plugin.installed || !plugin.binaryPath) return this.getStatus()
-    await this.ensurePluginStarted(plugin.binaryPath, plugin.version)
-    this.pluginState = await this.bridge.probe()
+    if (!plugin.installed || !plugin.binaryPath || !this.isTurnedOn()) return this.getStatus()
+    try {
+      await this.ensurePluginStarted(plugin.binaryPath, plugin.version)
+      this.pluginState = await this.bridge.probe()
+    } catch (error) {
+      if (!this.isTurnedOn()) return this.getStatus()
+      throw error
+    }
     this.hasProbedState = true
     if (this.platform === 'darwin') {
       const perms = this.effectivePermissions()
@@ -2113,7 +2133,13 @@ export class RemoteDesktopHostService {
     const settings = this.deps.getSettings()
     const wasAlreadyRunning = this.bridge.runState.state === 'running'
 
-    const pluginState = await this.ensurePluginStarted(plugin.binaryPath!, plugin.version)
+    const pluginState = await this.ensurePluginStarted(plugin.binaryPath!, plugin.version).catch(
+      (error: unknown) => {
+        // Turned off meanwhile answers as when it was off from the start.
+        this.assertHostReadyForStreaming()
+        throw error
+      },
+    )
     this.pluginState = pluginState
     abortIfClosed()
 
@@ -2314,6 +2340,7 @@ export class RemoteDesktopHostService {
       })
     }
 
+    this.syncNoActiveDisplayNotice()
     this.syncIndicator()
     this.broadcastStatus()
 
@@ -2498,6 +2525,8 @@ export class RemoteDesktopHostService {
             activeDisplayIndex: msg.activeDisplayIndex,
           })
           this.sendDataLaneControl(viewer, msg)
+          if (msg.displays.length > 0) viewer.noActiveDisplayNotified = false
+          this.syncNoActiveDisplayNotice()
           break
 
         case 'cursor.state':
@@ -2952,12 +2981,29 @@ export class RemoteDesktopHostService {
     return run
   }
 
+  /** On both as a plugin and in the settings. */
+  private isTurnedOn(): boolean {
+    return this.deps.getInstalledBinary().enabled && this.deps.getSettings().enabled
+  }
+
+  private assertTurnedOn(): void {
+    if (this.isTurnedOn()) return
+    throw new PortRequestError({
+      code: 'unavailable',
+      message: 'Turn on Remote Desktop on this computer first',
+    })
+  }
+
+  /** The only way to the program: it starts, and is used, only while Remote Desktop is on. */
   private async ensurePluginStarted(
     binaryPath: string,
     version?: string,
   ): Promise<RemoteDesktopPluginState> {
     const epoch = this.probeEpoch
-    const state = await this.bridge.ensureStarted(binaryPath, version)
+    const assertTurnedOn = (): void => this.assertTurnedOn()
+    assertTurnedOn()
+    const state = await this.bridge.ensureStarted(binaryPath, version, assertTurnedOn)
+    assertTurnedOn()
     if (!this.disposed && this.probeEpoch === epoch) {
       this.pluginState = state
       if (state.version !== null) {
@@ -3787,11 +3833,60 @@ export class RemoteDesktopHostService {
     this.rejectAgentFrameWaiters(viewer.viewerId, originalMessage)
   }
 
+  /**
+   * Tells viewers of a Windows host that it has no active display, and every notified viewer when
+   * one is back. Only the helper's display list counts: it still names the displays while capture
+   * fails for another reason, such as the lock screen or a permission prompt.
+   */
+  private syncNoActiveDisplayNotice(): void {
+    const { displays } = this.pluginState
+    if (displays.length > 0) {
+      this.clearNoActiveDisplayTimer()
+      for (const viewer of this.viewers.values()) {
+        if (!viewer.noActiveDisplayNotified || viewer.closing) continue
+        viewer.noActiveDisplayNotified = false
+        // The helper skips `displays.changed` when a probe was first to see the new display.
+        const active = displays.find((d) => d.index === viewer.displayIndex) ?? displays[0]!
+        viewer.displayIndex = active.index
+        const change = {
+          displays: structuredClone(displays),
+          activeDisplayIndex: active.index,
+        }
+        this.emitToViewer(viewer, {
+          type: 'remoteDesktop.displays',
+          viewerId: viewer.viewerId,
+          ...change,
+        })
+        this.sendDataLaneControl(viewer, { type: 'displays.changed', ...change })
+      }
+      return
+    }
+
+    if (this.platform !== 'win32' || this.disposed || this.noActiveDisplayTimer) return
+    if (![...this.viewers.values()].some((v) => !v.noActiveDisplayNotified)) return
+    this.noActiveDisplayTimer = setTimeout(() => {
+      this.noActiveDisplayTimer = null
+      if (this.disposed || this.pluginState.displays.length > 0) return
+      for (const viewer of this.viewers.values()) {
+        if (viewer.noActiveDisplayNotified || viewer.closing) continue
+        this.emitNoticeToViewer(viewer, 'no_active_display', NO_ACTIVE_DISPLAY_NOTICE_MESSAGE)
+      }
+    }, NO_ACTIVE_DISPLAY_CONFIRM_MS)
+    this.noActiveDisplayTimer.unref?.()
+  }
+
+  private clearNoActiveDisplayTimer(): void {
+    if (!this.noActiveDisplayTimer) return
+    clearTimeout(this.noActiveDisplayTimer)
+    this.noActiveDisplayTimer = null
+  }
+
   private emitNoticeToViewer(
     viewer: ViewerRecord,
     code: RemoteDesktopNoticeCode,
     message: string,
   ): void {
+    if (code === 'no_active_display') viewer.noActiveDisplayNotified = true
     this.emitToViewer(viewer, {
       type: 'remoteDesktop.notice',
       viewerId: viewer.viewerId,

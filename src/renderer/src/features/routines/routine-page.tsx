@@ -25,8 +25,10 @@ import { useTranslation } from 'react-i18next'
 import type { Project } from '@shared/agent-host'
 import { botRoutineGrantLevel } from '@shared/bot-routine-workspace'
 import { sortBotsByPriority } from '@shared/bot-sidebar-dedupe'
+import { keptRunsFields, type KeptRuns } from '@shared/kept-runs'
 import type { WorkflowPermissionMode } from '@shared/permission-modes'
 import { resolveRoutineBot } from '@shared/routine-bot'
+import { hostSendsRoutineResults, type RoutineDelivery } from '@shared/routine-delivery'
 import {
   activeRoutineEditingError,
   displayedRoutineFields,
@@ -42,10 +44,8 @@ import {
   type AgentAvailability,
 } from '@shared/routine-new-draft'
 import {
-  KEPT_RUN_SESSIONS,
   ROUTINE_NAME_CHARS,
   TIME_LIMITS,
-  type KeptRunSessions,
   type PermissionScope,
   type RoutineChanges,
   type RoutineView,
@@ -58,22 +58,13 @@ import { backTo } from '@renderer/app/history'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@renderer/components/ui/alert-dialog'
+import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { isEditable } from '@renderer/features/artifacts/keys'
 import { AgentMenu } from '@renderer/features/session/new-session/agent-menu'
 import { ProjectMenu } from '@renderer/features/session/new-session/project-menu'
-import { useCornered } from '@renderer/features/shell/corner'
-import { CornerControlsSpace } from '@renderer/features/shell/top-bar'
+import { useProjectHostVersion } from '@renderer/features/sidebar/project-menu-model'
+import { TopBar } from '@renderer/features/shell/top-bar'
 import {
   readHostDefaultAgent,
   resolveHostDefaultAgent,
@@ -129,8 +120,10 @@ import {
   windowHost,
 } from '@renderer/stores/window-host'
 import { duplicateRoutine, openActiveRun } from './actions'
+import { DeliveryField } from './delivery-field'
 import { DeleteRoutineDialog } from './delete-routine-dialog'
 import { routineExample, type RoutineExampleId } from './examples'
+import { parseKeptRuns, useKeptRuns, useKeptRunsOptions, type KeptRunsOptions } from './kept-runs'
 import { Head, Notice, Row, Select, SettingsStyles, Toggle } from './kit'
 import {
   firstRunHint,
@@ -142,6 +135,7 @@ import {
   stateText,
   type RoutineDuplicateDraft,
 } from './model'
+import { useHoldText } from './hold-text'
 import { PermissionField } from './permission-field'
 import { PromptField } from './prompt-field'
 import { routineMenu } from './menu-items'
@@ -243,6 +237,7 @@ function ExistingRoutine({ routineId }: { routineId: string }) {
 
 function RoutineBody({ routine }: { routine: RoutineView }) {
   const { t } = useTranslation('routines')
+  const holdText = useHoldText(routine)
   const hostId = routineHost(routine.id)
   const hostTimeZone = useRoutinesStore((s) => hostTimeZoneOf(s, hostId))
   const away = useWindowHostAway()?.id === hostId && hostId !== null
@@ -256,8 +251,6 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
   const [initialEditingPrompt] = useState(() => saver.getState().prompt.draft !== null)
   const { name, prompt } = displayedRoutineFields(draftState, routine)
   const error = activeRoutineEditingError(draftState) ?? pageError
-  // A lower number of kept run sessions that would remove some, until it is confirmed.
-  const [trimming, setTrimming] = useState<KeptRunSessions | null>(null)
   const nameCancelled = useRef(false)
 
   // Keep external editingDrafts reconciled with live saved routine fields when the host updates.
@@ -298,10 +291,7 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
     void saver.revertPrompt(previousValue)
   }
 
-  const saveKept = (keptRunSessions: KeptRunSessions) => {
-    if (keptRunSessions < routine.sessions) setTrimming(keptRunSessions)
-    else save({ keptRunSessions })
-  }
+  const keptRuns = useKeptRuns(routine, save, setNonDraftError)
 
   const activeRun = routine.activeRun
   const stopping = !!activeRun && stoppingRunId === activeRun.id
@@ -563,8 +553,8 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
             }}
             timeLimit={routine.timeLimitMinutes}
             onTimeLimit={(timeLimitMinutes) => save({ timeLimitMinutes })}
-            kept={routine.keptRunSessions}
-            onKept={saveKept}
+            kept={keptRuns}
+            holdText={holdText}
             scope={routine.scope}
             onScope={(scope) => save({ scope })}
             readRoots={routine.readRoots ?? []}
@@ -581,6 +571,14 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
                 ...(botId === null && routine.inheritBotAgent ? { inheritBotAgent: false } : {}),
               })
             }
+            deliverTo={routine.deliverTo ?? null}
+            onDeliverTo={(to) => {
+              setNonDraftError(null)
+              useRoutinesStore
+                .getState()
+                .setDelivery(routine.id, to)
+                .catch((failure: unknown) => setNonDraftError(errorMessage(failure)))
+            }}
             schedule={routine.trigger.schedule}
             savedSchedule={routine.trigger.schedule}
             done={routine.state === 'done'}
@@ -604,39 +602,7 @@ function RoutineBody({ routine }: { routine: RoutineView }) {
           }}
         />
       )}
-      <AlertDialog
-        protected
-        surface="confirm"
-        open={trimming !== null}
-        onOpenChange={(open) => {
-          if (!open) setTrimming(null)
-        }}
-      >
-        {trimming !== null && (
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>
-                {t('routine.keptConfirmTitle', { count: routine.sessions - trimming })}
-              </AlertDialogTitle>
-              <AlertDialogDescription>
-                {t('routine.keptConfirm', { count: trimming })}
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>{t('routine.cancel')}</AlertDialogCancel>
-              <AlertDialogAction
-                variant="destructive"
-                onClick={() => {
-                  save({ keptRunSessions: trimming })
-                  setTrimming(null)
-                }}
-              >
-                {t('routine.keptConfirmAction')}
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        )}
-      </AlertDialog>
+      {keptRuns.dialog}
     </RoutineShell>
   )
 }
@@ -769,7 +735,8 @@ function NewRoutineForm({
     setValues(initialValues(resolvedDefaultAgent, hostId))
   }
   const [timeLimit, setTimeLimit] = useState<TimeLimitMinutes>(initial.form.timeLimit)
-  const [kept, setKept] = useState<KeptRunSessions>(initial.form.kept)
+  const [kept, setKept] = useState<KeptRuns>(initial.form.kept)
+  const keptOptions = useKeptRunsOptions(hostId, kept)
   const [scope, setScope] = useState<PermissionScope>(initial.form.scope)
   const [readRoots, setReadRoots] = useState<string[]>(initial.form.readRoots)
   const [permissionMode, setPermissionMode] = useState<WorkflowPermissionMode | null>(
@@ -777,6 +744,7 @@ function NewRoutineForm({
   )
   const [allowSubsessions, setAllowSubsessions] = useState(initial.form.allowSubsessions)
   const [botId, setBotId] = useState<string | null>(initial.form.botId)
+  const [deliverTo, setDeliverTo] = useState<RoutineDelivery | null>(initial.form.deliverTo ?? null)
   const [schedule, setSchedule] = useState<Schedule>(initial.form.schedule)
   const [scheduleProblem, setScheduleProblem] = useState<ScheduleProblem | null>(null)
   const [scheduleValidatedAt, setScheduleValidatedAt] = useState<number | undefined>(undefined)
@@ -808,6 +776,7 @@ function NewRoutineForm({
       permissionMode,
       allowSubsessions,
       botId,
+      deliverTo,
       schedule,
     })
   }, [
@@ -830,6 +799,7 @@ function NewRoutineForm({
     permissionMode,
     allowSubsessions,
     botId,
+    deliverTo,
     schedule,
   ])
 
@@ -920,10 +890,17 @@ function NewRoutineForm({
           ...(allowSubsessions ? { allowSubsessions: true } : {}),
           ...(botId ? { botId } : {}),
           timeLimitMinutes: timeLimit,
-          keptRunSessions: kept,
+          ...keptRunsFields(kept),
         },
         targetHostId,
       )
+      if (botId && deliverTo) {
+        // The Routine is made by now: its page opens either way, without the chat it could not take.
+        await useRoutinesStore
+          .getState()
+          .setDelivery(routine.id, deliverTo)
+          .catch((failure: unknown) => toast(errorMessage(failure), undefined, { tone: 'warning' }))
+      }
       discardingRef.current = true
       clearNewRoutineDraft(draftKey)
       openRoutine(routine.id, { replace: true })
@@ -1045,6 +1022,7 @@ function NewRoutineForm({
                 setValues(next.values)
                 setReadRoots(next.readRoots)
                 setBotId(next.botId)
+                setDeliverTo(null)
               }
             }}
             onProjectError={setError}
@@ -1070,10 +1048,12 @@ function NewRoutineForm({
               markDirty()
               setTimeLimit(nextTimeLimit)
             }}
-            kept={kept}
-            onKept={(nextKept) => {
-              markDirty()
-              setKept(nextKept)
+            kept={{
+              ...keptOptions,
+              choose: (value) => {
+                markDirty()
+                setKept(parseKeptRuns(value))
+              },
             }}
             scope={scope}
             onScope={(nextScope) => {
@@ -1101,6 +1081,12 @@ function NewRoutineForm({
               if (nextBotId !== null && resolveBotHome(nextBotId) !== hostId) return
               markDirty()
               setBotId(nextBotId)
+              setDeliverTo(null)
+            }}
+            deliverTo={deliverTo}
+            onDeliverTo={(to) => {
+              markDirty()
+              setDeliverTo(to)
             }}
             schedule={schedule}
             savedSchedule={null}
@@ -1142,8 +1128,6 @@ function RoutineShell({
   currentView?: RoutinesSectionView
 }) {
   const { t } = useTranslation('routines')
-  // The corner's controls sit where Back would.
-  const cornered = useCornered()
   const scroller = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
@@ -1156,29 +1140,25 @@ function RoutineShell({
   }, [scrollKey])
 
   return (
-    <div
-      ref={scroller}
-      data-kettu-region="routines"
-      className="k-scroll"
-      onScroll={(event) => {
-        if (scrollKey) rememberRoutineScroll(scrollKey, event.currentTarget.scrollTop)
-      }}
-    >
+    <div data-kettu-region="routines" className="flex h-full flex-col">
       <SettingsStyles />
-      <div className="k-routine">
-        <header
-          data-kettu-region="topbar"
-          className="k-routine__bar app-region-drag"
-          data-cornered={cornered || undefined}
-        >
-          {cornered && <CornerControlsSpace />}
-          <button type="button" className="k-back" onClick={leaveRoutine}>
-            <Icon icon={ArrowLeft01Icon} size={15} />
-            {t('routine.back')}
-          </button>
-          {bar}
-        </header>
-        <div className="k-routine__body">{children}</div>
+      <TopBar className="k-routine__bar">
+        <button type="button" className="k-back" onClick={leaveRoutine}>
+          <Icon icon={ArrowLeft01Icon} size={15} />
+          {t('routine.back')}
+        </button>
+        {bar}
+      </TopBar>
+      <div
+        ref={scroller}
+        className="k-scroll"
+        onScroll={(event) => {
+          if (scrollKey) rememberRoutineScroll(scrollKey, event.currentTarget.scrollTop)
+        }}
+      >
+        <div className="k-routine">
+          <div className="k-routine__body">{children}</div>
+        </div>
       </div>
     </div>
   )
@@ -1215,7 +1195,7 @@ function RoutineFields({
   timeLimit,
   onTimeLimit,
   kept,
-  onKept,
+  holdText = null,
   scope,
   onScope,
   readRoots,
@@ -1227,6 +1207,8 @@ function RoutineFields({
   onAllowSubsessions,
   botId,
   onBotId,
+  deliverTo,
+  onDeliverTo,
   schedule,
   savedSchedule,
   scheduleValidatedAt,
@@ -1259,8 +1241,13 @@ function RoutineFields({
   onValues: (optionId: string, value: string | boolean) => void
   timeLimit: TimeLimitMinutes
   onTimeLimit: (timeLimit: TimeLimitMinutes) => void
-  kept: KeptRunSessions
-  onKept: (kept: KeptRunSessions) => void
+  kept: KeptRunsOptions & {
+    choose: (value: `${KeptRuns}`) => void
+    disabled?: boolean
+    review?: ReactNode
+  }
+  /** Why its runs go no further than the turn that asked for it. */
+  holdText?: string | null
   scope: PermissionScope
   onScope: (scope: PermissionScope) => void
   readRoots: readonly string[]
@@ -1272,6 +1259,8 @@ function RoutineFields({
   onAllowSubsessions: (allow: boolean) => void
   botId: string | null
   onBotId: (botId: string | null) => void
+  deliverTo: RoutineDelivery | null
+  onDeliverTo: (to: RoutineDelivery | null) => void
   schedule: Schedule
   savedSchedule: Schedule | null
   scheduleValidatedAt?: number
@@ -1289,6 +1278,7 @@ function RoutineFields({
     useHostPlatformsStore((s) => hostPlatformById(s, hostId)) ??
     (hostId === null ? platform : 'linux')
   const hostOffline = useHostAway(hostId) !== null
+  const delivers = hostSendsRoutineResults(useProjectHostVersion(hostId))
   const botsById = useBotsStore((s) => s.byId)
   const botHomes = useBotsStore((s) => s.homes)
   const botsLoaded = useBotsStore((s) => (hostId ?? '') in s.loadedHosts)
@@ -1349,10 +1339,6 @@ function RoutineFields({
     value: String(minutes) as `${TimeLimitMinutes}`,
     label: minutesLabel(minutes),
   }))
-  const keptOptions = KEPT_RUN_SESSIONS.map((count) => ({
-    value: String(count) as `${KeptRunSessions}`,
-    label: t('routine.keptRunsOption', { count }),
-  }))
 
   return (
     <div className="k-routine__form">
@@ -1403,6 +1389,9 @@ function RoutineFields({
             />
           </Row>
         )}
+        {botId !== null && delivers && (
+          <DeliveryField hostId={hostId} botId={botId} value={deliverTo} onChange={onDeliverTo} />
+        )}
       </div>
       <Head title={t('routine.schedule')} note={t('routine.scheduleHint')} />
       <ScheduleField
@@ -1415,6 +1404,14 @@ function RoutineFields({
         {...(onScheduleProblem ? { onProblem: onScheduleProblem } : {})}
       />
       <Head title={t('routine.permissions')} note={t('routine.permissionsHint')} />
+      {holdText && (
+        <div className="ui-sg-card k-perm-extra">
+          <div className="k-perm-notice" role="note">
+            <Icon icon={Alert02Icon} size={15} />
+            <span>{holdText}</span>
+          </div>
+        </div>
+      )}
       <PermissionField
         scope={scope}
         agentId={agentId}
@@ -1428,6 +1425,7 @@ function RoutineFields({
         allowSubsessions={allowSubsessions}
         onAllowSubsessions={onAllowSubsessions}
         botBound={botId !== null}
+        botWorkspace={projectPath === null}
         botGrantLevel={botGrantLevel}
       />
       <Head title={t('routine.limits')} />
@@ -1440,12 +1438,14 @@ function RoutineFields({
             onChange={(value) => onTimeLimit(Number(value) as TimeLimitMinutes)}
           />
         </Row>
-        <Row title={t('routine.keptRuns')} note={t('routine.keptRunsDescription')}>
+        <Row title={t('routine.keptRuns')} note={kept.description}>
+          {kept.review}
           <Select
             label={t('routine.keptRuns')}
-            value={String(kept) as `${KeptRunSessions}`}
-            options={keptOptions}
-            onChange={(value) => onKept(Number(value) as KeptRunSessions)}
+            value={kept.value}
+            options={kept.options}
+            disabled={kept.disabled}
+            onChange={kept.choose}
           />
         </Row>
       </div>

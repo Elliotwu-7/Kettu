@@ -15,8 +15,8 @@ import type { WorktreeRecord } from '../storage'
 import type {
   LinkedWorktreeResolution,
   RecreateWorktreeOptions,
+  RemoveWorktreeOptions,
   RemoveWorktreeResult,
-  WorktreeBranchRemoval,
   WorktreeGit,
   WorktreeInspection,
 } from './api'
@@ -300,7 +300,7 @@ export class WorktreeManager {
   async remove(
     projectPath: string,
     record: WorktreeRecord,
-    options: { branch: WorktreeBranchRemoval; expected: WorktreeInspection },
+    options: RemoveWorktreeOptions,
   ): Promise<RemoveWorktreeResult> {
     if (record.externalWorktree === true) {
       throw new HostError('restricted', t('session.externalWorktreeProtected'))
@@ -383,6 +383,11 @@ export class WorktreeManager {
   prune(projectPath: string, record?: WorktreeRecord): Promise<void> {
     if (record?.externalWorktree === true) return Promise.resolve()
     return this.deps.git.prune(projectPath, record)
+  }
+
+  /** Drops the refs of removed commits whose time is over, one repository after another. */
+  async sweepSaved(repositories: readonly string[]): Promise<void> {
+    for (const repo of repositories) await this.deps.git.sweepSaved?.(repo).catch(() => {})
   }
 
   /** Verifies that every repository root in `record` retains valid `.git` worktree metadata. */

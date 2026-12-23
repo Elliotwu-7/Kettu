@@ -3,8 +3,8 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import {
   Alert02Icon,
   Cancel01Icon,
-  DashboardSpeed01Icon,
   Exchange01Icon,
+  SidebarRightIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
@@ -14,16 +14,16 @@ import {
   type TopoEnd,
   type Topology,
 } from '@shared/remote/topology'
-import type { RelayChip } from '@shared/remote/topology-relays'
 import { Dialog, DialogContent, DialogTitle } from '@renderer/components/ui/dialog'
 import { isWeb } from '@renderer/lib/platform'
 import { scopeOfHost } from '@renderer/stores/host-scope'
 import { connectTo, useOtherHosts } from '@renderer/stores/hosts'
 import { closeTopology, useTopologyStore, type TopologyScope } from '@renderer/stores/topology'
-import { openSettings, openSettingsItem, openSettingsRow } from '@renderer/stores/view'
-import { Segmented, SetButton, SettingSwitch } from '../settings/controls'
+import { openSettings, openSettingsItem } from '@renderer/stores/view'
+import { Segmented, SetButton } from '../settings/controls'
+import { openHostSettingsItem, openHostSettingsRow } from '../settings/host-sections'
 import { useDiscoveredHosts, useRereadDiscovered } from '../settings/use-discovered'
-import { pathColor, relayName, viaName, type T } from './labels'
+import { otherCenter, pathColor, relayName, remoteOffText, viaName, type T } from './labels'
 import { TopologyGraph, TopologyLegend } from './topology-graph'
 import { TopologyInspector } from './topology-inspector'
 import { useFleetTopology, useLocalTopology } from './use-topology'
@@ -39,14 +39,14 @@ interface Toast {
   text?: string
 }
 
-/** Network topology, over the window: the graph, its inspector, legend and zoom. */
+/** Network topology, over the window: the graph, its legend and zoom, and the details on request. */
 export function TopologyOverlay() {
   const open = useTopologyStore((s) => s.open)
   return (
     <Dialog open={open} onOpenChange={(next) => !next && closeTopology()}>
       <DialogContent
         size="viewer"
-        className="ui-as topo-sheet h-[calc(100dvh-48px)] max-h-none w-[calc(100vw-48px)] max-w-none gap-0 overflow-hidden p-0 sm:max-w-none"
+        className="ui-as topo-sheet max-h-none w-[calc(100vw-48px)] max-w-none gap-0 overflow-hidden p-0 sm:max-w-none"
       >
         {open && <Sheet />}
       </DialogContent>
@@ -59,6 +59,7 @@ function Sheet() {
   const hostId = useTopologyStore((s) => s.hostId)
   const scope = useTopologyStore((s) => s.scope)
   const selected = useTopologyStore((s) => s.select)
+  const details = useTopologyStore((s) => s.details)
   const showStandby = useTopologyStore((s) => s.showStandby)
   const others = useOtherHosts()
   const fleet = scope === 'fleet'
@@ -69,10 +70,13 @@ function Sheet() {
   const topology = fleet ? all : local
   const remoteOn = scopeOfHost(hostId).useRemoteStore((s) => s.status?.state === 'on')
   const [zoom, setZoom] = useState(1)
-  const [chips, setChips] = useState<RelayChip[]>([])
   const toast = usePathToasts(topology, t, i18n.language)
   const select = (id: string | null): void =>
     useTopologyStore.setState({ select: id && id !== topology.center ? id : null })
+  /** A node opens the details as long as it is selected; the button until it closes them. */
+  const side = details || selected !== null
+  const showDetails = (on: boolean): void =>
+    useTopologyStore.setState({ details: on, select: null })
 
   const test = (): void => {
     void scopeOfHost(fleet ? null : hostId)
@@ -88,38 +92,37 @@ function Sheet() {
       const host =
         account?.state === 'ok' && account.hosts.find((entry) => entry.relayId === end.relayId)
       if (host) connectTo(host)
-    } else if (end.kind === 'device' && end.deviceId) openSettingsItem('remote', end.deviceId)
-    else if (end.hostId) openSettingsItem('hosts', end.hostId)
+    } else if (end.kind === 'device' && end.deviceId) {
+      openHostSettingsItem(end.pairedWith?.[0] ?? null, 'remote', end.deviceId)
+    } else if (end.hostId) openSettingsItem('hosts', end.hostId)
   }
   const relaySettings = (): void => {
     closeTopology()
-    openSettingsRow('remote', null, 'relay')
+    openHostSettingsRow(fleet ? null : hostId, 'remote', null, 'relay')
   }
 
   const devicesIn = topology.links.filter((l) => l.to === topology.center).length
   const computersOut = topology.links.filter((l) => l.from === topology.center).length
+  const devicesOn = topology.ends.filter((e) => e.kind === 'device' && e.online).length
   const center = topology.ends.find((e) => e.id === topology.center)
   const summary = fleet
     ? [
         t('remote.topology.summary.computers', {
           count: topology.ends.filter((e) => e.kind === 'computer' && !e.account).length,
         }),
-        t('remote.topology.summary.devices', {
-          count: topology.ends.filter((e) => e.kind === 'device' && e.online).length,
-        }),
-        t('remote.topology.summary.links', { count: topology.links.length }),
+        devicesOn > 0 && t('remote.topology.summary.devices', { count: devicesOn }),
       ]
     : [
         center?.name ?? '',
-        t('remote.topology.summary.devicesIn', { count: devicesIn }),
-        t('remote.topology.summary.computersOut', { count: computersOut }),
+        devicesIn > 0 && t('remote.topology.summary.devicesIn', { count: devicesIn }),
+        computersOut > 0 && t('remote.topology.summary.computersOut', { count: computersOut }),
       ]
   const scopes: { value: TopologyScope; label: string }[] = [
-    { value: 'local', label: t('remote.topology.scope.local') },
+    { value: 'local', label: otherCenter(local) ?? t('remote.topology.scope.local') },
     { value: 'fleet', label: t('remote.topology.scope.fleet') },
   ]
   return (
-    <div className="topo-sheet__grid">
+    <div className="topo-sheet__grid" data-side={side ? '' : undefined}>
       <header className="topo-head">
         <DialogTitle className="topo-head__title">{t('remote.topology.title')}</DialogTitle>
         <div className="topo-head__sub">
@@ -140,19 +143,13 @@ function Sheet() {
             onChange={(value) => useTopologyStore.setState({ scope: value, select: null })}
           />
         )}
-        <label className="topo-check">
-          <SettingSwitch
-            label={t('remote.topology.showStandby')}
-            checked={showStandby}
-            onChange={(on) => useTopologyStore.setState({ showStandby: on })}
-          />
-          <span aria-hidden>{t('remote.topology.showStandby')}</span>
-        </label>
         <SetButton
-          icon={<HugeiconsIcon icon={DashboardSpeed01Icon} size={14} strokeWidth={1.9} />}
-          onClick={test}
+          data-topology-details=""
+          aria-expanded={side}
+          icon={<HugeiconsIcon icon={SidebarRightIcon} size={14} strokeWidth={1.9} />}
+          onClick={() => showDetails(!side)}
         >
-          {t('remote.topology.testAll')}
+          {t(side ? 'remote.topology.hideDetails' : 'remote.topology.viewDetails')}
         </SetButton>
         <button
           type="button"
@@ -172,9 +169,9 @@ function Sheet() {
           showStandby={showStandby}
           zoom={zoom}
           onPick={select}
-          onChips={setChips}
+          onRelays={() => showDetails(true)}
           remoteOn={remoteOn}
-          empty={remoteOn ? undefined : t('remote.topology.remoteOff')}
+          empty={remoteOn ? undefined : remoteOffText(t, topology)}
         />
         {toast && (
           <div
@@ -191,20 +188,24 @@ function Sheet() {
           </div>
         )}
       </div>
-      <aside className="topo-side">
-        <TopologyInspector
-          topology={topology}
-          selected={selected}
-          chips={chips}
-          onSelect={select}
-          fleet={fleet}
-          onTest={test}
-          onOpenEnd={openEnd}
-          onRelaySettings={relaySettings}
-        />
-      </aside>
+      {side && (
+        <aside className="topo-side" aria-label={t('remote.topology.details')}>
+          <TopologyInspector
+            topology={topology}
+            selected={selected}
+            onSelect={select}
+            onBack={() => showDetails(true)}
+            fleet={fleet}
+            showStandby={showStandby}
+            onShowStandby={(on) => useTopologyStore.setState({ showStandby: on })}
+            onTest={test}
+            onOpenEnd={openEnd}
+            onRelaySettings={relaySettings}
+          />
+        </aside>
+      )}
       <footer className="topo-foot">
-        <TopologyLegend compact={false} />
+        <TopologyLegend topology={topology} standby={showStandby} />
         <span className="topo-head__spacer" />
         <div className="topo-zoom" role="group" aria-label={t('remote.topology.zoom')}>
           <button

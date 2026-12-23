@@ -102,7 +102,7 @@ export function WorkflowSwitcher({
         side={side}
         align={align}
         sideOffset={6}
-        className="w-[420px] max-w-[92vw] overflow-hidden p-0 shadow-(--thread-float-shadow)"
+        className="w-[calc(420px*var(--ui-scale))] max-w-[92vw] overflow-hidden p-0 shadow-(--thread-float-shadow)"
       >
         {/* 实时搜索栏 */}
         <div className="flex items-center gap-2 border-b border-(--thread-line) px-3 py-2.5 text-tertiary">
@@ -137,7 +137,7 @@ export function WorkflowSwitcher({
                     data-wf-row=""
                     data-active={active ? '' : undefined}
                     className={cn(
-                      'group/wfrow flex items-center gap-1 rounded-lg transition-colors hover:bg-hover',
+                      'group/wfrow flex items-center gap-1 rounded-lg transition-colors',
                       active && 'bg-(--control-on-tint)',
                     )}
                   >
@@ -209,7 +209,7 @@ export function WorkflowSwitcher({
                 data-active={selection?.kind === 'ai' ? '' : undefined}
                 onClick={() => pickTarget({ kind: 'ai' })}
                 className={cn(
-                  'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover',
+                  'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors',
                   selection?.kind === 'ai' && 'bg-(--control-on-tint)',
                 )}
               >
@@ -224,7 +224,7 @@ export function WorkflowSwitcher({
                     {t('newSession.workflow.aiGenerateOptionHint')}
                   </span>
                 </span>
-                <span className="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--agent-violet)_11%,transparent)] px-1.5 py-0.5 text-[10.5px] font-medium text-(--agent-violet)">
+                <span className="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--agent-violet)_11%,transparent)] px-1.5 py-0.5 text-[calc(10.5px*var(--ui-scale))] font-medium text-(--agent-violet)">
                   AI
                 </span>
                 {selection?.kind === 'ai' && (

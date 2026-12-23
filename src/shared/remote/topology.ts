@@ -6,7 +6,7 @@
 
 import type { PairedDevice } from './device'
 import type { DiscoveredHosts } from './discovery'
-import type { ClientRelayNodes, HostConnection } from './hosts'
+import { isHostDisconnected, type ClientRelayNodes, type HostConnection } from './hosts'
 import { relayOrigin } from './relay'
 import { isRelayVia, privateAddress, type DeviceSessionReport, type SessionVia } from './sessions'
 import type { RemoteStatus } from './status'
@@ -86,6 +86,8 @@ export interface TopoEnd {
   hostId?: string | null
   /** A device's id on the host it is paired with. */
   deviceId?: string
+  /** The host ids of the computers a device is paired with, this one (null) first. */
+  pairedWith?: (string | null)[]
   /**
    * For a computer in the all-computers view: whether its sessions are known, or why not. `old`
    * is a version that does not report them; `offline` is not reached now.
@@ -98,6 +100,8 @@ export interface TopoEnd {
   account?: 'available' | 'remote_off' | 'offline'
   /** An `available` one's id on the relay, to connect to it by. */
   relayId?: string
+  /** A computer the user disconnected this one from, until they reconnect it. */
+  disconnected?: true
 }
 
 export interface TopoStandby {
@@ -131,6 +135,8 @@ export interface TopoLink {
   signal?: string
   /** Who told: the host of an inbound session, or this computer of its own connection. */
   source: 'host' | 'client'
+  /** The connected end's id among the devices paired with `to`, for a session `to` reported. */
+  device?: string
 }
 
 export interface Topology {
@@ -278,11 +284,18 @@ class Builder {
     }
   }
 
-  device(device: PairedDevice, online: boolean): string {
+  /** A device `computer` is paired with. */
+  device(device: PairedDevice, online: boolean, computer: TopoComputer): string {
     const id = deviceNodeId(device.id)
     const known = this.ends.get(id)
     if (known) {
       known.online ||= online
+      // Each computer knows only its own sessions with the device: the latest of them all counts.
+      if (device.lastConnectedAt !== null) {
+        known.lastSeen = Math.max(known.lastSeen ?? 0, device.lastConnectedAt)
+      }
+      if (computer.self) known.pairedWith?.unshift(computer.hostId)
+      else known.pairedWith?.push(computer.hostId)
       return id
     }
     this.ends.set(id, {
@@ -294,6 +307,7 @@ class Builder {
       online,
       lastSeen: device.lastConnectedAt,
       deviceId: device.id,
+      pairedWith: [computer.hostId],
     })
     return id
   }
@@ -310,20 +324,39 @@ class Builder {
         ...(computer.lastOnlineAt !== undefined ? { lastSeen: computer.lastOnlineAt } : {}),
         ...(computer.self ? { self: true as const } : {}),
         hostId: computer.hostId,
+        ...(isHostDisconnected(computer.connection) ? { disconnected: true as const } : {}),
       })
     }
     return id
   }
 
-  /** A desktop device that is one of the computers: the same node, connected the other way. */
+  /**
+   * A desktop device that is one of the computers: the same node, connected the other way. Default
+   * names repeat, so a name tells only when one computer and one paired desktop have it, and a
+   * computer is never one of the devices paired with it.
+   */
   computerOfDevice(device: PairedDevice): string | null {
-    if (this.input.selfDeviceId && device.id === this.input.selfDeviceId) {
-      const self = this.input.computers.find((computer) => computer.self)
-      if (self) return computerNodeId(self.hostId)
+    const { computers, selfDeviceId } = this.input
+    const pairs = (computer: TopoComputer, id: string): boolean =>
+      computer.status?.devices.some((entry) => entry.id === id) ?? false
+    if (selfDeviceId && device.id === selfDeviceId) {
+      const self = computers.find((computer) => computer.self)
+      if (self && !pairs(self, device.id)) return computerNodeId(self.hostId)
     }
     if (device.kind !== 'desktop') return null
-    const match = this.input.computers.find((computer) => sameName(computer.name, device.name))
-    return match ? computerNodeId(match.hostId) : null
+    const [match, ...others] = computers.filter((computer) => sameName(computer.name, device.name))
+    if (!match || others.length > 0 || pairs(match, device.id)) return null
+    // This computer's id already names the device it is.
+    if (match.self && selfDeviceId && computers.some((entry) => pairs(entry, selfDeviceId))) {
+      return null
+    }
+    const twin = computers.some((computer) =>
+      computer.status?.devices.some(
+        (entry) =>
+          entry.kind === 'desktop' && entry.id !== device.id && sameName(entry.name, device.name),
+      ),
+    )
+    return twin ? null : computerNodeId(match.hostId)
   }
 
   /** The device sessions `computer` reports, as links into it. */
@@ -334,13 +367,12 @@ class Builder {
     const sessions = new Map((status.sessions ?? []).map((report) => [report.device, report]))
     for (const device of status.devices) {
       const asComputer = this.computerOfDevice(device)
-      if (asComputer === to) continue
       const report = sessions.get(device.id)
       if (asComputer) {
         if (report) this.links.push(this.sessionLink(report, asComputer, to))
         continue
       }
-      const id = this.device(device, online.has(device.id))
+      const id = this.device(device, online.has(device.id), computer)
       if (report) this.links.push(this.sessionLink(report, id, to))
     }
   }
@@ -377,6 +409,7 @@ class Builder {
       ...(standby ? { standby } : {}),
       ...(report.via === 'p2p' && standby?.relay ? { signal: standby.relay } : {}),
       source: 'host',
+      device: report.device,
     }
   }
 
@@ -571,6 +604,45 @@ export function linksOf(topology: Topology, id: string): TopoLink[] {
       link.standby?.relay === id ||
       link.signal === id,
   )
+}
+
+/** What disconnecting an end does from this computer, or why it cannot be done from here. */
+export type DisconnectPlan =
+  /** Drop the session of the paired `device`, this computer's connection to `hostId`, or both. */
+  | { kind: 'drop'; device?: string; hostId?: string }
+  /** The end is the one the user is on. */
+  | { kind: 'self' }
+  /** Only the computer it is connected to can drop it. */
+  | { kind: 'elsewhere'; at: string }
+
+/** How to disconnect `end` from this computer; null when nothing here connects it. */
+export function disconnectPlan(topology: Topology, end: TopoEnd): DisconnectPlan | null {
+  const here = topology.ends.find((entry) => entry.self)?.id
+  const out = topology.links.filter((link) => link.from === end.id)
+  if (end.self) return out.length > 0 ? { kind: 'self' } : null
+  const device = out.find((link) => link.to === here)?.device
+  const added = topology.links.some((link) => link.from === here && link.to === end.id)
+  const hostId = added ? end.hostId : null
+  if (device || hostId) {
+    return { kind: 'drop', ...(device ? { device } : {}), ...(hostId ? { hostId } : {}) }
+  }
+  const other = out[0]
+  return other ? { kind: 'elsewhere', at: other.to } : null
+}
+
+/**
+ * Which way `link` runs: to this computer, to another one, or `both` when the two ends are also
+ * connected the other way.
+ */
+export function linkDirection(
+  topology: Topology,
+  link: TopoLink,
+): { kind: 'here' | 'both' } | { kind: 'there'; name: string } {
+  if (topology.links.some((other) => other.from === link.to && other.to === link.from)) {
+    return { kind: 'both' }
+  }
+  const to = topology.ends.find((end) => end.id === link.to)
+  return to?.self ? { kind: 'here' } : { kind: 'there', name: to?.name ?? '' }
 }
 
 /** What moved between two readings of a view: a relay that stopped answering, or a link's path. */

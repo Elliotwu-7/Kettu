@@ -40,7 +40,9 @@ import { botHost, host } from '@renderer/lib/host'
 import { cn } from '@renderer/lib/utils'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useResolvedHostLabel } from '@renderer/stores/hosts'
+import { BotGrantEffects } from '@renderer/features/permissions/bot-grant-effects'
 import { useEntry, useEntryAnimation } from '../use-thread'
+import { BotHandoffAskCard, BotHandoffAskLine } from './bot-handoff-ask'
 import { revealWaiting } from './helpers'
 import { useAnswering } from './use-answering'
 
@@ -54,6 +56,18 @@ export const BotTargetAccessEntry = memo(function BotTargetAccessEntry({
   const entry = useEntry(sessionId, entryId, 'bot_target_access')
   const animation = useEntryAnimation(sessionId, entryId)
   if (!entry) return null
+  if (entry.handoff) {
+    return entry.outcome === null ? (
+      <BotHandoffAskCard
+        sessionId={sessionId}
+        entry={entry}
+        handoff={entry.handoff}
+        className={animation}
+      />
+    ) : (
+      <BotHandoffAskLine entry={entry} handoff={entry.handoff} className={animation} />
+    )
+  }
   return entry.outcome === null ? (
     <BotTargetAccessCard sessionId={sessionId} entry={entry} className={animation} />
   ) : (
@@ -393,7 +407,12 @@ function BotTargetAccessCard({
             ),
           }}
         >
-          {(unregisterOnly || levels.length > 1 || !requested || fleet !== null || isFolderMigration) && (
+          {(unregisterOnly ||
+            levels.length > 1 ||
+            !requested ||
+            fleet !== null ||
+            isFolderMigration ||
+            (bot && !registerOnly)) && (
             <div className="ks-bot-access__body">
               {unregisterOnly && (
                 <p className="ks-bot-access__note">{t('bots:targetAccess.unregisterSafeNote')}</p>
@@ -524,6 +543,19 @@ function BotTargetAccessCard({
                     )}
                   />
                 </div>
+              )}
+              {bot && !registerOnly && !unregisterOnly && (
+                <BotGrantEffects
+                  home={botHome}
+                  agentId={bot.agentId}
+                  grants={[
+                    {
+                      hostId: entry.hostId,
+                      level: isFolderMigration ? migration.targetLevel : level,
+                    },
+                  ]}
+                  place="plain"
+                />
               )}
               {hint && (
                 <p className="ks-bot-access__hint">

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { useHostContext, useHostHas } from '@renderer/lib/host-features'
 import { isHosted, isMac, isWeb, isWindows } from '@renderer/lib/platform'
 import { shouldShowSyncRelayPushRow, useConfigSyncStore } from '@renderer/stores/config-sync'
+import { OwnRows } from '@renderer/features/slots/own-rows'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { loadHosts, useHostsStore } from '@renderer/stores/hosts'
 import {
@@ -16,8 +17,7 @@ import { useWebHostStore } from '@renderer/stores/web-host'
 import type { GroupDef, RowDef, SectionDef } from './model'
 import { DevicePage } from './remote-device'
 import { CrossAccountGrantRow, CrossAccountRequestRow } from './cross-account-section'
-import { RemoteDesktopManageRow } from './remote-desktop-row'
-import { DirectPortField, FoundAddresses, OwnAddresses } from './remote-direct'
+import { DirectPortField, FoundAddresses, ListenPlaces, OwnAddresses } from './remote-direct'
 import {
   ActiveUserForwardsRow,
   InboxConfirmRow,
@@ -143,7 +143,7 @@ export function useRemoteSection(): SectionDef {
     ),
   })
   const topologyGroup = group('topology', t('remote.topology.group'), {
-    description: t('remote.topology.description'),
+    description: t('remote.topology.description', onHost),
     actions: <ExpandTopology />,
     note: <GroupNote>{t('remote.topology.hint')}</GroupNote>,
     card: () => <TopologyCard />,
@@ -170,7 +170,7 @@ export function useRemoteSection(): SectionDef {
           setting: 'remote.remote-desktop',
           group: state,
           layout: 'custom',
-          render: () => <RemoteDesktopManageRow />,
+          render: () => <OwnRows section="remote" />,
         }
       : null
   const base = {
@@ -396,6 +396,14 @@ export function useRemoteSection(): SectionDef {
             setting: 'remote.direct-port',
             group: direct,
             render: () => <DirectPortField label={t('remote.direct.port.name')} />,
+          },
+          {
+            id: 'direct-listen',
+            setting: 'remote.direct-listen',
+            params: onHost,
+            group: direct,
+            layout: 'block',
+            render: (text) => <ListenPlaces text={text} />,
           },
           {
             id: 'direct-found',

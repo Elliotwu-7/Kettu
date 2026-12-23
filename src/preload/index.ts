@@ -310,6 +310,7 @@ const api: KettuApi = {
   systemLocale: systemLocale(),
   app: {
     getInfo: () => invoke('app:get-info'),
+    userAtWindow: () => invoke('app:user-at-window'),
     defaultBrowser: () => invoke('app:default-browser'),
     dockIconStatus: () => invoke('app:dock-icon-status'),
     bundleIconStatus: () => invoke('app:bundle-icon-status'),
@@ -351,6 +352,7 @@ const api: KettuApi = {
     setUnsavedGuards: (names) => send('app:set-unsaved-guards', names),
     setPageVisibility: (hidden) => send('app:page-visibility', Boolean(hidden)),
     syncColorMode: (mode) => send('window:color-mode', mode),
+    reportContent: (main, side) => send('window:content', main, side),
     closeWindow: () => send('app:close-window'),
     reloadWindow: () => send('app:reload-window'),
     quitByShortcut: () => send('app:quit-shortcut'),
@@ -378,6 +380,7 @@ const api: KettuApi = {
   },
   genui: {
     openFrame: (html) => invoke('genui:open-frame', html),
+    openPluginFrame: (html) => invoke('genui:open-plugin-frame', html),
     closeFrame: (url) => invoke('genui:close-frame', url),
   },
   remote: {
@@ -408,9 +411,11 @@ const api: KettuApi = {
     onOffer: onRemoteOffer,
     renameDevice: (id, name) => invoke('remote:rename-device', id, name),
     removeDevice: (id) => invoke('remote:remove-device', id),
+    disconnectDevice: (id) => invoke('remote:disconnect-device', id),
     activity: (id) => invoke('remote:activity', id),
     reset: () => invoke('remote:reset'),
     retryDirect: () => invoke('remote:retry-direct'),
+    listenChoices: () => invoke('remote:listen-choices'),
     retryRelay: () => invoke('remote:retry-relay'),
     measureRelays: () => invoke('remote:measure-relays'),
     useOwnRelay: (input) => invoke('remote:use-own-relay', input),
@@ -485,6 +490,7 @@ const api: KettuApi = {
     setAddresses: (id, addresses) => invoke('hosts:set-addresses', id, addresses),
     setRelayRoute: (id, route) => invoke('hosts:set-relay-route', id, route),
     remove: (id) => invoke('hosts:remove', id),
+    disconnect: (id) => invoke('hosts:disconnect', id),
     retry: () => invoke('hosts:retry'),
     measureRelays: () => invoke('hosts:measure-relays'),
     updateSsh: (id) => invoke('hosts:update-ssh', id),
@@ -565,9 +571,13 @@ const api: KettuApi = {
     removeAgent: (agentId, trash) => invoke('settings:remove-agent', agentId, trash),
   },
   shortcuts: {
-    globalStatus: () => invoke('shortcuts:global-status'),
-    retryGlobal: () => invoke('shortcuts:retry-global'),
+    globalStatus: (id) => invoke('shortcuts:global-status', id),
+    retryGlobal: (id) => invoke('shortcuts:retry-global', id),
     onGlobalStatusChanged: onGlobalShortcutStatusChanged,
+  },
+  areaCapture: {
+    start: () => invoke('area-capture:start'),
+    take: () => invoke('area-capture:take'),
   },
   themes: {
     get: (options) => (options?.force ? invoke('themes:refresh') : invoke('themes:get')),
@@ -580,6 +590,7 @@ const api: KettuApi = {
     installMarketplace: (listingId, options) =>
       invoke('themes:install-marketplace', listingId, options ?? {}),
     readCss: (id) => invoke('themes:read-css', id),
+    readComponents: (id) => invoke('themes:read-components', id),
     readTweakCss: (id) => invoke('themes:read-tweak-css', id),
     readCodeTheme: (id, asset) => invoke('themes:read-code-theme', id, asset),
     setTweak: (id, input) => invoke('themes:set-tweak', id, input),
@@ -606,10 +617,12 @@ const api: KettuApi = {
     chooseScratchRoot: (defaultPath = null) => invoke('dialog:choose-scratch-root', defaultPath),
     chooseRepository: (defaultPath = null) => invoke('dialog:choose-repository', defaultPath),
     chooseAgentBinary: (harnessId) => invoke('dialog:choose-agent-binary', harnessId),
+    useFoundBinary: (harnessId, path) => invoke('agents:use-found-binary', harnessId, path),
     chooseAgentFolder: () => invoke('dialog:choose-agent-folder'),
     chooseMcpbFile: () => invoke('dialog:choose-mcpb-file'),
     chooseExtensionFile: () => invoke('dialog:choose-extension-file'),
     choosePublishZip: () => invoke('dialog:choose-publish-zip'),
+    choosePath: (kind, current = null) => invoke('dialog:choose-path', kind, current),
     chooseMigrationFolder: (defaultPath = null) =>
       invoke('dialog:choose-migration-folder', defaultPath),
     chooseMigrationPackage: (mode = 'auto') => invoke('dialog:choose-migration-package', mode),
@@ -617,6 +630,7 @@ const api: KettuApi = {
     exportConversation: (title, markdown) => invoke('dialog:export-conversation', title, markdown),
     exportUsage: (name, format, content) => invoke('dialog:export-usage', name, format, content),
     exportBot: (name, zip) => invoke('dialog:export-bot', name, zip),
+    exportFile: (name, content) => invoke('dialog:export-file', name, content),
     saveBotFile: (botId, path) => invoke('dialog:save-bot-file', botId, path),
   },
   gitee: {
@@ -653,6 +667,7 @@ const api: KettuApi = {
   shell: {
     showDataFolder: () => invoke('shell:show-data-folder'),
     showItem: (path, withinRoot) => invoke('shell:show-item', path, withinRoot),
+    locateItem: (path) => invoke('shell:locate-item', path),
     openFile: (path, withinRoot) => invoke('shell:open-file', path, withinRoot),
   },
   editors: {
@@ -679,9 +694,10 @@ const api: KettuApi = {
   },
   nativePlugins: {
     list: () => invoke('native-plugins:list'),
-    install: (id) => invoke('native-plugins:install', id),
+    install: (id, acceptRecall) => invoke('native-plugins:install', id, acceptRecall ?? null),
     uninstall: (id) => invoke('native-plugins:uninstall', id),
-    setEnabled: (id, enabled) => invoke('native-plugins:set-enabled', id, enabled),
+    setEnabled: (id, enabled, acceptRecall) =>
+      invoke('native-plugins:set-enabled', id, enabled, acceptRecall ?? null),
     restart: (id) => invoke('native-plugins:restart', id),
     checkUpdates: (id) => invoke('native-plugins:check-updates', id ?? null),
     update: (id) => invoke('native-plugins:update', id),
@@ -696,6 +712,8 @@ const api: KettuApi = {
   },
   fileAccess: {
     status: () => invoke('file-access:status'),
+    startRecovery: (error) => invoke('file-access:start-recovery', error),
+    restart: () => invoke('file-access:restart'),
     openSettings: () => invoke('file-access:open-settings'),
     startAppDrag: () => invoke('file-access:start-app-drag'),
   },
@@ -704,11 +722,13 @@ const api: KettuApi = {
     hide: (id) => invoke('browser:hide', id),
     close: (id) => invoke('browser:close', id),
     newTab: (id) => invoke('browser:new-tab', id),
+    openTab: (id, url) => invoke('browser:open-tab', id, url),
     restoreTab: (id, url) => invoke('browser:restore-tab', id, url),
     selectTab: (id, tab) => invoke('browser:select-tab', id, tab),
     closeTab: (id, tab) => invoke('browser:close-tab', id, tab),
     revokeTab: (id, tab) => invoke('browser:revoke-tab', id, tab),
     setBounds: (id, bounds) => invoke('browser:bounds', id, bounds),
+    setResizing: (resizing) => invoke('browser:resizing', resizing),
     navigate: (id, url) => invoke('browser:navigate', id, url),
     openLink: (id, url) => invoke('browser:open-link', id, url),
     back: (id) => invoke('browser:back', id),
@@ -818,6 +838,7 @@ const api: KettuApi = {
     restartWhenIdle: () => invoke('update:restart-when-idle'),
     cancelRestartWhenIdle: () => invoke('update:cancel-restart-when-idle'),
     dismiss: () => invoke('update:dismiss'),
+    skip: (version) => invoke('update:skip', version),
     releaseNotes: (version, options) => invoke('update:release-notes', version, options),
     releaseNotesRange: (version, options) => invoke('update:release-notes-range', version, options),
     releaseNotesHighlight: (version, options) =>
@@ -842,6 +863,8 @@ const api: KettuApi = {
     create: (input) => requestHost('providers.create', input),
     update: (providerId, patch) => requestHost('providers.update', { providerId, patch }),
     setKey: (providerId, apiKey) => requestHost('providers.setKey', { providerId, apiKey }),
+    confirmKey: (providerId, endpoints) =>
+      requestHost('providers.confirmKey', { providerId, endpoints }),
     clearKey: (providerId) => requestHost('providers.clearKey', { providerId }),
     remove: (providerId) => requestHost('providers.remove', { providerId }),
     test: (input) => requestHost('providers.test', input),

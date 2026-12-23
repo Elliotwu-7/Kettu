@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react'
 import { create } from 'zustand'
+import { useShallow } from 'zustand/react/shallow'
 import {
   findHostWorkspace,
   resolveShownHostIds,
@@ -23,9 +24,11 @@ import {
   type WslManageResult,
   type WslRoute,
 } from '@shared/remote/hosts'
+import { MANUAL_UNREAD_FEATURE } from '@shared/remote/protocol'
 import type { HostRelay } from '@shared/remote/relay'
 import { resolveLocalHostNameCommit } from '@shared/settings-draft-input'
 import { hostAdvertisesExistingWorktree } from '@shared/existing-worktree'
+import { errorMessage } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isWeb } from '@renderer/lib/platform'
 import { readJson, writeJson } from '@renderer/lib/storage'
@@ -146,7 +149,7 @@ export async function updateSshHost(id: string, version: string): Promise<void> 
   try {
     result = await window.kettu.hosts.updateSsh(id)
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
+    const detail = errorMessage(error)
     result = { ok: false, reason: 'ssh_failed', detail }
   }
   setSshUpdate(id, result.ok ? null : { state: 'failed', version, result })
@@ -168,7 +171,7 @@ export async function updateWslHost(id: string, version: string): Promise<void> 
   try {
     result = await window.kettu.hosts.updateWsl(id)
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
+    const detail = errorMessage(error)
     result = { ok: false, reason: 'wsl_failed', detail }
   }
   setWslUpdate(id, result.ok ? null : { state: 'failed', version, result })
@@ -588,6 +591,47 @@ export function useHostSupportsExistingWorktree(hostId: string | null): boolean 
   })
   if (hostId === null) return isWeb ? webSupports : true
   return remoteSupports
+}
+
+/** A session or task whose unread mark is to change. */
+export interface UnreadMarkTarget {
+  hostId: string | null
+  /** It is in view, where a host from before `MANUAL_UNREAD_FEATURE` drops the mark at once. */
+  shown: boolean
+}
+
+/** Why a host cannot change an unread mark now: it is not connected, or its Kettu is too old. */
+export interface UnreadMarkBlock {
+  hostId: string | null
+  reason: 'offline' | 'outdated'
+}
+
+function unreadMarkBlock(
+  targets: readonly UnreadMarkTarget[],
+  unread: boolean,
+): UnreadMarkBlock | null {
+  for (const { hostId, shown } of targets) {
+    if (hostId === null && !isWeb) continue
+    const connection =
+      hostId === null
+        ? useWebHostStore.getState().host?.connection
+        : useHostsStore.getState().status?.hosts?.find((host) => host.id === hostId)?.connection
+    if (connection?.state !== 'online') return { hostId, reason: 'offline' }
+    if (unread && shown && !connection.features?.includes(MANUAL_UNREAD_FEATURE)) {
+      return { hostId, reason: 'outdated' }
+    }
+  }
+  return null
+}
+
+/** The first thing that keeps `targets` from being marked `unread`, or read; null when all can. */
+export function useUnreadMarkBlock(
+  targets: readonly UnreadMarkTarget[],
+  unread: boolean,
+): UnreadMarkBlock | null {
+  const find = () => unreadMarkBlock(targets, unread)
+  useWebHostStore(useShallow(find))
+  return useHostsStore(useShallow(find))
 }
 
 function mergeHostsStatus(prev: HostsStatus | null, incoming: HostsStatus): HostsStatus {

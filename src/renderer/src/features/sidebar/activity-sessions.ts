@@ -3,6 +3,7 @@ import { collectWorkflowStepSessions, hasWorkflowSessionWaiting } from '@shared/
 import {
   isActivelyRunning,
   isWaitingBackground,
+  showsFailure,
   type Project,
   type SessionSummary,
 } from '@shared/agent-host'
@@ -334,12 +335,12 @@ function isUnreadCompletedSummary(
 ): boolean {
   // bot_work and subagent rows never emit independent unread completed items.
   if (summary.origin === 'bot_work' || summary.origin === 'subagent') return false
-  if (summary.origin === 'bot_main' && summary.empty === true) return false
+  if (summary.origin === 'bot_main' && summary.empty === true && !summary.manualUnread) return false
   return (
     summary.archivedAt == null &&
     summary.attention === 'unread' &&
-    summary.status !== 'failed' &&
-    !isNodeShown(summary, subagents, activeIds)
+    !showsFailure(summary) &&
+    (summary.manualUnread === true || !isNodeShown(summary, subagents, activeIds))
   )
 }
 
@@ -400,7 +401,7 @@ export function classifyActivityNode(
     const ownWaiting = node.own.permissionCount > 0 || hasWaitingSummary(node.summary)
 
     // 1. bot_work 存在不经 Bot 上报的直审非工具等待项，或其普通子会话在等用户审批时，直接进入 waiting。
-    if (directWaitingCount > 0 || waitingChild) {
+    if (directWaitingCount > 0 || waitingChild || node.summary.folderAsk) {
       return {
         bucket: 'waiting',
         status: {
@@ -493,7 +494,10 @@ function resolveEscalatedBotWork(
       escalatedWorkIds.add(req.sessionId)
       const bot = bots?.[req.botId]
       const targetMain = req.escalatedSessionId ?? (bot ? botRequestChatSession(bot, req) : null)
-      if (targetMain) botMainByWorkId.set(req.sessionId, targetMain)
+      // A webhook's work asks in its own session, whatever else the Bot's chats wait for.
+      const asksItself = req.source.kind === 'webhook' ? req.sessionId : null
+      const asksIn = targetMain ?? asksItself
+      if (asksIn) botMainByWorkId.set(req.sessionId, asksIn)
     }
   }
   return { escalatedWorkIds, botMainByWorkId }
@@ -860,6 +864,7 @@ function sameBackground(a: Background | null, b: Background | null): boolean {
     a.commands === b.commands &&
     a.subagents === b.subagents &&
     (a.monitors ?? 0) === (b.monitors ?? 0) &&
+    (a.workflows ?? 0) === (b.workflows ?? 0) &&
     (a.scheduled ?? 0) === (b.scheduled ?? 0) &&
     Boolean(a.unnamed) === Boolean(b.unnamed)
   )
@@ -940,27 +945,34 @@ export function sameActivityCounts(a: ActivityCounts, b: ActivityCounts): boolea
   )
 }
 
-/** Collects all non-archived unread session IDs (top-level, sub-sessions, and task step sessions) across `items`. */
+/**
+ * Collects all non-archived unread session IDs (top-level, sub-sessions, and task step sessions)
+ * across `items`; `keepMarked` leaves out those the user marked unread themselves.
+ */
 export function collectUnreadSessionIds(
   items: readonly (Pick<ActivitySession, 'node'> | ActivityItem)[],
   activeIds?: ReadonlySet<string>,
+  keepMarked = false,
 ): string[] {
   const ids: string[] = []
+  const collected = (summary: SessionSummary, subagents?: readonly SessionSummary[]): boolean =>
+    isUnreadCompletedSummary(summary, subagents, activeIds) &&
+    !(keepMarked && summary.manualUnread === true)
   for (const item of items) {
     if ('kind' in item && item.kind === 'task') {
       for (const session of item.stepSessions) {
-        if (isUnreadCompletedSummary(session, undefined, activeIds)) {
+        if (collected(session)) {
           ids.push(session.id)
         }
       }
       continue
     }
     const { node } = item
-    if (isUnreadCompletedSummary(node.summary, node.subagents, activeIds)) {
+    if (collected(node.summary, node.subagents)) {
       ids.push(node.summary.id)
     }
     for (const child of node.children) {
-      if (isUnreadCompletedSummary(child.summary, child.subagents, activeIds)) {
+      if (collected(child.summary, child.subagents)) {
         ids.push(child.summary.id)
       }
     }
@@ -976,7 +988,9 @@ export function collectUnreadTaskIds(
   const ids: string[] = []
   for (const item of items) {
     if (item.kind !== 'task') continue
-    if (item.task.archivedAt === null && item.task.unread && !activeTaskIds?.has(item.task.id)) {
+    const { task } = item
+    const shown = !task.manualUnread && activeTaskIds?.has(task.id)
+    if (task.archivedAt === null && task.unread && !shown) {
       ids.push(item.task.id)
     }
   }
@@ -995,7 +1009,7 @@ export function unreadIdsForOpen(
 ): string[] {
   if (opened.attention === 'unread') return [opened.id]
   if (opened.id === item.node.summary.id) {
-    return collectUnreadSessionIds([item], activeIds)
+    return collectUnreadSessionIds([item], activeIds, true)
   }
   return []
 }

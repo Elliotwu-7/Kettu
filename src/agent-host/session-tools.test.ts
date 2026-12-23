@@ -18,33 +18,47 @@ import type { ModelProvider } from '@shared/providers'
 import type { HostBridgeTarget } from '@shared/host-dispatch'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from '@shared/started-sessions'
 import type { AgentId, ConfigOption, SessionUsage, ThreadEntry } from '@shared/thread'
+import type { CachedAgentUsageSnapshot } from './agent-manager/deps'
 import type { Caller } from './artifacts/tools'
 import { historyPage, threadTurns, type RenderedTurn } from './carried-context'
 import { HostError, invalidParams } from './errors'
+import { agentLimitWindows } from './plugin-runtime/usage-api'
 import { mergeProviderToolOptions } from './providers/tool-options'
 import { SessionDispatcher } from './session-dispatcher'
+import { SessionTools as HostSessionTools, summarizeReportPendingWork } from './session-tools'
+import { canStop, startLimit } from './session-tools/status'
+import { crossHostReportText, reportText } from './session-tools/reports'
 import {
-  canStop,
-  crossHostReportText,
-  reportText,
   SESSION_TOOLS,
-  SessionTools,
   sessionRoleRestrictionNote,
   sessionToolsForRole,
-  sliceReply,
-  startLimit,
-  summarizeReportPendingWork,
-  type BotDispatchBridgeResult,
-  type SessionToolsDeps,
-  type ToolDelivery,
-  type ToolMode,
-  type ToolSession,
-  type ToolSessionOrigin,
-  type ToolStopResult,
-  type ToolSwitchAgentParams,
-  type ToolSwitchAgentResult,
-} from './session-tools'
+} from './session-tools/schema'
+import { sliceReply } from './session-tools/reply'
+import type {
+  BotDispatchBridgeResult,
+  SessionToolsDeps,
+  ToolDelivery,
+  ToolMode,
+  ToolSession,
+  ToolSessionOrigin,
+  ToolStopResult,
+  ToolSwitchAgentParams,
+  ToolSwitchAgentResult,
+} from './session-tools/types'
 import type { ModeRank, StartedScope } from './started-mode'
+import { cameThroughChannel, type SessionStart } from './turn-origin'
+
+/** Stub dispatchers give whole targets, which answer the lookup of one host as well. */
+class SessionTools extends HostSessionTools {
+  constructor(deps: SessionToolsDeps) {
+    const stub = deps.dispatcher as Partial<SessionDispatcher> | undefined
+    if (stub && !stub.localTarget) {
+      stub.localTarget = async () => (await stub.listTargets!())[0]!
+      stub.resolveTarget = stub.resolveHost as SessionDispatcher['resolveTarget']
+    }
+    super(deps)
+  }
+}
 
 const caller: Caller = { sessionId: 'starter', project: '/repo' }
 
@@ -4072,6 +4086,174 @@ describe("a Bot's reach into the user's sessions", () => {
     const out = await t.call(botCaller, 'list_sessions', { project: '*' })
     const ids = (out.structuredContent as { sessions: { id: string }[] }).sessions.map((s) => s.id)
     expect(ids.sort()).toEqual(['bot-main', 'mine', 'sub', 'user-a'])
+  })
+})
+
+describe('list_agents limits', () => {
+  const agentStatus = (id: string) =>
+    ({
+      id,
+      name: id,
+      harnessId: 'codex',
+      harnessName: 'Codex',
+      state: 'ready',
+      signIn: 'signed-in',
+    }) as unknown as AgentStatus
+  const snapshot = {
+    agentId: 'codex',
+    account: { kind: 'account', email: 'owner@example.com', label: 'ChatGPT Plus', tier: 'plus' },
+    accountIdentity: 'owner@example.com',
+    limits: [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 35,
+        resetsAt: 3_600_000,
+        state: 'ok',
+        observedAt: 60_000,
+      },
+      {
+        window: 'seven_day',
+        label: 'Weekly',
+        usedPercent: null,
+        resetsAt: null,
+        state: 'reached',
+        observedAt: 60_000,
+      },
+    ],
+    limitsReadAt: 60_000,
+  } as unknown as CachedAgentUsageSnapshot
+  const shared = [
+    {
+      window: '5-hour',
+      remaining_percent: 65,
+      resets_at: '1970-01-01T01:00:00.000Z',
+      read_at: '1970-01-01T00:01:00.000Z',
+    },
+    {
+      window: 'Weekly',
+      remaining_percent: 0,
+      resets_at: null,
+      read_at: '1970-01-01T00:01:00.000Z',
+    },
+  ]
+  const windows = agentLimitWindows([snapshot])
+  const remoteHost: HostBridgeTarget = {
+    hostId: 'box',
+    name: 'Box',
+    platform: 'linux',
+    online: true,
+    self: false,
+    projects: [],
+    agents: [],
+    load: { cpuPct: 1, memPct: 1, workingSessions: 0 },
+  }
+
+  function limitTools(options: { channel?: boolean; oldRemote?: boolean } = {}) {
+    const planLimits = vi.fn(() => windows)
+    const listRemoteAgents = vi.fn(async (_host: string, _agent?: AgentId, limits?: boolean) => ({
+      agents: [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          status: 'ready',
+          offersFullAccess: true,
+          models: null,
+          efforts: null,
+        },
+      ],
+      roles: [],
+      ...(limits && !options.oldRemote ? { limits: windows } : {}),
+    }))
+    const t = new SessionTools({
+      info: () => session('starter', null),
+      starterRank: () => 4,
+      inheritanceScope: () => 'same-scope',
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      agents: () => [agentStatus('codex'), agentStatus('codex~work')],
+      agentOptions: () => null,
+      readOptions: async () => {},
+      roles: async () => [],
+      planLimits,
+      cameThroughChannel: () => options.channel === true,
+      dispatcher: { resolveHost: async () => remoteHost, listRemoteAgents },
+    } as unknown as SessionToolsDeps)
+    return { t, planLimits, listRemoteAgents }
+  }
+
+  type Listed = { agents: { id: string; limits?: unknown }[]; limits_note?: string }
+  const validate = new AjvJsonSchemaValidator().getValidator(
+    SESSION_TOOLS.find((tool) => tool.name === 'list_agents')!.outputSchema as Record<
+      string,
+      unknown
+    >,
+  )
+  async function listed(t: SessionTools, input: object, from: Caller = caller) {
+    const out = await t.call(from, 'list_agents', input)
+    expect(out.isError).toBeUndefined()
+    expect(validate(out.structuredContent).errorMessage).toBeUndefined()
+    return { content: out.structuredContent as unknown as Listed, raw: JSON.stringify(out) }
+  }
+
+  it('adds the cached windows only when asked, without the account or its plan', async () => {
+    const { t, planLimits } = limitTools()
+    for (const input of [{}, { limits: false }]) {
+      const { raw } = await listed(t, input)
+      expect(raw).not.toContain('limits')
+    }
+    expect(planLimits).not.toHaveBeenCalled()
+
+    const { content, raw } = await listed(t, { limits: true })
+    expect(content.agents.map((item) => item.limits)).toEqual([shared, undefined])
+    expect(raw).toContain('5-hour 65% left')
+    expect(raw).not.toMatch(/owner@example|plus/i)
+
+    const odd = await t.call(caller, 'list_agents', { limits: 'yes' })
+    expect(odd.isError).toBe(true)
+  })
+
+  it('keeps them from a session that came through a channel and from clients outside', async () => {
+    const external = { ...caller, external: { starterId: 'external:mcp', label: 'CLI' } } as Caller
+    for (const [channel, from] of [
+      [true, caller],
+      [false, external],
+    ] as const) {
+      const { t, planLimits, listRemoteAgents } = limitTools({ channel })
+      for (const input of [{ limits: true }, { limits: true, host: 'box' }]) {
+        const { content } = await listed(t, input, from)
+        expect(content.agents.every((item) => !('limits' in item))).toBe(true)
+        expect(content.limits_note).toBe('Plan limits are not available to this session.')
+      }
+      expect(planLimits).not.toHaveBeenCalled()
+      expect(listRemoteAgents.mock.calls[0]?.[2]).not.toBe(true)
+    }
+  })
+
+  it('reads them from a paired computer, and says when its Kettu is too old', async () => {
+    const current = await listed(limitTools().t, { limits: true, host: 'box' })
+    expect(current.content.agents[0]?.limits).toEqual(shared)
+    expect(current.content.limits_note).toBeUndefined()
+
+    const old = await listed(limitTools({ oldRemote: true }).t, { limits: true, host: 'box' })
+    expect(old.content.agents[0]).not.toHaveProperty('limits')
+    expect(old.content.limits_note).toContain('older Kettu')
+  })
+
+  it('follows the sessions a session was started from back to a channel', () => {
+    const starts: Record<string, SessionStart> = {
+      owner: { channel: false, from: [] },
+      child: { channel: false, from: ['owner'] },
+      group: { channel: true, from: [] },
+      work: { channel: false, from: ['group'] },
+      nested: { channel: false, from: ['owner', 'work'] },
+      orphan: { channel: false, from: ['external:mcp'] },
+      loop: { channel: false, from: ['loop', 'owner'] },
+    }
+    const came = (id: string) => cameThroughChannel(id, (at) => starts[at] ?? null)
+    expect(Object.keys(starts).filter(came)).toEqual(['group', 'work', 'nested', 'orphan'])
   })
 })
 
@@ -12919,6 +13101,63 @@ describe('pending waiting requests and active work visibility (#8042)', () => {
     }
     expect(limitPayload.code).toBe('limit')
     expect(limitPayload.idle_children.map((c) => c.id)).toEqual(['child-idle'])
+  })
+
+  it('says which local and remote sessions are pinned, and leaves it out when a host does not', async () => {
+    const local: ToolSession[] = [
+      { ...session('starter', null), pinned: false },
+      { ...session('kept', null), pinned: true },
+      { ...session('stored', null), pinned: false, archived: true },
+    ]
+    const summaries = [
+      { ...session('r-pinned', null), pinnedAt: 5, archivedAt: null },
+      { ...session('r-plain', null), pinnedAt: null, archivedAt: null },
+      { ...session('r-stored', null), pinnedAt: null, archivedAt: 9 },
+      { ...session('r-old', null), archivedAt: null },
+    ].map((item) => ({ ...item, origin: 'user', permissionCount: 0 }) as unknown as SessionSummary)
+    const t = new SessionTools({
+      info: (id: string) => local.find((item) => item.id === id) ?? null,
+      list: () => local,
+      lastReply: async () => null,
+      mode: async () => null,
+      choices: async () => ({ model: null, effort: null }),
+      work: () => [],
+      dispatcher: {
+        resolveHost: async () => ({ hostId: 'peer-1', name: 'Build Box', online: true }),
+        isRemoteStartedBy: () => false,
+        listRemoteSessions: async () => summaries,
+        inspectRemoteSession: async (_host: string, id: string) => ({
+          summary: summaries.find((item) => item.id === id)!,
+          lastReply: null,
+          mode: null,
+          choices: { model: null, effort: null },
+          held: false,
+        }),
+      },
+    } as unknown as SessionToolsDeps)
+
+    for (const [host, expected] of [
+      [undefined, { starter: false, kept: true, stored: false }],
+      ['peer-1', { 'r-pinned': true, 'r-plain': false, 'r-stored': false, 'r-old': undefined }],
+    ] as const) {
+      const where = host ? { host } : {}
+      const listed = await t.call(caller, 'list_sessions', { ...where, include_archived: true })
+      expect(listValidate!(listed.structuredContent).valid).toBe(true)
+      const rows = (listed.structuredContent as { sessions: { id: string; pinned?: boolean }[] })
+        .sessions
+      expect(Object.fromEntries(rows.map((row) => [row.id, row.pinned]))).toEqual(expected)
+      for (const [id, pinned] of Object.entries(expected)) {
+        const got = await t.call(caller, 'get_session', { ...where, id })
+        expect(getValidate!(got.structuredContent).valid).toBe(true)
+        const row = rows.find((item) => item.id === id)!
+        for (const data of [row, got.structuredContent!]) {
+          expect('pinned' in data).toBe(pinned !== undefined)
+          expect((data as { pinned?: boolean }).pinned).toBe(pinned)
+        }
+        expect(text(got).includes(', pinned')).toBe(pinned === true)
+      }
+      expect(text(listed).match(/, pinned/g)).toHaveLength(1)
+    }
   })
 
   it('surfaces remote pending requests from inspectRemoteSession runningWork or SessionSummary fallback', async () => {

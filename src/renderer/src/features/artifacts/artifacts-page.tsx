@@ -9,7 +9,6 @@ import {
   type CSSProperties,
   type FocusEvent,
   type KeyboardEvent,
-  type MouseEvent,
   type ReactElement,
   type ReactNode,
 } from 'react'
@@ -55,8 +54,10 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
+import { EmptyNote } from '@renderer/components/ui/empty'
 import { Notice } from '@renderer/features/routines/kit'
 import {
+  GROUP_HEAD_HEIGHT,
   buildVirtualGridLayout,
   computeColumns,
   estimateCardHeight,
@@ -67,11 +68,13 @@ import {
   type VirtualGridLayout,
   type VisibleRange,
 } from '@renderer/lib/artifacts-virtual'
+import { useUiScale } from '@renderer/lib/ui-scale'
 import { basename, longAgo } from '@renderer/lib/format'
 import { useHostContext } from '@renderer/lib/host-features'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { artifactHost } from '@renderer/lib/host'
 import { NO_PROJECT_ICON } from '@renderer/features/shell/no-project-icon'
+import { PAGE_TITLE, PageHead } from '@renderer/features/shell/top-bar'
 import { AwayContent, WindowHostAway } from '@renderer/features/shell/window-host-away'
 import {
   useActiveHostWorkspace,
@@ -115,7 +118,7 @@ import {
 } from '@renderer/stores/view'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { artifactSharing, isArtifactPublishedNow } from './artifact-host'
-import { ArtifactCard, CardSkeleton } from './artifact-card'
+import { ArtifactCard, CardSkeleton, type SelectEvent } from './artifact-card'
 import type { OpenAt } from './artifact-tile'
 import { askForArtifact } from './ask'
 import { runBatchRestore, runBatchSoftDelete } from './batch-ops'
@@ -534,11 +537,7 @@ export default function ArtifactsPage({ deleted }: { deleted: boolean }) {
     }
   }
 
-  const toggleCardSelection = (
-    scope: SelectionScope,
-    id: string,
-    event: MouseEvent<HTMLButtonElement>,
-  ) => {
+  const toggleCardSelection = (scope: SelectionScope, id: string, event: SelectEvent) => {
     if (batchBusy || away) return
     const ordered = scope === 'live' ? renderedLiveIds : orderedTrashIds
     const current = scope === 'live' ? activeLiveSelection : activeTrashSelection
@@ -701,15 +700,16 @@ export default function ArtifactsPage({ deleted }: { deleted: boolean }) {
     toggleSelectionRef.current = toggleCardSelection
   })
   const handleToggleSelection = useCallback(
-    (scope: SelectionScope, id: string, event: MouseEvent<HTMLButtonElement>) => {
+    (scope: SelectionScope, id: string, event: SelectEvent) => {
       toggleSelectionRef.current(scope, id, event)
     },
     [],
   )
 
   // 计算主网格行级虚拟化布局，仅挂载视口及上下缓冲区内的行。
+  const scale = useUiScale()
   const cols = computeColumns(viewport.width)
-  const cardHeight = measuredCardHeight ?? estimateCardHeight(viewport.width, cols)
+  const cardHeight = measuredCardHeight ?? estimateCardHeight(viewport.width, cols, scale)
   const virtualInputs = useMemo<VirtualGroupInput<ArtifactSummary>[]>(
     () =>
       groups.map((g) => ({
@@ -721,8 +721,8 @@ export default function ArtifactsPage({ deleted }: { deleted: boolean }) {
     [groups, folded],
   )
   const layout = useMemo(
-    () => buildVirtualGridLayout(virtualInputs, cols, cardHeight),
-    [virtualInputs, cols, cardHeight],
+    () => buildVirtualGridLayout(virtualInputs, cols, cardHeight, GROUP_HEAD_HEIGHT * scale),
+    [virtualInputs, cols, cardHeight, scale],
   )
   const overscanPx = Math.max(480, cardHeight * 2)
   const baseRange = useMemo(
@@ -1115,14 +1115,14 @@ export default function ArtifactsPage({ deleted }: { deleted: boolean }) {
 
   return (
     <div data-kettu-region="artifacts" className="k-arts-shell">
+      <PageHead page="artifacts" title={t('page.title')} />
       <div ref={scroller} onScroll={handleScroll} className="k-arts-scroll">
-        <div aria-hidden className="k-arts-drag app-region-drag" />
         <div
           ref={pageContent}
           className="ui-as-page k-arts"
           data-bulk-bar={showBulkBar || undefined}
         >
-          <h1 className="ui-as-page-title">{t('page.title')}</h1>
+          <h1 className={PAGE_TITLE}>{t('page.title')}</h1>
           <p className="ui-as-page-sub">
             {!namesHosts
               ? t('page.description')
@@ -1530,11 +1530,7 @@ const ArtifactTileCell = memo(function ArtifactTileCell({
   selecting: boolean
   selected: boolean
   enterIndex: number | null
-  onToggleSelection: (
-    scope: SelectionScope,
-    id: string,
-    event: MouseEvent<HTMLButtonElement>,
-  ) => void
+  onToggleSelection: (scope: SelectionScope, id: string, event: SelectEvent) => void
 }) {
   const { t } = useTranslation('artifacts')
   const kind = artifactKind(artifact)
@@ -1565,8 +1561,7 @@ const ArtifactTileCell = memo(function ArtifactTileCell({
         : {
             active: selecting,
             selected,
-            onToggle: (event: MouseEvent<HTMLButtonElement>) =>
-              onToggleSelection(scope, artifact.id, event),
+            onToggle: (event: SelectEvent) => onToggleSelection(scope, artifact.id, event),
           },
     [away, selecting, selected, onToggleSelection, scope, artifact.id],
   )
@@ -2033,17 +2028,13 @@ function NoMatch({ query, onClear }: { query: string; onClear: () => void }) {
   const { t } = useTranslation('artifacts')
   return (
     <div className="k-arts__none">
-      <div className="ui-as-empty">
-        <span className="ui-as-empty__icon">
-          <Icon icon={Search01Icon} size={18} />
-        </span>
-        <b className="ui-as-empty__title">{t('page.noMatch')}</b>
-        <p className="ui-as-empty__text">
-          {query.trim()
-            ? t('page.noMatchQuery', { query: query.trim() })
-            : t('page.noMatchFilters')}
-        </p>
-      </div>
+      <EmptyNote
+        icon={<Icon icon={Search01Icon} size={18} />}
+        title={t('page.noMatch')}
+        text={
+          query.trim() ? t('page.noMatchQuery', { query: query.trim() }) : t('page.noMatchFilters')
+        }
+      />
       <Button size="md" variant="secondary" onClick={onClear}>
         {t('page.clearFilters')}
       </Button>

@@ -12,6 +12,7 @@ import type {
   SessionSummary,
 } from '@shared/agent-host'
 import type { HostToMain } from '@shared/host-control'
+import type { PluginRecall } from '@shared/plugin-recalls'
 import type { PortChannel } from '@shared/port-channel'
 import { PortRequestError, type FromPort } from '@shared/port-rpc'
 import type { PortDevice } from '@shared/remote/device'
@@ -29,15 +30,16 @@ import {
 } from '@shared/thread'
 import { inProcessTransport } from '../acp/connection'
 import type { ExitInfo } from '../agent-process'
-import type { AgentLauncher, AgentTimings } from '../agents'
+import type { AgentLauncher, AgentTimings } from '../agent-manager/deps'
 import { detectAgent, fakeAgent } from '../catalog'
 import type { Env } from '../find-command'
 import type { GitServiceApi } from '../git/api'
 import { electronNodeRuntime } from '@shared/node-runtime'
-import { AgentHost, type HostOptions } from '../host'
+import { AgentHost } from '../host'
+import type { HostOptions } from '../host/options'
 import type { ProcessControl } from '../process-tree'
 import type { CacheTtlReader } from '../prompt-cache'
-import type { SessionTimings } from '../sessions'
+import type { SessionTimings } from '../sessions/deps'
 import type { RoutineTimings } from '../routines/manager'
 import type { RoutineClock } from '../routines/scheduler'
 import type { LogReader } from '../usage/model'
@@ -336,6 +338,12 @@ export interface TestHostOptions {
   hostBridge?: HostOptions['hostBridge']
   /** 可选终端控制通道回调，用于验证 `host:terminal-call`（如项目脚本或回复代码块运行）。 */
   onTerminalCall?: (call: TerminalCall) => TerminalCallAnswer | Promise<TerminalCallAnswer>
+  /** Called when the host ends itself for its parent to start another. */
+  onExit?: () => void
+  /** Hears every message to the main process, also of a host whose start fails. */
+  onSent?: (message: HostToMain) => void
+  /** The recalls the Marketplace lists, read at each request; none unless given. */
+  recalls?: () => PluginRecall[]
 }
 
 export interface TestHost {
@@ -372,7 +380,10 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
   }
   let started: AgentHost | null = null
   const pluginSecrets: Record<string, Record<string, string>> = {}
+  const channelSecrets: Record<string, Record<string, string>> = {}
   const initialSettings: HostSettings = options.settings ?? {
+    // A test that runs the clock ahead would come to a timed check, which asks the real registry.
+    checkAgentUpdates: false,
     locale: 'en',
     agents: Object.fromEntries(
       [
@@ -438,6 +449,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       : {}),
     send: (message) => {
       sent.push(structuredClone(message))
+      options.onSent?.(message)
       if (message.type === 'host:plugin-host') plugins?.want(message.run)
       // The key store main keeps the secrets of plugins in, as it answers the host.
       if (message.type === 'host:plugin-secret') {
@@ -449,6 +461,16 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
           started?.setMarketKeys({}, {}, {}, structuredClone(pluginSecrets))
           started?.pluginSecretResult(callId, null)
         })
+      }
+      if (message.type === 'host:bot-channel-secret') {
+        const { callId, connectionId, values } = message
+        if (values) channelSecrets[connectionId] = values
+        else delete channelSecrets[connectionId]
+        queueMicrotask(() => started?.botChannelSecretResult(callId, null))
+      }
+      if (message.type === 'host:provider-key') {
+        const { callId } = message
+        queueMicrotask(() => started?.providerKeyResult(callId, null))
       }
       // The settings a plugin install reads are the defaults; also supports registering isolated config dirs.
       if (message.type === 'host:settings-call') {
@@ -521,6 +543,16 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
         const { callId } = message
         queueMicrotask(() => started?.hostBridgeResult(callId, { ok: true, data: [] }))
       }
+      if (message.type === 'host:market-call' && message.call.kind === 'recalls') {
+        const { callId } = message
+        const list = { version: 1, updatedAt: 0, recalls: options.recalls?.() ?? [] }
+        // The first call comes while the host still starts; the answer waits for it, as main's does.
+        const answer = () => {
+          if (started) started.marketResult(callId, { result: { changed: true, etag: null, list } })
+          else setTimeout(answer, 1).unref()
+        }
+        queueMicrotask(answer)
+      }
       if (message.type === 'host:terminal-call' && options.onTerminalCall) {
         const { callId, call } = message
         void Promise.resolve(options.onTerminalCall(call)).then((answer) => {
@@ -528,6 +560,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
         })
       }
     },
+    ...(options.onExit ? { exit: options.onExit } : {}),
     git: options.git ?? null,
     launcher,
     resolveEnv:

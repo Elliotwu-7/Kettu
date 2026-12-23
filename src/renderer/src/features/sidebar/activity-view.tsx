@@ -13,7 +13,6 @@ import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import { formatActivityWorkflowSummary, summarizeActivityWorkflow } from '@shared/activity-workflow'
 import type { SessionSummary } from '@shared/agent-host'
-import { botChatOfSession } from '@shared/bots'
 import { completedKey } from '@shared/completed-selection'
 import type { TaskSummary } from '@shared/workflow'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
@@ -24,6 +23,7 @@ import { setTaskArchived, updateTask } from '@renderer/features/tasks/actions'
 import { deepActiveElement, eventOriginTarget } from '@renderer/lib/affect-popover'
 import { errorMessage } from '@renderer/lib/host'
 import { queryProtectedOverlayLayers } from '@renderer/lib/protected-surface'
+import { useBotChatOfSession } from '@renderer/stores/bot-pages'
 import { useBotsStore } from '@renderer/stores/bots'
 import {
   endCompletedSelection,
@@ -117,11 +117,20 @@ export function ActivityView() {
     activeIdsRef.current = activeIds
   }, [activeIds])
 
+  // Leaving Activity is the last thing an Escape does, after an open menu or dialog, the selection
+  // and a running turn. What is open is read before any handler closes it, and the press is taken
+  // after every other handler on the window, whichever was added first.
   useEffect(() => {
+    const leave = (event: KeyboardEvent) => {
+      if (!event.defaultPrevented) setSidebarView('projects')
+    }
     const onKeyDown = (event: KeyboardEvent) => {
+      // A press stopped on its way never reached the listener it added.
+      window.removeEventListener('keydown', leave)
       if (
         event.key !== 'Escape' ||
         event.defaultPrevented ||
+        event.repeat ||
         event.isComposing ||
         event.metaKey ||
         event.ctrlKey ||
@@ -141,22 +150,19 @@ export function ActivityView() {
         return
       }
       if (Object.keys(useOverlayStore.getState().holding).length > 0) return
-      if (isEditableOrInteractiveTarget(eventOriginTarget(event) ?? deepActiveElement())) return
-      if (
-        document.querySelector(OPEN_POPUP_SELECTOR) !== null ||
-        queryProtectedOverlayLayers(OPEN_POPUP_SELECTOR).length > 0
-      ) {
-        return
-      }
-      setSidebarView('projects')
+      if (escapeTaken(event)) return
+      window.addEventListener('keydown', leave, { once: true })
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('keydown', leave)
+    }
   }, [])
 
   const selecting = useCompletedSelection((s) => s.active)
-  // Before the page's own handlers: the Escape that ends selecting neither stops the turn in front
-  // nor leaves Activity.
+  // Before the page's own handlers: the Escape that ends selecting does nothing else, so it neither
+  // stops the turn in front, closes the composer's tray nor leaves Activity.
   useEffect(() => {
     if (!selecting) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -165,6 +171,7 @@ export function ActivityView() {
       if (view.settings.open || view.searchOpen || view.renamingIn !== null) return
       if (escapeTaken(event)) return
       event.preventDefault()
+      event.stopImmediatePropagation()
       endCompletedSelection()
     }
     window.addEventListener('keydown', onKeyDown, true)
@@ -280,7 +287,7 @@ export function ActivityView() {
     if (opened.unread) {
       void updateTask(opened.id, { unread: false }).catch(() => {})
     }
-    const stepSessionIds = collectUnreadSessionIds([item], activeIdsRef.current)
+    const stepSessionIds = collectUnreadSessionIds([item], activeIdsRef.current, true)
     if (stepSessionIds.length > 0) void markSessionsRead(stepSessionIds)
   }, [])
 
@@ -353,6 +360,7 @@ export function ActivityView() {
               label={t('activity.completed')}
               items={completed}
               pickable={pickable}
+              selecting={selecting}
               showHost={showHost}
               rangeOrder={rangeOrder}
               onOpenSession={handleOpenCompletedSession}
@@ -421,6 +429,7 @@ const ActivitySection = memo(function ActivitySection({
   showHost,
   rangeOrder,
   pickable,
+  selecting = false,
   action,
   onOpenSession,
   onOpenTask,
@@ -434,6 +443,7 @@ const ActivitySection = memo(function ActivitySection({
   rangeOrder: () => readonly string[]
   /** The keys of the rows its selection may pick; only Completed has one. */
   pickable?: ReadonlySet<string>
+  selecting?: boolean
   action?: ReactNode
   onOpenSession?: (item: ActivitySession, opened: SessionSummary) => void
   onOpenTask?: (item: ActivityTask, opened: TaskSummary) => void
@@ -457,7 +467,14 @@ const ActivitySection = memo(function ActivitySection({
         </span>
         {action}
       </div>
-      <ul className="flex flex-col">
+      {/* A tree while selecting, for its rows' aria-selected: the page's Escape and number keys take
+          a listbox for an open popup. */}
+      <ul
+        role={selecting ? 'tree' : undefined}
+        aria-label={selecting ? label : undefined}
+        aria-multiselectable={selecting || undefined}
+        className="flex flex-col"
+      >
         <ActivityOrderContext value={rangeOrder}>
           <RenameScope value={scope}>
             <AnimatePresence initial={false}>
@@ -610,7 +627,7 @@ const BotMainActivityItem = memo(function BotMainActivityItem({
   )
   const bot = useBotsStore((s) => s.byId[botId])
   const channels = useBotChannels(botId)
-  const chat = bot ? botChatOfSession(bot, item.node.summary.id) : null
+  const chat = useBotChatOfSession(bot, item.node.summary.id)
   const channelView = chat?.channel
     ? channels.find((ch) => ch.channelKey === chat.channel!.channelKey)
     : undefined
@@ -789,7 +806,7 @@ function InterruptedRowActions({ summary }: { summary: SessionSummary }) {
         </button>
       </div>
       {error && (
-        <p role="alert" className="text-[11px] leading-4 text-danger">
+        <p role="alert" className="text-[calc(11px*var(--ui-scale))] leading-4 text-danger">
           {error}
         </p>
       )}

@@ -108,10 +108,12 @@ import { getReenterableRemoteDesktopSession } from '@renderer/stores/remote-desk
 import type { RoutineExampleId } from '@renderer/features/routines/examples'
 import type { RoutineDuplicateDraft } from '@renderer/features/routines/model'
 import type { BotAvatar, BotCreatedBy, BotExampleId, BotGrant, BotLimits } from '@shared/bots'
+import type { ExternalProvider } from '@shared/external-bots'
 import { isNarrowWindow, isPhoneWindow, NARROW_WINDOW } from '@renderer/features/shell/narrow'
 import { armStopGuard } from '@renderer/features/session/composer/stop-guard'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { readJson, writeRaw } from '@renderer/lib/storage'
+import { dropFormDrafts, newBotDraftKey } from '@renderer/stores/form-drafts'
 import { resetArtifactsListState, useArtifactsStore } from '@renderer/stores/artifacts'
 import { detachPendingPane, reconcilePendingPanes } from '@renderer/stores/pending-sessions'
 import { useSettingsStore } from '@renderer/stores/settings-store'
@@ -121,7 +123,7 @@ import {
   settingsPlace,
   type SettingsPart,
   type SettingsSection,
-} from '@shared/settings-catalog'
+} from '@shared/settings-places'
 import type { UnsavedGuardScope } from '@shared/unsaved-guard'
 
 /** Pre-filled New Bot draft opened from "Edit first" on a create_bot proposal card. */
@@ -134,6 +136,7 @@ export interface BotPrefillDraft {
   effort: string | null
   grants: BotGrant[]
   limits: BotLimits
+  description?: string
   roleMarkdown: string
   createdBy?: BotCreatedBy
   /** Originating proposal card so Create on New Bot settles it and resumes the proposing turn. */
@@ -186,6 +189,8 @@ type PageView =
       hostId?: string | null
       /** The name of the sidebar group the new Bot goes into. */
       groupName?: string
+      /** Connecting an account at another service: which one to pick, or the one picked. */
+      connect?: 'choose' | ExternalProvider
     }
   // The Artifacts page, opened from the sidebar; with `deleted`, its Recently deleted view.
   | { kind: 'artifacts'; deleted?: true }
@@ -357,7 +362,6 @@ export type SidePane =
   | 'terminal'
   | 'files'
   | 'git'
-  | 'gitGraph'
   | 'browser'
   | 'devices'
   | 'surfaces'
@@ -402,6 +406,16 @@ export type DocTarget =
       oldPath: string | null
       /** The commit, or null for the working tree against HEAD. */
       ref: string | null
+      /** When true with a non-null `ref`, compares `ref` against the working tree. */
+      toWorkingTree?: boolean
+      /** Optional base commit when comparing two refs (e.g. a PR merge-base to head). */
+      baseRef?: string | null
+      /** Pull/merge request URL when this diff belongs to a PR's changed files list. */
+      prUrl?: string
+      /** Target branch name of the PR/MR shown on the left side of split diffs. */
+      prBase?: string
+      /** Source branch name of the PR/MR shown on the right side of split diffs. */
+      prHead?: string
       /** The same file as the project names it, or null when it lies outside the project. */
       projectFile: string | null
       /** Repository root when viewing a diff from a sub-repository or added repository folder. */
@@ -437,12 +451,13 @@ const RETIRED_PANES: ReadonlySet<string> = new Set([
   'botTasks',
   'botMemory',
   'botWorkspace',
+  'gitGraph',
+  'gitGraph:',
 ])
 
 const SINGLE_TABS: readonly SidePane[] = [
   'files',
   'git',
-  'gitGraph',
   'board',
   'sideChat',
   'swarm',
@@ -922,7 +937,8 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
   }
   const held = (panel: string, pane: SidePane) =>
     !isDocKind(pane) || sideDoc[panel]?.startsWith(`${pane}:`)
-  const migratePane = (pane: SidePane): SidePane => (pane === 'file' ? 'files' : pane)
+  const migratePane = (pane: SidePane): SidePane =>
+    pane === 'file' ? 'files' : (pane as string) === 'gitGraph' ? 'git' : pane
   // A Bot's work and memory moved from side panel tabs to the Bot page's own panel.
   const retired = (pane: string) => RETIRED_PANES.has(pane)
   for (const [panel, order] of Object.entries(sideOrder)) {
@@ -1050,7 +1066,8 @@ function validDocTab(value: unknown): value is DocTab {
   if (tab.kind === 'diff') {
     return (
       typeof tab.path === 'string' &&
-      [tab.oldPath, tab.ref, tab.projectFile, tab.repoPath].every(optionalText)
+      [tab.oldPath, tab.ref, tab.projectFile, tab.repoPath].every(optionalText) &&
+      (tab.toWorkingTree == null || typeof tab.toWorkingTree === 'boolean')
     )
   }
   if (tab.kind !== 'plugin') return true
@@ -2193,7 +2210,7 @@ export function paneAgent(layout: Layout, paneId: string): AgentId | null {
 }
 
 /** Applies a resolved default agent to a New session pane without marking it as an explicit user pick. */
-export function applyDefaultPaneAgent(paneId: string, agentId: AgentId): void {
+export function applyDefaultPaneAgent(paneId: string, agentId: AgentId | null): void {
   const view = findPane(useViewStore.getState().layout, paneId)?.view
   if (view?.kind !== 'new') return
   const next: Extract<PaneView, { kind: 'new' }> = { ...view, agentId }
@@ -2894,14 +2911,17 @@ export function applyProjectSortFromSettings(settingsSort: ProjectSortMode): voi
   }
 }
 
-/** Expands the top-level Pinned group if it is currently collapsed. */
+/** Expands the top-level Pinned section (Classic and Activity bar) if it is currently collapsed. */
 export function expandPinnedGroup(): void {
-  useViewStore.setState((s) => {
-    if (!s.collapsedProjects[PINNED_GROUP]) return s
-    const collapsedProjects = { ...s.collapsedProjects }
-    delete collapsedProjects[PINNED_GROUP]
-    return { collapsedProjects }
-  })
+  const { collapsedProjects, activityViewCollapsed } = useViewStore.getState()
+  if (collapsedProjects[PINNED_GROUP]) {
+    const next = { ...collapsedProjects }
+    delete next[PINNED_GROUP]
+    useViewStore.setState({ collapsedProjects: next })
+  }
+  if (activityViewCollapsed.pinned) {
+    setActivityViewCollapsed('pinned', false)
+  }
 }
 
 function syncLoadedSettings(settingsSort: ProjectSortMode): void {
@@ -3106,12 +3126,14 @@ export function openBotEditor(
     prefill,
     hostId = null,
     groupName,
+    connect,
   }: {
     replace?: boolean
     example?: BotExampleId
     prefill?: BotPrefillDraft
     hostId?: string | null
     groupName?: string
+    connect?: 'choose' | ExternalProvider
   } = {},
 ): void {
   if (botId !== null) {
@@ -3119,6 +3141,9 @@ export function openBotEditor(
     return
   }
   guardViewChange(() => {
+    // What an entry brings goes before what was left on the page it opened last time.
+    if (!replace && (example || prefill))
+      dropFormDrafts(newBotDraftKey(hostId, { example, prefill }))
     const open = () =>
       useViewStore.setState((s) => ({
         main: {
@@ -3128,6 +3153,7 @@ export function openBotEditor(
           ...(prefill ? { prefill } : {}),
           ...(botId === null && hostId !== null ? { hostId } : {}),
           ...(groupName ? { groupName } : {}),
+          ...(connect ? { connect } : {}),
         },
         settings: { ...s.settings, open: false },
       }))
@@ -5613,7 +5639,7 @@ export function viewKey(view: HistoryView): string {
     case 'bot':
       return `bot:${view.botId}`
     case 'bot-edit':
-      return `bot-edit:${view.botId ?? view.example ?? 'new'}${view.hostId ? `@${view.hostId}` : ''}`
+      return `bot-edit:${view.botId ?? view.example ?? 'new'}${view.hostId ? `@${view.hostId}` : ''}${view.connect && view.connect !== 'choose' ? `+${view.connect}` : ''}`
     case 'artifacts':
       return view.deleted ? 'artifacts:deleted' : 'artifacts'
     case 'marketplace': {

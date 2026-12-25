@@ -47,6 +47,7 @@ import { toolFileChange } from '@renderer/features/session/media/tool-changes'
 import { forgetOutline, invalidateOutlines } from '@renderer/features/session/outline/outline-cache'
 import { forgetReadingPosition } from '@renderer/features/session/reading-position'
 import { shareSignatureSlot } from '@renderer/features/session/thread-items'
+import { KeepTrying, timedOut } from '@renderer/lib/keep-trying'
 import { isPageHidden, subscribePageVisibility } from '@renderer/lib/page-visibility'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import {
@@ -163,6 +164,7 @@ const isWebClient = (): boolean =>
 const keepWatchedLimit = (): number => (isWebClient() ? KEEP_WATCHED_WEB : KEEP_WATCHED_DESKTOP)
 
 const watched: string[] = [] // most recent last
+const rewatches = new KeepTrying()
 // The sessions the split shows, folded panes included; they stay watched however many there are.
 let pinned: string[] = []
 let pinnedSet = new Set<string>()
@@ -421,6 +423,13 @@ export function isFresh(sessionId: string, entryId: string): boolean {
   return at !== undefined && performance.now() - at < FRESH_FOR_MS
 }
 
+let openFailed: ((sessionId: string, error: unknown) => unknown) | null = null
+
+/** Hears of each session that did not open, whose own view shows the error meanwhile. */
+export function registerOpenFailed(heard: (sessionId: string, error: unknown) => unknown): void {
+  openFailed = heard
+}
+
 function setReplica(sessionId: string, replica: Replica): void {
   useThreadsStore.setState((s) => ({ replicas: { ...s.replicas, [sessionId]: replica } }))
 }
@@ -429,6 +438,8 @@ function fetchSnapshot(
   sessionId: string,
   method: 'sessions.open' | 'sessions.snapshot',
   preserveGap = false,
+  // Told how it failed, for a caller that tries again; the replica says so either way.
+  failed?: (error: unknown) => void,
 ): Promise<void> {
   const gen = ensureReplicaGen(sessionId)
   const existing = snapshotsInFlight.get(sessionId)
@@ -470,6 +481,8 @@ function fetchSnapshot(
         status: 'error',
         error: errorMessage(error),
       })
+      openFailed?.(sessionId, error)
+      failed?.(error)
     })
     .finally(clear)
   entry.run = run
@@ -1754,12 +1767,21 @@ export function rewatchAll(only?: (sessionId: string) => boolean): void {
     jumpTokens.delete(sessionId)
     clearInFlightEntries(sessionId)
     forgetOutline(sessionId)
-    void host('sessions.watch', { sessionId })
-      .catch(() => {})
-      .then(() => {
-        if (!isCurrentReplicaGen(sessionId, gen) || !watched.includes(sessionId)) return
-        return fetchSnapshot(sessionId, 'sessions.snapshot', false)
-      })
+    const shown = (): boolean => isCurrentReplicaGen(sessionId, gen) && watched.includes(sessionId)
+    void rewatches.start(
+      sessionId,
+      async () => {
+        if (!shown()) return
+        const problems: unknown[] = []
+        const note = (error: unknown): void => void problems.push(error)
+        await host('sessions.watch', { sessionId }).catch(note)
+        if (!shown()) return
+        await fetchSnapshot(sessionId, 'sessions.snapshot', false, note)
+        const lost = problems.find(timedOut)
+        if (lost !== undefined) throw lost
+      },
+      { again: timedOut },
+    )
   }
 }
 
@@ -2041,12 +2063,13 @@ export function showSending(
  */
 function isOwnMessage(sessionId: string, entry: ThreadEntry): entry is UserEntry {
   if (entry.kind !== 'user' || entry.from || entry.approval || entry.kettu) return false
+  // Another host gives this client an id of its own, so there any device's message counts.
+  if (sessionHost(sessionId) !== null) return Boolean(entry.device)
   if (isWebClient()) {
     if (!entry.device) return false
     const ownDeviceId = useWebHostStore.getState().host?.device.id ?? null
     return ownDeviceId === null || entry.device.id === ownDeviceId
   }
-  if (sessionHost(sessionId) !== null) return Boolean(entry.device)
   return !entry.device
 }
 

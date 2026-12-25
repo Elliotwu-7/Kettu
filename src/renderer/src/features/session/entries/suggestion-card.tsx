@@ -28,9 +28,9 @@ import { harnessOf, isFullAccessMode } from '@shared/agents'
 import { modelHasNoLevels } from '@shared/effort'
 import { isSpeedOption } from '@shared/speed-option'
 import {
-  explicitFastFromValues,
   fallbackFastOptionId,
-  fastValueFromConfig,
+  stepSpeedFromConfig,
+  stepSpeedFromValues,
 } from '@shared/workflow-fast'
 import {
   CODEX_COLLABORATION_OPTION_ID,
@@ -103,6 +103,7 @@ import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import { needsRepositorySummaries, sameRepoPath } from '@renderer/stores/project-repos'
 import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
 import { hostOfSession, sessionArchived, useSessionsStore } from '@renderer/stores/sessions'
+import { openTaskOn } from '@renderer/stores/task-absence'
 import { useSuggestion, useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
 import { useHostWorkflows } from '@renderer/stores/workflows'
 import {
@@ -114,7 +115,8 @@ import { readWorktreeSettings } from '@renderer/stores/worktree-settings'
 import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { MODE_GLYPH, modeLook } from '../composer/modes'
 import { AgentMenu } from '../new-session/agent-menu'
-import { openTask, openWorkflowMarketplace } from '../new-session/open-task'
+import { StepSpeedNote } from '@renderer/features/session/new-session/step-speed-note'
+import { openWorkflowMarketplace } from '../new-session/open-task'
 import { readFirstOptions } from '../new-session/prepared'
 import {
   applyMenuModelChoice,
@@ -239,6 +241,7 @@ function Card({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
   const answer = card.answer
   const pressed = useSuggestionsStore((s) => s.pressed[card.id] === true)
   const taskId = answer.kind === 'started' ? answer.taskId : null
+  const { hostId } = useHostScope()
   // The window that pressed Start opens the task once it started.
   useEffect(() => {
     if (!taskId || !pressed) return
@@ -248,8 +251,8 @@ function Card({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
       return { pressed: rest }
     })
     chartToTask(card.id, taskId)
-    openTask(taskId, { flow: true })
-  }, [taskId, pressed, card.id])
+    openTaskOn(taskId, hostId)
+  }, [taskId, pressed, card.id, hostId])
 
   switch (answer.kind) {
     case 'started':
@@ -388,10 +391,10 @@ function resolveLockedPick(params: {
       : typeof levelOpt?.value === 'string'
         ? levelOpt.value
         : null
-  const fast = isProviderModel
-    ? undefined
+  const speed = isProviderModel
+    ? {}
     : entry
-      ? fastValueFromConfig(
+      ? stepSpeedFromConfig(
           startConfig(
             entry,
             modelValue !== null && values[modelId] !== modelValue
@@ -399,13 +402,15 @@ function resolveLockedPick(params: {
               : values,
           ),
         )
-      : (explicitFastFromValues(values, liveConfig, fallbackFastOptionId(harnessOf(agentId))) ??
-        (liveConfig ? fastValueFromConfig(liveConfig) : undefined))
+      : {
+          ...(liveConfig ? stepSpeedFromConfig(liveConfig) : {}),
+          ...stepSpeedFromValues(values, liveConfig, fallbackFastOptionId(harnessOf(agentId))),
+        }
   return {
     agentId,
     model: modelValue,
     effort: effortValue,
-    ...(fast !== undefined ? { fast } : {}),
+    ...speed,
   }
 }
 
@@ -1355,6 +1360,7 @@ function StepModelPicker({
       lockedPick.effort
     return [
       agentName(lockedPick.agentId, hostId),
+      names.origin,
       modelLabel,
       lockedPick.effort && levelName(lockedPick.effort, effortLabel),
     ]
@@ -1543,6 +1549,15 @@ function StepModelPicker({
                 }
               />
             </div>
+            <StepSpeedNote
+              pick={resolveLockedPick({
+                ...value,
+                entry: value.agentId
+                  ? optionsOn(useAgentOptionsStore.getState(), hostId)[value.agentId]
+                  : undefined,
+              })}
+              taskHostId={hostId}
+            />
             {value.agentId !== null && (
               <input
                 type="text"
@@ -2033,6 +2048,7 @@ function StartedLine({
   taskId: string
   agent: string
 }) {
+  const { hostId } = useHostScope()
   const { t, i18n } = useTranslation('session')
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -2052,7 +2068,7 @@ function StartedLine({
         </span>
         <button
           type="button"
-          onClick={() => openTask(taskId)}
+          onClick={() => openTaskOn(taskId, hostId)}
           className="inline-flex shrink-0 items-center gap-0.5 text-link hover:underline"
         >
           {t('workflow.delivery.openTask')}

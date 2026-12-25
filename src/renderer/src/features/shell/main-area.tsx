@@ -10,11 +10,13 @@ import { SplitView } from '@renderer/features/split/split-view'
 import { focusedPane } from '@renderer/features/split/layout'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
+import { newBotDraftKey } from '@renderer/stores/form-drafts'
 import { loadProjectRepositories, showProjects, useGitStore } from '@renderer/stores/git'
 import { allowsTerminal, useHostsStore } from '@renderer/stores/hosts'
 import {
   findProjectForRepoPath,
   isPathWithinRepo,
+  isProjectRepository,
   isSingleRootRepoProject,
   needsRepositorySummaries,
   resolveActiveRepository,
@@ -53,8 +55,8 @@ const PluginPage = lazyPart(() => import('@renderer/features/slots/plugin-page')
 const RemoteDesktopHub = lazyPart(
   () => import('@renderer/features/remote-desktop/remote-desktop-hub'),
 )
-const RemoteDesktopViewer = lazyPart(
-  () => import('@renderer/features/remote-desktop/remote-desktop-viewer'),
+const RemoteDesktopPage = lazyPart(
+  () => import('@renderer/features/remote-desktop/remote-desktop-page'),
 )
 
 function mainResetKey(main: MainView): string {
@@ -242,7 +244,7 @@ function MainAreaContent() {
     const resolved: string[] = []
     for (const folder of rawList) {
       const project = findProjectForRepoPath(projects, folder)
-      if (!project || isSingleRootRepoProject(project)) {
+      if (!project || isSingleRootRepoProject(project) || !isProjectRepository(project)) {
         resolved.push(folder)
         continue
       }
@@ -323,12 +325,12 @@ function MainAreaContent() {
       <PageSheet>
         <PartBoundary>
           <NewBotPage
-            // Not keyed by host: switching it keeps what was filled in.
-            key={`new:${main.example ?? ''}:${main.prefill?.proposal?.entryId ?? ''}`}
+            key={newBotDraftKey(main.hostId ?? null, main)}
             example={main.example ?? null}
             prefill={main.prefill ?? null}
             hostId={main.hostId ?? null}
             groupName={main.groupName ?? null}
+            connect={main.connect ?? null}
           />
         </PartBoundary>
       </PageSheet>
@@ -391,7 +393,7 @@ function MainAreaContent() {
     return (
       <PageSheet>
         <PartBoundary>
-          <RemoteDesktopViewer
+          <RemoteDesktopPage
             key={main.hostId ?? 'self'}
             hostId={main.hostId}
             hostName={main.hostName}

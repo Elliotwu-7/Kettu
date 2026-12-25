@@ -5,7 +5,7 @@
 
 import type { WorktreeInspection } from '@shared/git'
 import { create } from 'zustand'
-import type { SessionSummary } from '@shared/agent-host'
+import type { HostParams, SessionSummary } from '@shared/agent-host'
 import { applyPackAvatarAcrossHosts } from '@shared/avatar-packs'
 import {
   authorizedHostsFromGrants,
@@ -14,6 +14,8 @@ import {
 } from '@shared/bot-grants'
 import {
   botChats,
+  isBotDefaultChat,
+  type BotChat,
   botWorkVisibility,
   channelModeOf,
   effectiveAuthorizedHosts,
@@ -84,6 +86,7 @@ import {
 } from '@renderer/lib/host'
 import { avatarPackHostKey, useAvatarPacksStore } from './avatar-packs'
 import { loadBotGroups } from './bot-groups'
+import { forgetBotChatLists } from './bot-chat-list'
 import { botChatsBefore, keepShownBotChat, shownBotChatAfter } from './bot-chat-views'
 import {
   migratePromptStashScope,
@@ -231,6 +234,20 @@ export function isDefaultBotEmptyStart(
   )
 }
 
+/** Whether a first message to one of the Bot's open chats is on its way. */
+export function botSendPending(
+  state: Partial<Pick<BotsStore, 'pendingMain' | 'pendingChat'>>,
+  bot: Pick<BotView, 'id'>,
+  chats: readonly BotChat[],
+): boolean {
+  return (
+    Boolean(state.pendingMain?.[bot.id]) ||
+    chats.some(
+      (chat) => !chat.archived && Boolean(state.pendingChat?.[botEmptyStartKey(bot.id, chat.id)]),
+    )
+  )
+}
+
 /** 合并草稿态缓存与 Bot 默认配置：存在手动覆写时优先使用缓存，否则动态跟随 Bot 默认值。 */
 export function resolveBotEmptyStart(
   bot: Pick<BotView, 'agentId' | 'model' | 'effort'>,
@@ -255,8 +272,7 @@ function pruneBotEmptyStarts(
   const chats = botChats(bot)
   const keepKeys = new Set<string>()
   for (const chat of chats) {
-    const started = chat.sessionId !== null || (chat.kind === 'main' && bot.mainSessionId !== null)
-    if (!started && !chat.archived) keepKeys.add(botEmptyStartKey(bot.id, chat.id))
+    if (chat.sessionId === null && !chat.archived) keepKeys.add(botEmptyStartKey(bot.id, chat.id))
   }
   if (botHasMoreChats(bot, 'open')) {
     // A chat the view leaves out may still wait for its first message.
@@ -336,6 +352,13 @@ function cleanupDeletedBotPromptStash(botId: string, bot?: BotView): void {
   if (removed.length > 0) releaseStashedAttachments(removed)
 }
 
+interface BotSendOptions {
+  content?: UserContent[]
+  start?: BotChatStart
+  preparedId?: string
+  requestId?: string
+}
+
 interface BotsStore {
   /** Every host's Bots, this computer's and those of the hosts it connects to. */
   byId: Record<string, BotView>
@@ -358,6 +381,7 @@ interface BotsStore {
   /** First main-chat prompt currently being sent for a Bot whose main session has not opened yet. */
   pendingMain: Record<string, { content: UserContent[]; startedAt: number }>
   /** First prompt being sent into another chat whose session has not opened yet, by chat ID. */
+  /** By `botEmptyStartKey`, since the first chat of every Bot has the same ID. */
   pendingChat: Record<string, { content: UserContent[]; startedAt: number }>
   /** 空对话（尚未创建 session）中用户手动切换的模型/智能体/思考强度/权限模式，按 `${botId}:${chatId}` 缓存。 */
   emptyStart: Record<string, BotEmptyComposerStart>
@@ -398,12 +422,12 @@ interface BotsStore {
   clearEmptyStart(chatKey: string): void
   /** Opens a new chat (or the empty one already open) and shows it. */
   newChat(botId: string): Promise<string>
-  /** Sends into a chat other than the main one; its first message can pick its agent. */
+  /** Sends into a chat, the main one too; its first message can pick its agent. */
   sendChat(
     botId: string,
     chatId: string,
     text: string,
-    options?: { content?: UserContent[]; start?: BotChatStart; preparedId?: string },
+    options?: BotSendOptions,
   ): Promise<{ sessionId: string; bot: BotView }>
   archiveChat(botId: string, chatId: string): Promise<BotView>
   restoreChat(botId: string, chatId: string): Promise<BotView>
@@ -411,16 +435,12 @@ interface BotsStore {
   renameChat(botId: string, chatId: string, title: string): Promise<BotView>
   setDefaultChat(botId: string, chatId: string): Promise<BotView>
   setChatLevel(botId: string, chatId: string, level: BotGrantLevel): Promise<BotView>
+  /** Use `sendChat`: `chatId` is the main chat's, which may no longer be it on the host. */
   sendMain(
     botId: string,
+    chatId: string,
     text: string,
-    options?: {
-      content?: UserContent[]
-      sourceSessionId?: string
-      sourceHostId?: string | null
-      start?: BotChatStart
-      preparedId?: string
-    },
+    options?: BotSendOptions,
   ): Promise<{ sessionId: string; bot: BotView }>
   dispatch(params: {
     botId: string
@@ -518,13 +538,7 @@ interface BotsStore {
     options?: { sourceHostId?: string | null },
   ): Promise<BotView>
   ensureAvatarLoaded(botId: string, fileKey: string): Promise<void>
-  handoff(params: {
-    botId: string
-    sessionId: string
-    text: string
-    content?: UserContent[]
-    contextSummary?: string
-  }): Promise<{ botSessionId: string; entryId: string }>
+  handoff(params: HostParams<'bots.handoff'>): Promise<{ botSessionId: string; entryId: string }>
   listWorkspace(botId: string, path?: string): Promise<BotWorkspaceList>
   readWorkspaceFile(botId: string, path: string): Promise<BotWorkspaceFileContent>
   cleanWorkspace(botId: string, path?: string): Promise<{ removed: number }>
@@ -1139,13 +1153,11 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
       cleanupDeletedBotPromptStash(id, prevById[id])
     }
     for (const bot of bots) {
-      const previous = prevById[bot.id]
-      if (previous) reconcileBotPromptStash(previous, bot)
+      if (prevById[bot.id]) reconcileBotPromptStash(prevById[bot.id]!, bot)
     }
-    const nextChannels = scopeBotChannels(
-      hostId,
-      Array.isArray(list?.channels) ? list.channels : [],
-    )
+    forgetBotChatLists((id) => hostOfBotKey(id) === hostId && !ids.has(id))
+    const channels = Array.isArray(list?.channels) ? list.channels : []
+    const nextChannels = scopeBotChannels(hostId, channels)
     if (hostId === null) applyChannelsUpdate(set, () => nextChannels)
     else set((state) => ({ remoteChannels: { ...state.remoteChannels, [hostId]: nextChannels } }))
     relinkSentWork(hostId)
@@ -1316,13 +1328,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     const bot = get().byId[botId]
     const home = get().homes[botId] ?? botHost(botId)
     const chat = bot ? botChats(bot).find((item) => item.id === chatId) : undefined
-    if (chat?.kind === 'main') {
-      return get().sendMain(botId, text, {
-        ...(options?.content ? { content: options.content } : {}),
-        ...(options?.start ? { start: options.start } : {}),
-        ...(options?.preparedId ? { preparedId: options.preparedId } : {}),
-      })
+    if (bot && chat?.kind === 'main' && isBotDefaultChat(bot, chat)) {
+      return get().sendMain(botId, chatId, text, options)
     }
+    const pendingKey = botEmptyStartKey(botId, chatId)
     const startingFirst = !chat?.sessionId
     if (startingFirst) {
       const content: UserContent[] =
@@ -1333,7 +1342,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
             : []
       if (content.length > 0) {
         set((state) => ({
-          pendingChat: { ...state.pendingChat, [chatId]: { content, startedAt: Date.now() } },
+          pendingChat: { ...state.pendingChat, [pendingKey]: { content, startedAt: Date.now() } },
         }))
       }
     }
@@ -1345,15 +1354,16 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
         ...(options?.content ? { content: options.content } : {}),
         ...(options?.start ? { start: options.start } : {}),
         ...(options?.preparedId ? { preparedId: options.preparedId } : {}),
+        ...(options?.requestId ? { requestId: options.requestId } : {}),
       })
       const scopedBot = scopeBotView(home, res.bot)
       get().receiveBot(scopedBot, home)
       return { ...res, bot: scopedBot }
     } finally {
-      if (chatId in get().pendingChat) {
+      if (pendingKey in get().pendingChat) {
         set((state) => {
           const pendingChat = { ...state.pendingChat }
-          delete pendingChat[chatId]
+          delete pendingChat[pendingKey]
           return { pendingChat }
         })
       }
@@ -1452,7 +1462,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     return bot
   },
 
-  async sendMain(botId, text, options) {
+  async sendMain(botId, chatId, text, options) {
     const existing = get().byId[botId]
     const home = get().homes[botId] ?? botHost(botId)
     const startingFirst = !existing?.mainSessionId
@@ -1473,28 +1483,15 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
       }
     }
     try {
-      // The main chat's first message picks its agent through the chat call.
-      const mainChat = options?.start && existing ? botChats(existing)[0] : undefined
-      const res =
-        mainChat && options?.start
-          ? await hostAt(home, 'bots.sendChat', {
-              botId,
-              chatId: mainChat.id,
-              text,
-              ...(options.content ? { content: options.content } : {}),
-              start: options.start,
-              ...(options.preparedId ? { preparedId: options.preparedId } : {}),
-            })
-          : await hostAt(home, 'bots.sendMain', {
-              botId,
-              text,
-              ...(options?.content ? { content: options.content } : {}),
-              ...(options?.sourceSessionId ? { sourceSessionId: options.sourceSessionId } : {}),
-              ...(options?.sourceHostId !== undefined
-                ? { sourceHostId: options.sourceHostId }
-                : {}),
-              ...(options?.preparedId ? { preparedId: options.preparedId } : {}),
-            })
+      const res = await hostAt(home, 'bots.sendChat', {
+        botId,
+        chatId,
+        text,
+        ...(options?.content ? { content: options.content } : {}),
+        ...(options?.start ? { start: options.start } : {}),
+        ...(options?.preparedId ? { preparedId: options.preparedId } : {}),
+        ...(options?.requestId ? { requestId: options.requestId } : {}),
+      })
       const scopedBot = scopeBotView(home, res.bot)
       get().receiveBot(scopedBot, home)
       return { ...res, bot: scopedBot }
@@ -2016,6 +2013,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
       }
     })
     cleanupDeletedBotPromptStash(scopedId, removedBot)
+    forgetBotChatLists((id) => id === scopedId)
   },
 
   receiveRequest(rawRequest, hostId) {

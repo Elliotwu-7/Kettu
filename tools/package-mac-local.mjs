@@ -139,6 +139,7 @@ try {
   if (!skipBuild) {
     run('pnpm', ['build'])
     run('pnpm', ['build:dock-tile'])
+    run('pnpm', ['build:process-control'])
   }
 
   const needsTimestamp = identity.startsWith('Developer ID Application:')

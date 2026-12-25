@@ -10,6 +10,7 @@ import {
   type BotAvatar,
   type BotSyncMode,
 } from '@shared/bots'
+import { syncedBotTools } from '@shared/bot-tools'
 import {
   disambiguatedPortableProjectKey,
   isPortableAgent,
@@ -69,7 +70,6 @@ import type {
   ManagedSshServer,
   SshCredentialMeta,
   SshCredentialSecret,
-  SshHostKey,
   SshServerTier,
   SshSignInMode,
 } from '@shared/ssh-vault'
@@ -102,6 +102,7 @@ import {
 } from '@shared/theme-tweaks'
 import type { WorkflowDefaultStepAgent } from '@shared/workflow'
 import { keepSplitParts, splitSetting, withoutSplitParts } from './split-settings'
+import { portableHostKey, type PortableHostKey } from './ssh-bookmarks'
 
 /** 单个自定义 Skill 文件的体积上限（128 KB）。 */
 export const MAX_SKILL_FILE_BYTES = 128 * 1024
@@ -153,6 +154,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'appearance.themeComponents',
   'appearance.trustInKettuLook',
   'appearance.appIcon',
+  'appearance.appIcon.choice',
   // Note: appearance.macSyncAppBundleIcon stays local-only because writing custom icon metadata
   // onto a macOS .app bundle affects strict codesign verification and must be opted into per Mac.
   // Note: appearance.trayIconStyle and appearance.trayIconColor stay local-only so a Windows
@@ -204,6 +206,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'notifications.turnEnded',
   'notifications.error',
   'notifications.routines',
+  'notifications.subSessions',
   'notifications.botWork',
   'notifications.updates',
   'notifications.planLimits',
@@ -565,6 +568,8 @@ export interface PortableBotPersonaItem {
   notify?: Bot['notify']
   collab?: Bot['collab']
   showWorkInProjects?: Bot['showWorkInProjects']
+  ownTools?: Bot['ownTools']
+  installedTools?: boolean
   syncMode?: BotSyncMode
   homeHostId?: string | null
   homeHostName?: string | null
@@ -607,7 +612,7 @@ export interface PortableSshBookmarkItem {
   signIn?: SshSignInMode
   credentialId?: string
   jumpServerId?: string
-  hostKey?: SshHostKey
+  hostKey?: PortableHostKey
 }
 
 export interface PortableSshCredentialItem {
@@ -1065,7 +1070,8 @@ export function extractPortableSettings(
       continue
     }
 
-    out[key] = cloneJson(withoutSplitParts(key, raw))
+    const value = withoutSplitParts(key, raw)
+    if (value !== undefined) out[key] = cloneJson(value)
   }
 
   return out
@@ -1708,6 +1714,7 @@ export function sanitizeBotPersona(
     ...(bot.notify !== undefined ? { notify: cloneJson(bot.notify) } : {}),
     ...(bot.collab !== undefined ? { collab: cloneJson(bot.collab) } : {}),
     ...(bot.showWorkInProjects === true ? { showWorkInProjects: true } : {}),
+    ...syncedBotTools(bot),
     syncMode,
     ...(syncMode === 'single_host' && cleanHostId !== null ? { homeHostId: cleanHostId } : {}),
     ...(syncMode === 'single_host' && cleanHostName !== null
@@ -1818,8 +1825,9 @@ export function sanitizeSshCredential(cred: SshCredentialMeta): PortableSshCrede
 }
 
 /**
- * Exports SSH bookmark metadata (host/port/user/alias/hostKey plus portable `signIn` and
- * `credentialId` references), stripping private keys, passwords, and local config paths.
+ * Exports SSH bookmark metadata (host/port/user/alias/host key plus portable `signIn` and
+ * `credentialId` references), stripping private keys, passwords, local config paths, and when and
+ * where this computer verified the host key.
  */
 export function sanitizeSshBookmark(
   server: ManagedSshServer,
@@ -1840,6 +1848,7 @@ export function sanitizeSshBookmark(
       options.portableCredentialIds.has(rawCredentialId))
       ? rawCredentialId
       : undefined
+  const hostKey = portableHostKey(server.hostKey)
   return {
     kind: 'ssh_bookmark',
     id: server.id,
@@ -1853,7 +1862,7 @@ export function sanitizeSshBookmark(
     ...(signIn ? { signIn } : {}),
     ...(credentialId ? { credentialId } : {}),
     ...(server.jumpServerId ? { jumpServerId: server.jumpServerId } : {}),
-    ...(server.hostKey ? { hostKey: cloneJson(server.hostKey) } : {}),
+    ...(hostKey ? { hostKey } : {}),
   }
 }
 

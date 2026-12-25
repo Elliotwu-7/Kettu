@@ -745,9 +745,10 @@ A sub-agent at work for this session, which opens as a session of its own.
 | `name` | text | Its title |
 | `about` | text | What it was asked to do (may be missing) |
 | `model` | text | Its model (may be missing) |
+| `effort` | text | How hard its model thinks, such as `High` (may be missing) |
 | `tools` | number | Number of tool calls (may be missing) |
 | `seconds` | number | Seconds it has worked (may be missing) |
-| `meta` | text | The model, the tools and the time in one line, or that it waits for you |
+| `meta` | text | The model with its effort, then the tools and the time, or that it waits for you, in one line |
 
 | Action | What a press does |
 | --- | --- |
@@ -2304,7 +2305,7 @@ The bar over an open artifact, in the main area and in the side panel.
 | `room` | text | `wide`, `medium` or `narrow` |
 | `version` | number | The version shown (may be missing) |
 | `versionText` | text | The version in words, with its age (may be missing) |
-| `versionTone` | text | `earlier` for an older version, `new` when a newer one came (may be missing) |
+| `versionTone` | text | `earlier` for an older version, `new` when it changed since the user last looked (may be missing) |
 | `history` | flag | Whether the list of versions is open |
 | `view` | text | `view`, `comment` or `edit`: what the user does with it |
 | `comments` | number | Open comments |
@@ -2322,12 +2323,12 @@ The bar over an open artifact, in the main area and in the side panel.
 
 | Part | What Kettu draws |
 | --- | --- |
-| `name` | Its mark and title, which switches artifacts; in the side panel, where in it you are |
-| `files` | The files of a web page |
-| `mode` | Switch between looking, commenting and editing |
+| `name` | Its mark and title, which switches artifacts, in the main area; the button of its contents, and where in it you are |
+| `files` | Always empty: the files of a web page are in `name` and in its contents |
+| `mode` | Switch between looking, commenting and editing, with the open comments |
 | `people` | Who is here |
-| `page` | Width and errors of a web page |
-| `ask` | Asks the agent about it |
+| `page` | Always empty: the width and errors of a web page are among the tools at its foot |
+| `ask` | Always empty: asking the agent is the last tool at its foot |
 | `share` | Share, with its dialog |
 | `export` | Export, with its menu |
 | `plugins` | The buttons plugins add here |
@@ -3479,8 +3480,8 @@ The menu of the account at the sidebar's foot: who is signed in, what the accoun
 | `name` | text | Name of the account, or what stands in its place |
 | `line` | text | Its email address, or what is going on |
 | `state` | text | `signed-in`, `signing-in`, `signed-out`, `self-hosted` without an account, or `host` where the web client shows a computer |
-| `plan` | text | Name of its plan (may be missing) |
-| `paid` | flag | Whether the plan is a paid one |
+| `plan` | text | No longer given: Kettu does not name the plan of an account (may be missing) |
+| `paid` | flag | No longer used, always off |
 | `groups` | list | Its entries in their groups |
 | `groups[].id` | text | Its place, such as `0` |
 | `groups[].note` | text | A line over its entries (may be missing) |
@@ -3510,7 +3511,7 @@ To start from:
   <div class="who" k-action="profile">
     <k-part class="picture" name="picture" />
     <span class="text">
-      <span class="name"><b>{name}</b><i k-if="plan" data-paid="{paid}">{plan}</i></span>
+      <span class="name"><b>{name}</b></span>
       <span class="line">{line}</span>
     </span>
     <k-icon class="go" name="ArrowUpRight01" size="14" />

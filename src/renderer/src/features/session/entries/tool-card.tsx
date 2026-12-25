@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { ToolEntry } from '@shared/thread'
 import { lazyPart } from '@renderer/components/lazy-part'
 import { PartBoundary } from '@renderer/components/part-boundary'
 import { findBotWorkRequest, isBotWorkSession, resolveBotWorkPermissionDisplay } from '@shared/bots'
@@ -15,16 +16,26 @@ import { revealWaiting } from './helpers'
 import { PermissionEntry } from './permission-card'
 import { PlanCard, PlanSettled } from './plan-card'
 import { AnsweredAsk, OptionQuestionCard } from './question-card'
+import { EndedAsk } from './ended-ask'
 import { AskCard } from './question-round'
 import { workflowCardOf } from './workflow-tools'
 import { StepCard } from './tool-call'
 import { stepFacts, useToolCallLabels } from './tool-call-model'
+
+/** Whether a question's entry is over without an answer. */
+function endedUnanswered(entry: ToolEntry): boolean {
+  if (entry.permission || typeof entry.permissionResult !== 'string') return false
+  return Boolean(entry.questionEnd) || entry.question !== undefined
+}
 
 const ElicitationCard = lazyPart(() =>
   import('./elicitation-card').then((m) => ({ default: m.ElicitationCard })),
 )
 const ElicitationSettled = lazyPart(() =>
   import('./elicitation-card').then((m) => ({ default: m.ElicitationSettled })),
+)
+const ExternalSubtaskRow = lazyPart(() =>
+  import('./external-subtask').then((m) => ({ default: m.ExternalSubtaskRow })),
 )
 const WorkflowToolCard = lazyPart(() =>
   import('./workflow-cards').then((m) => ({ default: m.WorkflowToolCard })),
@@ -145,6 +156,19 @@ export const ToolCard = memo(function ToolCard({
       return <OptionQuestionCard key={permission.requestId} {...props} {...workQuestionOverride} />
     }
   }
+  if (entry.subtask) {
+    return (
+      <PartBoundary>
+        <ExternalSubtaskRow
+          ref={ref}
+          entry={entry}
+          subtask={entry.subtask}
+          labels={labels}
+          className={animation}
+        />
+      </PartBoundary>
+    )
+  }
   // Kettu's own workflow tools, once a call ended, as cards of their own.
   if (workflowCardOf(entry)) {
     return (
@@ -182,19 +206,24 @@ export const ToolCard = memo(function ToolCard({
       </div>
     )
   }
-  if (entry.question !== undefined && result) {
+  if (endedUnanswered(entry)) {
+    return (
+      <div ref={ref} data-entry-id={entryId} className={cn('min-w-0', animation)}>
+        <EndedAsk entry={entry} />
+      </div>
+    )
+  }
+  if (entry.question !== undefined && typeof result === 'object' && result) {
     const answer =
-      typeof result !== 'object'
-        ? t(`permission.answer.${result}`)
-        : (result.name ??
-          (result.kind === 'allow_once' || result.kind === 'allow_always'
-            ? t('question.answeredOne')
-            : t('question.answeredOther')))
+      result.name ??
+      (result.kind === 'allow_once' || result.kind === 'allow_always'
+        ? t('question.answeredOne')
+        : t('question.answeredOther'))
     return (
       <div ref={ref} data-entry-id={entryId} className={cn('min-w-0', animation)}>
         <AnsweredAsk
           questions={[{ question: entry.question, answered: true, answer }]}
-          device={typeof result === 'object' ? (result.device?.name ?? null) : null}
+          device={result.device?.name ?? null}
         />
       </div>
     )

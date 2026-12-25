@@ -11,6 +11,7 @@ import { mayShareTurn } from './outside-turns'
 import { agentAddedNothing } from './thread-activity'
 import { agentValues } from './config-values'
 import { settingsKey } from './kept-settings'
+import { backInLine } from './step-messages'
 
 const UNSURE_NOTE =
   'The last message may not have reached you before that. If the conversation so far lacks it, it follows here and is yours to work on. If you already have it, ignore this copy and do nothing twice.'
@@ -52,6 +53,10 @@ function openingOf(live: Live, turn: Turn) {
 }
 
 export class RunningTurns {
+  /** The index lacks what was put back, so the last run's snapshot must stay on disk. */
+  private unindexed = false
+  /** The newest snapshot, held back while `unindexed`. */
+  private heldBack: RunningSessionsFile | null = null
   private last: { gracefulShutdown: boolean; key: string } | null = null
   private heartbeat: ReturnType<typeof setInterval> | null = null
   /** The shared app's message each session was at work on when the app ended. */
@@ -80,7 +85,7 @@ export class RunningTurns {
     if (!running) return
     const gracefulShutdown = options.gracefulShutdown === true
     if (this.host.stopped() && !gracefulShutdown) return
-    if (!gracefulShutdown && this.host.unread()) return
+    if (this.host.unread()) return
     const sessions = this.host.active().map((item) => {
       const live = this.host.live.get(item.sessionId)
       return live ? { ...item, ...this.heldBy(live, gracefulShutdown) } : item
@@ -105,6 +110,7 @@ export class RunningTurns {
         item.message?.entryId,
         item.message?.giving,
         item.took,
+        item.unread?.map(({ entryId }) => entryId),
         item.channelMessage,
         item.starting?.config,
       ]),
@@ -117,18 +123,26 @@ export class RunningTurns {
     }
     // A message is worth nothing without what it refers to.
     if (
-      sessions.some((item) => item.message && promptAttachmentIds(item.message.item).length > 0)
+      sessions.some(
+        ({ message }) =>
+          message &&
+          [message, ...(message.batch ?? [])].some(
+            ({ item }) => promptAttachmentIds(item).length > 0,
+          ),
+      )
     ) {
       void this.host.saveAttachments()
     }
     const recentCrashes = !gracefulShutdown ? (this.host.recentCrashes?.() ?? []) : []
-    running.save({
-      version: 1,
+    const file = {
+      version: 1 as const,
       updatedAt: this.host.now(),
       gracefulShutdown,
       sessions,
       ...(recentCrashes.length > 0 ? { recentCrashes: [...recentCrashes] } : {}),
-    })
+    }
+    if (this.unindexed) this.heldBack = file
+    else running.save(file)
   }
 
   stopHeartbeat(): void {
@@ -153,6 +167,7 @@ export class RunningTurns {
     const held = !turn.byAgent && turn.autoCompact === undefined && turn.handover !== 'given'
     return {
       ...(turn.took ? { took: turn.took } : {}),
+      ...(turn.unread?.length ? { unread: turn.unread } : {}),
       ...(channelMessage ? { channelMessage } : {}),
       ...(held && entry
         ? {
@@ -171,6 +186,8 @@ export class RunningTurns {
               entryId: entry.id,
               ...(turn.handover === 'giving' ? { giving: true as const } : {}),
               ...(live.botTurn ? { botTurn: true as const } : {}),
+              // A shared app's message waits where its channel's next one finds it.
+              ...(turn.batch && !channelMessage ? { batch: turn.batch } : {}),
             },
           }
         : {}),
@@ -220,6 +237,8 @@ export class RunningTurns {
     const { running, file, stopped } = this.host
     if (!running || stopped()) return
     this.sync()
+    // Lets the snapshot go to disk as well.
+    if (this.unindexed) await file.flushWritten()
     const isFirst = live.thread.order.find((id) => live.thread.byId[id]?.kind === 'user')
     await Promise.all([
       running.flushWritten(),
@@ -249,25 +268,59 @@ export class RunningTurns {
     await Promise.all([running?.flushWritten(), file.flushWritten(), this.host.saveAttachments()])
   }
 
-  /** Puts back in each session what the end of the app kept from its agent. */
-  restore(previous: RunningSessionsFile | null): void {
+  /**
+   * Puts back in each session what the end of the app kept from its agent, and tells whether that
+   * changed a record, which `indexed` has to follow.
+   */
+  restore(previous: RunningSessionsFile | null): boolean {
+    let changed = false
     for (const item of previous?.sessions ?? []) {
-      const { message, took, starting, channelMessage, sessionId } = item
+      const { message, took, unread, starting, channelMessage, sessionId } = item
       if (starting && !this.host.records.has(sessionId)) this.host.add(starting)
       const record = this.host.records.get(sessionId)
       if (!record) continue
+      if (starting || channelMessage || took || unread || message) changed = true
       if (channelMessage) {
         record.channelMessage = channelMessage
         this.cut.set(sessionId, channelMessage)
       }
       if (took) dropItems(record, (queued) => took.includes(queued.id))
+      if (unread) {
+        const back = unread.map((held) => ({ ...held.item, steeredEntry: held.entryId }))
+        record.pendingInterSession = backInLine(record.pendingInterSession ?? [], back)
+      }
       if (message) this.putBack(record, message)
       else this.further.add(sessionId)
     }
+    return changed
+  }
+
+  /**
+   * Writes the index once. No snapshot replaces the last run's before the index is on disk: until
+   * then only that one has the messages put back, and a failed write is tried again.
+   */
+  async indexed(): Promise<void> {
+    const { file } = this.host
+    this.unindexed = true
+    if (await file.flushWritten()) {
+      this.release()
+      return
+    }
+    const off = file.onWrite(({ ok }) => {
+      if (!ok) return
+      off()
+      this.release()
+    })
+  }
+
+  private release(): void {
+    this.unindexed = false
+    if (this.heldBack) this.host.running?.save(this.heldBack)
+    this.heldBack = null
   }
 
   private putBack(record: SessionRecord, message: HeldMessage): void {
-    const { item, entryId, giving, botTurn } = message
+    const { item, giving, botTurn, batch } = message
     if (isResume(item.from)) {
       // Past Kettu's own words comes the message those were not sure of.
       const unsure = item.content.slice(2)
@@ -281,21 +334,37 @@ export class RunningTurns {
       else delete record.unsureFrom
       return
     }
-    const back: QueuedPrompt = { ...item, unsentEntry: entryId }
-    dropItems(record, (queued) => queued.unsentEntry === entryId)
-    if (botTurn) record.pendingInterSession = [back, ...(record.pendingInterSession ?? [])]
-    else record.queue = [back, ...(record.queue ?? [])]
+    const back = (batch ?? [message]).map((held): QueuedPrompt => ({
+      ...held.item,
+      unsentEntry: held.entryId,
+    }))
+    dropItems(record, (queued) =>
+      back.some(({ id, unsentEntry }) => queued.id === id || queued.unsentEntry === unsentEntry),
+    )
+    // A report that went alone is no message of the user's either.
+    if (botTurn || batch || (isReport(item) && !item.from?.channelMessage)) {
+      record.pendingInterSession = [...back, ...(record.pendingInterSession ?? [])]
+    } else record.queue = [...back, ...(record.queue ?? [])]
+  }
+
+  /** Whether reports that wait again may still have entries in the stored thread. */
+  takesBack(record: SessionRecord): boolean {
+    return (
+      record.pendingInterSession?.some(
+        (item) => item.steeredEntry || (item.unsentEntry && isReport(item)),
+      ) === true
+    )
   }
 
   /** Takes messages that wait again out of the thread they were in. */
   takeBack(live: Live): void {
-    if (!live.record.interrupted) return
-    const items = [...live.thread.session.queue, ...live.pendingInterSession]
-    for (const { unsentEntry: id } of items) {
+    const items = waitingAgain(live.record)
+    const back = new Set(items.map(entryOf))
+    for (const id of items.map(entryOf)) {
       if (!id || !agentAddedNothing(live.thread, id)) continue
       const { order, byId } = live.thread
       const later = order.slice(order.indexOf(id) + 1)
-      if (later.some((other) => byId[other]?.kind === 'user')) continue
+      if (later.some((other) => byId[other]?.kind === 'user' && !back.has(other))) continue
       this.host.cutThread(live, id)
     }
   }
@@ -342,6 +411,21 @@ export class RunningTurns {
     if (waits.some((item) => item.from?.channelMessage === id)) return 'cut'
     return record.channelMessage === id ? 'taken' : null
   }
+}
+
+function waitingAgain(record: SessionRecord): QueuedPrompt[] {
+  // In the user's queue it may also be a first message whose entry stays, with a notice.
+  return [...(record.queue ?? []), ...(record.pendingInterSession ?? [])].filter(
+    (item) => item.steeredEntry || (item.unsentEntry && (record.interrupted || isReport(item))),
+  )
+}
+
+/** The entry a message that waits again had in the thread. */
+const entryOf = (item: QueuedPrompt): string | undefined => item.unsentEntry ?? item.steeredEntry
+
+/** Whether a sub-session's end is what the message tells. */
+function isReport(item: QueuedPrompt): boolean {
+  return item.from?.ended !== undefined
 }
 
 function dropItems(record: SessionRecord, drops: (item: QueuedPrompt) => boolean): void {

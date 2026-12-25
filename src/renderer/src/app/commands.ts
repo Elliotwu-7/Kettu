@@ -8,6 +8,7 @@ import {
 import { emitAppEvent } from '@renderer/app/events'
 import { toast } from '@renderer/components/ui/toast'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
+import { runGitMenuAction } from '@renderer/features/git/git-menu'
 import { askRemoveDevice } from '@renderer/features/settings/device-remove'
 import { openMarketplaceLink } from '@renderer/features/marketplace/open-link'
 import { openOverviewDecision } from '@renderer/features/overview/use-overview'
@@ -17,7 +18,7 @@ import { recordAction, watchNavigation } from '@renderer/lib/action-log'
 import { sessionHost } from '@renderer/lib/host'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import { i18n } from '@renderer/lib/i18n'
-import { isWeb } from '@renderer/lib/platform'
+import { multiHost } from '@renderer/lib/platform'
 import {
   hostSupportsArchivedLazy,
   hydrateSessionSummaryResult,
@@ -30,6 +31,7 @@ import { useProjectsStore } from '@renderer/stores/projects'
 import { queuePendingProviderImport } from '@renderer/stores/providers'
 import { showQuitHint } from '@renderer/stores/quit-hint'
 import { openReport } from '@renderer/stores/report'
+import { takeScreenBack } from '@renderer/stores/screen-windows'
 import { revealMessage } from '@renderer/stores/reveal'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
@@ -144,13 +146,14 @@ export function useAppCommands(): void {
           tasksLoaded: tasks.loaded,
           tasksError: tasks.error,
           localHostFailed: connection === 'failed' || connection === 'revoked',
-          remoteHostsDisabled: isWeb,
+          remoteHostsDisabled: !multiHost,
           selfHostId: hosts.status?.self.hostId ?? null,
           remoteHosts: hosts.status?.hosts ?? null,
           remoteHostsKeyFailed: hosts.status?.keyFailed === true,
           isRemoteHostListed: hostListed,
           isRemoteHostListsFailed: hostListsFailed,
           isRemoteHostTasksSettled: (hostId) => Boolean(tasks.remoteSettled[hostId]),
+          isRemoteHostTasksFailed: (hostId) => hostId in tasks.remoteErrors,
           canHydrateSession: hostSupportsArchivedLazy,
         }
       },
@@ -245,6 +248,9 @@ export function useAppCommands(): void {
         case 'toggle-side-panel':
           toggleActiveSidePanel()
           break
+        case 'git':
+          runGitMenuAction(command.action)
+          break
         case 'open-session':
           coordinator.submit(command)
           if (command.reminderId) {
@@ -293,6 +299,10 @@ export function useAppCommands(): void {
           break
         case 'open-task':
           coordinator.submit(command)
+          break
+        case 'show-screen':
+          coordinator.cancel()
+          takeScreenBack(command.handover)
           break
         // The menu and native swipe/app-command events share these commands; keep Settings openable.
         case 'go-back':

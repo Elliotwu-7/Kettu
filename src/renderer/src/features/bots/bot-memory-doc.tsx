@@ -40,6 +40,7 @@ import {
   BUILTIN_MEMORY_CAPABILITIES,
   isValidExternalMemoryUrl,
 } from '@shared/plugin-memory'
+import { copyText } from '@renderer/lib/copy-text'
 import { layerOpen } from '@renderer/lib/overlay-layers'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
@@ -464,21 +465,21 @@ export function BotMemoryDocPage({
   )
 
   const copyDoc = async () => {
-    try {
-      await navigator.clipboard.writeText(
-        formatMemoryMarkdown({
-          title: (isReadOnly ? (entry?.title ?? title) : title).trim() || entry?.title || '',
-          description: (isReadOnly ? (entry?.description ?? description) : description).trim(),
-          body: (isReadOnly ? (entry?.body ?? body) : body).trim(),
-        }),
-      )
-      setCopied(true)
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => setCopied(false), 1600)
-      toast(t('memory.copied'))
-    } catch {
+    const copied = await copyText(
+      formatMemoryMarkdown({
+        title: (isReadOnly ? (entry?.title ?? title) : title).trim() || entry?.title || '',
+        description: (isReadOnly ? (entry?.description ?? description) : description).trim(),
+        body: (isReadOnly ? (entry?.body ?? body) : body).trim(),
+      }),
+    )
+    if (!copied) {
       toast(t('memory.copyFailed'), undefined, { tone: 'warning' })
+      return
     }
+    setCopied(true)
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+    copyTimer.current = window.setTimeout(() => setCopied(false), 1600)
+    toast(t('memory.copied'))
   }
 
   const confirmDelete = async () => {
@@ -747,7 +748,7 @@ export function BotMemoryDocPage({
                   onClick={() => void submit({ exitOnSuccess: true })}
                 >
                   <span>{target.mode === 'edit' ? t('memory.save') : t('memory.remember')}</span>
-                  <Kbd className="h-4.5 min-w-4.5 rounded-sm bg-[color-mix(in_srgb,var(--primary-foreground)_14%,transparent)] px-1 text-key text-[color-mix(in_srgb,var(--primary-foreground)_70%,transparent)] shadow-none">
+                  <Kbd className="h-4.5 min-w-4.5 rounded-sm bg-[color-mix(in_srgb,currentcolor_14%,transparent)] px-1 text-key text-[color-mix(in_srgb,currentcolor_70%,transparent)] shadow-none">
                     {modLabel}↵
                   </Kbd>
                 </Button>

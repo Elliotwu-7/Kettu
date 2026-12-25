@@ -19,6 +19,8 @@ import { emitAppEvent } from '@renderer/app/events'
 import { toast } from '@renderer/components/ui/toast'
 import { flushDraft, readDraft, writeDraft } from '@renderer/features/session/composer/drafts'
 import { errorMessage, host } from '@renderer/lib/host'
+import { timedOut } from '@shared/pending-send'
+import { sendErrorMessage } from '@renderer/lib/send-once'
 import { agentName } from '@renderer/stores/agents'
 import {
   openCanvasFrame,
@@ -28,7 +30,7 @@ import {
 } from '@renderer/stores/artifact-viewer'
 import { setPaneSelection } from '@renderer/stores/artifacts'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
-import { openSessionWithArtifact, showArtifactPage } from '@renderer/stores/view'
+import { openSessionWithArtifact, showArtifactPage, useViewStore } from '@renderer/stores/view'
 import { anchorOf, anchorsOfGroup } from './anchors'
 import { AskPop } from './ask-pop'
 import {
@@ -45,6 +47,7 @@ import {
   whenArtifactHostConnected,
 } from './artifact-host'
 import { docLayout } from './canvas-model'
+import { composerInSight } from './composers'
 import { CommentDraft, DeleteCommentDialog, ThreadPop } from './comment-pop'
 import {
   matchingOpenThread,
@@ -61,6 +64,7 @@ import { frameHandOff } from './handoff'
 import { pointBox, unionRects, type LiveAnchor } from './pop-place'
 import { NEW_SESSION, useSendTargets, useTargetName } from './send-targets'
 import type { Presence, ShownVersion } from './use-artifact'
+import type { ChangeWalk } from './use-change-walk'
 import { HistoryCard } from './version-history'
 import type { RightContent } from './viewer-shell'
 import './viewer-tools.css'
@@ -126,6 +130,9 @@ export interface ToolsInput {
   commentsError: string | null
   versions: VersionSummary[] | null
   versionsError: string | null
+  /** What changed, which the history goes through. */
+  walk: ChangeWalk | null
+  onStep: (direction: 1 | -1) => void
   presence: Presence | null
   /** The canvas document shown, and its page on screen. */
   doc: CanvasDoc | null
@@ -405,17 +412,13 @@ export function useViewerTools(input: ToolsInput) {
   const sendPending = useCallback(() => {
     const pending = (threads ?? []).filter(isPending)
     if (!artifactInfo || pending.length === 0) return
-    sendThreads(artifactInfo, pending, target).catch((reason: unknown) =>
-      toast(
-        t('comments.sendFailed', {
-          error: errorMessage(reason instanceof CommentSendError ? reason.cause : reason),
-        }),
-        undefined,
-        {
-          tone: 'warning',
-        },
-      ),
-    )
+    sendThreads(artifactInfo, pending, target).catch((reason: unknown) => {
+      const cause = reason instanceof CommentSendError ? reason.cause : reason
+      const error = sendErrorMessage(cause)
+      toast(timedOut(cause) ? error : t('comments.sendFailed', { error }), undefined, {
+        tone: 'warning',
+      })
+    })
   }, [threads, artifactInfo, target, t])
 
   /** Leaving Comment with comments not sent says so, with Send. */
@@ -618,11 +621,13 @@ export function useViewerTools(input: ToolsInput) {
     return result
   }
 
-  // Beside a session there is no popover: what is selected rides above its composer.
-  const toComposer = (anchor: CommentAnchor, others: CommentAnchor[] = []) => {
-    if (!beside) return
-    setPaneSelection({ projectPath: beside.projectPath, artifactId: id, title, anchor, others })
-    emitAppEvent({ kind: 'focus-composer' })
+  // Beside a session whose composer shows there is no popover: what is selected rides above it.
+  const toComposer = (anchor: CommentAnchor, others: CommentAnchor[] = []): boolean => {
+    if (!beside || !composerInSight(beside.panel)) return false
+    setAsk(null)
+    setPaneSelection({ sessionId: beside.panel, artifactId: id, title, anchor, others })
+    emitAppEvent({ kind: 'focus-composer', sessionId: beside.panel })
+    return true
   }
 
   const frameAnchor = (frameId: string): CommentAnchor | null => {
@@ -642,11 +647,8 @@ export function useViewerTools(input: ToolsInput) {
   /** Ask about canvas frames, from the bar over them. */
   const askFrames = (ids: string[]) => {
     if (ids.length === 0) return
-    if (beside) {
-      const anchors = ids.map(frameAnchor).filter((a): a is CommentAnchor => a !== null)
-      if (anchors[0]) toComposer(anchors[0], anchors.slice(1))
-      return
-    }
+    const anchors = ids.map(frameAnchor).filter((a): a is CommentAnchor => a !== null)
+    if (anchors[0] && toComposer(anchors[0], anchors.slice(1))) return
     const boxes = [...(input.root.current?.querySelectorAll('.k-ce-sel') ?? [])].map((el) =>
       el.getBoundingClientRect(),
     )
@@ -658,7 +660,7 @@ export function useViewerTools(input: ToolsInput) {
   const askElement = () => {
     if (!editing.picked || !shown) return
     const anchor = anchorOf(editing.picked, shown)
-    if (beside) return toComposer(anchor)
+    if (toComposer(anchor)) return
     const at =
       editor?.getAnchor()?.box ??
       editing.picked.box ??
@@ -682,14 +684,14 @@ export function useViewerTools(input: ToolsInput) {
       text: '',
       missing: false,
     }
-    if (beside) return toComposer(anchor)
+    if (toComposer(anchor)) return
     setAsk({ id: ++popSeq.current, at: null, subject: { kind: 'whole', path } })
   }
 
   /** Ask about an anchor a kind found itself, such as words selected in a document, beside `at`. */
   const askAnchor = (anchor: CommentAnchor | null, at: Box | null, wholePath?: string) => {
     if (!anchor) return askWhole(wholePath)
-    if (beside) return toComposer(anchor)
+    if (toComposer(anchor)) return
     setAsk({ id: ++popSeq.current, at, subject: { kind: 'element', anchor, page: null } })
   }
 
@@ -805,6 +807,8 @@ export function useViewerTools(input: ToolsInput) {
   const openSession = (sessionId: string) => {
     const session = useSessionsStore.getState().byId[sessionId]
     if (session) openSessionWithArtifact(session.id, session.projectPath, id)
+    // Its panel, maximized, covers the session.
+    if (sessionId === beside?.panel) useViewStore.setState({ sidePaneMaximized: false })
     setAsk(null)
     if (marqueeGroup) editor?.clearPick()
   }
@@ -815,7 +819,7 @@ export function useViewerTools(input: ToolsInput) {
   const attachAnchorsToComposer = (anchors: CommentAnchor[], draftText: string) => {
     if (!attachSession || anchors.length === 0) return
     setPaneSelection({
-      projectPath: attachSession.projectPath,
+      sessionId: attachSession.id,
       artifactId: id,
       title,
       anchor: anchors[0]!,
@@ -829,7 +833,9 @@ export function useViewerTools(input: ToolsInput) {
     }
     setAsk(null)
     openSessionWithArtifact(attachSession.id, attachSession.projectPath, id)
-    requestAnimationFrame(() => emitAppEvent({ kind: 'focus-composer' }))
+    requestAnimationFrame(() =>
+      emitAppEvent({ kind: 'focus-composer', sessionId: attachSession.id }),
+    )
   }
 
   const marqueeMessage = (): AskMessage => {
@@ -914,6 +920,8 @@ export function useViewerTools(input: ToolsInput) {
           error={input.versionsError}
           shown={input.picked}
           head={head}
+          walk={input.walk}
+          onStep={input.onStep}
         />
       ),
       onClose: close,
@@ -950,11 +958,6 @@ export function useViewerTools(input: ToolsInput) {
           onDeleteBatch={canDeleteComment ? requestBatchDelete : null}
           selecting={selectingComments}
           onSelectingChange={setSelectingComments}
-          hint={
-            input.mode === 'comment'
-              ? t(input.doc ? 'comments.hintCanvas' : 'comments.hintPage')
-              : t('comments.hintOff')
-          }
           emptyText={
             input.mode === 'comment'
               ? t(input.doc ? 'comments.emptyTextOn' : 'comments.emptyTextPageOn')

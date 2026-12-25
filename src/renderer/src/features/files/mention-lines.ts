@@ -6,6 +6,7 @@ import { useMemo } from 'react'
 import { EditorView } from '@codemirror/view'
 import type { SelectedLineRange } from '@pierre/diffs'
 import type { Project, SessionSummary } from '@shared/agent-host'
+import { formatDiffMentionText, type DiffAskSide } from '@shared/diff-ask'
 import { isWorktreeUnreadable } from '@shared/git'
 import type { SessionView } from '@shared/thread'
 import { usePendingSession } from '@renderer/stores/pending-sessions'
@@ -274,13 +275,26 @@ export function selectedLines(range: SelectedLineRange | null): [number, number]
   return range.start <= range.end ? [range.start, range.end] : [range.end, range.start]
 }
 
+/** Line range and side for any diff gutter selection (additions, deletions, or mixed). */
+export function selectedAnyLines(
+  range: SelectedLineRange | null,
+): { lines: [number, number]; side: DiffAskSide } | null {
+  if (!range) return null
+  const startSide = range.side ?? 'additions'
+  const endSide = range.endSide ?? startSide
+  const side: DiffAskSide = startSide !== endSide ? 'mixed' : startSide
+  const lo = Math.min(range.start, range.end)
+  const hi = Math.max(range.start, range.end)
+  return { lines: [lo, hi], side }
+}
+
 /** `@name#L4-5`, or `@name#L4` for one line: the form agents read as lines of a mentioned file. */
 export function mentionText(
   path: string,
   [start, end]: [number, number],
   fullPath = false,
 ): string {
-  return `@${fullPath ? path : nameOf(path)}#L${start}${end > start ? `-${end}` : ''}`
+  return formatDiffMentionText(path, [start, end], { fullPath })
 }
 
 function isAttachmentsDisabledEditor(view: EditorView): boolean {
@@ -306,7 +320,7 @@ function editorInPane(paneId: string): EditorView | null {
 
 /** The editable composer editor of the target pane or session, or null when none is mounted. */
 function composerOf(target: ComposerDestination): EditorView | null {
-  const { layout } = useViewStore.getState()
+  const { layout, main } = useViewStore.getState()
   if (typeof target !== 'string') {
     const pane = findPane(layout, target.paneId)
     if (!pane) return null
@@ -325,7 +339,16 @@ function composerOf(target: ComposerDestination): EditorView | null {
     const view = editorInPane(candidate.id)
     if (view) return view
   }
-  return null
+  return main.kind === 'bot' ? editorOfDraft(target) : null
+}
+
+/** The composer of a Bot's page, which shows alone and lies in no pane. */
+function editorOfDraft(draft: string): EditorView | null {
+  const editor = document.querySelector<HTMLElement>(
+    `[data-composer-session="${CSS.escape(draft)}"] .cm-editor`,
+  )
+  const view = editor ? EditorView.findFromDOM(editor) : null
+  return view && !view.state.readOnly ? view : null
 }
 
 /** Types `text` at the caret, after a space when a word ends there, and focuses the composer. */
@@ -387,8 +410,14 @@ export function mentionPaths(
 export function mentionLines(
   projectPath: string,
   path: string,
-  lines: [number, number],
+  lines: readonly [number, number],
   panel?: string,
+  options?: {
+    commitRef?: string | null
+    side?: DiffAskSide
+    /** False when the file is absent in the working tree or from a commit, skipping attachment. */
+    attachFile?: boolean
+  },
 ): MentionMiss | null {
   let target: ComposerTarget | null = null
   if (panel !== undefined) {
@@ -414,8 +443,18 @@ export function mentionLines(
   if (!target) return 'no-composer'
   const view = composerOf(target)
   if (!view) return 'no-composer'
-  const textOnly = isAttachmentsDisabledEditor(view)
+  const commitRef = options?.commitRef ?? null
+  const side = options?.side ?? 'additions'
+  const shouldAttach = options?.attachFile !== false && commitRef === null && side !== 'deletions'
+  const textOnly = !shouldAttach || isAttachmentsDisabledEditor(view)
   if (!textOnly && attachMention(target.draft, projectPath, path, false) > 0) return 'full'
-  typeMention(view, mentionText(path, lines, textOnly))
+  typeMention(
+    view,
+    formatDiffMentionText(path, lines, {
+      fullPath: textOnly,
+      commitRef,
+      side,
+    }),
+  )
   return null
 }

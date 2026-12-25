@@ -320,10 +320,10 @@ export const PROTECTED_SURFACE_BASE_CSS = `
   --user-ui-face: initial;
   --user-prose-face: initial;
   --user-code-face: initial;
-  --theme-ui-face: var(--face-inter);
-  --theme-ui-latin: 'Inter Variable';
-  --theme-prose-face: var(--face-inter);
-  --theme-prose-latin: 'Inter Variable';
+  --theme-ui-face: var(--face-system);
+  --theme-ui-latin: var(--face-system-latin);
+  --theme-prose-face: var(--face-system);
+  --theme-prose-latin: var(--face-system-latin);
   --theme-code-face: 'JetBrains Mono Variable', var(--face-system-mono);
   --theme-code-latin: 'JetBrains Mono Variable', var(--face-system-mono-latin);
   --ui-face: var(--theme-ui-face);
@@ -333,8 +333,8 @@ export const PROTECTED_SURFACE_BASE_CSS = `
   --display-face: var(--ui-face);
   --font-sans: var(--ui-face);
   --font-mono: var(--code-face);
-  --ui-features: 'cv11';
-  --prose-features: 'cv11';
+  --ui-features: normal;
+  --prose-features: normal;
   --prose-scale: 1;
   color: var(--text-primary);
   font-family: var(--font-sans);
@@ -935,6 +935,21 @@ export function resolveToastFloorTop(
     }
   }
   return floorTop
+}
+
+/**
+ * The box toasts are centered over. A dialog is centered in the window, so while one is open they
+ * are too; their height stays the area's, so they only move sideways. A theme that puts them at a
+ * side keeps them at that side of the area.
+ */
+export function toastAreaUnder(
+  area: RectBox,
+  tier: ToastTier,
+  align: 'left' | 'center' | 'right',
+  windowWidth: number,
+): RectBox {
+  if (tier === 'toast' || align !== 'center') return area
+  return { ...area, left: 0, right: windowWidth, width: windowWidth }
 }
 
 export interface ToastAnchorInput {

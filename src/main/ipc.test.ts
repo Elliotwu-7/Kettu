@@ -440,6 +440,40 @@ describe('mayUse', () => {
     }
   })
 
+  it("takes only its own channels from a window that shows another computer's screen", () => {
+    const contents = new FakeContents()
+    contents.mainFrame.url = 'http://localhost:5173/screen.html'
+    for (const channel of [
+      'settings:get',
+      'themes:get',
+      'themes:read-css',
+      'remote-desktop:open-viewer',
+      'remote-desktop:read-clipboard',
+      'remote-desktop:write-clipboard',
+      'screen-window:target',
+      'screen-window:taken',
+      'screen-window:give-back',
+      'screen-window:close-own',
+    ]) {
+      expect(mayUse(eventFrom(contents), channel)).toBe(true)
+    }
+    for (const channel of [
+      'settings:update',
+      'agent-host:connect',
+      'host-sessions:connect',
+      'hosts:status',
+      'shell:open-file',
+      'terminal-host:connect',
+      'remote-desktop:connect',
+      'tray:open',
+      'screen-windows:list',
+      'screen-window:open',
+      'screen-window:close',
+    ]) {
+      expect(mayUse(eventFrom(contents), channel)).toBe(false)
+    }
+  })
+
   it("takes only the panel's channels from its window, whatever URL its page shows", () => {
     const contents = new FakeContents()
     const window = {}
@@ -634,6 +668,7 @@ describe('browser find and DevTools IPC validation', () => {
     expect(mayUse(eventFrom(contents), 'window:color-mode')).toBe(false)
     expect(mayUse(eventFrom(contents), 'app:quit-shortcut')).toBe(false)
     expect(mayUse(eventFrom(contents), 'app:set-unsaved-guards')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'app:set-git-menu')).toBe(false)
   })
 
   it('window:color-mode 与 app:quit-shortcut 仅允许主窗口发送，拒绝托盘面板与覆盖层页面', () => {
@@ -641,6 +676,7 @@ describe('browser find and DevTools IPC validation', () => {
     expect(mayUse(eventFrom(mainContents), 'window:color-mode')).toBe(true)
     expect(mayUse(eventFrom(mainContents), 'app:quit-shortcut')).toBe(true)
     expect(mayUse(eventFrom(mainContents), 'app:set-unsaved-guards')).toBe(true)
+    expect(mayUse(eventFrom(mainContents), 'app:set-git-menu')).toBe(true)
 
     const panelContents = new FakeContents()
     const panelWindow = {}
@@ -649,12 +685,14 @@ describe('browser find and DevTools IPC validation', () => {
     expect(mayUse(eventFrom(panelContents), 'window:color-mode')).toBe(false)
     expect(mayUse(eventFrom(panelContents), 'app:quit-shortcut')).toBe(false)
     expect(mayUse(eventFrom(panelContents), 'app:set-unsaved-guards')).toBe(false)
+    expect(mayUse(eventFrom(panelContents), 'app:set-git-menu')).toBe(false)
 
     const overlayContents = new FakeContents()
     markOverlay(overlayContents as unknown as WebContents)
     expect(mayUse(eventFrom(overlayContents), 'window:color-mode')).toBe(false)
     expect(mayUse(eventFrom(overlayContents), 'app:quit-shortcut')).toBe(false)
     expect(mayUse(eventFrom(overlayContents), 'app:set-unsaved-guards')).toBe(false)
+    expect(mayUse(eventFrom(overlayContents), 'app:set-git-menu')).toBe(false)
   })
 
   it('validates unsavedGuardNames payloads and rejects malformed or oversized arrays', () => {

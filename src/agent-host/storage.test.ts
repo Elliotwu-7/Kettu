@@ -131,9 +131,10 @@ describe('writeFileAtomic', () => {
   it('keeps the previous version when the write cannot complete', async () => {
     const file = path.join(dir, 'x.json')
     await writeFileAtomic(file, 'old')
-    // A directory where the temporary file should go makes the write fail before the rename.
-    await mkdir(`${file}.tmp`)
+    // A folder that takes no new files makes the write fail before the rename.
+    await chmod(dir, 0o555)
     await expect(writeFileAtomic(file, 'new')).rejects.toThrow()
+    await chmod(dir, 0o755)
     expect(await readFile(file, 'utf8')).toBe('old')
   })
 })
@@ -258,11 +259,11 @@ describe('JsonFile', () => {
     const store = make(file, 10_000)
     store.save({ version: 1, value: 1 })
     expect(await store.flushWritten()).toBe(true)
-    await mkdir(`${file}.tmp`)
+    await chmod(dir, 0o555)
     store.save({ version: 1, value: 2 })
     expect(await store.flushWritten()).toBe(false)
     expect(await store.flushWritten()).toBe(false)
-    await rm(`${file}.tmp`, { recursive: true })
+    await chmod(dir, 0o755)
     store.save({ version: 1, value: 3 })
     expect(await store.flushWritten()).toBe(true)
   })
@@ -279,10 +280,10 @@ describe('JsonFile', () => {
       debounceMs: 10,
       retryMs: 20,
     })
-    await mkdir(`${file}.tmp`)
+    await chmod(dir, 0o555)
     store.save({ version: 1, value: 4 })
     await vi.waitFor(() => expect(logs.some((line) => line.includes('Could not write'))).toBe(true))
-    await rm(`${file}.tmp`, { recursive: true })
+    await chmod(dir, 0o755)
     await vi.waitFor(async () => expect(JSON.parse(await readFile(file, 'utf8')).value).toBe(4), {
       timeout: 10_000,
       interval: 20,
@@ -617,6 +618,7 @@ describe('the host files', () => {
       ...session,
       titleSource: 'agent' as const,
       titleConstrained: true as const,
+      titleOriginKnown: true as const,
     }
     expect(parseSessionsFile({ sessions: [constrained] })).toEqual({
       version: 1,
@@ -635,6 +637,17 @@ describe('the host files', () => {
       expect(left).toEqual([{ list: 'sessions', value: bad }])
     }
     expect(parseSessionsFile({ sessions: {} })).toBe('sessions is not a list')
+  })
+
+  it("keeps the skills and servers a Bot's work came with, and drops a set that does not read", () => {
+    const item = { kind: 'mcp', id: 'exa', name: 'exa', source: 'registry' } as const
+    const botTools = { items: [item], installed: false }
+    const work = { ...session, botTools, missingBotTools: ['Exa'] }
+    expect(parseSessionsFile({ sessions: [work] })).toEqual({ version: 1, sessions: [work] })
+    expect(parseSessionsFile({ sessions: [{ ...session, botTools: 'all' }] })).toEqual({
+      version: 1,
+      sessions: [session],
+    })
   })
 
   it('keeps when a limit-stopped session is carried on, and its cancellation', () => {
@@ -899,7 +912,8 @@ describe('the host files', () => {
       version: 1,
       sessions: [{ ...session, pinnedAt: 10 }],
     })
-    // Drops orphan pinScope without pinnedAt, unknown values, scratch sessions, and non-user origins.
+    // Drops orphan pinScope without pinnedAt, unknown values, and non-user origins; keeps
+    // project pinScope on pinned scratch user sessions so they can pin inside No project.
     expect(parseSessionsFile({ sessions: [{ ...session, pinScope: 'project' }] })).toEqual({
       version: 1,
       sessions: [session],
@@ -916,7 +930,7 @@ describe('the host files', () => {
       }),
     ).toEqual({
       version: 1,
-      sessions: [{ ...session, scratch: true, pinnedAt: 10 }],
+      sessions: [{ ...session, scratch: true, pinnedAt: 10, pinScope: 'project' }],
     })
     expect(
       parseSessionsFile({
@@ -1520,6 +1534,29 @@ describe('the host files', () => {
     await store.flush()
     expect(await routinesFile(dir, log).load()).toEqual({ version: 1, routines: [routine] })
 
+    // Only a one-time routine that is on owes a run; a wait that does not read is left out.
+    const owed = { for: 'plan_limit' as const, at: 3 }
+    const once = {
+      ...routine,
+      trigger: {
+        kind: 'schedule' as const,
+        schedule: { kind: 'once' as const, at: '2026-11-25T12:01' },
+      },
+    }
+    expect(
+      parseRoutinesFile({
+        routines: [
+          { ...once, waiting: owed },
+          { ...once, waiting: { for: 'rain', at: 3 } },
+          { ...once, enabled: false, waiting: owed },
+          { ...routine, waiting: owed },
+        ],
+      }),
+    ).toEqual({
+      version: 1,
+      routines: [{ ...once, waiting: owed }, once, { ...once, enabled: false }, routine],
+    })
+
     // A routine saved before the setting existed keeps the sessions of its latest 100 runs.
     const older = Object.fromEntries(
       Object.entries(routine).filter(([key]) => key !== 'keptRunSessions'),
@@ -1879,8 +1916,10 @@ describe('the host files', () => {
     await first.load()
     expect(first.noProject()).toEqual({
       pinnedAt: null,
+      sidebarPins: true,
       sessionSort: 'activity',
       pinnedSessionSort: 'pin',
+      pinnedProjectSort: 'custom',
       pinnedProjectOrder: null,
     })
     const heard: unknown[] = []
@@ -1890,8 +1929,10 @@ describe('the host files', () => {
     expect(heard).toEqual([
       {
         pinnedAt: 3,
+        sidebarPins: true,
         sessionSort: 'activity',
         pinnedSessionSort: 'pin',
+        pinnedProjectSort: 'custom',
         pinnedProjectOrder: null,
       },
     ])
@@ -1901,8 +1942,10 @@ describe('the host files', () => {
     await next.load()
     expect(next.noProject()).toEqual({
       pinnedAt: 3,
+      sidebarPins: true,
       sessionSort: 'activity',
       pinnedSessionSort: 'pin',
+      pinnedProjectSort: 'custom',
       pinnedProjectOrder: null,
     })
     expect(next.list()[0]).toMatchObject({ path: '/repo', pinnedAt: null })
@@ -1993,10 +2036,12 @@ describe('the host files', () => {
     })
     expect(reloaded.noProject()).toEqual({
       pinnedAt: null,
+      sidebarPins: true,
       sessionSort: 'created',
       sessionOrder: ['np2', 'np1'],
       pinnedSessionSort: 'custom',
       pinnedSessionOrder: ['p2', 'p1'],
+      pinnedProjectSort: 'custom',
       pinnedProjectOrder: null,
     })
 
@@ -2022,6 +2067,8 @@ describe('the host files', () => {
         projects: [
           {
             ...project,
+            pinnedAt: 50,
+            pinScope: 'unknown-future-scope',
             sessionSort: 'pin',
             sessionOrder: ['a', '', 123, 'a', 'b'],
           },
@@ -2032,7 +2079,7 @@ describe('the host files', () => {
       }),
     ).toEqual({
       version: 1,
-      projects: [{ ...project, sessionOrder: ['a', 'b'] }],
+      projects: [{ ...project, pinnedAt: 50, sessionOrder: ['a', 'b'] }],
       pinnedSessionOrder: ['x'],
     })
   })
@@ -2131,6 +2178,68 @@ describe('the host files', () => {
     ])
     win.pin(win.matchPrimary('C:\\Work\\Alpha'), false)
     expect(win.noProject().pinnedProjectOrder).toEqual([remoteKey, remoteNoProject])
+  })
+
+  it('persists sidebar pinScope on projects, No project, project groups, pinnedProjectSort, and pinnedBotOrder', async () => {
+    const file = projectsFile(dir, log)
+    file.save({
+      version: 1,
+      projects: [{ path: '/a', name: 'a', addedAt: 1, lastOpenedAt: 2 }],
+    })
+    await file.flush()
+    let time = 100
+    const makeRegistry = () =>
+      new Projects({
+        file: projectsFile(dir, log),
+        platform: 'linux',
+        now: () => ++time,
+        isDirectory: async () => true,
+      })
+
+    const first = makeRegistry()
+    await first.load()
+    const record = first.matchPrimary('/a')
+    // Legacy global (on-computer) pin omits pinScope.
+    first.pin(record, true)
+    expect(first.list()[0]).toMatchObject({ path: '/a', pinnedAt: 101 })
+    expect(first.list()[0]!.pinScope).toBeUndefined()
+
+    // Switching place updates pinnedAt and sets pinScope: 'sidebar'.
+    first.pin(record, true, 'sidebar')
+    expect(first.list()[0]).toMatchObject({ path: '/a', pinnedAt: 102, pinScope: 'sidebar' })
+    // Re-pinning in the same place is a no-op.
+    first.pin(record, true, 'sidebar')
+    expect(first.list()[0]!.pinnedAt).toBe(102)
+
+    // Pinning No project globally and pinning a project group.
+    first.pinNoProject(true, 'sidebar')
+    const grp = first.createGroup('Backend')
+    const pinnedGrp = first.pinGroup(grp.id, true)
+    expect(pinnedGrp.pinnedAt).toBe(104)
+
+    first.setPinnedProjectSort('activity', [`project-group:${grp.id}`, '/a', 'no-project'])
+    first.setPinnedBotOrder(['bot-1', 'bot-group::g1', 'bot-1'])
+    await first.flush()
+
+    const reloaded = makeRegistry()
+    await reloaded.load()
+    expect(reloaded.list()[0]).toMatchObject({ path: '/a', pinnedAt: 102, pinScope: 'sidebar' })
+    expect(reloaded.noProject()).toMatchObject({
+      pinnedAt: 103,
+      pinScope: 'sidebar',
+      sidebarPins: true,
+      pinnedProjectSort: 'activity',
+      pinnedProjectOrder: [`project-group:${grp.id}`, '/a', 'no-project'],
+      pinnedBotOrder: ['bot-1', 'bot-group::g1'],
+    })
+    expect(reloaded.listGroups()[0]).toMatchObject({ id: grp.id, pinnedAt: 104 })
+
+    // Archiving clears both pinnedAt and pinScope; dissolving group cleans order.
+    reloaded.archive(reloaded.matchPrimary('/a'))
+    expect(reloaded.list()[0]!.pinnedAt).toBeNull()
+    expect(reloaded.list()[0]!.pinScope).toBeUndefined()
+    reloaded.deleteGroup(grp.id)
+    expect(reloaded.noProject().pinnedProjectOrder).toEqual(['no-project'])
   })
 
   it('persists custom project display names, falls back on clear, and manages multiple source folders', async () => {
@@ -2615,6 +2724,18 @@ describe('the host files', () => {
       version: 1,
       agents: { antigravity: { account: null, limits: [], acceptedEmail: 'a@example.com' } },
     })
+    // Whose the limits are is kept as hashes only.
+    const owned = (limitsOwner: unknown): unknown =>
+      parseAgentsFile({ agents: { antigravity: { account, limits: [], limitsOwner } } })
+    const hash = 'a1'.repeat(32)
+    expect(owned({ id: 'acct-1', email: hash })).toEqual({
+      version: 1,
+      agents: { antigravity: { account, limits: [], limitsOwner: { id: 'acct-1', email: hash } } },
+    })
+    expect(owned({ email: 'a@example.com' })).toEqual({
+      version: 1,
+      agents: { antigravity: { account, limits: [] } },
+    })
     // Legacy signInEnds fields from older state files are dropped on read.
     const ends = Date.parse('2026-12-02T13:46:01.033Z')
     expect(
@@ -3078,7 +3199,7 @@ describe('the host files', () => {
       // Another client still shows the defaults when it changes only the prefix.
       expect(
         projects.updateWorktreeSettings('/work/app', { branchTemplate: 'alpha/{slug}' }),
-      ).toEqual({ ...saved, branchTemplate: 'alpha/{slug}' })
+      ).toEqual({ ...saved, branchTemplate: 'alpha/{slug}', setupMinutes: 10 })
       projects.updateWorktreeSettings('/work/app', { copy: [] })
       projects.updateWorktreeSettings('/work/app', { defaultWorkspace: 'inherit' })
       await projects.flush()
@@ -3092,8 +3213,66 @@ describe('the host files', () => {
         waitForSetup: false,
         repositories: ['/work/app/api'],
         botsOnCurrentBranch: true,
+        setupMinutes: 10,
       })
       expect(() => reloaded.updateWorktreeSettings('/work/other', { copy: [] })).toThrow()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('limits the setup command to 10 minutes unless the project says otherwise (#10196)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-wt-minutes-'))
+    const log = () => {}
+    const load = async () => {
+      const projects = new Projects({
+        file: projectsFile(dir, log),
+        platform: 'linux',
+        now: () => 10,
+        realpath: async (value) => value,
+        isDirectory: async () => true,
+      })
+      await projects.load()
+      return projects
+    }
+    const file = path.join(dir, 'state', 'projects.json')
+    const stored = async () =>
+      (JSON.parse(await readFile(file, 'utf8')) as { projects: { worktree?: object }[] })
+        .projects[0]!.worktree
+
+    try {
+      const projects = await load()
+      await projects.add('/work/app')
+      // As a client from before the setting saves: without it.
+      const older = {
+        branchTemplate: 'kettu/{slug}',
+        copy: [],
+        setup: 'make',
+        waitForSetup: true,
+      }
+      projects.setWorktreeSettings('/work/app', older)
+      await projects.flush()
+      expect(await stored()).toEqual({ setup: 'make' })
+      expect((await load()).worktreeSettings('/work/app').setupMinutes).toBe(10)
+
+      projects.updateWorktreeSettings('/work/app', { setupMinutes: 60 })
+      projects.setWorktreeSettings('/work/app', { ...older, setup: 'make all' })
+      await projects.flush()
+      expect((await load()).worktreeSettings('/work/app')).toMatchObject({
+        setup: 'make all',
+        setupMinutes: 60,
+      })
+
+      // One that does not read is dropped alone.
+      await writeFile(file, (await readFile(file, 'utf8')).replace(/60/, '6000'))
+      expect((await load()).worktreeSettings('/work/app')).toMatchObject({
+        setup: 'make all',
+        setupMinutes: 10,
+      })
+
+      projects.updateWorktreeSettings('/work/app', { setupMinutes: 10 })
+      await projects.flush()
+      expect(await stored()).toEqual({ setup: 'make all' })
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -3207,21 +3386,18 @@ describe('the host files', () => {
       const legacyLoaded = await agentProvidersFile(dir, log).load()
       expect(legacyLoaded.agents.gemini).toEqual({ bindings: [{ providerId: 'my-gemini' }] })
       expect(legacyLoaded.agents.gemini?.officialDisabled).toBeUndefined()
-      // Its absence tells an update that nothing was given to the agents by default yet.
-      expect(legacyLoaded.decided).toBeUndefined()
 
+      // What a version that turned every provider on left there stays on, and stays marked.
       const given = agentProvidersFile(dir, log)
       given.save({
         ...legacyLoaded,
         agents: { gemini: { bindings: [{ providerId: 'my-gemini', auto: true }] } },
-        decided: { gemini: ['my-gemini', 'glm'] },
       })
       await given.flush()
       const reloadedGiven = await agentProvidersFile(dir, log).load()
       expect(reloadedGiven.agents.gemini?.bindings).toEqual([
         { providerId: 'my-gemini', auto: true },
       ])
-      expect(reloadedGiven.decided).toEqual({ gemini: ['my-gemini', 'glm'] })
 
       // One provider twice, as a move left it once: the user's own binding stays, in its place.
       const own = { providerId: 'glm', mainModel: 'glm-5', convert: false }

@@ -61,7 +61,9 @@ import {
 } from "@hugeicons/core-free-icons";
 import { FilterMenu, type FilterGroup, type FilterValue } from "./filter-menu";
 import { SetupGuide, type SetupGroup } from "./setup-guide";
-import { CommandMenu, defaultGroups, type CommandGroup } from "./command-menu";
+import { lazyPart } from "@renderer/components/lazy-part";
+import { PartBoundary } from "@renderer/components/part-boundary";
+import type { CommandGroup } from "./command-menu";
 import {
   activeElementInRoot,
   applyPopoverLayout,
@@ -82,6 +84,9 @@ import { markHighlight } from "@renderer/components/ui/menu-highlight";
 import { ThemedAnchoredFrame, ThemedAnchoredItem, type MenuEntryProps } from "@renderer/components/ui/themed-anchored-menu";
 import { useThemedSurface } from "@renderer/components/ui/themed-surface";
 import { activateTopLayer, deactivateTopLayer, nextTopLayerId } from "@renderer/lib/top-layer";
+
+// Kettu opens its own search through `onSearch`, so what the shell brings is not read with it.
+const ShellCommandMenu = lazyPart(() => import("./shell-command-menu"));
 
 /*
  * App Shell – the frame every affectUI screen sits in, in a single file.
@@ -433,6 +438,7 @@ export function AppShell({
     root.current?.toggleAttribute("data-resizing", dragging);
   };
   const sideRef = useRef<HTMLElement>(null);
+  const cornerRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const [narrow, setNarrow] = useState(false);
@@ -542,7 +548,6 @@ export function AppShell({
       icon: <Icon icon={item.icon} size={16} />,
     })),
   };
-  const commandGroups = defaultGroups.map((g) => (g.id === "go" ? goTo : g));
   // closed → open → closing → closed: while closing the guide stays, fades and the card shrinks, then the summary returns
   const [guide, setGuide] = useState<"closed" | "open" | "closing">("closed");
   const guideOpen = guide === "open";
@@ -757,15 +762,14 @@ export function AppShell({
       {/* Search: the Command Menu over a soft scrim – a click outside or Esc in the empty field closes it */}
       {search && (
         <div className="ui-as-cmd" role="dialog" aria-modal="true" aria-label="Search" onPointerDown={(e) => e.target === e.currentTarget && closeSearch()}>
-          {searchContent ? searchContent(closeSearch) : <CommandMenu
-            groups={commandGroups}
-            autoFocus
+          {searchContent ? searchContent(closeSearch) : <PartBoundary><ShellCommandMenu
+            goTo={goTo}
             onClose={closeSearch}
             onRun={(id) => {
               closeSearch();
               if (id.startsWith("go:")) go(id.split(":").slice(2).join(":"));
             }}
-          />}
+          /></PartBoundary>}
         </div>
       )}
       {/* With the sidebar hidden, the same icon sits in the top left corner of the main area to bring it back */}
@@ -828,7 +832,7 @@ export function AppShell({
         </>
       )}
       {chrome === "mac" && (
-        <div className="ui-as-corner" data-lights={lights ? undefined : "window"}>
+        <div ref={cornerRef} className="ui-as-corner" data-lights={lights ? undefined : "window"}>
           {/* The traffic lights are the window's own; the prototype runs in a browser, so it draws stand-ins */}
           <span className="ui-as-lights" aria-hidden="true">
             {lights && (
@@ -1132,6 +1136,7 @@ export function AppShell({
           onDrag={setResizing}
           root={root}
           sideRef={sideRef}
+          cornerRef={cornerRef}
           mainRef={mainRef}
           panelRef={panelRef}
           onCollapse={onCollapsedChange && (() => setCollapsed(true))}
@@ -1151,6 +1156,7 @@ export function AppShell({
           onDrag={setResizing}
           root={root}
           sideRef={sideRef}
+          cornerRef={cornerRef}
           mainRef={mainRef}
           panelRef={panelRef}
         />
@@ -1175,8 +1181,9 @@ export function AppShell({
 /**
  * The edge between the main area and a sidebar: drag it, use the arrow keys, or double-click it for the default width.
  * On hover the whole edge of the page darkens. During pointer dragging it writes `grid-template-columns`, the adjacent
- * column width, and the handle offset synchronously in `pointermove` without mutating custom properties on `.ui-as-app`
- * or spamming `aria-valuenow`, eliminating extra-frame pipeline lag and per-frame accessibility / root invalidations.
+ * column width, the width of the corner's row over the sidebar, and the handle offset synchronously in `pointermove`
+ * without mutating custom properties on `.ui-as-app` or spamming `aria-valuenow`, eliminating extra-frame pipeline lag
+ * and per-frame accessibility / root invalidations.
  */
 function Resizer({
   edge,
@@ -1190,6 +1197,7 @@ function Resizer({
   onDrag,
   root,
   sideRef,
+  cornerRef,
   mainRef,
   panelRef,
   onCollapse,
@@ -1205,6 +1213,8 @@ function Resizer({
   onDrag: (dragging: boolean) => void;
   root: RefObject<HTMLDivElement | null>;
   sideRef: RefObject<HTMLElement | null>;
+  /** The corner's row, which ends at the sidebar's right edge in Kettu's frame */
+  cornerRef: RefObject<HTMLElement | null>;
   mainRef: RefObject<HTMLElement | null>;
   panelRef: RefObject<HTMLElement | null>;
   /** Dragged well past the minimum, the sidebar folds away */
@@ -1238,12 +1248,14 @@ function Resizer({
   const clearDirectOverrides = (resizerEl: HTMLDivElement | null, deferTransitionRestore: boolean) => {
     const app = root.current;
     const sideEl = sideRef.current;
+    const cornerEl = cornerRef.current;
     const mainEl = mainRef.current;
     const panelEl = panelRef.current;
 
     if (app) app.style.gridTemplateColumns = "";
     if (edge === "left") {
       if (sideEl) sideEl.style.width = "";
+      if (cornerEl) cornerEl.style.width = "";
       if (resizerEl) resizerEl.style.left = "";
     } else {
       if (panelEl) panelEl.style.width = "";
@@ -1358,6 +1370,8 @@ function Resizer({
             : clamped;
         app.style.gridTemplateColumns = `${effective}px minmax(0, 1fr) ${s.otherCol}px`;
         if (sideRef.current) sideRef.current.style.width = `${effective}px`;
+        // Its buttons fold as it narrows (features/shell/use-toolbar-layout.ts)
+        if (s.isKettuFrame && cornerRef.current) cornerRef.current.style.width = `${effective}px`;
         e.currentTarget.style.left = `${effective - 6}px`;
       } else {
         app.style.gridTemplateColumns = `${s.otherCol}px minmax(0, 1fr) ${clamped}px`;
@@ -1790,6 +1804,8 @@ export type MenuItem = {
   danger?: boolean;
   /** A keyboard shortcut on the right, e.g. "⌥⌘R" */
   shortcut?: string;
+  /** How what it opens stands now, on the right in words, e.g. "Public" */
+  value?: string;
   /** A line above this item, to group the ones after it */
   divider?: boolean;
   /** More choices that open to the side on hover or focus */
@@ -1952,13 +1968,14 @@ export function MenuList({
           const own = <button {...button} className="ui-as-menu__item">{face}</button>;
           if (!themed) return own;
           const check = item.checked === undefined ? undefined : item.checked && <Icon icon={Tick02Icon} size={14} />;
-          return <ThemedAnchoredItem of={themed} button={button} icon={mark} label={label} keys={item.shortcut} check={check} submenu={Boolean(item.submenu)} fallback={own} />;
+          return <ThemedAnchoredItem of={themed} button={button} icon={mark} label={label} keys={item.value ?? item.shortcut} check={check} submenu={Boolean(item.submenu)} fallback={own} />;
         };
         const face = (
           <>
             {mark}
             {label}
-            {item.shortcut && <kbd className="ui-as-menu__kbd">{item.shortcut}</kbd>}
+            {item.value && <span className="ui-as-menu__value">{item.value}</span>}
+            {!item.checked && item.shortcut && <kbd className="ui-as-menu__kbd">{item.shortcut}</kbd>}
             {item.submenu && <Icon icon={ArrowRight01Icon} size={14} />}
             {item.checked && <Icon icon={Tick02Icon} size={14} />}
           </>
@@ -3930,6 +3947,7 @@ a.ui-as-side__item { text-decoration: none; cursor: pointer; }
 .ui-as-menu__item:disabled { opacity: 0.45; cursor: default; background: none; }
 /* Shortcuts, dividers and menus that open to the side */
 .ui-as-menu__kbd { flex: none; margin-left: auto; padding-left: 16px; font: inherit; font-size: calc(12px * var(--ui-scale)); letter-spacing: 0.04em; color: var(--faint); }
+.ui-as-menu__value { flex: none; margin-left: auto; padding-left: 16px; font-size: calc(12px * var(--ui-scale)); color: var(--muted); }
 .ui-as-menu__item > .ui-as-menu__kbd + svg { margin-left: 8px; }
 .ui-as-menu__sep { display: block; height: 1px; margin: 4px 6px; background: var(--line); }
 .ui-as-menu__sub { position: relative; display: block; }

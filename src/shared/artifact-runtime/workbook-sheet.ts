@@ -7,6 +7,7 @@
 // pass, each field capped, and it is only ever data.
 
 import { RUNTIME_VERSION } from '../artifact-capabilities'
+import { isKeptLength, KEPT_WHOLE_CHARS } from '../artifact-kept'
 import { isSheetName, parseRange, SHEET_LIMITS } from '../artifact-sheet'
 
 /** The most ranges the window asks the viewer to find or tint, and a layout reports. */
@@ -78,6 +79,8 @@ export interface BookKept {
   at: number
   was: string
   now: string
+  /** How many characters `now` replaces, in a long edit, whose `was` is left empty. */
+  cut?: number
   /** 16-hex-char fingerprint of the full target workbook text, used to detect landed flushes. */
   hash: string
   /** True when kept as a safety net for an unmount flush that should auto-save if still pending. */
@@ -116,6 +119,8 @@ export type BookReport =
       t: 'layout'
       version: number
       sheets: string[]
+      /** Which of them, from 0, are hidden and get no tab; older viewers leave it out. */
+      hidden?: number[]
       sheet: number
       selection: BookSelection | null
       places: BookPlace[]
@@ -133,6 +138,8 @@ export type BookReport =
        */
       kept?: BookKept | null
     }
+  /** An edit not saved yet that is too long for a save report, numbered in the order made. */
+  | { t: 'kept'; seq: number; kept: BookKept }
   /**
    * The pointer resting on a changed cell: the cell, where it lies, what names it (its row's and
    * column's labels) and its text as shown before and now; `cell` null once it leaves.
@@ -148,9 +155,16 @@ export type BookReport =
   | { t: 'hover'; cell: null }
   /** The cell the formula bar typed into no longer holds what the bar showed: nothing is written. */
   | { t: 'unwritten'; cell: string }
+  /**
+   * Cells the user copied or cut, for the window to put on the clipboard: tabbed text and an HTML
+   * table, `html` null when both are too long together and `text` null when it is by itself.
+   */
+  | { t: 'copy'; text: string | null; html: string | null }
 
 /** How the window wants the workbook shown. */
 export interface BookState {
+  /** The window, as it names itself to the host; older windows leave it out. */
+  client?: string
   /** The sheet to show, from 0. */
   sheet: number
   mode: 'view' | 'comment' | 'edit'
@@ -166,6 +180,8 @@ export interface BookState {
   before?: number | null
   /** What an earlier frame edited and has not confirmed saved yet, to verify or restore. */
   kept?: BookKept | null
+  /** The window writes the clipboard for the viewer; older windows leave it out. */
+  copies?: true
 }
 
 export type BookDrive =
@@ -313,14 +329,19 @@ const SAVE_STATES: readonly BookSaveState[] = [
   'refused',
 ]
 
-/** What the sheet viewer says changed in the workbook, or null when malformed or too large. */
-export function parseBookKept(value: unknown): BookKept | null {
+/**
+ * What the sheet viewer says changed in the workbook, or null when malformed or too large; `long`
+ * takes one of any length a workbook may have.
+ */
+export function parseBookKept(value: unknown, long = false): BookKept | null {
   if (!isRecord(value)) return null
-  const { version, at, was, now, hash, autoSave } = value
+  const { version, at, was, now, hash, autoSave, cut } = value
   if (!Number.isSafeInteger(version) || (version as number) < 1) return null
   if (!Number.isSafeInteger(at) || (at as number) < 0 || (at as number) > MAX_OFFSET) return null
   if (typeof was !== 'string' || typeof now !== 'string') return null
-  if (was.length > BOOK_KEPT_CHARS || now.length > BOOK_KEPT_CHARS) return null
+  if (was.length > BOOK_KEPT_CHARS) return null
+  if (now.length > (long ? KEPT_WHOLE_CHARS : BOOK_KEPT_CHARS)) return null
+  if (cut !== undefined && (!long || was !== '' || !isKeptLength(cut))) return null
   if (typeof hash !== 'string' || !KEPT_HASH.test(hash)) return null
   if (autoSave !== undefined && typeof autoSave !== 'boolean') return null
   return {
@@ -328,6 +349,7 @@ export function parseBookKept(value: unknown): BookKept | null {
     at: at as number,
     was,
     now,
+    ...(cut !== undefined && { cut }),
     hash,
     ...(autoSave !== undefined && { autoSave }),
   }
@@ -349,6 +371,8 @@ export function parseBookReport(value: unknown): BookReport | null {
       ) {
         return null
       }
+      const hidden = value.hidden ?? []
+      if (!Array.isArray(hidden) || !hidden.every((n) => sheetIndex(n) !== null)) return null
       const picked = selection(value.selection)
       if (picked === undefined) return null
       if (!Array.isArray(value.places) || value.places.length > BOOK_TRACKED) return null
@@ -363,6 +387,7 @@ export function parseBookReport(value: unknown): BookReport | null {
         t: 'layout',
         version: version as number,
         sheets: value.sheets as string[],
+        ...(hidden.length > 0 && { hidden: hidden as number[] }),
         sheet: shown,
         selection: picked,
         places,
@@ -392,6 +417,10 @@ export function parseBookReport(value: unknown): BookReport | null {
       if (value.kept === undefined) return save
       return { ...save, kept: value.kept === null ? null : parseBookKept(value.kept) }
     }
+    case 'kept': {
+      const kept = parseBookKept(value.kept, true)
+      return kept && isKeptLength(value.seq) ? { t: 'kept', seq: value.seq, kept } : null
+    }
     case 'hover': {
       if (value.cell === null) return { t: 'hover', cell: null }
       const cell = bookRange(value.cell)
@@ -406,6 +435,12 @@ export function parseBookReport(value: unknown): BookReport | null {
     case 'unwritten': {
       const cell = bookRange(value.cell)
       return cell && !cell.includes(':') ? { t: 'unwritten', cell } : null
+    }
+    case 'copy': {
+      const { text, html } = value
+      if (text !== null && typeof text !== 'string') return null
+      if (html !== null && (typeof html !== 'string' || text === null)) return null
+      return { t: 'copy', text, html }
     }
     default:
       return null

@@ -21,6 +21,7 @@ import { Checkbox } from '@renderer/components/ui/checkbox'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { longAgo } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
+import { sendErrorMessage } from '@renderer/lib/send-once'
 import { pageGlide } from '@renderer/lib/row-glide'
 import { useNow } from '@renderer/lib/use-now'
 import { agentName } from '@renderer/stores/agents'
@@ -151,7 +152,6 @@ export function CommentsCard({
   onDeleteBatch = null,
   selecting: selectingProp,
   onSelectingChange,
-  hint,
   emptyText,
 }: {
   artifact: CommentsArtifact
@@ -190,8 +190,6 @@ export function CommentsCard({
   selecting?: boolean
   /** Called whenever multi-select mode enters or exits. */
   onSelectingChange?: (selecting: boolean) => void
-  /** What a click on the content does, under the title. */
-  hint: string
   /** What the empty card says, for the kind shown. */
   emptyText: string
 }) {
@@ -371,9 +369,9 @@ export function CommentsCard({
           const op = reason instanceof CommentSendError ? reason.operation : options?.fallbackOp
           const rawError = reason instanceof CommentSendError ? reason.cause : reason
           if (op) {
-            setFailed({ artifactId, op, error: errorMessage(rawError) })
+            setFailed({ artifactId, op, error: sendErrorMessage(rawError) })
           } else {
-            setBatchError(errorMessage(rawError))
+            setBatchError(sendErrorMessage(rawError))
           }
         },
       )
@@ -617,7 +615,7 @@ export function CommentsCard({
         exitSelectMode()
       }}
     >
-      <CardHead icon={Comment01Icon} title={t('comments.title')} sub={hint} />
+      <CardHead title={t('comments.title')} />
       {all.length > 0 && (
         <div className="k-vt-bar">
           <SegmentedControl<Tab>

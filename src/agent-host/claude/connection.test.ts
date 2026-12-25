@@ -21,6 +21,7 @@ import {
   AgentRequestError,
   RewindPointMissingError,
   SideQuestionUnsupported,
+  type SessionOptions,
   type PermissionAnswer,
   type PermissionRequest,
   type SessionTarget,
@@ -59,6 +60,7 @@ import {
   REJECTED,
 } from './permissions'
 import type {
+  ApiUsage,
   PostModelSwitchHookInput,
   PreToolUseHookInput,
   SdkMessage,
@@ -279,6 +281,9 @@ function stream(query: FakeQuery, event: unknown, extra = {}): SdkMessage {
   } as SdkMessage
 }
 
+/** What Kettu sets for every session the user sees, whatever the folder brings. */
+const OWN_FLAGS = { showThinkingSummaries: true, env: { CLAUDE_CODE_EFFORT_LEVEL: '' } }
+
 describe('the Claude Agent SDK driver', () => {
   it('answers initialize from the SDK it loads, without starting Claude Code', async () => {
     const { init, spawned, loaded, entry, sdk } = await setup()
@@ -398,7 +403,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.mcpServers).toEqual({
       kettu: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { 'X-Key': 'k' } },
     })
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     expect(options.disallowedTools).toEqual(['EnterWorktree', 'ExitWorktree'])
     expect(options.env).toMatchObject({
       PATH: '/usr/bin',
@@ -839,12 +844,15 @@ describe('the Claude Agent SDK driver', () => {
     ]
     const servers = libraryServers(
       [
-        makeServer('github', {
-          type: 'http',
-          transport: 'streamable-http',
-          url: 'https://api.githubcopilot.com/mcp/',
-          headers: [],
-        }),
+        {
+          ...makeServer('github', {
+            type: 'http',
+            transport: 'streamable-http',
+            url: 'https://api.githubcopilot.com/mcp/',
+            headers: [],
+          }),
+          toolsOff: ['delete_repo'],
+        },
         makeServer('docs', {
           type: 'stdio',
           command: 'npx',
@@ -886,7 +894,7 @@ describe('the Claude Agent SDK driver', () => {
     const assertStartupOverride = (query: FakeQuery) => {
       expect(query.options.mcpServers).toBeUndefined()
       expect(query.calls.some((call) => call.method === 'setMcpServers')).toBe(false)
-      expect(Object.keys(query.mcpServers ?? {}).sort()).toEqual(['agent-tool', 'docs', 'gh'])
+      expect(Object.keys(query.mcpServers ?? {}).sort()).toEqual(['agent-tool', 'docs-kettu', 'gh'])
       expect(query.mcpServers?.gh).toMatchObject({
         type: 'http',
         headers: { Authorization: 'Bearer router-secret' },
@@ -1003,7 +1011,7 @@ describe('the Claude Agent SDK driver', () => {
     const repo = await repoWithServers()
     await connection.newSession(repo, {})
     expect(sdk.last.flagSettings).toEqual({
-      showThinkingSummaries: true,
+      ...OWN_FLAGS,
       disabledMcpjsonServers: ['db', 'web'],
     })
     // The user allowed it, so Kettu runs it and hands it under its own name instead.
@@ -1019,14 +1027,14 @@ describe('the Claude Agent SDK driver', () => {
       ],
     })
     expect(sdk.last.flagSettings).toEqual({
-      showThinkingSummaries: true,
+      ...OWN_FLAGS,
       disabledMcpjsonServers: ['db', 'web'],
     })
     expect(sdk.last.mcpServers).toHaveProperty('db')
     await connection.newSession(repo, { hidden: 'options' })
     expect(sdk.last.flagSettings).toMatchObject({ disabledMcpjsonServers: ['db', 'web'] })
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
   })
 
   it("keeps the folder's servers off even when its own settings approve them", async () => {
@@ -1057,7 +1065,7 @@ describe('the Claude Agent SDK driver', () => {
       ],
     })
     expect(sdk.last.flagSettings).toEqual({
-      showThinkingSummaries: true,
+      ...OWN_FLAGS,
       disabledMcpjsonServers: ['db', 'web'],
       deniedMcpServers: [{ serverName: 'db' }],
     })
@@ -1095,7 +1103,7 @@ describe('the Claude Agent SDK driver', () => {
     // Without the user's answers, none of them runs.
     await connection.newSession('/repo', {})
     expect(sdk.last.flagSettings).toEqual({
-      showThinkingSummaries: true,
+      ...OWN_FLAGS,
       disableAllHooks: true,
     })
     const asked: FolderHooks[] = []
@@ -1109,7 +1117,7 @@ describe('the Claude Agent SDK driver', () => {
     }
     await connection.newSession('/repo', { projectHooks: gate })
     expect(sdk.last.flagSettings).toEqual({
-      showThinkingSummaries: true,
+      ...OWN_FLAGS,
       disableAllHooks: true,
     })
     expect(asked.map((hooks) => hooks.hooks)).toEqual([
@@ -1120,7 +1128,7 @@ describe('the Claude Agent SDK driver', () => {
     ])
     allowed = true
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     // Kettu's own hidden sessions ask nobody and run none.
     await connection.newSession('/repo', { projectHooks: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toMatchObject({ disableAllHooks: true })
@@ -1129,7 +1137,7 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = [userHook]
     allowed = false
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     expect(asked).toHaveLength(2)
   })
 
@@ -1158,7 +1166,7 @@ describe('the Claude Agent SDK driver', () => {
   it("holds the helper commands of the folder's own settings with its hooks", async () => {
     const { sdk, connection } = await setup()
     sdk.sources = folderHelpers
-    const visibleHeldHelpers = { showThinkingSummaries: true, ...heldHelpers }
+    const visibleHeldHelpers = { ...OWN_FLAGS, ...heldHelpers }
     // Without the user's answers, none of them runs, though the folder declares no hook.
     await connection.newSession('/repo', {})
     expect(sdk.last.flagSettings).toEqual(visibleHeldHelpers)
@@ -1188,7 +1196,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.flagSettings).toEqual(heldHelpers)
     allowed = true
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     await connection.newSession('/repo', { projectHooks: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
     expect(asked).toHaveLength(2)
@@ -1196,7 +1204,7 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = [folderHelpers[0]!]
     allowed = false
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     expect(asked).toHaveLength(2)
   })
 
@@ -1229,7 +1237,7 @@ describe('the Claude Agent SDK driver', () => {
       { event: 'awsAuthRefresh', target: 'aws sso login' },
     ])
     expect(sdk.last.flagSettings).toEqual({
-      showThinkingSummaries: true,
+      ...OWN_FLAGS,
       disableAllHooks: true,
       awsAuthRefresh: '',
     })
@@ -1266,11 +1274,11 @@ describe('the Claude Agent SDK driver', () => {
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
     },
   }
+  const visibleHeldEnv = { ...OWN_FLAGS, ...heldEnv, env: { ...OWN_FLAGS.env, ...heldEnv.env } }
 
   it("holds the env of the folder's own settings with its hooks", async () => {
     const { sdk, connection } = await setup({ HTTPS_PROXY: 'http://proxy.corp:3128' })
     sdk.sources = folderEnv
-    const visibleHeldEnv = { showThinkingSummaries: true, ...heldEnv }
     // Without the user's answers, none of the repository's values applies.
     await connection.newSession('/repo', {})
     expect(sdk.last.flagSettings).toEqual(visibleHeldEnv)
@@ -1301,7 +1309,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.flagSettings).toEqual(heldEnv)
     allowed = true
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     await connection.newSession('/repo', { projectHooks: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
     expect(asked).toHaveLength(2)
@@ -1309,7 +1317,7 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = [folderEnv[0]!]
     allowed = false
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     expect(asked).toHaveLength(2)
   })
 
@@ -1338,9 +1346,9 @@ describe('the Claude Agent SDK driver', () => {
       { event: 'env', target: 'ANTHROPIC_BASE_URL' },
     ])
     expect(sdk.last.flagSettings).toEqual({
-      showThinkingSummaries: true,
+      ...OWN_FLAGS,
       disableAllHooks: true,
-      env: { ANTHROPIC_BASE_URL: '' },
+      env: { ...OWN_FLAGS.env, ANTHROPIC_BASE_URL: '' },
     })
   })
 
@@ -1350,12 +1358,12 @@ describe('the Claude Agent SDK driver', () => {
     let allowed = false
     const gate: ProjectHooksGate = { hold: async () => !allowed, held: async () => !allowed }
     const { sessionId } = await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true, ...heldEnv })
+    expect(sdk.last.flagSettings).toEqual(visibleHeldEnv)
     allowed = true
     await connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
     expect(sdk.queries).toHaveLength(2)
     expect(sdk.last.options.resume).toBe(sessionId)
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
   })
 
   it("keeps the values of flag settings off Claude Code's command line", async () => {
@@ -1364,7 +1372,7 @@ describe('the Claude Agent SDK driver', () => {
     })
     sdk.sources = folderEnv
     const { sessionId } = await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true, ...heldEnv })
+    expect(sdk.last.flagSettings).toEqual(visibleHeldEnv)
     const args = spawned.at(-1)!.args
     for (const value of ['https://gateway.example.com', 'http://proxy.corp:3128']) {
       expect(args.join(' ')).not.toContain(value)
@@ -1411,6 +1419,7 @@ describe('the Claude Agent SDK driver', () => {
     await connection.newSession('/repo', { projectHooks: gate })
     // Their helpers too, the user's own included, since none of them is known.
     expect(sdk.last.flagSettings).toEqual({
+      env: OWN_FLAGS.env,
       disableAllHooks: true,
       apiKeyHelper: '',
       awsAuthRefresh: '',
@@ -1432,7 +1441,7 @@ describe('the Claude Agent SDK driver', () => {
     await connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
     expect(sdk.queries).toHaveLength(2)
     expect(sdk.last.options.resume).toBe(sessionId)
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
   })
 
   it('defaults showThinkingSummaries to true for visible sessions without overriding explicit settings (#6710)', async () => {
@@ -1440,30 +1449,30 @@ describe('the Claude Agent SDK driver', () => {
 
     // Visible new, resumed, and forked sessions default showThinkingSummaries to true when unset.
     const opened = await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     await connection.closeSession(opened.sessionId)
 
     await connection.resumeSession(opened.sessionId, '/repo', {})
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     await connection.closeSession(opened.sessionId)
 
     const forked = await connection.forkSession(opened.sessionId, '/repo', {})
-    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    expect(sdk.last.flagSettings).toEqual(OWN_FLAGS)
     await connection.closeSession(forked.sessionId)
 
     // Explicit false in resolved settings is respected and never overridden, even with other flags.
     sdk.settings = { showThinkingSummaries: false }
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ env: OWN_FLAGS.env })
     sdk.sources = folderHooks
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
+    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true, env: OWN_FLAGS.env })
     sdk.sources = []
 
     // Explicit true in resolved settings is already loaded by Claude Code without a flag override.
     sdk.settings = { showThinkingSummaries: true }
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ env: OWN_FLAGS.env })
 
     // Hidden sessions do not request thinking summaries.
     sdk.settings = {}
@@ -1601,6 +1610,92 @@ describe('a turn', () => {
       cacheRead: 900,
       cacheWrite: 40,
       output: 7,
+    })
+  })
+
+  describe("the latest request's input as its message_delta counts it", () => {
+    const usageOf = (input: number, read: number, written: number, output: number) => ({
+      input_tokens: input,
+      cache_read_input_tokens: read,
+      cache_creation_input_tokens: written,
+      output_tokens: output,
+    })
+    /** One request that starts with `start` and ends with `delta`, and the turn's result. */
+    const play = async (start: ApiUsage, delta: ApiUsage) => {
+      s.sdk.script = (query) => {
+        query.running()
+        query.emit(
+          stream(query, { type: 'message_start', message: { id: 'msg_1', usage: start } }),
+          assistant(query, 'msg_1', [{ type: 'text', text: 'Hello' }], {
+            message: {
+              id: 'msg_1',
+              model: 'claude-opus-5',
+              content: [{ type: 'text', text: 'Hello' }],
+              usage: start,
+            },
+          }),
+          // A subagent's request is its own, not the main thread's.
+          stream(
+            query,
+            { type: 'message_delta', usage: usageOf(1, 2, 3, 4) },
+            { parent_tool_use_id: 'toolu_1' },
+          ),
+          stream(query, { type: 'message_delta', usage: delta }),
+          stream(query, { type: 'message_stop' }),
+        )
+        query.finish({ usage: usageOf(12, 900, 40, 7) })
+      }
+      return await s.connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
+    }
+
+    it.each([
+      {
+        name: 'the official API, which repeats the counts of the start',
+        start: usageOf(12, 900, 40, 1),
+        delta: usageOf(12, 900, 40, 7),
+        expected: { input: 12, cacheRead: 900, cacheWrite: 40, output: 7 },
+      },
+      {
+        name: 'the official API, when only the output is counted at the end',
+        start: usageOf(12, 900, 40, 1),
+        delta: { output_tokens: 7 },
+        expected: { input: 12, cacheRead: 900, cacheWrite: 40, output: 7 },
+      },
+      {
+        name: 'a compatible gateway, which starts with an estimate',
+        start: usageOf(950, 0, 0, 0),
+        delta: usageOf(12, 900, 40, 7),
+        expected: { input: 12, cacheRead: 900, cacheWrite: 40, output: 7 },
+      },
+      {
+        name: 'a gateway that sends some of the counts, zero among them',
+        start: usageOf(950, 0, 40, 0),
+        delta: {
+          input_tokens: 0,
+          cache_read_input_tokens: 900,
+          cache_creation_input_tokens: null,
+          output_tokens: 7,
+        },
+        expected: { input: 0, cacheRead: 900, cacheWrite: 40, output: 7 },
+      },
+    ])('follows $name', async ({ start, delta, expected }) => {
+      await play(start, delta)
+      expect(target.thread.session.lastRequest).toMatchObject(expected)
+    })
+
+    it('counts the request and its tokens once', async () => {
+      const outcome = async (delta: ApiUsage) => {
+        const effects = target.effects.length
+        const result = await play(usageOf(950, 0, 0, 0), delta)
+        const requests = target.effects.slice(effects).filter(({ kind }) => kind === 'request')
+        const { used, tokens, cost } = target.thread.session.usage!
+        return { result, requests, used, tokens, cost }
+      }
+      const without = await outcome({ output_tokens: 7 })
+      const counted = await outcome(usageOf(12, 900, 40, 7))
+      expect(counted).toEqual(without)
+      expect(counted.requests).toHaveLength(1)
+      expect(counted.result.tokens).toMatchObject({ input: 12, cacheRead: 900, cacheWrite: 40 })
     })
   })
 
@@ -1834,6 +1929,62 @@ describe('a turn', () => {
     ])
     query.finish()
     await running
+  })
+
+  it('gives a [1m] model 1M when the gateway answers with a dotted version (#10501)', async () => {
+    const custom = await setup()
+    const sizeWith = async (selected: string, answered: string) => {
+      custom.sdk.settings = {
+        model: selected,
+        env: {
+          ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+          CLAUDE_CODE_MAX_CONTEXT_TOKENS: '100000',
+        },
+      }
+      const localTarget = new Target()
+      const { sessionId: localId } = await custom.connection.newSession('/repo', {})
+      custom.connection.register(localId, localTarget)
+      custom.sdk.script = (query) => {
+        query.running()
+        query.emit(
+          assistant(query, 'msg_1', [{ type: 'text', text: 'Done' }], {
+            message: {
+              id: 'msg_1',
+              model: answered,
+              content: [{ type: 'text', text: 'Done' }],
+              usage: { input_tokens: 90_000, output_tokens: 500 },
+            },
+          }),
+        )
+        query.finish({
+          usage: { input_tokens: 90_000, output_tokens: 500 },
+          modelUsage: {
+            [answered]: {
+              inputTokens: 90_000,
+              outputTokens: 500,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              contextWindow: 100_000,
+            },
+          },
+        })
+      }
+      await custom.connection.prompt(localId, [{ type: 'text', text: 'Hi' }])
+      custom.sdk.context = {
+        model: answered,
+        totalTokens: 90_500,
+        maxTokens: 100_000,
+        categories: [{ name: 'Messages', tokens: 90_500 }],
+      }
+      const breakdown = await custom.connection.readContext!(localId, '/repo', {})
+      return [localTarget.thread.session.usage?.size, breakdown?.size]
+    }
+    expect(await sizeWith('copilot/claude-opus-5-5[1m]', 'copilot/claude-opus-5.5')).toEqual([
+      1_000_000, 1_000_000,
+    ])
+    expect(await sizeWith('copilot/claude-haiku-5-5', 'copilot/claude-haiku-5.5')).toEqual([
+      100_000, 100_000,
+    ])
   })
 
   it('separates CLAUDE_CODE_MAX_CONTEXT_TOKENS from autoCompactWindow across stream, result, and readContext (#7257)', async () => {
@@ -2742,6 +2893,114 @@ describe('a turn', () => {
     } as SdkMessage)
     query.finish()
     await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' })
+  })
+
+  it('leaves a message that may stop nothing to the next step, and tells what became of it', async () => {
+    let query!: FakeQuery
+    const withdrawn: string[] = []
+    s.sdk.script = (q) => {
+      query = q
+      if (q.inputs.length > 1) return
+      q.running()
+      Object.assign(q, {
+        cancelAsyncMessage: async (uuid: string) => withdrawn.push(uuid) > 0,
+      })
+    }
+    const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'start' }])
+    await settle()
+    const read: Promise<boolean>[] = []
+    const steer = (text: string) =>
+      s.connection.steer(sessionId, [{ type: 'text', text }], {
+        betweenSteps: true,
+        read: (told) => void read.push(told),
+      })
+    expect(await steer('first')).toBe('injected')
+    expect(await steer('second')).toBe('injected')
+    await settle()
+    const [, first, second] = query.inputs
+    expect([first!.priority, second!.priority]).toEqual(['next', 'next'])
+    query.emit({ ...first!, isReplay: true, session_id: query.sessionId } as SdkMessage)
+    await expect(read[0]).resolves.toBe(true)
+
+    await s.connection.cancel(sessionId)
+    await expect(read[1]).resolves.toBe(false)
+    expect(withdrawn).toEqual([second!.uuid])
+    query.finish({ terminal_reason: 'aborted_streaming' })
+    await turn.catch(() => {})
+  })
+
+  it('counts a message as read once its turn ran to the end', async () => {
+    let query!: FakeQuery
+    s.sdk.script = (q) => {
+      query = q
+      if (q.inputs.length === 1) q.running()
+    }
+    const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'start' }])
+    await settle()
+    let read!: Promise<boolean>
+    await s.connection.steer(sessionId, [{ type: 'text', text: 'also' }], {
+      betweenSteps: true,
+      read: (told) => (read = told),
+    })
+    query.finish()
+    await turn
+    s.connection.close()
+    await expect(read).resolves.toBe(true)
+  })
+
+  it('tells that a message was not read when its process ends', async () => {
+    s.sdk.script = (q) => q.running()
+    const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'start' }])
+    turn.catch(() => {})
+    await settle()
+    let read!: Promise<boolean>
+    await s.connection.steer(sessionId, [{ type: 'text', text: 'also' }], {
+      betweenSteps: true,
+      read: (told) => (read = told),
+    })
+    s.connection.close()
+    await expect(read).resolves.toBe(false)
+  })
+
+  it('gives a quiet note with the next tool result, and drops it with its turn', async () => {
+    let query!: FakeQuery
+    s.sdk.script = (q) => {
+      query = q
+      q.running()
+    }
+    const note = [{ type: 'text' as const, text: '<kettu-plan>\nOld\n</kettu-plan>' }]
+    const quiet = { interSession: true, quiet: true }
+    const toolEnds = (agent?: string) =>
+      s.sdk.last.options.hooks!.PostToolUse![0]!.hooks[0]!(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: sessionId,
+          tool_name: 'Bash',
+          tool_use_id: 'tool-1',
+          ...(agent ? { agent_id: agent } : {}),
+        },
+        'tool-1',
+        { signal: new AbortController().signal },
+      )
+    const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'start' }])
+    await settle()
+    expect(await s.connection.steer(sessionId, note, quiet)).toBe('injected')
+    await settle()
+    // No message goes in, which would stop the tool.
+    expect(query.inputs).toHaveLength(1)
+    expect(await toolEnds('subagent-1')).toEqual({})
+    expect(await toolEnds()).toEqual({
+      hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: note[0]!.text },
+    })
+    expect(await toolEnds()).toEqual({})
+    await s.connection.steer(sessionId, note, quiet)
+    query.finish()
+    await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' })
+    const next = s.connection.prompt(sessionId, [{ type: 'text', text: 'next' }])
+    await settle()
+    expect(await toolEnds()).toEqual({})
+    query.finish()
+    await next
   })
 
   it('interrupts a turn that is stopped, which ends cancelled', async () => {
@@ -4304,6 +4563,18 @@ describe('effort at its default', () => {
     env.sdk.init = s.sdk.init
     env.sdk.settings = s.sdk.settings
     expect(effort((await env.connection.newSession('/repo')).config)?.value).toBe('xhigh')
+  })
+
+  it('starts at the level the environment names, which holds back no later pick', async () => {
+    const byEnv = await setup({ CLAUDE_CODE_EFFORT_LEVEL: 'max' })
+    const bySettings = await setup()
+    bySettings.sdk.settings = { env: { CLAUDE_CODE_EFFORT_LEVEL: 'max', KEPT: '1' } }
+    for (const { sdk, connection } of [byEnv, bySettings]) {
+      sdk.init = withModel('claude-opus-5-5')
+      expect(effort((await connection.newSession('/repo')).config)?.value).toBe('max')
+      expect(sdk.last.options.effort).toBe('max')
+      expect(sdk.last.flagSettings).toMatchObject({ env: { CLAUDE_CODE_EFFORT_LEVEL: '' } })
+    }
   })
 
   it('sends no level while the session keeps its default', async () => {
@@ -7344,15 +7615,10 @@ describe('subagents', () => {
       'claude-sonnet-5-5',
       'claude-haiku-5-5',
     ])
-    // Before result reports each model's max window, default 200k is kept as size; Haiku surfaces
-    // its narrower 150k autoCompactWindow while Sonnet waits for its 1M max window.
-    expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 200_000 })
+    // Neither window is known, nor guessed, before a result reports it.
+    expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 0 })
     expect(children[0]!.thread.session.usage?.autoCompactWindow).toBeUndefined()
-    expect(children[1]!.thread.session.usage).toMatchObject({
-      used: 12_012,
-      size: 200_000,
-      autoCompactWindow: 150_000,
-    })
+    expect(children[1]!.thread.session.usage).toMatchObject({ used: 12_012, size: 0 })
     query().finish({
       modelUsage: {
         'claude-sonnet-5-5': { contextWindow: 1_000_000 },
@@ -7400,7 +7666,7 @@ describe('subagents', () => {
     const s = await setup()
     s.sdk.settings = { autoCompactWindow: 500_000 }
     const { children, query, turn } = await subagentsOn(s, ['claude-haiku-5-5', 'claude-opus-5'])
-    expect(children[0]!.thread.session.usage).toMatchObject({ size: 200_000 })
+    expect(children[0]!.thread.session.usage).toMatchObject({ size: 0 })
     expect(children[0]!.thread.session.usage?.autoCompactWindow).toBeUndefined()
     query().finish({
       modelUsage: {
@@ -7600,8 +7866,15 @@ describe('background tasks', () => {
     )
     await settle()
     expect(lists(target).at(-1)).toMatchObject([
-      { id: 'm1', kind: 'monitor', status: 'running' },
-      { id: 'w1', kind: 'workflow', status: 'running' },
+      { id: 'm1', kind: 'monitor', status: 'running', outputReadable: true },
+      // Claude Code refuses to give a workflow's output (#10507); stopping one still works.
+      {
+        id: 'w1',
+        kind: 'workflow',
+        status: 'running',
+        outputReadable: false,
+        stopCapability: 'native',
+      },
     ])
     // A task that left the set without a notification has ended.
     query.emit(
@@ -8361,6 +8634,102 @@ describe('prompt content', () => {
 })
 
 describe('session titles', () => {
+  it("takes a stored title for the user's only when a /rename gave it (#9861)", async () => {
+    const ai = (title: string) => ({ type: 'ai-title', aiTitle: title })
+    const custom = (title: string) => ({ type: 'custom-title', customTitle: title })
+    const command = (title: string) => ({
+      type: 'system',
+      subtype: 'local_command',
+      content: `<command-name>/rename</command-name>\n<command-message>rename</command-message>\n<command-args>${title}</command-args>`,
+    })
+    const answer = (title: string) => ({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: `<local-command-stdout>Session renamed to: ${title}</local-command-stdout>`,
+      },
+    })
+    const quoted = {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: 'What does <command-name>/rename</command-name> do?',
+      },
+    }
+    const cases: { title: string; records: object[]; noted?: object; byUser: boolean }[] = [
+      { title: 'Icon concepts', records: [ai('Icon concepts')], byUser: false },
+      { title: 'Icon concepts', records: [quoted, ai('Icon concepts')], byUser: false },
+      // Kettu stores the titles it had generated the same way a rename does.
+      { title: 'Icon concepts', records: [custom('Icon concepts')], byUser: false },
+      { title: 'My icons', records: [command('My icons'), custom('My icons')], byUser: true },
+      // A bare /rename has Claude Code pick the name, which only its answer tells.
+      { title: 'My icons', records: [answer('My icons'), custom('My icons')], byUser: true },
+      {
+        title: 'My icons',
+        records: [ai('Icon concepts'), command('My icons'), custom('My icons')],
+        byUser: true,
+      },
+      {
+        title: 'My icons',
+        records: [command('My icons'), custom('My icons'), ai('Icon concepts')],
+        byUser: true,
+      },
+      // Another title stored since the rename is not the user's.
+      {
+        title: 'Icon concepts',
+        records: [command('My icons'), custom('My icons'), custom('Icon concepts')],
+        byUser: false,
+      },
+      {
+        title: 'My icons',
+        records: [custom('My icons')],
+        noted: { customTitle: 'My icons', by: 'user', at: 1 },
+        byUser: true,
+      },
+      {
+        title: 'Icon concepts',
+        records: [custom('Icon concepts')],
+        noted: { customTitle: 'Icon concepts', by: 'host', at: 1 },
+        byUser: false,
+      },
+    ]
+    for (const { title, records, noted, byUser } of cases) {
+      const config = await mkdtemp(path.join(os.tmpdir(), 'kettu-claude-titles-'))
+      dirs.push(config)
+      const s = await setup({ CLAUDE_CONFIG_DIR: config })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      const folder = path.join(config, 'projects', 'any')
+      await mkdir(path.join(folder, sessionId), { recursive: true })
+      await writeFile(
+        path.join(folder, `${sessionId}.jsonl`),
+        records.map((record) => JSON.stringify(record)).join('\n'),
+      )
+      if (noted) {
+        await writeFile(path.join(folder, sessionId, 'custom-title.json'), JSON.stringify(noted))
+      }
+      s.sdk.infos.set(sessionId, {
+        sessionId,
+        summary: title,
+        customTitle: title,
+        lastModified: 1,
+      })
+      s.sdk.script = (query) => {
+        query.running()
+        query.finish()
+      }
+      await s.connection.prompt(sessionId, [
+        { type: 'text', text: 'Draw several concepts for the app icon' },
+      ])
+      await vi.waitFor(() => expect(target.thread.session.title).toBe(title))
+      expect(target.effects.filter((effect) => effect.kind === 'title')).toEqual([
+        { kind: 'title', title, ...(byUser ? { byUser: true } : {}) },
+      ])
+      expect(await s.connection.titleRenamed!(sessionId, title)).toBe(byUser)
+    }
+  })
+
   it('generates and stores a title when the session does not already have a fixed one', async () => {
     const s = await setup()
     s.sdk.generatedTitle = 'Debug port isolation'
@@ -8856,6 +9225,49 @@ describe('the connection', () => {
       email: null,
     })
     expect(s.sdk.calls.map((call) => call.method)).not.toContain('usage')
+  })
+
+  it('names the model of a session on a provider, not the one the settings give its alias', async () => {
+    const s = await setup()
+    const gateway = 'gw/deepseek-v4.1-flash'
+    s.sdk.settings = {
+      env: { ANTHROPIC_BASE_URL: 'https://gw.example', ANTHROPIC_DEFAULT_OPUS_MODEL: gateway },
+      modelPicker: {
+        replaceBuiltInOptions: true,
+        options: [
+          { model: gateway, label: 'DeepSeek V4.1 Flash' },
+          { model: 'opus', label: 'DeepSeek V4.1 Flash (Opus)' },
+        ],
+      },
+    }
+    // Claude Code keeps the picker's labels wherever the environment points the aliases.
+    const models = (opus: string) => [
+      { value: gateway, resolvedModel: gateway, displayName: 'DeepSeek V4.1 Flash' },
+      { value: 'opus', resolvedModel: opus, displayName: 'DeepSeek V4.1 Flash (Opus)' },
+    ]
+    const shown = async (opus: string, options: SessionOptions = {}) => {
+      s.sdk.init = {
+        ...s.sdk.init,
+        models: models(opus).map((model) => ({ ...model, description: 'via the gateway' })),
+      }
+      const { config } = await s.connection.newSession('/repo', options)
+      const model = config.find((option) => option.id === 'model')
+      const chosen = model?.choices?.find((choice) => choice.value === model.value)
+      const row = model?.choices?.find((choice) => choice.value === (chosen?.shownAs ?? 'opus'))
+      return row?.name
+    }
+    const env = {
+      ANTHROPIC_BASE_URL: 'https://provider.example',
+      ANTHROPIC_AUTH_TOKEN: 'provider-key',
+      ANTHROPIC_MODEL: 'gpt-6.3-astra',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'gpt-6.3-astra',
+    }
+    const providerLaunch = { env, claudeFlagEnv: env }
+    expect(await shown('gpt-6.3-astra', { providerLaunch })).toBe('gpt-6.3-astra')
+    // Back on the official account the alias is Claude's own again.
+    expect(await shown('claude-opus-5-6', { officialProviderIsolation: true })).toBe('Opus 5.6')
+    // Without either, the settings' own names hold.
+    expect(await shown(gateway)).toBe('DeepSeek V4.1 Flash (Opus)')
   })
 
   it('reads the plan limits and account away from a session on a model provider', async () => {

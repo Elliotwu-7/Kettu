@@ -50,6 +50,7 @@ import {
   type Schedule,
 } from '@shared/routines'
 import { joinedHold, routineHoldOf } from '@shared/routine-hold'
+import type { RoutineWaitReason } from '@shared/routine-wait'
 import { validateSchedule, type ScheduleProblem } from '@shared/schedule'
 import type {
   ConfigOption,
@@ -354,7 +355,8 @@ export interface RoutineToolsDeps {
   create(draft: RoutineDraft, by: RoutineHold | null): Promise<RoutineView>
   update(routineId: string, changes: RoutineChanges, by: RoutineHold | null): Promise<RoutineView>
   delete(routineId: string): Promise<void>
-  runNow(routineId: string, by: RoutineHold | null): Promise<RoutineRun>
+  /** `sessionId` is the session whose agent asks for the run. */
+  runNow(routineId: string, by: RoutineHold | null, sessionId: string): Promise<RoutineRun>
   /** What a Routine keeps of the session's turn; null for one that is the owner's own. */
   holdOf?(sessionId: string): RoutineHold | null
   /** The agents of this host. */
@@ -443,6 +445,13 @@ const ACTION_WORDS: Record<
   update: { tool: UPDATE_ROUTINE, button: 'Change', done: 'changed', verb: 'change' },
   delete: { tool: DELETE_ROUTINE, button: 'Delete', done: 'deleted', verb: 'delete' },
   run: { tool: RUN_ROUTINE, button: 'Run', done: 'run', verb: 'run' },
+}
+
+const WAIT_WORDS: Record<RoutineWaitReason, string> = {
+  plan_limit: "its agent's plan limit",
+  overlap: 'its last run to end',
+  bot_slots: 'a free slot of its Bot',
+  bot_daily: "its Bot's daily limit to start over",
 }
 
 const LEVEL_WORDS: Record<PermissionScope['level'], string> = {
@@ -873,6 +882,9 @@ export class RoutineTools {
         : view.state === 'done'
           ? 'off, its one run done'
           : view.state
+    const owes = view.waiting
+      ? `, still to run once, waiting for ${WAIT_WORDS[view.waiting.for]}`
+      : ''
     const next = view.nextRunAt === null ? '' : `, next run ${localTime(view.nextRunAt)}`
     const model = [card.model, card.effort].filter(Boolean).join(', ')
     const run = view.activeRun ?? view.lastRun
@@ -914,7 +926,7 @@ export class RoutineTools {
       (view.botId ? `Bot workspace (${bot?.name ?? view.botId})` : "the Routine's own folder")
     const inheritSuffix = view.inheritBotAgent && bot ? ', inherits Bot' : ''
     const line =
-      `- ${view.id} "${view.name}": ${state}${next}\n` +
+      `- ${view.id} "${view.name}": ${state}${owes}${next}\n` +
       `  schedule: ${scheduleText(schedule)}\n` +
       `  ${botPrefix}` +
       `agent ${card.agentId} (${this.agentName(card.agentId)}${model ? `, ${model}` : ''}${inheritSuffix}); ` +
@@ -929,6 +941,7 @@ export class RoutineTools {
         name: view.name,
         state: view.state,
         enabled: view.enabled,
+        waitingFor: view.waiting?.for ?? null,
         botId: view.botId ?? null,
         bot: bot ? { id: bot.id, handle: bot.handle, name: bot.name } : null,
         inheritBotAgent: view.inheritBotAgent === true,
@@ -1601,7 +1614,7 @@ export class RoutineTools {
         ...heldAsk(view, by),
       },
       apply: async () => {
-        const run = await this.deps.runNow(view.id, by)
+        const run = await this.deps.runNow(view.id, by, caller.sessionId)
         const queued =
           run.status === 'queued'
             ? ` It waits for a free slot, since at most ${WORKING_RUNS} runs work at once.`

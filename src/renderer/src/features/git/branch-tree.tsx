@@ -22,10 +22,12 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
+import { GIT_MENU_CLASS } from './parts/menu'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { Separator } from '@renderer/components/ui/separator'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Spinner } from '@renderer/components/ui/spinner'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { sessionLinkProps, useLinkSessionId } from '@renderer/features/session/open-link'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { fullTime, longAgo } from '@renderer/lib/format'
@@ -36,7 +38,8 @@ import { cn } from '@renderer/lib/utils'
 import { forgeToolStateOf, useGitStore } from '@renderer/stores/git'
 import { CopyButton } from './copy-button'
 import { disclosureKeys } from './popover-keys'
-import { ChangeRow, Count, ErrorRow, LineCounts, LoadingRows, PartHead, ROW } from './rows'
+import { LineCounts } from './parts/counts'
+import { ChangeRow, Count, ErrorRow, GIT_FOCUS_ROW, LoadingRows, PartHead, ROW } from './rows'
 import { pushFromPopover } from './steps'
 import { useCommitCards, type Cards } from './commit-cards'
 import { planSync, pushTargetOf, PUSH_LABEL, PUSHING, type OperationKind } from './sync'
@@ -52,7 +55,7 @@ export const TREE_GRID = 'grid grid-cols-[18px_minmax(0,1fr)_auto] items-center 
 type DotKind = 'local' | 'pushed' | 'pull' | 'gap' | 'base'
 
 const DOT: Record<DotKind, string> = {
-  local: 'bg-(--composer-card) shadow-[0_0_0_1.5px_var(--primary-foreground)]',
+  local: 'bg-(--composer-card) shadow-[0_0_0_1.5px_var(--control-on)]',
   pushed: 'bg-(--text-tertiary) shadow-[0_0_0_1.5px_var(--text-tertiary)]',
   pull: 'bg-(--composer-card) shadow-[0_0_0_1.5px_var(--warning)]',
   gap: 'top-[calc(50%-1.5px)] left-1.5 size-1 bg-(--text-placeholder)',
@@ -254,6 +257,7 @@ export function PushLine({
   action,
   busy,
   label,
+  counted = true,
   onPush,
 }: {
   status: GitStatus
@@ -265,6 +269,8 @@ export function PushLine({
   action: OperationKind | null
   busy: boolean
   label: string
+  /** Off where another part of the view has the number already. */
+  counted?: boolean
   onPush: () => void
 }) {
   const { t } = useTranslation('git')
@@ -279,7 +285,7 @@ export function PushLine({
           className={cn(
             'relative z-1 inline-flex h-5.5 min-w-0 items-center gap-1.5 rounded-full bg-surface px-2.25 text-caption whitespace-nowrap text-secondary shadow-outline',
             attention &&
-              'bg-[color-mix(in_srgb,var(--primary-foreground)_9%,var(--bg-surface))] text-(--primary-foreground) shadow-[0_0_0_1px_color-mix(in_srgb,var(--primary-foreground)_22%,transparent)]',
+              'bg-[color-mix(in_srgb,var(--control-on)_9%,var(--bg-surface))] text-link shadow-[0_0_0_1px_color-mix(in_srgb,var(--control-on)_22%,transparent)]',
           )}
         >
           {!hasRemote ? (
@@ -296,13 +302,15 @@ export function PushLine({
             <>
               <Glyph icon={CloudUploadIcon} size={12} className="shrink-0" />
               <span className="font-mono">{remote}</span>
-              <span className="truncate">· {t('tree.onlyHere', { count: localCount })}</span>
+              {counted && (
+                <span className="truncate">· {t('tree.onlyHere', { count: localCount })}</span>
+              )}
             </>
           ) : behind > 0 ? (
             <>
               <Glyph icon={CloudUploadIcon} size={12} className="shrink-0" />
               <span className="font-mono">{remote}</span>
-              <span className="truncate">· {t('tree.behind', { count: behind })}</span>
+              {counted && <span className="truncate">· {t('tree.behind', { count: behind })}</span>}
             </>
           ) : (
             <>
@@ -322,7 +330,7 @@ export function PushLine({
               disabled={busy}
               aria-busy={busy || undefined}
               onClick={onPush}
-              className="px-2 text-(--primary-foreground) hover:text-(--primary-foreground) disabled:opacity-100"
+              className="px-2 text-link hover:text-link-hover disabled:opacity-100"
             >
               {busy ? <Spinner className="size-3" /> : <Glyph icon={CloudUploadIcon} size={12} />}
               {label}
@@ -381,11 +389,12 @@ export function CommitRow({
   const details = useCommit(status.projectPath, commit.oid, open || pane)
   const remoteHost = remoteHostOf(status.remote)
   const commitUrl = remoteCommitUrl(status.remote, commit.oid)
-  const copy = (text: string) => void navigator.clipboard.writeText(text)
+  const copy = (text: string, done?: () => void) => void copyOrTell(text, done)
   const copyId = (): void => {
-    copy(commit.oid)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1500)
+    copy(commit.oid, () => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    })
   }
   return (
     <>
@@ -404,7 +413,7 @@ export function CommitRow({
                   className={cn(
                     ROW,
                     TREE_GRID,
-                    pane ? 'items-start py-1.25 focus:bg-hover' : 'min-h-7',
+                    pane ? cn('items-start py-1.25', GIT_FOCUS_ROW) : 'min-h-(--git-row-height)',
                   )}
                   aria-expanded={open}
                   onClick={toggle}
@@ -479,7 +488,7 @@ export function CommitRow({
             </HoverCardContent>
           </HoverCard>
         </ContextMenuTrigger>
-        <ContextMenuContent>
+        <ContextMenuContent className={GIT_MENU_CLASS}>
           <ContextMenuItem onClick={copyId}>
             <Glyph icon={Copy01Icon} />
             {t('timeline.copyId')}

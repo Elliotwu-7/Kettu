@@ -14,6 +14,8 @@ import {
   writeLog,
 } from '@shared/log/process-log'
 import { createLogger } from './log'
+import { takePageLoad } from './page-load'
+import { memorySuspensionProblem } from './process-control'
 import { readPendingUpdateVersion, updaterCacheDir } from './update-cache'
 import {
   clearUpdateHandoff,
@@ -192,6 +194,8 @@ export function openAppLog(ownUserData: string | null, debug: boolean): void {
     verbose: verboseRun,
     debug: debugRun,
   })
+  const problem = memorySuspensionProblem()
+  if (problem) log.warn(`macOS may suspend Kettu when memory runs out: ${problem}`)
 }
 
 /** Remembers whether the last run ended without quitting, and marks this one as running. */
@@ -283,6 +287,8 @@ export function watchProcesses(): void {
     log.error(
       `The page ${safeUrl(webContents)} lost its process: ${details.reason} (exit code ${details.exitCode})`,
     )
+    const load = takePageLoad(webContents)
+    if (load) log.warn('What the page held before', { ...load })
   })
   app.on('child-process-gone', (_event, details) => {
     if (details.reason === 'clean-exit') return

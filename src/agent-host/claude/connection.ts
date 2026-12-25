@@ -11,7 +11,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { AgentAccount, ContextBreakdown, PlanLimit } from '@shared/agent-host'
-import { canonicalClaudeModel } from '@shared/agents'
 import { carriedEffort, carriedLevel } from '@shared/effort'
 import { mcpCallOf } from '@shared/mcp-call'
 import type { Platform } from '@shared/platform'
@@ -35,6 +34,7 @@ import {
   type OwnTitles,
   type PermissionAnswer,
   type PromptBlock,
+  type PromptOptions,
   type PromptResult,
   type RewindPoint,
   type RewoundSession,
@@ -56,6 +56,7 @@ import {
   firstUserMessage,
   isPreambleSummaryTitle,
   mergeConfig,
+  renamedByMessage,
   repeatsFirstMessage,
   titleWithoutAhead,
   toolEntryId,
@@ -72,6 +73,7 @@ import { versionAtLeast } from '../versions'
 import {
   autoCompactWindow,
   compactWindows,
+  contextModelKey,
   hasOneMillionContextSuffix,
   resolveContextWindow,
   type CompactWindows,
@@ -86,22 +88,17 @@ import {
   DEFAULT_EFFORT,
   DEFAULT_MODEL,
   defaultModeFromSettings,
+  EFFORT_ENV,
   effortLevelsForModel,
   modelInfo,
   OPTION_IDS,
   resolveListedModel,
   settingsModel,
+  startingEffort,
   type InheritedEffort,
   type SessionChoices,
 } from './config'
-import {
-  ClaudeMapper,
-  DEFAULT_CONTEXT_WINDOW,
-  mapCommands,
-  MODE_OPTION_ID,
-  SYNTHETIC_MODEL,
-  type Delivery,
-} from './mapper'
+import { ClaudeMapper, mapCommands, MODE_OPTION_ID, SYNTHETIC_MODEL, type Delivery } from './mapper'
 import {
   ANSWER_IN_REPLY,
   answeredMode,
@@ -118,7 +115,10 @@ import {
   QUESTIONS_SKIPPED,
   REJECTED,
 } from './permissions'
+import { ownItemsOff } from './own-items'
 import { mcpPreToolUseMatcher, writeOptionHook } from './pre-tool-use'
+import { leaveNote, noteHook } from './quiet-notes'
+import { followSteer, loseSteers, steersRead, turnSettled, withdrawSteers } from './unread-steers'
 import { findClaudeTranscript } from '../prompt-cache'
 import { ReplayGate } from '../replay-pace'
 import { claudeRequestError, isProviderKeyError } from './request-errors'
@@ -129,6 +129,7 @@ import { readSettings } from '../settings-file'
 import { applyEntrypoint, usesCustomClaudeEndpoint } from './entrypoint'
 import { removeFlagSettings, writeFlagSettings, writeMcpConfig } from './flag-settings'
 import { buildOfficialClaudeIsolationEnv } from '../providers/adapters'
+import { namedAsLaunched } from './model-rows'
 import { RESOURCE_NOT_FOUND, startsAsNew } from './no-history'
 import { folderHooks, heldEnv, heldHelpers } from './project-hooks'
 import { declaredServers } from './project-mcp'
@@ -154,6 +155,7 @@ import {
   transcriptRecords,
   type TranscriptRecord,
 } from './rewind'
+import { titleGivenByUser } from './title-source'
 import { TerminalCommands } from './terminal-commands'
 import { askedQuestions, toolView } from './tools'
 import type {
@@ -1177,6 +1179,8 @@ export class ClaudeConnection implements AgentConnection {
         ownTitles: 'sent',
         logout: true,
         steering: true,
+        quietSteering: true,
+        stepSteering: true,
         rewind: true,
         additionalDirectories: true,
         mcpHttp: true,
@@ -1707,10 +1711,7 @@ export class ClaudeConnection implements AgentConnection {
       },
       nativeTitleFailed: false,
       ultracodeDefault: settings.known ? settings.values.ultracode === true : null,
-      inheritedEffort: {
-        env: this.env.CLAUDE_CODE_EFFORT_LEVEL,
-        modelSettings: settings.values.modelSettings,
-      },
+      inheritedEffort: { modelSettings: settings.values.modelSettings },
       customEffortLevels: options.providerLaunch?.effortLevels,
       quiet: how.quiet === true,
       process: null,
@@ -1789,6 +1790,14 @@ export class ClaudeConnection implements AgentConnection {
         cliPlatform,
       )
     }
+    const home = this.env.HOME || this.env.USERPROFILE || os.homedir()
+    const configDir = this.env[CONFIG_DIR] || path.join(home, '.claude')
+    const strict = bare || options.leaveOwnOut === true
+    if (strict && !bare) {
+      const read = (from: SettingSource[]) => this.settings(cwd, from)
+      const skillNames = readSkillNamesFromDir
+      Object.assign(flags, await ownItemsOff({ cwd, home, configDir, read, skillNames }))
+    }
     // A page's question, a limits read, and hidden title/translation sessions take none of the
     // user's settings except how they sign in and which models they offer: without sign-in a
     // gateway's token goes unseen, limits read as a plan's, and titles or translations fail to
@@ -1821,6 +1830,17 @@ export class ClaudeConnection implements AgentConnection {
       ...settings.values,
       env: { ...baseSettingsEnv, ...flagEnv },
     }
+    // Claude Code runs every request at this variable's level, whatever level the session picks, and
+    // reads it again whenever its settings change. The session only starts at it.
+    const pinnedEffort = effectiveClaudeEnv(
+      env as Env,
+      effectiveTitleSettings,
+      EFFORT_ENV,
+      cliPlatform,
+    )?.toLowerCase()
+    if (pinnedEffort || !hidden) flags.env = { ...flagEnv, [EFFORT_ENV]: '' }
+    session.inheritedEffort = { ...session.inheritedEffort, env: pinnedEffort }
+    const startEffort = startingEffort(pinnedEffort, session.customEffortLevels)
     session.provider = providerKey((name) =>
       effectiveClaudeEnv(env as Env, effectiveTitleSettings, name, cliPlatform),
     )
@@ -2039,7 +2059,7 @@ export class ClaudeConnection implements AgentConnection {
             },
       // Hidden utility sessions (`sample`, `titles`) get no tools or user MCP servers at all.
       tools: bare ? [] : { type: 'preset', preset: 'claude_code' },
-      ...(bare ? { strictMcpConfig: true } : {}),
+      ...(strict ? { strictMcpConfig: true } : {}),
       // Do not pass bare mcp__* entries in allowedTools: the SDK emits
       // CLAUDE_SDK_CAN_USE_TOOL_SHADOWED and bypasses canUseTool and permission plugins.
       // Auto-allowed MCP tools are approved via PreToolUse (with canUseTool fallback).
@@ -2054,6 +2074,7 @@ export class ClaudeConnection implements AgentConnection {
         this.elicit(session, request, requestId, signal),
       hooks: {
         ...(preToolUseHooks.length > 0 ? { PreToolUse: preToolUseHooks } : {}),
+        ...(bare ? {} : { PostToolUse: [noteHook(() => session.turn)] }),
         PostModelSwitch: [
           {
             hooks: [
@@ -2082,6 +2103,7 @@ export class ClaudeConnection implements AgentConnection {
         ],
       },
       ...(plugins.length > 0 ? { plugins } : {}),
+      ...(startEffort ? { effort: startEffort } : {}),
       ...(settingsFile ? { settings: settingsFile } : {}),
       extraArgs: {
         'replay-user-messages': null,
@@ -2109,8 +2131,6 @@ export class ClaudeConnection implements AgentConnection {
     session.query = query
     this.context.hooks.traffic('out', { method: 'query', sessionId, resume: how.resume })
     const reading = this.read(session, query)
-    const home = this.env.HOME || this.env.USERPROFILE || os.homedir()
-    const configDir = this.env[CONFIG_DIR] || path.join(home, '.claude')
     const diskSkills = bare
       ? Promise.resolve(new Set<string>())
       : scanClaudeSkillsOnDisk(cwd, home, configDir, options.localPlugins).catch(
@@ -2146,7 +2166,11 @@ export class ClaudeConnection implements AgentConnection {
       const accountSettings = forwardedUserSettings ?? (held ? {} : settings.values)
       this.reportAccount(init.account, accountSettings)
     }
-    session.models = init.models ?? []
+    session.models = namedAsLaunched(
+      init.models ?? [],
+      settings.values.modelPicker,
+      providerFlagEnv ?? {},
+    )
     const model =
       options.providerLaunch?.claudeFlagEnv?.ANTHROPIC_MODEL ??
       (typeof settings.values.model === 'string'
@@ -2155,7 +2179,7 @@ export class ClaudeConnection implements AgentConnection {
           ? flags.model
           : (this.env.ANTHROPIC_MODEL ?? null))
     session.choices.model = settingsModel(session.models, model)
-    if (typeof settings.values.effortLevel === 'string') {
+    if (typeof settings.values.effortLevel === 'string' && !startEffort) {
       session.choices.effort = settings.values.effortLevel
     }
     session.choices.fast = init.fast_mode_state !== undefined && init.fast_mode_state !== 'off'
@@ -2294,8 +2318,8 @@ export class ClaudeConnection implements AgentConnection {
       this.scheduled(session, 0)
     }
     const turn = session.turn
-    if (!turn) return
-    if (!current && session.query) return
+    if (current || !session.query) loseSteers(session)
+    if (!turn || (!current && session.query)) return
     session.turn = null
     this.clearTurnTimers(turn)
     if (this.done) turn.reject(this.closedError())
@@ -2402,6 +2426,7 @@ export class ClaudeConnection implements AgentConnection {
       }
     } else if (message.type === 'user') {
       const user = message as UserMessage
+      if (user.isReplay) steersRead(session, [user.uuid])
       // 某些 CLI 路径在后台任务完成后可能跳过 init/running 直接回放 <task-notification> 唤醒新一轮。
       if (!turn && !session.options.hidden && isTaskNotificationUser(user)) {
         turn = this.agentTurn(session)
@@ -2823,6 +2848,7 @@ export class ClaudeConnection implements AgentConnection {
     const aborted =
       result.terminal_reason === 'aborted_streaming' || result.terminal_reason === 'aborted_tools'
     const resultUuids = resultMessageUuids(result)
+    steersRead(session, resultUuids)
     if (!aborted) {
       if (resultUuids.length > 0) {
         for (const uuid of resultUuids) turn.pendingSteers.delete(uuid)
@@ -2979,7 +3005,7 @@ export class ClaudeConnection implements AgentConnection {
     this.clearTurnTimers(turn)
     turn.resultSettling = false
     turn.awaitingSteer = false
-    turn.pendingSteers.clear()
+    turnSettled(session, turn)
     for (const delivery of session.mapper.workSettled()) this.deliver(delivery)
     if (turn.error && !turn.cancelled) {
       // A turn that failed for its sign-in or key reopens its query, which reads them again.
@@ -3037,12 +3063,16 @@ export class ClaudeConnection implements AgentConnection {
     const query = session.query
     let title: string | null = null
     let generated = false
+    let byUser = false
     try {
       const info = await this.withConfigDir(() =>
         sdk.getSessionInfo(session.id, { dir: session.cwd }),
       )
       const stored = info?.customTitle?.trim() ? info.customTitle : null
-      if (stored && !repeatsFirstMessage(stored, asked)) title = stored
+      if (stored && !repeatsFirstMessage(stored, asked)) {
+        title = stored
+        byUser = (await this.titleRenamed(session.id, stored)) === true
+      }
       if (!title && query?.generateSessionTitle && this.canGenerateSessionTitle(session)) {
         generated = true
         // Not persisted yet: a title that only repeats the message must not block the next ask.
@@ -3062,7 +3092,7 @@ export class ClaudeConnection implements AgentConnection {
     }
     if (session.titleText === null) return
     const value = title ? titleWithoutAhead(title).replace(/\s+/g, ' ').trim() : ''
-    if (!value || !this.keepTitle(session, value, asked, !generated)) {
+    if (!value || !this.keepTitle(session, value, asked, byUser)) {
       // The same text gets one answer. Text that arrived while asking, after a repeat, is asked.
       if (!value || session.titleRev === rev) session.titleForRev = session.titleRev
       if (generated && !value && session.titleConfig.customGateway) {
@@ -3084,11 +3114,17 @@ export class ClaudeConnection implements AgentConnection {
     }
   }
 
-  /**
-   * Whether `value` says more than the message it came from, and so can replace the title. A
-   * `stored` one is Claude Code's custom title, which a `/rename` gives.
-   */
-  private keepTitle(session: Session, value: string, asked: string, stored: boolean): boolean {
+  /** Whether the user gave the open session `title` with `/rename`; null when it cannot be read. */
+  async titleRenamed(sessionId: string, title: string): Promise<boolean | null> {
+    const session = this.sessions.get(sessionId)
+    if (!session) return null
+    const root = path.join(this.configFolder(), 'projects')
+    const file = await findClaudeTranscript(root, session.cwd, sessionId)
+    return file === null ? null : titleGivenByUser(file, title).catch(() => null)
+  }
+
+  /** Whether `value` says more than the message it came from, and so can replace the title. */
+  private keepTitle(session: Session, value: string, asked: string, byUser: boolean): boolean {
     if (repeatsFirstMessage(value, asked)) return false
     let accepted = false
     this.deliver({
@@ -3103,9 +3139,10 @@ export class ClaudeConnection implements AgentConnection {
           return { patches: [], effects: [] }
         }
         accepted = true
+        const renamed = byUser || renamedByMessage(value, ctx.thread)
         return {
           patches: [{ op: 'session.update', changes: { title: value, updatedAt: ctx.now } }],
-          effects: [{ kind: 'title', title: value, ...(stored ? { byUser: true as const } : {}) }],
+          effects: [{ kind: 'title', title: value, ...(renamed ? { byUser: true as const } : {}) }],
         }
       },
     })
@@ -3327,10 +3364,10 @@ export class ClaudeConnection implements AgentConnection {
     }
   }
 
-  private send(session: Session, blocks: readonly PromptBlock[], priority?: 'now'): string {
+  private send(session: Session, blocks: readonly PromptBlock[], at?: 'now' | 'next'): string {
     const content = promptContent(blocks)
     this.context.hooks.traffic('out', {
-      method: priority ? 'steer' : 'prompt',
+      method: at ? 'steer' : 'prompt',
       sessionId: session.id,
       blocks: content.map((block) => block.type),
     })
@@ -3346,7 +3383,7 @@ export class ClaudeConnection implements AgentConnection {
       parent_tool_use_id: null,
       uuid,
       session_id: session.id,
-      ...(priority ? { priority } : {}),
+      ...(at ? { priority: at } : {}),
     })
     return uuid
   }
@@ -3666,6 +3703,7 @@ export class ClaudeConnection implements AgentConnection {
   async steer(
     sessionId: string,
     prompt: readonly PromptBlock[],
+    options?: PromptOptions,
   ): Promise<'injected' | 'promptRequired'> {
     const session = this.sessions.get(sessionId)
     if (
@@ -3684,8 +3722,9 @@ export class ClaudeConnection implements AgentConnection {
     ) {
       return 'promptRequired'
     }
-    const uuid = this.send(session, prompt, 'now')
-    session.turn.pendingSteers.add(uuid)
+    if (options?.quiet) return leaveNote(session.turn, prompt)
+    const uuid = this.send(session, prompt, options?.betweenSteps ? 'next' : 'now')
+    session.turn.pendingSteers.add(followSteer(session, uuid, options))
     return 'injected'
   }
 
@@ -3712,6 +3751,7 @@ export class ClaudeConnection implements AgentConnection {
       return
     }
     this.context.hooks.traffic('out', { method: 'interrupt', sessionId })
+    withdrawSteers(session, session.query)
     await session.query.interrupt()
     if (session.turn === turn && !session.busy) {
       this.settle(session)
@@ -4832,7 +4872,7 @@ function mainModelWithSuffix(session: Session, observed: string | null): string 
     !hasOneMillionContextSuffix(observed) &&
     choice &&
     hasOneMillionContextSuffix(choice) &&
-    canonicalClaudeModel(choice) === canonicalClaudeModel(observed)
+    contextModelKey(choice) === contextModelKey(observed)
   ) {
     return choice
   }
@@ -4859,7 +4899,7 @@ function ownWindow(totals: Record<string, ModelUsage> | undefined, model: string
   const exact = positiveContextWindow(totals[model]?.contextWindow)
   if (exact !== null) return exact
   const lower = model.toLowerCase()
-  const canonical = canonicalClaudeModel(model)
+  const canonical = contextModelKey(model)
   const wanted1m = hasOneMillionContextSuffix(model)
   let suffixMatch: number | null = null
   let canonicalFallback: number | null = null
@@ -4867,7 +4907,7 @@ function ownWindow(totals: Record<string, ModelUsage> | undefined, model: string
     const size = positiveContextWindow(usage.contextWindow)
     if (size === null) continue
     if (key.toLowerCase() === lower) return size
-    if (canonicalClaudeModel(key) !== canonical) continue
+    if (contextModelKey(key) !== canonical) continue
     if (hasOneMillionContextSuffix(key) === wanted1m && suffixMatch === null) suffixMatch = size
     else if (canonicalFallback === null) canonicalFallback = size
   }
@@ -4881,7 +4921,7 @@ function usageOutput(
   window: ResolvedContextWindow | null,
 ): MapperOutput {
   const previous = ctx.thread.session.usage
-  const size = window?.size ?? previous?.size ?? DEFAULT_CONTEXT_WINDOW
+  const size = window?.size ?? previous?.size ?? 0
   const rawCompact =
     window !== null ? window.autoCompactWindow : (previous?.autoCompactWindow ?? null)
   const autoCompactWindow =

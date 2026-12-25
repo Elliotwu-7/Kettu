@@ -15,6 +15,8 @@ export const THEME_COLOR_TOKENS = [
   '--text-primary',
   '--text-secondary',
   '--text-tertiary',
+  '--link',
+  '--link-hover',
   '--focus',
   '--primary-from',
   '--primary-hover-from',
@@ -54,15 +56,4 @@ export function readFrameTheme(names: readonly string[]): FrameThemeValues {
     if (value) tokens[name] = value
   }
   return { mode: dark ? 'dark' : 'light', tokens }
-}
-
-/** Calls `changed` whenever the window's theme may be another one, until it is taken back. */
-export function watchFrameTheme(changed: () => void): () => void {
-  if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return () => {}
-  const observer = new MutationObserver(changed)
-  observer.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ['data-theme', 'class', 'style'],
-  })
-  return () => observer.disconnect()
 }

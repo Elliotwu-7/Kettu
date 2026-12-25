@@ -4,7 +4,9 @@
 
 import { promisify } from 'node:util'
 import { gunzip as gunzipCallback } from 'node:zlib'
+import { hostFetch } from '../network'
 import type { HostMessage } from '../i18n'
+import { downloadFailure } from '../download-failure'
 import { LocalizedError } from '../localized-error'
 
 const gunzip = promisify(gunzipCallback)
@@ -74,7 +76,7 @@ const HEAD_TIMEOUT_MS = 15_000
  */
 export async function branchHead(
   source: { owner: string; repo: string; branch: string },
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<BranchHead> {
   const url = `https://api.github.com/repos/${source.owner}/${source.repo}/commits/${encodeURIComponent(source.branch)}`
   let response: Response
@@ -124,11 +126,20 @@ export interface Tarball {
 // An entity tag as HTTP writes one, short enough to keep.
 const ETAG = /^(W\/)?"[\x21\x23-\x7e]{1,256}"$/
 
+/** The error for a request to GitHub that nothing, or not everything, came back for. */
+export function unreachable(error: unknown, url: string, answer?: Response): LocalizedError {
+  const { message, log } = downloadFailure(error, url, answer)
+  return new LocalizedError(
+    { key: 'marketSkills.github.unreachable', params: { reason: message } },
+    { cause: error, logParams: { reason: log } },
+  )
+}
+
 /** Downloads a tarball, refusing one larger than the limit. */
 export async function downloadTarball(
   url: string,
   limits: TarLimits,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<Buffer> {
   return (await fetchTarball(url, limits, null, fetcher))!.gz
 }
@@ -141,7 +152,7 @@ export async function fetchTarball(
   url: string,
   limits: TarLimits,
   etag: string | null,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = hostFetch,
 ): Promise<{ gz: Buffer; etag: string | null } | null> {
   const known = etag !== null && ETAG.test(etag) ? etag : null
   const signal = AbortSignal.timeout(limits.timeoutMs)
@@ -159,10 +170,7 @@ export async function fetchTarball(
         { cause: error },
       )
     }
-    throw new LocalizedError(
-      { key: 'marketSkills.github.unreachable', params: { reason: (error as Error).message } },
-      { cause: error },
-    )
+    throw unreachable(error, url)
   }
   if (known && response.status === 304) return null
   if (response.status === 404) {
@@ -200,7 +208,8 @@ export async function fetchTarball(
         { cause: error },
       )
     }
-    throw error
+    if (error instanceof LocalizedError) throw error
+    throw unreachable(error, url, response)
   }
   const given = response.headers.get('etag')
   return { gz: Buffer.concat(chunks), etag: given !== null && ETAG.test(given) ? given : null }

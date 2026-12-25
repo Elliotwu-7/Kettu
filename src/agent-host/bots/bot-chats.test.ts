@@ -865,6 +865,95 @@ describe('BotManager chats', () => {
     expect(h.created.at(-1)?.level).toBe('read')
   })
 
+  it('gives a chat that opens while another becomes the default its own session (#10217)', async () => {
+    for (const used of [false, true]) {
+      const manager = h.makeManager()
+      const bot = await manager.create({
+        name: 'Dev',
+        handle: used ? 'dev-used' : 'dev',
+        agentId: 'claude-code',
+      })
+      const oldChat = botDefaultChat(bot)!.id
+      const { chatId } = await manager.newChat(bot.id)
+      const before = used
+        ? (await manager.sendChat({ botId: bot.id, chatId, text: 'Said before' })).sessionId
+        : null
+      await manager.setDefaultChat(bot.id, oldChat)
+
+      // The old default's session is still opening when the other chat takes over.
+      let open!: () => void
+      const opening = new Promise<void>((resolve) => (open = resolve))
+      const create = vi.mocked(h.bridge.createMainSession).getMockImplementation()!
+      vi.mocked(h.bridge.createMainSession).mockImplementationOnce(async (params) => {
+        await opening
+        return create(params)
+      })
+      const calls = vi.mocked(h.bridge.createMainSession).mock.calls.length
+      const old = manager.sendMain({ botId: bot.id, text: 'For the old chat' })
+      await vi.waitFor(() =>
+        expect(vi.mocked(h.bridge.createMainSession).mock.calls.length).toBe(calls + 1),
+      )
+      await manager.setDefaultChat(bot.id, chatId)
+      const fresh = await manager.sendMain({ botId: bot.id, text: 'For the new chat' })
+      open()
+      const oldSession = (await old).sessionId
+
+      expect(fresh.sessionId).not.toBe(oldSession)
+      if (before) expect(fresh.sessionId).toBe(before)
+      const after = await manager.get(bot.id)
+      expect(after.mainSessionId).toBe(fresh.sessionId)
+      expect(botDefaultChat(after)?.id).toBe(chatId)
+      const sessionOf = (id: string) => botChats(after).find((c) => c.id === id)?.sessionId
+      expect(sessionOf(chatId)).toBe(fresh.sessionId)
+      expect(sessionOf(oldChat)).toBe(oldSession)
+      expect(
+        h.sent.filter((m) => m.sessionId === fresh.sessionId).map((m) => m.text),
+      ).not.toContainEqual(expect.stringContaining('For the old chat'))
+    }
+  })
+
+  it('replaces the lost session of the default chat in that chat (#10217)', async () => {
+    const manager = h.makeManager()
+    const bot = await manager.create({ name: 'Dev', handle: 'dev', agentId: 'claude-code' })
+    const first = await manager.sendMain({ botId: bot.id, text: 'Hello' })
+    h.sessions.delete(first.sessionId)
+    const again = await manager.sendMain({ botId: bot.id, text: 'Hello again' })
+    expect(again.sessionId).not.toBe(first.sessionId)
+    expect(botChats(await manager.get(bot.id)).map((chat) => chat.sessionId)).toEqual([
+      again.sessionId,
+    ])
+  })
+
+  it('fails a hand-off whose chat was closed before it got there, and sends it nowhere else', async () => {
+    const manager = h.makeManager()
+    const bot = await manager.create({ name: 'Dev', handle: 'dev', agentId: 'claude-code' })
+    await manager.sendMain({ botId: bot.id, text: 'First thread' })
+    const { chatId } = await manager.newChat(bot.id)
+    await manager.sendChat({ botId: bot.id, chatId, text: 'Second thread' })
+    const updates = vi.spyOn(h.bridge, 'updateHandoffEntry')
+    const hand = () =>
+      manager.handoff({ botId: bot.id, sessionId: 'mine', text: 'Ship it', byUser: true })
+    const before = h.sent.length
+    const opened = h.sessions.size
+
+    const inside = manager as unknown as { emitHandoffBots(record: unknown): Promise<void> }
+    const emit = inside.emitHandoffBots.bind(manager)
+    vi.spyOn(inside, 'emitHandoffBots').mockImplementationOnce(async (record) => {
+      await manager.archiveChat(bot.id, 'main')
+      await emit(record)
+    })
+    await expect(hand()).rejects.toThrow('nothing was sent')
+    expect(h.sent).toHaveLength(before)
+    expect(h.sessions.size).toBe(opened)
+    expect(updates).toHaveBeenCalled()
+    expect(JSON.stringify(updates.mock.calls.at(-1))).toContain('"status":"failed"')
+
+    // The next one goes to the chat that is the main one by now, as any other message does.
+    const { botSessionId } = await hand()
+    expect(h.sent.at(-1)).toMatchObject({ sessionId: botSessionId })
+    expect(h.sent.at(-1)!.text).toContain('Ship it')
+  })
+
   it('支持归档默认对话并由最近活跃个人对话自动接任，归档最后一个对话后回空白页并在恢复时接任', async () => {
     const manager = h.makeManager()
     const bot = await manager.create({ name: 'Dev', handle: 'dev', agentId: 'claude-code' })

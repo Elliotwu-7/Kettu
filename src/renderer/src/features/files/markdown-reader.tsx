@@ -3,6 +3,7 @@
 // passage carrying the lines of the blocks it lies in.
 
 import '@renderer/viewers/document/reader.css'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { BoundedMap } from '@renderer/lib/bounded-map'
 import 'katex/dist/katex.min.css'
 import './markdown-reader.css'
@@ -65,6 +66,7 @@ import {
 import { host } from '@renderer/lib/host'
 import { onThemeStyleChange } from '@renderer/lib/theme-style'
 import { resetTocWidth, setTocWidth, useTocWidth } from '@renderer/stores/toc-width'
+import { blockElement, shownBlockElements } from '@renderer/viewers/document/block-elements'
 import {
   codeBlockHeads,
   codeHighlight,
@@ -286,7 +288,7 @@ export default function MarkdownReader({
   /** Callback to collapse or expand the Table of Contents panel. */
   onTocOpenChange?: (open: boolean) => void
 }) {
-  const { t } = useTranslation(['files', 'common'])
+  const { t } = useTranslation(['files', 'common', 'session'])
   const reduce = useReducedMotionConfig()
   const shell = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLDivElement>(null)
@@ -315,7 +317,26 @@ export default function MarkdownReader({
     useMemo(() => collectReaderImages(read.content), [read]),
     preview,
   )
-  const content = useMemo(() => withGrantedReaderImages(read.content, granted), [read, granted])
+  const tooLarge = t('session:media.tooLargeShort')
+  const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(() => new Set())
+  const content = useMemo(
+    () => withGrantedReaderImages(read.content, granted, { tooLarge, failed: failedImages }),
+    [read, granted, tooLarge, failedImages],
+  )
+  // A picture written into the file that cannot be drawn gives way to its alt text. Those in raw
+  // HTML do so themselves.
+  useEffect(() => {
+    const root = page.current
+    if (!root) return
+    const onError = (event: Event) => {
+      const { target } = event
+      if (!(target instanceof HTMLImageElement) || target.closest('[data-raw]')) return
+      const src = target.getAttribute('src')
+      if (src?.startsWith('data:')) setFailedImages((was) => new Set(was).add(src))
+    }
+    root.addEventListener('error', onError, true)
+    return () => root.removeEventListener('error', onError, true)
+  }, [])
 
   const extensions = useMemo(
     () => [
@@ -329,10 +350,12 @@ export default function MarkdownReader({
         ),
         drawRaw: (source, kind) => {
           // HTMLBlock 通过严格白名单净化渲染安全展示元素，本地图片继续走宿主 grant 链路。
-          if (kind === 'HTMLBlock') return buildSafeHtmlBlock(source, NO_GRANTS, { theme: theme() })
+          if (kind === 'HTMLBlock') {
+            return buildSafeHtmlBlock(source, NO_GRANTS, { theme: theme(), tooLarge })
+          }
           if (RAW_HIDDEN.has(kind)) return null
           if (isStandaloneHtmlImages(source)) {
-            return buildSafeHtmlBlock(source, NO_GRANTS, { theme: theme() })
+            return buildSafeHtmlBlock(source, NO_GRANTS, { theme: theme(), tooLarge })
           }
           try {
             const schema = codec.schema
@@ -340,7 +363,7 @@ export default function MarkdownReader({
             const dom = document.createElement('div')
             dom.append(DOMSerializer.fromSchema(schema).serializeFragment(doc.content))
             hydrateRawMath(dom)
-            replaceInlineHtmlImages(dom, NO_GRANTS)
+            replaceInlineHtmlImages(dom, NO_GRANTS, tooLarge)
             return dom
           } catch {
             return null
@@ -351,11 +374,13 @@ export default function MarkdownReader({
       codeBlockHeads({
         label: t('common:actions.copy'),
         copiedLabel: t('common:actions.copied'),
-        write: (code) => navigator.clipboard.writeText(code),
+        write: async (code) => {
+          if (!(await copyOrTell(code))) throw new Error('The browser refused the copy')
+        },
       }),
       pictures(drawDiagram, diagramTheme),
     ],
-    [t],
+    [t, tooLarge],
   )
   const editor = useEditor(
     {
@@ -401,14 +426,15 @@ export default function MarkdownReader({
     measureBlockMetrics.current = () => {
       const scroller = box.current
       if (!scroller || editor.isDestroyed) return []
-      const children = editor.view.dom.children
-      const count = Math.min(children.length, lineRanges.length)
+      const elements = shownBlockElements(editor.view)
+      const count = Math.min(elements.length, lineRanges.length)
       if (count === 0) return []
       const scrollerRect = scroller.getBoundingClientRect()
       const scrollTop = scroller.scrollTop
       const metrics: PreviewBlockMetric[] = []
       for (let i = 0; i < count; i++) {
-        const el = children[i] as HTMLElement
+        const el = elements[i]
+        if (!el) continue
         const rect = el.getBoundingClientRect()
         const [startLine, endLine] = lineRanges[i]!
         metrics.push({
@@ -553,10 +579,9 @@ export default function MarkdownReader({
   const resolveHeadingElement = useCallback(
     (heading: MarkdownHeading): HTMLElement | null => {
       if (editor.isDestroyed) return null
-      const childIdx = blockIndexByOffset.get(heading.from)
-      if (childIdx === undefined) return null
-      const el = editor.view.dom.children[childIdx]
-      return el instanceof HTMLElement ? el : null
+      const blockIndex = blockIndexByOffset.get(heading.from)
+      if (blockIndex === undefined) return null
+      return blockElement(editor.view, blockIndex)
     },
     [editor, blockIndexByOffset],
   )

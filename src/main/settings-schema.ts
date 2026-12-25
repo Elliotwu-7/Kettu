@@ -992,6 +992,7 @@ const SECTION_FIELDS = {
     turnEnded: isBoolean,
     error: isBoolean,
     routines: isBoolean,
+    subSessions: isBoolean,
     botWork: isBoolean,
     updates: isBoolean,
     planLimits: isBoolean,
@@ -1082,6 +1083,7 @@ const SECTION_FIELDS = {
     defaultQuality: oneOf(...REMOTE_DESKTOP_QUALITIES),
     autoLockOnDisconnect: isBoolean,
     smartModifierMap: isBoolean,
+    shareClipboard: isBoolean,
   },
   shortcuts: {
     overrides: isShortcutOverrides,
@@ -4100,6 +4102,7 @@ function readStartModes(raw: unknown, problems: string[]): SettingsFile['startMo
 export function hostSettings(settings: SettingsFile, systemLocale: Locale): HostSettings {
   const enabledOwnUrls = orderedEnabledOwnRelays(settings.remote).map((entry) => entry.url)
   return {
+    ...(settings.unread ? { unread: true } : {}),
     locale: resolveLocale(settings.general.language, systemLocale),
     hostName: settings.remote.name?.trim() || null,
     initialSetupDone: settings.initialSetup.done,
@@ -4137,6 +4140,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     archiveInactiveDays: settings.general.archiveInactiveDays,
     archiveInactiveConfirmedDays: settings.general.archiveInactiveConfirmedDays,
     botWorkNotifications: settings.notifications.botWork,
+    subSessionNotifications: settings.notifications.subSessions,
     agentPasswords: settings.general.agentPasswords,
     strictPermissions: settings.general.strictPermissions,
     documentProjectFiles: settings.general.documentProjectFiles,

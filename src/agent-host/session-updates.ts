@@ -20,6 +20,22 @@ import {
 } from '@shared/thread'
 import type { PromptResult } from './connection'
 
+const TASK_NOTIFICATION = /^\s*<(?:background-)?task-notification[\s>]/
+
+/**
+ * What a message an agent's harness sends it about background work does to the thread; null for
+ * any other message. A monitor reports events while it goes on, and those end nothing.
+ */
+export function taskNotification(
+  text: string,
+): Extract<MapperEffect, { kind: 'roundResumed' }> | null {
+  if (!TASK_NOTIFICATION.test(text)) return null
+  return {
+    kind: 'roundResumed',
+    background: !text.includes('<event>') || text.includes('<status>'),
+  }
+}
+
 /** Per-turn bookkeeping the mapper needs to find "current" entries. */
 
 /** A worktree an agent made on its own, as it reported it. */
@@ -108,6 +124,9 @@ export type MapperEffect =
       title?: string | null
       description?: string | null
       canCancel?: boolean
+      /** The model it runs on and the effort it runs at, when the agent tells. */
+      model?: string
+      effort?: string
       state?: SubagentState
       /** A worktree the agent made for the subagent itself, which Kettu only shows. */
       worktree?: AgentWorktree
@@ -173,9 +192,14 @@ export type MapperEffect =
   | { kind: 'agentTurn'; phase: 'joined' }
   | { kind: 'agentTurn'; phase: 'ended'; result: PromptResult }
   | { kind: 'agentTurn'; phase: 'failed'; error: unknown }
+  // The agent goes on by itself after it gave its reply, which may be within one run of its:
+  // because background work ended, or for something else that spoke to it.
+  | { kind: 'roundResumed'; background: boolean }
   // The session's own thread sent a request to its model, which renews its prompt cache, with what
   // it read from and wrote to that cache when the agent says.
   | { kind: 'request'; cache?: RequestCache }
+  // A subagent got a response, whose effort and speed only the agent's own record of it tells.
+  | { kind: 'subagentRequest' }
   // A write to an artifact whose arguments stream: `json` is all of them that arrived so far.
   // `failed` when the call was refused or failed.
   | {
@@ -259,10 +283,10 @@ export function repeatsFirstMessage(title: string, message: string | null): bool
 
 /**
  * One Kettu internal preamble block sent ahead of a prompt (guide, memory index, role, workspace,
- * Bot main context, or mid-message Bot mention guidance) and any blank lines the host added after it.
+ * Bot main context, a plan or MCP note, a reminder of the tools, or mid-message Bot mention guidance) and any blank lines the host added after it.
  */
 const AHEAD_BLOCK =
-  /^\s*<(?:kettu-guide>[\s\S]*?<\/kettu-guide>|diagram-note>[\s\S]*?<\/diagram-note>|kettu-memory>[\s\S]*?<\/kettu-memory>|kettu-bot-memory(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-bot-memory>|kettu-role(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-role>|kettu-workspace>[\s\S]*?<\/kettu-workspace>|kettu-bot-context>[\s\S]*?<\/kettu-bot-context>|kettu-bot-mention>[\s\S]*?<\/kettu-bot-mention>)(?:[ \t]*\r?\n)*/
+  /^\s*<(?:kettu-guide>[\s\S]*?<\/kettu-guide>|diagram-note>[\s\S]*?<\/diagram-note>|kettu-memory>[\s\S]*?<\/kettu-memory>|kettu-bot-memory(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-bot-memory>|kettu-role(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-role>|kettu-workspace>[\s\S]*?<\/kettu-workspace>|kettu-bot-context>[\s\S]*?<\/kettu-bot-context>|kettu-bot-mention>[\s\S]*?<\/kettu-bot-mention>|kettu-plan>[\s\S]*?<\/kettu-plan>|kettu-mcp>[\s\S]*?<\/kettu-mcp>|kettu-tools>[\s\S]*?<\/kettu-tools>)(?:[ \t]*\r?\n)*/
 
 /** A replayed user message's text without any internal Kettu preamble blocks sent ahead of it. */
 export function withoutAhead(text: string): string {
@@ -277,8 +301,13 @@ export function withoutAhead(text: string): string {
   return rest
 }
 
+/** Whether a message holds only what Kettu told the agent, so it is none of the user's. */
+export function isAheadOnly(text: string): boolean {
+  return text !== '' && withoutAhead(text) === ''
+}
+
 const AHEAD_TAG =
-  /^\s*(?:<diagram-note>|<kettu-(?:guide|memory|workspace|bot-context|bot-mention)>|<kettu-(?:bot-memory|role)(?:[\s>]|$))/
+  /^\s*(?:<diagram-note>|<kettu-(?:guide|memory|workspace|bot-context|bot-mention|plan|tools)>|<kettu-(?:bot-memory|role)(?:[\s>]|$))/
 
 /**
  * A title an agent made from the first prompt, without what Kettu sent ahead of it. Empty when

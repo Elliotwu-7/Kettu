@@ -34,6 +34,7 @@ import {
 import {
   DISCOVER_PROLOGUE,
   discoveryNonce,
+  type DiscoveryEnd,
   pairCode,
   parsePairCommit,
   parsePairConfirm,
@@ -743,11 +744,15 @@ export class RemoteServer {
   }
 
   /** `via`: how it was added, a code unless the parent or the account vouched for it. */
-  async addDevice(device: NewDevice, via: JoinedVia = 'code'): Promise<PairedDevice | null> {
+  async addDevice(
+    device: NewDevice,
+    via: JoinedVia = 'code',
+    store?: () => boolean,
+  ): Promise<PairedDevice | null> {
     const key = Buffer.from(device.publicKey, 'base64')
     // Set up again over SSH, as an update does, it is no news to the other devices.
     const before = key.length === 32 ? this.options.devices.withKey(key) : null
-    const added = await this.options.devices.add(device)
+    const added = await this.options.devices.add(device, store)
     if (added) {
       this.held.delete(added.id)
       this.options.activity.record(
@@ -1750,12 +1755,17 @@ class DeviceConnection {
       group,
     )
     if (this.state !== 'confirming') return null
-    if (!outcome.add) {
-      if (outcome.reason === 'rejected') void this.close('rejected')
-      else if (outcome.reason === 'stopped') void this.close('unavailable')
+    const notAdded = (reason: DiscoveryEnd): void => {
+      if (reason === 'rejected') void this.close('rejected')
+      else if (reason === 'stopped') void this.close('unavailable')
       else this.end()
+    }
+    if (!outcome.add) {
+      notAdded(outcome.reason)
       return null
     }
+    // Taken back, or out of time, while it is being added.
+    void outcome.ended.then(notAdded)
     const added = await this.server.addDevice(
       {
         publicKey: Buffer.from(publicKey).toString('base64'),
@@ -1766,9 +1776,9 @@ class DeviceConnection {
         account: hello.account ?? null,
       },
       'account',
+      () => requests.store(slot),
     )
     if (!added || this.state !== 'confirming') return null
-    requests.added(slot)
     this.discovery = null
     return added
   }
@@ -1895,7 +1905,7 @@ class DeviceSession {
   /** 已解密、尚待写出回答最后一帧的设备请求，按请求 ID 记录方法名、会话 ID 与解密时刻。 */
   private readonly pendingRequests = new Map<
     number,
-    { method: string; sessionId?: string; decryptedAt: number }
+    { method: string; sessionId?: string; terminalId?: string; decryptedAt: number }
   >()
   private readonly now: () => number
   private port: PortChannel | null
@@ -1926,6 +1936,8 @@ class DeviceSession {
   private shown = new Set<string>()
   /** The last explicit focus flag reported with `sessions.show`, if any. */
   private shownFocused: boolean | undefined = undefined
+  /** Whether the device said that it shows reminders itself. */
+  private shownReminders: boolean | undefined = undefined
   /** Whether a non-empty `sessions.show` list is currently active on the agent host port. */
   private hostShown = false
   /** The Bot workbench view the device last reported in front. */
@@ -2528,9 +2540,13 @@ class DeviceSession {
           typeof (reqParams as { sessionId?: unknown }).sessionId === 'string'
             ? (reqParams as { sessionId: string }).sessionId
             : undefined
+        const terminalId = isTerminalMethod(method)
+          ? (reqParams as { id?: unknown } | null)?.id
+          : null
         this.pendingRequests.set(id, {
           method: typeof method === 'string' ? method : 'unknown',
           ...(reqSessionId ? { sessionId: reqSessionId } : {}),
+          ...(typeof terminalId === 'string' ? { terminalId } : {}),
           decryptedAt: this.now(),
         })
       }
@@ -2824,6 +2840,7 @@ class DeviceSession {
         void this.ask('sessions.show', {
           sessionIds: [...this.shown],
           ...(this.shownFocused !== undefined ? { focused: this.shownFocused } : {}),
+          ...(this.shownReminders !== undefined ? { reminders: this.shownReminders } : {}),
           // Back in the foreground is no opening, but what it asked for while away is one.
           opened: this.openedAway,
         }).catch(() => {})
@@ -2853,6 +2870,7 @@ class DeviceSession {
     if (method === 'sessions.show') {
       const ids = (params as { sessionIds?: unknown } | null)?.sessionIds
       const focused = (params as { focused?: unknown } | null)?.focused
+      const reminders = (params as { reminders?: unknown } | null)?.reminders
       const list = Array.isArray(ids)
         ? [...new Set(ids.filter((value): value is string => typeof value === 'string'))]
         : []
@@ -2866,6 +2884,7 @@ class DeviceSession {
       // The agent host refuses a list that is not one, and the device then shows nothing.
       this.shown = new Set(list)
       this.shownFocused = typeof focused === 'boolean' ? focused : undefined
+      this.shownReminders = typeof reminders === 'boolean' ? reminders : undefined
       this.server.setFocusedSessions(this.device.id, list)
       if (!this.foreground) {
         this.hostShown = false
@@ -3430,6 +3449,7 @@ class DeviceSession {
         kind: 'answer',
         method: pending.method,
         ...(pending.sessionId ? { sessionId: pending.sessionId } : {}),
+        ...(pending.terminalId ? { terminalId: pending.terminalId } : {}),
         startedAt: pending.decryptedAt,
         ...(errorCode ? { error: errorCode } : {}),
       }

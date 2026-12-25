@@ -25,7 +25,8 @@ import type { SessionSummary } from '@shared/agent-host'
 import { botSessionTitle, isActiveBotRequest } from '@shared/bots'
 import { canArchiveSession } from '@shared/session-archive'
 import { subagentRunning } from '@shared/session-groups'
-import { sessionPinScope } from '@shared/session-pin'
+import { sessionPinScope, supportsProjectPin } from '@shared/session-pin'
+import { planPinMenu } from '@shared/sidebar-pin-model'
 import { shouldShowSessionRowTime } from '@shared/sidebar-activity-time'
 import { resolveParentRowExpansion } from '@shared/sidebar-collapsed'
 import {
@@ -56,9 +57,13 @@ import { compactAgo } from '@renderer/lib/format'
 import { isMac, isMod } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { awayHosts, isAway, sidebarHosts, useOtherHost } from '@renderer/stores/hosts'
+import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import { sessionDirectoryTag } from '@renderer/stores/project-repos'
-import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
+import {
+  findProjectForSession,
+  hostSupportsSidebarPins,
+  useProjectsStore,
+} from '@renderer/stores/projects'
 import {
   clearSelection,
   selectionFor,
@@ -70,7 +75,6 @@ import {
   hostOfSession,
   sessionTitle,
   useSessionsStore,
-  visibleOrder,
   type SessionNode,
 } from '@renderer/stores/sessions'
 import { opens } from '@renderer/features/theme-components/active'
@@ -84,7 +88,7 @@ import {
   useSidebarRowSortState,
 } from '@renderer/features/split/sidebar-reorder'
 import { allPanes, paneWithSession } from '@renderer/features/split/layout'
-import { shownProjectBotIdsKey, parseShownProjectBotIds, useBotsStore } from '@renderer/stores/bots'
+import { useBotsStore } from '@renderer/stores/bots'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openNewSubSession, openSession, useViewStore } from '@renderer/stores/view'
@@ -101,6 +105,9 @@ import {
 } from './completed-pick-model'
 import { RemoteHostPill } from './host-pill'
 import { resolveRemoteHostPill } from './host-pill-model'
+import { useHostLabel } from './host-label'
+import { HoverPinButton } from './hover-pin-button'
+import { runPinSession, useHasHostLayer } from './pin-actions'
 import { RenameHints } from './rename-hints'
 import { useRenameHints } from './rename-scope'
 import { isReturning, rowVariants } from './row-exit'
@@ -125,6 +132,7 @@ import { StepTitleDisplay } from '@renderer/features/tasks/step-title'
 import { useStepTitleParts } from '@renderer/features/tasks/use-step-title'
 import { PrBadge } from './pr-badge'
 import { SubagentBadge } from './subagent-badge'
+import { shownSessionOrder } from './shown-rows'
 import { useIsSessionTabStop } from './tab-stop-store'
 import { TreeLine } from './tree-line'
 import { useHoverOutputsPrefetch } from './use-hover-prefetch'
@@ -198,7 +206,8 @@ export const SessionRow = memo(function SessionRow({
   /** Optional sibling controls rendered below the row button inside the list item (never nested inside the button). */
   footer?: ReactNode
   /** Optional hook run after opening a session from this row or one of its nested sub-sessions. */
-  onOpen?: (summary: SessionSummary) => void
+  /** `rolledUp` while the row is folded and its status stands for its sub-sessions as well. */
+  onOpen?: (summary: SessionSummary, rolledUp?: boolean) => void
   /** In a project's folder, so the row lines up with the folder's name. */
   indent?: boolean
   /** A sub-session's place under its parent, which the tree line follows. */
@@ -332,6 +341,7 @@ export const SessionRow = memo(function SessionRow({
   const [menuMounted, setMenuMounted] = useState(false)
   const [contextAnchor, setContextAnchor] = useState<VirtualAnchor | null>(null)
   if (menuOpen && !menuMounted) setMenuMounted(true)
+  const [pinPopOpen, setPinPopOpen] = useState(false)
   const [cardOpen, setCardOpen] = useState(false)
   const [cardMounted, setCardMounted] = useState(false)
   if (cardOpen && !cardMounted) setCardMounted(true)
@@ -373,15 +383,17 @@ export const SessionRow = memo(function SessionRow({
   const sortDraggingRef = useRef(sortState.dragging)
   const menuOpenRef = useRef(menuOpen)
   const moreOpenRef = useRef(moreOpen)
+  const pinPopOpenRef = useRef(pinPopOpen)
   const cardOpenRef = useRef(cardOpen)
   const cardMountedRef = useRef(cardMounted)
   useLayoutEffect(() => {
     sortDraggingRef.current = sortState.dragging
     menuOpenRef.current = menuOpen
     moreOpenRef.current = moreOpen
+    pinPopOpenRef.current = pinPopOpen
     cardOpenRef.current = cardOpen
     cardMountedRef.current = cardMounted
-  }, [sortState.dragging, menuOpen, moreOpen, cardOpen, cardMounted])
+  }, [sortState.dragging, menuOpen, moreOpen, pinPopOpen, cardOpen, cardMounted])
 
   const cancelCardOpen = useCallback(() => {
     if (cardOpenTimerRef.current !== null) {
@@ -437,6 +449,7 @@ export const SessionRow = memo(function SessionRow({
         !sortDraggingRef.current &&
         !menuOpenRef.current &&
         !moreOpenRef.current &&
+        !pinPopOpenRef.current &&
         !badgeInUse(row.current)
       ) {
         outputsPrefetch.cancel()
@@ -459,7 +472,8 @@ export const SessionRow = memo(function SessionRow({
       cardOpenRef.current ||
       sortDraggingRef.current ||
       menuOpenRef.current ||
-      moreOpenRef.current
+      moreOpenRef.current ||
+      pinPopOpenRef.current
     ) {
       return
     }
@@ -472,6 +486,7 @@ export const SessionRow = memo(function SessionRow({
         sortDraggingRef.current ||
         menuOpenRef.current ||
         moreOpenRef.current ||
+        pinPopOpenRef.current ||
         badgeInUse(row.current)
       ) {
         return
@@ -671,23 +686,7 @@ export const SessionRow = memo(function SessionRow({
         selectRange(summary.id, current, activityOrder())
         return true
       }
-      const view = useViewStore.getState()
-      const projectsState = useProjectsStore.getState()
-      const order = visibleOrder(
-        {
-          ...view,
-          hosts: sidebarHosts(),
-          away: awayHosts(),
-          flat: useSettingsStore.getState().settings.appearance.sidebarArrangement === 'flat',
-          shownBotIds: parseShownProjectBotIds(shownProjectBotIdsKey(useBotsStore.getState().byId)),
-        },
-        useSessionsStore.getState().byId,
-        projectsState.projects,
-        {},
-        projectsState.noProjects,
-        projectsState.projectGroups,
-      )
-      selectRange(summary.id, current, order)
+      selectRange(summary.id, current, shownSessionOrder(event.currentTarget))
       return true
     }
     clearSelection()
@@ -780,7 +779,6 @@ export const SessionRow = memo(function SessionRow({
   )
   const subagentsMark = hasSubagentBadge && (
     <SubagentBadge
-      parent={summary}
       subagents={nonSwarmSubagents}
       onOpen={() => {
         cancelCardTimers()
@@ -981,6 +979,7 @@ export const SessionRow = memo(function SessionRow({
       data-kettu-slot="sidebar-item"
       data-sidebar-row=""
       data-session-id={summary.id}
+      data-row-stop={tabStopDisabled ? undefined : summary.id}
       data-popup-open={menuOpen || cardOpen ? '' : undefined}
       tabIndex={tabStop ? 0 : -1}
       role={selecting ? 'treeitem' : undefined}
@@ -1077,7 +1076,7 @@ export const SessionRow = memo(function SessionRow({
         } else {
           openSession(summary.id, summary.projectPath)
         }
-        onOpen?.(summary)
+        onOpen?.(summary, hasChildren && !expanded)
       }}
       onDoubleClick={
         selecting || summary.origin === 'bot_work' || summary.origin === 'bot_main'
@@ -1137,7 +1136,14 @@ export const SessionRow = memo(function SessionRow({
   const menuItems =
     menuMounted || moreMounted ? (
       picked ? (
-        <MultiSessionMenuItems ids={picked} onDelete={() => setDeleting(true)} />
+        <MultiSessionMenuItems
+          ids={picked}
+          onClose={() => {
+            setMenuOpen(false)
+            setMoreOpen(false)
+          }}
+          onDelete={() => setDeleting(true)}
+        />
       ) : (
         <SessionMenuItems
           summary={summary}
@@ -1156,6 +1162,24 @@ export const SessionRow = memo(function SessionRow({
 
   // A row on a computer that is away keeps only More.
   const archiveTool = canQuickArchive && !away && !selecting
+  const canQuickPin =
+    !away && !selecting && !branch && summary.parentId === null && summary.origin === 'user'
+  const hasHostLayer = useHasHostLayer()
+  const hostLabel = useHostLabel(hostId)
+  const supportsSidebarPins = useProjectsStore((s) => hostSupportsSidebarPins(s.noProjects, hostId))
+  const hoverPinPlan = canQuickPin
+    ? planPinMenu({
+        kind: 'session',
+        scope: pinScope,
+        hasHostLayer,
+        hostSupportsSidebarPins: supportsSidebarPins,
+        canProjectPin: supportsProjectPin(
+          { parentId: summary.parentId, origin: summary.origin, scratch: summary.scratch },
+          { allowScratch: supportsSidebarPins },
+        ),
+        away,
+      })
+    : null
   const moreMenu = moreMounted && (
     <DropdownMenu
       open={moreOpen}
@@ -1294,6 +1318,7 @@ export const SessionRow = memo(function SessionRow({
     !menuMounted &&
     !moreOpen &&
     !moreMounted &&
+    !pinPopOpen &&
     !cardOpen &&
     !cardMounted &&
     !badgeOpen &&
@@ -1351,13 +1376,15 @@ export const SessionRow = memo(function SessionRow({
       <div
         ref={row}
         data-kettu-slot="session-row"
+        data-pick-id={summary.id}
         className="ui-as-chat-row"
         data-indent={indent || undefined}
-        data-menu={menuOpen || moreOpen || undefined}
+        data-menu={menuOpen || moreOpen || pinPopOpen || undefined}
         data-selecting={selecting ? (pickable ? '' : 'off') : undefined}
         data-has-tools={sidebarRowToolCount({
           renaming: rename.renaming || selecting,
           canArchive: archiveTool,
+          canPin: canQuickPin,
         })}
         data-has-badges={
           sidebarRowHasBadges({
@@ -1502,6 +1529,21 @@ export const SessionRow = memo(function SessionRow({
                   </button>
                 </RowToolTooltip>
                 {moreMenu}
+                {hoverPinPlan && (
+                  <HoverPinButton
+                    plan={hoverPinPlan}
+                    hostName={hostLabel}
+                    onChoose={(nextPlace) => void runPinSession(summary, nextPlace, hasHostLayer)}
+                    onOpenChange={(nextOpen) => {
+                      if (nextOpen) {
+                        outputsPrefetch.cancel()
+                        cancelCardTimers()
+                        setCardOpen(false)
+                      }
+                      setPinPopOpen(nextOpen)
+                    }}
+                  />
+                )}
                 {archiveTool && (
                   <RowToolTooltip label={t('row.archive')}>
                     <button

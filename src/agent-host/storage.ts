@@ -1,17 +1,20 @@
 // The host's JSON files: versioned, migrated at load, written atomically and debounced.
 
-import { randomBytes } from 'node:crypto'
-import { link, mkdir, open, readFile, rename, rm } from 'node:fs/promises'
+import { copyFile, link, open, readFile, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
+import { parseBotToolSet, type BotToolSet } from '@shared/bot-tools'
 import {
+  isPinnedProjectSortMode,
   isPinnedSessionSortMode,
   isSessionSortMode,
+  MAX_PINNED_BOT_ORDER,
   MAX_PINNED_PROJECT_ORDER,
   MAX_SESSION_ORDER,
   sanitizeContinuePaused,
   type AgentAccount,
   type AgentUpdate,
   type LastTurn,
+  type PinnedProjectSortMode,
   type PinnedSessionSortMode,
   type PlanLimit,
   type ProviderBalance,
@@ -22,6 +25,7 @@ import {
 import {
   githubReferenceOf,
   isPullRequestUrl,
+  isSetupMinutes,
   pullRequestReferenceOf,
   type ProjectWorktreeSettings,
   type WorktreeRepositoryRecord,
@@ -30,6 +34,7 @@ import { parseBotDelivery, type BotDelivery } from '@shared/bot-delivery'
 import { BOT_ROLE_ID } from '@shared/bot-channel-roles'
 import { storedDelivery } from '@shared/routine-delivery'
 import { isRoutineHold } from '@shared/routine-hold'
+import { routineWaitOf } from '@shared/routine-wait'
 import {
   isBotGrantLevel,
   isBotRequestSourceKind,
@@ -100,6 +105,8 @@ import {
   type RoutineRef,
 } from '@shared/routines'
 import { repairCutText } from '@shared/whole-text'
+import { inWriteTurn, replaceFile, writeTemporary } from '../main/atomic-write'
+import type { LimitsOwner } from './agent-manager/limits-owner'
 import type { AgentInit, ForkPoint, RewindPoint } from './connection'
 import type { StorageWriteOutcome } from './disk-full'
 import { LAST_TURN_REASONS } from './sessions/last-turn-reasons'
@@ -109,6 +116,7 @@ import { isTurnOrigin, type TurnOrigin } from './turn-origin'
 import { UnreadableEntries, type UnreadableEntry } from './unreadable'
 import { isVersion } from './versions'
 import { isPathBases, type PathBase } from './workflow/model'
+import { agentCopiesOf, type AgentDirCopy } from './worktrees/agent-copies'
 
 export type LogFn = (level: 'info' | 'warn' | 'error', message: string) => void
 
@@ -205,22 +213,12 @@ export async function renameWithRetry(from: string, to: string): Promise<void> {
   }
 }
 
-/** Writes to `<file>.tmp`, flushes it to disk and renames it over the file. */
+/** Replaces `file` through a temporary file of its own, after the writes of it asked for before. */
 export async function writeFileAtomic(file: string, contents: string): Promise<void> {
-  const tmp = `${file}.tmp`
   try {
-    await mkdir(path.dirname(file), { recursive: true })
-    const handle = await open(tmp, 'w')
-    try {
-      await handle.writeFile(contents, 'utf8')
-      await handle.sync()
-    } finally {
-      await handle.close()
-    }
-    await renameWithRetry(tmp, file)
+    await replaceFile(file, contents, renameWithRetry)
     notifyStorageWrite(file, true)
   } catch (error) {
-    await rm(tmp, { force: true }).catch(() => {})
     notifyStorageWrite(file, false, error)
     throw error
   }
@@ -236,60 +234,38 @@ export async function writeFileAtomic(file: string, contents: string): Promise<v
  * replacing an existing target at the kernel level.
  */
 export async function writeFileAtomicExclusive(file: string, contents: string): Promise<void> {
-  const tmp = `${file}.${randomBytes(6).toString('hex')}.tmp`
-  let createdTmp = false
   try {
-    await mkdir(path.dirname(file), { recursive: true })
-    const handle = await open(tmp, 'wx')
-    createdTmp = true
-    let closeErr: unknown = null
+    await inWriteTurn(file, () => createFile(file, contents))
+    notifyStorageWrite(file, true)
+  } catch (error) {
+    notifyStorageWrite(file, false, error)
+    throw error
+  }
+}
+
+async function createFile(file: string, contents: string): Promise<void> {
+  const tmp = await writeTemporary(file, contents)
+  try {
+    await link(tmp, file)
+    return
+  } catch (linkError) {
+    const code = (linkError as NodeJS.ErrnoException).code ?? ''
+    if (!HARDLINK_UNSUPPORTED.has(code)) throw linkError
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {})
+  }
+
+  // Fallback for filesystems without hard-link support: O_CREAT | O_EXCL never overwrites.
+  const handle = await open(file, 'wx')
+  try {
     try {
       await handle.writeFile(contents, 'utf8')
       await handle.sync()
     } finally {
-      await handle.close().catch((err: unknown) => {
-        closeErr = err
-      })
+      await handle.close()
     }
-    if (closeErr) throw closeErr
-    try {
-      await link(tmp, file)
-      await rm(tmp, { force: true }).catch(() => {})
-      createdTmp = false
-      notifyStorageWrite(file, true)
-      return
-    } catch (linkError) {
-      const code = (linkError as NodeJS.ErrnoException).code ?? ''
-      await rm(tmp, { force: true }).catch(() => {})
-      createdTmp = false
-      if (!HARDLINK_UNSUPPORTED.has(code)) {
-        throw linkError
-      }
-    }
-
-    // Fallback for filesystems without hard-link support: O_CREAT | O_EXCL never overwrites.
-    const excl = await open(file, 'wx')
-    let wroteExcl = false
-    let exclCloseErr: unknown = null
-    try {
-      await excl.writeFile(contents, 'utf8')
-      await excl.sync()
-      wroteExcl = true
-    } finally {
-      await excl.close().catch((err: unknown) => {
-        exclCloseErr = err
-      })
-      if (!wroteExcl || exclCloseErr) {
-        await rm(file, { force: true }).catch(() => {})
-      }
-    }
-    if (exclCloseErr) throw exclCloseErr
-    notifyStorageWrite(file, true)
   } catch (error) {
-    if (createdTmp) {
-      await rm(tmp, { force: true }).catch(() => {})
-    }
-    notifyStorageWrite(file, false, error)
+    await rm(file, { force: true }).catch(() => {})
     throw error
   }
 }
@@ -438,6 +414,22 @@ export class JsonFile<T> {
     return parsed
   }
 
+  /** Keeps the file as it is on disk beside it, before `what` changes it; whether it could. */
+  async keepCopy(what: string): Promise<boolean> {
+    const { file, log } = this.options
+    const stamp = new Date((this.options.now ?? Date.now)()).toISOString().replace(/[:.]/g, '-')
+    // Not named as a JSON file, so nothing that goes over those changes the copy.
+    const copy = `${file}.before-${what}-${stamp}`
+    try {
+      await copyFile(file, copy)
+    } catch (error) {
+      log('warn', `Could not keep a copy of ${path.basename(file)}: ${(error as Error).message}`)
+      return false
+    }
+    log('info', `Kept ${path.basename(file)} as ${path.basename(copy)}`)
+    return true
+  }
+
   private async recover(reason: string): Promise<T> {
     const { file, log, unreadable } = this.options
     const backup = (await unreadable?.lose()) ?? corruptName(file, (this.options.now ?? Date.now)())
@@ -583,6 +575,7 @@ export interface ProjectRecord {
   addedAt: number
   lastOpenedAt: number
   pinnedAt?: number
+  pinScope?: 'sidebar'
   archivedAt?: number // when the user archived it; hidden from the sidebar while set
   order?: number // its place once the user moved a project on this host; earlier ones come first
   /** Optional sidebar project group ID on this host (omitted when ungrouped). */
@@ -607,6 +600,8 @@ export interface WorktreeRecord {
   baseOid: string
   /** Linked repository worktrees inside a task folder; omitted for single-repository records. */
   repositories?: WorktreeRepositoryRecord[]
+  /** The project's agent config folders that were copied into the task folder. */
+  agentCopies?: AgentDirCopy[]
   removed?: 'worktree' | 'branch'
   pending?: true // its preparation has not finished, so a restart shows it as failed
   /**
@@ -621,13 +616,18 @@ export interface ProjectsFile {
   projects: ProjectRecord[]
   projectGroups?: ProjectGroup[]
   noProjectPinnedAt?: number // when the user pinned the No project group
+  noProjectPinScope?: 'sidebar'
   noProjectSessionSort?: SessionSortMode
   noProjectSessionOrder?: string[]
   pinnedSessionSort?: PinnedSessionSortMode
   pinnedSessionOrder?: string[]
+  pinnedProjectSort?: PinnedProjectSortMode
   pinnedProjectOrder?: string[]
+  pinnedBotOrder?: string[]
   /** The moves on other hosts that `pinnedProjectOrder` has followed, by id. */
   followedMoves?: string[]
+  /** The Bots' own folders that were listed by mistake have been taken out. */
+  botWorkspacesSorted?: true
 }
 
 /** How many opened pull requests a session keeps; the oldest go first. */
@@ -662,6 +662,8 @@ export interface SessionRecord {
   titleSource?: 'agent' | 'written' | 'given' // absent: the cut first line (or none); 'given': set explicitly by an agent, plugin or workflow
   /** The naming constraints had their one try at the agent's own title, or the user gave it. */
   titleConstrained?: true
+  /** `titleConstrained` was set by a version that tells the user's title from the agent's own. */
+  titleOriginKnown?: true
   createdAt: number
   updatedAt: number
   lastViewedAt: number | null
@@ -694,6 +696,8 @@ export interface SessionRecord {
   stepPathBase?: PathBase[]
   /** Who set off the session's last turn, which the turns that carry it on keep. */
   turnOrigin?: TurnOrigin
+  /** When the user last wrote in it, which starts a turn or joins the running one. */
+  userTurnAt?: number
   /** The level its last turn ran at, once someone outside wrote in it; `own` for the owner's. */
   turnLevel?: BotGrantLevel | 'own'
   /** The role of whom that turn answered, by which what carries it on is measured again. */
@@ -713,6 +717,10 @@ export interface SessionRecord {
   botWorkPermission?: BotWorkPermissionRecord
   /** A Bot work session from another computer: what its home told it about delivering. */
   botContext?: string
+  /** The skills and servers of the Bot on another computer that sent the work. */
+  botTools?: BotToolSet
+  /** The titles of those this computer does not have. */
+  missingBotTools?: string[]
   /** That session's change as last reported, with the user's answers its home sent back. */
   botDelivery?: BotDelivery
   /** When the user last sent that session on, which its home counts as the work starting again. */
@@ -730,6 +738,8 @@ export interface SessionRecord {
   effort?: string
   /** 本会话显式选用的第三方模型服务商；缺省表示不注入服务商覆盖。 */
   provider?: SessionProviderView
+  /** Options picked while the agent was not open, which it has not taken yet. */
+  keptChoices?: string[]
   /** 仅当用户显式从第三方服务商切回官方订阅时置为 true，此时允许隔离终端第三方配置。 */
   explicitOfficial?: true
   /**
@@ -837,6 +847,10 @@ export interface SessionRecord {
   imported?: true
   /** Deduplication key for sessions imported from external tools (T3 Code, Paseo, Codex, Claude). */
   externalKey?: string
+  /** Its time is its source's: no load counted as activity, or that was put right. */
+  importTimeKept?: true
+  /** Its source was asked for a title already: no later start reads it for one again. */
+  importTitleChecked?: true
   /** Explicit marker persisted on imported external worktree sessions; never auto-cleaned. */
   externalWorktree?: true
   /** Session Import 2.0 metadata (tier, original tool history flag, source harness/id). */
@@ -956,6 +970,7 @@ export interface AgentsFile {
    * `apiKey`: Kettu handed the agent's harness an API key, which only it keeps. `signIn`: the
    * sign-in method the agent's last answer showed, for one that names it only that way.
    * `acceptedEmail`: the account the user knows a sign-in shared with the vendor's apps is on.
+   * `limitsOwner`: hashes of the account the limits are for.
    */
   agents: Partial<
     Record<
@@ -968,6 +983,7 @@ export interface AgentsFile {
         apiKey?: true
         signIn?: string
         acceptedEmail?: string
+        limitsOwner?: LimitsOwner
       }
     >
   >
@@ -1134,6 +1150,9 @@ function routineOf(value: unknown): Routine | null {
   if (value.inheritBotAgent !== undefined && typeof value.inheritBotAgent !== 'boolean') {
     return null
   }
+  // Only a one-time routine that is on owes a run.
+  const waiting =
+    value.enabled && value.trigger.schedule.kind === 'once' ? routineWaitOf(value.waiting) : null
   return {
     id,
     name,
@@ -1166,6 +1185,7 @@ function routineOf(value: unknown): Routine | null {
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     checkedThrough: value.checkedThrough,
+    ...(waiting ? { waiting } : {}),
   }
 }
 
@@ -1362,6 +1382,9 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
       addedAt: item.addedAt,
       lastOpenedAt: item.lastOpenedAt,
       ...(isTime(item.pinnedAt) ? { pinnedAt: item.pinnedAt } : {}),
+      ...(isTime(item.pinnedAt) && item.pinScope === 'sidebar'
+        ? { pinScope: 'sidebar' as const }
+        : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
       ...(Number.isSafeInteger(item.order) && (item.order as number) >= 0
         ? { order: item.order as number }
@@ -1377,12 +1400,16 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
   const noProjectSessionOrder = parseSessionOrder(data.noProjectSessionOrder)
   const pinnedSessionOrder = parseSessionOrder(data.pinnedSessionOrder)
   const pinnedProjectOrder = parsePinnedProjectOrder(data.pinnedProjectOrder)
+  const pinnedBotOrder = parsePinnedBotOrder(data.pinnedBotOrder)
   const followedMoves = Array.isArray(data.followedMoves) ? data.followedMoves.filter(isString) : []
   return {
     version: 1,
     projects,
     ...(projectGroups.length > 0 ? { projectGroups } : {}),
     ...(isTime(data.noProjectPinnedAt) ? { noProjectPinnedAt: data.noProjectPinnedAt } : {}),
+    ...(isTime(data.noProjectPinnedAt) && data.noProjectPinScope === 'sidebar'
+      ? { noProjectPinScope: 'sidebar' as const }
+      : {}),
     ...(isSessionSortMode(data.noProjectSessionSort) && data.noProjectSessionSort !== 'activity'
       ? { noProjectSessionSort: data.noProjectSessionSort }
       : {}),
@@ -1391,9 +1418,35 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
       ? { pinnedSessionSort: data.pinnedSessionSort }
       : {}),
     ...(pinnedSessionOrder.length > 0 ? { pinnedSessionOrder } : {}),
+    ...(isPinnedProjectSortMode(data.pinnedProjectSort) && data.pinnedProjectSort !== 'custom'
+      ? { pinnedProjectSort: data.pinnedProjectSort }
+      : {}),
     ...(pinnedProjectOrder.length > 0 ? { pinnedProjectOrder } : {}),
+    ...(pinnedBotOrder.length > 0 ? { pinnedBotOrder } : {}),
     ...(followedMoves.length > 0 ? { followedMoves } : {}),
+    ...(data.botWorkspacesSorted === true ? { botWorkspacesSorted: true } : {}),
   }
+}
+
+function parsePinnedBotOrder(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of value) {
+    if (
+      !isString(entry) ||
+      entry === '' ||
+      entry.length > 256 ||
+      entry.includes('\0') ||
+      seen.has(entry)
+    ) {
+      continue
+    }
+    seen.add(entry)
+    out.push(entry)
+    if (out.length >= MAX_PINNED_BOT_ORDER) break
+  }
+  return out
 }
 
 function parsePinnedProjectOrder(value: unknown): string[] {
@@ -1944,6 +1997,7 @@ function projectWorktreeOf(value: unknown): { worktree?: Partial<ProjectWorktree
     worktree.defaultWorkspace = defaultWorkspace
   }
   if (value.botsOnCurrentBranch === true) worktree.botsOnCurrentBranch = true
+  if (isSetupMinutes(value.setupMinutes)) worktree.setupMinutes = value.setupMinutes
   return Object.keys(worktree).length > 0 ? { worktree } : {}
 }
 
@@ -2011,6 +2065,7 @@ function worktreeOf(value: unknown): { worktree?: WorktreeRecord } {
       base: value.base,
       baseOid: value.baseOid,
       ...(repositories ? { repositories } : {}),
+      ...agentCopiesOf(value.agentCopies),
       ...(value.removed === undefined ? {} : { removed: value.removed }),
       ...(value.pending === true ? { pending: true as const } : {}),
       ...(isExternal ? { externalWorktree: true as const } : {}),
@@ -2064,6 +2119,7 @@ function parseRemoteStarter(value: unknown): RemoteStarterRef | null {
     hostId: value.hostId,
     sessionId: value.sessionId,
     ...(hostName !== undefined ? { hostName } : {}),
+    ...(parseBotToolSet(value.tools) ? { tools: parseBotToolSet(value.tools)! } : {}),
   }
 }
 
@@ -2125,6 +2181,7 @@ export function parseSessionsFile(
         ? { titleSource: item.titleSource }
         : {}),
       ...(item.titleConstrained === true ? { titleConstrained: true as const } : {}),
+      ...(item.titleOriginKnown === true ? { titleOriginKnown: true as const } : {}),
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
       lastViewedAt: item.lastViewedAt,
@@ -2149,6 +2206,7 @@ export function parseSessionsFile(
         : {}),
       ...(isPathBases(item.stepPathBase) ? { stepPathBase: item.stepPathBase } : {}),
       ...(isTurnOrigin(item.turnOrigin) ? { turnOrigin: item.turnOrigin } : {}),
+      ...(isTime(item.userTurnAt) ? { userTurnAt: item.userTurnAt } : {}),
       ...(item.turnLevel === 'own' || isBotGrantLevel(item.turnLevel)
         ? { turnLevel: item.turnLevel }
         : {}),
@@ -2163,6 +2221,10 @@ export function parseSessionsFile(
       ...botRefOf(item.bot),
       ...botWorkPermissionOf(item.botWorkPermission),
       ...(isString(item.botContext) ? { botContext: item.botContext } : {}),
+      ...(parseBotToolSet(item.botTools) ? { botTools: parseBotToolSet(item.botTools)! } : {}),
+      ...(Array.isArray(item.missingBotTools)
+        ? { missingBotTools: item.missingBotTools.filter(isString) }
+        : {}),
       ...(parseBotDelivery(item.botDelivery)
         ? { botDelivery: parseBotDelivery(item.botDelivery)! }
         : {}),
@@ -2175,19 +2237,22 @@ export function parseSessionsFile(
       ...(isString(item.customTitle) ? { customTitle: item.customTitle } : {}),
       ...cacheOf(item.cache),
       ...(isString(item.model) ? { model: item.model } : {}),
+      ...(isString(item.effort) && item.effort !== '' ? { effort: item.effort } : {}),
       ...sessionProviderOf(item.provider),
+      ...(Array.isArray(item.keptChoices)
+        ? { keptChoices: item.keptChoices.filter(isString) }
+        : {}),
       ...(item.explicitOfficial === true ? { explicitOfficial: true as const } : {}),
       ...(isString(item.codexStuckCompactionModel) && item.codexStuckCompactionModel.trim() !== ''
         ? { codexStuckCompactionModel: item.codexStuckCompactionModel.trim() }
         : {}),
       ...configValuesOf(item.config),
       ...(isTime(item.pinnedAt) ? { pinnedAt: item.pinnedAt } : {}),
-      ...(isTime(item.pinnedAt) &&
-      item.pinScope === 'project' &&
-      item.scratch !== true &&
-      origin === 'user'
+      ...(isTime(item.pinnedAt) && item.pinScope === 'project' && origin === 'user'
         ? { pinScope: 'project' as const }
-        : {}),
+        : isTime(item.pinnedAt) && item.pinScope === 'sidebar'
+          ? { pinScope: 'sidebar' as const }
+          : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
       ...(origin === 'bot_main' ? movedChatFields(item.movedChat, item.archivedAt) : {}),
       ...(isTime(item.unarchivedAt) ? { unarchivedAt: item.unarchivedAt } : {}),
@@ -2244,6 +2309,8 @@ export function parseSessionsFile(
       ...(isString(item.externalKey) && item.externalKey !== ''
         ? { externalKey: item.externalKey }
         : {}),
+      ...(item.importTimeKept === true ? { importTimeKept: true as const } : {}),
+      ...(item.importTitleChecked === true ? { importTitleChecked: true as const } : {}),
       ...(item.externalWorktree === true ? { externalWorktree: true as const } : {}),
       ...importInfoOf(item.importInfo),
       ...waitingDecisionsOf(item.waitingDecisions),
@@ -2434,6 +2501,7 @@ export function parseAgentsFile(data: Record<string, unknown>): AgentsFile | str
       /^[^\s@]{1,256}@[^\s@]{1,256}$/.test(entry.acceptedEmail)
         ? entry.acceptedEmail
         : null
+    const limitsOwner = limitsOwnerOf(entry.limitsOwner)
     if (
       account ||
       limits.length > 0 ||
@@ -2451,10 +2519,20 @@ export function parseAgentsFile(data: Record<string, unknown>): AgentsFile | str
         ...(apiKey ? { apiKey } : {}),
         ...(signIn ? { signIn } : {}),
         ...(acceptedEmail ? { acceptedEmail } : {}),
+        ...(limitsOwner ? { limitsOwner } : {}),
       }
     }
   }
   return { version: 1, agents }
+}
+
+function limitsOwnerOf(value: unknown): LimitsOwner | null {
+  if (!isRecord(value)) return null
+  const hash = (item: unknown): string | null =>
+    typeof item === 'string' && /^[\w-]{1,128}$/.test(item) ? item : null
+  const id = hash(value.id)
+  const email = hash(value.email)
+  return id || email ? { ...(id ? { id } : {}), ...(email ? { email } : {}) } : null
 }
 
 function initOf(value: unknown): RememberedInit | null {
@@ -2856,8 +2934,6 @@ export interface AgentProvidersFile {
   version: 1
   legacyMigrated: boolean
   agents: Partial<Record<AgentId, AgentProvidersConfig>>
-  /** The providers each agent was given by default; absent in a file from an earlier version. */
-  decided?: Partial<Record<AgentId, readonly string[]>>
 }
 
 const AGENT_PROVIDERS_VERSION = 1
@@ -2935,18 +3011,10 @@ function parseAgentProvidersFile(data: Record<string, unknown>): AgentProvidersF
     const parsed = parseAgentProvidersConfig(raw)
     if (parsed) agents[id] = parsed
   }
-  let decided: AgentProvidersFile['decided']
-  if (isRecord(data.decided)) {
-    decided = {}
-    for (const [id, ids] of Object.entries(data.decided)) {
-      if (isAgentId(id) && Array.isArray(ids)) decided[id] = ids.filter(isString)
-    }
-  }
   return {
     version: 1,
     legacyMigrated: data.legacyMigrated === true,
     agents,
-    ...(decided ? { decided } : {}),
   }
 }
 

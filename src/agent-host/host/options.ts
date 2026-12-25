@@ -17,6 +17,7 @@ import type { ProcessControl } from '../process-tree'
 import type { OutsideReader } from '../outside-sessions'
 import type { CacheTtlReader } from '../prompt-cache'
 import type { SystemProxyResolver } from '../proxy-resolve'
+import type { SystemBypassReader } from '../system-proxy-env'
 import type { RoutineTimings } from '../routines/manager'
 import type { RoutineClock } from '../routines/scheduler'
 import type { SessionTimings } from '../sessions/deps'
@@ -34,6 +35,8 @@ export interface HostOptions {
   platform: Platform
   nodeRuntime: NodeRuntime
   fakeAgentPath: string | null
+  /** Programs and a server in place of the services external Bots are at, only for development. */
+  fakeExternal?: { mused?: string; codex?: string; server?: string }
   /** The session router's bundle, which a per-session agent's process runs under. */
   sessionRouterPath?: string | null
   /** The bundle of the process that runs Cline's SDK; without it Cline runs over ACP. */
@@ -43,6 +46,8 @@ export interface HostOptions {
    * commands.
    */
   mcpBridgePath?: string | null
+  /** The macOS addon that tells whether the system suspended the desktop app's main process. */
+  processControlPath?: string | null
   /**
    * The installed protocol converter's binary, downloaded first when missing; without it main or
    * the daemon is asked through host:protocol-bridge.
@@ -126,6 +131,8 @@ export interface HostOptions {
   canResolveSystemProxy?: boolean
   /** Optional injected OS system proxy resolver (primarily for tests); defaults to `host:resolve-proxy`. */
   resolveSystemProxy?: SystemProxyResolver
+  /** What the system's proxy goes around; read from the system when it is asked through the parent. */
+  systemProxyBypass?: SystemBypassReader
   /** 当前宿主主进程是否自带内置浏览器（桌面端为 true，无头 daemon 为 false）。 */
   hasMainBrowser?: boolean
   /** True when hosted by the Electron desktop app; false/absent under the headless daemon. */

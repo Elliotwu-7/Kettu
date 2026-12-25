@@ -1,4 +1,18 @@
 {
+  "sessionChange": {
+    "archive": {
+      "running": "正在归档…",
+      "notFound": "{{agent}} 那边没有找到这个会话，只在 Kettu 里归档了。"
+    },
+    "unarchive": {
+      "running": "正在恢复…",
+      "notFound": "{{agent}} 那边没有找到这个会话，只在 Kettu 里恢复了。"
+    },
+    "delete": {
+      "running": "正在删除…",
+      "notFound": "{{agent}} 那边没有找到这个会话，只在 Kettu 里删除了。"
+    }
+  },
   "nav": {
     "label": "项目和会话",
     "newSession": "新建会话",
@@ -121,7 +135,21 @@
       "openSettings": "打开设置",
       "showShortcuts": "显示快捷键",
       "toggleSidebar": "显示或隐藏侧边栏",
-      "starKettu": "在 GitHub 上 Star Kettu"
+      "starKettu": "在 GitHub 上 Star Kettu",
+      "gitCommit": "提交…",
+      "gitCommitAndPush": "提交并推送…",
+      "gitFetch": "抓取",
+      "gitPull": "拉取",
+      "gitPullCount_other": "拉取 {{count}} 个提交",
+      "gitPush": "推送",
+      "gitPushCount_other": "推送 {{count}} 个提交",
+      "gitPublishBranch": "发布分支",
+      "gitPublishRepo": "发布仓库…",
+      "gitSwitchBranch": "切换分支…",
+      "gitNewBranch": "新建分支…",
+      "gitNextChange": "下一处改动",
+      "gitPreviousChange": "上一处改动",
+      "gitInit": "初始化 Git"
     },
     "showAll": "显示全部 {{count}} 条",
     "sessionCount_other": "{{count}} 个会话",
@@ -132,6 +160,7 @@
     "searchedScope": "只搜了{{scope}}，按 Tab 搜更多。",
     "includeArchived": "包含已归档",
     "archivedTag": "已归档",
+    "subSessionOf": "“{{title}}”的子会话",
     "tryIncludeArchived": "搜索已归档会话",
     "archivedMatches_other": "已归档会话中有 {{count}} 条匹配",
     "none": {
@@ -149,6 +178,7 @@
     "loading": "正在加载…",
     "loadingArchived": "正在读取已归档会话…",
     "searching": "正在搜索对话…",
+    "searchingPlugins": "插件正在搜索…",
     "minChars": "至少输入 2 个字才搜对话。",
     "failed": "没能搜索对话",
     "failedOnHosts": "没能搜索 {{hosts}} 上的对话",
@@ -414,6 +444,7 @@
       "files": "两个文件夹里的文件",
       "messages": "消息和提示词里写到的旧路径",
       "paired": "其他电脑上对这个项目的引用，比如那里的 Bot 授权，要在那台电脑上重新选",
+      "trust": "旧文件夹里的钩子和 MCP 服务器得到的许可，到新文件夹会重新询问",
       "worktrees_other": "有 {{count}} 个会话在用 git 工作树。如果仓库已经搬到新文件夹，工作树可能连不上它；到新文件夹里运行 <code>git worktree repair</code>，并在后面写上工作树的路径。Kettu 不会自动运行它。",
       "worktreesMore_other": "还有 {{count}} 个",
       "agents": "{{agents}} 不一定能从新文件夹接上它自己的历史。接不上时，Kettu 会开始新的对话，并带上这里保存的记录。",
@@ -421,6 +452,15 @@
       "thisComputer": "这台电脑",
       "confirm": "更换文件夹",
       "starting": "正在开始…",
+      "open": {
+        "title": "「{{name}}」的文件夹不在了",
+        "body": "你打开的是这个项目的附加文件夹。可以把项目移到这里，保留会话和设置；也可以把它作为新项目打开，原来的项目保持不变。磁盘上的文件不移动，也不删除。",
+        "away": "如果旧文件夹在没有连接的硬盘或网络盘上，请先取消，连接后再打开。",
+        "others": "它也是 {{names}} 的附加文件夹，那边自己的文件夹也不在了。把项目移到这里后，它会从那边的列表里去掉。",
+        "refused": "你打开的是这个项目的附加文件夹，但项目不能移到这里。可以把它作为新项目打开，原来的项目保持不变。",
+        "move": "把项目移到这里",
+        "asNew": "作为新项目打开"
+      },
       "refusedTitle": "不能换成这个文件夹",
       "refused": {
         "space": "磁盘空间不够，还差 {{size}}。更换完成前，Kettu 会保留被替换文件的副本，改动数据库也要占用一些空间。",
@@ -643,7 +683,8 @@
     "video": "视频",
     "subagent": "子智能体",
     "startedSession": "已启动 {{title}}",
-    "startedSessionMissing": "已启动一个会话"
+    "startedSessionMissing": "已启动一个会话",
+    "emptyReply": "智能体没有返回内容。"
   },
   "work": {
     "turn": "当前这一轮",
@@ -692,6 +733,7 @@
     "emptyProjectTitle": "「{{project}}」下没有找到新的 CLI 会话",
     "emptyDescription": "如果你之前使用 Orca、T3 Code 或 Paseo 管理项目与历史记录，可以从外部工具一次性迁入。",
     "migrateFromAnotherTool": "前往外部工具迁移",
+    "migrationUnavailable": "从 Orca、T3 Code 或 Paseo 迁移的功能暂未开放。现在可以从侧边栏打开它们的项目文件夹。",
     "discoveryErrorTitle": "无法扫描本机 CLI 会话",
     "noSessionsAll": "{{agent}} 没有可导入的会话。",
     "noSessionsAllYet": "{{agent}} 在目前已检查的会话里还没有可导入的。",
@@ -876,8 +918,30 @@
     "daysHours": "{{days}} 天 {{hours}} 小时"
   },
   "pinned": {
-    "label": "已置顶",
-    "sortLabel": "已置顶排序方式"
+    "label": "置顶",
+    "sortLabel": "置顶排序方式",
+    "pin": "置顶",
+    "unpin": "取消置顶",
+    "pinInProject": "项目内置顶",
+    "pinOnComputer": "电脑内置顶",
+    "pinGlobally": "全局置顶",
+    "updateHostFirst": "要先更新 {{name}}",
+    "sortProjects": "项目排序",
+    "sortProjectsMode": {
+      "custom": "手动",
+      "activity": "最近活跃",
+      "name": "名称"
+    },
+    "sortSessions": "会话排序",
+    "collapse": "收起",
+    "expand": "展开",
+    "dropSlot": "拖到这里，全局置顶",
+    "toast": {
+      "sidebar": "已全局置顶",
+      "host": "已在电脑内置顶",
+      "project": "已在项目内置顶",
+      "unpinned": "已取消置顶"
+    }
   },
   "sort": {
     "pin": "置顶顺序",
@@ -959,6 +1023,10 @@
     "thisComputer": "本机",
     "unknown": "另一台电脑",
     "empty": "这台电脑上还没有会话。",
+    "allInPinned": "都在上面的「置顶」里。",
+    "away": "连接上后会在这里显示它的会话。",
+    "unread": "没能加载{{name, cjkSpaced}}的会话和项目。",
+    "unreadAgents": "没能加载{{name, cjkSpaced}}的智能体。",
     "new": "新建",
     "newOn": "在{{name, cjkSpaced}}上",
     "settings": "电脑设置…"
@@ -1100,7 +1168,7 @@
     "onOtherBranch_other": "<files>{{count}} 个提交</files>还没推送。它们留在分支 {{branch}} 上。",
     "lostCommits_other": "<files>{{count}} 个提交</files>将不在任何分支上：",
     "moreCommits_other": "还有 {{count}} 个",
-    "unknownState": "有一部分读不到，里面可能还有别的东西。",
+    "unknownState": "有一部分没能检查，里面的提交和未提交的文件可能会丢失。",
     "recoverable": "它们会在仓库的 {{refs}} 下保留 {{days}} 天，期间可以找回。",
     "copyRecover": "复制找回命令",
     "savedToast_other": "{{count}} 个提交在 {{days}} 天内可以找回"
@@ -1119,6 +1187,9 @@
     "copyHint": "相对项目的路径，一行一个，会复制到每个新工作树。项目里的 .worktreeinclude 也会读取。",
     "setup": "初始化命令",
     "setupHint": "在每个新工作树里运行，比如安装依赖。留空表示不运行。",
+    "limit": "初始化命令的时限",
+    "limitMinutes": "{{minutes}} 分钟",
+    "limitHint": "超过时限会停止命令，连同它启动的所有进程。",
     "wait": "第一条消息等准备完成",
     "waitHint": "复制完文件、跑完命令后，智能体才开始工作。",
     "botsOnBranch": "允许 Bot 直接在当前分支上工作",
@@ -1303,6 +1374,14 @@
     "note": "备注（可选）",
     "notePlaceholder": "到时候想看什么",
     "hint": "到点只提醒你，不唤醒智能体，也不用 Token。",
-    "confirm": "设置提醒"
+    "confirm": "设置提醒",
+    "changed": {
+      "title": "在别的设备上改过",
+      "now": "现在定在{{time}}，再选一次才会替换。",
+      "below": "下面是新的时间和备注，再点一次「设置提醒」才会保存。",
+      "replaces": "现在定在{{time}}，点「设置提醒」会换成下面填的。",
+      "mine": "你刚才填的：{{time}}",
+      "useMine": "用我填的"
+    }
   }
 }

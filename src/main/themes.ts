@@ -4,7 +4,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, type BigIntStats } from 'node:fs'
-import { lstat, mkdir, open, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, posix, sep } from 'node:path'
 import type { Readable } from 'node:stream'
 import { crc32 } from 'node:zlib'
@@ -102,8 +102,16 @@ import {
   type ThemeSafeModeState,
   type ThemesState,
 } from '@shared/themes'
+import {
+  recoverFolders,
+  removeFolder,
+  replacedName,
+  replaceFolder,
+} from '../agent-host/replace-folder'
 import { readJsonFile, writeFileAtomic } from './json-file'
 import { createLogger, describeError } from './log'
+import { isUnread } from './unread-files'
+import { noteUnreadThemeSources } from './theme-sources-unread'
 import { readContents, type ThemeContents } from './theme-contents'
 
 const log = createLogger('themes')
@@ -126,6 +134,8 @@ const REGULAR = 0o100000
 const DIRECTORY = 0o040000
 const MAX_FOLDER_DEPTH = 16
 const STAGING_PREFIX = '.staging-'
+const isStaging = (name: string): boolean =>
+  name.startsWith(STAGING_PREFIX) || replacedName(name) !== null
 const OS_JUNK_FILES = new Set(['.ds_store', 'thumbs.db'])
 
 interface DeclaredZipEntry {
@@ -852,7 +862,6 @@ async function readSingleJsonThemeDetailed(
     return { result: { ok: false, error: { code: 'too-large', file: basename(path), line: 1 } } }
   }
   const result = checkThemeJsonBytes(data, basename(path))
-  if (!result.ok) return { result }
   return {
     result,
     ...(BigInt(data.byteLength) === info.size ? { fingerprint: fileStatSignature(info) } : {}),
@@ -1002,6 +1011,8 @@ function toInstalled(id: string, result: Exclude<ThemeReadResult, { ok: false }>
 export interface ThemeFolder {
   installed: InstalledTheme[]
   failed: Map<string, ThemeLoadFailure>
+  /** Metadata fingerprints of the files among `failed` that were read and are no valid theme. */
+  failedFingerprints?: Map<string, string>
   /** Disk layout for each known theme id (`<id>.json` vs `<id>/`). */
   layouts?: Map<string, 'file' | 'package'>
   /** Validated on-disk package root directory for each folder-based theme id. */
@@ -1025,6 +1036,7 @@ export async function readThemeFolder(
   dir: string,
   cache?: ReadonlyMap<string, CachedThemeEntry>,
   stats?: { read: number; cached: number; counters?: ThemeReadCounters },
+  last?: Pick<ThemeFolder, 'failed' | 'failedFingerprints'> & { reread?: boolean },
 ): Promise<ThemeFolder> {
   const layouts = new Map<string, 'file' | 'package'>()
   const packageRoots = new Map<string, string>()
@@ -1032,11 +1044,13 @@ export async function readThemeFolder(
   const folder: ThemeFolder = {
     installed: [],
     failed: new Map(),
+    failedFingerprints: new Map(),
     layouts,
     packageRoots,
     fingerprints,
   }
   let entries
+  await recoverFolders(dir)
   try {
     entries = await readdir(dir, { withFileTypes: true })
   } catch (error) {
@@ -1052,7 +1066,7 @@ export async function readThemeFolder(
     { kind: 'file' | 'package'; fullPath: string; label: string }
   >()
   for (const entry of entries) {
-    if (entry.name.startsWith(STAGING_PREFIX) || OS_JUNK_FILES.has(entry.name.toLowerCase())) {
+    if (isStaging(entry.name) || OS_JUNK_FILES.has(entry.name.toLowerCase())) {
       continue
     }
     if (entry.isSymbolicLink()) {
@@ -1093,8 +1107,15 @@ export async function readThemeFolder(
     THEME_SCAN_PARALLEL,
     async ([id, item]): Promise<
       | { ok: true; installed: InstalledTheme; fingerprint?: string }
-      | { ok: false; failure: ThemeLoadFailure }
+      | { ok: false; failure: ThemeLoadFailure; fingerprint?: string | undefined }
     > => {
+      const failedBefore = last?.failed.get(id)
+      const failedAs = last?.failedFingerprints?.get(id)
+      if (item.kind === 'file' && failedBefore && failedAs && !last?.reread) {
+        if ((await statFileFingerprint(item.fullPath)) === failedAs) {
+          return { ok: false, failure: failedBefore, fingerprint: failedAs }
+        }
+      }
       const cached = cache?.get(id)
       if (cached && !cached.reread && cached.kind === item.kind) {
         const fp =
@@ -1129,7 +1150,7 @@ export async function readThemeFolder(
         detailed.result.error.code === 'unreadable'
           ? { code: 'unreadable' }
           : { code: 'invalid', error: detailed.result.error }
-      return { ok: false, failure }
+      return { ok: false, failure, fingerprint: detailed.fingerprint }
     },
   )
   list.forEach(([id, item], i) => {
@@ -1142,7 +1163,11 @@ export async function readThemeFolder(
       return
     }
     folder.failed.set(id, summary.failure)
-    log.warn(`Skipped themes/${item.label}: ${describeFailure(summary.failure)}`)
+    if (summary.fingerprint) folder.failedFingerprints?.set(id, summary.fingerprint)
+    const reason = describeFailure(summary.failure)
+    const before = last?.failed.get(id)
+    if (before && describeFailure(before) === reason) return
+    log.warn(`Skipped themes/${item.label}: ${reason}`)
   })
   folder.installed.sort(
     (a, b) => a.theme.name.localeCompare(b.theme.name) || a.id.localeCompare(b.id),
@@ -1404,6 +1429,7 @@ export async function readThemeTweaksFolder(
 ): Promise<ThemeTweaksFolder> {
   const map: ThemeTweaksFolder = new Map()
   let entries
+  await recoverFolders(tweaksDir)
   try {
     entries = await readdir(tweaksDir, { withFileTypes: true })
   } catch (error) {
@@ -1415,7 +1441,7 @@ export async function readThemeTweaksFolder(
 
   const dirs: { id: string; fullPath: string }[] = []
   for (const entry of entries) {
-    if (entry.name.startsWith(STAGING_PREFIX) || OS_JUNK_FILES.has(entry.name.toLowerCase())) {
+    if (isStaging(entry.name) || OS_JUNK_FILES.has(entry.name.toLowerCase())) {
       continue
     }
     if (entry.isSymbolicLink() || !entry.isDirectory()) continue
@@ -1693,6 +1719,7 @@ export async function readThemeSources(path: string): Promise<ThemeSources> {
   const sources = emptyThemeSources()
   const read = await readJsonFile(path)
   if (read.kind === 'unreadable') log.warn(`theme-sources.json is unreadable: ${read.reason}`)
+  if (read.kind === 'failed') noteUnreadThemeSources(path, read.reason, sources, readThemeSources)
   if (read.kind !== 'ok') return sources
   const { value } = read
   if (!isRecord(value) || value['version'] !== 1) {
@@ -1731,13 +1758,11 @@ async function writeThemePayload(
   const pkgPath = join(dir, id)
   if (payload.kind === 'file') {
     await writeFileAtomic(jsonPath, payload.text)
-    await rm(pkgPath, { recursive: true, force: true })
+    await removeFolder(pkgPath)
     return
   }
 
   const staging = join(dir, `${STAGING_PREFIX}${randomUUID()}`)
-  const backup = join(dir, `${STAGING_PREFIX}old-${randomUUID()}`)
-  let movedOld = false
   try {
     await mkdir(staging, { recursive: true })
     for (const file of payload.files) {
@@ -1745,20 +1770,9 @@ async function writeThemePayload(
       await mkdir(dirname(target), { recursive: true })
       await writeFile(target, file.data)
     }
-    try {
-      await rename(pkgPath, backup)
-      movedOld = true
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
-    if (movedOld && onBackupMoved) await onBackupMoved()
-    await rename(staging, pkgPath)
-    if (movedOld) await rm(backup, { recursive: true, force: true }).catch(() => {})
+    await replaceFolder(staging, pkgPath, onBackupMoved)
     await rm(jsonPath, { force: true }).catch(() => {})
   } catch (error) {
-    if (movedOld) {
-      await rename(backup, pkgPath).catch(() => {})
-    }
     await rm(staging, { recursive: true, force: true }).catch(() => {})
     throw error
   }
@@ -2316,7 +2330,7 @@ export class ThemeStore {
   }
 
   private readUserFolder(reread?: string): Promise<ThemeFolder> {
-    return readThemeFolder(this.deps.dir, this.themeFolderCache({ reread }))
+    return readThemeFolder(this.deps.dir, this.themeFolderCache({ reread }), undefined, this.folder)
   }
 
   /** Whether the installed theme already is what `payload` would write. */
@@ -2398,7 +2412,7 @@ export class ThemeStore {
       })
       const pluginCache = this.pluginThemesCache(force || confirmedTransientLoss)
       const [scannedFolder, plugin] = await Promise.all([
-        readThemeFolder(this.deps.dir, folderCache, userStats),
+        readThemeFolder(this.deps.dir, folderCache, userStats, { ...this.folder, reread: force }),
         readPluginThemes(this.deps.pluginFile, process.platform, pluginCache, pluginStats),
       ])
       const folder = scannedFolder.dirReadError ? this.folder : scannedFolder
@@ -2954,7 +2968,7 @@ export class ThemeStore {
           valid.normalizedCss === null &&
           existingAssetsCount === 0
         ) {
-          await rm(dir, { recursive: true, force: true })
+          await removeFolder(dir)
           this.tweaks.delete(id)
           this.tweakBaseFingerprints.delete(id)
         } else {
@@ -3073,7 +3087,7 @@ export class ThemeStore {
           this.tweaks.set(id, reloaded)
           this.recordTweakBaseFingerprint(id, reloaded)
         } else {
-          await rm(dir, { recursive: true, force: true }).catch(() => {})
+          await removeFolder(dir).catch(() => {})
           this.tweaks.delete(id)
           this.tweakBaseFingerprints.delete(id)
         }
@@ -3088,7 +3102,7 @@ export class ThemeStore {
     if (typeof id !== 'string' || !THEME_ID.test(id)) throw new Error('Not a theme id')
     return this.serial(async () => {
       const existed = await this.runDiskMutation(async () => {
-        await rm(join(this.tweaksDir, id), { recursive: true, force: true })
+        await removeFolder(join(this.tweaksDir, id))
         const removed = this.tweaks.delete(id)
         this.tweakBaseFingerprints.delete(id)
         return removed
@@ -3284,8 +3298,6 @@ export class ThemeStore {
         await mkdir(this.tweaksDir, { recursive: true })
         const targetDir = join(this.tweaksDir, item.themeId)
         const staging = join(this.tweaksDir, `${STAGING_PREFIX}${randomUUID()}`)
-        const backup = join(this.tweaksDir, `${STAGING_PREFIX}old-${randomUUID()}`)
-        let movedOld = false
         try {
           await mkdir(staging, { recursive: true })
           await writeFile(join(staging, 'tweak.json'), manifestBytes)
@@ -3295,16 +3307,8 @@ export class ThemeStore {
             await mkdir(dirname(dest), { recursive: true })
             await writeFile(dest, asset.data)
           }
-          try {
-            await rename(targetDir, backup)
-            movedOld = true
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-          }
-          await rename(staging, targetDir)
-          if (movedOld) await rm(backup, { recursive: true, force: true }).catch(() => {})
+          await replaceFolder(staging, targetDir)
         } catch (error) {
-          if (movedOld) await rename(backup, targetDir).catch(() => {})
           await rm(staging, { recursive: true, force: true }).catch(() => {})
           throw error
         }
@@ -3479,7 +3483,7 @@ export class ThemeStore {
       this.runDiskMutation(async () => {
         await Promise.all([
           rm(join(this.deps.dir, `${id}.json`), { force: true }),
-          rm(join(this.deps.dir, id), { recursive: true, force: true }),
+          removeFolder(join(this.deps.dir, id)),
         ])
         this.folder = await this.readUserFolder(id)
         await this.record(id, undefined)
@@ -3581,11 +3585,12 @@ export class ThemeStore {
     const keptCatalog = [...this.sources.catalog].filter(([key]) => keepKey(key))
     const keptMarket = [...this.sources.marketplace].filter(([key]) => keepKey(key))
     const keptGithub = [...this.sources.github].filter(([key]) => keepKey(key))
-    this.sources = {
+    Object.assign(this.sources, {
       catalog: new Map(keptCatalog),
       marketplace: new Map(keptMarket),
       github: new Map(keptGithub),
-    }
+    })
+    if (isUnread(this.deps.sourcesFile)) return
     const data = {
       version: 1,
       catalog: Object.fromEntries(keptCatalog),

@@ -5,7 +5,8 @@ import type { AgentId, SideChatImage, SideChatQueuedItem, SideChatView } from '@
 import type { SideChatAskResult, SideChatImageInput } from '@shared/agent-host'
 import { prepareImage } from '@renderer/features/session/composer/image-work'
 import { leaveThread, sideChatPlace } from '@renderer/features/session/reading-position'
-import { errorMessage, host } from '@renderer/lib/host'
+import { errorMessage, host, sessionHost } from '@renderer/lib/host'
+import { sendOnce } from '@renderer/lib/send-once'
 import { i18n } from '@renderer/lib/i18n'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { closeSidePanel, toggleSideChat, useViewStore } from '@renderer/stores/view'
@@ -78,7 +79,7 @@ interface SideChatStore {
   draftVersions: Record<string, SideDraftVersion>
   /** By session id: side-chat agent/model/effort/fast overrides (all null = follow current session). */
   overrides: Record<string, SideConfigOverride>
-  /** Bumped to move the focus into a session's side chat input once it shows. */
+  /** Asks for the focus in a session's side chat input once it shows; gone when it was taken. */
   focus: Record<string, number>
   /** By session id: when the newest answer the side chat has shown ended. */
   seen: Record<string, number>
@@ -663,6 +664,20 @@ export function openSideChat(sessionId: string, quote?: string): void {
 }
 
 /**
+ * Whether the focus was asked for in a session's side chat, which holds once: a request kept would
+ * take the focus each time the session is shown again.
+ */
+export function takeSideChatFocus(sessionId: string): boolean {
+  if (!(sessionId in useSideChatStore.getState().focus)) return false
+  useSideChatStore.setState((s) => {
+    const focus = { ...s.focus }
+    delete focus[sessionId]
+    return { focus }
+  })
+  return true
+}
+
+/**
  * Mod+J: selects the side chat's tab and moves the focus into it, and folds the side panel away
  * when the focus is already in it.
  */
@@ -700,7 +715,10 @@ export function useSideChatNews(sessionId: string | null): boolean {
   return !open && seen !== undefined && latest > seen
 }
 
-/** Asks a side question; while answering, queues or steers according to `mode`. */
+/**
+ * Asks a side question; while answering, queues or steers according to `mode`. `onArrived` hears
+ * of one that failed for want of an answer and had been asked all the same.
+ */
 export function askSide(
   sessionId: string,
   question: string,
@@ -709,6 +727,7 @@ export function askSide(
   mode?: 'queue' | 'steer',
   images?: readonly SideChatImageInput[],
   overrides?: SideAskOverrides,
+  onArrived?: () => void,
 ): Promise<SideChatAskResult> {
   // What is answered by now counts as seen, so an answer that ends while the chat is closed or
   // the session is elsewhere shows on the button.
@@ -718,7 +737,7 @@ export function askSide(
   useSideChatStore.setState((s) => ({ seen: { ...s.seen, [sessionId]: latest } }))
   // Asked while the pane is closed, the question shows once it opens rather than the old place.
   leaveThread(sideChatPlace(sessionId), null)
-  return host('sessions.sideAsk', {
+  const params = {
     sessionId,
     question,
     ...(quote ? { quote } : {}),
@@ -726,8 +745,17 @@ export function askSide(
     ...(overrides?.model ? { model: overrides.model } : {}),
     ...(overrides?.effort ? { effort: overrides.effort } : {}),
     ...(overrides?.fast !== undefined ? { fast: overrides.fast } : {}),
-    ...(mode ? { mode } : {}),
     ...(images && images.length > 0 ? { images: [...images] } : {}),
+  }
+  return sendOnce({
+    place: 'side-chat',
+    hostId: sessionHost(sessionId),
+    scope: sessionId,
+    // Not the mode: whether an answer still runs may have changed by the time it is sent again.
+    sent: params,
+    send: (requestId) =>
+      host('sessions.sideAsk', { ...params, ...(mode ? { mode } : {}), requestId }),
+    onArrived,
   })
 }
 

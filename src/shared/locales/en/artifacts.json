@@ -6,21 +6,24 @@
       "slides": "Slides",
       "web": "Page",
       "canvas": "Canvas",
-      "sheet": "Sheet"
+      "sheet": "Sheet",
+      "diagram": "Diagram"
     },
     "kindsPlural": {
       "document": "Documents",
       "slides": "Slide decks",
       "web": "Pages",
       "canvas": "Canvases",
-      "sheet": "Sheets"
+      "sheet": "Sheets",
+      "diagram": "Diagrams"
     },
     "askLine": {
       "document": "Make a document artifact: ",
       "slides": "Make a slide deck artifact: ",
       "web": "Make a web page artifact: ",
       "canvas": "Make a canvas artifact with several pages: ",
-      "sheet": "Make a spreadsheet artifact: "
+      "sheet": "Make a spreadsheet artifact: ",
+      "diagram": "Make a diagram artifact: "
     },
     "filterMenu": "Filter: {{value}}",
     "agent": "Agent",
@@ -68,12 +71,12 @@
     "backToRecentlyDeleted": "Back to Recently deleted",
     "backToOverview": "Back to Overview",
     "backToPrevious": "Back to previous page",
-    "description": "Documents, slide decks, pages and canvases the agents made, in every project.",
-    "descriptionOn": "Documents, slide decks, pages and canvases the agents made on {{host}}, in every project.",
-    "descriptionThisMac": "Documents, slide decks, pages and canvases the agents made on this Mac, in every project.",
-    "descriptionThisComputer": "Documents, slide decks, pages and canvases the agents made on this computer, in every project.",
-    "descriptionAll": "Documents, slide decks, pages and canvases the agents made on every host, in every project.",
-    "descriptionOnline": "Documents, slide decks, pages and canvases the agents made on online hosts, in every project.",
+    "description": "Documents, slide decks, sheets, diagrams, pages and canvases the agents made, in every project.",
+    "descriptionOn": "Documents, slide decks, sheets, diagrams, pages and canvases the agents made on {{host}}, in every project.",
+    "descriptionThisMac": "Documents, slide decks, sheets, diagrams, pages and canvases the agents made on this Mac, in every project.",
+    "descriptionThisComputer": "Documents, slide decks, sheets, diagrams, pages and canvases the agents made on this computer, in every project.",
+    "descriptionAll": "Documents, slide decks, sheets, diagrams, pages and canvases the agents made on every host, in every project.",
+    "descriptionOnline": "Documents, slide decks, sheets, diagrams, pages and canvases the agents made on online hosts, in every project.",
     "filterLabel": "Filter",
     "noMatchQuery": "Nothing matches “{{query}}”.",
     "noMatchFilters": "No artifact matches these filters.",
@@ -122,6 +125,10 @@
       "sheet": {
         "name": "Spreadsheet",
         "line": "A table of numbers, with formulas"
+      },
+      "diagram": {
+        "name": "Diagram",
+        "line": "A flow or how parts connect"
       }
     },
     "importLine": "Or bring in a page you already have",
@@ -187,7 +194,10 @@
       "pptx": "Export as PowerPoint…",
       "pdf": "Export as PDF…",
       "xlsx": "Export as Excel…",
-      "csv": "Export as CSV…"
+      "csv": "Export as CSV…",
+      "png": "Export as PNG…",
+      "svg": "Export as SVG…",
+      "mmd": "Export as Mermaid…"
     },
     "rename": "Rename…",
     "versionHistory": "Version history",
@@ -324,7 +334,9 @@
       "unpublished": "This view shows its preview. Publish the artifact to open its page on Kettu, in a new tab.",
       "older": "The published page shows version {{published}}; the latest is version {{latest}}.",
       "open": "Open published page",
-      "publish": "Publish to open"
+      "publish": "Publish to open",
+      "unanswered": "The last publish isn’t confirmed, so the page may already be on Kettu. Check it first.",
+      "check": "Check"
     },
     "backToLatest": "Back to latest",
     "chat": "Chat",
@@ -337,7 +349,10 @@
       "commentOpen_other": "Comment ({{count}} open threads)",
       "off": "Comment and Edit work once the page shows",
       "deleted": "Restore it to comment or edit",
-      "earlier": "Comment and Edit work on the latest version, v{{version}}"
+      "earlier": "Comment and Edit work on the latest version, v{{version}}",
+      "list": "Comments",
+      "showList": "Show comments",
+      "hideList": "Hide comments"
     },
     "offline": {
       "named": "{{host}} is offline",
@@ -376,7 +391,8 @@
       "web": "Couldn't open this page",
       "document": "Couldn't open this document",
       "slides": "Couldn't open this deck",
-      "sheet": "Couldn't open this sheet"
+      "sheet": "Couldn't open this sheet",
+      "diagram": "Couldn't open this diagram"
     },
     "openVersion": "Open v{{version}}",
     "repair": "Ask {{agent}} to repair it",
@@ -415,10 +431,15 @@
           "comment": "Click a cell or select a range to pin a comment.",
           "edit": "Type into cells and formulas, format and sort. Every pause saves a version."
         },
+        "diagram": {
+          "view": "Look around the diagram; click a node to see what leads to it and on from it.",
+          "comment": "Click a node, or drag over several, to pin a comment.",
+          "edit": "Add, move and change nodes. Every pause saves a version."
+        },
         "document": {
           "edit": "Type straight into the document. Every pause saves a version you can undo.",
           "view": "Read without changing anything. Select text to comment or ask the agent.",
-          "comment": "Select text in either mode to comment on it."
+          "comment": "Select text to comment on it. This works in every mode."
         }
       }
     },
@@ -431,14 +452,20 @@
         "slides": "Ask an agent for a new deck…",
         "web": "Ask an agent for a new web page…",
         "canvas": "Ask an agent for a new canvas…",
-        "sheet": "Ask an agent for a new spreadsheet…"
+        "sheet": "Ask an agent for a new spreadsheet…",
+        "diagram": "Ask an agent for a new diagram…"
       }
     },
     "files": {
       "label": "Pages",
       "count_one": "{{count}} file",
       "count_other": "{{count}} files"
-    }
+    },
+    "contents": {
+      "show": "Show contents",
+      "hide": "Hide contents"
+    },
+    "unseen": "Changed by {{names}} since you last looked"
   },
   "sheet": {
     "before": "v{{version}} · before",
@@ -492,8 +519,11 @@
     "formulaMore": "Show more lines",
     "formulaLess": "Show one line",
     "inputCut": "Too long to edit here. Only the start is shown.",
-    "typedTooLong": "Not written: a cell holds at most 32,767 characters, and a formula 8,192.",
+    "typedTooLong": "Not written to {{cell}}: {{length}} of at most {{max}} characters. The formula bar keeps it.",
+    "typedTooLongDropped": "Not written to {{cell}}: {{length}} of at most {{max}} characters.",
+    "typedLength": "{{length}} / {{max}}",
     "unwritten": "Not written to {{cell}}: the cell shown had changed. Check it and type again.",
+    "copyTooLong": "Not copied: these cells hold too much for one copy. Select fewer.",
     "comment": "Comment",
     "filter": "Filter",
     "format": {
@@ -532,7 +562,9 @@
       "chart-line": "Line chart",
       "chart-area": "Area chart",
       "chart-pie": "Pie chart"
-    }
+    },
+    "files": "Files",
+    "sheets": "Sheets"
   },
   "canvas": {
     "role": "Canvas",
@@ -544,6 +576,8 @@
     "zoomToFit": "Zoom to fit",
     "previous": "Previous page",
     "next": "Next page",
+    "previousFrame": "Previous frame",
+    "nextFrame": "Next frame",
     "counter": "{{number}} / {{count}}",
     "backToCanvas": "Back to the canvas",
     "fit": "Fit",
@@ -568,6 +602,12 @@
       }
     }
   },
+  "unsaved": {
+    "failed": "Stopped: the latest changes could not be saved.",
+    "no_answer": "Stopped: an open viewer holds unsaved changes and did not answer.",
+    "unknown": "Stopped: the latest changes may not be saved yet.",
+    "olderHost": "Its computer runs an older Kettu: unsaved changes in other windows may be missing."
+  },
   "history": {
     "title": "History",
     "you": "You",
@@ -583,12 +623,12 @@
     "showRun_other": "Show the {{count}} changes",
     "restoreNote": "Restore adds an earlier version again as the newest one; nothing is lost.",
     "restored": "Restored v{{version}} as v{{made}}",
-    "converted": "Converted to pages"
+    "converted": "Converted to pages",
+    "changed": "What changed",
+    "goToChange": "Go to it"
   },
   "share": {
-    "open": "Share",
     "loading": "Checking sharing…",
-    "unpublished": "Publish this artifact to a link, and choose who can open it.",
     "publishTo": "Publish to",
     "who": "Who can open",
     "access": {
@@ -597,27 +637,23 @@
       "public": "Public"
     },
     "accessHint": {
-      "private": "Only you can open it, signed in to your Kettu account.",
-      "code": "Anyone with the link and its access code can open it.",
+      "private": "Only you can open it, signed in to Kettu.",
+      "code": "Anyone with the link and the code can open it.",
       "public": "Anyone with the link can open it."
     },
+    "codeCopied": "Anyone with the link and the code can open it. Copy includes the code.",
     "cloudflarePublic": "Pages on Cloudflare are public: anyone with the link can open them.",
     "targets": {
       "kettu": "Kettu",
       "cloudflare": "Cloudflare"
     },
-    "where": {
-      "kettu": "on Kettu",
-      "cloudflare": "on your Cloudflare"
-    },
-    "storage": "{{used}} of {{limit}} cloud storage used",
-    "needKettu": "Publishing to Kettu needs a Kettu account.",
-    "needKettu_web": "Publishing to Kettu needs a Kettu account signed in on {{host}}.",
+    "needKettu": "Sign in to your Kettu account to publish this as a link. Pages already published stay online.",
+    "needKettu_web": "Publishing needs a Kettu account signed in on {{host}}. Pages already published stay online.",
     "signIn": "Sign in",
     "disclosure": "The page loads its scripts and fonts from public CDNs.",
     "publish": "Publish",
     "publishing": "Publishing…",
-    "openSettings": "Open Settings › Sharing",
+    "openSettings": "Open Settings › Artifacts",
     "url": "Published URL",
     "publishedTitle": "Published",
     "copy": "Copy the link",
@@ -626,24 +662,12 @@
     "copyBoth": "Copy the link and access code",
     "copyWithCode": "{{url}}\nAccess code: {{code}}",
     "codeLabel": "Access code",
-    "copyCode": "Copy the access code",
     "newCode": "New code",
-    "randomCode": "Random",
-    "regenerateCode": "Regenerate",
     "saveCode": "Save",
-    "codePlaceholder": "4–16 letters or numbers",
-    "codePublishPlaceholder": "Leave blank for random",
-    "codeHint": "4–16 letters or numbers, case-insensitive.",
-    "codePublishHint": "Leave blank for a random 4-character code, or enter 4–16 letters or numbers.",
     "codeInvalid": "Use 4–16 letters (A–Z) and numbers (0–9).",
-    "newCodeHint": "Draw a new random access code. The old one stops working, even for people who entered it.",
+    "newCodeHint": "Draw a new code. The old one stops working at once, even for people who entered it.",
     "codeLocked": "Too many wrong codes were entered, so the page takes none for now. A new code lets people in again.",
-    "published": "Version {{version}}, published {{ago}}",
     "update": "Update to version {{version}}",
-    "openLink": "Open",
-    "unpublish": "Stop publishing",
-    "unpublishAsk": "Unpublish…",
-    "unpublishTitle": "Stop publishing “{{title}}”?",
     "unpublishDescription": "Anyone with the link won’t be able to open it; the artifact itself stays here.",
     "cancel": "Cancel",
     "tryAgain": "Try again",
@@ -653,12 +677,12 @@
     "otherKettu": "This page was published with {{email}}. Sign in with that account to change it.",
     "otherKettuUnnamed": "This page was published with another Kettu account. Sign in with that account to change it.",
     "failures": {
-      "invalid_token": "Cloudflare refused the API token. Check it in Settings › Sharing.",
+      "invalid_token": "Cloudflare refused the API token. Check it in Settings › Artifacts.",
       "invalid_code": "Use 4–16 letters (A–Z) and numbers (0–9).",
       "no_subdomain": "The account has no workers.dev subdomain. Choose one in Cloudflare's dashboard.",
       "worker_limit": "The account already has {{count}} Workers, the most its plan allows. Unpublish one first.",
       "network": "The sharing service could not be reached. Check your connection and try again.",
-      "no_account": "Connect a Cloudflare account in Settings › Sharing.",
+      "no_account": "Connect a Cloudflare account in Settings › Artifacts.",
       "signed_out": "Sign in to Kettu to publish.",
       "other_account": "This page was published with another account.",
       "storage_full": "Your Kettu cloud storage is full. Unpublish a page to free space, then try again.",
@@ -671,28 +695,77 @@
       "failed": "Something went wrong. Try again."
     },
     "button": "Share",
-    "autoFollows": "Follows the latest version automatically.",
     "autoSkipped": "Not published automatically.",
     "autoNotice": {
       "title": "Auto-publish new artifacts to your Kettu account?",
-      "body": "Each new artifact is published privately so only you can open it when signed in, using your cloud storage. Change this any time in Settings › Sharing.",
+      "body": "Each new artifact is published privately so only you can open it when signed in, using your cloud storage. Change this any time in Settings › Artifacts.",
       "continue": "Auto-publish",
       "turnOff": "Turn off auto-publish",
       "note": "Published pages stay updated with the artifact’s latest version, including pages set to access code or public."
     },
     "selfHosted": {
-      "connect": "Publish to your own Cloudflare account. Connect it in Settings › Sharing.",
+      "connect": "Publish to your own Cloudflare account. Connect it in Settings › Artifacts.",
       "openSettings": "Open Settings",
       "published": "Kettu cloud is off on this computer. Unpublish this page at kettu.sh."
-    }
+    },
+    "publishedMeta": "v{{version}} · {{ago}}",
+    "openInBrowser": "Open in the browser",
+    "copyFailed": "Copying is not allowed here, so nothing was copied.",
+    "openShared": "Share: {{access}}",
+    "changing": "Changing to {{to}}. Still {{from}} until confirmed.",
+    "changingUnsure": "Changing to {{to}}. May be {{from}} until confirmed.",
+    "checkAgain": "Check again",
+    "unsure": {
+      "private": "Kettu didn’t answer, so the last change isn’t confirmed. The page may still be online, open only to you.",
+      "code": "Kettu didn’t answer, so the last change isn’t confirmed. The page may still open with the link and an access code, the old or the new one.",
+      "public": "Kettu didn’t answer, so the last change isn’t confirmed. For now, anyone with the link may be able to open the page."
+    },
+    "still": {
+      "private": "The page is still Private.",
+      "code": "The page still opens with its access code.",
+      "public": "The page is still Public.",
+      "oldCode": "The access code is still the old one.",
+      "online": "The page is still online."
+    },
+    "unreached": "Kettu can’t be reached. Check your connection to publish.",
+    "unreachedPage": "Kettu can’t be reached, so this is what it said last. It may have changed on another device.",
+    "full": "Your Kettu cloud storage is full ({{used}} of {{limit}}). Stop publishing another page to make room.",
+    "stop": "Stop publishing",
+    "stopNow": "Stop",
+    "stopAsk": "The link will stop opening.",
+    "stopping": "Stopping. It may still open.",
+    "stopped": "Stopped. The link no longer opens, and publishing again makes a new one.",
+    "stoppedCode": "Stopped. The link and its access code no longer work, and publishing again makes a new link.",
+    "follows": "Updates to the newest version on its own",
+    "newest": "Shows the newest version",
+    "behind": "Shows version {{version}}",
+    "failedStill": "{{reason}} {{still}}",
+    "check": "Check",
+    "pending": {
+      "unanswered": "Kettu didn’t answer, so publishing isn’t confirmed.",
+      "unreached": "Kettu can’t be reached, so publishing isn’t confirmed.",
+      "private": "The page may be online, open only to you.",
+      "code": "The page may be online for anyone with the link and the access code.",
+      "public": "The page may be online for anyone with the link.",
+      "otherAccount": "Sign in with the Kettu account you published with to check.",
+      "foot": "May be online",
+      "stopAsk": "Takes the page down."
+    },
+    "unmatched": "The last publish may be online: your account has pages Kettu can’t match to an artifact. Open or stop them in Settings › Artifacts.",
+    "notMade": "Checked. The page isn’t online, so you can publish it again."
   },
   "tools": {
-    "label": "Tools"
+    "label": "Tools",
+    "fitSlide": "Fit slide",
+    "more": "More tools",
+    "zoom": "Zoom"
   },
   "anchor": {
     "element": "{{tag}} “{{text}}”",
     "inPage": "{{page}} › {{element}}",
-    "page": "The page"
+    "page": "The page",
+    "node": "node “{{text}}”",
+    "nodes": "“{{text}}” and {{count}} more"
   },
   "selection": {
     "label": "{{title}} › {{anchor}}",
@@ -808,9 +881,6 @@
     "repinFailed": "The comment could not be pinned again. {{error}}",
     "leftUnsent_one": "{{count}} comment not sent to {{session}}",
     "leftUnsent_other": "{{count}} comments not sent to {{session}}",
-    "hintCanvas": "Click a frame to pin a comment",
-    "hintPage": "Click the page to pin a comment",
-    "hintOff": "Turn on Comment (C) to pin one",
     "state": {
       "notSent": "Not sent",
       "sent": "Sent",
@@ -1015,7 +1085,9 @@
     "slides_one": "{{count}} slide changed",
     "slides_other": "{{count}} slides changed",
     "cells_one": "{{count}} cell changed",
-    "cells_other": "{{count}} cells changed"
+    "cells_other": "{{count}} cells changed",
+    "nodes_one": "{{count}} node changed",
+    "nodes_other": "{{count}} nodes changed"
   },
   "pages": {
     "title": "Pages",
@@ -1033,7 +1105,7 @@
     "versionEarlier": "v{{version}} of {{head}}",
     "versionNew": "v{{version}} · new",
     "noMatch": "No frames match “{{query}}”",
-    "noChanged": "No frame changed in this version",
+    "noChanged": "Nothing changed since you last looked",
     "noComments": "No frame has comments",
     "chipTotal_one": "{{count}} page",
     "chipTotal_other": "{{count}} pages",
@@ -1192,6 +1264,9 @@
   },
   "ask": {
     "label": "Ask an agent",
+    "offline": "You can ask once {{host}} is back",
+    "offlineLocal": "You can ask once the agent host is back",
+    "opening": "You can ask once it has opened",
     "sentTo": "Sent to {{session}}",
     "openSession": "Open session",
     "remove": "Remove {{name}}",
@@ -1232,6 +1307,9 @@
     "powerpoint": "PowerPoint",
     "excel": "Excel workbook",
     "csv": "CSV",
+    "png": "PNG image",
+    "svg": "SVG image",
+    "mermaid": "Mermaid",
     "files": "Files",
     "fileCount_one": "{{count}} file",
     "fileCount_other": "{{count}} files"
@@ -1352,11 +1430,11 @@
       "xlsx": {
         "goes": [
           "Theme colors and mixed formatting inside a cell",
-          "Print settings, protection, and row or column grouping",
-          "Hidden sheets, rows, and columns become visible"
+          "Print settings, and row or column grouping"
         ],
         "stays": [
-          "Values, formulas, styles, merges, column widths, frozen panes, filters, and charts"
+          "Values, formulas, styles, merges, column widths, frozen panes, filters, and charts",
+          "Protection, and what is hidden stays hidden"
         ]
       },
       "csv": {
@@ -1412,8 +1490,23 @@
       "objects_other": "{{count}} embedded objects, controls or slicers",
       "macros_one": "{{count}} macro project",
       "macros_other": "{{count}} macro projects",
+      "hidden_one": "{{count}} hidden sheet, row or column",
+      "hidden_other": "{{count}} hidden sheets, rows or columns",
+      "protection_one": "{{count}} protection setting Kettu can’t read in full",
+      "protection_other": "{{count}} protection settings Kettu can’t read in full",
       "more_one": "{{count}} more kind",
       "more_other": "{{count}} more kinds"
     }
+  },
+  "diagram": {
+    "contents": "Pages and nodes",
+    "search": "Find a node",
+    "find": "Find a node…",
+    "noMatch": "No nodes match “{{query}}”",
+    "noChanged": "Nothing changed since you last looked",
+    "noComments": "No node has comments",
+    "empty": "No nodes",
+    "nodes_one": "{{count}} node",
+    "nodes_other": "{{count}} nodes"
   }
 }

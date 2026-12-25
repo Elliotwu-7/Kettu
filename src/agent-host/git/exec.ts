@@ -43,6 +43,8 @@ export interface ExecOptions {
   maxBuffer?: number
   /** Also keeps the output's bytes, for a file's contents, which may not be UTF-8. */
   bytes?: boolean
+  /** Optional input bytes written to stdin before closing it (e.g. `git hash-object --stdin`). */
+  stdin?: Buffer | string
   /** Optional abort signal respected while queued and while running. */
   signal?: AbortSignal
 }
@@ -151,6 +153,8 @@ export interface CreateExecOptions {
   runFile?: ExecFileFn
   /** 子进程并发信号量上限，默认 8；传 <= 0 时自动回退默认值。 */
   maxConcurrency?: number
+  /** Waited for before a command that reaches the network, so it gets the environment of now. */
+  ready?: () => Promise<void>
 }
 
 /**
@@ -203,6 +207,7 @@ export function createExec(
     control = processControl(platform as Platform),
     runFile = (command, args, opts, cb) => execFile(command, args, opts, cb),
     maxConcurrency,
+    ready,
   }: CreateExecOptions = {},
 ): ExecRunner {
   const explicitLimit =
@@ -360,6 +365,8 @@ export function createExec(
   const exec: Exec = async (file, args, options) => {
     if (stopped) return failed('killed', 'The git service was disposed')
     if (options.signal?.aborted) return failed('killed', 'The command was aborted')
+    const poolKind = classifyExecPool(file, args)
+    if (ready && (poolKind === 'network' || poolKind === 'gh')) await ready()
     const startedAt = Date.now()
     const env = { ...getEnv(), ...CHILD_ENV, ...options.env }
     const command = await commandPath(file, env)
@@ -367,7 +374,6 @@ export function createExec(
     if (stopped) return failed('killed', 'The git service was disposed')
     if (options.signal?.aborted) return failed('killed', 'The command was aborted')
 
-    const poolKind = classifyExecPool(file, args)
     // Separate queue wait from per-command execution timeout for `gh` and `git status`
     // (or explicit `queueTimeoutMs`) so queued bursts do not consume their execution budget.
     const separateQueueTimeout =
@@ -518,9 +524,13 @@ export function createExec(
             void stopTree(control, pid)
           }, execTimeoutMs)
         }
-        // Nothing here reads input; a closed stdin makes a stray prompt fail instead of hang.
+        // Close stdin (after writing any requested payload) so a stray prompt fails instead of hanging.
         child.stdin?.on('error', () => {})
-        child.stdin?.end()
+        if (options.stdin !== undefined) {
+          child.stdin?.end(options.stdin)
+        } else {
+          child.stdin?.end()
+        }
       })
     } finally {
       slot.release()

@@ -51,27 +51,21 @@ import {
 } from '@shared/bot-delivery'
 import { effectiveBotRequestLevel } from '@shared/bot-grants'
 import { aggregateBotNeedsYou, type BotNeedsYouAggregation } from '@shared/bot-needs-you'
-import {
-  resolveBotLiveSidebarState,
-  resolveBotPanelStatus,
-  resolveBotTasksEmptyState,
-} from '@shared/bot-sidebar-state'
+import { resolveBotPanelStatus, resolveBotTasksEmptyState } from '@shared/bot-sidebar-state'
 import {
   BOT_SPACE_ADD_MAX_BYTES,
   BOT_TERMINAL_STATUSES,
   botChatOfSession,
-  botChats,
   botQueueKey,
   botRequestChatSession,
   holdsBotSlot,
   type BotChat,
   type BotHostTarget,
   type BotRequest,
-  type BotStatus,
   type BotView,
   type BotWorkspaceEntry,
 } from '@shared/bots'
-import type { TaskSummary } from '@shared/workflow'
+import { hostReachable } from '@shared/host-reach'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { Badge } from '@renderer/components/ui/badge'
@@ -91,13 +85,12 @@ import { useHostInfo } from '@renderer/features/session/composer/host-info'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { Glyph } from '@renderer/features/shell/glyph'
-import { formatBotModelDisplay } from '@renderer/lib/bot-ui-state'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { basename, clockTime, monthDay, shortAgo, shortDuration } from '@renderer/lib/format'
 import { botHost, errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath, onHost } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { useHostModelProviders } from '@renderer/stores/agent-providers'
 import { agentName } from '@renderer/stores/agents'
 import { hydrateSessionSummary } from '@renderer/stores/archived-sessions'
 import {
@@ -116,16 +109,15 @@ import { ensureBotChat, useBotChatOfSession, useBotRequest } from '@renderer/sto
 import { requestsOfBot, useBotsStore, useBotWorkVisibility } from '@renderer/stores/bots'
 import { useResolvedHostLabel, useResolveHostLabel } from '@renderer/stores/hosts'
 import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
-import { botWorkTrees, useSessionsStore } from '@renderer/stores/sessions'
+import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
-import { useThreadsStore } from '@renderer/stores/threads'
 import { guardMainNavigation } from '@renderer/stores/unsaved-guard'
 import { openBotManage, openSession, openTask } from '@renderer/stores/view'
 import { CancelTaskDialog } from '@renderer/features/tasks/task-menu'
 import { useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { pageGlide } from '@renderer/lib/row-glide'
-import { useSessionLevelName } from '@renderer/features/session/composer/level-name'
 import { BotAvatar } from './bot-avatar'
+import { useBotAvatarStatus } from './bot-avatar-status'
 import { useBotLastSync } from './bot-last-sync'
 import { useBotChannels } from './bot-page-model'
 import {
@@ -136,6 +128,7 @@ import {
   BotSpaceSection,
 } from './bot-panel-views'
 import { refreshBotMemory } from './bot-memory-store'
+import { useRequestAgent, useRequestWorker } from './request-worker'
 import { refreshSpace, useSpaceStore } from './bot-space-store'
 import {
   useBotOpenChatSummaries,
@@ -167,6 +160,8 @@ import {
   needsCleanupConfirm,
   type BotDeliveryOutcome,
 } from './bot-tasks'
+import { useNotCarried } from './bot-not-carried'
+import { TaskUnlisted } from './task-unlisted'
 import { CopyWorkSessionDialog } from './copy-work-session-dialog'
 import { DeliveryMergeButton } from './delivery-merge-button'
 import { answerDelivery } from './discard-work'
@@ -249,32 +244,6 @@ function firstRoleSentence(role: string | null | undefined): string {
     return (match ? match[0] : clean).trim()
   }
   return ''
-}
-
-/** The live status the sidebar's avatar of `bot` shows, so the profile's avatars match it. */
-function useBotAvatarStatus(
-  bot: BotView,
-  workflowTasks: readonly TaskSummary[],
-  away: boolean,
-): BotStatus {
-  const openChats = useMemo(() => botChats(bot).filter((chat) => !chat.archived), [bot])
-  const hasPendingSend = useBotsStore(
-    (s) =>
-      Boolean(s.pendingMain?.[bot.id]) ||
-      openChats.some((chat) => Boolean(s.pendingChat?.[chat.id])),
-  )
-  return useSessionsStore(
-    (s) =>
-      resolveBotLiveSidebarState({
-        bot,
-        openChats,
-        chatSummaries: s.byId,
-        workSummaries: (botWorkTrees(s.byId).get(bot.id) ?? []).map((node) => node.summary),
-        workflowTasks,
-        hasPendingSend,
-        away,
-      }).effectiveStatus,
-  )
 }
 
 /**
@@ -955,7 +924,7 @@ function useTaskActions(bot: BotView, setCopy: (request: BotRequest) => void): T
     move: (request, hostId) => act(request.id, () => moveRequest(request.id, hostId)),
     moveTargets: (request) =>
       targets
-        .filter((target) => target.online && target.hostId !== request.targetHostId)
+        .filter((target) => hostReachable(target) && target.hostId !== request.targetHostId)
         .map((target) => ({ ...target, name: resolveTargetName(target.hostId, target.name) })),
     archive: (items, kind) => {
       const ids = items.filter(canArchiveBotRequest).map((item) => item.id)
@@ -1762,9 +1731,10 @@ function TaskRow({
   const hasUsableSession = hasUsableBotSession(request)
   const openPrimary = () => (hasUsableSession ? actions.open(request) : onOpen())
   const place = request.workspace ? t('tasks.space', { name: bot.name }) : request.projectName
+  const agentId = useRequestAgent(request)
   const agentTile = (
     <AgentMark
-      agent={request.agentId}
+      agent={agentId}
       size={16}
       hostId={hostOfPath(onHost(request.targetHostId, request.projectPath))}
     />
@@ -2444,11 +2414,8 @@ function TaskAlertCard({ request }: { request: BotRequest }) {
   }
 
   const handleCopy = () => {
-    if (!raw || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
-    void navigator.clipboard
-      .writeText(raw)
-      .then(() => setCopied(true))
-      .catch(() => {})
+    if (!raw) return
+    void copyOrTell(raw, () => setCopied(true))
   }
 
   return (
@@ -2508,7 +2475,6 @@ function TaskDetail({
   const reportChat = useBotChatOfSession(bot, reportSessionId)
   const resolvedSource = useBotRequestSource(bot, request, 'detail')
   const level = levelLabel(request, t)
-  const agent = agentName(request.agentId, request.targetHostId)
   const delivery = request.delivery
   const outcome = status === 'delivered' ? botDeliveryOutcome(delivery) : null
   const choosing = outcome?.kind === 'choose'
@@ -2522,22 +2488,17 @@ function TaskDetail({
   const handedIn = request.source.kind === 'handoff' && !request.parentRequestId
   const sender = request.source.kind === 'handoff' ? resolvedSource.name : null
   const targetHostId = hostOfPath(onHost(request.targetHostId, request.projectPath))
-  const { providers: targetHostProviders } = useHostModelProviders(targetHostId)
-  const requestModelLabel = formatBotModelDisplay(request.model, targetHostProviders)
+  const worker = useRequestWorker(request, targetHostId)
+  const who = [agentName(worker.agentId, request.targetHostId), worker.model, worker.effort]
+    .filter(Boolean)
+    .join(' · ')
   const workSummary = useSessionsStore((s) =>
     request.sessionId ? s.byId[request.sessionId] : undefined,
-  )
-  const workConfig = useThreadsStore((s) =>
-    request.sessionId ? s.replicas[request.sessionId]?.state?.session.config : undefined,
   )
   useEffect(() => {
     if (!request.sessionId || workSummary || offline) return
     void hydrateSessionSummary(request.sessionId, request.targetHostId ?? botHome)
   }, [request.sessionId, workSummary, offline, request.targetHostId, botHome])
-  const effectiveEffort = useSessionLevelName({
-    summaryEffort: workSummary?.effort,
-    config: workConfig,
-  })
 
   let stateTone: DetailTone
   let stateText: string
@@ -2620,6 +2581,8 @@ function TaskDetail({
       detail: [request.branch, targetHostName].filter(Boolean).join(' · '),
     })
   }
+  const notCarried = useNotCarried(request, targetHostName)
+  if (notCarried) steps.push({ state: 'done', title: notCarried, detail: '' })
   const workingState: TimelineStep['state'] = !started
     ? 'todo'
     : live
@@ -2640,7 +2603,7 @@ function TaskDetail({
           ? t('tasks.stepStopped', { time: clockTime(request.endedAt ?? request.updatedAt) })
           : awaited
             ? t('tasks.steps.waitingFor', { title: awaited.title })
-            : [agent, requestModelLabel, effectiveEffort].filter(Boolean).join(' · ')
+            : who
   steps.push({
     state: workingState,
     warn: workingWarn,
@@ -3008,10 +2971,8 @@ function TaskDetail({
             <div className="kbp-fact-row">
               <span className="kbp-fact-row__k">{t('tasks.detail.who')}</span>
               <span className="kbp-fact-row__v">
-                <AgentMark agent={request.agentId} size={13} hostId={targetHostId} />
-                <span>
-                  {[agent, requestModelLabel, effectiveEffort].filter(Boolean).join(' · ')}
-                </span>
+                <AgentMark agent={worker.agentId} size={13} hostId={targetHostId} />
+                <span>{who}</span>
               </span>
             </div>
             {level && (
@@ -3112,7 +3073,7 @@ function WorkflowDetail({
           </button>
         </div>
         <div className="kbp-scroll">
-          <div className="kbp-none">{t('tasks.gone')}</div>
+          <TaskUnlisted taskId={taskId} />
         </div>
       </div>
     )

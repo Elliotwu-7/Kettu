@@ -10,6 +10,7 @@ import {
   type TopoRelay,
   type Topology,
 } from '@shared/remote/topology'
+import { isWeb } from '@renderer/lib/platform'
 import { relayHostName } from '../settings/relay-text'
 
 export type T = TFunction<'settings'>
@@ -95,17 +96,23 @@ export function rttText(t: T, link: TopoLink): string | null {
     : t('remote.topology.ms', { ms: link.rtt })
 }
 
-/** Which way a link runs: "Connects to this computer", or to the one it names. */
+/**
+ * Which way a link runs: "Connects to this computer", or to the one it names. Of two computers
+ * connected both ways, what the other link adds to this one, when this computer is one of them.
+ */
 export function directionText(t: T, topology: Topology, link: TopoLink): string {
   const direction = linkDirection(topology, link)
   if (direction.kind === 'there') return t('remote.topology.tip.to', { name: direction.name })
-  return t(direction.kind === 'both' ? 'remote.topology.tip.both' : 'remote.topology.tip.in')
+  if (direction.kind === 'here') return t('remote.topology.tip.in')
+  const self = topology.ends.find((end) => end.self)?.id
+  if (link.from === self) return t('remote.topology.tip.alsoIn')
+  return t(link.to === self ? 'remote.topology.tip.alsoOut' : 'remote.topology.tip.both')
 }
 
 /** The name of the computer at the center when that is another one than this. */
 export function otherCenter(topology: Topology): string | null {
   const center = topology.ends.find((end) => end.id === topology.center)
-  return center && !center.self ? center.name : null
+  return center && (isWeb || !center.self) ? center.name : null
 }
 
 /** What the left column says while the computer at the center has remote access off. */

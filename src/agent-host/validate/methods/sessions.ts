@@ -9,6 +9,7 @@ import {
   sessionId,
   optionalString,
   optionalLanguageTag,
+  optionalRequestId,
   type Fields,
   harnessIdField,
   agentIdField,
@@ -21,6 +22,7 @@ import {
   count,
   flag,
 } from '../fields'
+import { parseBotToolSet } from '@shared/bot-tools'
 import {
   type HostParams,
   MAX_ARCHIVED_LIST_LIMIT,
@@ -259,11 +261,8 @@ export function sessionsValidators(
           hostId: refHostId,
           sessionId: refSessionId,
           ...(refHostName !== undefined ? { hostName: refHostName } : {}),
+          ...(parseBotToolSet(ref.tools) ? { tools: parseBotToolSet(ref.tools)! } : {}),
         }
-      }
-      const requestId = optionalString(o, 'requestId', ID_CHARS)
-      if (requestId !== undefined && !requestId.trim()) {
-        throw invalidParams('requestId must not be blank')
       }
       const registerProject = optionalFlag(o, 'registerProject')
       const routable = optionalFlag(o, 'routable')
@@ -328,9 +327,10 @@ export function sessionsValidators(
         ...(authorizedRoots !== undefined ? { authorizedRoots } : {}),
         ...(from !== undefined ? { from } : {}),
         ...(remoteStartedBy !== undefined ? { remoteStartedBy } : {}),
+        ...(bot && parseBotToolSet(o.botTools) ? { botTools: parseBotToolSet(o.botTools)! } : {}),
         ...(o.worktree !== undefined ? { worktree: worktreeRequest(o.worktree, platform) } : {}),
         ...(routable ? { routable: true as const } : {}),
-        ...(requestId !== undefined ? { requestId } : {}),
+        ...optionalRequestId(o),
       }
     },
     'sessions.prepare': (params) => {
@@ -694,6 +694,9 @@ export function sessionsValidators(
       if (o.focused !== undefined && typeof o.focused !== 'boolean') {
         throw invalidParams('focused must be a boolean')
       }
+      if (o.reminders !== undefined && typeof o.reminders !== 'boolean') {
+        throw invalidParams('reminders must be a boolean')
+      }
       const { opened } = o
       if (opened !== undefined && !(Array.isArray(opened) && opened.length <= SHOWN_SESSIONS)) {
         throw invalidParams(`opened must be a list of at most ${SHOWN_SESSIONS}`)
@@ -704,6 +707,7 @@ export function sessionsValidators(
         ...(opened !== undefined
           ? { opened: opened.map((value) => sessionId({ sessionId: value })) }
           : {}),
+        ...(o.reminders !== undefined ? { reminders: o.reminders } : {}),
       }
     },
     'sessions.prompt': (params) => {
@@ -713,7 +717,12 @@ export function sessionsValidators(
         sessionId: sessionId(o),
         content: promptContent(o.content),
         ...(language !== undefined ? { language } : {}),
+        ...optionalRequestId(o),
       }
+    },
+    'sessions.checkSend': (params) => {
+      const o = fields(params)
+      return { scope: string(o, 'scope', ID_CHARS), requestId: string(o, 'requestId', ID_CHARS) }
     },
     'sessions.attachEarly': session,
     'sessions.cancel': session,
@@ -912,6 +921,7 @@ export function sessionsValidators(
         ...(fast === undefined ? {} : { fast }),
         ...(mode === undefined ? {} : { mode }),
         ...(images === undefined ? {} : { images }),
+        ...optionalRequestId(o),
       }
     },
     'sessions.sideUnqueue': queueItem,
@@ -960,6 +970,7 @@ export function sessionsValidators(
         ...(role !== undefined ? { role } : {}),
         ...(o.summarize === true ? { summarize: true } : {}),
         ...(language !== undefined ? { language } : {}),
+        ...optionalRequestId(o),
       }
     },
     'sessions.handOverAgent': (params) => {
@@ -1003,6 +1014,7 @@ export function sessionsValidators(
         ...(mode !== undefined ? { mode } : {}),
         ...(title !== undefined ? { title } : {}),
         ...(language !== undefined ? { language } : {}),
+        ...optionalRequestId(o),
       }
     },
     'sessions.recordRemoteDelegation': (params) => {
@@ -1092,6 +1104,7 @@ export function sessionsValidators(
         text,
         ...(from !== undefined ? { from } : {}),
         ...(o.now !== undefined ? { now: o.now } : {}),
+        ...optionalRequestId(o),
       }
     },
     'sessions.botSend': (params) => {
@@ -1106,6 +1119,7 @@ export function sessionsValidators(
         text: string(o, 'text', PROMPT_BYTES),
         from,
         ...(o.now !== undefined ? { now: o.now } : {}),
+        ...optionalRequestId(o),
       }
     },
     'sessions.toolStop': (params) => {
@@ -1235,6 +1249,7 @@ export function sessionsValidators(
         ...(mode !== undefined ? { mode } : {}),
         ...(o.worktree !== undefined ? { worktree: o.worktree } : {}),
         ...(language !== undefined ? { language } : {}),
+        ...optionalRequestId(o),
       }
     },
     'sessions.context': session,
@@ -1247,11 +1262,6 @@ export function sessionsValidators(
         )
       }
       const language = optionalLanguageTag(o)
-      let requestId: string | undefined
-      if (o.requestId !== undefined) {
-        requestId = string(o, 'requestId', ID_CHARS)
-        if (!requestId.trim()) throw invalidParams('requestId must not be blank')
-      }
       return {
         sessionId: sessionId(o),
         content: promptContent(o.content),
@@ -1259,7 +1269,7 @@ export function sessionsValidators(
           ? {}
           : { comments: { count: o.comments.count, text: o.comments.text } }),
         ...(language !== undefined ? { language } : {}),
-        ...(requestId !== undefined ? { requestId } : {}),
+        ...optionalRequestId(o),
       }
     },
     'sessions.runCommand': (params) => {
@@ -1301,6 +1311,16 @@ export function sessionsValidators(
     'sessions.sendOriginal': (params) => {
       const o = fields(params)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ACP_ID_CHARS) }
+    },
+    'sessions.retryEmpty': (params) => {
+      const o = fields(params)
+      const language = optionalLanguageTag(o)
+      return {
+        sessionId: sessionId(o),
+        entryId: string(o, 'entryId', ACP_ID_CHARS),
+        ...(language !== undefined ? { language } : {}),
+        ...optionalRequestId(o),
+      }
     },
     'sessions.sendNow': queueItem,
     'sessions.resumeQueue': session,
@@ -1365,7 +1385,7 @@ export function sessionsValidators(
       let scope: SessionPinScope | undefined
       if (o.scope !== undefined) {
         if (!isSessionPinScope(o.scope)) {
-          throw invalidParams('scope must be global or project')
+          throw invalidParams('scope must be global, project or sidebar')
         }
         scope = o.scope
       }

@@ -529,7 +529,20 @@ function AccountWindows({
   const { card, groups } = model
   const failure = card.state === 'failed' ? formatCardFailure(card, t) : null
   const items = groups.flatMap((group) => group.items.map((item) => ({ item, group })))
+  const wallets = card.totals?.length ? card.totals : (card.balances ?? [])
   if (items.length === 0) {
+    if (!failure && wallets.length > 0) {
+      return (
+        <span className="k-u-wins__note">
+          {t('limits.balance')}{' '}
+          <span className="k-num">
+            {wallets
+              .map((w) => planBalance(w.amount, w.currency, formatUnit(w.currency, t)))
+              .join(' · ')}
+          </span>
+        </span>
+      )
+    }
     return (
       <span className="k-u-wins__note" data-tone={failure ? 'bad' : undefined}>
         {failure
@@ -1201,12 +1214,25 @@ function QuotaAccountCard({
   }
 
   const unmeasured = card.unmeasured ?? []
-  const balances = card.balances ?? []
+  const balances = [
+    ...(card.totals ?? []).map((total) => ({ label: 'Balance', ...total })),
+    ...(card.balances ?? []),
+  ]
   const resets = card.resets
   const hasUncoveredReached = windows.some((w) => w.analysis.reached && !w.analysis.covered)
   const hasWindowBody =
     reading || card.state === 'notYet' || windows.length > 0 || unmeasured.length > 0
-  const hasFooter = resets !== null || balances.length > 0 || failed
+  const awaitsRun = card.awaitsRun ? t('limits.awaitsRun', { name: card.awaitsRun }) : null
+  // Nothing to show yet takes one line, with the reason.
+  const nothingYet =
+    card.state === 'notYet' &&
+    windows.length === 0 &&
+    unmeasured.length === 0 &&
+    balances.length === 0
+      ? (awaitsRun ?? t(card.noPlanUsage ? 'quota.noPlanUsage' : 'quota.notYetLong'))
+      : null
+  const footNote = nothingYet === null ? awaitsRun : null
+  const hasFooter = resets !== null || balances.length > 0 || failed || footNote !== null
 
   const shortcuts = sortable ? 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight' : undefined
   const tags = [
@@ -1264,8 +1290,8 @@ function QuotaAccountCard({
             : reading
               ? t('limits.reading')
               : card.state === 'notYet'
-                ? t('quota.notYetLong')
-                : null
+                ? (nothingYet ?? t('quota.notYetLong'))
+                : awaitsRun
         }
         error={failure?.summary}
         age={staleAge}
@@ -1305,6 +1331,7 @@ function QuotaAccountCard({
           data-sortable={sortable || undefined}
           data-dragging={isDragging || undefined}
           data-failed={failed || undefined}
+          data-line={(nothingYet !== null && !hasFooter) || undefined}
           onKeyDown={handleCardKeyDown}
         >
           <header className="k-u-qcard__head">
@@ -1343,6 +1370,11 @@ function QuotaAccountCard({
             {card.provenance && card.provenance.length > 1 ? (
               <MergedProvenanceBadge provenance={card.provenance} now={now} />
             ) : null}
+            {nothingYet && (
+              <span className="k-u-qnotyet" title={nothingYet}>
+                {nothingYet}
+              </span>
+            )}
             <span className="k-u-qcard__end">
               {(named || staleAge) && (
                 <span className="k-u-qcard__meta">
@@ -1384,11 +1416,6 @@ function QuotaAccountCard({
                 </div>
               ))}
             </div>
-          ) : card.state === 'notYet' &&
-            windows.length === 0 &&
-            unmeasured.length === 0 &&
-            balances.length === 0 ? (
-            <p className="k-u-qnotyet">{t('quota.notYetLong')}</p>
           ) : windows.length > 0 || unmeasured.length > 0 ? (
             <GlideList
               rows=".k-u-qrow[role='button']"
@@ -1426,6 +1453,7 @@ function QuotaAccountCard({
               balances={balances}
               failed={failed}
               failure={failure}
+              note={footNote}
               hasBodyAbove={hasWindowBody}
               hasUncoveredReached={hasUncoveredReached}
               now={now}
@@ -1711,6 +1739,7 @@ function QuotaCardFooter({
   balances,
   failed,
   failure,
+  note: footNote,
   hasBodyAbove,
   hasUncoveredReached,
   now,
@@ -1723,6 +1752,8 @@ function QuotaCardFooter({
   balances: readonly ProviderBalance[]
   failed: boolean
   failure: CardFailureSummary | null
+  /** What the readings wait for, which is no failure. */
+  note: string | null
   hasBodyAbove: boolean
   hasUncoveredReached: boolean
   now: number
@@ -1757,6 +1788,8 @@ function QuotaCardFooter({
           ? decimalFormat.format(balance.amount)
           : planBalance(balance.amount, balance.currency, formatUnit(balance.currency, t))
         const depleted = balance.amount <= 0
+        // One empty wallet of several says nothing: the total tells whether money is left.
+        const part = balance.label !== 'Balance' && (card.totals?.length ?? 0) > 0
         const expiryNote =
           balance.expiresAt != null && balance.expiresAt > 0
             ? t(balance.expiresAt <= now ? 'limits.expiredOn' : 'limits.expiresOn', {
@@ -1776,7 +1809,7 @@ function QuotaCardFooter({
           <div key={`${balance.label}/${balance.currency}`} className="contents">
             <span className="k-u-qfoot__l">{label}</span>
             <span className="k-u-qfoot__v">
-              <b className="k-num" data-tone={depleted ? 'bad' : undefined}>
+              <b className="k-num" data-tone={depleted && !part ? 'bad' : undefined}>
                 {value}
               </b>
               {note && <span title={note}>{note}</span>}
@@ -1785,6 +1818,22 @@ function QuotaCardFooter({
           </div>
         )
       })}
+      {footNote && (
+        <div className="contents">
+          <div className="k-u-qfoot__err">
+            <span className="k-u-qfoot__hint">
+              <span>{footNote}</span>
+              {card.readAt !== null && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span>{t('limits.lastRead', { ago: longAgo(card.readAt, now) })}</span>
+                </>
+              )}
+            </span>
+          </div>
+          <span aria-hidden />
+        </div>
+      )}
       {failed && (
         <div className="contents">
           <div className="k-u-qfoot__err">

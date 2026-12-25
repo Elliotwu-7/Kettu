@@ -41,6 +41,7 @@ import {
 } from '@shared/plugins'
 import { Icon, Popover } from '@renderer/components/affect/app-shell'
 import { eventOriginTarget } from '@renderer/lib/affect-popover'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { attachGlideFill, supportsFineHover } from '@renderer/lib/glide-fill'
 import {
   AlertDialog,
@@ -97,6 +98,7 @@ import { isPrivateEntry, takesPrivateChats, usesChannel } from './channel-view'
 import { Fact, PlainRow, Section } from './entry-rows'
 import { HeldGrants } from './held-grants'
 import { StartAgentPicker } from './start-agent-picker'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
 
 type T = TFunction<'bots'>
 
@@ -1001,8 +1003,8 @@ function PairingCard({
   const { t } = useTranslation('bots')
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
+    const timer = setBeatInterval(() => setNow(Date.now()), 1000)
+    return () => clearBeat(timer)
   }, [])
   const left = code ? code.expiresAt - now : 0
   if (!code || left <= 0) {
@@ -1036,12 +1038,7 @@ function PairingCard({
         <div className="kbc-code__acts">
           <SetButton
             icon={<Icon icon={Copy01Icon} size={14} />}
-            onClick={() =>
-              void navigator.clipboard.writeText(command).then(
-                () => toast(t('channel.copied')),
-                () => toast(t('channel.copyFailed'), undefined, { tone: 'warning' }),
-              )
-            }
+            onClick={() => void copyOrTell(command, () => toast(t('channel.copied')))}
           >
             {t('channel.copy')}
           </SetButton>

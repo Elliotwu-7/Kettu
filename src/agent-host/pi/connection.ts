@@ -9,7 +9,7 @@
 
 import type { ChildProcess } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { watch as watchFs, type FSWatcher } from 'node:fs'
+import type { FSWatcher } from 'node:fs'
 import { readFile, realpath, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -47,12 +47,14 @@ import {
   type SessionOptions,
   type SessionSetup,
   type SessionTarget,
+  steersInEveryWay,
 } from '../connection'
 import type { HostedContext } from '../driver'
 import { t } from '../i18n'
 import { pathKey, samePath } from '../paths'
 import {
   addTokenTotals,
+  isAheadOnly,
   toolEntryId,
   type MapperContext,
   type MapperOutput,
@@ -92,13 +94,12 @@ import {
   PROVIDERS_VARIABLE,
   piAutoAllowTools,
   piExtension,
-  piServers,
   SCOPE_STATUS,
   SCOPE_VARIABLE,
-  SERVERS_VARIABLE,
   SKILL_ROOTS_FILE_VARIABLE,
   writePiSkillRootsFile,
 } from './extension'
+import { handMcpServers } from './mcp-extension'
 import {
   checkWindowsCommandLineBudget,
   resolvePiWindowsCommand,
@@ -190,6 +191,7 @@ import {
   type InspectReply,
   type SubagentDiffItem,
 } from './subagents'
+import { watchUntilGone } from '../watch-until-gone'
 
 const START_TIMEOUT_MS = 60_000
 const STATS_TIMEOUT_MS = 2_000
@@ -724,7 +726,7 @@ export class PiConnection implements AgentConnection {
         branches: true,
         ownTitles: null,
         logout: false,
-        steering: this.since(STEERING_SINCE),
+        ...steersInEveryWay(this.since(STEERING_SINCE)),
         // Pi takes MCP servers through Kettu's extension, which registers them with its own MCP.
         mcpHttp: tools,
         mcpSse: false,
@@ -810,15 +812,13 @@ export class PiConnection implements AgentConnection {
           false,
         )
         if (runs.length === 0) return
-        const diffs = this.subagentRegistry(session.id).applyToolRuns(runs, false)
+        const diffs = this.subagentRegistry(session.id).applyToolRuns(runs, false, toolCallId)
         this.deliverSubagentDiffs(session, diffs, false)
       },
-      onSubagentToolEnd: ({ toolCallId, args, result, isError, replaying }) => {
+      onSubagentToolEnd: (call) => {
         if (!session.id || session.hidden) return
-        const runs = parseSubagentToolDetails(args, result?.details, isError, toolCallId, true)
-        if (runs.length === 0) return
-        const diffs = this.subagentRegistry(session.id).applyToolRuns(runs, replaying)
-        this.deliverSubagentDiffs(session, diffs, replaying)
+        const diffs = this.subagentRegistry(session.id).applyToolEnd(call)
+        this.deliverSubagentDiffs(session, diffs, call.replaying)
       },
     }
     return new SessionMapper(session.cwd, hooks)
@@ -1768,6 +1768,7 @@ export class PiConnection implements AgentConnection {
     const command = (await this.context.currentCli?.(this.cli)) ?? this.cli
     this.cli = command
     const args = [...spec.args, '--no-themes']
+    const own = { ...env, ...spec.env }
     const extra: Record<string, string> = {}
     let permissionNonce: string | null = null
     const skillRoots = dedupeSkillRoots(session.options.skillRoots)
@@ -1849,8 +1850,7 @@ export class PiConnection implements AgentConnection {
         )
         extra[SCOPE_VARIABLE] = '1'
         extra[NAVIGATE_VARIABLE] = '1'
-        const servers = piServers(session.options.mcpServers ?? [])
-        if (servers.length > 0) extra[SERVERS_VARIABLE] = JSON.stringify(servers)
+        await handMcpServers(session.options.mcpServers, own, this.platform, args, extra)
         if (piProvider) {
           extra[PROVIDERS_VARIABLE] = JSON.stringify([piProvider])
         }
@@ -1894,8 +1894,7 @@ export class PiConnection implements AgentConnection {
           if (session.options.projectTrusted === true) {
             extra[PROJECT_TRUST_VARIABLE] = 'yes'
           }
-          const servers = piServers(session.options.mcpServers ?? [])
-          if (servers.length > 0) extra[SERVERS_VARIABLE] = JSON.stringify(servers)
+          await handMcpServers(session.options.mcpServers, own, this.platform, args, extra)
           if (piProvider) {
             extra[PROVIDERS_VARIABLE] = JSON.stringify([piProvider])
           }
@@ -1918,7 +1917,6 @@ export class PiConnection implements AgentConnection {
       if (session.hidden && start.kind !== 'fork') args.push('--no-session')
       else {
         // Where the user's own settings keep them, never where the folder's `.pi` says.
-        const own = { ...env, ...spec.env }
         args.push('--session-dir', await piSessionDir(own, this.platform, session.cwd))
         if (start.kind === 'fork') args.push('--fork', start.file)
         else if (start.kind === 'resume') {
@@ -2936,6 +2934,9 @@ export class PiConnection implements AgentConnection {
 
   private async settled(session: Session, proc: Proc, aborted: boolean): Promise<void> {
     this.endDialogs(session, proc)
+    const registry = this.subagentRegistries.get(session.id)
+    if (registry) this.deliverSubagentDiffs(session, registry.applyTurnEnd(), false)
+    if (registry && !registry.hasActiveSnapshot()) this.updateSubagentBackground(session, false)
     const turn = session.turn
     if (!turn || turn.proc !== proc) return
     await this.readStats(session, proc)
@@ -3021,7 +3022,7 @@ export class PiConnection implements AgentConnection {
     for (const text of followUp) {
       items.push({ text, images: [], acked: true })
     }
-    return items
+    return items.filter((item) => !isAheadOnly(item.text))
   }
 
   /**
@@ -4293,7 +4294,7 @@ export class PiConnection implements AgentConnection {
   private attachSubagentFsWatcher(tail: LiveSubagentTail): void {
     if (!tail.file || tail.watcher) return
     try {
-      const watcher = watchFs(tail.file, () => {
+      const watcher = watchUntilGone(tail.file, {}, () => {
         if (tail.debounce) clearTimeout(tail.debounce)
         tail.debounce = setTimeout(() => {
           tail.debounce = null

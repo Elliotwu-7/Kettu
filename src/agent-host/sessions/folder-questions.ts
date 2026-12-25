@@ -1,8 +1,10 @@
 import path from 'node:path'
+import type { SessionSummary } from '@shared/agent-host'
 import type { HarnessId } from '@shared/agents'
 import type { AnsweredServer } from '../project-mcp'
 import { JsonFile, type LogFn, type SessionRecord } from '../storage'
 import type { Live, ProjectAsk } from './live'
+import { isUnusedImport } from './past-requests'
 import { workDir } from './worktree-records'
 
 /** What a session's card asks about its folder, until the user answers it. */
@@ -144,12 +146,13 @@ export class FolderQuestions {
     return true
   }
 
-  /** Whether the session, or one started from it at any depth, holds a card that waits. */
-  asks(sessionId: string): boolean {
+  /** Where a card waits: in the session itself, or only below, in one started from it. */
+  asks(sessionId: string): SessionSummary['folderAsk'] {
+    if (this.open.has(sessionId) && this.shown(sessionId)) return 'here'
     for (const id of this.open.keys()) {
-      if (this.shown(id) && (id === sessionId || this.starters(id).includes(sessionId))) return true
+      if (this.shown(id) && this.starters(id).includes(sessionId)) return 'below'
     }
-    return false
+    return undefined
   }
 
   /**
@@ -179,12 +182,14 @@ export class FolderQuestions {
     })
   }
 
-  /** Whether the user can come to the card: its session is listed, and its thread still has it. */
+  /** Whether the card waits where the user can come to it: listed, in use, and in the thread. */
   private shown(sessionId: string): boolean {
     const question = this.open.get(sessionId)
     const record = this.recordOf(sessionId)
     if (!question || !record || record.archivedAt !== undefined) return false
     const live = this.host.live.get(sessionId)
+    // Nothing needs the folder until the user goes on with it; the card stays unanswered till then.
+    if (isUnusedImport(record, live)) return false
     if (!live) return true
     return (
       !live.prepared &&

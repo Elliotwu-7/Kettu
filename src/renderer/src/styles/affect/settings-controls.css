@@ -9,6 +9,18 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+/* A model with where it comes from: the field takes more room, and the name is cut last. */
+.ui-ss-select.k-select:not(.k-select--full):has(> .kmp-prov) {
+  width: max-content;
+  min-width: calc(210px * var(--ui-scale));
+  max-width: min(100%, calc(360px * var(--ui-scale)));
+}
+.ui-ss-select.k-select > .kmp-prov {
+  margin-right: 0;
+}
+.ui-ss-select.k-select > .kmp-prov + .k-select__value {
+  flex: 1 1 auto;
+}
 .ui-ss-select.k-select > .k-select__lead {
   display: grid;
   flex: none;
@@ -489,10 +501,10 @@
   color: var(--settings-term-faint);
 }
 :is(.kettu-settings, .kettu-sd) .k-notify {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
+  gap: var(--space-3) var(--space-4);
   padding: 16px;
   border-radius: var(--radius-card);
   background: var(--frame);
@@ -502,7 +514,7 @@
   display: flex;
   align-items: center;
   gap: calc(10px * var(--spacing-scale));
-  width: calc(360px * var(--ui-scale));
+  width: min(100%, calc(360px * var(--ui-scale)));
   min-width: 0;
   padding: 10px 14px 10px 10px;
   border-radius: calc(var(--radius) * 7 / 3);
@@ -539,22 +551,36 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-:is(.kettu-settings, .kettu-sd) .k-notify > :last-child {
+:is(.kettu-settings, .kettu-sd) .k-notify > button {
   display: flex;
-  flex: none;
   align-items: center;
   gap: var(--space-2);
+}
+/* Why the test did not go out: all of it, on a row of its own that ends under the button. */
+:is(.kettu-settings, .kettu-sd) .k-notify__reason {
+  grid-column: 1 / -1;
+  justify-self: end;
+  font-size: var(--text-small);
+  line-height: calc(17px * var(--ui-scale));
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+:is(.kettu-settings, .kettu-sd) .k-notify__reason[data-error] {
+  color: var(--danger);
 }
 :is(.kettu-settings, .kettu-sd) .k-groups > .k-group:first-child > .k-plain {
   margin-top: 20px;
 }
 @container ui-as-main (max-width: 600px) {
   :is(.kettu-settings, .kettu-sd) .k-notify {
-    flex-direction: column;
-    align-items: stretch;
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: var(--space-4);
   }
   :is(.kettu-settings, .kettu-sd) .k-notify__mock {
     width: auto;
+  }
+  :is(.kettu-settings, .kettu-sd) .k-notify__reason {
+    justify-self: start;
   }
   :is(.kettu-settings, .kettu-sd) .k-sound-row {
     flex-direction: column;
@@ -1026,7 +1052,6 @@
   font-size: calc(16px * var(--type-scale-heading) * var(--ui-scale));
   line-height: calc(24px * var(--ui-scale));
   font-weight: var(--weight-medium);
-  letter-spacing: -0.1px;
   color: var(--strong);
 }
 .kettu-sd .kettu-sd__desc {

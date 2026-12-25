@@ -126,9 +126,11 @@ import type {
   ShareAccess,
   SharingConnectResult,
   SharingOpenResult,
+  SharingPageInvokes,
   SharingResult,
   SharingStatus,
   SharingTarget,
+  UnlinkedPagesApi,
 } from './sharing'
 import type {
   ManagedSshServer,
@@ -161,6 +163,9 @@ import type {
   RemoteDesktopBinaryViewerOpenParams,
   RemoteDesktopRemoteMethod,
 } from './remote-desktop'
+import type * as gitMenu from './git-menu'
+import type * as screens from './screen-window'
+import type * as unread from './unread-files'
 import type { PreparedReport, ReportFileView, ReportRequest, ReportSubmitResult } from './report'
 import type {
   ThemePackageExportOptions,
@@ -175,13 +180,9 @@ import type { IslandState } from './island'
 import type { NativePluginId, NativePluginRecord, NativePluginsSnapshot } from './native-plugins'
 import type { PluginSlotKey } from './plugin-slot-key'
 import type { AgentId, HarnessId } from './thread'
-import type {
-  TrayHostAgents,
-  TraySwitch,
-  TraySwitchAction,
-  TrayTarget,
-  TrayWidgetItem,
-} from './tray'
+import type * as tray from './tray'
+import type { CaretPart } from './caret-blink'
+import type { CrashInvokes, CrashSends, GraphicsApi } from './crashes'
 import type { WindowMainKind, WindowSideKind } from './window-content'
 import type {
   BetaVerificationSnapshot,
@@ -356,6 +357,8 @@ export type AppCommand =
   | { kind: 'close'; browser?: true }
   /** Report a problem, from the Help menu or the end of a recording, with its span then. */
   | { kind: 'report-problem'; span?: { from: number; to: number } }
+  /** A computer's screen comes back from the window of its own that shows it. */
+  | { kind: 'show-screen'; handover: screens.ScreenHandover }
   /** An area capture finished, which `area-capture:take` hands over. */
   | { kind: 'area-captured' }
   /** 主窗口因关闭隐藏、隐藏、最小化或 macOS 应用隐藏而不可见，当前页会话不计为前台已读。 */
@@ -366,6 +369,8 @@ export type AppCommand =
   | { kind: 'import-provider'; draft: ProviderImportLink }
   /** External `kettu://provider/import` link was malformed and could not be imported. */
   | { kind: 'import-provider-invalid'; reason: ProviderImportLinkErrorReason }
+  /** An item of the macOS Git menu bar, sent to the focused window. */
+  | gitMenu.GitMenuCommand
 
 /**
  * `artifact:open`: the artifact's origin URL, without a query, or why it cannot be shown:
@@ -461,10 +466,11 @@ export type AppIconBundleStatus =
   'unsupported' | 'idle' | 'applied' | 'reset' | 'unwritable' | 'not-packaged' | 'failed'
 
 /** Request/response contract of every `ipcRenderer.invoke` channel, keyed by channel name. */
-export interface IpcInvokeContract {
+export interface IpcInvokeContract
+  extends screens.ScreenWindowInvokes, unread.UnreadFilesInvokes, SharingPageInvokes, CrashInvokes {
   'app:get-info': { args: []; result: AppInfo }
-  /** Whether the user is at the computer and the calling window is the one they look at. */
   'app:user-at-window': { args: []; result: boolean }
+  'caret:usual-blink': { args: []; result: number | null }
   'app:default-browser': { args: []; result: DefaultBrowser }
   'app:dock-icon-status': { args: []; result: AppIconDockStatus }
   'app:bundle-icon-status': { args: []; result: AppIconBundleStatus }
@@ -601,9 +607,6 @@ export interface IpcInvokeContract {
   'report:submit': { args: [id: string]; result: ReportSubmitResult }
   'report:recording': { args: []; result: ReportRecording | null }
   'report:record': { args: [on: boolean]; result: ReportRecording | null }
-  // When the last run ended unexpectedly, until the notice of it is dismissed.
-  'report:crash-notice': { args: []; result: number | null }
-  'report:dismiss-crash-notice': { args: []; result: void }
   'shell:show-data-folder': { args: []; result: void }
   'shell:show-item': { args: [path: string, withinRoot?: string]; result: void }
   'shell:locate-item': { args: [path: string]; result: void }
@@ -776,9 +779,6 @@ export interface IpcInvokeContract {
   }
   'sharing:set-code': { args: [id: string, code: string]; result: SharingResult }
   'sharing:new-code': { args: [id: string]; result: SharingResult }
-  'sharing:open-link': { args: [id: string]; result: SharingOpenResult }
-  'sharing:visitors': { args: [id: string]; result: number | null }
-  'sharing:unpublish': { args: [id: string]; result: SharingResult }
   // Fills or clears inputs of a server the settings keep; answers which inputs are set, never values.
   'marketplace:set-keys': { args: [patch: MarketKeysPatch]; result: MarketKeyState }
   'marketplace:set-agent-env': {
@@ -1252,11 +1252,11 @@ export interface IpcInvokeContract {
     result: BrowserExtensionUpdateStatus
   }
   /** Other connected hosts' agents for the menu bar panel, taken from the panel's page alone. */
-  'tray:host-agents': { args: []; result: TrayHostAgents[] }
+  'tray:host-agents': { args: []; result: tray.TrayHostAgents[] }
   /** A switch tile's action in the menu bar panel. */
-  'tray:switch': { args: [which: TraySwitch, action: TraySwitchAction]; result: void }
+  'tray:switch': { args: [which: tray.TraySwitch, action: tray.TraySwitchAction]; result: void }
   /** Saves the menu bar panel's customized widgets to settings. */
-  'tray:save-widgets': { args: [widgets: TrayWidgetItem[]]; result: void }
+  'tray:save-widgets': { args: [widgets: tray.TrayWidgetItem[]]; result: void }
   /** Current OS registration status of a desktop global shortcut. */
   'shortcuts:global-status': { args: [id: GlobalShortcutId]; result: GlobalShortcutStatus }
   /** Retries OS registration of a configured desktop global shortcut after a failure. */
@@ -1274,7 +1274,7 @@ export type IpcInvokeArgs<C extends IpcInvokeChannel> = IpcInvokeContract[C]['ar
 export type IpcInvokeResult<C extends IpcInvokeChannel> = IpcInvokeContract[C]['result']
 
 /** Events main sends to the renderer, keyed by channel name. */
-export interface IpcEventContract {
+export interface IpcEventContract extends screens.ScreenWindowEvents, unread.UnreadFilesEvents {
   'settings:changed': SettingsFile
   'themes:changed': ThemesState
   'power:changed': PowerState
@@ -1355,7 +1355,7 @@ export interface IpcEventContract {
   /** A desktop global shortcut's registration status changed. */
   'shortcuts:global-status-changed': { id: GlobalShortcutId; status: GlobalShortcutStatus }
   /** To the menu bar panel: another connected host's agents changed. */
-  'tray:host-agents-changed': TrayHostAgents[]
+  'tray:host-agents-changed': tray.TrayHostAgents[]
 }
 
 export type IpcEventChannel = keyof IpcEventContract
@@ -1371,7 +1371,8 @@ export interface RemotePairingEvent {
 }
 
 /** Messages the renderer sends to main without waiting for an answer. */
-export interface IpcSendContract {
+export interface IpcSendContract
+  extends screens.ScreenWindowSends, CrashSends, gitMenu.GitMenuSends {
   'agent-host:connect': []
   'terminal-host:connect': []
   'device-host:connect': []
@@ -1409,7 +1410,7 @@ export interface IpcSendContract {
   /** 渲染进程同步当前聚焦的会话摘要，供桌面浏览器扩展定位共享目标。 */
   'browser:active-session': [active: ExternalActiveSession | null]
   /** The menu bar panel's calls, which main takes from the panel's own page alone. */
-  'tray:open': [target: TrayTarget]
+  'tray:open': [target: tray.TrayTarget]
   'tray:quit': []
   'tray:hide': []
   'tray:resize': [height: number]
@@ -1462,7 +1463,8 @@ export interface WebLockApi {
 }
 
 /** API the preload script exposes to the renderer as `window.kettu`. */
-export interface KettuApi {
+export interface KettuApi
+  extends screens.ScreenWindowsPart, unread.UnreadFilesPart, CaretPart, gitMenu.GitMenuPart {
   /** The system of the device the page runs on, which picks the shortcuts' modifier. */
   platform: Platform
   /** The desktop app's window, or the web client in a browser, which has no main process. */
@@ -1594,6 +1596,8 @@ export interface KettuApi {
     /** Revokes and frees a previously opened `kettu-genui://` frame URL. */
     closeFrame(url: string): Promise<void>
   }
+  /** The web client alone: cards may run, in a frame that reaches no address. */
+  frameShell?: boolean
   /** The Kettu account; main holds its tokens and makes every request. */
   account: {
     /** What main knows, without the network. */
@@ -1612,7 +1616,7 @@ export interface KettuApi {
     onChanged(listener: (status: AccountStatus) => void): () => void
   }
   /** Publishing artifacts online; main holds the account's token and makes every request. */
-  sharing: {
+  sharing: UnlinkedPagesApi & {
     status(): Promise<SharingStatus>
     /** Reads the Kettu account's pages and storage from the service again. */
     refresh(): Promise<SharingStatus>
@@ -1700,8 +1704,9 @@ export interface KettuApi {
     /** The discovery request waiting for the owner's answer, if any. */
     pendingDiscovery(): Promise<DiscoveryRequestEvent | null>
     /**
-     * Adds the device of a discovery request, under `name`, or turns it down; `gone` when it was
-     * answered elsewhere first, or ended.
+     * Adds the device of a discovery request, under `name`, or turns it down, which also takes
+     * back an earlier add until the device is stored; `gone` when it was answered elsewhere
+     * first, or ended.
      */
     answerDiscovery(requestId: number, add: boolean, name: string): Promise<'gone' | null>
     requestCrossAccount?(
@@ -2054,6 +2059,7 @@ export interface KettuApi {
     crashNotice(): Promise<number | null>
     dismissCrashNotice(): Promise<void>
   }
+  graphics: GraphicsApi
   diagnostics: {
     /** Deletes the detailed records; refused while they are on. */
     clearVerbose(): Promise<void>

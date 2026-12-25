@@ -3,6 +3,7 @@
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useUiScale } from "@renderer/lib/ui-scale";
+import { clearBeat, setBeatInterval } from "@renderer/lib/beat";
 
 /*
  * Agent Lanes – where every agent is right now, as a live timeline, in a single self-contained file.
@@ -21,6 +22,8 @@ export type LaneAgent = {
   name: string;
   /** Model or role, shown under the name, e.g. "Opus 5.5" */
   model?: string;
+  /** Kettu: the model drawn in parts; `model` still says all of it */
+  modelWords?: ReactNode;
   /** A small mark – defaults to the initials on a soft tile */
   avatar?: ReactNode;
 };
@@ -185,8 +188,8 @@ export function AgentLanes({
   // Real time: blocks and curves are drawn from the same clock, every quarter second – they always move together
   useEffect(() => {
     if (nowProp !== undefined) return;
-    const id = window.setInterval(() => setTick(Date.now()), 250);
-    return () => window.clearInterval(id);
+    const id = setBeatInterval(() => setTick(Date.now()), 250);
+    return () => clearBeat(id);
   }, [nowProp]);
   const now = nowProp ?? tick;
   const from = now - span;
@@ -364,7 +367,7 @@ export function AgentLanes({
                       <span className="ui-alc__model">
                         {a.model && (
                           <span className="ui-alc__model-name" title={a.model}>
-                            {a.model}
+                            {a.modelWords ?? a.model}
                           </span>
                         )}
                       </span>

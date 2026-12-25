@@ -1555,7 +1555,7 @@ describe('an added Google Antigravity agent', () => {
       .authMethods.find((method) => method.id === 'gemini-api-key')
     expect(defaultMethod).toEqual({
       id: 'gemini-api-key',
-      name: 'Gemini API Key',
+      name: 'Gemini API key',
       type: 'env',
       envVars: [
         { name: 'GEMINI_API_KEY', optional: false, set: false },
@@ -1568,7 +1568,7 @@ describe('an added Google Antigravity agent', () => {
       .authMethods.find((method) => method.id === 'gemini-api-key')
     expect(addedMethod).toEqual({
       id: 'gemini-api-key',
-      name: 'Gemini API Key',
+      name: 'Gemini API key',
       type: 'env',
       envVars: [
         { name: 'GEMINI_API_KEY', optional: false, set: false },

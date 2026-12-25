@@ -10,7 +10,12 @@ import {
   type WebContents,
   type WebFrameMain,
 } from 'electron'
-import type { PageErrorMessage, SelectMessage } from '@shared/artifact-runtime/page-messages'
+import {
+  SELECT_RATES,
+  selectRate,
+  type PageErrorMessage,
+  type SelectMessage,
+} from '@shared/artifact-runtime/page-messages'
 import { type ArtifactImportResult, parseArtifactRef, parseThumbnailPart } from '@shared/artifacts'
 import type { RuntimeAnswer } from '@shared/artifact-capabilities'
 import { type ArtifactExportFormat, type ExportedFile } from '@shared/artifact-types'
@@ -19,9 +24,11 @@ import type { ArtifactContentResult, ArtifactExportResult } from '@shared/host-c
 import type { ArtifactOpenResult } from '@shared/ipc'
 import { PortRequestError } from '@shared/port-rpc'
 import type { CustomShortcutOverrides } from '@shared/shortcuts'
+import { PNG_SCALE, svgSize } from '@shared/diagram/svg'
 import { sendEvent } from '../events'
 import { writeExportFileAtomic } from '../export-write'
 import { locale, t } from '../i18n'
+import { rasterizeImageToPng } from '../media-rasterize'
 import { ArtifactFiles, parseVersion } from './files'
 import { filterArtifactRequests, guardArtifactFrames } from './guards'
 import { ARTIFACT_SCHEME, ArtifactOrigins, originId } from './origins'
@@ -31,15 +38,12 @@ import { parseLayout, parsePage, parseSize, THUMBNAIL_PARTITION, Thumbnails } fr
 import { ViewerFiles } from './viewers'
 import { SHEET_LIMITS } from '@shared/artifact-sheet'
 import { createLogger } from '../log'
+import { onPageGone } from '../page-cleanup'
 
 const log = createLogger('artifacts')
 
 const MAX_URL_CHARS = 2_048
 const NAME_CHARS = 200
-/** The picks a page may report each second; a page that sends more loses the rest. */
-export const PICKS_PER_SECOND = 20
-/** The anchor bounds updates a page may report each second while a popover tracks scrolling. */
-export const ANCHOR_UPDATES_PER_SECOND = 70
 /** The errors the frames of one artifact may report each second; more are dropped. */
 export const PAGE_ERRORS_PER_SECOND = 10
 
@@ -110,8 +114,12 @@ export class Artifacts {
   private readonly thumbnails: Thumbnails
   private readonly files: ArtifactFiles
   private readonly windows = new Set<WebContents>()
-  private readonly picks = new ReportLimit(PICKS_PER_SECOND)
-  private readonly anchors = new ReportLimit(ANCHOR_UPDATES_PER_SECOND)
+  private readonly selects = {
+    pick: new ReportLimit(SELECT_RATES.pick),
+    anchor: new ReportLimit(SELECT_RATES.anchor),
+    save: new ReportLimit(SELECT_RATES.save),
+    kept: new ReportLimit(SELECT_RATES.kept),
+  }
   private readonly errors = new ReportLimit(PAGE_ERRORS_PER_SECOND)
   /** The origin ids whose latest version declares what reads beyond the page, as last served. */
   private readonly declaredStrict = new Set<string>()
@@ -175,9 +183,7 @@ export class Artifacts {
 
   /** A page's pick, for the windows that opened its origin; the page's data is checked already. */
   private selected(host: string, message: SelectMessage): void {
-    const limiter =
-      message.anchor !== undefined || message.scroll !== undefined ? this.anchors : this.picks
-    if (!limiter.allow(host)) return
+    if (!this.selects[selectRate(message)].allow(host)) return
     const origin = `${ARTIFACT_SCHEME}://${host}`
     for (const contents of this.windows) {
       if (!contents.isDestroyed() && this.origins.isOpenedIn(contents, origin)) {
@@ -204,7 +210,7 @@ export class Artifacts {
 
   watchWindow(contents: WebContents): void {
     this.windows.add(contents)
-    contents.once('destroyed', () => this.windows.delete(contents))
+    onPageGone(contents, () => this.windows.delete(contents))
     this.origins.watch(contents)
     // No UDP for WebRTC, so its connections go through the session's proxy, which refuses them.
     contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
@@ -328,6 +334,7 @@ export class Artifacts {
           message: 'Not a format this type exports to',
         })
       }
+      if (as === 'png') return this.diagramPng(wanted.id, wanted.version, (sheet ?? 0) as number)
       return this.converted(
         wanted.id,
         wanted.version,
@@ -336,6 +343,20 @@ export class Artifacts {
         type.name === 'sheet' ? await this.sheetResults(wanted.id, wanted.version) : undefined,
       )
     })
+  }
+
+  /** A diagram's page as a PNG, drawn from its SVG in the sealed session pictures are drawn in. */
+  private async diagramPng(id: string, version: number, page: number): Promise<ExportedFile[]> {
+    const [made] = await this.converted(id, version, 'svg', page)
+    const size = made && svgSize(Buffer.from(made.bytes).toString('utf8'))
+    const png =
+      size &&
+      (await rasterizeImageToPng(made.bytes, 'image/svg+xml', {
+        width: size.width * PNG_SCALE,
+        height: size.height * PNG_SCALE,
+      }))
+    if (!png) throw new Error(t('artifacts.exportFailed', { reason: 'PNG' }))
+    return [{ path: 'diagram.png', bytes: png }]
   }
 
   /** A version's PDF, for a paired device to save: typed PDF-capable versions and HTML pages. */

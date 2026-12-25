@@ -149,7 +149,7 @@ export const HOST_SETTING_KEYS = {
   diagnostics: 'all',
   computerUse: ['enabled', 'allowedApps', 'pauseOnUse', 'stopShortcut'],
   remoteDesktop: 'all',
-  notifications: ['botWork'],
+  notifications: ['subSessions', 'botWork'],
   usage: ['fromComputer', 'disabledLogAgents', 'customLogPaths'],
   remote: ['name', 'relayRegions', 'allowUserForwards', 'allowLanForwards', 'inbox'],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
@@ -338,7 +338,7 @@ export interface HostSettingsPart {
   /** Remote desktop host settings; absent from older hosts or headless daemons without desktop support. */
   remoteDesktop?: SettingsFile['remoteDesktop']
   /** Host-side notification filtering switches; absent from older hosts (defaults to false). */
-  notifications?: Partial<Pick<SettingsFile['notifications'], 'botWork'>>
+  notifications?: Partial<Pick<SettingsFile['notifications'], 'subSessions' | 'botWork'>>
   /** Local CLI opt-in settings; read-only for paired devices, off by default. */
   cli?: CliSettings
 }
@@ -578,6 +578,10 @@ function remoteDesktopOf(
       typeof part.smartModifierMap === 'boolean'
         ? part.smartModifierMap
         : DEFAULT_REMOTE_DESKTOP_SETTINGS.smartModifierMap,
+    shareClipboard:
+      typeof part.shareClipboard === 'boolean'
+        ? part.shareClipboard
+        : DEFAULT_REMOTE_DESKTOP_SETTINGS.shareClipboard,
   }
 }
 
@@ -723,6 +727,7 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       const hostNotifications = (value as HostSettingsPart['notifications'] | undefined) ?? {}
       next.notifications = {
         ...own,
+        subSessions: hostNotifications.subSessions ?? DEFAULT_SETTINGS.notifications.subSessions,
         botWork: hostNotifications.botWork ?? DEFAULT_SETTINGS.notifications.botWork,
       }
       continue
@@ -1104,7 +1109,9 @@ export interface HostAdminContract {
   'remote.pendingDiscovery': { params: undefined; result: DiscoveryRequestEvent | null }
   /**
    * Answers a pending same-account discovery request from a paired native mobile client
-   * (`ios`, `android`, or `harmonyos`); web and desktop clients receive `forbidden`.
+   * (`ios`, `android`, or `harmonyos`) or desktop app; web clients receive `forbidden`. A no from
+   * the client whose yes counted takes that back until the device is stored; older hosts say
+   * `gone` to it and may still add the device.
    */
   'remote.answerDiscovery': {
     params: { requestId: number; add: boolean; name: string }
@@ -1164,6 +1171,9 @@ export interface HostAdminContract {
   /** How many people look at the artifact's page on Kettu now; null when nobody can say. */
   'sharing.visitors': { params: { id: string }; result: number | null }
   'sharing.unpublish': { params: { id: string }; result: SharingResult }
+  /** Since 0.1.102, with `unlinked` in the status: a page no artifact is known to have. */
+  'sharing.openPage': { params: { ref: string }; result: SharingOpenResult }
+  'sharing.stopPage': { params: { ref: string }; result: SharingResult }
   'sharing.setAuto': { params: { enabled: boolean }; result: SharingResult }
   'updates.status': { params: undefined; result: UpdateStatus }
   /** 查询当前宿主上受重启/更新影响的活跃会话、活跃内置终端与后台进程摘要。 */
@@ -1400,6 +1410,8 @@ const METHODS: Record<HostAdminMethod, true> = {
   'sharing.publish': true,
   'sharing.update': true,
   'sharing.unpublish': true,
+  'sharing.openPage': true,
+  'sharing.stopPage': true,
   'sharing.setAuto': true,
   'sharing.setAccess': true,
   'sharing.setCode': true,

@@ -32,20 +32,27 @@ export interface RunningSessionSnapshot {
   message?: HeldMessage
   /** The queued items the turn took, which the index may still list. */
   took?: string[]
+  /** The messages the agent took into the turn and had not read. */
+  unread?: HeldItem[]
   /** The shared app's message the turn is for, by the ID its channel gave it. */
   channelMessage?: string
   /** A session not in the index yet, whose agent has not started. */
   starting?: SessionRecord
 }
 
-export interface HeldMessage {
+export interface HeldItem {
   item: QueuedPrompt
   /** Its entry in the thread. */
   entryId: string
+}
+
+export interface HeldMessage extends HeldItem {
   /** Set right before it goes to the agent: from then on nothing tells whether it got there. */
   giving?: true
   /** A Bot's message in a session of the user's, which only runs held to the Bot's level. */
   botTurn?: true
+  /** What waited between sessions and goes as this one message, each as it was; up to 0.1.102 none. */
+  batch?: HeldItem[]
 }
 
 /**
@@ -75,10 +82,25 @@ const isString = (value: unknown): value is string => typeof value === 'string'
 const isTime = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0
 
+function heldItemsOf(value: unknown): HeldItem[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((held: unknown) => {
+    if (!isRecord(held) || !isString(held.entryId)) return []
+    const { entryId } = held
+    return queuedItemsOf([held.item]).map((item) => ({ item, entryId }))
+  })
+}
+
+function batchOf(value: unknown): { batch?: HeldItem[] } {
+  const batch = heldItemsOf(value)
+  return batch.length > 0 ? { batch } : {}
+}
+
 function heldOf(
   value: Record<string, unknown>,
-): Pick<RunningSessionSnapshot, 'message' | 'took' | 'channelMessage' | 'starting'> {
+): Pick<RunningSessionSnapshot, 'message' | 'took' | 'unread' | 'channelMessage' | 'starting'> {
   const { message, took, channelMessage, starting } = value
+  const unread = heldItemsOf(value.unread)
   const [item] = isRecord(message) ? queuedItemsOf([message.item]) : []
   const parsed = isRecord(starting) ? parseSessionsFile({ sessions: [starting] }) : null
   const record = parsed && typeof parsed !== 'string' ? parsed.sessions[0] : undefined
@@ -90,10 +112,12 @@ function heldOf(
             entryId: message.entryId,
             ...(message.giving === true ? { giving: true as const } : {}),
             ...(message.botTurn === true ? { botTurn: true as const } : {}),
+            ...batchOf(message.batch),
           },
         }
       : {}),
     ...(Array.isArray(took) ? { took: took.filter(isString) } : {}),
+    ...(unread.length > 0 ? { unread } : {}),
     ...(isString(channelMessage) ? { channelMessage } : {}),
     ...(record && record.id === value.sessionId ? { starting: record } : {}),
   }

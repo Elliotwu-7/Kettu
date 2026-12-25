@@ -282,6 +282,8 @@ export type DefaultAgentUnset = (typeof DEFAULT_AGENT_UNSET)[number]
 
 export interface SettingsFile {
   version: 1
+  /** Never in the file: it is there but could not be read, and these stand in for its settings. */
+  unread?: true
   agentRegistrationVersion?: 1
   /** Set once direct connections were turned on for a host that already had remote access on. */
   remoteDirectVersion?: 1
@@ -421,6 +423,7 @@ export interface SettingsFile {
     turnEnded: boolean
     error: boolean
     routines: boolean // a routine's run ended, or its routines paused at a plan limit
+    subSessions: boolean // a session another session's agent started finished a turn or failed
     botWork: boolean // a Bot's background work session finished a turn or failed
     updates: boolean // Kettu's new version downloaded, or waiting for a step of the user's
     planLimits: boolean // a plan limit window at 90%, used up, or reset after it was used up
@@ -892,8 +895,16 @@ export const ORIGAMI_APP_ICONS = [
   'origami-rose',
 ] as const
 
+/** The four selectable desktop app icons of a fox curled into its tail, in picker order. */
+export const CURLED_APP_ICONS = [
+  'curled-warm',
+  'curled-night',
+  'curled-snow',
+  'curled-ink',
+] as const
+
 /** All selectable desktop app icons, in picker order. */
-export const APP_ICONS = [...CLASSIC_APP_ICONS, ...ORIGAMI_APP_ICONS] as const
+export const APP_ICONS = [...CLASSIC_APP_ICONS, ...ORIGAMI_APP_ICONS, ...CURLED_APP_ICONS] as const
 export type AppIcon = (typeof APP_ICONS)[number]
 
 export function isAppIcon(value: unknown): value is AppIcon {
@@ -1408,6 +1419,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     turnEnded: true,
     error: true,
     routines: true,
+    subSessions: false,
     botWork: false,
     updates: true,
     planLimits: true,
@@ -1661,6 +1673,8 @@ export interface HostWebhookRouteInfo {
 
 /** The part of the settings the agent host receives. */
 export interface HostSettings {
+  /** The settings could not be read and these stand in, so nothing is cleaned up by them. */
+  unread?: true
   locale: Locale // the language of the text the host writes for the user
   hostName?: string | null // custom name for this computer (`remote.name`); null falls back to OS hostname
   /** Resolved Bot webhook ingress summary (official connectors vs self-hosted relay). */
@@ -1710,6 +1724,8 @@ export interface HostSettings {
   archiveInactiveConfirmedDays?: IdleArchiveDays | null
   /** Notify when a Bot's background work session (`bot_work`) finishes a turn or fails; off by default. */
   botWorkNotifications?: boolean
+  /** Notify when a session another session's agent started finishes a turn or fails; off by default. */
+  subSessionNotifications?: boolean
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
   /** Require confirmation cards for non-dangerous guardrails; defaults to false when omitted. */
   strictPermissions?: boolean

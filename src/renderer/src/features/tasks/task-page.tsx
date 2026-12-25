@@ -86,15 +86,18 @@ import { useNarrowWindow } from '@renderer/features/shell/narrow'
 import { RowEndContext } from '@renderer/features/shell/corner'
 import { SHEET, SHEET_PANEL } from '@renderer/features/shell/sheet'
 import { TITLE_FIELD, TITLE_NAME } from '@renderer/features/shell/title-name'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
+import { BAR_TITLE } from '@renderer/features/shell/top-bar-layout'
 import { useRenaming } from '@renderer/features/sidebar/use-renaming'
-import { errorMessage, host, hostAt, taskHost } from '@renderer/lib/host'
+import { errorMessage, host, hostAt, sessionHost, taskHost } from '@renderer/lib/host'
+import { sendErrorMessage, sendOnce } from '@renderer/lib/send-once'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { layoutStorage } from '@renderer/lib/storage'
 import { cn } from '@renderer/lib/utils'
 import { loadReference } from '@renderer/stores/git'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import { useSessionsStore } from '@renderer/stores/sessions'
+import { retryTaskLists, useTaskAbsence } from '@renderer/stores/task-absence'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { openNewSession, setTaskFlow, taskPanel } from '@renderer/stores/view'
 import { useWorkflowsStore, workflowsKey } from '@renderer/stores/workflows'
@@ -108,7 +111,8 @@ import {
   removeStepAttachment,
   type StepAttachmentDraft,
 } from './step-attachments'
-import { CancelTaskDialog, DeleteTaskDialog, TaskMenuItems, TaskTitleField } from './task-menu'
+import { DeleteTasksDialog } from './delete-task-dialog'
+import { CancelTaskDialog, TaskMenuItems, TaskTitleField } from './task-menu'
 import { updateTask } from './actions'
 import { TaskInspector, type TaskInspectorTab } from './task-inspector'
 import { TaskRing } from './task-ring'
@@ -155,7 +159,6 @@ function defaultStepOf(view: TaskView): string {
 export default function TaskPage({ taskId, flow }: { taskId: string; flow: boolean }) {
   const { t } = useTranslation('tasks')
   const task = useTasksStore((s) => s.summaries[taskId])
-  const listLoaded = useTasksStore((s) => s.loaded)
   const away = isAway(useOtherHost(task ? hostOfPath(task.projectPath) : null)?.connection ?? null)
   const { view, error, retry } = useTaskView(taskId, !!task && !away)
   const sessionIds = (task?.steps ?? []).flatMap((step) =>
@@ -247,18 +250,9 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
   }, [unread, taskId])
 
   if (!task) {
-    return listLoaded ? (
+    return (
       <div data-kettu-region="task" className={cn(SHEET, 'flex h-full min-h-0 flex-1 flex-col')}>
-        <Missing />
-      </div>
-    ) : (
-      <div data-kettu-region="task" className={cn(SHEET, 'flex h-full min-h-0 flex-1 flex-col')}>
-        <TopBar>
-          <Skeleton className="h-4 w-48" />
-        </TopBar>
-        <div className="ks-thread__column mx-auto w-full px-8 pt-8">
-          <ThreadSkeleton />
-        </div>
+        <Unlisted key={taskId} taskId={taskId} />
       </div>
     )
   }
@@ -399,6 +393,50 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
 }
 
 /** The page of a task deleted since, or never on this host. */
+/** The page of a task on no list: its lists load, one failed, its computer is away, or it is gone. */
+function Unlisted({ taskId }: { taskId: string }) {
+  const { t } = useTranslation('tasks')
+  const absence = useTaskAbsence(taskId)
+  // Opening the task again tries a list again that failed before.
+  useLayoutEffect(() => retryTaskLists(taskId), [taskId])
+  if (absence.kind === 'gone') return <Missing />
+  if (absence.kind === 'loading') {
+    return (
+      <>
+        <TopBar>
+          <Skeleton className="h-4 w-48" />
+        </TopBar>
+        <div className="ks-thread__column mx-auto w-full px-8 pt-8">
+          <ThreadSkeleton />
+        </div>
+      </>
+    )
+  }
+  return (
+    <div className="flex h-full flex-col">
+      <TopBar>
+        <span />
+      </TopBar>
+      <Empty className="flex-1">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <Glyph icon={FlowIcon} size={18} />
+          </EmptyMedia>
+          <EmptyTitle>{t('page.unavailable')}</EmptyTitle>
+          <EmptyDescription>
+            {absence.kind === 'away' ? t('page.hostAway') : absence.error}
+          </EmptyDescription>
+        </EmptyHeader>
+        {absence.kind === 'failed' && (
+          <Button size="sm" variant="outline" onClick={() => retryTaskLists(taskId)}>
+            {t('page.retry')}
+          </Button>
+        )}
+      </Empty>
+    </div>
+  )
+}
+
 function Missing() {
   const { t } = useTranslation('tasks')
   return (
@@ -450,7 +488,7 @@ function TaskBar({
   const progress = progressText(task)
   return (
     <TopBar>
-      <NoDrag className="min-w-0 gap-2 overflow-x-clip">
+      <BarGroup className={cn('gap-2 overflow-x-clip', BAR_TITLE)}>
         <span className="grid w-4 shrink-0 place-items-center">
           <TaskRing task={task} size={16} />
         </span>
@@ -515,9 +553,9 @@ function TaskBar({
           {progress && <span className="ks-chip__dim tabular-nums">{progress}</span>}
         </span>
         <TaskState task={task} />
-      </NoDrag>
-      <span className="flex-1" />
-      <NoDrag className="flex shrink-0 items-center gap-1.5">
+      </BarGroup>
+      <BarRoom />
+      <BarGroup className="flex shrink-0 items-center gap-1.5">
         <SegmentedControl
           aria-label={t('page.view')}
           variant="tray"
@@ -546,10 +584,10 @@ function TaskBar({
             />
           )}
         </Button>
-      </NoDrag>
+      </BarGroup>
       <CancelTaskDialog task={task} open={cancelling} onOpenChange={setCancelling} />
-      <DeleteTaskDialog
-        task={task}
+      <DeleteTasksDialog
+        tasks={[task]}
         open={deleting}
         onOpenChange={setDeleting}
         onDeleted={() => openNewSession(null, null)}
@@ -906,19 +944,36 @@ function StepActionComposer({
     if (!canSubmitTaskStepDraft(targetSendMode, liveDraft)) return
     const trimmed = sentText.trim()
     setSendingByKey((prev) => ({ ...prev, [targetKey]: true }))
-    useTasksStore.getState().setStepDraftError(targetTaskId, targetStepId, null)
+    const forgetError = () =>
+      useTasksStore.getState().setStepDraftError(targetTaskId, targetStepId, null)
+    forgetError()
     try {
       if (targetSendMode === 'queue' && targetSessionId) {
-        await host('sessions.queue', {
-          sessionId: targetSessionId,
-          content: [{ type: 'text', text: trimmed }],
-          ...(i18n.language ? { language: i18n.language } : {}),
+        const clearSent = () =>
+          useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
+            mode: 'text-only',
+            onlyIfTextEquals: sentText,
+            onlyIfTextVersion: sentTextVersion,
+          })
+        const language = i18n.language
+        await sendOnce({
+          place: 'task-step',
+          hostId: sessionHost(targetSessionId),
+          scope: targetSessionId,
+          sent: [trimmed, language],
+          send: (requestId) =>
+            host('sessions.queue', {
+              sessionId: targetSessionId,
+              content: [{ type: 'text', text: trimmed }],
+              ...(language ? { language } : {}),
+              requestId,
+            }),
+          onArrived: () => {
+            clearSent()
+            forgetError()
+          },
         })
-        useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
-          mode: 'text-only',
-          onlyIfTextEquals: sentText,
-          onlyIfTextVersion: sentTextVersion,
-        })
+        clearSent()
       } else {
         const currentDrafts = liveDraft.attachments
         const submittedAttachmentIds = new Set(currentDrafts.map((item) => item.id))
@@ -940,27 +995,43 @@ function StepActionComposer({
           }
           readyAttachments = prepared.attachments
         }
-        await useTasksStore.getState().request(targetHostId, () =>
-          hostAt(targetHostId, 'tasks.retriggerStep', {
-            taskId: targetTaskId,
-            stepId: targetStepId,
-            ...(trimmed ? { text: trimmed } : {}),
-            ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
-          }),
-        )
-        useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
-          mode: 'all',
-          onlyIfTextEquals: sentText,
-          onlyIfTextVersion: sentTextVersion,
-          onlyAttachmentIds: submittedAttachmentIds,
+        const clearSent = () =>
+          useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
+            mode: 'all',
+            onlyIfTextEquals: sentText,
+            onlyIfTextVersion: sentTextVersion,
+            onlyAttachmentIds: submittedAttachmentIds,
+          })
+        await sendOnce({
+          place: 'task-retrigger',
+          hostId: targetHostId,
+          scope: targetTaskId,
+          sent: [targetStepId, trimmed, readyAttachments],
+          send: (requestId) =>
+            useTasksStore.getState().request(targetHostId, () =>
+              hostAt(targetHostId, 'tasks.retriggerStep', {
+                taskId: targetTaskId,
+                stepId: targetStepId,
+                ...(trimmed ? { text: trimmed } : {}),
+                ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
+                requestId,
+              }),
+            ),
+          onArrived: () => {
+            clearSent()
+            forgetError()
+          },
         })
+        clearSent()
         toast(t('workbench.retriggerSuccess', { step: targetStepLabel }), undefined, {
           tone: 'success',
         })
       }
     } catch (reason) {
       if (useTasksStore.getState().summaries[targetTaskId]) {
-        useTasksStore.getState().setStepDraftError(targetTaskId, targetStepId, errorMessage(reason))
+        useTasksStore
+          .getState()
+          .setStepDraftError(targetTaskId, targetStepId, sendErrorMessage(reason))
       }
     } finally {
       if (mountedRef.current) {

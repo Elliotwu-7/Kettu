@@ -29,12 +29,16 @@ const FORBIDDEN_TEST_PREFIXES = [
 // Audited security, isolation, privacy, or sign-in boundary tests explicitly permitted inside
 // otherwise UI/non-core directories. Keep this list tight; new entries require a real boundary.
 const ALLOWED_CORE_EXCEPTIONS = new Set([
+  // Which connection's answer may write another host's lists, and when its watches come back.
+  'src/renderer/src/app/host-lists-retry.test.ts',
   'src/renderer/src/app/host-sessions.test.ts',
   'src/renderer/src/features/board/use-task-log.test.ts',
   'src/renderer/src/features/files/use-preview-chat-resize.test.ts',
   'src/renderer/src/features/git/use-git-data.test.ts',
   'src/renderer/src/features/remote-desktop/remote-desktop-client.test.ts',
   'src/renderer/src/features/requests/use-model-requests.test.ts',
+  // The one stored copy of an unsent message: cleared wrongly, what the user wrote is lost.
+  'src/renderer/src/features/session/composer/draft-send.test.ts',
   'src/renderer/src/features/session/composer/image-work.test.ts',
   'src/renderer/src/features/session/composer/use-pick.test.ts',
   'src/renderer/src/features/session/composer/use-prompt-stash.test.ts',

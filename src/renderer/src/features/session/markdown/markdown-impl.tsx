@@ -19,6 +19,7 @@ import {
 } from 'react'
 import { lazyPart } from '@renderer/components/lazy-part'
 import { PartBoundary } from '@renderer/components/part-boundary'
+import { useChunkWindow } from './chunk-window'
 import { createCodePlugin } from './code-plugin'
 import { Tick02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -73,6 +74,8 @@ import { usePrefersReducedMotion } from '@renderer/stores/settings'
 import { Blockquote } from './alert'
 import { parseMarkdownBlocks, splitIntoChunks } from './chunks'
 import { codeThemeInput, useCodeThemes, type CodeThemes } from './code-themes'
+import { InlineImage } from './inline-image'
+import { TOO_LARGE_IMAGE } from './inline-images'
 import { localImageTarget, parseImageDimension, pictureRun, spacedImages } from './local-images'
 import { ArtifactLink } from './artifact-link'
 import { INCOMPLETE_LINK, localTarget, unopenedTarget } from './local-links'
@@ -288,7 +291,7 @@ export function Link(props: ComponentProps<'a'> & ExtraProps & IconGapProps) {
 /**
  * An image: a local file from the media scheme, in the Files pane's preview a project file found
  * from the previewed file's folder, a remote one as a link to it, since the CSP loads nothing
- * remote, or a `data:` or `blob:` picture as it comes. Anything else, such as `//host/x.png`,
+ * remote, one written into the text (inline-images.ts), or a `blob:` picture as it comes. Anything else, such as `//host/x.png`,
  * would resolve against the page, so it stays text.
  */
 function MarkdownImage(props: ComponentProps<'img'> & ExtraProps) {
@@ -326,7 +329,19 @@ function MarkdownImage(props: ComponentProps<'img'> & ExtraProps) {
   if (remote) {
     return <ConfirmedLink url={src}>{remote.host}</ConfirmedLink>
   }
-  if (/^(?:data|blob):/i.test(src)) return <DefaultImage {...props} />
+  if (src === TOO_LARGE_IMAGE || src.startsWith('data:')) {
+    return (
+      <InlineImage
+        key={src}
+        src={src === TOO_LARGE_IMAGE ? null : src}
+        alt={props.alt ?? ''}
+        title={props.title}
+        width={width}
+        height={heightPx}
+      />
+    )
+  }
+  if (/^blob:/i.test(src)) return <DefaultImage {...props} />
   return <span title={src}>{props.alt}</span>
 }
 
@@ -656,6 +671,7 @@ function MarkdownImpl({
   hardBreaks = true,
   bareJson = false,
   progressive = false,
+  windowed = false,
 }: MarkdownProps) {
   const reducedMotion = usePrefersReducedMotion()
   // Smooth bursty streaming into ~31Hz increments to keep layout and reveal steady.
@@ -736,6 +752,7 @@ function MarkdownImpl({
     }
   }, [progressive, shouldProgressivelyMount, mountedChunks, chunks.length, preprocessed.output])
   const visibleChunks = mountedChunks < chunks.length ? chunks.slice(0, mountedChunks) : chunks
+  const away = useChunkWindow(rootRef, visibleChunks, windowed)
   const themes = useCodeThemes()
   const plugins = useMemo(() => pluginsFor(themes), [themes])
   const [named] = useState(() => new NamedMedia(undefined, projectPath))
@@ -750,7 +767,7 @@ function MarkdownImpl({
     const root = rootRef.current
     if (!root) return
     syncMarkdownChunkAttributes(root.children, containCutoff)
-  }, [containCutoff, visibleChunks.length])
+  }, [containCutoff, visibleChunks.length, away])
   return (
     <div
       ref={rootRef}
@@ -760,6 +777,17 @@ function MarkdownImpl({
       <NamedMediaContext value={named}>
         {visibleChunks.map((chunk, i) => {
           const isTail = i === chunks.length - 1
+          const space = away.get(i)
+          if (space !== undefined) {
+            return (
+              <div
+                key={`away-${i}`}
+                className="markdown-chunk"
+                data-chunk-away=""
+                style={{ height: space }}
+              />
+            )
+          }
           return (
             // By position: when the tail settles, the chunk in its place keeps its rendered blocks.
             // Disable per-word span wrapping at high TPS, with reduced motion, or during concurrent splits.

@@ -439,6 +439,7 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
       data: {
         status: 'awaiting_permission',
         permissionCount: 1,
+        model: null,
         error: null,
         lastTurnEndedAt: 999,
         lastTurnReason: 'end_turn',
@@ -598,6 +599,8 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
         summary: {
           id: 'work-remote-1',
           status: 'awaiting_permission',
+          agentId: 'codex',
+          model: 'gpt-a',
           permissionCount: 1,
           title: 'Deploy check',
           branch: 'bot/deploy',
@@ -616,6 +619,8 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
           hostId: HOST_ONLINE,
           sessionId: 'work-remote-1',
           status: 'awaiting_permission',
+          agentId: 'codex',
+          model: 'gpt-a',
           permissionCount: 1,
           error: null,
           title: 'Deploy check',

@@ -29,6 +29,7 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import { NO_SESSION, type ArtifactSummary } from '@shared/artifacts'
+import { shownAccess } from '@shared/sharing'
 import type { AgentId } from '@shared/thread'
 import {
   Dropdown,
@@ -227,9 +228,7 @@ function VersionTime({ artifact }: { artifact: ArtifactSummary }) {
 /** Published so that someone else can open it, by its code or its link. */
 function isPublished(id: string): boolean {
   const pages = artifactSharing(id).useSharingStore.getState().status?.published ?? []
-  return pages.some(
-    (page) => page.id === id && (page.access === 'public' || page.access === 'code'),
-  )
+  return pages.some((page) => page.id === id && shownAccess(page) !== 'private')
 }
 
 /**
@@ -1759,7 +1758,7 @@ function MakeRow() {
   )
 }
 
-/** No artifacts yet: the four kinds fill the page, each a card that asks an agent for one. */
+/** No artifacts yet: the kinds fill the page, each a card that asks an agent for one. */
 function NoArtifacts() {
   const { t } = useTranslation('artifacts')
   return (

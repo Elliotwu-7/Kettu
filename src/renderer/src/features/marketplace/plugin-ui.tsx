@@ -47,6 +47,7 @@ import {
   rollBackPlugin,
   uninstallPlugin,
 } from './plugin-actions'
+import { AllowanceSection } from './plugin-allowances'
 import { Line, PermissionLine, PluginUpdateDialog } from './plugin-install'
 import { PluginNeededBy } from './plugin-needs'
 import { RemovesList } from './uninstall-parts'
@@ -259,7 +260,8 @@ export function PluginControls({
   const busy = useBusy(pluginBusy(plugin.id))
   const { setOn, dialog } = usePluginSwitch(plugin)
   const rollBackTo = plugin.previous?.version
-  const localPath = plugin.source.kind === 'local' ? plugin.source.path : null
+  // One added from a .zip is no plugin its user develops: nothing to publish or load again.
+  const localPath = plugin.source.kind === 'local' && plugin.development ? plugin.source.path : null
   const isPublished = Boolean(
     localPath &&
     (Object.values(published?.origins ?? {}).some((origin) => origin.path === localPath) ||
@@ -301,19 +303,26 @@ export function PluginControls({
       <Dropdown
         align="end"
         items={[
-          plugin.source.kind === 'local'
-            ? {
-                label: t('plugin.menu.reload'),
-                icon: ArrowReloadHorizontalIcon,
-                disabled: busy || offline,
-                onSelect: () => void reloadPlugin(scope, plugin),
-              }
-            : {
-                label: busy ? t('updates.checking') : t('plugin.menu.checkUpdates'),
-                icon: ArrowReloadHorizontalIcon,
-                disabled: busy || offline,
-                onSelect: handleCheckUpdates,
-              },
+          ...(localPath
+            ? [
+                {
+                  label: t('plugin.menu.reload'),
+                  icon: ArrowReloadHorizontalIcon,
+                  disabled: busy || offline,
+                  onSelect: () => void reloadPlugin(scope, plugin),
+                },
+              ]
+            : []),
+          ...(plugin.source.kind !== 'local'
+            ? [
+                {
+                  label: busy ? t('updates.checking') : t('plugin.menu.checkUpdates'),
+                  icon: ArrowReloadHorizontalIcon,
+                  disabled: busy || offline,
+                  onSelect: handleCheckUpdates,
+                },
+              ]
+            : []),
           ...(plugin.previous
             ? [
                 {
@@ -823,6 +832,7 @@ export function PluginListingBody({
     return (
       <>
         <PluginItemsSection rows={contentsRows(plugin.contents)} />
+        <AllowanceSection allows={plugin.contents.allows} />
         <PluginRunsSection contents={plugin.contents} />
       </>
     )

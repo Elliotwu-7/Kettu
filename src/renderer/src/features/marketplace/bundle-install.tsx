@@ -3,7 +3,7 @@
 // written until the user confirms. Values for its environment go to the key store, values for
 // its arguments to the host, which writes them into the server's command line.
 
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
   CommandLineIcon,
   Delete02Icon,
@@ -25,6 +25,7 @@ import { Button } from '@renderer/components/affect/button'
 import { TextField } from '@renderer/components/affect/text-field'
 import { toast } from '@renderer/components/ui/toast'
 import { IconAction, SetButton, SettingSwitch } from '@renderer/features/settings/controls'
+import { downloadToastActions } from '@renderer/features/settings/proxy-action'
 import { bytes } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { i18n } from '@renderer/lib/i18n'
@@ -43,6 +44,12 @@ const EMPTY_BUNDLE_KEYS: string[] = []
 
 function warn(message: string): void {
   toast(message, undefined, { tone: 'warning' })
+}
+
+/** Says that a bundle did not come, with another try and, for the network, the proxy's settings. */
+function notDownloaded(message: string, error: unknown, start: () => Promise<void>): void {
+  const { retry, proxy } = downloadToastActions(error, () => void start())
+  toast(message, retry, { tone: 'warning', secondaryAction: proxy })
 }
 
 /** The values for the host's arguments and for the key store, from the form's values by key. */
@@ -190,7 +197,7 @@ function BundleForm({
 }) {
   const { t } = useTranslation('marketplace')
   const fieldLabels = useTextFieldLabels()
-  const { hostId, api } = useHostScope()
+  const { hostId, api, forBot } = useHostScope()
   const [agents, setAgents] = useState<AgentChoice>('all')
   const [values, setValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(
@@ -228,7 +235,7 @@ function BundleForm({
           </code>
         </span>
       </div>
-      {!update && (
+      {!update && !forBot && (
         <div className="k-mkt-install__field">
           <small>{t('install.useIn')}</small>
           <AgentPicker value={agents} onChange={setAgents} label={t('install.useIn')} />
@@ -334,6 +341,70 @@ function Blocked({ plan }: { plan: BundlePlan }) {
   )
 }
 
+/** The install of a bundle listing chosen elsewhere: staged at once, then reviewed. */
+export function BundleInstallFlow({
+  id,
+  name,
+  onDone,
+}: {
+  id: string
+  name: string
+  onDone: () => void
+}) {
+  const { t } = useTranslation('marketplace')
+  const scope = useHostScope()
+  const [plan, setPlan] = useState<BundlePlan | null>(null)
+  const done = useRef(onDone)
+  useEffect(() => {
+    done.current = onDone
+  })
+  useEffect(() => {
+    let live = true
+    scope.request('market.bundlePrepare', { id }).then(
+      (staged) => {
+        if (live) setPlan(staged)
+        else cancel(scope, staged)
+      },
+      (e: unknown) => {
+        if (!live) return
+        warn(t('toast.installFailed', { name, error: errorMessage(e) }))
+        done.current()
+      },
+    )
+    return () => {
+      live = false
+    }
+  }, [scope, id, name, t])
+  if (!plan) return null
+  return (
+    <McpConfirmation
+      open
+      onOpenChange={(open) => {
+        if (open) return
+        cancel(scope, plan)
+        onDone()
+      }}
+      title={t('install.title', { name })}
+    >
+      <div className="kettu-sd__body">
+        {plan.blocked ? (
+          <Blocked plan={plan} />
+        ) : (
+          <BundleForm
+            plan={plan}
+            onDone={(agents, values) => {
+              onDone()
+              void commit(scope, plan, values).then(
+                (made) => made && installServer(scope, made.server, agents, made.env),
+              )
+            }}
+          />
+        )}
+      </div>
+    </McpConfirmation>
+  )
+}
+
 /** A bundle listing's Install: staged on the host for review before installing. */
 export function BundleInstallButton({ listing }: { listing: MarketListing }) {
   const { t, i18n } = useTranslation('marketplace')
@@ -357,7 +428,7 @@ export function BundleInstallButton({ listing }: { listing: MarketListing }) {
       const staged = await scope.request('market.bundlePrepare', { id: listing.id })
       setPlan(staged)
     } catch (e) {
-      warn(t('toast.installFailed', { name, error: errorMessage(e) }))
+      notDownloaded(t('toast.installFailed', { name, error: errorMessage(e) }), e, start)
     } finally {
       setPreparing(false)
     }
@@ -429,7 +500,8 @@ export function BundleUpdateButton({ kept, version }: { kept: MarketServer; vers
     try {
       staged = await scope.request('market.bundlePrepare', { id: listingId })
     } catch (e) {
-      warn(t('toast.updateFailed', { name: kept.title, error: errorMessage(e) }))
+      const message = t('toast.updateFailed', { name: kept.title, error: errorMessage(e) })
+      notDownloaded(message, e, start)
       setBusy(false)
       return
     }

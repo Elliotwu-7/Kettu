@@ -2,6 +2,7 @@
 // package's picture for the mode when it has one), then the header, the facts grid, contrast and
 // custom CSS notes, what installing changes and the description.
 
+import { useListingText } from './use-item-text'
 import { useMemo, useState, type CSSProperties } from 'react'
 import {
   Alert02Icon,
@@ -20,9 +21,7 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { communityDescription, communityName } from '@shared/market-community'
 import type { MarketListing, MarketThemePart } from '@shared/market-publish'
-import { cleanItemCopy } from '@shared/marketplace-item'
 import {
   parseStandaloneThemeFile,
   THEME_MODES,
@@ -74,6 +73,7 @@ import {
   useMarketplaceThemeAction,
 } from './theme-hooks'
 import { useThemePreviewImages } from './theme-preview-image'
+import { RemoteThemeActions } from './theme-use-here'
 import { ThemeStage } from './theme-stage'
 
 const formatRatio = (ratio: number) => (Math.floor(ratio * 100) / 100).toFixed(2)
@@ -94,17 +94,17 @@ export function ThemeListingPage({
   back: () => void
   preview?: boolean
 }) {
-  const { t, i18n } = useTranslation(['marketplace', 'settings', 'common', 'files'])
+  const { t } = useTranslation(['marketplace', 'settings', 'common', 'files'])
   const scope = useHostScope()
   const formatReason = useReason()
-  const locale = i18n.language
   const appDark = useDark()
   const [reporting, setReporting] = useState(false)
   const [savePackageOpen, setSavePackageOpen] = useState(false)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
 
-  const localizedName = communityName(listing, locale)
-  const localizedDescription = communityDescription(listing, locale)
+  const { name: localizedName, description: localizedDescription } = useListingText(listing, {
+    preview,
+  })
   const publisherName = formatPublisherLabel(listing.handle, listing.official)
   const updated = Date.parse(listing.updatedAt)
 
@@ -413,7 +413,9 @@ export function ThemeListingPage({
                 needed: needsKettu.kettu,
                 current: needsKettu.current,
               })
-            : installedLine(installed?.marketplace?.version, action.updateVersion)
+            : action.hostName === null
+              ? installedLine(installed?.marketplace?.version, action.updateVersion)
+              : null
         }
         onPublisher={
           preview ? undefined : () => openMarketplace({ item: publisherItem(listing.handle), tab })
@@ -422,41 +424,36 @@ export function ThemeListingPage({
           <>
             {preview ? (
               <Button disabled>{t('marketplace:get.verb.use')}</Button>
+            ) : action.hostName !== null ? (
+              <RemoteThemeActions action={action} installable={needsKettu === null} />
             ) : installed ? (
-              scope.hostId === null ? (
-                <>
-                  {action.updateVersion && (
-                    <Button
-                      size="md"
-                      variant="primary"
-                      loading={action.busy === 'update'}
-                      onClick={() => void action.install({ update: true })}
-                    >
-                      {t('marketplace:community.update', { version: action.updateVersion })}
-                    </Button>
-                  )}
-                  {action.inUse ? (
-                    <span className="mx-done mx-done--hero">
-                      <Icon icon={Tick02Icon} size={14} />
-                      {t('marketplace:themes.inUse')}
-                    </span>
-                  ) : (
-                    <Button
-                      size="md"
-                      variant={action.updateVersion ? 'secondary' : 'primary'}
-                      loading={action.busy === 'use'}
-                      onClick={() => void action.useTheme()}
-                    >
-                      {t('marketplace:get.verb.use')}
-                    </Button>
-                  )}
-                </>
-              ) : (
-                <span className="mx-done mx-done--hero">
-                  <Icon icon={Tick02Icon} size={14} />
-                  {t('marketplace:listing.installed')}
-                </span>
-              )
+              <>
+                {action.updateVersion && (
+                  <Button
+                    size="md"
+                    variant="primary"
+                    loading={action.busy === 'update'}
+                    onClick={() => void action.install({ update: true })}
+                  >
+                    {t('marketplace:community.update', { version: action.updateVersion })}
+                  </Button>
+                )}
+                {action.inUse ? (
+                  <span className="mx-done mx-done--hero">
+                    <Icon icon={Tick02Icon} size={14} />
+                    {t('marketplace:themes.inUse')}
+                  </span>
+                ) : (
+                  <Button
+                    size="md"
+                    variant={action.updateVersion ? 'secondary' : 'primary'}
+                    loading={action.busy === 'use'}
+                    onClick={() => void action.useTheme()}
+                  >
+                    {t('marketplace:get.verb.use')}
+                  </Button>
+                )}
+              </>
             ) : needsKettu ? (
               <UpdateKettuButton />
             ) : (
@@ -556,13 +553,7 @@ export function ThemeListingPage({
 
         <WhatHappensSection items={needs} />
 
-        {readme && (
-          <ListingReadme
-            original={readme.original}
-            versions={readme.versions}
-            render={(text) => <p className="mx-prose mx-prose--pre">{cleanItemCopy(text)}</p>}
-          />
-        )}
+        {readme && <ListingReadme original={readme.original} versions={readme.versions} />}
 
         <section>
           <div className="mx-tprev-foot">

@@ -1,11 +1,22 @@
 // `kettu logs`: the records of the daemon's log folder, filtered and in time order, and with
 // `--follow` the ones written after. The detailed records stay out; a problem report carries them.
 
-import { promises as fs } from 'node:fs'
+import { createReadStream, promises as fs } from 'node:fs'
 import path from 'node:path'
 import { VERBOSE_PREFIX, type LogLevel } from '@shared/log/process-log'
+import { LogTail } from './log-tail'
 
 export const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error']
+
+/** The processes that log into the daemon's folder: itself and the hosts it runs. */
+export const LOG_PROCESSES: readonly string[] = [
+  'daemon',
+  'agent-host',
+  'remote-host',
+  'terminal-host',
+  'plugin-host',
+  'device-host',
+]
 
 export interface LogFilter {
   process: string | null
@@ -31,6 +42,7 @@ const ROTATED = /^(.+?)(?:\.(\d+))?\.log$/
 const AGO = /^(\d+)(s|m|h|d)$/
 const UNIT_MS = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const
 const FOLLOW_MS = 1000
+const READ_BYTES = 256 * 1024
 
 /** A time on the command line: a span ago, such as 30m, 2h or 1d, or a date and time. */
 export function parseTime(value: string, now: number): number | null {
@@ -89,7 +101,12 @@ export function formatRecord(record: LogRecord): string {
     pad(date.getMilliseconds(), 3)
   const op = record.op ? ` [${record.op}]` : ''
   const data = record.data === undefined ? '' : ` ${JSON.stringify(record.data)}`
-  return `${time} ${record.level.toUpperCase().padEnd(5)} ${record.process} ${record.source}: ${record.message}${op}${data}\n`
+  // Joined, since a concatenated string keeps each of its parts in memory.
+  return [
+    `${time} ${record.level.toUpperCase().padEnd(5)} ${record.process} ${record.source}: `,
+    record.message,
+    `${op}${data}\n`,
+  ].join('')
 }
 
 interface LogFile {
@@ -111,71 +128,84 @@ async function logFiles(dir: string): Promise<LogFile[]> {
   return files.sort((a, b) => a.name.localeCompare(b.name) || b.index - a.index)
 }
 
-function recordsOf(text: string, filter: LogFilter): LogRecord[] {
-  const kept: LogRecord[] = []
-  for (const line of text.split('\n')) {
-    const record = parseRecord(line)
-    if (record && matches(record, filter)) kept.push(record)
+/** The file's lines, a piece of it at a time; one that cannot be read has none. */
+async function* linesOf(file: string): AsyncGenerator<string[]> {
+  let rest = ''
+  try {
+    const pieces = createReadStream(file, { encoding: 'utf8', highWaterMark: READ_BYTES })
+    for await (const piece of pieces as AsyncIterable<string>) {
+      // Not node:readline, which also ends a line at U+2028, as a message may hold.
+      const lines = (rest + piece).split('\n')
+      rest = lines.pop()!
+      yield lines
+    }
+  } catch {
+    // Rotated away meanwhile, or not readable.
   }
-  return kept
+  if (rest !== '') yield [rest]
 }
 
 /** Every record of the folder the filter keeps, oldest first. */
 export async function readLogs(dir: string, filter: LogFilter): Promise<string[]> {
-  const records: LogRecord[] = []
-  for (const entry of await logFiles(dir)) {
-    const text = await fs.readFile(entry.file, 'utf8').catch(() => '')
-    records.push(...recordsOf(text, filter))
+  const kept: { at: number; line: string }[] = []
+  for (const { file } of await logFiles(dir)) {
+    for await (const lines of linesOf(file)) {
+      for (const line of lines) {
+        const record = parseRecord(line)
+        if (!record || !matches(record, filter)) continue
+        kept.push({ at: record.at, line: formatRecord(record) })
+      }
+    }
   }
   // Stable, so records of the same millisecond keep the order they were written in.
-  return records.sort((a, b) => a.at - b.at).map(formatRecord)
+  return kept.sort((a, b) => a.at - b.at).map(({ line }) => line)
 }
 
-/** Shows the records written to the current files from now on, until `signal` aborts. */
+/** What to say when the filter names a process and keeps none of its records, or null. */
+export function noRecordsText(filter: LogFilter): string | null {
+  if (filter.process === null) return null
+  const { level, op, since, until } = filter
+  const narrowed = [level, op, since, until].some((value) => value !== null)
+  return `No records from ${filter.process}${narrowed ? ' match the other options' : ''}.`
+}
+
+/** Shows the records written from now on, until `signal` aborts. */
 export async function followLogs(
   dir: string,
   filter: LogFilter,
   write: (text: string) => void,
   signal: AbortSignal,
 ): Promise<void> {
-  const read = new Map<string, number>()
-  const partial = new Map<string, string>()
-  const current = async (): Promise<string[]> =>
-    (await logFiles(dir)).filter((entry) => entry.index === 0).map((entry) => entry.file)
-  for (const file of await current()) {
-    read.set(file, (await fs.stat(file).catch(() => null))?.size ?? 0)
+  const tails = new Map<string, LogTail>()
+  const follow = async (first: boolean): Promise<Map<string, number>> => {
+    const rotations = new Map<string, number>()
+    for (const { name, index } of await logFiles(dir)) {
+      rotations.set(name, Math.max(index, rotations.get(name) ?? 0))
+    }
+    for (const name of rotations.keys()) {
+      if (tails.has(name)) continue
+      const tail = new LogTail((index) => path.join(dir, `${name}${index ? `.${index}` : ''}.log`))
+      if (first) await tail.start()
+      tails.set(name, tail)
+    }
+    return rotations
   }
-  while (!signal.aborted) {
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, FOLLOW_MS)
-      signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true })
-    })
-    if (signal.aborted) return
-    for (const file of await current()) {
-      const size = (await fs.stat(file).catch(() => null))?.size
-      if (size === undefined) continue
-      // A file smaller than what was read is a new one, after the old was rotated away.
-      let from = read.get(file) ?? 0
-      if (size < from) {
-        from = 0
-        partial.delete(file)
-      }
-      if (size === from) continue
-      const handle = await fs.open(file, 'r').catch(() => null)
-      if (!handle) continue
-      try {
-        const buffer = Buffer.alloc(size - from)
-        await handle.read(buffer, 0, buffer.length, from)
-        read.set(file, size)
-        const text = (partial.get(file) ?? '') + buffer.toString('utf8')
-        const end = text.lastIndexOf('\n')
-        partial.set(file, text.slice(end + 1))
-        for (const record of recordsOf(text.slice(0, end + 1), filter)) {
-          write(formatRecord(record))
+  try {
+    await follow(true)
+    while (!signal.aborted) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, FOLLOW_MS)
+        signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true })
+      })
+      if (signal.aborted) return
+      for (const [name, rotations] of await follow(false)) {
+        for (const line of await tails.get(name)!.read(rotations)) {
+          const record = parseRecord(line)
+          if (record && matches(record, filter)) write(formatRecord(record))
         }
-      } finally {
-        await handle.close()
       }
     }
+  } finally {
+    for (const tail of tails.values()) await tail.close()
   }
 }

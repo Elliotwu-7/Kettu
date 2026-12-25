@@ -11,6 +11,7 @@ import {
   supportsModelProviders,
 } from '@shared/agent-providers'
 import { harnessOf } from '@shared/agents'
+import type { ModelProvider } from '@shared/providers'
 import type { AgentId, ConfigOption, SessionProviderView, SideChatRoute } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { ChooseModelsItems } from '@renderer/components/providers/choose-models'
@@ -27,20 +28,21 @@ import {
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { ownModelEnds, type ListedOrigin } from '@renderer/features/agents/model-origins'
+import { ModelWords, UpstreamWord } from '@renderer/features/agents/model-words'
 import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { dialStops, shownLevel } from '@renderer/features/session/composer/levels'
 import {
   modelLists,
   moreInOrder,
-  splitQualifier,
+  nameParts,
   visibleMainModels,
 } from '@renderer/features/session/composer/model-list'
 import { ModelMark, ProviderModelMark } from '@renderer/features/session/composer/model-mark'
-import { resolveProviderChoiceLabel } from '@renderer/features/session/new-session/start-options'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { useHostModelProviders } from '@renderer/stores/agent-providers'
-import { agentName } from '@renderer/stores/agents'
+import { agentName, agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import {
   resetSideOverride,
   setSideOverride,
@@ -49,9 +51,11 @@ import {
 import {
   buildSideAgentModels,
   fastOptionInfo,
-  groupByProvider,
+  groupBySource,
   modelOptionOf,
-  shortModelName,
+  sideModelName,
+  sideModelText,
+  type SideModelGroup,
 } from './side-chat-options'
 
 export interface SideChatControlsProps {
@@ -66,6 +70,64 @@ export interface SideChatControlsProps {
   otherAgents: readonly SideChatAgent[]
   disabled?: boolean
   onOpenModels?: () => void
+}
+
+/** An agent's models by source, each with its upstream at the end of its row. */
+function SourceGroups({
+  groups,
+  origins,
+  agentId,
+  providerById,
+  chosen,
+  onPick,
+  divided = false,
+}: {
+  groups: readonly SideModelGroup[]
+  origins: ReadonlyMap<string, ListedOrigin>
+  agentId: AgentId
+  providerById: ReadonlyMap<string, ModelProvider>
+  chosen: string | null
+  onPick: (model: string) => void
+  /** Whether a line parts the first group from what stands above it. */
+  divided?: boolean
+}) {
+  return groups.map(({ key, heading, items }, index) => (
+    <Fragment key={key}>
+      {(divided || index > 0) && <DropdownMenuSeparator />}
+      <DropdownMenuGroup>
+        {heading && <DropdownMenuLabel>{heading}</DropdownMenuLabel>}
+        {items.map((read) => {
+          const decoded = decodeProviderModelChoice(read.value)
+          const provider = decoded ? providerById.get(decoded.providerId) : undefined
+          const origin = origins.get(read.value)
+          return (
+            <DropdownMenuItem key={read.value} onClick={() => onPick(read.value)}>
+              {decoded ? (
+                <ProviderModelMark
+                  modelId={decoded.modelId}
+                  modelName={read.name}
+                  providerName={provider?.name ?? origin?.source ?? ''}
+                  providerIcon={provider?.icon}
+                  presetId={provider?.presetId}
+                  isLocal={provider?.isLocal}
+                  size={14}
+                />
+              ) : (
+                <ModelMark read={read} agentId={agentId} size={14} />
+              )}
+              <span className="min-w-0 flex-1 truncate">{nameParts(read).name}</span>
+              <UpstreamWord upstream={heading ? origin?.upstream : origin?.line} />
+              {chosen === read.value && (
+                <span className="kc-menu-check">
+                  <PaneIcon icon={Tick02Icon} size={13} />
+                </span>
+              )}
+            </DropdownMenuItem>
+          )
+        })}
+      </DropdownMenuGroup>
+    </Fragment>
+  ))
 }
 
 /**
@@ -96,6 +158,9 @@ export const SideChatControls = memo(function SideChatControls({
     [hostProviders],
   )
 
+  const statuses = useAgentsStore((s) => agentsOn(s, hostId).byId)
+  const ownName = tc('providers.officialGroup')
+
   const isOwnAgent =
     route !== 'none' && (override.agentId === null || override.agentId === sessionAgentId)
   const effectiveAgent: AgentId | null =
@@ -104,19 +169,24 @@ export const SideChatControls = memo(function SideChatControls({
   const ownCached = allOptions[sessionAgentId]
   const targetCached = effectiveAgent ? allOptions[effectiveAgent] : undefined
 
-  const ownModelOption = useMemo(
-    () => modelOptionOf(sessionConfig) ?? modelOptionOf(ownCached?.config),
-    [sessionConfig, ownCached?.config],
-  )
+  const onProvider = sessionProvider !== null
+  // On a model provider the session's own list names the provider's model in place of the agent's.
+  const ownModelOption = useMemo(() => {
+    const session = modelOptionOf(sessionConfig)
+    const cached = modelOptionOf(ownCached?.config)
+    return onProvider ? (cached ?? session) : (session ?? cached)
+  }, [onProvider, sessionConfig, ownCached?.config])
   const ownModels = useMemo(
     () =>
       buildSideAgentModels({
         agentId: sessionAgentId,
+        account: statuses[sessionAgentId]?.account,
+        ownName,
         baseOption: ownModelOption,
         providers: hostProviders,
         providerConfig: hostProviderConfigs[sessionAgentId],
       }),
-    [sessionAgentId, ownModelOption, hostProviders, hostProviderConfigs],
+    [sessionAgentId, statuses, ownName, ownModelOption, hostProviders, hostProviderConfigs],
   )
   const ownActiveModelValue = sessionProvider
     ? encodeProviderModelChoice(sessionProvider.providerId, sessionProvider.model)
@@ -132,10 +202,11 @@ export const SideChatControls = memo(function SideChatControls({
       }),
     [ownModelOption?.choices, ownActiveModelValue, ownCached?.pinned, ownCached?.recent],
   )
-  const ownActiveShortName = shortModelName(
+  const ownActiveModel = sideModelName(
     ownSessionLists.chosen,
     ownActiveModelValue ?? null,
     hostProviders,
+    ownModels.origins,
   )
 
   const ownOfficialLists = useMemo(
@@ -163,8 +234,8 @@ export const SideChatControls = memo(function SideChatControls({
     [ownModels.providerChoices, isOwnAgent, override.model, ownActiveModelValue],
   )
   const ownProviderGroups = useMemo(
-    () => groupByProvider(ownProviderLists.all),
-    [ownProviderLists.all],
+    () => groupBySource(ownProviderLists.all, ownModels.origins),
+    [ownProviderLists.all, ownModels.origins],
   )
 
   const targetModelOption = isOwnAgent ? ownModelOption : modelOptionOf(targetCached?.config)
@@ -173,12 +244,14 @@ export const SideChatControls = memo(function SideChatControls({
       effectiveAgent
         ? buildSideAgentModels({
             agentId: effectiveAgent,
+            account: statuses[effectiveAgent]?.account,
+            ownName,
             baseOption: targetModelOption,
             providers: hostProviders,
             providerConfig: hostProviderConfigs[effectiveAgent],
           })
         : null,
-    [effectiveAgent, targetModelOption, hostProviders, hostProviderConfigs],
+    [effectiveAgent, statuses, ownName, targetModelOption, hostProviders, hostProviderConfigs],
   )
   const effectiveModelValue =
     override.model ??
@@ -213,6 +286,8 @@ export const SideChatControls = memo(function SideChatControls({
       targetCfg?.officialDisabled === true
         ? (buildSideAgentModels({
             agentId: targetAgentId,
+            account: null,
+            ownName,
             baseOption: undefined,
             providers: hostProviders,
             providerConfig: targetCfg,
@@ -274,7 +349,12 @@ export const SideChatControls = memo(function SideChatControls({
   const effectiveFast = override.fast ?? fastInfo.inherited
 
   const effectiveAgentName = effectiveAgent ? agentName(effectiveAgent, hostId) : ''
-  const effectiveShortModel = shortModelName(targetLists.chosen, effectiveModelValue, hostProviders)
+  const effectiveModel = sideModelName(
+    targetLists.chosen,
+    effectiveModelValue,
+    hostProviders,
+    targetModels?.origins ?? new Map(),
+  )
   const effectiveDecodedProvider = effectiveModelValue
     ? decodeProviderModelChoice(effectiveModelValue)
     : null
@@ -282,31 +362,27 @@ export const SideChatControls = memo(function SideChatControls({
     ? providerById.get(effectiveDecodedProvider.providerId)
     : undefined
   const modelOverridden = override.agentId !== null || override.model !== null
-  const overrideFriendlyModel = override.model
-    ? (resolveProviderChoiceLabel(override.model, hostProviders)?.modelName ?? override.model)
-    : null
-  const modelTriggerText =
+  const plain = (name: string) => ({ origin: '', name })
+  const shownModel =
     route === 'none' && !effectiveAgent
-      ? t('sideChat.controls.model')
+      ? plain(t('sideChat.controls.model'))
       : !modelOverridden
-        ? (ownActiveShortName ?? t('sideChat.controls.followSessionShort'))
-        : isOwnAgent
-          ? (effectiveShortModel ?? overrideFriendlyModel ?? t('sideChat.controls.model'))
-          : (effectiveShortModel ?? effectiveAgentName)
+        ? (ownActiveModel ?? plain(t('sideChat.controls.followSessionShort')))
+        : (effectiveModel ?? plain(isOwnAgent ? t('sideChat.controls.model') : effectiveAgentName))
 
   const modelTip =
     !modelOverridden && isOwnAgent
       ? t('sideChat.controls.modelFollowTip', {
-          model: ownActiveShortName ?? t('sideChat.controls.followSessionShort'),
+          model: sideModelText(ownActiveModel) ?? t('sideChat.controls.followSessionShort'),
         })
       : !isOwnAgent && effectiveAgent
         ? t('sideChat.controls.modelCrossAgentTip', {
             agent: effectiveAgentName,
-            model: effectiveShortModel ?? t('sideChat.controls.agentDefault'),
+            model: sideModelText(effectiveModel) ?? t('sideChat.controls.agentDefault'),
           })
         : t('sideChat.controls.modelOverrideTip', {
             agent: effectiveAgentName,
-            model: effectiveShortModel ?? overrideFriendlyModel ?? '',
+            model: sideModelText(effectiveModel) ?? '',
           })
 
   const inheritedEffortValue =
@@ -314,6 +390,10 @@ export const SideChatControls = memo(function SideChatControls({
   const dial = effortOption
     ? dialStops(effortOption, effectiveEffortOverride ?? inheritedEffortValue)
     : null
+  // The first row already is the agent's default when the chat does not follow the session.
+  const effortStops = dial?.stops.filter(
+    (s) => effortFollowsSession || !s.isDefault || s.value === effectiveEffortOverride,
+  )
   const inheritedLevel = effortOption ? shownLevel(effortOption, inheritedEffortValue) : null
   const inheritedEffortLabel =
     inheritedLevel && levelName(inheritedLevel.value, inheritedLevel.name)
@@ -381,7 +461,7 @@ export const SideChatControls = memo(function SideChatControls({
 
   const { models: ownMainModels, extra: ownExtraModel } = visibleMainModels(ownOfficialLists)
   const ownMoreModels = moreInOrder(ownOfficialLists.all.filter((r) => !ownMainModels.includes(r)))
-  const ownMoreGroups = groupByProvider(ownMoreModels)
+  const ownMoreGroups = groupBySource(ownMoreModels, ownModels.origins)
   const showFollowSession =
     route !== 'none' &&
     (!ownModels.officialDisabled || sessionProvider !== null || !modelOverridden)
@@ -422,7 +502,7 @@ export const SideChatControls = memo(function SideChatControls({
                 className="kc-ctrl kc-ctrl--model"
                 data-override={modelOverridden ? '' : undefined}
                 title={modelTip}
-                aria-label={t('sideChat.controls.modelAria', { value: modelTriggerText })}
+                aria-label={t('sideChat.controls.modelAria', { value: sideModelText(shownModel) })}
               />
             }
           >
@@ -432,12 +512,11 @@ export const SideChatControls = memo(function SideChatControls({
               ) : effectiveDecodedProvider ? (
                 <ProviderModelMark
                   modelId={effectiveDecodedProvider.modelId}
-                  modelName={effectiveShortModel ?? effectiveDecodedProvider.modelId}
+                  modelName={effectiveModel?.name ?? effectiveDecodedProvider.modelId}
                   providerName={effectiveProviderRecord?.name ?? ''}
                   providerIcon={effectiveProviderRecord?.icon}
                   presetId={effectiveProviderRecord?.presetId}
                   isLocal={effectiveProviderRecord?.isLocal}
-                  agentId={effectiveAgent}
                   size={13}
                 />
               ) : targetLists.chosen ? (
@@ -445,24 +524,26 @@ export const SideChatControls = memo(function SideChatControls({
               ) : (
                 <AgentMark agent={effectiveAgent} hostId={hostId} size={13} />
               ))}
-            <span className="kc-ctrl__label">{modelTriggerText}</span>
+            <ModelWords {...shownModel} className="kc-ctrl__label" />
             <PaneIcon icon={ArrowDown01Icon} size={12} className="kc-ctrl__chev" />
           </DropdownMenuTrigger>
-          <DropdownMenuContent side="top" align="start" sideOffset={6} className="w-64">
+          <DropdownMenuContent side="top" align="start" sideOffset={6} className="w-72">
             {route !== 'none' && (
               <>
                 {showFollowSession && (
                   <DropdownMenuGroup>
                     <DropdownMenuItem onClick={pickFollowSession}>
-                      <span className="kc-menu-check">
-                        {!modelOverridden && <PaneIcon icon={Tick02Icon} size={13} />}
-                      </span>
                       <span className="kc-menu-text">
                         <span>{t('sideChat.controls.followSession')}</span>
-                        {ownActiveShortName && (
-                          <span className="kc-menu-sub">{ownActiveShortName}</span>
+                        {ownActiveModel && (
+                          <span className="kc-menu-sub">{sideModelText(ownActiveModel)}</span>
                         )}
                       </span>
+                      {!modelOverridden && (
+                        <span className="kc-menu-check">
+                          <PaneIcon icon={Tick02Icon} size={13} />
+                        </span>
+                      )}
                     </DropdownMenuItem>
                   </DropdownMenuGroup>
                 )}
@@ -474,34 +555,33 @@ export const SideChatControls = memo(function SideChatControls({
                       {ownMainModels.map((read, index) => {
                         const selected = isOwnAgent && override.model === read.value
                         const isExtra = ownExtraModel === read
-                        const [short, qualifier] = read.isDefault
-                          ? [read.name, '']
-                          : splitQualifier(read.name)
+                        const under = [
+                          ownModels.origins.get(read.value)?.line,
+                          ownModelEnds(read, statuses[sessionAgentId]?.account),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')
                         return (
                           <Fragment key={read.value}>
                             {isExtra && index > 0 && <DropdownMenuSeparator />}
                             <DropdownMenuItem onClick={() => pickOwnModel(read.value)}>
-                              <span className="kc-menu-check">
-                                {selected && <PaneIcon icon={Tick02Icon} size={13} />}
-                              </span>
                               <ModelMark read={read} agentId={sessionAgentId} size={14} />
                               <span className="kc-menu-text">
                                 <span className="flex min-w-0 items-center gap-1.5">
-                                  <span className="truncate">{short}</span>
+                                  <span className="truncate">{nameParts(read).short}</span>
                                   {isExtra && (
                                     <span className="kettu-model-tag">
                                       {tc('controls.currentTag')}
                                     </span>
                                   )}
                                 </span>
-                                {(qualifier || (ownOfficialLists.several && read.provider)) && (
-                                  <span className="kc-menu-sub">
-                                    {[qualifier, ownOfficialLists.several ? read.provider : '']
-                                      .filter(Boolean)
-                                      .join(' · ')}
-                                  </span>
-                                )}
+                                {under && <span className="kc-menu-sub">{under}</span>}
                               </span>
+                              {selected && (
+                                <span className="kc-menu-check">
+                                  <PaneIcon icon={Tick02Icon} size={13} />
+                                </span>
+                              )}
                             </DropdownMenuItem>
                           </Fragment>
                         )
@@ -509,79 +589,32 @@ export const SideChatControls = memo(function SideChatControls({
                       {ownMoreModels.length > 0 && (
                         <DropdownMenuSub>
                           <DropdownMenuSubTrigger>
-                            <span className="kc-menu-check" />
                             <span>{t('sideChat.controls.moreModels')}</span>
                           </DropdownMenuSubTrigger>
-                          <DropdownMenuSubContent className="max-h-72 w-60 overflow-y-auto">
-                            {ownMoreGroups.map((group, idx) => (
-                              <DropdownMenuGroup key={group.provider || idx}>
-                                {idx > 0 && <DropdownMenuSeparator />}
-                                {ownOfficialLists.several && group.provider && (
-                                  <DropdownMenuLabel>{group.provider}</DropdownMenuLabel>
-                                )}
-                                {group.items.map((read) => {
-                                  const selected = isOwnAgent && override.model === read.value
-                                  return (
-                                    <DropdownMenuItem
-                                      key={read.value}
-                                      onClick={() => pickOwnModel(read.value)}
-                                    >
-                                      <span className="kc-menu-check">
-                                        {selected && <PaneIcon icon={Tick02Icon} size={13} />}
-                                      </span>
-                                      <ModelMark read={read} agentId={sessionAgentId} size={14} />
-                                      <span className="truncate">{read.name}</span>
-                                    </DropdownMenuItem>
-                                  )
-                                })}
-                              </DropdownMenuGroup>
-                            ))}
+                          <DropdownMenuSubContent className="max-h-72 w-72 overflow-y-auto">
+                            <SourceGroups
+                              groups={ownMoreGroups}
+                              origins={ownModels.origins}
+                              agentId={sessionAgentId}
+                              providerById={providerById}
+                              chosen={isOwnAgent ? override.model : null}
+                              onPick={pickOwnModel}
+                            />
                           </DropdownMenuSubContent>
                         </DropdownMenuSub>
                       )}
                     </DropdownMenuGroup>
                   </>
                 )}
-                {ownProviderGroups.map((group, idx) => (
-                  <Fragment key={group.provider || `prov-${idx}`}>
-                    {(showFollowSession || ownMainModels.length > 0 || idx > 0) && (
-                      <DropdownMenuSeparator />
-                    )}
-                    <DropdownMenuGroup>
-                      {group.provider && <DropdownMenuLabel>{group.provider}</DropdownMenuLabel>}
-                      {group.items.map((read) => {
-                        const decoded = decodeProviderModelChoice(read.value)
-                        const provider = decoded ? providerById.get(decoded.providerId) : undefined
-                        const selected = isOwnAgent && override.model === read.value
-                        return (
-                          <DropdownMenuItem
-                            key={read.value}
-                            onClick={() => pickOwnModel(read.value)}
-                          >
-                            <span className="kc-menu-check">
-                              {selected && <PaneIcon icon={Tick02Icon} size={13} />}
-                            </span>
-                            {decoded ? (
-                              <ProviderModelMark
-                                modelId={decoded.modelId}
-                                modelName={read.name}
-                                providerName={provider?.name ?? group.provider}
-                                providerIcon={provider?.icon}
-                                presetId={provider?.presetId}
-                                isLocal={provider?.isLocal}
-                                agentId={sessionAgentId}
-                                size={14}
-                              />
-                            ) : (
-                              <ModelMark read={read} agentId={sessionAgentId} size={14} />
-                            )}
-                            <span className="truncate">{read.name}</span>
-                          </DropdownMenuItem>
-                        )
-                      })}
-                    </DropdownMenuGroup>
-                  </Fragment>
-                ))}
+                <SourceGroups
+                  groups={ownProviderGroups}
+                  origins={ownModels.origins}
+                  agentId={sessionAgentId}
+                  providerById={providerById}
+                  chosen={isOwnAgent ? override.model : null}
+                  onPick={pickOwnModel}
+                  divided={showFollowSession || ownMainModels.length > 0}
+                />
                 {ownModels.cleared.length > 0 && (
                   <>
                     {(showFollowSession ||
@@ -608,6 +641,8 @@ export const SideChatControls = memo(function SideChatControls({
                     const otherOpt = modelOptionOf(allOptions[other.agentId]?.config)
                     const otherModels = buildSideAgentModels({
                       agentId: other.agentId,
+                      account: statuses[other.agentId]?.account,
+                      ownName,
                       baseOption: otherOpt,
                       providers: hostProviders,
                       providerConfig: hostProviderConfigs[other.agentId],
@@ -631,96 +666,46 @@ export const SideChatControls = memo(function SideChatControls({
                       Boolean(otherProviderLists && otherProviderLists.all.length > 0) ||
                       otherModels.cleared.length > 0
                     if (hasSubModels) {
-                      const officialGroups = otherOfficialLists
-                        ? groupByProvider(moreInOrder(otherOfficialLists.all))
-                        : []
-                      const providerGroups = otherProviderLists
-                        ? groupByProvider(otherProviderLists.all)
-                        : []
+                      const otherGroups = groupBySource(
+                        [
+                          ...(otherOfficialLists ? moreInOrder(otherOfficialLists.all) : []),
+                          ...(otherProviderLists?.all ?? []),
+                        ],
+                        otherModels.origins,
+                      )
                       return (
                         <DropdownMenuSub key={other.agentId}>
                           <DropdownMenuSubTrigger>
-                            <span className="kc-menu-check">
-                              {activeOther && <PaneIcon icon={Tick02Icon} size={13} />}
-                            </span>
                             <AgentMark agent={other.agentId} hostId={hostId} size={14} />
-                            <span className="truncate">{other.name}</span>
+                            <span className="min-w-0 flex-1 truncate">{other.name}</span>
+                            {activeOther && (
+                              <span className="kc-menu-check">
+                                <PaneIcon icon={Tick02Icon} size={13} />
+                              </span>
+                            )}
                           </DropdownMenuSubTrigger>
-                          <DropdownMenuSubContent className="max-h-72 w-60 overflow-y-auto">
+                          <DropdownMenuSubContent className="max-h-72 w-72 overflow-y-auto">
                             <DropdownMenuGroup>
                               <DropdownMenuItem onClick={() => pickOtherAgent(other.agentId, null)}>
-                                <span className="kc-menu-check">
-                                  {activeOther && override.model === null && (
-                                    <PaneIcon icon={Tick02Icon} size={13} />
-                                  )}
+                                <span className="min-w-0 flex-1 truncate">
+                                  {t('sideChat.controls.agentDefault')}
                                 </span>
-                                <span>{t('sideChat.controls.agentDefault')}</span>
+                                {activeOther && override.model === null && (
+                                  <span className="kc-menu-check">
+                                    <PaneIcon icon={Tick02Icon} size={13} />
+                                  </span>
+                                )}
                               </DropdownMenuItem>
                             </DropdownMenuGroup>
-                            {officialGroups.length > 0 && <DropdownMenuSeparator />}
-                            {officialGroups.map((group, idx) => (
-                              <DropdownMenuGroup key={`off-${group.provider || idx}`}>
-                                {idx > 0 && <DropdownMenuSeparator />}
-                                {otherOfficialLists?.several && group.provider && (
-                                  <DropdownMenuLabel>{group.provider}</DropdownMenuLabel>
-                                )}
-                                {group.items.map((read) => {
-                                  const selected = activeOther && override.model === read.value
-                                  return (
-                                    <DropdownMenuItem
-                                      key={read.value}
-                                      onClick={() => pickOtherAgent(other.agentId, read.value)}
-                                    >
-                                      <span className="kc-menu-check">
-                                        {selected && <PaneIcon icon={Tick02Icon} size={13} />}
-                                      </span>
-                                      <ModelMark read={read} agentId={other.agentId} size={14} />
-                                      <span className="truncate">{read.name}</span>
-                                    </DropdownMenuItem>
-                                  )
-                                })}
-                              </DropdownMenuGroup>
-                            ))}
-                            {providerGroups.map((group, idx) => (
-                              <DropdownMenuGroup key={`prov-${group.provider || idx}`}>
-                                <DropdownMenuSeparator />
-                                {group.provider && (
-                                  <DropdownMenuLabel>{group.provider}</DropdownMenuLabel>
-                                )}
-                                {group.items.map((read) => {
-                                  const decoded = decodeProviderModelChoice(read.value)
-                                  const provider = decoded
-                                    ? providerById.get(decoded.providerId)
-                                    : undefined
-                                  const selected = activeOther && override.model === read.value
-                                  return (
-                                    <DropdownMenuItem
-                                      key={read.value}
-                                      onClick={() => pickOtherAgent(other.agentId, read.value)}
-                                    >
-                                      <span className="kc-menu-check">
-                                        {selected && <PaneIcon icon={Tick02Icon} size={13} />}
-                                      </span>
-                                      {decoded ? (
-                                        <ProviderModelMark
-                                          modelId={decoded.modelId}
-                                          modelName={read.name}
-                                          providerName={provider?.name ?? group.provider}
-                                          providerIcon={provider?.icon}
-                                          presetId={provider?.presetId}
-                                          isLocal={provider?.isLocal}
-                                          agentId={other.agentId}
-                                          size={14}
-                                        />
-                                      ) : (
-                                        <ModelMark read={read} agentId={other.agentId} size={14} />
-                                      )}
-                                      <span className="truncate">{read.name}</span>
-                                    </DropdownMenuItem>
-                                  )
-                                })}
-                              </DropdownMenuGroup>
-                            ))}
+                            <SourceGroups
+                              groups={otherGroups}
+                              origins={otherModels.origins}
+                              agentId={other.agentId}
+                              providerById={providerById}
+                              chosen={activeOther ? override.model : null}
+                              onPick={(model) => pickOtherAgent(other.agentId, model)}
+                              divided
+                            />
                             {otherModels.cleared.length > 0 && (
                               <DropdownMenuGroup>
                                 <DropdownMenuSeparator />
@@ -739,11 +724,13 @@ export const SideChatControls = memo(function SideChatControls({
                         key={other.agentId}
                         onClick={() => pickOtherAgent(other.agentId, null)}
                       >
-                        <span className="kc-menu-check">
-                          {activeOther && <PaneIcon icon={Tick02Icon} size={13} />}
-                        </span>
                         <AgentMark agent={other.agentId} hostId={hostId} size={14} />
-                        <span className="truncate">{other.name}</span>
+                        <span className="min-w-0 flex-1 truncate">{other.name}</span>
+                        {activeOther && (
+                          <span className="kc-menu-check">
+                            <PaneIcon icon={Tick02Icon} size={13} />
+                          </span>
+                        )}
                       </DropdownMenuItem>
                     )
                   })}
@@ -776,29 +763,35 @@ export const SideChatControls = memo(function SideChatControls({
             <DropdownMenuGroup>
               <DropdownMenuLabel>{t('sideChat.controls.effort')}</DropdownMenuLabel>
               <DropdownMenuItem onClick={() => setSideOverride(sessionId, { effort: null })}>
-                <span className="kc-menu-check">
-                  {effectiveEffortOverride === null && <PaneIcon icon={Tick02Icon} size={13} />}
-                </span>
-                <span className="truncate">
+                <span className="min-w-0 flex-1 truncate">
                   {effortFollowsSession
                     ? inheritedEffortLabel
                       ? t('sideChat.controls.followSessionValue', { value: inheritedEffortLabel })
                       : t('sideChat.controls.followSession')
                     : t('sideChat.controls.agentDefault')}
                 </span>
+                {effectiveEffortOverride === null && (
+                  <span className="kc-menu-check">
+                    <PaneIcon icon={Tick02Icon} size={13} />
+                  </span>
+                )}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
-              {dial.stops.map((stop) => {
+              {effortStops?.map((stop) => {
                 const selected = effectiveEffortOverride === stop.value
                 return (
                   <DropdownMenuItem
                     key={stop.value}
                     onClick={() => setSideOverride(sessionId, { effort: stop.value })}
                   >
-                    <span className="kc-menu-check">
-                      {selected && <PaneIcon icon={Tick02Icon} size={13} />}
+                    <span className="min-w-0 flex-1 truncate">
+                      {levelName(stop.value, stop.name)}
                     </span>
-                    <span className="truncate">{levelName(stop.value, stop.name)}</span>
+                    {selected && (
+                      <span className="kc-menu-check">
+                        <PaneIcon icon={Tick02Icon} size={13} />
+                      </span>
+                    )}
                   </DropdownMenuItem>
                 )
               })}

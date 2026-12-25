@@ -168,7 +168,7 @@ Sent when the user clicks one of the plugin's actions, or an item or a result th
 | ---------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `slot`     | `string`                                      | Always                                                                                                                                                                                   |
 | `id`       | `string`                                      | Always: the entry's `id`                                                                                                                                                                 |
-| `locale`   | `'en' \| 'zh-CN'`                             | Always                                                                                                                                                                                   |
+| `locale`   | `'en' \| 'zh-CN'`                             | Always: [the language of the app that asks](./views.md#the-language-of-the-app-that-asks)                                                                                                |
 | `in`       | `string`                                      | For `menu.item`: the menu it was picked from, as in [Conditions](#conditions)                                                                                                            |
 | `text`     | `string`                                      | For `message.action` and a message's menu: a selection as it reads on screen, or a whole reply as Markdown. For `composer.action` and the composer's menu: the draft, which may be empty |
 | `cut`      | `true`                                        | When `text` was longer than 150,000 characters and its end is missing                                                                                                                    |
@@ -191,6 +191,8 @@ The first listener that returns something answers. Returning nothing means it we
 | `replace` | `string`                                           | As `insert`, in place of the whole draft                                                 |
 
 A view opens on its page when it is one of the sidebar's, else in a tab beside the session in view, else on a page of its own. A draft is never sent by a plugin: the user reads it and sends it. One undo takes your text back and leaves what the user typed.
+
+A `replace` never takes the place of something you have not seen: from Kettu 0.1.102, when the user changed the draft after the click, it stays as it is and the user is asked whether to replace it. An `insert` goes to the caret either way.
 
 The button shows that the action is running until the script answers, for at most 115 seconds. A script that throws, crashes or takes too long shows a warning at that button alone, with a way to the plugin's page. The rest of the bar and other plugins' entries are not touched.
 
@@ -262,8 +264,8 @@ A click goes to the item's `open` or `url`, else to the entry's `view`, else to 
 
 There are two ways to say it:
 
-- **`ui.setItem`** at any time, such as from an event ([the call](./interface.md#uisetitem)). It stays until the next call or until the script stops.
-- **`slot.item`**, which Kettu asks when the entry comes on screen and nothing was set. It is told `slot`, `id`, `locale` and, for `statusbar.item` and `board.status` with `sessions.summary`, the `session`. Answer with an item, with a list of up to 50 for `board.status`, or with `null` for nothing. `refreshSeconds` beside an item's fields, from 15 to 86,400, has it asked again that often while it is on screen. When the user changes the language, it is asked again at once.
+- **`ui.setItem`** at any time, such as from an event ([the call](./interface.md#uisetitem)). It takes the place of earlier answers to `slot.item`, and stays until the next call or until the script stops.
+- **`slot.item`**, which Kettu asks when the entry comes on screen and nothing was set. It is told `slot`, `id`, `locale` and, for `statusbar.item` and `board.status` with `sessions.summary`, the `session`. It is asked once for each language that an open app shows, and an answer is shown in that language alone; what `ui.setItem` sets is shown in all of them. Answer with an item, with a list of up to 50 for `board.status`, or with `null` for nothing. `refreshSeconds` beside an item's fields, from 15 to 86,400, has it asked again that often while it is on screen. When the user changes the language, it is asked again at once. From Kettu 0.1.102 an entry that fails after it answered once keeps what it showed and is asked again after the same time, then after twice as long with each further failure, up to 10 minutes; an answer brings the usual time back.
 
 An answer may take 30 seconds. A script that throws or answers badly shows "Build watch didn't answer" in that place alone, with a way to the plugin.
 
@@ -300,12 +302,14 @@ A card, a tool's call, a file and a code block are each shown by a view of the p
 | Slot                          | `subject` holds beside `slot` and `id`                                                                                                                                                                      |
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `overview.card`, `usage.card` | Nothing                                                                                                                                                                                                     |
-| `file.preview`                | `file`: `name`, `path` in the project, `size`, and `text` for a text file or `base64` for another of up to 600,000 bytes. `cut` when the text was too long to cross                                         |
+| `file.preview`                | `file`: `name`, `path` in the folder that is open, `at` for `files.*`, `size`, and `text` for a text file or `base64` for another of up to 600,000 bytes. `cut` when the text was too long to cross         |
 | `code.fence`                  | `code`: `language` and `text`                                                                                                                                                                               |
 | `thread.tool-card`            | `tool`: `name` as in the manifest, `input`, `status` (`running`, `completed`, `failed` or `cancelled`), and once it ended `output`, what the agent got. `input` is empty when it is over 100,000 characters |
 
+Overview shows the cards of the computer picked at its top. With all computers shown, a plugin that is on several has a card for each, with the computer's name on it, and each card is drawn by the script on its own computer.
+
 - **Cards** are as wide as the page gives them, at most 300 pixels high, and scroll past that.
-- **A file** Kettu can show itself opens Kettu's way, and the user picks the plugin's from the panel's bar. One Kettu cannot show opens in the plugin's view. The view is given the file on disk, read again when it changes, and never what an agent keeps outside the user's projects.
+- **A file** Kettu can show itself opens Kettu's way, and the user picks the plugin's from the panel's bar. One Kettu cannot show, for its kind or because it is too large, opens in the plugin's view. For one over 1 MB, or 10 MB for HTML, `subject` holds neither `text` nor `base64`: read it in parts with [`files.read`](./files.md). `subject.file.at` names the file as `files.*` take it, `{ session, path }` in a session's own worktree and `{ project, path }` in a project, so `kettu.call('files.read', subject.file.at)` reads the very file the user opened, on the computer it is on. `path` alone does not say which folder it is in. The calls still need `files.read` or `files.write`. `at` is there since Kettu 0.1.103, and left out where the plugin has no name for the folder: one that is in no project, or one the user added to a project, unless the plugin has `projects.paths`. Where several plugins show files of a kind, the one the user chose last opens, and Kettu keeps that choice. The view is given the file on disk, read again when it changes, and never what an agent keeps outside the user's projects.
 - **A code block** is drawn once it is complete, in replies only, up to 200,000 characters. Its source stays one click away.
 - **A tool's card** is only ever for the plugin's own tools, so no plugin can change how another's call or one of Kettu's looks. It stands in the row of the call, which opens as the user set it for tool calls, and what the agent sent and got stays one click away. It is asked for again when the call ends.
 
@@ -386,7 +390,7 @@ Sent when the user picks the format from the menu of a session or an artifact.
 
 | Field           | Type                           | Meaning                                                                                                 |
 | --------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `id`, `locale`  | `string`                       | The entry, and the language                                                                             |
+| `id`, `locale`  | `string`                       | The entry, and [the language of the app that asks](./views.md#the-language-of-the-app-that-asks)        |
 | `of`            | `'conversation' \| 'artifact'` | What is exported                                                                                        |
 | `title`         | `string`                       | Its title                                                                                               |
 | `type`          | `string`                       | For an artifact: `document`, `sheet` or `page`                                                          |

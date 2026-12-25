@@ -2,9 +2,9 @@ import { useEffect } from 'react'
 import { Wifi01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useHostContext, useHostHas } from '@renderer/lib/host-features'
-import { isHosted, isMac, isWeb, isWindows } from '@renderer/lib/platform'
+import { isHosted, isWeb } from '@renderer/lib/platform'
 import { shouldShowSyncRelayPushRow, useConfigSyncStore } from '@renderer/stores/config-sync'
-import { OwnRows } from '@renderer/features/slots/own-rows'
+import { useRemoteDesktopRows } from '@renderer/features/remote-desktop/settings-rows'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { loadHosts, useHostsStore } from '@renderer/stores/hosts'
 import {
@@ -14,7 +14,7 @@ import {
 } from '@renderer/stores/remote-data-services'
 import { openSettingsItem, useViewStore } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
-import type { GroupDef, RowDef, SectionDef } from './model'
+import { systemHas, type GroupDef, type RowDef, type SectionDef } from './model'
 import { DevicePage } from './remote-device'
 import { CrossAccountGrantRow, CrossAccountRequestRow } from './cross-account-section'
 import { DirectPortField, FoundAddresses, ListenPlaces, OwnAddresses } from './remote-direct'
@@ -99,6 +99,9 @@ export function useRemoteSection(): SectionDef {
   const cloudOff = useCloudOffHere()
   const isLocalDesktop = !isWeb && hostId === null
   const active = useViewStore((s) => s.settings.open && s.settings.section === 'remote')
+  const remoteDesktopRows = useRemoteDesktopRows(
+    isLocalDesktop && systemHas('remote.remote-desktop'),
+  )
   useEffect(() => {
     if (!active || !isLocalDesktop) return
     void loadHosts()
@@ -121,7 +124,7 @@ export function useRemoteSection(): SectionDef {
     enabled && discoverableReadOnly && hostKindKnown ? (
       <GroupNote>
         {t(
-          isWeb && isDaemon
+          isWeb && hostId === null && isDaemon
             ? hostName
               ? 'remote.cliGuide.discoverableWeb'
               : 'remote.cliGuide.discoverableWebGeneric'
@@ -163,16 +166,6 @@ export function useRemoteSection(): SectionDef {
     layout: 'custom',
     render: () => <RemoteSwitchRow />,
   }
-  const remoteDesktopRow: RowDef | null =
-    !readOnly && !isDaemon && (isMac || isWindows)
-      ? {
-          id: 'remote-desktop',
-          setting: 'remote.remote-desktop',
-          group: state,
-          layout: 'custom',
-          render: () => <OwnRows section="remote" />,
-        }
-      : null
   const base = {
     id: 'remote' as const,
     title: t('sections.remote'),
@@ -276,9 +269,7 @@ export function useRemoteSection(): SectionDef {
   ]
   // When Remote access is off, hide inbound rows and devices; keep the outgoing relay section.
   if (!enabled) {
-    const topRows = remoteDesktopRow
-      ? [topologyRow, switchRow, remoteDesktopRow]
-      : [topologyRow, switchRow]
+    const topRows = [topologyRow, switchRow, ...remoteDesktopRows]
     return {
       ...base,
       rows: hasOutgoingRelay ? [...topRows, ...outgoingRelayRows] : topRows,
@@ -330,8 +321,8 @@ export function useRemoteSection(): SectionDef {
       group: state,
       render: () => <DiscoverableSwitch label={t('remote.discoverable.name')} />,
     } satisfies RowDef,
-    ...(remoteDesktopRow ? [remoteDesktopRow] : []),
     ...deviceRows,
+    ...remoteDesktopRows,
     {
       id: 'relay',
       setting: 'remote.relay',

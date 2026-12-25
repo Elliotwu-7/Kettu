@@ -21,8 +21,8 @@ import type { AgentAccount, ContextList, PlanLimit } from '@shared/agent-host'
 import { selectActiveModelLimit, showsPlanLimitsForAccount } from '@shared/plan-limits'
 import {
   CONTEXT_REFRESH_MS,
+  contextKey,
   type ContextDefinitionEstimate,
-  type ContextEstimates,
   type ContextReport,
 } from '@shared/context'
 import { changedCount, type McpRunState, type SessionMcpServer } from '@shared/mcp-insight'
@@ -102,7 +102,7 @@ import { rowGlide } from '@renderer/lib/row-glide'
 import { refreshExternalQuotas } from '@renderer/stores/external-quotas'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useThreadsStore } from '@renderer/stores/threads'
-import { loadContext, refreshLimits } from '@renderer/stores/usage'
+import { contextReadWait, loadContext, refreshLimits } from '@renderer/stores/usage'
 import {
   isBotBoardPanel,
   openMarketplace,
@@ -112,7 +112,15 @@ import {
 } from '@renderer/stores/view'
 import { itemKey } from '@renderer/features/marketplace/model'
 import { ItemTile } from '@renderer/features/marketplace/tiles'
-import { contextTone, METER, useContextReading, useShownCacheHit } from './context-reading'
+import {
+  contextTone,
+  METER,
+  useContextEstimates,
+  useContextRead,
+  useContextReading,
+  useShownCacheHit,
+} from './context-reading'
+import { NamedModelMark } from './model-mark'
 import type { ThemedTrigger } from '@renderer/features/theme-components/active'
 import { LimitsPart } from '@renderer/features/usage/limits-part'
 import { agentName } from '@renderer/stores/agents'
@@ -351,6 +359,8 @@ export function ContextButton({
   holding,
   account,
   model,
+  effort,
+  showsUsed,
   subagent,
   trigger,
 }: {
@@ -383,6 +393,10 @@ export function ContextButton({
   account: AgentAccount | null
   /** The model's name, for the card's chip. */
   model: string | null
+  /** The effort's name, after the model's in the card's chip. */
+  effort?: string | null
+  /** The tray also says how many tokens are used. */
+  showsUsed?: boolean
   /** A sub-agent's context: its agent counts the total but breaks down only the parent's. */
   subagent?: boolean
   trigger?: ThemedTrigger
@@ -416,14 +430,12 @@ export function ContextButton({
   const { pushed, read, shown, pending } = useContextReading(sessionId, closed, usage, context)
   // Older hosts answer on demand; current hosts push every direct snapshot with the session. A
   // closed session's agent is asked only from the popover, since a read starts it.
-  const key = !pending && usage && usage.size > 0 ? `${usage.used}/${usage.size}` : null
+  const key = !pending && usage && usage.size > 0 ? contextKey(usage) : null
   const waiting = !!key && (!read || (!read.loading && read.key !== key))
-  const readNow = direct && !closed && !context && key !== null && !read?.error && waiting
-  useEffect(() => {
-    if (readNow && key) loadContext(sessionId, key)
-  }, [readNow, sessionId, key])
+  useContextRead(sessionId, key, direct && !closed && !context && !read?.error && waiting)
   if (!trigger && !hasContext && !hasQuota && !hasCacheHit) return null
-  const share = !pending && shown && shown.size > 0 ? shown.used / shown.size : 0
+  const sized = !!shown && shown.size > 0
+  const share = !pending && sized ? shown.used / shown.size : 0
   const tone = pending ? 'low' : contextTone(share)
   const percent = Math.round(share * 100)
   const quotaPercent = hasQuota && activeLimit ? limitPercent(activeLimit, limitView) : null
@@ -459,7 +471,9 @@ export function ContextButton({
               ? [t('usage.context.autoCompactAt', { size: tokens(shownAutoCompact, tokenUnit) })]
               : []),
           ].join(' · ')
-        : undefined
+        : !pending
+          ? t('usage.window.unknown')
+          : undefined
   const ariaParts: string[] = []
   if (hasCacheHit) ariaParts.push(cacheHitText)
   if (hasQuota && activeLimit && quotaPercent !== null) {
@@ -476,7 +490,9 @@ export function ContextButton({
     ariaParts.push(
       pending
         ? t('usage.contextPending')
-        : t(read?.error ? 'usage.contextPercentStale' : 'usage.contextPercent', { percent }),
+        : !sized
+          ? t('usage.window.unknown')
+          : t(read?.error ? 'usage.contextPercentStale' : 'usage.contextPercent', { percent }),
     )
   }
   const ariaLabel = ariaParts.length > 0 ? ariaParts.join(' · ') : t('usage.title')
@@ -498,8 +514,11 @@ export function ContextButton({
     const own = closed ? read : context
     const stale =
       !own?.breakdown || own.error || Date.now() - own.breakdown.observedAt >= CONTEXT_REFRESH_MS
+    // Asked by hand, a direct read goes ahead of the pause; the card reads a report after it.
     if (reports && (idle || live) && usage && (!own || (!own.loading && stale))) {
-      loadContext(sessionId, `${usage.used}/${usage.size}`, direct)
+      if (direct || contextReadWait(sessionId) === 0) {
+        loadContext(sessionId, contextKey(usage), direct)
+      }
     }
   }
   return (
@@ -546,8 +565,13 @@ export function ContextButton({
             >
               <Ring value={share} className="kettu-meter-ring" data-level={METER[tone]} />
               <span className="tabular kettu-tray-meter__percent">
-                {pending ? '—' : `${read?.error ? '≈' : ''}${percent}%`}
+                {pending || !sized ? '—' : `${read?.error ? '≈' : ''}${percent}%`}
               </span>
+              {showsUsed && !pending && sized && (
+                <span className="tabular kettu-tray-context__used">
+                  {tokens(shown.used, tokenUnit)}
+                </span>
+              )}
             </span>
           )}
         </PopoverTrigger>
@@ -564,6 +588,7 @@ export function ContextButton({
           <div className="kettu-ctx">
             {shown && (
               <ContextPart
+                key={`${sessionId}/${agentId}`}
                 sessionId={sessionId}
                 agentId={agentId}
                 agentName={agentName}
@@ -576,6 +601,7 @@ export function ContextButton({
                 report={read}
                 managed={pushed !== undefined && direct}
                 model={model}
+                effort={effort}
                 subagent={subagent}
               />
             )}
@@ -982,6 +1008,7 @@ function ContextPart({
   report,
   managed,
   model,
+  effort,
   subagent,
 }: {
   sessionId: string
@@ -999,6 +1026,7 @@ function ContextPart({
   report: ContextReport | undefined
   managed: boolean
   model: string | null
+  effort?: string | null
   subagent?: boolean
 }) {
   const { t } = useTranslation('composer')
@@ -1010,17 +1038,21 @@ function ContextPart({
   const [expanded, setExpanded] = useState(false)
   const [hot, setHot] = useState<string | null>(null)
   const [opened, setOpened] = useState<string | null>(null)
+  // Kept here, so that a list stays open while the card shows something else for a moment.
+  const [openLists, setOpenLists] = useState<readonly string[]>([])
+  const listState = (id: string) => ({
+    open: openLists.includes(id),
+    onOpenChange: (open: boolean) =>
+      setOpenLists((ids) => (open ? [...ids, id] : ids.filter((other) => other !== id))),
+  })
   const pending = Boolean(usage.pending)
-  const key = pending ? '' : `${usage.used}/${usage.size}`
+  const key = pending ? '' : contextKey(usage)
   const view = pending
     ? ({ kind: 'none' } as const)
     : breakdownView(report, key, { reports, idle, live })
   // Managed reports are refreshed by the host, independently of this popover's lifetime.
   const waiting = !pending && (!report || (!report.loading && report.key !== key))
-  const readNow = !pending && reports && !managed && (idle || live) && waiting
-  useEffect(() => {
-    if (readNow) loadContext(sessionId, key)
-  }, [readNow, sessionId, key])
+  useContextRead(sessionId, key, !pending && reports && !managed && (idle || live) && waiting)
   const rows = view.kind === 'rows' ? view.rows : null
   const lists = view.kind === 'rows' ? (report?.breakdown?.lists ?? []) : []
   const busy = view.kind === 'rows' && view.dimmed
@@ -1038,6 +1070,7 @@ function ContextPart({
     (l) => !rows?.some((r) => r.name.toLowerCase() === l.name.toLowerCase()),
   )
   const showEstimates = !pending && showContextEstimates(estimates, view)
+  const definitions = useContextEstimates(sessionId, closed, showEstimates && expanded)
   const hasBreakdownRows = Boolean(breakdownRows && breakdownRows.length > 0)
   const showStaleNote =
     !pending && view.kind === 'rows' && view.stale && Boolean(report?.error || (!live && !idle))
@@ -1058,21 +1091,26 @@ function ContextPart({
       unlisted.length > 0 ||
       showSubagentNote ||
       showStaleNote)
+  const sized = summary.cap > 0
   const freeText = pending
     ? ''
-    : summary.level === 'full'
-      ? summary.over > 0
-        ? t('usage.window.over', { n: tokens(summary.over, tokenUnit) })
-        : t('usage.window.full')
-      : summary.level === 'warn'
-        ? t('usage.window.left', { n: tokens(summary.free, tokenUnit) })
-        : t('usage.window.free', { n: tokens(summary.free, tokenUnit) })
+    : !sized
+      ? t('usage.window.unknown')
+      : summary.level === 'full'
+        ? summary.over > 0
+          ? t('usage.window.over', { n: tokens(summary.over, tokenUnit) })
+          : t('usage.window.full')
+        : summary.level === 'warn'
+          ? t('usage.window.left', { n: tokens(summary.free, tokenUnit) })
+          : t('usage.window.free', { n: tokens(summary.free, tokenUnit) })
   const statusTone = !pending && summary.level !== 'ok' ? summary.level : undefined
   const statTitle = pending
     ? t('usage.contextPending')
     : [
         t('usage.context.tokens', {
-          tokens: `${exactCount(summary.used)} / ${exactCount(summary.cap)}`,
+          tokens: sized
+            ? `${exactCount(summary.used)} / ${exactCount(summary.cap)}`
+            : exactCount(summary.used),
         }),
         freeText,
         ...(summary.autoCompactWindow !== null
@@ -1094,11 +1132,14 @@ function ContextPart({
         <div className="kettu-ctx__head">
           <span className="kettu-ctx__title">{t('usage.context.title')}</span>
           {model && (
-            <span className="kettu-ctx__model" title={model}>
+            <span className="kettu-ctx__model" title={effort ? `${model} ${effort}` : model}>
               <span className="kettu-ctx__model-icon">
-                <AgentMark agent={agentId} size={12} />
+                <NamedModelMark name={model} agentId={agentId} size={12} />
               </span>
-              <span>{model}</span>
+              <span>
+                {model}
+                {effort && <span className="kettu-ctx__effort">{effort}</span>}
+              </span>
             </span>
           )}
         </div>
@@ -1107,17 +1148,21 @@ function ContextPart({
           className="kettu-ctx__bar"
           role="meter"
           aria-valuemin={0}
-          aria-valuemax={pending ? undefined : summary.cap}
-          aria-valuenow={pending ? undefined : Math.min(summary.used, summary.cap)}
-          aria-valuetext={pending ? t('usage.contextPending') : undefined}
+          aria-valuemax={pending || !sized ? undefined : summary.cap}
+          aria-valuenow={pending || !sized ? undefined : Math.min(summary.used, summary.cap)}
+          aria-valuetext={
+            pending ? t('usage.contextPending') : sized ? undefined : t('usage.window.unknown')
+          }
           aria-label={
             pending
               ? t('usage.contextPending')
-              : t('usage.window.used', {
-                  used: tokens(summary.used, tokenUnit),
-                  cap: tokens(summary.cap, tokenUnit),
-                  percent: summary.percent,
-                })
+              : !sized
+                ? t('usage.context.title')
+                : t('usage.window.used', {
+                    used: tokens(summary.used, tokenUnit),
+                    cap: tokens(summary.cap, tokenUnit),
+                    percent: summary.percent,
+                  })
           }
           data-hot={hotRow ? '' : undefined}
           onPointerLeave={() => setHot(null)}
@@ -1160,14 +1205,18 @@ function ContextPart({
                 {tokens(hotRow.tokens, tokenUnit)} ({formatPartShare(hotRow.tokens, summary.cap)})
               </span>
             </span>
-          ) : pending ? (
+          ) : pending || !sized ? (
             <span className="kettu-ctx__stat" title={statTitle}>
-              <strong className="kettu-ctx__percent">—</strong>
+              <strong className="kettu-ctx__percent">
+                {pending ? '—' : tokens(summary.used, tokenUnit)}
+              </strong>
               <span className="kettu-ctx__sep" aria-hidden>
                 ·
               </span>
               <span className="kettu-ctx__counts">
-                {t('usage.window.of', { n: tokens(summary.cap, tokenUnit) })}
+                {!sized
+                  ? t('usage.window.unknown')
+                  : t('usage.window.of', { n: tokens(summary.cap, tokenUnit) })}
               </span>
             </span>
           ) : (
@@ -1196,7 +1245,7 @@ function ContextPart({
                 className={cn('kettu-ctx__details-chevron', expanded && 'rotate-180')}
               />
             </button>
-          ) : pending ? null : (
+          ) : pending || !sized ? null : (
             <span className="kettu-ctx__free" data-tone={statusTone} title={freeText}>
               {freeText}
             </span>
@@ -1364,6 +1413,7 @@ function ContextPart({
               <div className="kettu-ctx__pad">
                 <BreakdownError
                   message={t('usage.breakdown.error', { error: view.error })}
+                  busy={report?.loading}
                   onRetry={retry}
                 />
               </div>
@@ -1374,16 +1424,16 @@ function ContextPart({
             {unlisted.length > 0 && (
               <div className="kettu-ctx__pad">
                 {unlisted.map((list) => (
-                  <ListPart key={list.name} list={list} />
+                  <ListPart key={list.name} list={list} {...listState(`list:${list.name}`)} />
                 ))}
               </div>
             )}
             {showEstimates && (
               <ContextEstimatePart
-                key={`${sessionId}/${agentId}`}
-                sessionId={sessionId}
+                {...definitions}
                 closed={closed}
                 agentName={agentName}
+                listState={listState}
               />
             )}
           </div>
@@ -1908,22 +1958,35 @@ function BreakdownRows({ label }: { label: string }) {
   )
 }
 
-function BreakdownError({ message, onRetry }: { message: string; onRetry: () => void }) {
+function BreakdownError({
+  message,
+  busy,
+  onRetry,
+}: {
+  message: string
+  busy?: boolean
+  onRetry: () => void
+}) {
   const { t } = useTranslation('common')
   return (
     <div className="flex items-start gap-2 text-small text-tertiary">
       <p className="min-w-0 flex-1">{message}</p>
-      <Button variant="outline" size="xs" onClick={onRetry} className="shrink-0">
+      <Button variant="outline" size="xs" disabled={busy} onClick={onRetry} className="shrink-0">
         {t('actions.retry')}
       </Button>
     </div>
   )
 }
 
-function ListPart({ list }: { list: ContextList }) {
+interface ListState {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}
+
+function ListPart({ list, ...state }: { list: ContextList } & ListState) {
   const empty = list.items.length === 0
   return (
-    <Collapsible>
+    <Collapsible {...state}>
       <CollapsibleTrigger
         disabled={empty}
         className="group/list -mx-2 flex h-6 w-[calc(100%+1rem)] items-center gap-1.5 rounded-md px-2 text-secondary outline-none transition-colors duration-(--duration-fast) enabled:hover:bg-hover focus-visible:bg-hover focus-ring"
@@ -1956,41 +2019,22 @@ function ListPart({ list }: { list: ContextList }) {
   )
 }
 
-type EstimateReading = { estimates: ContextEstimates | null } | { error: string }
-
 /**
  * What the agent can load, sized by estimate: a section of its own under the measured context,
  * since these sizes are of everything available and no part of the total above.
  */
 function ContextEstimatePart({
-  sessionId,
+  reading,
+  retry,
   closed,
   agentName,
-}: {
-  sessionId: string
+  listState,
+}: ReturnType<typeof useContextEstimates> & {
   closed: boolean
   agentName?: string
+  listState: (id: string) => ListState
 }) {
   const { t } = useTranslation('composer')
-  const [reading, setReading] = useState<EstimateReading | null>(null)
-  const [attempt, setAttempt] = useState(0)
-
-  useEffect(() => {
-    if (closed) return
-    let current = true
-    host('sessions.contextEstimates', { sessionId }).then(
-      (estimates) => {
-        if (current) setReading({ estimates })
-      },
-      (error: unknown) => {
-        if (current) setReading({ error: errorMessage(error) })
-      },
-    )
-    return () => {
-      current = false
-    }
-  }, [attempt, closed, sessionId])
-
   const estimates = reading && 'estimates' in reading ? reading.estimates : null
   const disconnected = closed || (reading !== null && 'estimates' in reading && !estimates)
   const failed = !disconnected && reading !== null && !estimates?.skills && !estimates?.mcpServers
@@ -2017,17 +2061,19 @@ function ContextEstimatePart({
               ? t('usage.breakdown.error', { error: reading.error })
               : t('usage.estimates.readFailed')
           }
-          onRetry={() => {
-            setReading(null)
-            setAttempt((n) => n + 1)
-          }}
+          onRetry={retry}
         />
       ) : (
         <>
-          <EstimateList name={t('usage.estimates.skills')} items={estimates?.skills ?? null} />
+          <EstimateList
+            name={t('usage.estimates.skills')}
+            items={estimates?.skills ?? null}
+            {...listState('skills')}
+          />
           <EstimateList
             name={t('usage.estimates.mcpServers')}
             items={estimates?.mcpServers ?? null}
+            {...listState('mcpServers')}
           />
           <p className="kettu-ctx__defs-note">
             {t('usage.estimates.note', { agent: agentName || t('usage.estimates.agentFallback') })}
@@ -2042,10 +2088,11 @@ function ContextEstimatePart({
 function EstimateList({
   name,
   items,
+  ...state
 }: {
   name: string
   items: ContextDefinitionEstimate[] | null
-}) {
+} & ListState) {
   const { t } = useTranslation('composer')
   const tokenUnit = useTokenUnit()
   const known = items?.map((item) => item.tokens).filter((count) => count !== null) ?? []
@@ -2059,7 +2106,7 @@ function EstimateList({
   const partial = !unknown && known.length < items.length
   const empty = !items || items.length === 0
   return (
-    <Collapsible>
+    <Collapsible {...state}>
       <CollapsibleTrigger disabled={empty} className="group/def kettu-ctx__def">
         <span className="kettu-ctx__def-swatch" aria-hidden />
         <span className="kettu-ctx__def-name">

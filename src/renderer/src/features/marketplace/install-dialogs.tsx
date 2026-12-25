@@ -40,6 +40,7 @@ import { Button } from '@renderer/components/affect/button'
 import { Dialog } from '@renderer/components/ui/dialog'
 import { RingSpinner } from '@renderer/components/ui/spinner'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { SettingsDialogContent } from '@renderer/features/settings/settings-dialog'
 import { errorMessage, host, sessionHost } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
@@ -81,6 +82,7 @@ import { useMarketplaceScopeInfo } from './multi-host'
 import { subscribeQuickAgents, type QuickAgentsTarget } from './quick-agents'
 import { serverSubject } from './tile-art'
 import { ItemTile } from './tiles'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
 
 /** Mounted once inside MarketplacePage so toast actions can open the right Agents dialog. */
 export function QuickAgentsHost() {
@@ -143,7 +145,7 @@ function CopyCodeButton({ text, label }: { text: string; label: string }) {
       variant="secondary"
       icon={<Icon icon={copied ? Tick02Icon : Copy01Icon} size={14} />}
       onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
+        void copyOrTell(text, () => {
           setCopied(true)
           window.setTimeout(() => setCopied(false), 1500)
         })
@@ -195,8 +197,8 @@ function DeviceExpiryLine({ service, expiresAt }: { service: string; expiresAt: 
   const { t } = useTranslation('marketplace')
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
+    const timer = setBeatInterval(() => setNow(Date.now()), 1000)
+    return () => clearBeat(timer)
   }, [])
   const remaining = expiresAt - now
   return (
@@ -281,7 +283,8 @@ function ReadySheetView({
   targetHostId: string | null
   onClose: () => void
 }) {
-  const { t } = useTranslation(['marketplace', 'common'])
+  const { t } = useTranslation(['marketplace', 'common', 'bots'])
+  const { forBot } = useHostScope()
   const prompts = mcpExamplePrompts(server.id, server.title, t)
   const samplePrompt = prompts[0] ?? null
   const agentsText =
@@ -290,13 +293,15 @@ function ReadySheetView({
       : new Intl.ListFormat(currentLocale(), { type: 'conjunction' }).format(
           agents.map((id) => agentName(id, targetHostId)),
         )
-  const bodyText = account
-    ? agentsText
-      ? t('installSheet.readySignedInSome', { account, agents: agentsText })
-      : t('installSheet.readySignedInAll', { account })
-    : agentsText
-      ? t('installSheet.readyInstalledSome', { agents: agentsText })
-      : t('installSheet.readyInstalledAll')
+  const bodyText = forBot
+    ? t('bots:tools.onlyFor', { name: forBot.name })
+    : account
+      ? agentsText
+        ? t('installSheet.readySignedInSome', { account, agents: agentsText })
+        : t('installSheet.readySignedInAll', { account })
+      : agentsText
+        ? t('installSheet.readyInstalledSome', { agents: agentsText })
+        : t('installSheet.readyInstalledAll')
 
   return (
     <>
@@ -319,8 +324,8 @@ function ReadySheetView({
         <h2>{t('redesign.ready.title', { name: server.title })}</h2>
         <p>{bodyText}</p>
       </div>
-      <WhenItWorks serverName={server.title} hostId={targetHostId} />
-      {samplePrompt && (
+      {!forBot && <WhenItWorks serverName={server.title} hostId={targetHostId} />}
+      {samplePrompt && !forBot && (
         <div className="mx-install-done__try">
           <div className="mx-sheet-lbl">
             <span>{t('itemPage.tryIt')}</span>
@@ -334,16 +339,18 @@ function ReadySheetView({
           <Button size="md" variant="ghost" onClick={onClose}>
             {t('common:actions.done')}
           </Button>
-          <Button
-            size="md"
-            variant="primary"
-            onClick={() => {
-              onClose()
-              openNewSession(null, null, false, targetHostId)
-            }}
-          >
-            {t('redesign.ready.tryInSession')}
-          </Button>
+          {!forBot && (
+            <Button
+              size="md"
+              variant="primary"
+              onClick={() => {
+                onClose()
+                openNewSession(null, null, false, targetHostId)
+              }}
+            >
+              {t('redesign.ready.tryInSession')}
+            </Button>
+          )}
         </div>
       </div>
     </>
@@ -400,7 +407,11 @@ function McpInstallBody({
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({})
 
   const targetHostId = initialHostIds?.length ? (initialHostIds[0] ?? null) : currentScope.hostId
-  const targetScope: HostScope = targetHostId === null ? LOCAL_SCOPE : hostScope(targetHostId)
+  const targetScope: HostScope = currentScope.forBot
+    ? currentScope
+    : targetHostId === null
+      ? LOCAL_SCOPE
+      : hostScope(targetHostId)
 
   const [agents, setAgents] = useState<AgentChoice>('all')
   const [values, setValues] = useState<Record<string, string>>({})
@@ -524,7 +535,7 @@ function McpInstallBody({
                   icon={<Icon icon={ArrowUpRight01Icon} size={14} />}
                   onClick={() => {
                     if (flow.start?.kind !== 'device') return
-                    void navigator.clipboard.writeText(flow.start.userCode).catch(() => {})
+                    void copyOrTell(flow.start.userCode)
                     openPage(flow.start.verificationUri)
                   }}
                 >
@@ -785,14 +796,16 @@ function McpInstallBody({
         {main.map((input, idx) => field(input, idx === 0))}
         {more.length > 0 && <MoreOptions>{more.map((input) => field(input, false))}</MoreOptions>}
 
-        <HostScopeContext.Provider value={targetScope}>
-          <AgentPicker
-            value={agents}
-            onChange={setAgents}
-            label={t('redesign.install.whoCanUse')}
-            showHeader
-          />
-        </HostScopeContext.Provider>
+        {!targetScope.forBot && (
+          <HostScopeContext.Provider value={targetScope}>
+            <AgentPicker
+              value={agents}
+              onChange={setAgents}
+              label={t('redesign.install.whoCanUse')}
+              showHeader
+            />
+          </HostScopeContext.Provider>
+        )}
       </div>
 
       <div className="mx-sheet-foot">

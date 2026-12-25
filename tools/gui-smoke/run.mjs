@@ -1,8 +1,10 @@
 // @ts-check
+/* global window */
 // Opens a built Kettu in a throwaway profile and clicks through the first run, every page of the
 // sidebar, the composer's menus and every Settings section. Any crash fails the run: the
 // error boundary showing, the renderer or the app exiting, an uncaught exception in the page, or
-// React reporting an update loop. A release is only made from builds that pass it.
+// React reporting an update loop. It also counts the frames of a running session (beat.mjs).
+// A release is only made from builds that pass it.
 //
 //   node tools/gui-smoke/run.mjs --app <executable> [--arg <app argument>]... [--locale en|zh-CN]
 //     [--sidebar classic|activity] [--out <folder>] [--no-sandbox]
@@ -23,6 +25,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { chromium } from 'playwright-core'
+import { checkBeat } from './beat.mjs'
+import { checkTitleBars } from './title-bar.mjs'
 
 const { values } = parseArgs({
   options: {
@@ -175,9 +179,12 @@ try {
   await walkOnboarding()
   await walkPages()
   await walkMarketplace()
+  await walkBotSettings()
   await walkSessionImport()
   await walkComposerMenus()
   await walkSettings()
+  await step('frames of a running session', () => checkBeat(browser, page, join(root, 'project')))
+  await walkTitleBars()
 } catch (error) {
   steps.push({ name: 'walk', ok: false, error: describe(error), ms: 0 })
   await shoot('walk-error').catch(() => {})
@@ -263,6 +270,33 @@ async function walkMarketplace() {
   }
 }
 
+/** A Bot's skills and MCP page and its add dialog, which only a Bot has. */
+async function walkBotSettings() {
+  await step('bot settings: skills and MCP', async () => {
+    await page.evaluate(() =>
+      /** @type {any} */ (window).kettu.agents.request('bots.create', {
+        name: 'Smoke',
+        handle: 'smoke',
+        agentId: 'claude-code',
+      }),
+    )
+    await page.locator('[data-bot-id]').first().click()
+    await page.locator('.kbw-ident').first().click()
+    await page.locator('[data-bot-settings-page="tools"]').click()
+    await page.locator('.kbt-row [role="switch"]').waitFor()
+  })
+  await step('bot settings: add skills and MCP', async () => {
+    await page.locator('.kbs-head--act button').click()
+    await page.locator('.kbt-dialog').waitFor()
+  })
+  await step('bot settings: close the add dialog', async () => {
+    // The first Escape only leaves the search field.
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Escape')
+    await page.locator('.kbt-dialog').waitFor({ state: 'detached' })
+  })
+}
+
 async function walkSessionImport() {
   await step('session-import: open', async () => {
     // Import sessions… lives in the Projects heading's More menu.
@@ -335,6 +369,43 @@ async function walkSettings() {
   }
   await walkSshAddDialog(ids)
   await step('settings: close', () => page.keyboard.press('Escape'))
+}
+
+/** Every title bar keeps room to drag the window by, and no control in it drags the window. */
+async function walkTitleBars() {
+  await step('title bar: drag regions', async () => {
+    const sessionId = await fakeSession()
+    if (sessionId) await page.locator(`[data-session-id="${sessionId}"]`).first().click()
+    await sleep(settleMs)
+    // The pointer opens the hover card of the row it is on, which was seen over the sidebar's toggle
+    // once the sidebar was hidden, where it took the next press.
+    await page.mouse.move(0, 0)
+    await page.locator('[data-slot="hover-card-content"]').first().waitFor({ state: 'detached' })
+    const problems = await checkTitleBars(page, { sessionId })
+    if (problems.length > 0) throw new Error(problems.join('; '))
+  })
+}
+
+/**
+ * A session with the fake agent, which only an unpackaged build has: a packaged one is measured with
+ * the page it shows, whose title is short.
+ * @returns {Promise<string | undefined>}
+ */
+async function fakeSession() {
+  const project = join(root, 'project')
+  mkdirSync(project, { recursive: true })
+  return page.evaluate(async (path) => {
+    const { agents } = /** @type {any} */ (window).kettu
+    await agents.request('projects.add', { path })
+    const made = await agents
+      .request('sessions.create', {
+        agentId: 'fake-agent',
+        projectPath: path,
+        prompt: [{ type: 'text', text: 'hello' }],
+      })
+      .catch(() => null)
+    return made?.id
+  }, project)
 }
 
 /**

@@ -74,6 +74,8 @@ export interface PermissionRequest {
   nonBlocking?: true
   /** True when the adapter already passed this request through `checkPermissionPlugin`. */
   pluginChecked?: true
+  /** The agent says the work that asks is running, so it is no leftover of an old history. */
+  running?: true
   /** A plugin wants the user asked before the tool runs, so no permission mode answers it. */
   askedByPlugin?: true
 }
@@ -201,6 +203,8 @@ export interface ConnectionHooks {
    * probes (e.g. `agy -p /skills`) unsafe.
    */
   isBusy?(): boolean
+  /** Requests to the agent's own MCP servers, through its proxy. */
+  fetch?: typeof globalThis.fetch
   /** Plan limits observed passively from an in-session report (e.g. `agy acp` `/usage`). */
   limitsObserved?(limits: PlanLimit[], now: number): void
   /** Observed an administrator-managed quota summary with no numeric buckets (e.g. Workspace Team `/usage`). */
@@ -211,6 +215,8 @@ export interface ConnectionHooks {
    * Returns whether that was done; a report nothing acted on is made again.
    */
   unresponsive?(reason: string): boolean
+  /** Codex refused to resume a thread that another process has loaded; who does is only logged. */
+  threadHeld?(threadId: string, codexHome: string): void
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
 }
 
@@ -262,6 +268,13 @@ export interface AgentInit {
     authStatus?: boolean
     /** Messages sent into a running turn. */
     steering: boolean
+    /**
+     * Takes `quiet` steers: the agent reads one at its next step, the running tool goes on, and one
+     * left unread when the turn ends or is stopped starts nothing.
+     */
+    quietSteering?: boolean
+    /** Reads a `betweenSteps` steer at its next step, where the others would stop or move work. */
+    stepSteering?: boolean
     /** Cuts a session's conversation before a turn, for an edit from a message. */
     rewind?: boolean
     /** The cut also takes back the files the agent changed since, staged as the edit goes back. */
@@ -276,11 +289,6 @@ export interface AgentInit {
     mcpSse: boolean
     /** MCP servers the agent starts as programs and talks to over stdio. */
     mcpStdio: boolean
-    /**
-     * Merges a server it is handed key by key into a server of the same name in its own
-     * configuration instead of replacing it, so a library server must not take that name.
-     */
-    mcpMergesSameName?: boolean
     prompt: PromptCapabilities
   }
   authMethods: AuthMethodInfo[]
@@ -668,6 +676,15 @@ export interface LatestTurnReply {
   promptText?: string | null
 }
 
+/** The steering of an agent that reads every message between two steps, once its version does. */
+export const steersInEveryWay = (
+  on: boolean,
+): { steering: boolean; quietSteering: boolean; stepSteering: boolean } => ({
+  steering: on,
+  quietSteering: on,
+  stepSteering: on,
+})
+
 /** Per-send options for `prompt` and `steer`. */
 export interface PromptOptions {
   /**
@@ -691,6 +708,18 @@ export interface PromptOptions {
    * without collapsing attachments to plain text.
    */
   requeueContent?: readonly UserContent[]
+  /** A note for the agent alone, which no user sees; only with the `quietSteering` capability. */
+  quiet?: boolean
+  /**
+   * The message stops nothing the agent does: it reads it between two steps. Sent into work under
+   * way only to agents with the `stepSteering` capability.
+   */
+  betweenSteps?: true
+  /**
+   * Called as the agent takes a `betweenSteps` message, by those that can tell when they read it:
+   * resolves false when a stop or the end of the agent's process came before that.
+   */
+  read?(read: Promise<boolean>): void
 }
 
 /** What Kettu opens a session no thread shows for. */
@@ -704,6 +733,12 @@ export interface SessionOptions {
   skillRoots?: readonly string[]
   /** Plugin folders Kettu adds, for an agent that loads local plugins. */
   localPlugins?: readonly string[]
+  /**
+   * The session's Bot takes nothing the user installed on the computer: the agent leaves out the
+   * skills and servers of the user's own configuration, as far as its harness can. The project's
+   * own stay.
+   */
+  leaveOwnOut?: true
   /** Set for a session Kettu opens for itself, which no thread shows and nobody sees. */
   hidden?: HiddenPurpose
   /**
@@ -884,6 +919,9 @@ export interface CollectOptions {
   onActivity?: () => void
 }
 
+/** `missing`: the agent has nothing of the session left, so only Kettu's own copy changes. */
+export type UpstreamSync = void | 'missing'
+
 export interface AgentConnection {
   /** Settles once the connection has closed, from either side. */
   readonly closed: Promise<void>
@@ -927,6 +965,11 @@ export interface AgentConnection {
    * cannot run `generate_session_title`). Returns `undefined` when the session is not open.
    */
   ownTitlesFor?(sessionId: string): OwnTitles | null | undefined
+  /**
+   * Whether the user gave an open session this title in the agent itself, for an agent that stores
+   * its own titles and the user's alike; null when that cannot be read now.
+   */
+  titleRenamed?(sessionId: string, title: string): Promise<boolean | null>
 
   newSession(cwd: string, options?: SessionOptions): Promise<OpenedSession>
   /** Opens a session again, replaying its history to its target. */
@@ -968,11 +1011,11 @@ export interface AgentConnection {
   ): Promise<OpenedSession>
   /** `waitExit`: settles only once a process of the session's own has exited, or rejects. */
   closeSession(sessionId: string, options?: { waitExit?: boolean }): Promise<void>
-  deleteSession(sessionId: string): Promise<void>
+  deleteSession(sessionId: string): Promise<UpstreamSync>
   /** Marks a session archived upstream when `capabilities.archiveSession` is true. */
-  archiveSession?(sessionId: string): Promise<void>
+  archiveSession?(sessionId: string): Promise<UpstreamSync>
   /** Restores an archived session upstream when `capabilities.archiveSession` is true. */
-  unarchiveSession?(sessionId: string): Promise<void>
+  unarchiveSession?(sessionId: string): Promise<UpstreamSync>
   /** Syncs a session's display title upstream when `capabilities.renameSession` is true. */
   renameSession?(sessionId: string, title: string): Promise<void>
   listSessions(

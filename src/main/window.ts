@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { BaseWindow, BrowserWindow, nativeTheme, screen, shell, type WebContents } from 'electron'
 import type { AppCommand } from '@shared/ipc'
 import type { Locale } from '@shared/locale'
@@ -11,6 +12,7 @@ import { attachContextMenu } from './context-menu'
 import { JsonFileWriter, readJsonFile, type JsonFileFlushOptions } from './json-file'
 import { liveContents } from './live-contents'
 import { createLogger } from './log'
+import { holdUnread } from './unread-files'
 import type { StartMode } from './login-item'
 import { revivePage, watchPage } from './page-recovery'
 import { loadRenderer, rendererPage } from './renderer'
@@ -35,6 +37,7 @@ import {
   type TitleBarOverlayOptions,
 } from './window-controls'
 import { attachWindowHistoryNavigation, type HistoryDirection } from './window-navigation'
+import { openingSteps, WindowOpening, type OpeningStep } from './window-opening'
 import {
   isWindowFocusActive,
   setWindowChildFocusHooks,
@@ -217,9 +220,65 @@ export function isDevToolsContents(contents: WebContents): boolean {
   return window !== null && devtoolsWindows.has(window)
 }
 
+// Windows that show another computer's screen: the user's to move and close, but none of the main
+// windows, so quitting, sessions and the app's zoom pass over them.
+const screenWindows = new WeakSet<BaseWindow>()
+let creatingScreenWindow = false
+
+/** Creates a window for another computer's screen, in the main window's colors. */
+export function createScreenWindow(
+  windowOptions: Electron.BrowserWindowConstructorOptions,
+): BrowserWindow {
+  creatingScreenWindow = true
+  try {
+    const mode = effectiveColorMode()
+    const icon = process.platform === 'darwin' ? null : currentWindowIcon()
+    const window = new BrowserWindow({
+      show: false,
+      backgroundColor: colors(mode).background,
+      autoHideMenuBar: true,
+      ...(icon ? { icon } : {}),
+      titleBarStyle: 'hidden',
+      ...(process.platform === 'darwin'
+        ? { trafficLightPosition: trafficLightPosition(zoom) }
+        : { titleBarOverlay: titleBarOverlay(mode) }),
+      ...windowOptions,
+    })
+    screenWindows.add(window)
+    window.webContents.on('did-navigate', () => liveContents(window)?.setZoomFactor(zoom))
+    const syncFullScreen = (): void =>
+      liveContents(window)?.send('window:fullscreen', window.isFullScreen())
+    window.on('enter-full-screen', syncFullScreen)
+    window.on('leave-full-screen', syncFullScreen)
+    const followColors = (): void => {
+      if (window.isDestroyed()) return
+      const next = effectiveColorMode()
+      window.setBackgroundColor(colors(next).background)
+      if (process.platform !== 'darwin') window.setTitleBarOverlay(titleBarOverlay(next))
+    }
+    nativeTheme.on('updated', followColors)
+    window.once('closed', () => nativeTheme.off('updated', followColors))
+    return window
+  } finally {
+    creatingScreenWindow = false
+  }
+}
+
+/** Whether `window` shows another computer's screen, or is being created to. */
+export function isScreenWindow(window: BaseWindow): boolean {
+  return creatingScreenWindow || screenWindows.has(window)
+}
+
+/** Whether `contents` is the page of such a window. */
+export function isScreenContents(contents: WebContents): boolean {
+  const window = BrowserWindow.fromWebContents(contents)
+  return window !== null && screenWindows.has(window)
+}
+
 /**
- * Whether `window` is a secondary helper window (menu bar tray panel, computer-use overlay, hidden
- * browser host, detached DevTools, or offscreen renderer) rather than an interactive main window.
+ * Whether `window` is a secondary window (menu bar tray panel, computer-use overlay, hidden browser
+ * host, detached DevTools, another computer's screen, or offscreen renderer) rather than an
+ * interactive main window.
  */
 export function isAuxiliaryWindow(window: BrowserWindow): boolean {
   return (
@@ -228,6 +287,7 @@ export function isAuxiliaryWindow(window: BrowserWindow): boolean {
     isOverlayWindow(window) ||
     isHiddenBrowserHostWindow(window) ||
     isDevToolsWindow(window) ||
+    isScreenWindow(window) ||
     liveContents(window)?.isOffscreen?.() === true
   )
 }
@@ -258,7 +318,12 @@ export function isOverlay(contents: WebContents): boolean {
 export function appWindows(): BrowserWindow[] {
   return BrowserWindow.getAllWindows().filter((window) => {
     const contents = liveContents(window)
-    return contents !== null && !panels.has(window) && !contents.isOffscreen?.()
+    return (
+      contents !== null &&
+      !panels.has(window) &&
+      !screenWindows.has(window) &&
+      !contents.isOffscreen?.()
+    )
   })
 }
 
@@ -531,7 +596,18 @@ export class WindowStateStore {
     if (read.kind === 'unreadable' || (read.kind === 'ok' && !saved)) {
       log.warn('window-state.json is invalid; opening at the default size')
     }
-    return new WindowStateStore(saved, new JsonFileWriter(path, log))
+    const writer = new JsonFileWriter(path, log)
+    const store = new WindowStateStore(saved, writer)
+    if (read.kind === 'failed') {
+      holdUnread(path, read.reason, {
+        writer,
+        log,
+        take: (value) => {
+          store.saved = parseWindowState(value)
+        },
+      })
+    }
+    return store
   }
 
   placement(): ReturnType<typeof placeWindow> {
@@ -542,6 +618,7 @@ export class WindowStateStore {
       screen.getPrimaryDisplay().workArea,
       DEFAULT_SIZE,
       MIN_SIZE,
+      screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
     )
   }
 
@@ -629,6 +706,9 @@ let options: WindowOptions | null = null
 export function configureWindows(windowOptions: WindowOptions): void {
   options = windowOptions
 }
+
+// How each main window comes up the first time.
+const openings = new WeakMap<BrowserWindow, WindowOpening>()
 
 export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
   if (!options) throw new Error('configureWindows must run before a window is created')
@@ -755,43 +835,44 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
   // Set on every load: webPreferences.zoomFactor would come back on a reload after the user
   // chose 100%. Set here, it applies before the page's first script runs.
   window.webContents.on('did-navigate', () => liveContents(window)?.setZoomFactor(zoom))
-  const applyPlacementBounds = (): void => {
-    if (placement.bounds.x === undefined || placement.bounds.y === undefined) return
+  const state = options.state
+  let { bounds, maximized } = placement
+  const place = (): void => {
+    if (bounds.x === undefined || bounds.y === undefined) return
     const workAreas = screen.getAllDisplays().map((display) => display.workArea)
-    if (!boundsNeedReapply(window.getBounds(), placement.bounds, workAreas)) return
-    window.setBounds(
-      {
-        x: placement.bounds.x,
-        y: placement.bounds.y,
-        width: placement.bounds.width,
-        height: placement.bounds.height,
-      },
-      false,
-    )
+    if (!boundsNeedReapply(window.getBounds(), bounds, workAreas)) return
+    window.setBounds(bounds, false)
   }
-  if (start === 'hidden') {
-    window.once('show', () => {
-      if (window.isDestroyed()) return
-      applyPlacementBounds()
-      if (placement.maximized && !window.isMaximized()) window.maximize()
-      options?.state.finishRestore(window)
-    })
+  // The displays may have changed while the window waited in the background.
+  const refreshPlacement = (): void => {
+    const next = state.placement()
+    if (isDeepStrictEqual(next, { bounds, maximized })) return
+    ;({ bounds, maximized } = next)
+    state.beginRestore(window, bounds)
+    window.setBounds(bounds, false)
   }
+  const steps: Record<OpeningStep, () => void> = {
+    place,
+    show: () => window.show(),
+    maximize: () => window.maximize(),
+    minimize: () => window.minimize(),
+    focus: () => window.focus(),
+  }
+  const opening = new WindowOpening(start, (look) => {
+    refreshPlacement()
+    for (const step of openingSteps(process.platform, { ...look, maximized })) steps[step]()
+    state.finishRestore(window)
+  })
+  openings.set(window, opening)
+  // Shown some other way, such as from the taskbar, it still takes its place.
+  window.once('show', () => {
+    if (window.isDestroyed() || !opening.shown()) return
+    place()
+    if (maximized && !window.isMaximized()) window.maximize()
+    state.finishRestore(window)
+  })
   window.once('ready-to-show', () => {
-    if (start === 'hidden') return
-    applyPlacementBounds()
-    if (isMac) {
-      // Show before verifying bounds or zooming on macOS so AppKit exits headless mode and binds
-      // the window to its saved monitor instead of snapping to the primary display.
-      window.show()
-      applyPlacementBounds()
-      if (placement.maximized) window.maximize()
-    } else {
-      if (placement.maximized) window.maximize()
-      window.show()
-    }
-    if (start === 'minimized') window.minimize()
-    options?.state.finishRestore(window)
+    if (!window.isDestroyed()) opening.pageDrawn()
   })
 
   const contents = window.webContents
@@ -818,7 +899,9 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
 /** The window to talk to: the focused one, else the first open one. */
 export function currentWindow(): BrowserWindow | null {
   const focused = BrowserWindow.getFocusedWindow()
-  if (focused && liveContents(focused) && !panels.has(focused)) return focused
+  if (focused && liveContents(focused) && !panels.has(focused) && !screenWindows.has(focused)) {
+    return focused
+  }
   return appWindows()[0] ?? null
 }
 
@@ -971,11 +1054,16 @@ export function setWindowHistoryHandler(
   windowHistoryHandler = handler
 }
 
-/** Brings the main window forward, creating it if every window was closed. */
+/**
+ * Brings the main window forward, creating it if every window was closed. One that has not been up
+ * yet shows once its page has drawn, never empty.
+ */
 export function showMainWindow(): BrowserWindow {
   const window = currentWindow() ?? createMainWindow()
-  if (revivePage(window)) return window
+  const opening = openings.get(window)
+  if (revivePage(window, opening && (() => opening.showNow()))) return window
   beforeShowWindowListener?.(window)
+  if (opening?.request()) return window
   if (window.isMinimized()) window.restore()
   window.show()
   window.focus()

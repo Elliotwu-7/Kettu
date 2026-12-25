@@ -34,6 +34,8 @@ import {
 import { harnessOf } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { CommandLine } from '@renderer/components/command-line'
+import { useRefresh } from '@renderer/components/refresh'
+import { RefreshIcon as RefreshMark } from '@renderer/components/refresh-icon'
 import { Bar } from '@renderer/components/ui/bar'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
@@ -105,6 +107,7 @@ import { NoUpdates, UpdateRow } from './about-section'
 import { ControlError, Pill, SetButton } from './controls'
 import { openHostSettingsItem } from './host-sections'
 import { FlashContext } from './model'
+import { openProxySettings } from './proxy-action'
 import { DeviceTile, HostIcon } from './remote-parts'
 import { GroupLabel, GroupNote, PageHeader } from './rows'
 
@@ -264,6 +267,11 @@ export function UpdatesHero() {
   const extChecking = !isWeb && extUpdateStatus?.checking === true
   const marketChecking = useMarketplaceStore((s) => s.checkingUpdates)
   const [checkingLocal, setCheckingLocal] = useState(false)
+  const checking =
+    (hasRemoteHosts ? view.checking : localChecking || checkingLocal) ||
+    extChecking ||
+    marketChecking
+  const { phase } = useRefresh({ busy: checking })
   const showActions = shouldShowUpdatesHeroActions({
     hasRemoteHosts,
     updatable,
@@ -271,6 +279,7 @@ export function UpdatesHero() {
   })
 
   const handleCheckAll = (): void => {
+    if (checking) return
     if (hasRemoteHosts) {
       void checkAllFleetUpdates()
     } else {
@@ -307,11 +316,8 @@ export function UpdatesHero() {
           <SetButton
             variant="secondary"
             size="md"
-            loading={
-              (hasRemoteHosts ? view.checking : localChecking || checkingLocal) ||
-              extChecking ||
-              marketChecking
-            }
+            icon={<RefreshMark phase={phase} className="size-3.5" />}
+            aria-busy={checking}
             onClick={handleCheckAll}
           >
             {t('updates:fleet.checkUpdates')}
@@ -803,6 +809,15 @@ export function UpdatesOverview() {
                       >
                         {t('updates:review.skip')}
                       </SetButton>
+                      {item.failure?.network && (
+                        <SetButton
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => openProxySettings(item.hostId)}
+                        >
+                          {t('settings:agents.task.proxySettings')}
+                        </SetButton>
+                      )}
                       <SetButton
                         variant="secondary"
                         size="sm"
@@ -814,7 +829,9 @@ export function UpdatesOverview() {
                           )
                         }
                       >
-                        {t('updates:harness.retry')}
+                        {item.failure?.network
+                          ? t('settings:agents.task.tryAgain')
+                          : t('updates:harness.retry')}
                       </SetButton>
                     </>
                   )}

@@ -18,6 +18,8 @@ import {
   FolderRemoveIcon,
   MoreHorizontalIcon,
   PencilEdit01Icon,
+  PinIcon,
+  PinOffIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
@@ -41,14 +43,15 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { placeCaret } from '@renderer/lib/rename-caret'
+import { cn } from '@renderer/lib/utils'
 import {
   useGroupDragHandle,
   type DragSourceData,
   type GroupItem,
   type GroupSectionDrag,
 } from './group-drag'
+import { useGroupHead } from './shown-rows'
 import { SidebarFold } from './sidebar-fold'
-import { useIsGroupTabStop } from './tab-stop-store'
 import { useRenaming } from './use-renaming'
 
 export function DraggableSlot<T extends GroupItem>({
@@ -96,6 +99,7 @@ export function GroupSection<T extends GroupItem>({
   open,
   away,
   busy = false,
+  holdsShown = false,
   drag: {
     canDragGroup,
     canDragItems,
@@ -116,6 +120,10 @@ export function GroupSection<T extends GroupItem>({
   addButton,
   renameLabel,
   emptyText,
+  pinned = false,
+  pinDisabled = false,
+  pinDisabledReason,
+  onTogglePin,
   onToggle,
   onRename,
   onDissolve,
@@ -130,6 +138,8 @@ export function GroupSection<T extends GroupItem>({
   away: boolean
   /** A menu of `addButton` is open, which keeps the heading as on hover. */
   busy?: boolean
+  /** Folded, the group holds what is in front. */
+  holdsShown?: boolean
   drag: GroupSectionDrag
   /** The menu's first faint line. */
   what: ReactNode
@@ -141,6 +151,10 @@ export function GroupSection<T extends GroupItem>({
   addButton: ReactNode
   renameLabel: string
   emptyText: (key: ProjectGroupEmptyHintKey) => string
+  pinned?: boolean
+  pinDisabled?: boolean
+  pinDisabledReason?: string
+  onTogglePin?: () => void
   onToggle: () => void
   onRename: (name: string) => void
   onDissolve: () => void
@@ -215,7 +229,7 @@ export function GroupSection<T extends GroupItem>({
     [dragHandleRef],
   )
 
-  const isTabStop = useIsGroupTabStop(collapseKey)
+  const head = useGroupHead(collapseKey, holdsShown)
 
   const handleHeaderKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (event.defaultPrevented) return
@@ -237,6 +251,33 @@ export function GroupSection<T extends GroupItem>({
       <>
         {what}
         <DropdownMenuGroup>
+          {onTogglePin && (
+            <DropdownMenuItem
+              disabled={away || pinDisabled}
+              data-reason={!away && pinDisabled && pinDisabledReason ? '' : undefined}
+              className={
+                !away && pinDisabled && pinDisabledReason ? 'h-auto items-start py-1.5' : undefined
+              }
+              onClick={onTogglePin}
+            >
+              <Glyph
+                icon={pinned ? PinOffIcon : PinIcon}
+                size={15}
+                className={cn(
+                  'shrink-0 text-icon',
+                  !away && pinDisabled && pinDisabledReason && 'mt-0.5',
+                )}
+              />
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate">{t(pinned ? 'pinned.unpin' : 'pinned.pin')}</span>
+                {!away && pinDisabled && pinDisabledReason && (
+                  <span className="mt-0.5 text-caption leading-snug text-tertiary">
+                    {pinDisabledReason}
+                  </span>
+                )}
+              </span>
+            </DropdownMenuItem>
+          )}
           <DropdownMenuItem disabled={away} onClick={() => rename.menu.onRename()}>
             <MenuGlyph icon={PencilEdit01Icon} />
             {t('projectGroup.menu.rename')}
@@ -275,7 +316,7 @@ export function GroupSection<T extends GroupItem>({
       type="button"
       data-sidebar-row=""
       data-sidebar-group={collapseKey}
-      tabIndex={isTabStop ? 0 : -1}
+      {...head}
       aria-expanded={open}
       onClick={(event) => {
         if (!event.defaultPrevented) onToggle()
@@ -286,9 +327,11 @@ export function GroupSection<T extends GroupItem>({
       <span className="kettu-pg-head__arrow" aria-hidden>
         <Glyph icon={ArrowRight01Icon} size={12} />
       </span>
-      <span className="kettu-pg-head__name">{group.name}</span>
-      {hostName}
-      <span className="kettu-pg-head__count tabular-nums">{items.length}</span>
+      <span className="kettu-pg-head__label">
+        <span className="kettu-pg-head__name">{group.name}</span>
+        {hostName}
+        <span className="kettu-pg-head__count tabular-nums">{items.length}</span>
+      </span>
       {!open && !away && items.length > 0 && (
         <span className="kettu-pg-head__status">{status}</span>
       )}

@@ -30,7 +30,7 @@ import {
   type ProviderBalance,
   type ProviderProtocol,
 } from '@shared/providers'
-import { SETTINGS_SECTIONS } from '@shared/settings-catalog'
+import { SETTINGS_SECTIONS } from '@shared/settings-places'
 import type { AgentId, HarnessId } from '@shared/thread'
 import { errorCode, errorMessage, hostAt, type HostRequest } from '@renderer/lib/host'
 import { openProviderSettings, openSettings } from './view'
@@ -145,6 +145,7 @@ export function withOfficialDisabledAgents(
           limits: [],
           limitsError: undefined,
           limitsErrorAction: undefined,
+          limitsAwaitRun: undefined,
           resets: undefined,
           resetsError: undefined,
           balances: undefined,

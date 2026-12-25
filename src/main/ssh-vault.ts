@@ -45,6 +45,7 @@ import {
 import { isBlockedExecutablePath, isLocalAbsolutePath } from './executable-path'
 import { quarantineFile, readJsonFile, writeFileAtomic } from './json-file'
 import type { Logger } from './log'
+import { noteUnread } from './unread-files'
 import {
   defaultSshConfigFile,
   listSshConfigEntries,
@@ -232,6 +233,8 @@ export class SshVault {
   private servers: ManagedSshServer[]
   private credentials: SshCredentialMeta[]
   private writeQueue: Promise<void> = Promise.resolve()
+  /** The file is there but could not be read, so nothing is saved to it. */
+  private unread = false
   private readonly knownHostsFile: string
   private readonly sshConfigOptions?: SshConfigLocationOptions
 
@@ -315,10 +318,16 @@ export class SshVault {
         return vault
       }
     }
-    const reason = read.kind === 'unreadable' ? `: ${read.reason}` : ''
-    options.log.warn(`ssh-servers.json is invalid${reason}; quarantining`)
-    await quarantineFile(options.file)
-    return new SshVault(
+    if (read.kind === 'failed') {
+      options.log.error(
+        `Could not read ssh-servers.json: ${read.reason}; it stays as it is and nothing is saved to it`,
+      )
+    } else {
+      const reason = read.kind === 'unreadable' ? `: ${read.reason}` : ''
+      options.log.warn(`ssh-servers.json is invalid${reason}; quarantining`)
+      await quarantineFile(options.file)
+    }
+    const vault = new SshVault(
       options.file,
       knownHostsFile,
       options.secrets,
@@ -333,6 +342,21 @@ export class SshVault {
       },
       sshConfigLocation,
     )
+    if (read.kind === 'failed') {
+      noteUnread(options.file, async () => {
+        const again = await SshVault.load(options)
+        if (again.unread) return false
+        vault.unread = false
+        vault.enabled = again.enabled
+        vault.configSignInMigrated = again.configSignInMigrated
+        vault.servers = again.servers
+        vault.credentials = again.credentials
+        vault.onChanged(vault.snapshot())
+        return true
+      })
+      vault.unread = true
+    }
+    return vault
   }
 
   /**
@@ -529,7 +553,13 @@ export class SshVault {
 
   async upsertServer(
     input: SshServerUpsertInput,
-    options?: { preserveId?: boolean; hostKey?: SshHostKey },
+    options?: {
+      preserveId?: boolean
+      /** A host key another computer verified, taken where none is known for the address yet. */
+      hostKey?: Pick<SshHostKey, 'algorithm' | 'fingerprint'>
+      /** Takes `hostKey` in place of another one too: the user chose it. */
+      replaceHostKey?: boolean
+    },
   ): Promise<ManagedSshServer> {
     if (input.alias !== undefined && typeof input.alias !== 'string') {
       throw new TypeError('alias must be a string')
@@ -670,6 +700,25 @@ export class SshVault {
           ? this.servers.findIndex((s) => s.id === preservedId)
           : -1
 
+    const knownHostKey = existing && !endpointChanged ? existing.hostKey : undefined
+    const offeredHostKey =
+      endpointChanged && !options?.replaceHostKey ? undefined : options?.hostKey
+    const takesHostKey =
+      offeredHostKey !== undefined &&
+      offeredHostKey.fingerprint !== knownHostKey?.fingerprint &&
+      (!knownHostKey || options?.replaceHostKey === true)
+    const hostKey: SshHostKey | undefined = takesHostKey
+      ? {
+          algorithm: offeredHostKey.algorithm,
+          fingerprint: offeredHostKey.fingerprint,
+          verifiedAt: now,
+          trustSource: 'vault',
+        }
+      : knownHostKey
+    const checkedKey = existing?.lastCheck?.status
+    const checkIsPast =
+      takesHostKey && (checkedKey === 'new_host_key' || checkedKey === 'host_key_changed')
+
     const record: ManagedSshServer = {
       id: targetId,
       alias,
@@ -686,16 +735,12 @@ export class SshVault {
       ...(configFile ? { configFile } : {}),
       ...(jumpServerId ? { jumpServerId } : {}),
       ...(credentialId ? { credentialId } : {}),
-      ...(existing?.hostKey && !endpointChanged
-        ? { hostKey: { ...existing.hostKey } }
-        : !existing && options?.hostKey
-          ? { hostKey: { ...options.hostKey } }
-          : {}),
+      ...(hostKey ? { hostKey: { ...hostKey } } : {}),
       ...(existing?.remoteOs && !endpointChanged ? { remoteOs: existing.remoteOs } : {}),
       ...(existing?.remoteOsLabel && !endpointChanged
         ? { remoteOsLabel: existing.remoteOsLabel }
         : {}),
-      ...(existing?.lastCheck && !endpointChanged && !authChanged
+      ...(existing?.lastCheck && !endpointChanged && !authChanged && !checkIsPast
         ? { lastCheck: { ...existing.lastCheck } }
         : {}),
       updatedAt: now,
@@ -1548,7 +1593,8 @@ export class SshVault {
   }
 
   private async persistAndEmit(): Promise<void> {
-    const run = (): Promise<void> => {
+    const run = async (): Promise<void> => {
+      if (this.unread) return
       const fileData: VaultFile = {
         version: 1,
         enabled: this.enabled,

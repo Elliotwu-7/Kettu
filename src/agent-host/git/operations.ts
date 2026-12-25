@@ -2,8 +2,9 @@
 // switching branches, and committing or discarding changed files.
 // Nothing here forces a push or merges; a branch that has diverged is refused before this runs.
 
-import { lstat, readdir, realpath } from 'node:fs/promises'
-import { join } from 'node:path'
+import { copyFile, lstat, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import {
   GITHUB_PULL_REQUEST_URL,
   isRepositoryName,
@@ -11,6 +12,7 @@ import {
   pullRequestReferenceOf,
   type ChangedFile,
   type ChangeTarget,
+  type GitStatus,
   type PullRequest,
   type RepositoryVisibility,
 } from '@shared/git'
@@ -27,6 +29,7 @@ export const SWITCH_TIMEOUT_MS = 60_000
 /** Hooks run, so a commit may take a while. */
 export const COMMIT_TIMEOUT_MS = 120_000
 export const DISCARD_TIMEOUT_MS = 60_000
+export const INIT_TIMEOUT_MS = 30_000
 /** The end of a command's output that is kept for the log. */
 export const LOG_LIMIT = 64 * 1024
 
@@ -42,8 +45,9 @@ async function run(
   file: 'git' | 'gh',
   args: string[],
   timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
-  const result = await exec(file, args, { cwd, timeoutMs })
+  const result = await exec(file, args, { cwd, timeoutMs, ...(env ? { env } : {}) })
   const log = sanitizeGiteeLog(logOf(result))
   if (result.failure === 'timeout') {
     const command = args.find((arg) => !arg.startsWith('-'))
@@ -97,6 +101,18 @@ function checkBranchName(branch: string): string {
 function checkTagName(tag: string): string {
   if (!isValidTagName(tag)) throw new Error(t('git.unusableTag', { tag }))
   return tag
+}
+
+/** Runs `git init` in `status.projectPath` after verifying it is not already a repository. */
+export async function initRepository(exec: Exec, status: GitStatus): Promise<string> {
+  if (status.repo) throw new Error(t('git.alreadyRepository'))
+  try {
+    await lstat(join(status.projectPath, '.git'))
+    throw new Error(t('git.alreadyRepository'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+  }
+  return run(exec, status.projectPath, 'git', ['init'], INIT_TIMEOUT_MS)
 }
 
 /** Switches to a local branch, never one made from a remote's, or creates one from HEAD. */
@@ -683,16 +699,67 @@ async function assertDiscardRestorePathsSafe(
 }
 
 /**
+ * Re-verifies inside the host's exclusive git lock that HEAD still matches `expectedHead`,
+ * is not a merge commit, and is not reachable from any remote ref (`refs/remotes/*`).
+ * Throws before any file or index entry is touched.
+ */
+export async function checkAmendTarget(
+  exec: Exec,
+  root: string,
+  expectedHead: string,
+): Promise<void> {
+  const headResult = await exec('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], {
+    cwd: root,
+    timeoutMs: COMMIT_TIMEOUT_MS,
+  })
+  if (headResult.failure === null && headResult.code !== 0) {
+    throw new Error(t('git.amendNoCommit'))
+  }
+  const liveHead = expectOk('git rev-parse', headResult).stdout.trim()
+  if (!liveHead) {
+    throw new Error(t('git.amendNoCommit'))
+  }
+  if (liveHead.toLowerCase() !== expectedHead.toLowerCase()) {
+    throw new Error(t('git.amendHeadChanged'))
+  }
+
+  const [parentsResult, unpushedResult] = await Promise.all([
+    exec('git', ['show', '-s', '--no-show-signature', '--format=%P', liveHead, '--'], {
+      cwd: root,
+      timeoutMs: COMMIT_TIMEOUT_MS,
+    }),
+    exec('git', ['rev-list', '-n', '1', liveHead, '--not', '--remotes'], {
+      cwd: root,
+      timeoutMs: COMMIT_TIMEOUT_MS,
+    }),
+  ])
+
+  const parentsRaw = expectOk('git show', parentsResult).stdout.trim()
+  const parentCount = parentsRaw === '' ? 0 : parentsRaw.split(/\s+/).length
+  if (parentCount >= 2) {
+    throw new Error(t('git.amendMergeCommit'))
+  }
+
+  const unpushedRaw = expectOk('git rev-list', unpushedResult).stdout.trim()
+  if (unpushedRaw === '') {
+    throw new Error(t('git.amendAlreadyPushed'))
+  }
+}
+
+/**
  * Commits the working tree state of `files`, from the repository root, and nothing else: the
  * index's other entries stay as they were. A rename takes its old path along, refusing when an
- * unselected file or folder occupies that old path.
+ * unselected file or folder occupies that old path. When `options.amend` is true, amends HEAD
+ * with those changes while preserving HEAD's other files.
  */
 export async function commitFiles(
   exec: Exec,
   root: string,
   message: string,
   files: readonly ChangedFile[],
+  options?: { amend?: boolean },
 ): Promise<string> {
+  const amend = options?.amend === true
   const coveredDirectoryOldPaths = await assertRenameOldPathsSafe(root, files, 'commit')
   // A partial commit takes only paths git knows; a staged deletion would make `git add` fail.
   const untracked = files.filter((file) => file.status === 'untracked').map((file) => file.path)
@@ -713,18 +780,109 @@ export async function commitFiles(
       : ''
   let committed: string
   try {
-    committed = await run(
-      exec,
-      root,
-      'git',
-      literal('commit', '-m', message, '--', ...paths),
-      COMMIT_TIMEOUT_MS,
-    )
+    const recased = await findRecasedPaths(root, files, paths)
+    committed =
+      recased.from.length > 0 && !(await isPicking(exec, root))
+        ? await commitRecased(exec, root, message, paths, recased, { amend })
+        : await run(
+            exec,
+            root,
+            'git',
+            literal('commit', ...(amend ? ['--amend'] : []), '-m', message, '--', ...paths),
+            COMMIT_TIMEOUT_MS,
+          )
   } catch (error) {
     if (untracked.length > 0) await untrackAgain(exec, root, untracked, error as Error)
     throw error
   }
   return [added, committed].filter(Boolean).join('\n')
+}
+
+export interface RecasedPaths {
+  /** The old spellings, which on disk are the files of `to`. */
+  from: string[]
+  to: string[]
+}
+
+/** The paths to commit that are gone only in name: the disk finds a selected file under them. */
+export async function findRecasedPaths(
+  root: string,
+  files: readonly ChangedFile[],
+  paths: readonly string[],
+): Promise<RecasedPaths> {
+  const selected = buildSelectedPaths(files)
+  const from: string[] = []
+  const to = new Set<string>()
+  for (const path of paths) {
+    if (selected.exact.has(path)) continue
+    for (const alias of selected.folded.get(foldGitPath(path)) ?? []) {
+      if (!(await isSameDirectoryEntry(root, path, alias))) continue
+      from.push(path)
+      to.add(alias)
+      break
+    }
+  }
+  return { from, to: [...to] }
+}
+
+/** Whether a merge or cherry-pick is under way, in which git refuses to commit only some files. */
+export async function isPicking(exec: Exec, root: string): Promise<boolean> {
+  for (const ref of ['MERGE_HEAD', 'CHERRY_PICK_HEAD']) {
+    const args = ['rev-parse', '--quiet', '--verify', ref]
+    const result = await exec('git', args, { cwd: root, timeoutMs: COMMIT_TIMEOUT_MS })
+    if (result.failure === null && result.code === 0) return true
+  }
+  return false
+}
+
+/**
+ * Commits `paths` when some only changed their case. `git commit -- <paths>` looks each path up on
+ * disk, where the old name still finds the file, and so refuses the new name or keeps both. This
+ * commits from a copy of the index that holds HEAD and `paths` alone, so the user's own index stays
+ * as it was until the commit is made.
+ */
+async function commitRecased(
+  exec: Exec,
+  root: string,
+  message: string,
+  paths: readonly string[],
+  { from, to }: RecasedPaths,
+  options?: { amend?: boolean },
+): Promise<string> {
+  const amend = options?.amend === true
+  const git = (args: string[], env?: NodeJS.ProcessEnv): Promise<string> =>
+    run(exec, root, 'git', args, COMMIT_TIMEOUT_MS, env)
+  const read = async (args: string[]): Promise<string> =>
+    expectOk(`git ${args[0]}`, await exec('git', args, { cwd: root, timeoutMs: COMMIT_TIMEOUT_MS }))
+      .stdout
+
+  const index = (await read(['rev-parse', '--git-path', 'index'])).replace(/\r?\n$/, '')
+  // The entries under the new names carry the file's mode, which a disk without modes cannot tell.
+  const entries = await read(literal('ls-files', '--stage', '-z', '--', ...to))
+  const known = entries.split('\0').flatMap((entry) => {
+    const [, mode, oid, stage, path] = /^(\d+) ([0-9a-f]+) (\d)\t([^]*)$/.exec(entry) ?? []
+    return mode && oid && path && stage === '0' && to.includes(path)
+      ? ['--cacheinfo', mode, oid, path]
+      : []
+  })
+  const gone = new Set(from)
+  const present = paths.filter((path) => !gone.has(path))
+  const folder = await mkdtemp(join(tmpdir(), 'kettu-commit-'))
+  let committed: string
+  try {
+    const env = { GIT_INDEX_FILE: join(folder, 'index') }
+    // A copy keeps what git knows of unchanged files, which it would otherwise read again.
+    await copyFile(resolve(root, index), env.GIT_INDEX_FILE)
+    await git(['read-tree', '--reset', '-i', 'HEAD'], env)
+    await git(['update-index', '--force-remove', '--', ...from], env)
+    const update = ['update-index', '--add', '--remove', '--replace']
+    await git([...update, ...known, '--', ...present], env)
+    committed = await git(['commit', ...(amend ? ['--amend'] : []), '-m', message], env)
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+  await git(literal('reset', '--quiet', 'HEAD', '--', ...paths))
+  return committed
 }
 
 // A failed commit, such as one a hook refused, leaves the files it added untracked again.

@@ -3,6 +3,7 @@
 
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactElement, type ReactNode, type SyntheticEvent } from "react";
 import { useLiveHighlight } from "@renderer/lib/use-live-highlight";
+import { useTabRow } from "@renderer/lib/use-tab-row";
 
 /*
  * Command Menu (Clean) – search and run anything from one field, in a single self-contained file.
@@ -447,13 +448,14 @@ export function CommandMenu({
 }: CommandMenuProps) {
   const id = "ui-cmc" + useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const input = useRef<HTMLInputElement>(null);
-  const scopesRef = useRef<HTMLDivElement>(null);
+  const scopesRef = useTabRow(scope);
   const listRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const [listHeight, setListHeight] = useState(0);
   const [query, setQuery] = useState(initialQuery);
-  // Kettu: running a row that expands its group in place goes on from where that row was
-  const [from, setFrom] = useState<{ run: number; id: string; index: number }>({ run: 0, id: "", index: 0 });
+  // Kettu: running a row that expands its group goes on from where that row was: in the whole list when
+  // the group grows in place, in the group alone when it opens in a scope of its own
+  const [from, setFrom] = useState<{ run: number; id: string; index: number; inGroup: number; scope?: string }>({ run: 0, id: "", index: 0, inGroup: 0 });
   const [ran, setRan] = useState<{ id: string; label: string } | null>(null);
   const [pill, setPill] = useState<{ y: number; h: number } | null>(null);
   // The highlight shows while the pointer is over the list or the keyboard moves – leaving the list fades it out
@@ -509,7 +511,7 @@ export function CommandMenu({
   const live = useLiveHighlight({
     list: `${scope ?? ""}\0${q}\0${from.run}`,
     keys: ids,
-    start: kept >= 0 ? kept : Math.min(from.index, selectable.length - 1),
+    start: kept >= 0 ? kept : Math.min(scope === from.scope ? from.index : from.inGroup, selectable.length - 1),
   });
   const current = selectable[live.active];
 
@@ -567,12 +569,6 @@ export function CommandMenu({
     if (autoFocus) input.current?.focus();
   }, [autoFocus]);
 
-  useEffect(() => {
-    scopesRef.current
-      ?.querySelector<HTMLElement>('[aria-selected="true"]')
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [scope]);
-
   // A short confirmation in the last row after running a command
   useEffect(() => {
     if (!ran) return;
@@ -583,7 +579,9 @@ export function CommandMenu({
   const run = (cmd: Row) => {
     if (cmd.disabled) return;
     const index = Math.max(0, selectable.findIndex((c) => c.key === cmd.key));
-    setFrom({ run: from.run + 1, id: ids[index] ?? "", index });
+    const group = shown.find((g) => g.commands.some((c) => c.key === cmd.key));
+    const inGroup = Math.max(0, group?.commands.filter((c) => !c.disabled).findIndex((c) => c.key === cmd.key) ?? 0);
+    setFrom({ run: from.run + 1, id: ids[index] ?? "", index, inGroup, scope });
     setRan({ id: cmd.key, label: cmd.key === "ask" ? `Asked the assistant about “${q}”` : cmd.label });
     if (cmd.key === "ask") onRun?.("ask", q);
     else onRun?.(cmd.id);
@@ -624,7 +622,7 @@ export function CommandMenu({
       e.preventDefault();
       const i = Math.max(0, scopes.findIndex((s) => s.id === scope));
       const next = scopes[(i + (e.shiftKey ? scopes.length - 1 : 1)) % scopes.length];
-      setFrom({ run: from.run, id: "", index: 0 });
+      setFrom({ run: from.run, id: "", index: 0, inGroup: 0 });
       onScopeChange?.(next.id);
     } else if (e.key === "Tab" && shown.length > 1) {
       // Tab jumps to the first row of the next section, Shift Tab to the previous one
@@ -642,7 +640,7 @@ export function CommandMenu({
     } else if (e.key === "Escape") {
       if (query) {
         setQuery("");
-        setFrom({ run: from.run, id: "", index: 0 });
+        setFrom({ run: from.run, id: "", index: 0, inGroup: 0 });
         onQueryChange?.("");
       } else onClose?.();
     } else if ((e.metaKey || e.ctrlKey) && /^[1-5]$/.test(e.key)) {
@@ -679,7 +677,7 @@ export function CommandMenu({
             aria-activedescendant={current ? `${id}-${current.key}` : undefined}
             onChange={(e) => {
               setQuery(e.target.value);
-              setFrom({ run: from.run, id: "", index: 0 });
+              setFrom({ run: from.run, id: "", index: 0, inGroup: 0 });
               onQueryChange?.(e.target.value);
             }}
             onKeyDown={onKeyDown}
@@ -691,8 +689,8 @@ export function CommandMenu({
           </kbd>
         </label>
 
-        {scopes?.length ? (() => {
-          const tabs = (
+        {scopes?.length ? (
+          <div className="ui-cmc__scopes-bar">
             <div ref={scopesRef} className="ui-cmc__scopes" role="tablist" aria-label={labels?.scopes ?? "Search in"}>
               {scopes.map((s) => (
                 <button
@@ -704,7 +702,7 @@ export function CommandMenu({
                   className="ui-cmc__scope"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
-                    setFrom({ run: from.run, id: "", index: 0 });
+                    setFrom({ run: from.run, id: "", index: 0, inGroup: 0 });
                     onScopeChange?.(s.id);
                   }}
                 >
@@ -713,14 +711,9 @@ export function CommandMenu({
                 </button>
               ))}
             </div>
-          );
-          return scopesEnd ? (
-            <div className="ui-cmc__scopes-bar">
-              {tabs}
-              <div className="ui-cmc__scopes-end">{scopesEnd}</div>
-            </div>
-          ) : tabs;
-        })() : null}
+            {scopesEnd && <div className="ui-cmc__scopes-end">{scopesEnd}</div>}
+          </div>
+        ) : null}
 
         <div
           ref={listRef}

@@ -78,6 +78,8 @@ const sha = (data: string | Buffer) => createHash('sha256').update(data).digest(
 const SKILL = '---\nname: changelog-writer\ndescription: One line per change.\n---\n\nWrite it.\n'
 
 interface Fake {
+  /** The service takes every call and answers none. */
+  silent?: boolean
   shared?: MarketSharedListing
   calls: MarketCall[]
   listings: Record<string, MarketListing | MarketCallError>
@@ -124,6 +126,7 @@ function service(
     kept: () => [],
     call: (async (call: MarketCall) => {
       f.calls.push(call)
+      if (f.silent) return new Promise(() => {})
       switch (call.kind) {
         case 'directory':
           return call.cursor
@@ -283,6 +286,24 @@ describe('writeFolder', () => {
 })
 
 describe('MarketCommunityService', () => {
+  it('ends a search the service never answers, with the reason', async () => {
+    vi.useFakeTimers()
+    try {
+      const f = fake({ directory: [listing()], silent: true })
+      const community = service(f)
+      let page: Awaited<ReturnType<typeof community.directory>> | undefined
+      void community.directory({ q: 'nothing' }).then((answer) => (page = answer))
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(page).toMatchObject({ items: [], yours: [] })
+      expect(page?.error).toMatch(/did not answer in 20 s/)
+      // The failure is not kept as the answer to the same search.
+      f.silent = false
+      expect((await community.directory({ q: 'nothing' })).items).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('reads no file and runs nothing before Install', async () => {
     const f = fake({ directory: [listing()] })
     const community = service(f)
@@ -798,7 +819,7 @@ steps:
       ])
     })
 
-    it('enriches uninstalled workflow directory listings missing cloud locales from workflow.yaml (#5700)', async () => {
+    it('names uninstalled workflows by workflow.yaml unless the listing has author text (#5700)', async () => {
       const officialNoLocales = workflowListing({
         id: 'officialwf',
         official: true,
@@ -809,13 +830,20 @@ steps:
         id: 'cloudlocwf',
         slug: 'review',
         name: 'Code review',
-        locales: { 'zh-CN': { title: '云端代码审查', description: '云端描述' } },
+        locales: { 'zh-CN': { title: '云端代码审查', description: '云端描述', origin: 'author' } },
+      })
+      const machineTranslated = workflowListing({
+        id: 'machinelwf',
+        slug: 'investigation',
+        name: 'Incident investigation',
+        locales: { 'zh-CN': { title: '机翻名', description: '机翻描述', origin: 'machine' } },
       })
       const f = published({
-        directory: [officialNoLocales, withCloudLocales],
+        directory: [officialNoLocales, withCloudLocales, machineTranslated],
         listings: {
           officialwf: officialNoLocales,
           cloudlocwf: withCloudLocales,
+          machinelwf: machineTranslated,
         },
         files: {
           'workflow.yaml': WORKFLOW.replace(
@@ -836,11 +864,15 @@ steps:
         'zh-CN': { title: '故障调查', description: '按步骤定位并复盘线上故障。' },
       })
       expect(dir.items[1]?.locales).toEqual({
-        'zh-CN': { title: '云端代码审查', description: '云端描述' },
+        'zh-CN': { title: '云端代码审查', description: '云端描述', origin: 'author' },
       })
-      // Only the workflow missing cloud locales fetched workflow.yaml.
+      expect(dir.items[2]?.locales).toEqual({
+        'zh-CN': { title: '故障调查', description: '按步骤定位并复盘线上故障。' },
+      })
+      // The listing with its author's text needs no workflow.yaml.
       expect(f.calls.filter((call) => call.kind === 'version')).toEqual([
         { kind: 'version', id: 'officialwf', version: '1.0.0' },
+        { kind: 'version', id: 'machinelwf', version: '1.0.0' },
       ])
 
       // Subsequent listing() reuses the cached workflow locales immediately.

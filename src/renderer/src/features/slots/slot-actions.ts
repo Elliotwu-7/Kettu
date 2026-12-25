@@ -6,6 +6,7 @@ import type { PluginSlotRunResult, PluginSlotSubject } from '@shared/plugin-slot
 import { PLUGIN_SLOT_LIMITS, type PluginSlotFacts, type PluginSlotId } from '@shared/plugin-slots'
 import { openPluginPage } from '@renderer/features/marketplace/plugin-landing'
 import { hostAt } from '@renderer/lib/host'
+import { currentLocale } from '@renderer/lib/i18n'
 import { answerClick } from './answer'
 import type { PluginEntry, SlotEntry } from './entry'
 import { showPluginView } from './show-view'
@@ -24,8 +25,11 @@ export interface SlotPlace {
   /** What was clicked on, read when it is; null when it is gone. */
   subject: () => PluginSlotSubject | null
   sessionId?: string | null
-  /** Takes what an answer holds for the place itself, as text for the draft. */
-  answered?: (result: Extract<PluginSlotRunResult, { ok: true }>) => void
+  /**
+   * Called at the click with the entry's label. What it returns takes what the answer holds for the
+   * place itself, as text for the draft.
+   */
+  answering?: (label: string) => (result: Extract<PluginSlotRunResult, { ok: true }>) => void
 }
 
 /** A text as an action gets it: the whole of it, or its start and a word that the end is missing. */
@@ -55,7 +59,7 @@ export function siteOf(url: string): string | null {
 /** Runs an entry's action: opens the view it names, or asks its script. */
 export async function runEntry(
   entry: PluginEntry,
-  { subject, sessionId, answered }: Omit<SlotPlace, 'hostId' | 'facts'>,
+  { subject, sessionId, answering }: Omit<SlotPlace, 'hostId' | 'facts'>,
 ): Promise<void> {
   const { hostId, surface } = entry.plugin
   const { pluginId } = surface
@@ -73,8 +77,9 @@ export async function runEntry(
         entryId: decl.id,
         subject: clicked,
         ...(sessionId ? { sessionId } : {}),
+        locale: currentLocale(),
       }),
-    answered,
+    answering?.(entry.label),
   )
 }
 

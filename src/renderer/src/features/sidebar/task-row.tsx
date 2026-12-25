@@ -1,3 +1,5 @@
+import { lazySoon } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { SessionClock } from '@renderer/features/reminders/row-clock'
 import { usePendingReminder } from '@renderer/stores/reminders'
 import {
@@ -20,13 +22,15 @@ import {
   Copy01Icon,
   LinkSquare02Icon,
   MoreHorizontalIcon,
+  PinIcon,
   UserIcon,
 } from '@hugeicons/core-free-icons'
 import { AnimatePresence, motion, useReducedMotionConfig } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionPullRequest, SessionSummary } from '@shared/agent-host'
-import { isGloballyPinned } from '@shared/session-pin'
+import { isGloballyPinned, isProjectPinned, sessionPinScope } from '@shared/session-pin'
+import { planPinMenu } from '@shared/sidebar-pin-model'
 import { nodeHasDraft } from '@shared/sidebar-drafts'
 import type { TaskSummary, TaskView } from '@shared/workflow'
 import { allTaskStepSessionIds } from '@shared/workflow-step-rows'
@@ -44,6 +48,7 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import {
   latestRound,
@@ -64,19 +69,14 @@ import { SidebarFold } from './sidebar-fold'
 import { ThemedRowMenu } from './themed-row-menu'
 import { statusFields } from './themed-rows'
 import { archiveTask } from '@renderer/features/tasks/actions'
-import {
-  CancelTaskDialog,
-  DeleteTaskDialog,
-  TaskMenuItems,
-  TaskTitleField,
-} from '@renderer/features/tasks/task-menu'
+import { CancelTaskDialog, TaskMenuItems, TaskTitleField } from '@renderer/features/tasks/task-menu'
 import { TaskRing } from '@renderer/features/tasks/task-ring'
 import { useTaskSessions, useTaskView } from '@renderer/features/tasks/use-task'
-import { errorMessage } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMac } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
+import { hostSupportsSidebarPins, useProjectsStore } from '@renderer/stores/projects'
 import { sessionTitle, useSessionsStore, type SessionNode } from '@renderer/stores/sessions'
 import { startedSteps, type StepRow } from '@renderer/stores/tasks'
 import { useTaskDragSource } from '@renderer/features/split/session-drag-model'
@@ -91,6 +91,9 @@ import { CompletedPickMark } from './completed-pick'
 import { useCompletedPick, type CompletedPickKey } from './completed-pick-model'
 import { RemoteHostPill } from './host-pill'
 import { resolveRemoteHostPill } from './host-pill-model'
+import { useHostLabel } from './host-label'
+import { HoverPinButton } from './hover-pin-button'
+import { runPinTask, useHasHostLayer } from './pin-actions'
 import { RenameHints } from './rename-hints'
 import { useRenameHints } from './rename-scope'
 import { isReturning, rowVariants } from './row-exit'
@@ -102,13 +105,25 @@ import { DeleteSessionDialog, SessionMenuItems } from './session-menu'
 import { MenuWhat } from './sidebar-menu-parts'
 import { runSessionMenuAccelerator } from './session-menu-model'
 import { sessionPullRequests } from './session-prs'
-import { INDENT_PAD, NESTED_STEP, ROW_PAD, TREE_LINE_OFFSET } from '@shared/sidebar-tree'
+import {
+  INDENT_PAD,
+  NESTED_STEP,
+  ROW_PAD,
+  sidebarRowToolCount,
+  TREE_LINE_OFFSET,
+} from '@shared/sidebar-tree'
 import { TreeLine } from './tree-line'
 import { PullRequestsBadge } from './pr-badge'
 import { useIsSessionTabStop } from './tab-stop-store'
 import { useHoverOutputsPrefetch } from './use-hover-prefetch'
 import { useRenaming } from './use-renaming'
 import { RowHostName } from './row-host-name'
+
+const DeleteTasksDialog = lazySoon(() =>
+  import('@renderer/features/tasks/delete-task-dialog').then((module) => ({
+    default: module.DeleteTasksDialog,
+  })),
+)
 
 const NOOP = () => {}
 const openNestedSession = (session: SessionSummary) => openSession(session.id, session.projectPath)
@@ -220,6 +235,7 @@ export const TaskRow = memo(function TaskRow({
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuMounted, setMenuMounted] = useState(false)
   if (menuOpen && !menuMounted) setMenuMounted(true)
+  const [pinPopOpen, setPinPopOpen] = useState(false)
   const [badgeOpen, setBadgeOpen] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -248,16 +264,35 @@ export const TaskRow = memo(function TaskRow({
         allTaskStepSessionIds(task).some((id) => ids.has(id))),
     false,
   )
+  const projectPinned = isProjectPinned(task)
+  const showProjectPinMark = Boolean(indent) && !context && !flat && projectPinned
   const hasEndContent =
-    hasDraft || Boolean(remoteHostPill) || (!away && hasSessionIndicator(status, null))
+    hasDraft ||
+    Boolean(remoteHostPill) ||
+    showProjectPinMark ||
+    (!away && hasSessionIndicator(status, null))
   const stepCount = steps.length + (originId !== undefined ? 1 : 0)
   const progress =
     folded && task.status === 'running' && task.at !== null
       ? { at: task.at, total: task.steps.length }
       : null
   const tabStop = useIsSessionTabStop(task.id, !tabStopDisabled)
-  // Archive is the second tool where the menu offers it, never on a computer that is away.
+  // Archive is the rightmost tool where the menu offers it, never on a computer that is away.
   const archiveTool = task.status !== 'running' && task.archivedAt == null && !away && !selecting
+  const canQuickPin = !away && !selecting
+  const hasHostLayer = useHasHostLayer()
+  const hostLabel = useHostLabel(hostId)
+  const supportsSidebarPins = useProjectsStore((s) => hostSupportsSidebarPins(s.noProjects, hostId))
+  const hoverPinPlan = canQuickPin
+    ? planPinMenu({
+        kind: 'task',
+        scope: sessionPinScope(task),
+        hasHostLayer,
+        hostSupportsSidebarPins: supportsSidebarPins,
+        canProjectPin: true,
+        away,
+      })
+    : null
 
   // 无项目文件夹缩进的顶层任务行（paddingLeft 仅 6px，如置顶分组与活动视图）左伸的折角箭头会被侧栏滚动盒裁切，
   // 与 SessionRow 保持一致，改为标题右侧的轻折叠标。
@@ -354,6 +389,17 @@ export const TaskRow = memo(function TaskRow({
           </span>
         )}
         {remoteHostPill && <RemoteHostPill host={remoteHostPill} />}
+        {showProjectPinMark && (
+          <span
+            data-project-pin-mark=""
+            role="img"
+            aria-label={tr('row.pinnedInProject')}
+            title={tr('row.pinnedInProject')}
+            className="kettu-project-pin-mark grid size-3.5 shrink-0 place-items-center"
+          >
+            <Glyph icon={PinIcon} size={11.5} />
+          </span>
+        )}
         {!away && <SessionIndicator status={status} expiring={null} collapseEmpty />}
       </RowEnd>
     </RowBody>
@@ -384,7 +430,7 @@ export const TaskRow = memo(function TaskRow({
 
   const button = (
     <button
-      ref={reorderGroup ? drag.ref : undefined}
+      ref={flat ? undefined : drag.ref}
       type="button"
       className={cn(
         'ui-as-side__item ui-as-chat-row__link data-multi-selected:bg-(--row-picked)!',
@@ -394,6 +440,7 @@ export const TaskRow = memo(function TaskRow({
       data-kettu-slot="sidebar-item"
       data-sidebar-row=""
       data-task-id={task.id}
+      data-row-stop={tabStopDisabled ? undefined : task.id}
       tabIndex={tabStop ? 0 : -1}
       role={selecting ? 'treeitem' : undefined}
       aria-selected={pickable ? completedPicked : undefined}
@@ -527,6 +574,7 @@ export const TaskRow = memo(function TaskRow({
       role={selecting ? 'presentation' : undefined}
       className={cn('flex flex-col', reorderGroup && 'kettu-sort-row')}
       data-sort-row-id={reorderGroup ? task.id : undefined}
+      data-sort-section={reorderGroup && projectPinned ? 'project-pinned' : undefined}
       data-sort-past-limit={reorderGroup && pastLimit ? '' : undefined}
       data-sort-active={sortState.groupSorting ? '' : undefined}
       data-sort-slot={sortState.slotHidden ? '' : undefined}
@@ -554,9 +602,13 @@ export const TaskRow = memo(function TaskRow({
         data-kettu-slot="session-row"
         className="ui-as-chat-row"
         data-indent={indent || undefined}
-        data-menu={menuOpen || moreOpen || undefined}
+        data-menu={menuOpen || moreOpen || pinPopOpen || undefined}
         data-selecting={selecting ? (pickable ? '' : 'off') : undefined}
-        data-has-tools={!rename.renaming && !selecting ? (archiveTool ? '2' : '1') : undefined}
+        data-has-tools={sidebarRowToolCount({
+          renaming: rename.renaming || selecting,
+          canArchive: archiveTool,
+          canPin: canQuickPin,
+        })}
         data-has-badges={hasBadges || inlineStepsToggle ? '' : undefined}
         data-badge-open={activeBadgeOpen ? '' : undefined}
       >
@@ -591,9 +643,11 @@ export const TaskRow = memo(function TaskRow({
             >
               <HoverCard
                 key={drawnKey(drawn ?? button)}
-                open={cardOpen && !sortState.dragging}
+                open={cardOpen && !sortState.dragging && !pinPopOpen}
                 onOpenChange={(open) =>
-                  setCardOpen(open && !sortState.dragging && !badgeInUse(row.current))
+                  setCardOpen(
+                    open && !sortState.dragging && !pinPopOpen && !badgeInUse(row.current),
+                  )
                 }
                 onOpenChangeComplete={(open) => {
                   if (!open) setCardMounted(false)
@@ -666,6 +720,17 @@ export const TaskRow = memo(function TaskRow({
                     </DropdownMenuContent>
                   )}
                 </DropdownMenu>
+                {hoverPinPlan && (
+                  <HoverPinButton
+                    plan={hoverPinPlan}
+                    hostName={hostLabel}
+                    onChoose={(nextPlace) => void runPinTask(task, nextPlace, hasHostLayer)}
+                    onOpenChange={(nextOpen) => {
+                      if (nextOpen) setCardOpen(false)
+                      setPinPopOpen(nextOpen)
+                    }}
+                  />
+                )}
                 {archiveTool && (
                   <RowToolTooltip label={t('sidebar:row.archive')}>
                     <button
@@ -724,7 +789,9 @@ export const TaskRow = memo(function TaskRow({
         </SidebarFold>
       )}
       <CancelTaskDialog task={task} open={cancelling} onOpenChange={setCancelling} />
-      <DeleteTaskDialog task={task} open={deleting} onOpenChange={setDeleting} />
+      <PartBoundary>
+        <DeleteTasksDialog tasks={[task]} open={deleting} onOpenChange={setDeleting} />
+      </PartBoundary>
     </motion.li>
   )
 })
@@ -800,6 +867,7 @@ const OriginRowItem = memo(function OriginRowItem({
             className={cn('ui-as-side__item ui-as-chat-row__link', away && 'text-(--faint)!')}
             data-sidebar-row=""
             data-session-id={summary.id}
+            data-row-stop={tabStopDisabled ? undefined : summary.id}
             tabIndex={tabStop ? 0 : -1}
             aria-current={current ? 'page' : undefined}
             onClick={() => {
@@ -982,6 +1050,7 @@ const StepRowItem = memo(function StepRowItem({
             className={cn('ui-as-side__item ui-as-chat-row__link', away && 'text-(--faint)!')}
             data-sidebar-row=""
             data-session-id={sessionId ?? undefined}
+            data-row-stop={tabStopDisabled ? undefined : row.id}
             tabIndex={tabStop ? 0 : -1}
             aria-current={current ? 'page' : undefined}
             aria-label={t('row.step', { step: name, task: task.title })}
@@ -1234,10 +1303,7 @@ function RemoteStepMenuItems({ sessionId, onOpen }: { sessionId: string; onOpen:
       </DropdownMenuItem>
       <DropdownMenuItem
         onClick={() => {
-          void navigator.clipboard.writeText(sessionId).then(
-            () => toast(t('row.copiedSessionId')),
-            (error: unknown) => toast(errorMessage(error)),
-          )
+          void copyOrTell(sessionId, () => toast(t('row.copiedSessionId')))
         }}
       >
         <MenuGlyph icon={Copy01Icon} />

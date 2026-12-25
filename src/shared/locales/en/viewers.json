@@ -120,6 +120,17 @@
     }
   },
   "sheet": {
-    "removeChart": "Remove chart"
+    "removeChart": "Remove chart",
+    "opening": "Opening…",
+    "typedTooLong": "{{cell}} has {{length}} characters and holds at most {{max}}. Shorten it to enter it, or press Esc to drop it.",
+    "pasteTooLong": "Nothing was pasted: {{cell}} would get {{length}} characters and holds at most {{max}}."
+  },
+  "diagram": {
+    "label": "Diagram",
+    "pages": "Pages",
+    "zoom": "Zoom",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
+    "fit": "Fit to view"
   }
 }

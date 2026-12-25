@@ -29,13 +29,14 @@ import {
   type McpValue,
 } from '@shared/marketplace'
 import { MCP_TERMINAL_APPS, terminalApp } from '@shared/mcp-terminal'
-import type { McpCallRecord, McpToolInfo } from '@shared/mcp-insight'
+import { changedCount, type McpCallRecord, type McpToolInfo } from '@shared/mcp-insight'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { TextField } from '@renderer/components/affect/text-field'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Dialog } from '@renderer/components/ui/dialog'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { SetButton, SettingSwitch } from '@renderer/features/settings/controls'
 import { useMarketplaceCatalogOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import {
@@ -62,6 +63,7 @@ import {
   useMcpState,
   useMcpToolChanges,
 } from './hooks'
+import { isForChosenBots } from '@shared/bot-tools'
 import { cleanItemCopy } from '@shared/marketplace-item'
 import { formatCatalogPublisher } from '@shared/marketplace-discover'
 import { linkFacts, listingLinks } from './item-page-facts'
@@ -70,6 +72,7 @@ import { glideListRows } from './list-glide'
 import { InstalledItemPart } from './item-parts'
 import { VerifiedBadge } from './verified-badge'
 import { McpConnectionStage } from './mcp-connection-stage'
+import { WhoCanUseRow } from './bot-access'
 import { McpSignIn } from './mcp-sign-in'
 import { McpCallsTab, McpLogsTab, McpProjectsChoice, McpRunning } from './mcp-server-tabs'
 import { TerminalManageDialog } from './mcp-terminal'
@@ -202,9 +205,7 @@ export function McpInstalledPage({
       (hasOAuth && Boolean(connection) && connection!.state !== 'connected'))
   const signInExpired = connection?.state === 'needs-reconnect'
   const hasError = server.on && !waiting && check?.state === 'error'
-  const changeCount = changes
-    ? changes.added.length + changes.changed.length + changes.removed.length
-    : 0
+  const changeCount = changedCount(changes)
 
   const statePill: { label: string; tone?: 'ok' | 'warn' | 'bad' | 'info' } = (() => {
     if (!server.on) return { label: t('marketplace:installed.off') }
@@ -273,6 +274,7 @@ export function McpInstalledPage({
       : ''
   const alsoInTerminalChecked = hasTerminalTakeover && server.terminal !== false
 
+  const chosen = isForChosenBots(server)
   const toggleAllAgents = (checked: boolean) => {
     if (checked) {
       void setServerAgents(scope, server.id, 'all')
@@ -450,7 +452,7 @@ export function McpInstalledPage({
       icon: Copy01Icon,
       divider: true,
       onSelect: () => {
-        void navigator.clipboard.writeText(specRuns(server.spec)).then(() => {
+        void copyOrTell(specRuns(server.spec), () => {
           toast(t('marketplace:connect.copied'), undefined, { tone: 'success' })
         })
       },
@@ -592,31 +594,27 @@ export function McpInstalledPage({
 
       <ItemFactsStrip facts={linkFacts(links, t)} />
 
-      {showProminentOAuth && (
-        <section className="mx-group">
-          <h3>{t('marketplace:redesign.mcpPage.account')}</h3>
-          <McpConnectionStage server={server} />
-        </section>
-      )}
-
       <section className="mx-group">
         <h3>{t('marketplace:redesign.mcpPage.whoCanUse')}</h3>
         <div ref={glideListRows} className="mx-list">
-          <div className="mx-row" data-plain="">
-            <div className="mx-row__text">
-              <b>{t('marketplace:redesign.mcpPage.allAgents')}</b>
-              <small>{t('marketplace:redesign.mcpPage.allAgentsDesc')}</small>
+          <WhoCanUseRow server={server} />
+          {!chosen && (
+            <div className="mx-row" data-plain="">
+              <div className="mx-row__text">
+                <b>{t('marketplace:redesign.mcpPage.allAgents')}</b>
+                <small>{t('marketplace:redesign.mcpPage.allAgentsDesc')}</small>
+              </div>
+              <div className="mx-row__end">
+                <SettingSwitch
+                  label={t('marketplace:redesign.mcpPage.allAgents')}
+                  checked={server.agents === 'all'}
+                  onChange={toggleAllAgents}
+                />
+              </div>
             </div>
-            <div className="mx-row__end">
-              <SettingSwitch
-                label={t('marketplace:redesign.mcpPage.allAgents')}
-                checked={server.agents === 'all'}
-                onChange={toggleAllAgents}
-              />
-            </div>
-          </div>
+          )}
 
-          {server.agents !== 'all' && allAgents.length > 0 && (
+          {server.agents !== 'all' && !chosen && allAgents.length > 0 && (
             <div className="mx-row mx-row--agents" data-plain="">
               <div className="mx-agents">
                 {allAgents.map((agent) => {
@@ -668,6 +666,13 @@ export function McpInstalledPage({
           </div>
         </div>
       </section>
+
+      {showProminentOAuth && (
+        <section className="mx-group">
+          <h3>{t('marketplace:redesign.mcpPage.account')}</h3>
+          <McpConnectionStage server={server} />
+        </section>
+      )}
 
       <section className="mx-group">
         <h3>

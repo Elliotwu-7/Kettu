@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
@@ -13,6 +14,7 @@ import { resolveComposerPasteAction } from '@shared/composer-attachments'
 import { SESSION_MENTION_LIMIT, type SessionMentionRef } from '@shared/bot-session-mentions'
 import type { BrowserElementAnnotation } from '@shared/browser'
 import type { ModelMentionRef } from '@shared/model-mentions'
+import type { PendingSend } from '@shared/pending-send'
 import type { PluginMentionRef } from '@shared/plugin-refs'
 import { applySlashChoice, leadingCommands, leadingNames, mentionedSkills } from '@shared/slash'
 import { isSkillCommand, isStackableCommand } from '@shared/thread'
@@ -21,6 +23,7 @@ import { onAppEvent, type AppEvent, type CaptureAnswer } from '@renderer/app/eve
 import { toast } from '@renderer/components/ui/toast'
 import { usePane } from '@renderer/features/split/pane-context'
 import { errorMessage } from '@renderer/lib/host'
+import { sendErrorMessage } from '@renderer/lib/send-once'
 import { isWeb } from '@renderer/lib/platform'
 import { startArtifactPick } from '@renderer/stores/artifact-pick'
 import { useBrowserStore } from '@renderer/stores/browser'
@@ -70,7 +73,15 @@ import {
   pasteAsText,
   pickAttachments,
 } from './attachments'
-import { clearDraft, flushDraft, readDraft, writeDraft, type DraftQuote } from './drafts'
+import { showsDraft, watchDraftSend } from './draft-send'
+import {
+  clearDraft,
+  flushDraft,
+  readDraft,
+  readPendingSend,
+  writeDraft,
+  type DraftQuote,
+} from './drafts'
 import {
   CLIPBOARD_QUOTES_MIME,
   addDraftQuote,
@@ -123,6 +134,8 @@ export interface Taken {
   artifacts: readonly AttachedArtifact[]
   browserAnnotations: readonly BrowserElementAnnotation[]
   delegateTarget: DelegateTarget | null
+  /** The send of this draft that got no answer. */
+  pending?: PendingSend | null
 }
 
 export type PromptBoxState = ReturnType<typeof usePromptBox>
@@ -169,6 +182,28 @@ export function useBoxText<T>(
   const { source } = box
   const read = () => select(source.text, source.caret)
   return useSyncExternalStore(source.subscribe, read, read)
+}
+
+/**
+ * Draws what depends on the box's text. A composer reads the text through this where it is used:
+ * between an empty box and its first character only these small parts render, not the composer.
+ */
+export function BoxReads<T>({
+  box,
+  read,
+  children,
+}: {
+  box: { source: BoxText }
+  read: (text: string) => T
+  children: (value: T) => ReactNode
+}): ReactNode {
+  return children(useBoxText(box, read))
+}
+
+/** A box's text, and whether the box holds something to stash with it. */
+export interface StashDraft {
+  source: BoxText
+  holds: (text: string) => boolean
 }
 
 /**
@@ -247,7 +282,10 @@ export function usePromptBox({
     hydrateDraftDelegateTarget(draft)
     return new BoxText(readDraft(draft))
   })
-  const [error, setError] = useState<string | null>(null)
+  const unsureText = t('prompt.sendUnsure')
+  const [error, setError] = useState<string | null>(() =>
+    readPendingSend(draft)?.unsure ? unsureText : null,
+  )
   // Each Mod+Shift+A for this composer asks the plus menu to open once more.
   const [addRequest, setAddRequest] = useState(0)
   const [artifactPickerOpen, setArtifactPickerOpen] = useState(false)
@@ -290,7 +328,8 @@ export function usePromptBox({
   const activeDraft = useRef(draft)
   useEffect(() => {
     if (activeDraft.current === draft) return
-    flushDraft(activeDraft.current)
+    const previous = activeDraft.current
+    flushDraft(previous)
     activeDraft.current = draft
     hydrateDraftMentions(draft)
     hydrateDraftQuotes(draft)
@@ -302,10 +341,12 @@ export function usePromptBox({
     closeHistory()
     const next = readDraft(draft)
     const current = editor.current?.text() ?? source.text
-    // 同输入框切换发送目标并原地迁移草稿时，文本已一致则保留编辑器选区与撤销栈，避免闪烁。
-    if (next !== current) {
+    // A draft carried along to the new target left the old one, so the box goes on with its caret
+    // and undo history. Any other draft starts anew, even one with the same text.
+    const carried = next === current && readDraft(previous) !== current
+    if (!carried) {
       source.set(next, null)
-      editor.current?.setText(next)
+      editor.current?.openDraft(next)
     } else if (source.text !== next) {
       source.set(next, source.caret)
     }
@@ -313,8 +354,11 @@ export function usePromptBox({
     setDelegatePickerOpen(false)
     setRemoteFolderPickerOpen(false)
     setRemoteFilePickerOpen(false)
-    setError(null)
-  }, [draft, source, closeHistory])
+    setError(readPendingSend(draft)?.unsure ? unsureText : null)
+  }, [draft, source, closeHistory, unsureText])
+  useEffect(() => showsDraft(draft, () => editor.current?.text() ?? source.text), [draft, source])
+  // A send that got no answer, from before the app restarted or the session was left, too.
+  useEffect(() => watchDraftSend(draft, hostId), [draft, hostId])
 
   const activeHostId = useRef(hostId)
   useEffect(() => {
@@ -389,7 +433,7 @@ export function usePromptBox({
       setError(t('common:errors.hostOffline'))
       return
     }
-    if (isWeb && useWebHostStore.getState().info?.fileAttachments === false) {
+    if (hostId === null && isWeb && useWebHostStore.getState().info?.fileAttachments === false) {
       const label = useWebHostStore.getState().host?.name?.trim()
       setError(
         label
@@ -676,6 +720,9 @@ export function usePromptBox({
           editor.current?.setText(next)
           if (event.focus) editor.current?.focus()
         }
+        if (event.kind === 'send-arrived' && event.draft === draft) {
+          setError(null)
+        }
         if (
           event.kind === 'insert-into-composer' &&
           (event.paneId != null
@@ -749,6 +796,8 @@ export function usePromptBox({
     source.set(next, at)
     onActivity?.()
   })
+  /** Whether the draft `key` is the one on screen here now. */
+  const shows = useStableCallback((key: string) => key === draft && editor.current !== null)
 
   /** Empties the box for a send. */
   const take = useStableCallback((): Taken => {
@@ -763,6 +812,7 @@ export function usePromptBox({
     const attachedArtifacts = draftArtifactAttachments(draft)
     const annotations = draftBrowserAnnotations(draft)
     const delegate = draftDelegateTarget(draft)
+    const pending = readPendingSend(draft)
     editor.current?.setText('')
     // A draft put back after a failed send opens no mention until the caret moves.
     source.set('', null)
@@ -789,6 +839,7 @@ export function usePromptBox({
       artifacts: attachedArtifacts,
       browserAnnotations: annotations,
       delegateTarget: delegate,
+      pending,
     }
   })
   /** A failed send's handler: its error, and its message back in the draft above what is there. */
@@ -805,7 +856,7 @@ export function usePromptBox({
       delegateTarget: delegate,
     }: Taken) =>
       (e: unknown) => {
-        setError(errorMessage(e))
+        setError(sendErrorMessage(e))
         restoreDraftQuotes(draft, quotes)
         restoreDraftSessionMentions(draft, sessionMentions)
         restoreDraftModelMentions(draft, modelMentions)
@@ -967,6 +1018,7 @@ export function usePromptBox({
       take,
       restore,
       editor,
+      shows,
       focus,
       changed,
       historyPosition,
@@ -1014,6 +1066,7 @@ export function usePromptBox({
       update,
       take,
       restore,
+      shows,
       focus,
       changed,
       historyPosition,

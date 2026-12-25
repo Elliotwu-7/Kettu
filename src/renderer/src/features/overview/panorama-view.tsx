@@ -17,7 +17,7 @@ import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionPullRequest } from '@shared/agent-host'
 import { botDeliveryMerged, botDeliveryPr } from '@shared/bot-delivery'
-import { isPendingBotWorktreeDelivery } from '@shared/home-inbox'
+import { discardedDeliverySessions, isRecentBotDelivery } from '@shared/home-inbox'
 import { isLimitExhausted } from '@shared/plan-limits'
 import { isActiveRun } from '@shared/routines'
 import { Icon } from '@renderer/components/affect/app-shell'
@@ -39,7 +39,7 @@ import type { PartButton } from '@renderer/features/theme-components/data'
 import { CancelTaskDialog } from '@renderer/features/tasks/task-menu'
 import { TaskRing } from '@renderer/features/tasks/task-ring'
 import { Glyph } from '@renderer/features/shell/glyph'
-import { CardSlot } from '@renderer/features/slots/card-slot'
+import { HostCardSlot } from '@renderer/features/slots/card-slot'
 import { opensOnPress } from '@renderer/features/theme-components/opens-on-press'
 import { ThemePart } from '@renderer/features/theme-components/theme-part'
 import { basename, clockTime, limitShort, longAgo, shortDuration } from '@renderer/lib/format'
@@ -78,6 +78,7 @@ import { PendingReminders } from './reminders'
 import { useReminders } from './use-reminders'
 import { OverviewCard, OverviewRow } from './overview-parts'
 import { matchesOverviewHostFilter, type LiveJobKind, type PanoramaLiveJob } from './use-overview'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
 
 const glideLive = pageGlide('.k-ov-live-row')
 const glideDeliveries = pageGlide('.k-ov-pr-row')
@@ -163,8 +164,8 @@ export function PanoramaView({
   const hasRunningJobs = liveJobs.some((j) => j.state === 'running' || j.state === 'needs-you')
   useEffect(() => {
     if (!hasRunningJobs) return
-    const timer = window.setInterval(() => setTickNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
+    const timer = setBeatInterval(() => setTickNow(Date.now()), 1000)
+    return () => clearBeat(timer)
   }, [hasRunningJobs])
 
   // Subscribe to artifact list updates while Panorama is mounted.
@@ -225,21 +226,21 @@ export function PanoramaView({
     }
   }, [watchedHostIds, liveLoads, namesHosts, hostFilter, remotes])
 
-  // Tightest plan quota across visible hosts.
-  const quotaHostIds = useMemo<(string | null)[]>(() => {
+  // The hosts the filter leaves, for the tightest plan quota and the cards of plugins.
+  const shownHostIds = useMemo<(string | null)[]>(() => {
     if (hostFilter === THIS_COMPUTER) return [null]
     if (hostFilter !== null) return [hostFilter]
     return [null, ...remotes.map((h) => h.id)]
   }, [hostFilter, remotes])
   const hostAgentLists = useAgentsStore(
-    useShallow((s) => quotaHostIds.map((id) => agentsOn(s, id))),
+    useShallow((s) => shownHostIds.map((id) => agentsOn(s, id))),
   )
   const readings = usePlanReadings()
   const providersByHost = useAgentProvidersStore((s) => s.byHost)
 
   const quota = useMemo(() => {
     const accounts = accountAgents(
-      quotaHostIds.map((hostId, idx) => ({
+      shownHostIds.map((hostId, idx) => ({
         hostId,
         agents: withOfficialDisabledAgents(
           listedAgents(hostAgentLists[idx]!),
@@ -273,7 +274,7 @@ export function PanoramaView({
       windowLabel: limitShort(tightest.limit),
       resetShort,
     }
-  }, [quotaHostIds, hostAgentLists, providersByHost, readings, now, hostFilter])
+  }, [shownHostIds, hostAgentLists, providersByHost, readings, now, hostFilter])
 
   // Live jobs breakdown & filter.
   const jobCounts = useMemo(() => {
@@ -312,10 +313,12 @@ export function PanoramaView({
   const recentDeliveries = useMemo<DeliveryPrRow[]>(() => {
     const rows: DeliveryPrRow[] = []
     const seenUrls = new Set<string>()
+    const discarded = discardedDeliverySessions(Object.values(requestsById))
 
     // 1. Pull requests from sessions active in the last 24h.
     for (const summary of Object.values(sessionsById)) {
       if (summary.archivedAt !== null || summary.updatedAt < cutoff24h) continue
+      if (discarded.has(summary.id)) continue
       const hid = hostOfPath(summary.projectPath)
       if (!matchesOverviewHostFilter(hid, hostFilter)) continue
       const prs: SessionPullRequest[] = sessionPullRequests(summary)
@@ -357,10 +360,9 @@ export function PanoramaView({
       })
     }
 
-    // 3. Completed Bot deliveries in the last 24h (excluding worktrees still pending decision).
+    // 3. Completed Bot deliveries in the last 24h (without those still to decide or discarded).
     for (const req of Object.values(requestsById)) {
-      if (req.archivedAt !== null || req.status !== 'delivered') continue
-      if (isPendingBotWorktreeDelivery(req)) continue
+      if (!isRecentBotDelivery(req)) continue
       const at = req.delivery?.reportedAt ?? req.endedAt ?? req.updatedAt
       if (at < cutoff24h) continue
       const hid = req.targetHostId ?? null
@@ -1505,7 +1507,7 @@ export function PanoramaView({
           </div>
         )}
 
-        <CardSlot slot="overview.card" card="k-ov-surface-card" />
+        <HostCardSlot slot="overview.card" hosts={shownHostIds} card="k-ov-surface-card" />
       </div>
       {cancelTargetTask && (
         <CancelTaskDialog

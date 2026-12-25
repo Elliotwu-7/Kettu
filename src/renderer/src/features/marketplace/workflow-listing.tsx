@@ -2,6 +2,7 @@
 // and its file; the approval for one the user has not approved, or that changed since, and Update
 // for one from the Kettu Marketplace whose listing has a newer version.
 
+import { useInstalledText } from './use-item-text'
 import { useEffect, useState, type ReactNode } from 'react'
 import {
   Alert02Icon,
@@ -52,13 +53,16 @@ import {
   useCloudOffHere,
   useMarketplaceCatalogOffHere,
 } from '@renderer/features/settings/use-cloud-off-here'
-import { splitName } from '@renderer/features/session/composer/levels'
+import { useStepSpeedName } from '@renderer/features/session/new-session/step-speed-name'
+import { StepSpeedNote } from '@renderer/features/session/new-session/step-speed-note'
 import { Diff } from '@renderer/features/session/markdown'
+import { ModelWords } from '@renderer/features/agents/model-words'
 import { AgentMenu } from '@renderer/features/session/new-session/agent-menu'
 import { basename, fullTime, mediumAgo } from '@renderer/lib/format'
 import { errorCode, errorMessage } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
 import { optionsOn, picksOf, useAgentOptionsStore } from '@renderer/stores/agent-options'
+import { pickNames } from '@renderer/features/session/new-session/workflow-picks'
 import { useHostModelProviders } from '@renderer/stores/agent-providers'
 import { agentName } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
@@ -98,11 +102,9 @@ import {
   listingOrigin,
   missingTools,
   outcomeTarget,
-  pinNames,
   pinOf,
   pinValues,
   runsSteps,
-  workflowDescription,
   workflowGroup,
   workflowName,
   workflowState,
@@ -140,6 +142,7 @@ export function WorkflowListing({
   const scope = useHostScope()
   const { entries, loaded, error } = useWorkflows()
   const entry = entries.find((e) => e.id === id) ?? null
+  const texts = useInstalledText()
   const locale = i18n.language
   const [duplicating, setDuplicating] = useState(false)
   const [toggling, setToggling] = useState(false)
@@ -173,8 +176,9 @@ export function WorkflowListing({
   const state = workflowState(entry)
   const listed = listingOrigin(entry)
   const kettu = kettuPublisher(entry)
-  const name = workflowName(entry, locale)
-  const description = cleanItemCopy(workflowDescription(entry, locale))
+  const text = texts.workflow(entry)
+  const { name } = text
+  const description = cleanItemCopy(text.description)
   const related = entries
     .filter((e) => e.id !== entry.id && workflowGroup(e) === workflowGroup(entry))
     .slice(0, RELATED)
@@ -1395,22 +1399,31 @@ function PinLabel({ pick }: { pick: StepPick }) {
   const others = useOtherHosts()
   const entry = useAgentOptionsStore((s) => optionsOn(s, hostId)[pick.agentId])
   const { providers } = useHostModelProviders(hostId)
-  const names = pinNames(entry, pick, providers)
+  const names = pickNames(entry, pick, providers)
   const levelName = useLevelName()
+  const speed = useStepSpeedName(pick, hostId)
   const hostName = pick.host
     ? (others.find((h) => h.id === pick.host || h.name === pick.host)?.name ?? pick.host)
     : null
   return (
-    <span className="k-workflow-agent" title={agentName(pick.agentId, hostId)}>
+    <span
+      className="k-workflow-agent"
+      title={[agentName(pick.agentId, hostId), names.origin, names.model]
+        .filter(Boolean)
+        .join(' · ')}
+    >
       <AgentMark agent={pick.agentId} size={14} />
-      <span className="k-workflow-agent__model">
-        {names.model ? splitName(names.model)[1] : agentName(pick.agentId, hostId)}
-      </span>
+      <ModelWords
+        origin={names.origin}
+        name={names.model ?? agentName(pick.agentId, hostId)}
+        className="k-workflow-agent__model"
+      />
       {names.effort && (
         <span className="k-workflow-agent__effort">
           {levelName(pick.effort ?? names.effort, names.effort)}
         </span>
       )}
+      {speed && <span className="k-workflow-agent__effort">{speed}</span>}
       {hostName && <span className="k-workflow-agent__effort">@{hostName}</span>}
     </span>
   )
@@ -1427,6 +1440,8 @@ function StepPin({ entry, step }: { entry: WireWorkflowEntry; step: WorkflowStep
   const saved = entry.pins[step.id] ?? null
   // What was just chosen, shown until the library says it was kept.
   const [wanted, setWanted] = useState<{ pick: StepPick | null } | null>(null)
+  // The last choice; an older computer keeps it without its speed, which the note then explains.
+  const [asked, setAsked] = useState<StepPick | null>(null)
   const [seen, setSeen] = useState(saved)
   if (seen !== saved) {
     setSeen(saved)
@@ -1436,6 +1451,10 @@ function StepPin({ entry, step }: { entry: WireWorkflowEntry; step: WorkflowStep
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const pin = wanted ? wanted.pick : saved
+  const noted =
+    !pin?.serviceTier && asked?.agentId === pin?.agentId && asked?.model === pin?.model
+      ? asked
+      : pin
   const stepTitle = entry.workflow ? stepName(entry.workflow, step.id, i18n.language) : step.name
 
   if (awaitsApproval(entry) || !entry.workflow) {
@@ -1460,6 +1479,7 @@ function StepPin({ entry, step }: { entry: WireWorkflowEntry; step: WorkflowStep
       return
     }
     setWanted({ pick })
+    setAsked(pick)
     setBusy(true)
     setError(null)
     try {
@@ -1537,6 +1557,7 @@ function StepPin({ entry, step }: { entry: WireWorkflowEntry; step: WorkflowStep
           />
         )}
       </span>
+      <StepSpeedNote pick={noted} taskHostId={hostId} className="w-0 min-w-full" />
       {error && (
         <small className="k-mkt-error" role="alert">
           {error}

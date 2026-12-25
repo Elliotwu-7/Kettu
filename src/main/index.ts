@@ -152,11 +152,7 @@ import { HostSessions } from './host-sessions'
 import type { BotRemoteAnswer, BotRemoteCall } from '@shared/bots'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
 import { MAX_PINNED_MODELS, type HostEvent } from '@shared/agent-host'
-import {
-  DYNAMIC_ISLAND_PLUGIN_ID,
-  PROTOCOL_BRIDGE_PLUGIN_ID,
-  REMOTE_DESKTOP_PLUGIN_ID,
-} from '@shared/native-plugins'
+import { DYNAMIC_ISLAND_PLUGIN_ID, PROTOCOL_BRIDGE_PLUGIN_ID } from '@shared/native-plugins'
 import type { PortChannel } from '@shared/port-channel'
 import { locale as currentLocale, islandHelperStrings, islandT, setLocale, t } from './i18n'
 import { IslandBridge } from './island/bridge'
@@ -165,7 +161,7 @@ import { appUpdate } from './island/notices'
 import { bundledIslandHelperFile, spawnIslandHelper } from './island/helper'
 import { IslandHostPort } from './island/host-port'
 import { IslandSnapshotWriter, islandSnapshotPath } from './island/snapshot'
-import { ClientNativePluginHost, resolveRemoteDesktopDevBinary } from './native-plugins/host'
+import { ClientNativePluginHost } from './native-plugins/host'
 import {
   mirrorSourcesFromSignedList,
   type NativePluginFetchResponse,
@@ -177,6 +173,9 @@ import {
   RemoteDesktopHostService,
   type RemoteDesktopLanePortMessage,
 } from './remote-desktop/host-service'
+import { followScreenLock, hostSystem } from './remote-desktop/host-system'
+import { retireFormerPlugin } from './remote-desktop/former-plugin'
+import { bundledProgram } from './remote-desktop/program'
 import { mainDiagnostics } from './diagnostics'
 import {
   appInfo,
@@ -185,6 +184,7 @@ import {
   registerSignInIpc,
   registerTrayIpc,
 } from './ipc'
+import { closePortWithPage } from './page-cleanup'
 import { configurePageRecovery } from './page-recovery'
 import { hasPageRecoveryFlag } from '@shared/page-recovery'
 import { RELEASE_NOTES_CACHE_FILE } from './release-notes-cache'
@@ -219,9 +219,12 @@ import {
 } from './proxy'
 import { Sharing } from './sharing'
 import { KettuUnauthorized } from './sharing/kettu'
+import { onceFetch, type OnceSession } from './sharing/once'
 import { restrictPermissions } from './permissions'
 import { QuitFlow } from './quit'
 import { loadStoredDevices } from './remote-devices'
+import { ScreenWindows } from './remote-desktop/screen-windows'
+import { watchWindowDrag } from './remote-desktop/window-drag'
 import { RemoteHost } from './remote-host'
 import { RemoteOffers } from './remote-offer'
 import {
@@ -329,6 +332,7 @@ import {
   watchConsole,
   watchProcesses,
 } from './app-log'
+import { startGraphics } from './graphics'
 import { attachWindowsSessionEndListeners, WindowsSessionEndWatcher } from './windows-session-end'
 import { addLogSecret, flushLogSync, redactLogText } from '@shared/log/process-log'
 import { settingsPatchForLog, writeReport } from '@shared/log/report-bundle'
@@ -395,6 +399,7 @@ if (devUserData) {
   app.setPath('userData', devUserData)
   log.info(`Development run: data in ${devUserData}`)
 }
+startGraphics()
 
 /**
  * Has the main window's page load over the app's scheme, once what it kept under its file's address
@@ -498,6 +503,7 @@ async function start(): Promise<void> {
     (url) => rendererPage(url) === 'index',
     (contents) => isRevoked(contents) || hasPendingFrame(contents),
     () => !!computerHold?.window,
+    (url) => rendererPage(url) === 'screen',
   )
   allowCallStacks(session.defaultSession, (url) => rendererPage(url) !== null)
   const windowHangs = createWindowHangWatch(app.commandLine.hasSwitch('remote-debugging-port'))
@@ -1199,7 +1205,7 @@ async function start(): Promise<void> {
     file: marketKeysFile(userDataPath),
     cipher: identityCipher,
     plainTextAllowed: false,
-    servers: () => settings.get().marketplace.mcp,
+    servers: () => settings.marketServers(),
     changed: (contents) => {
       hostRef.current?.pushMarketKeys(contents)
       configSyncRef?.localChanged()
@@ -1255,8 +1261,9 @@ async function start(): Promise<void> {
   const nativePluginsLog = createLogger('native-plugins')
   const logNativePlugins: LogFn = (level, message) => nativePluginsLog[level](message)
   // 客户端原生插件（Tier 3）通用宿主：负责按 OS 过滤目录、受管目录装卸、验签与生命周期管理。
+  const nativePluginsDir = join(app.getPath('userData'), 'native-plugins')
   const nativePlugins = new ClientNativePluginHost({
-    baseDir: join(app.getPath('userData'), 'native-plugins'),
+    baseDir: nativePluginsDir,
     appVersion: app.getVersion(),
     route: () => {
       const mirrors = mirrorSourcesFromSignedList(appState.get().updateSources)
@@ -1278,9 +1285,7 @@ async function start(): Promise<void> {
         ? bundledIslandHelperFile()
         : id === PROTOCOL_BRIDGE_PLUGIN_ID && !app.isPackaged
           ? join(app.getAppPath(), 'out', 'native-plugins', protocolBridgeFile(process.platform))
-          : id === REMOTE_DESKTOP_PLUGIN_ID
-            ? resolveRemoteDesktopDevBinary()
-            : null,
+          : null,
     legacyDynamicIslandEnabled: () => settings.get().notifications.island,
     log: nativePluginsLog,
     recalls: recallReader({ call: callMarket, allowed: marketCatalogOn, log: logNativePlugins }),
@@ -1434,24 +1439,7 @@ async function start(): Promise<void> {
     getComputerUseEnabled: () => settings.get().computerUse.enabled,
     getAllowRemoteAgentAutomation: () => settings.get().computerUse.allowRemoteAgentAutomation,
     getHostName: () => settings.get().remote.name?.trim() || hostname(),
-    disableRemoteDesktopSetting: () => {
-      if (settings.get().remoteDesktop.enabled) {
-        settings.update({ remoteDesktop: { enabled: false } })
-      }
-    },
-    getInstalledBinary: () => {
-      const record = nativePlugins.get(REMOTE_DESKTOP_PLUGIN_ID)
-      const binaryPath = nativePlugins.getInstalledBinaryPath(REMOTE_DESKTOP_PLUGIN_ID)
-      return {
-        installed: Boolean(record?.installState === 'installed' && binaryPath),
-        enabled: nativePlugins.isEnabled(REMOTE_DESKTOP_PLUGIN_ID),
-        binaryPath,
-        version: record?.installedVersion ?? undefined,
-        permissions: record?.manifest.permissions,
-      }
-    },
-    hasPermission: (permission) =>
-      nativePlugins.hasPermission(REMOTE_DESKTOP_PLUGIN_ID, permission),
+    program: bundledProgram(),
     getComputerHold: () => computerHold,
     pauseComputerUse: (sessionId) => {
       agentHost.computerControl(sessionId, 'take-over')
@@ -1459,16 +1447,12 @@ async function start(): Promise<void> {
     onIndicatorChange: (indicator) => computerOverlay.setRemoteDesktop(indicator),
     onPointerInput: (event, onPrimaryDisplay) =>
       computerOverlay.remotePointerInput(event, onPrimaryDisplay),
-    displaySleepBlocker: {
-      start: () => powerSaveBlocker.start('prevent-display-sleep'),
-      stop: (id) => powerSaveBlocker.stop(id),
-      isStarted: (id) => powerSaveBlocker.isStarted(id),
-    },
-    socketDir: join(app.getPath('userData'), 'native-plugins', '.sockets'),
+    ...hostSystem,
+    socketDir: join(nativePluginsDir, '.sockets'),
     log: createLogger('remote-desktop'),
   })
   remoteDesktopRef = remoteDesktop
-  nativePlugins.registerDriver(remoteDesktop.createNativePluginDriver())
+  followScreenLock((locked) => remoteDesktop.onScreenLockChanged(locked))
 
   function portChannelOf<T = unknown>(port: MessagePortMain): PortChannel<T> {
     return {
@@ -1482,9 +1466,15 @@ async function start(): Promise<void> {
     }
   }
 
-  const nativePluginsReady = nativePlugins.init().catch((error: unknown) => {
-    nativePluginsLog.error('初始化客户端原生插件宿主失败', error)
-  })
+  const formerPluginGone = retireFormerPlugin(nativePluginsDir, () =>
+    settings.update({ remoteDesktop: { enabled: false } }),
+  ).catch((error: unknown) => nativePluginsLog.error('清理旧的远程桌面插件失败', error))
+  void formerPluginGone.then(() => remoteDesktop.start())
+  const nativePluginsReady = formerPluginGone
+    .then(() => nativePlugins.init())
+    .catch((error: unknown) => {
+      nativePluginsLog.error('初始化客户端原生插件宿主失败', error)
+    })
   // 启动后延迟静默检查独立频道原生插件更新，之后每 6 小时周期复查，避免拖慢冷启动。
   const NATIVE_PLUGINS_UPDATE_INTERVAL_MS = 6 * 60 * 60_000
   const checkNativePluginUpdates = (): void => {
@@ -2122,7 +2112,6 @@ async function start(): Promise<void> {
     const status = account.status()
     if (status.state === 'signed-in') {
       facts['account.account'] = status.account.email
-      facts['account.plan'] = status.plan?.name ?? null
       facts['account.subscription'] = status.subscription
       facts['account.points'] = status.points
       if (status.plan && status.usage) {
@@ -2858,6 +2847,7 @@ async function start(): Promise<void> {
       configSync.startAutomatic({
         hostReady: () => agentHost.state === 'ready',
         online: () => net.isOnline(),
+        handOver: () => agentHost.syncedChanges.ask(),
       }),
     )
     .catch((error: unknown) => {
@@ -2888,7 +2878,7 @@ async function start(): Promise<void> {
     viewersDir: join(__dirname, '../viewers'),
     shortcuts: () => settings.get().shortcuts.overrides,
     captureArea: () => settings.get().shortcuts.captureArea,
-    passesKeys: (frame) => genUiFrames.isPluginFrame(frame),
+    passesKeys: (frame) => genUiFrames.passesKeys(frame),
     exportVersion: (ref, version, format, sheet, results) => {
       const { hostId, id } = artifactOn(ref)
       return hostId === null
@@ -2942,6 +2932,14 @@ async function start(): Promise<void> {
     // Kettu's hosts alone: the same session publishes to the user's own Cloudflare account.
     fetch: guardKettuFetch(
       (url, init) => sharingSession.fetch(url, init) as unknown as Promise<Response>,
+      cloudOn,
+      [accountBase],
+    ),
+    create: guardKettuFetch(
+      onceFetch(
+        (index) => session.fromPartition(`kettu-sharing-new-${index}`) as unknown as OnceSession,
+        () => sessionProxy(settings.get().proxy),
+      ),
       cloudOn,
       [accountBase],
     ),
@@ -3601,8 +3599,9 @@ async function start(): Promise<void> {
       const { port1, port2 } = new MessageChannelMain()
       remoteDesktop.connectLocalPort(portChannelOf(port1))
       sender.postMessage('remote-desktop:port', null, [port2])
-      sender.once('destroyed', () => port1.close())
+      closePortWithPage(sender, port1)
     },
+    screenWindows: new ScreenWindows({ systemLocale }),
     artifacts,
     genUiFrames,
     browserViews,
@@ -3753,6 +3752,7 @@ async function start(): Promise<void> {
   })
 
   app.on('browser-window-created', (_, window) => {
+    watchWindowDrag(window, remoteDesktop.drag)
     if (isPanelWindow(window)) watchWindowHangs(windowHangs, window, 'panel')
     else if (isOverlayWindow(window)) watchWindowHangs(windowHangs, window, 'floating')
     else if (!isAuxiliaryWindow(window)) watchWindowHangs(windowHangs, window, 'main')

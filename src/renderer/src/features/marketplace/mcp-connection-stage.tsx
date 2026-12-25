@@ -16,6 +16,7 @@ import type { MarketServer } from '@shared/marketplace'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { Bar } from '@renderer/components/ui/bar'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useHostName } from '@renderer/stores/window-host'
@@ -32,6 +33,7 @@ import { useConnectFlow, useConnection } from './hooks'
 import { glideListRows } from './list-glide'
 import { oauthFlow } from './model'
 import { onSignInRequest, signInRequested, takeSignInRequest } from './sign-in-request'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
 
 function serverHostOf(server: MarketServer): string {
   if (server.spec.type !== 'http') return ''
@@ -56,8 +58,8 @@ function useRemainingMs(expiresAt: number | undefined): number | null {
     if (!expiresAt) return
     const tick = (): void => setNow(Date.now())
     tick()
-    const timer = setInterval(tick, 1000)
-    return () => clearInterval(timer)
+    const timer = setBeatInterval(tick, 1000)
+    return () => clearBeat(timer)
   }, [expiresAt])
   if (!expiresAt) return null
   return Math.max(0, expiresAt - now)
@@ -80,7 +82,7 @@ function InlineCopyButton({
       variant={variant}
       icon={<Icon icon={Copy01Icon} size={14} />}
       onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
+        void copyOrTell(text, () => {
           setCopied(true)
           setTimeout(() => setCopied(false), 1600)
         })
@@ -269,9 +271,10 @@ export function McpConnectionStage({
       deviceRemaining !== null ? Math.min(100, Math.max(4, (deviceRemaining / 900_000) * 100)) : 100
 
     const copyAndOpen = (): void => {
-      void navigator.clipboard.writeText(userCode).catch(() => {})
-      setCopiedAndOpened(true)
-      setTimeout(() => setCopiedAndOpened(false), 1800)
+      void copyOrTell(userCode, () => {
+        setCopiedAndOpened(true)
+        setTimeout(() => setCopiedAndOpened(false), 1800)
+      })
       openPage(verificationUri)
     }
 

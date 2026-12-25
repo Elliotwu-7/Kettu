@@ -10,6 +10,11 @@ import { Switch } from '@renderer/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { fadeExit } from '@renderer/lib/motion'
 import { Glyph } from '@renderer/features/shell/glyph'
+import {
+  namedModelText,
+  ownModelName,
+  providerModelOrigin,
+} from '@renderer/features/agents/model-origins'
 import { useLevelName } from './level-name'
 import { type SelectOption } from './levels'
 import { modelLists, resolveProviderModelName, shownChoice, splitChoiceName } from './model-list'
@@ -23,6 +28,14 @@ function shownOption(option: SelectOption | undefined): string | null {
   return choice ? splitChoiceName(choice)[1] : value
 }
 
+function shownModel(config: readonly ConfigOption[]): string | null {
+  const option = config.find((o): o is SelectOption => o.category === 'model' && isSelect(o))
+  if (!option) return null
+  const value = option.pending?.value ?? String(option.value)
+  const named = ownModelName(option.choices, value)
+  return named ? namedModelText(named) : value
+}
+
 function shown(config: readonly ConfigOption[], category: ConfigOption['category']): string | null {
   const option = config.find((o): o is SelectOption => o.category === category && isSelect(o))
   return shownOption(option)
@@ -34,9 +47,8 @@ function shownProviderModel(
   config: readonly ConfigOption[],
 ): string | null {
   const record = providers.find((p) => p.id === provider.providerId)
-  const providerName = record?.name?.trim() || provider.providerId
   const rawModelId = provider.model.trim()
-  if (!rawModelId) return providerName || null
+  if (!rawModelId) return record?.name?.trim() || provider.providerId || null
   const modelEntry = record?.models.find((m) => m.id === rawModelId)
   const modelOption = config.find((o): o is SelectOption => o.category === 'model' && isSelect(o))
   const officialChoices = modelOption?.choices.filter(
@@ -47,9 +59,11 @@ function shownProviderModel(
       ? modelLists(officialChoices, undefined).all
       : undefined
   const displayName = resolveProviderModelName(rawModelId, modelEntry?.name, officialModels)
-  return [displayName, providerName, displayName !== rawModelId ? rawModelId : null]
-    .filter(Boolean)
-    .join(' · ')
+  const origin = providerModelOrigin(providers, {
+    providerId: provider.providerId,
+    modelId: rawModelId,
+  })
+  return [origin || provider.providerId, displayName].filter(Boolean).join(' · ')
 }
 
 /**
@@ -63,6 +77,8 @@ export function SwitchStrip({
   pending,
   provider = null,
   providers = [],
+  leftProvider = null,
+  leftUsable = false,
   effortOption,
   currentRoleTitle,
   onSummarize,
@@ -77,6 +93,9 @@ export function SwitchStrip({
   provider?: SessionProviderView | null
   /** Host model providers used to resolve the staged provider and model display names. */
   providers?: readonly ModelProvider[]
+  /** The session's provider the agent does not go on with, and whether it could. */
+  leftProvider?: string | null
+  leftUsable?: boolean
   /** Resolved effort option for the staged agent/provider (null when unsupported). */
   effortOption?: SelectOption | null
   /** Active role title on the session before this switch, if any. */
@@ -89,7 +108,7 @@ export function SwitchStrip({
   const levelName = useLevelName()
   const agentChanged = pending.agentId !== currentAgentId
   const roleChanged = pending.role !== undefined
-  const model = provider ? shownProviderModel(provider, providers, config) : shown(config, 'model')
+  const model = provider ? shownProviderModel(provider, providers, config) : shownModel(config)
   const levelOption =
     effortOption === undefined
       ? config.find((o): o is SelectOption => o.category === 'thought_level' && isSelect(o))
@@ -112,6 +131,13 @@ export function SwitchStrip({
       : currentRoleTitle
         ? t('switchAgent.stripKeepRole', { agent: agentName, role: currentRoleTitle })
         : t('switchAgent.strip', { agent: agentName })
+
+  const left = leftProvider
+    ? t(leftUsable ? 'switchAgent.leavesProvider' : 'switchAgent.cannotUseProvider', {
+        agent: agentName,
+        provider: leftProvider,
+      })
+    : null
 
   const icon =
     roleChanged && !agentChanged ? (
@@ -141,6 +167,7 @@ export function SwitchStrip({
       note={[
         ...(roleChanged ? [t('switchAgent.carryoverNote'), t('switchAgent.cacheRebuildNote')] : []),
         settings,
+        left,
       ]
         .filter(Boolean)
         .join(' · ')}
@@ -167,6 +194,7 @@ export function SwitchStrip({
               {settings}
             </p>
           )}
+          {left && <p className="text-xs text-warning">{left}</p>}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2.5">
           {summarize}

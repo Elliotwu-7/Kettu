@@ -3,7 +3,7 @@
 // navigation styling (ui-as-side__item rows, badges, and search card) with compact icon-only mode
 // below 1320 px and an overlay drawer below 900 px.
 
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, type ReactNode, type RefObject } from 'react'
 import {
   Cancel01Icon,
   Compass01Icon,
@@ -32,7 +32,8 @@ import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { attachGlideFill, supportsFineHover, type GlideFillOptions } from '@renderer/lib/glide-fill'
 import { formatShortcut, isMod } from '@renderer/lib/platform'
 import { useViewStore, type MarketplaceTab } from '@renderer/stores/view'
-import { useMarketRailContext } from './market-rail-context'
+import { useCompactSearch } from './compact-search'
+import { useMarketDrawerStore, useMarketRailContext } from './market-rail-context'
 
 const RAIL_GLIDE: GlideFillOptions = {
   resolve: (target) => {
@@ -59,7 +60,7 @@ export function MarketRailToggleButton() {
   return (
     <button
       type="button"
-      className="ui-as-icon-btn mk4-rail-toggle app-region-no-drag"
+      className="ui-as-icon-btn mk4-rail-toggle"
       aria-label={t('rail.openSections')}
       aria-expanded={drawerOpen}
       onClick={() => openDrawer()}
@@ -99,7 +100,7 @@ export function RailAddButton({ disabled, onAdd }: { disabled: boolean; onAdd: (
   return (
     <button
       type="button"
-      className="ui-as-icon-btn mk4-rail__add app-region-no-drag"
+      className="ui-as-icon-btn mk4-rail__add"
       disabled={disabled}
       aria-label={t('add.button')}
       onClick={onAdd}
@@ -128,7 +129,7 @@ function RailSearchField({
   const filled = value.trim().length > 0
 
   return (
-    <label className="mk4-search app-region-no-drag" data-filled={filled || undefined}>
+    <label className="mk4-search" data-filled={filled || undefined}>
       <Icon icon={Search01Icon} size={15} />
       <input
         ref={inputRef}
@@ -184,7 +185,7 @@ function RailRow({ row, compact }: { row: RailRowDef; compact: boolean }) {
   const button = (
     <button
       type="button"
-      className="ui-as-side__item app-region-no-drag"
+      className="ui-as-side__item"
       data-market-tab={row.id}
       aria-current={row.selected ? 'page' : undefined}
       aria-label={compact ? tooltipText : undefined}
@@ -265,7 +266,7 @@ export function MarketRail({
   const listRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const compactSearchInputRef = useRef<HTMLInputElement>(null)
-  const [compactSearchOpen, setCompactSearchOpen] = useState(false)
+  const [compactSearchOpen, setCompactSearchOpen] = useCompactSearch()
 
   useRailGlide(listRef, !compact)
 
@@ -298,7 +299,7 @@ export function MarketRail({
     } else {
       openDrawer({ focusSearch: true })
     }
-  }, [mode, openDrawer])
+  }, [mode, openDrawer, setCompactSearchOpen])
 
   useEffect(() => {
     if (overlay) return
@@ -422,7 +423,7 @@ export function MarketRail({
                     render={
                       <button
                         type="button"
-                        className="mk4-railbtn app-region-no-drag"
+                        className="mk4-railbtn"
                         data-card=""
                         data-filled={searchQuery.trim().length > 0 || undefined}
                         aria-label={t('page.search')}
@@ -469,7 +470,7 @@ export function MarketRail({
               {onCloseOverlay && (
                 <button
                   type="button"
-                  className="ui-as-icon-btn app-region-no-drag"
+                  className="ui-as-icon-btn"
                   aria-label={t('rail.closeSections')}
                   onClick={onCloseOverlay}
                 >
@@ -483,6 +484,7 @@ export function MarketRail({
             onChange={onSearchChange}
             inputRef={searchInputRef}
             showShortcut={!overlay}
+            onEscapeEmpty={onCloseOverlay}
           />
         </>
       )}
@@ -518,6 +520,12 @@ export function MarketRailOverlay({
   onClose: () => void
   children: ReactNode
 }) {
+  useEffect(() => {
+    if (!open) return
+    useMarketDrawerStore.setState({ open: true })
+    return () => useMarketDrawerStore.setState({ open: false })
+  }, [open])
+
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {

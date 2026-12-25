@@ -462,20 +462,27 @@
   --diff-add-word: rgb(26 127 75 / 22%);
   --diff-del: rgb(207 34 46 / 7%);
   --diff-del-word: rgb(207 34 46 / 20%);
-  /* Success and failure inside code, in GitHub's own green and red: diff markers and counts, a
-     passing or failing test, a command's exit code. */
+  --diff-mod: rgb(0 114 226 / 7.5%);
+  --diff-mod-word: rgb(0 114 226 / 18%);
+  --diff-mod-accent: #2f7fd6;
+  --diff-gone: rgb(98 109 124 / 13%);
+  --diff-gone-word: rgb(98 109 124 / 24%);
+  /* Success and failure inside code, in GitHub's green and red: diffs, tests, exit codes. */
   --code-success: #1a7f4b;
   --code-danger: #cf222e;
 
-  /* Agent marks: with the Kettu icon and the Marketplace's marks, the only brand colors in the
-     interface. */
+  /* The marks of agents and services: with Kettu's and the Marketplace's, the only brand colors. */
   --brand-claude: #d97757;
   --brand-codex-1: #b1a7ff;
   --brand-codex-2: #7a9dff;
   --brand-codex-3: #3941ff;
   --brand-opencode-frame: #17181c;
-  /* Cloudflare's orange, on the account's tile in Settings › Sharing. */
   --brand-cloudflare: #f48120;
+  /* A partner's strip in the provider catalog: a night sky with northern lights in both themes. */
+  --brand-aurora: #04161d;
+  --brand-aurora-ink: #ffffff;
+  --brand-aurora-ticket: #00cc77;
+  --brand-aurora-ticket-ink: #04150d;
   --brand-opencode-fill: #e6e5e6;
   /* Pi keeps its three colors in both variants. */
   --brand-pi-coral: #f09082;
@@ -486,6 +493,9 @@
   --brand-omp-2: #9b4dff;
   --brand-omp-3: #5ad8e6;
   --brand-muse: #5b45e0;
+  --brand-muse-chat-1: #0082fb;
+  --brand-muse-chat-2: #0064e0;
+  --brand-muse-chat-3: #0040dc;
   --brand-codewhale-1: #1e8fd8;
   --brand-codewhale-2: #0b48bb;
   --brand-deepseek: #4d6bfe;
@@ -644,6 +654,22 @@
   --kind-slides-tint: color-mix(in srgb, var(--kind-slides) 11%, var(--bg-surface));
   --kind-sheet: #1f7a4d;
   --kind-sheet-tint: color-mix(in srgb, var(--kind-sheet) 11%, var(--bg-surface));
+  /* The colors a diagram's nodes and edges are named by, as an exported picture has them in
+     shared/diagram/palette.ts. */
+  --diagram-gray-fill: #f1f2f4;
+  --diagram-gray-line: #a4a8b0;
+  --diagram-blue-fill: #e8effb;
+  --diagram-blue-line: #7fa5e6;
+  --diagram-green-fill: #e6f2eb;
+  --diagram-green-line: #74b494;
+  --diagram-amber-fill: #faf1dd;
+  --diagram-amber-line: #d3a94c;
+  --diagram-red-fill: #f9e9e6;
+  --diagram-red-line: #d98c80;
+  --diagram-violet-fill: #f0ebfa;
+  --diagram-violet-line: #a78fdd;
+  --kind-diagram: #a8386b;
+  --kind-diagram-tint: color-mix(in srgb, var(--kind-diagram) 11%, var(--bg-surface));
   /* The glow behind an artifact card's page: each kind's light color, faint in light and none in
      dark, where it muddied the page. */
   --kind-web-glow: color-mix(in srgb, var(--kind-web) 62%, var(--bg-surface));
@@ -651,6 +677,7 @@
   --kind-document-glow: color-mix(in srgb, var(--kind-document) 62%, var(--bg-surface));
   --kind-slides-glow: color-mix(in srgb, var(--kind-slides) 62%, var(--bg-surface));
   --kind-sheet-glow: color-mix(in srgb, var(--kind-sheet) 62%, var(--bg-surface));
+  --kind-diagram-glow: color-mix(in srgb, var(--kind-diagram) 62%, var(--bg-surface));
   --artifact-glow: 0.34;
   --artifact-glow-hover: 0.5;
   --artifact-card-shadow:
@@ -1075,7 +1102,7 @@
   --diff-modified: #009fff;
   --diff-gutter-fg: var(--syntax-comment);
   --diff-separator-bg: var(--bg-subtle);
-  --diff-selection-bg: var(--selection);
+  --diff-selection-bg: rgb(0 96 226 / 28%);
 
   /* Component slot color token defaults for the built-in light theme. */
   --message-user-fg: rgb(0 0 0 / 88%);
@@ -1413,11 +1440,22 @@
     --diff-add-word: rgb(63 185 120 / 28%);
     --diff-del: rgb(248 81 73 / 10%);
     --diff-del-word: rgb(248 81 73 / 28%);
+    --diff-mod: rgb(91 154 255 / 11%);
+    --diff-mod-word: rgb(91 154 255 / 27%);
+    --diff-mod-accent: #69a6f8;
+    --diff-gone: rgb(154 164 178 / 14%);
+    --diff-gone-word: rgb(154 164 178 / 26%);
+    --diff-selection-bg: rgb(91 154 255 / 38%);
     --code-success: #5cc08e;
     --code-danger: #ff7b72;
 
     --brand-opencode-frame: #ffffff;
     --brand-cloudflare: #f48120;
+    /* A partner's strip in the provider catalog: a night sky with northern lights in both themes. */
+    --brand-aurora: #04161d;
+    --brand-aurora-ink: #ffffff;
+    --brand-aurora-ticket: #00cc77;
+    --brand-aurora-ticket-ink: #04150d;
     --brand-opencode-fill: #5a5858;
     --brand-bob-violet: #bc93fd;
     --brand-bob-blue: #4587fd;
@@ -1443,11 +1481,26 @@
     --kind-slides-tint: color-mix(in srgb, var(--kind-slides) 17%, var(--bg-app));
     --kind-sheet: #74cf9c;
     --kind-sheet-tint: color-mix(in srgb, var(--kind-sheet) 17%, var(--bg-app));
+    --diagram-gray-fill: #2b2c30;
+    --diagram-gray-line: #6c6f77;
+    --diagram-blue-fill: #1d2a40;
+    --diagram-blue-line: #4f78bd;
+    --diagram-green-fill: #1b3126;
+    --diagram-green-line: #458a67;
+    --diagram-amber-fill: #352b17;
+    --diagram-amber-line: #957431;
+    --diagram-red-fill: #3a2320;
+    --diagram-red-line: #a85d52;
+    --diagram-violet-fill: #2b2440;
+    --diagram-violet-line: #7a62b5;
+    --kind-diagram: #ef93b8;
+    --kind-diagram-tint: color-mix(in srgb, var(--kind-diagram) 17%, var(--bg-app));
     --kind-web-glow: var(--kind-web);
     --kind-canvas-glow: var(--kind-canvas);
     --kind-document-glow: var(--kind-document);
     --kind-slides-glow: var(--kind-slides);
     --kind-sheet-glow: var(--kind-sheet);
+    --kind-diagram-glow: var(--kind-diagram);
     --artifact-glow: 0;
     --artifact-glow-hover: 0;
     --artifact-card-shadow:
@@ -2140,11 +2193,22 @@
   --diff-add-word: rgb(63 185 120 / 28%);
   --diff-del: rgb(248 81 73 / 10%);
   --diff-del-word: rgb(248 81 73 / 28%);
+  --diff-mod: rgb(91 154 255 / 11%);
+  --diff-mod-word: rgb(91 154 255 / 27%);
+  --diff-mod-accent: #69a6f8;
+  --diff-gone: rgb(154 164 178 / 14%);
+  --diff-gone-word: rgb(154 164 178 / 26%);
+  --diff-selection-bg: rgb(91 154 255 / 38%);
   --code-success: #5cc08e;
   --code-danger: #ff7b72;
 
   --brand-opencode-frame: #ffffff;
   --brand-cloudflare: #f48120;
+  /* A partner's strip in the provider catalog: a night sky with northern lights in both themes. */
+  --brand-aurora: #04161d;
+  --brand-aurora-ink: #ffffff;
+  --brand-aurora-ticket: #00cc77;
+  --brand-aurora-ticket-ink: #04150d;
   --brand-opencode-fill: #5a5858;
   --brand-bob-violet: #bc93fd;
   --brand-bob-blue: #4587fd;
@@ -2170,11 +2234,26 @@
   --kind-slides-tint: color-mix(in srgb, var(--kind-slides) 17%, var(--bg-app));
   --kind-sheet: #74cf9c;
   --kind-sheet-tint: color-mix(in srgb, var(--kind-sheet) 17%, var(--bg-app));
+  --diagram-gray-fill: #2b2c30;
+  --diagram-gray-line: #6c6f77;
+  --diagram-blue-fill: #1d2a40;
+  --diagram-blue-line: #4f78bd;
+  --diagram-green-fill: #1b3126;
+  --diagram-green-line: #458a67;
+  --diagram-amber-fill: #352b17;
+  --diagram-amber-line: #957431;
+  --diagram-red-fill: #3a2320;
+  --diagram-red-line: #a85d52;
+  --diagram-violet-fill: #2b2440;
+  --diagram-violet-line: #7a62b5;
+  --kind-diagram: #ef93b8;
+  --kind-diagram-tint: color-mix(in srgb, var(--kind-diagram) 17%, var(--bg-app));
   --kind-web-glow: var(--kind-web);
   --kind-canvas-glow: var(--kind-canvas);
   --kind-document-glow: var(--kind-document);
   --kind-slides-glow: var(--kind-slides);
   --kind-sheet-glow: var(--kind-sheet);
+  --kind-diagram-glow: var(--kind-diagram);
   --artifact-glow: 0;
   --artifact-glow-hover: 0;
   --artifact-card-shadow:
@@ -2577,6 +2656,18 @@
   --diagram-primary-ink: var(--text-primary);
   --diagram-cluster-bg: var(--bg-subtle);
   --diagram-edge: var(--border-strong);
+  --diagram-gray-fill: color-mix(in srgb, var(--text-tertiary) 13%, var(--bg-surface));
+  --diagram-gray-line: color-mix(in srgb, var(--text-tertiary) 62%, var(--bg-surface));
+  --diagram-blue-fill: color-mix(in srgb, var(--ansi-blue) 13%, var(--bg-surface));
+  --diagram-blue-line: color-mix(in srgb, var(--ansi-blue) 62%, var(--bg-surface));
+  --diagram-green-fill: color-mix(in srgb, var(--ansi-green) 13%, var(--bg-surface));
+  --diagram-green-line: color-mix(in srgb, var(--ansi-green) 62%, var(--bg-surface));
+  --diagram-amber-fill: color-mix(in srgb, var(--ansi-yellow) 13%, var(--bg-surface));
+  --diagram-amber-line: color-mix(in srgb, var(--ansi-yellow) 62%, var(--bg-surface));
+  --diagram-red-fill: color-mix(in srgb, var(--ansi-red) 13%, var(--bg-surface));
+  --diagram-red-line: color-mix(in srgb, var(--ansi-red) 62%, var(--bg-surface));
+  --diagram-violet-fill: color-mix(in srgb, var(--ansi-magenta) 13%, var(--bg-surface));
+  --diagram-violet-line: color-mix(in srgb, var(--ansi-magenta) 62%, var(--bg-surface));
   --diagram-label-bg: var(--bg-app);
 
   --terminal-selection: var(--selection);
@@ -2777,6 +2868,26 @@
   --diff-del-word: light-dark(
     color-mix(in srgb, var(--code-danger) 22%, transparent),
     color-mix(in srgb, var(--code-danger) 28%, transparent)
+  );
+  --diff-mod: light-dark(
+    color-mix(in srgb, var(--diff-mod-accent) 8.5%, transparent),
+    color-mix(in srgb, var(--diff-mod-accent) 12%, transparent)
+  );
+  --diff-mod-word: light-dark(
+    color-mix(in srgb, var(--diff-mod-accent) 20%, transparent),
+    color-mix(in srgb, var(--diff-mod-accent) 27%, transparent)
+  );
+  --diff-gone: light-dark(
+    color-mix(in srgb, var(--syntax-comment) 13%, transparent),
+    color-mix(in srgb, var(--syntax-comment) 14%, transparent)
+  );
+  --diff-gone-word: light-dark(
+    color-mix(in srgb, var(--syntax-comment) 24%, transparent),
+    color-mix(in srgb, var(--syntax-comment) 26%, transparent)
+  );
+  --diff-selection-bg: light-dark(
+    color-mix(in srgb, var(--focus) 28%, transparent),
+    color-mix(in srgb, var(--focus) 38%, transparent)
   );
   --terminal-selection-inactive: color-mix(in srgb, var(--terminal-selection) 45%, transparent);
   --terminal-scrollbar: color-mix(in srgb, var(--terminal-foreground) 18%, transparent);
@@ -3158,69 +3269,4 @@
   --elevation-sm: var(--elevation-card);
   --elevation-md: var(--elevation-popover);
   --elevation-lg: var(--elevation-popover);
-
-  /* Simulated OS system bar backgrounds for Settings › Appearance tray/menu bar icon preview. */
-  --tray-bar-win-navy: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--ansi-blue) 76%, var(--canvas-ink)) 0%,
-    color-mix(in srgb, var(--ansi-blue) 60%, var(--canvas-ink)) 100%
-  );
-  --tray-bar-win-light: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--canvas) 95%, var(--ansi-blue)) 0%,
-    color-mix(in srgb, var(--canvas) 91%, var(--ansi-blue)) 100%
-  );
-  --tray-bar-win-dark: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--canvas-ink) 87%, var(--canvas)) 0%,
-    color-mix(in srgb, var(--canvas-ink) 89%, var(--canvas)) 100%
-  );
-  --tray-bar-win-mica: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--night) 78%, var(--ansi-blue)) 0%,
-    color-mix(in srgb, var(--night) 55%, var(--ansi-cyan)) 45%,
-    color-mix(in srgb, var(--night) 60%, var(--ansi-magenta)) 75%,
-    color-mix(in srgb, var(--night) 78%, var(--ansi-blue)) 100%
-  );
-  --tray-bar-mac-light: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--canvas) 88%, var(--ansi-blue)) 0%,
-    color-mix(in srgb, var(--canvas) 92%, var(--ansi-blue)) 50%,
-    color-mix(in srgb, var(--canvas) 90%, var(--ansi-magenta)) 100%
-  );
-  --tray-bar-mac-dark: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--night) 88%, var(--canvas)) 0%,
-    color-mix(in srgb, var(--night) 84%, var(--canvas)) 50%,
-    color-mix(in srgb, var(--night) 88%, var(--canvas)) 100%
-  );
-  --tray-bar-mac-color: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--night) 68%, var(--ansi-cyan)) 0%,
-    color-mix(in srgb, var(--night) 52%, var(--ansi-cyan)) 48%,
-    color-mix(in srgb, var(--night) 48%, var(--ansi-green)) 82%,
-    color-mix(in srgb, var(--night) 62%, var(--ansi-cyan)) 100%
-  );
-  --tray-bar-mac-notch: color-mix(in srgb, var(--canvas-ink) 96%, var(--canvas));
-  --tray-bar-lin-gnome: color-mix(in srgb, var(--canvas-ink) 92%, var(--canvas));
-  --tray-bar-lin-kde: color-mix(in srgb, var(--canvas) 94%, var(--canvas-ink));
-  --tray-bar-ink-dark: rgb(from var(--canvas) r g b / 92%);
-  --tray-bar-ink-dark-muted: rgb(from var(--canvas) r g b / 72%);
-  --tray-bar-ink-light: rgb(from var(--canvas-ink) r g b / 88%);
-  --tray-bar-ink-light-muted: rgb(from var(--canvas-ink) r g b / 60%);
-  --tray-bar-line-dark: rgb(from var(--canvas) r g b / 12%);
-  --tray-bar-line-light: rgb(from var(--canvas-ink) r g b / 12%);
-  --tray-bar-focus-dark: rgb(from var(--canvas) r g b / 15%);
-  --tray-bar-focus-dark-ring: rgb(from var(--canvas) r g b / 24%);
-  --tray-bar-focus-light: rgb(from var(--canvas-ink) r g b / 8%);
-  --tray-bar-focus-light-ring: rgb(from var(--canvas-ink) r g b / 15%);
-  --tray-stage-light: color-mix(in srgb, var(--canvas) 92%, var(--night));
-  --tray-stage-dark: color-mix(in srgb, var(--night) 82%, var(--limit-ok));
-  --tray-edge-light: rgb(from var(--canvas) r g b / 38%);
-  --tray-edge-dark: rgb(from var(--canvas-ink) r g b / 20%);
-  --tray-swatch-ring: rgb(from var(--canvas-ink) r g b / 15%);
-  --tray-notch-bg: var(--canvas-ink);
-  --tray-notch-cam: color-mix(in srgb, var(--night) 85%, var(--limit-ok));
-  --tray-sibling-ok: var(--usage-green);
-  --tray-sibling-ok-inner: color-mix(in srgb, var(--usage-green) 10%, var(--canvas));
 }

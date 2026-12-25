@@ -272,6 +272,7 @@ vi.mock('@renderer/lib/platform', () => ({
   isWindows: false,
   isLinux: false,
   isWeb: false,
+  multiHost: true,
 }))
 
 vi.mock('@renderer/stores/view', () => ({
@@ -1219,6 +1220,66 @@ describe('remote-desktop-sessions keep-alive lifecycle', () => {
     },
   )
 
+  it('keeps that the computer is locked apart from its other notices (#5790)', async () => {
+    const fake = createFakeBinaryHandle()
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 1280, height: 720, close: vi.fn() })),
+    )
+    resetRemoteDesktopSessionsForTest({
+      openBinaryViewer: () => fake.handle,
+      request: vi.fn().mockResolvedValue(makeStatus()),
+      subscribe: () => () => {},
+      supportsWebCodecs: () => false,
+      now: () => fakeNow,
+      monotonicMs: () => fakeNow,
+    })
+    const session = () =>
+      useRemoteDesktopSessionsStore.getState().byKey[remoteDesktopSessionKey('host-a')]!
+    const notify = (code: RemoteDesktopNoticeCode): void =>
+      fake.emit({ type: 'control', message: { type: 'notice', code, message: '' } })
+    let seq = 0
+    const picture = async (): Promise<void> => {
+      fake.emit({
+        type: 'video',
+        packet: {
+          kind: 'jpeg',
+          displayIndex: 0,
+          cursorIncluded: true,
+          hardwareEncoded: false,
+          seq: ++seq,
+          timestampUs: fakeNow * 1000,
+          width: 1280,
+          height: 720,
+          payload: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+        },
+      })
+      await flushMicrotasks()
+    }
+    attachRemoteDesktopViewer('host-a', 'Studio PC', noopCanvasSink)
+    fake.emit({ type: 'phase', phase: 'live', routeKind: 'lan-direct' })
+
+    notify('screen_locked')
+    expect(session().locked).toBe('dark')
+    // A picture sent before the lock still arrives.
+    fakeNow += 500
+    await picture()
+    expect(session().locked).toBe('dark')
+    // The display sleeps and wakes while the computer stays locked.
+    notify('display_asleep')
+    expect(session()).toMatchObject({ locked: 'dark', notice: { code: 'display_asleep' } })
+    // One that comes later shows the lock screen itself, so it stays in view.
+    fakeNow += 5_000
+    await picture()
+    expect(session()).toMatchObject({ locked: 'pictured', notice: null })
+    notify('screen_unlocked')
+    expect(session().locked).toBeNull()
+
+    notify('screen_locked')
+    reconnectRemoteDesktopSession('host-a', 'Studio PC')
+    expect(session().locked).toBeNull()
+  })
+
   it('auto-disconnects a suspended session after the 5-minute idle timeout expires', () => {
     const fake = createFakeBinaryHandle()
     resetRemoteDesktopSessionsForTest({
@@ -2150,12 +2211,11 @@ describe('remote-desktop-sessions keep-alive lifecycle', () => {
 })
 
 describe('computeRemoteDesktopAvailability conditional sidebar visibility', () => {
-  it('stays hidden when neither local nor any paired host has installed the plugin', () => {
+  it('stays hidden when this computer is off and no paired one has a screen to share', () => {
     const result = computeRemoteDesktopAvailability({
-      localInstalled: false,
+      localAllowed: false,
       cachedStatuses: {
         self: makeStatus({ installed: false }),
-        'host-a': makeStatus({ supported: true, installed: false }),
         'linux-daemon': makeStatus({ supported: false, installed: false }),
       },
       sessions: {},
@@ -2166,32 +2226,32 @@ describe('computeRemoteDesktopAvailability conditional sidebar visibility', () =
     expect(result.agentCount).toBe(0)
   })
 
-  it('appears when only the local host has installed the plugin', () => {
+  it('appears when only this computer may be controlled', () => {
     const result = computeRemoteDesktopAvailability({
-      localInstalled: true,
+      localAllowed: true,
       cachedStatuses: {},
       sessions: {},
     })
     expect(result.available).toBe(true)
-    expect(result.localInstalled).toBe(true)
-    expect(result.anyRemoteInstalled).toBe(false)
+    expect(result.localAllowed).toBe(true)
+    expect(result.anyRemoteSupported).toBe(false)
   })
 
-  it('appears when local host has not installed, but a paired remote host has installed', () => {
+  it('appears when a paired computer has a screen to share, on or off', () => {
     const result = computeRemoteDesktopAvailability({
-      localInstalled: false,
+      localAllowed: false,
       cachedStatuses: {
         'host-win': makeStatus({
-          installed: true,
-          enabled: true,
+          supported: true,
+          enabled: false,
           agentOperator: { sessionId: 's-1', agentName: 'Claude Code' },
         }),
       },
       sessions: {},
     })
     expect(result.available).toBe(true)
-    expect(result.localInstalled).toBe(false)
-    expect(result.anyRemoteInstalled).toBe(true)
+    expect(result.localAllowed).toBe(false)
+    expect(result.anyRemoteSupported).toBe(true)
     expect(result.agentCount).toBe(1)
   })
 })

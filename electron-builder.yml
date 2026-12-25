@@ -34,6 +34,13 @@ extraResources:
     filter:
       - cua-driver
       - cua-driver.exe
+  # The program Remote Desktop captures the screen with, as tools/install/remote-desktop.mjs fetched
+  # it for the target; a build without it cannot be controlled.
+  - from: resources/remote-desktop
+    to: remote-desktop
+    filter:
+      - kettu-remote-desktop
+      - kettu-remote-desktop.exe
 # The terminal host loads pty.node and starts spawn-helper from the real file system.
 # The session router runs on the user's Node.js, which cannot read inside app.asar.
 asarUnpack:
@@ -103,6 +110,10 @@ mac:
   extraResources:
     - from: node_modules/electron/dist/LICENSES.chromium.html
       to: LICENSES.chromium.html
+    # Loaded by main and the agent host from the real file system (src/main/process-control.ts), and
+    # signed with the app as every binary in it is.
+    - from: out/process-control
+      to: process-control
   # Each platform's files holds the whole list, with none at the top level: electron-builder walks
   # a platform's files as a set of its own and gives a set without an inclusion **/*, so an
   # exclusion there copied the whole project folder into app.asar.
@@ -124,6 +135,7 @@ mac:
     # Helpers are shipped outside app.asar via extraResources.
     - '!out/helpers{,/**/*}'
     - '!out/dock-tile{,/**/*}'
+    - '!out/process-control{,/**/*}'
     - '!node_modules/node-pty/prebuilds/win32-*{,/**/*}'
 dmg:
   artifactName: ${productName}-${version}-${arch}.${ext}

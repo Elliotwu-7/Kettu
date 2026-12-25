@@ -51,8 +51,8 @@
 }
 
 [data-variant='default'] .k-ov-kbd {
-  background: color-mix(in srgb, var(--primary-foreground) 14%, transparent);
-  color: var(--primary-foreground);
+  background: color-mix(in srgb, currentcolor 14%, transparent);
+  color: inherit;
 }
 
 [data-variant='destructive-outline'] .k-ov-kbd {
@@ -144,7 +144,6 @@
   font-size: var(--text-label);
   font-weight: var(--weight-medium);
   color: var(--fill-ink);
-  letter-spacing: -0.01em;
   white-space: nowrap;
 }
 
@@ -221,9 +220,29 @@
   grid-template-columns: auto 1fr auto;
 }
 
+.k-ov-topbar[data-fold~='name'] .k-ov-topbar__left {
+  padding-right: var(--bar-room);
+}
+
 .k-ov-topbar[data-fold~='name'] :is(.k-ov-topbar__icon, .k-ov-topbar__title, .k-ov-host-btn),
 .k-ov-topbar[data-fold~='name'] .k-ov-seg-count--muted {
   display: none;
+}
+
+.k-ov-topbar[data-fold~='tabs'] .k-ov-topbar__center > * {
+  width: 100%;
+  min-width: 0;
+}
+.k-ov-topbar[data-fold~='tabs'] .k-ov-topbar__center button {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding-inline: 5px;
+}
+.k-ov-topbar[data-fold~='tabs'] .k-ov-seg-label {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ==========================================================================
@@ -412,11 +431,12 @@
   background: transparent;
   font-size: calc(11px * var(--ui-scale));
   font-weight: 500;
-  color: var(--primary-foreground);
+  color: var(--link);
   cursor: pointer;
 }
 
 .k-ov-q-group__act:hover {
+  color: var(--link-hover);
   text-decoration: underline;
 }
 
@@ -2159,7 +2179,6 @@
   font-weight: 600;
   line-height: 1.2;
   color: var(--fill-ink);
-  letter-spacing: -0.02em;
 }
 
 .k-ov-pulse-card__unit {
@@ -2566,6 +2585,11 @@
   color: var(--kind-sheet);
 }
 
+.k-ov-kind-tag[data-kind='diagram'] {
+  background: var(--kind-diagram-tint);
+  color: var(--kind-diagram);
+}
+
 .k-ov-art-card__title {
   overflow: hidden;
   font-size: calc(12px * var(--ui-scale));
@@ -2830,6 +2854,11 @@
 
   .k-ov-topbar[data-cornered] {
     padding-left: var(--corner-inset);
+  }
+
+  /* Without the name there is still room to drag the window by. */
+  .k-ov-topbar__left {
+    padding-right: var(--bar-room);
   }
 
   .k-ov-topbar__icon,

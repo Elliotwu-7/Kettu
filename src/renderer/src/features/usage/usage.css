@@ -44,7 +44,6 @@
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
   min-width: 0;
-  -webkit-app-region: no-drag;
 }
 .k-u__fresh {
   display: inline-flex;
@@ -167,7 +166,6 @@
   font-size: calc(28px * var(--ui-scale));
   line-height: calc(32px * var(--ui-scale));
   font-weight: var(--weight-semibold);
-  letter-spacing: -0.5px;
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -468,7 +466,6 @@
   padding: 10px var(--k-u-side);
   background: var(--panel);
   transition: padding-left var(--duration-sm) ease;
-  -webkit-app-region: no-drag;
 }
 .k-u-bar[data-stuck]::after {
   content: '';
@@ -670,7 +667,6 @@
   min-width: 0;
   padding: 8px 0 0;
   transition: opacity var(--duration-sm) ease;
-  -webkit-app-region: no-drag;
 }
 .k-u__drill[data-away] {
   opacity: 0.5;
@@ -972,6 +968,8 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   align-items: stretch;
+  /* A card of one line takes the row; the next card fills the place it would leave. */
+  grid-auto-flow: dense;
 }
 .k-u-qcard {
   position: relative;
@@ -993,6 +991,10 @@
 }
 .k-u-qcard:focus-visible {
   box-shadow: 0 0 0 2px var(--focus-ring-color);
+}
+.k-u-qcard[data-line] {
+  grid-column: 1 / -1;
+  padding-block: 10px;
 }
 .k-u-qcard[data-sortable] {
   cursor: grab;
@@ -1464,7 +1466,11 @@
   width: calc(96px * var(--ui-scale));
 }
 .k-u-qnotyet {
-  margin: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: calc(12.5px * var(--ui-scale));
   line-height: calc(19px * var(--ui-scale));
   color: var(--thread-muted);
@@ -1849,7 +1855,6 @@ button.k-u-fig:focus-visible {
   font-size: calc(25px * var(--type-scale-display) * var(--ui-scale));
   line-height: max(32px, 1.25em);
   font-weight: var(--weight-semibold);
-  letter-spacing: -0.02em;
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--strong);
@@ -2149,7 +2154,6 @@ button.k-u-legend__item:hover {
   font-size: calc(22px * var(--type-scale-display) * var(--ui-scale));
   line-height: calc(28px * var(--ui-scale));
   font-weight: var(--weight-semibold);
-  letter-spacing: -0.02em;
   color: var(--strong);
 }
 .k-u-bd__sum > span + span {
@@ -2404,6 +2408,13 @@ button.k-u-legend__item:hover {
   outline: none;
   box-shadow: inset 0 0 0 1.5px var(--accent);
 }
+.k-u-bd__note {
+  margin: 0;
+  padding: 8px 0;
+  border-top: var(--border-width) solid var(--line);
+  font-size: var(--text-small);
+  color: var(--muted);
+}
 .k-u-bd__none {
   display: flex;
   flex: 1;
@@ -2656,6 +2667,11 @@ button.k-u-legend__item:hover {
 }
 .k-u-note__end {
   margin-left: auto;
+}
+
+/* Over the figures that lack a computer's */
+.k-u-missing {
+  margin: 0 0 var(--space-3);
 }
 
 /* A scan's progress */

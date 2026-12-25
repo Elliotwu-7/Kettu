@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next'
 import { lazyPart } from '@renderer/components/lazy-part'
 import { PartBoundary } from '@renderer/components/part-boundary'
 import type { ArtifactSummary, ArtifactWritingPlace, ThumbnailPart } from '@shared/artifacts'
+import { shownAccess } from '@shared/sharing'
 import type { AgentId } from '@shared/thread'
 import { Icon, MenuList, Popover } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
@@ -46,7 +47,7 @@ import { artifactSharing, useArtifactShares, usePartThumbnails } from './artifac
 import { ArtifactMenuItems } from './artifact-menu'
 import { artifactData } from './artifact-data'
 import { ArtifactRoot, ThemedArtifact } from './artifact-part'
-import { DarkDocument, TileThumb, type OpenAt } from './artifact-tile'
+import { DarkDocument, DiagramThumb, TileThumb, type OpenAt } from './artifact-tile'
 import { useMetaFit } from './meta-fit'
 import { useOutline } from './card-contents'
 import { changeNames } from './change-words'
@@ -161,7 +162,7 @@ export const ArtifactCard = memo(function ArtifactCard({
   const [contextPos, setContextPos] = useState<{ x: number; y: number } | null>(null)
   const [tipOpen, setTipOpen] = useState(false)
   const tipTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Mounted once Share... is chosen and kept, so its question about unpublishing outlives the panel.
+  // Mounted once Share... is chosen and kept, so a change under way outlives the closed panel.
   const [sharing, setSharing] = useState<boolean | null>(null)
   const kind = summary ? artifactKind(summary) : null
   const live = standing === 'live'
@@ -189,19 +190,31 @@ export const ArtifactCard = memo(function ArtifactCard({
   const seenFrom = unseen && seen != null ? seen : null
   const changes = useChanges(id, seenFrom, summary?.version ?? null, seenFrom !== null && inView)
   const outlined =
-    kind === 'slides' ? 'slides' : kind === 'canvas' && summary?.canvas ? 'canvas' : null
+    kind === 'slides' || kind === 'diagram'
+      ? kind
+      : kind === 'canvas' && summary?.canvas
+        ? 'canvas'
+        : null
   const outline = useOutline(id, summary?.version ?? 0, tile ? outlined : null, inView)
   const dark = useDark()
   // A document follows the theme as its sheet does; the version's own picture is the light one.
   const preview = <Preview thumbnail={thumbnail} kind={kind} title={title} />
   // A section's part is already in the theme.
   const picture =
-    parts &&
-    dark &&
-    kind === 'document' &&
-    still !== null &&
-    standing !== 'erased' &&
-    !(ownShown && part && 'section' in part) ? (
+    kind === 'diagram' && still !== null && standing !== 'erased' ? (
+      <DiagramThumb
+        id={id}
+        version={still}
+        page={part && 'page' in part ? part.page : null}
+        inView={inView}
+        fallback={preview}
+      />
+    ) : parts &&
+      dark &&
+      kind === 'document' &&
+      still !== null &&
+      standing !== 'erased' &&
+      !(ownShown && part && 'section' in part) ? (
       <DarkDocument id={id} version={still} inView={inView} fallback={preview} />
     ) : (
       preview
@@ -527,7 +540,6 @@ export const ArtifactCard = memo(function ArtifactCard({
       <PartBoundary>
         <ShareButton
           id={id}
-          title={title}
           shown={summary.version}
           head={summary.version}
           canvas={target.kind === 'canvas'}
@@ -879,14 +891,18 @@ function CardMorePopover({
 /** 产物公开发布状态标识：单次循环扫描避免在 Zustand selector 中分配临时数组。 */
 function useAccess(id: string): Access | null {
   return artifactSharing(id).useSharingStore((s) => {
+    // A first publish without an answer may have made a page that others can open.
+    const sent = s.status?.unanswered?.find((entry) => entry.id === id && !entry.unmatched)
+    if (sent) return sent.access === 'private' ? null : sent.access
     const pages = s.status?.published
     if (!pages || pages.length === 0) return null
     let hasCode = false
     for (let i = 0; i < pages.length; i++) {
       const page = pages[i]!
       if (page.id !== id) continue
-      if (page.access === 'public') return 'public'
-      if (page.access === 'code') hasCode = true
+      const access = shownAccess(page)
+      if (access === 'public') return 'public'
+      if (access === 'code') hasCode = true
     }
     return hasCode ? 'code' : null
   })

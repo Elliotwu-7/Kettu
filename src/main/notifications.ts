@@ -281,11 +281,13 @@ export function notifyDiscovery(
       discovery.notification.close()
       discovery = null
     }
+    // The remote host counts from 1 again once it restarts, which ends its open request too.
+    if (notifiedRequest === event.requestId) notifiedRequest = null
     return
   }
   // The same request again, now that its device confirmed the code, is no new notice, even when
   // the first one was dismissed or failed.
-  if (notifiedRequest === event.requestId) return
+  if (notifiedRequest === event.requestId || event.request.approved) return
   if (focusedAppWindow()) {
     playScenarioSound('approval', settings, { focused: true })
     return

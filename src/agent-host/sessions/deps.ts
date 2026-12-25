@@ -1,5 +1,6 @@
 // What the session manager is given: its timings and the parts of the host it calls.
 
+import type { AttentionParts } from '@shared/attention-parts'
 import type { NotificationSoundScenario } from '@shared/notification-sounds'
 import type { RemoteSessionPermission } from '@shared/host-dispatch'
 import type { SessionImportDiscoveryService } from '../session-import/discovery-service'
@@ -12,6 +13,7 @@ import type { Platform } from '@shared/platform'
 import type { PluginControls } from '@shared/plugin-controls'
 import type { PluginHookEvent } from '@shared/plugins'
 import type { PluginMentionRef } from '@shared/plugin-refs'
+import type { PluginAsker } from '@shared/plugin-views'
 import type { PortDevice } from '@shared/remote/device'
 import type {
   BotGrantLevel,
@@ -50,6 +52,7 @@ import type { Attachments } from '../attachments'
 import type { AgentManager } from '../agents'
 import type { AgentConnection, McpServer, SessionOptions } from '../connection'
 import type { Diagnostics } from '../diagnostics'
+import type { McpProblem } from '../host/mcp-problems'
 import type { McpTransports } from '../marketplace/servers'
 import type { SessionSkill } from '../marketplace/skill-tools'
 import type { CommandNeeds } from '../commands/format'
@@ -67,9 +70,12 @@ import type { OutsideReader } from '../outside-sessions'
 import type { CacheTtlReader } from '../prompt-cache'
 import type { PromptPrefixStore } from '../prompt-prefix-store'
 import type { ModelRequestsReader } from '../model-requests/reader'
+import type { SubagentRecordReader } from '../claude/subagent-record'
 import type { IdleRelease } from '../idle-release'
 import type { RoutineSessionHooksRef } from '../routines/hooks'
 import type { SessionStart } from '../turn-origin'
+import type { SendsFile } from '../sends'
+import type { TurnSender as LiveTurnSender } from './live'
 import type { TurnSender } from './outside-turns'
 import type { TaskSessionHooksRef } from '../workflow/engine'
 import type { StepPathsGit } from '../workflow/step-paths'
@@ -88,6 +94,7 @@ import type { ScratchFolders } from '../scratch'
 import type { WorktreeManager } from '../worktrees/manager'
 import type { JsonFile, ReturnedFile, SessionRecord, SessionsFile } from '../storage'
 import type { RunningSessionsFile } from './running-file'
+import type { SessionToolSets } from './session-tool-sets'
 import type { ServiceSuggestMode } from '../artifacts/service'
 import type { MapperEffect } from '../session-updates'
 import type { TurnUsage } from '@shared/turn-usage'
@@ -97,6 +104,7 @@ import type {
   AntigravitySessionUsageTarget,
   AntigravitySubagentUsageTarget,
 } from '../usage/antigravity-subagents'
+import type { GivenTools } from './tool-reminders'
 import type { UsageRow } from '../usage/model'
 
 export interface SessionTimings {
@@ -205,7 +213,8 @@ export interface SessionEvents {
   patches(batch: PatchBatch, portIds: readonly string[], legacy?: () => PatchBatch): void
   /** To every port, or to `portIds` alone for a prepared session. */
   summary(summary: SessionSummary, portIds?: readonly string[], rev?: number): void
-  removed(sessionId: string, portIds?: readonly string[], rev?: number): void
+  /** To every port. `prepared`: it was one window's alone and never listed. */
+  removed(sessionId: string, rev?: number, prepared?: boolean): void
   /** Sessions archived or deleted: what belongs to them outside this host, their terminals, ends. */
   ended(sessionIds: string[]): void
   /**
@@ -232,6 +241,8 @@ export interface SessionEvents {
       changedFiles?: number
       backgroundTasks?: number
       soundScenario?: NotificationSoundScenario
+      /** What the title and body are made of, for a device that writes them itself. */
+      parts?: AttentionParts
     },
   ): void
   /** A native subagent finished a running turn (sound-only cue; emits no OS banner). */
@@ -241,6 +252,8 @@ export interface SessionEvents {
   waiting(sessions: Record<string, string[]>): void
   /** The session was shown or marked read, so its turn was seen. */
   seen(sessionId: string): void
+  /** The user looked at the session; unlike `seen`, a turn that starts does not count. */
+  viewed?(sessionId: string): void
   busy(counts: BusyCounts): void
   /** A turn of a session the user started themselves ended normally. */
   completed(sessionId: string): void
@@ -292,6 +305,8 @@ export interface SessionMcp {
    * tools are not known. A server that left the library keeps the tools it last had here.
    */
   toolNames?(sessionId: string): ReadonlyMap<string, readonly string[] | null>
+  /** The library servers, or tools of theirs, that the session's agent does not have, and why. */
+  problems?(sessionId: string): McpProblem[]
   /** The session left memory, closed, released or deleted: its token ends. */
   detached(sessionId: string): void
   /**
@@ -299,6 +314,8 @@ export interface SessionMcp {
    * request from its agent; `null` when the session has no active own-server grant.
    */
   hasConnected?(sessionId: string): boolean | null
+  /** Kettu's tools as the session's agent has them now; null for one that was given none. */
+  given?(sessionId: string): GivenTools | null
   toolsChanged?(sessionId: string): void
   turnEnded(sessionId: string): void
   /**
@@ -328,8 +345,12 @@ export interface SessionCommands {
    * none, or with a name the agent has itself. Throws when the command cannot go.
    */
   expand(text: string, agentOwn: ReadonlySet<string>): Promise<CommandExpansion | null>
-  /** What of `needs` the agent is not handed anyway, which its session must be given. */
-  extra(agentId: AgentId, needs: CommandNeeds): CommandNeeds
+  /** What of `needs` the session `of` is not handed anyway, which it must be given. */
+  extra(
+    agentId: AgentId,
+    needs: CommandNeeds,
+    of?: Pick<SessionRecord, 'bot' | 'startedBy' | 'parentId'> | null,
+  ): CommandNeeds
 }
 
 /** Kettu's own events as plugins hear of them, and the hooks that may act. */
@@ -367,7 +388,7 @@ export interface SessionPlugins {
   /** What the items the user mentioned add to the message, or why one could not be added. */
   mentions(
     session: SessionSummary,
-    mentioned: readonly PluginMentionRef[],
+    mentioned: readonly (PluginMentionRef & PluginAsker)[],
   ): Promise<PluginAttachment[]>
   /**
    * The plugin that denies a permission request within the deadline or, for one it `may`, that
@@ -474,6 +495,8 @@ export interface BotWorkPermissionSnapshot {
 }
 
 export interface SessionManagerDeps {
+  /** The skills and servers Bots have of their own. */
+  botTools?: Pick<SessionToolSets, 'arrived' | 'leavesOwnOut'>
   platform: Platform
   /** Why no run may start now, as while a project's folder is changed; null when they may. */
   runsHeld?(): string | null
@@ -499,6 +522,8 @@ export interface SessionManagerDeps {
   runningSessions?: JsonFile<RunningSessionsFile>
   /** Messages no session took, kept until a window takes them back. */
   returned: JsonFile<ReturnedFile>
+  /** The messages sent with an id, by which one sent again runs once; in memory without it. */
+  sends?: JsonFile<SendsFile>
   /** Hands a streamed artifact write's arguments to the artifacts' viewers. */
   artifactWrite?: (
     sessionId: string,
@@ -526,6 +551,10 @@ export interface SessionManagerDeps {
   computerUseEnabled?(): boolean
   /** The paired device an open port serves, null for a window's; without it every port is one. */
   portDevice?(portId: string): PortDevice | null
+  /** The paired desktop app whose browser a session uses now; null when it uses none. */
+  browserInUse?(sessionId: string): LiveTurnSender | null
+  /** The host has a browser of its own, which work the user sets off keeps using. */
+  hasOwnBrowser?: boolean
   /** Whether at least one full local desktop window port is connected to this host. */
   hasLocalPort?(): boolean
   /** Where threads are stored; without it every session opens through its agent. */
@@ -584,6 +613,8 @@ export interface SessionManagerDeps {
   }
   /** Reads how long a session's prompt cache lasts from the agent's own transcript. */
   cacheTtl?: CacheTtlReader
+  /** Reads a subagent's effort and speed from the agent's own record of it. */
+  subagentRecord?: SubagentRecordReader
   /** Reads a session's requests to its model from the agent's own record of the session. */
   modelRequests?: ModelRequestsReader
   /**

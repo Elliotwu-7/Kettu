@@ -106,6 +106,8 @@ export interface ScopeApi {
     | 'chooseShell'
     | 'openProject'
     | 'chooseScratchRoot'
+    | 'chooseMigrationFolder'
+    | 'chooseMigrationPackage'
   >
   /** Shows a file of the host in this computer's file manager, or copies a path it cannot show. */
   showItem(path: string): Promise<void>
@@ -134,6 +136,8 @@ export type ReadStore<S> = (<T>(selector: (state: S) => T) => T) & { getState():
 export interface HostScope {
   /** Another host the sections show, or null for this computer's own. */
   hostId: string | null
+  /** The Bot whose settings the Marketplace's installs run in: they are for it alone. */
+  forBot?: { id: string; name: string }
   request: HostRequest
   api: ScopeApi
   useSettingsStore: UseBoundStore<StoreApi<SettingsStore>>
@@ -519,6 +523,7 @@ export function cachedHostSettingsStateOf(hostId: string | null): {
 /** Reactive read of the agent a target host's settings start new sessions with, and whether it is off. */
 export function useHostDefaultAgent(hostId: string | null): {
   defaultAgent: AgentId | null
+  chosen: boolean
   loaded: boolean
   disabled: boolean
 } {
@@ -528,6 +533,7 @@ export function useHostDefaultAgent(hostId: string | null): {
       const defaultAgent = startingAgent(s.settings.general)
       return {
         defaultAgent,
+        chosen: s.settings.general.defaultAgent !== null,
         loaded: s.loaded,
         disabled: defaultAgent !== null && s.settings.disabledAgents.includes(defaultAgent),
       }
@@ -1011,6 +1017,8 @@ function createScope(hostId: string): OtherScope {
     openLink: (id) => admin('sharing.openLink', { id }),
     visitors: (id) => admin('sharing.visitors', { id }),
     unpublish: (id) => admin('sharing.unpublish', { id }),
+    openPage: (ref) => admin('sharing.openPage', { ref }),
+    stopPage: (ref) => admin('sharing.stopPage', { ref }),
     setAuto: (enabled) => admin('sharing.setAuto', { enabled }),
     onChanged: (listener) => listen('sharing.changed', (event) => listener(event.status)),
   }
@@ -1043,6 +1051,8 @@ function createScope(hostId: string): OtherScope {
         choosePath: (kind, current = null) => askPath(kind, current),
         openProject: () => askPath('project', null),
         chooseScratchRoot: (defaultPath = null) => askPath('scratchRoot', defaultPath ?? null),
+        chooseMigrationFolder: (defaultPath = null) => askPath('folder', defaultPath ?? null),
+        chooseMigrationPackage: (mode) => askPath(mode === 'file' ? 'file' : 'folder', null),
         chooseAgentBinary: (harnessId: HarnessId) =>
           askPath(
             'agentProgram',

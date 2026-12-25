@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
+import { AgentMark } from '@renderer/components/agents/agent-mark'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -10,20 +11,19 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/compone
 import { RingSpinner } from '@renderer/components/ui/spinner'
 import { Switch } from '@renderer/components/ui/switch'
 import { revealSubagent } from '@renderer/features/session/reveal-subagent'
-import { SUBAGENT_ICON } from '@renderer/features/session/subagent/icon'
-import { subagentModelName } from '@renderer/features/session/subagent/model'
+import { SUBAGENTS_ICON } from '@renderer/features/session/subagent/icon'
+import { useSubagentNames } from '@renderer/features/session/subagent/model'
 import {
   subagentRunning,
   useLoadSubagent,
   useProgressOf,
   useSubagentDigest,
 } from '@renderer/features/session/subagent/progress'
-import { useSessionView } from '@renderer/features/session/use-thread'
+import { SubagentRanText } from '@renderer/features/session/subagent/ran'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { duration } from '@renderer/lib/format'
 import { isMac } from '@renderer/lib/platform'
 import { rowGlide } from '@renderer/lib/row-glide'
-import { agentName } from '@renderer/stores/agents'
 import { hostOfSession, sessionTitle } from '@renderer/stores/sessions'
 import { setShowFinishedSubagents, useViewStore } from '@renderer/stores/view'
 import { SessionMenuItems } from './session-menu'
@@ -36,16 +36,15 @@ const glideSubagents = rowGlide('li > button', '[data-popup-open]')
 const nothing = () => {}
 
 /**
- * A session's sub-agents on its row: a count with a spinner while any runs, and on hover the list,
- * each jumping to its block in the session's thread. Finished ones show only when chosen.
+ * The sub-agents of a row's session, or of all the chats a folded Bot's row stands for: how many
+ * run, the same number its header shows, and on hover the list, each jumping to its block in its
+ * session's thread. Finished ones show only when chosen, and then without a number.
  */
 export function SubagentBadge({
-  parent,
   subagents,
   onOpen,
   onPopupOpenChange,
 }: {
-  parent: SessionSummary
   subagents: SessionSummary[]
   /** The badge's list opened, taking the place of the row's own card. */
   onOpen: () => void
@@ -58,7 +57,6 @@ export function SubagentBadge({
   const listed = listedSubagents(subagents, showFinished)
   if (listed.length === 0) return null
   const running = listed.filter(subagentRunning).length
-  const count = running || listed.length
   const label = running
     ? t('subagents.running', { count: running })
     : t('subagents.count', { count: listed.length })
@@ -90,10 +88,16 @@ export function SubagentBadge({
           />
         }
       >
-        <Glyph icon={SUBAGENT_ICON} size={11} className="size-[11px]! text-tertiary" />
-        {count}
+        <Glyph
+          icon={SUBAGENTS_ICON}
+          size={11}
+          className="kettu-subagent-badge__icon size-[11px]! text-tertiary"
+        />
         {running > 0 && (
-          <RingSpinner data-running-mark aria-hidden className="size-[9px] border-[1.25px]" />
+          <>
+            {running}
+            <RingSpinner data-running-mark aria-hidden className="size-[9px] border-[1.25px]" />
+          </>
         )}
       </HoverCardTrigger>
       {mounted && (
@@ -101,7 +105,7 @@ export function SubagentBadge({
           side="bottom"
           align="center"
           sideOffset={12}
-          className="w-[calc(300px*var(--ui-scale))] p-[5px]"
+          className="w-[calc(360px*var(--ui-scale))] p-[5px]"
         >
           <div className="flex items-center px-2 pt-1.5 pb-1">
             <span className="flex-1 text-small font-medium text-tertiary">
@@ -119,7 +123,7 @@ export function SubagentBadge({
           >
             {listed.map((child) => (
               <li key={child.id}>
-                <SubagentItem parent={parent} child={child} />
+                <SubagentItem child={child} />
               </li>
             ))}
           </ul>
@@ -134,25 +138,26 @@ export function SubagentBadge({
   )
 }
 
-function SubagentItem({ parent, child }: { parent: SessionSummary; child: SessionSummary }) {
+function SubagentItem({ child }: { child: SessionSummary }) {
   const { t } = useTranslation('sidebar')
   useLoadSubagent(child, true)
   const digest = useSubagentDigest(child.id)
   const progress = useProgressOf(child, digest)
-  const parentConfig = useSessionView(parent.id)?.config
-  const model = subagentModelName(parentConfig, digest?.model)
-  const agent = agentName(child.agentId, hostOfSession(child))
+  const parentId = child.parentId ?? child.id
+  const names = useSubagentNames(parentId, digest?.ran)
   const running = subagentRunning(child)
   const failed = subagentFailed(child)
   const elapsed = progress.elapsedMs === null ? null : duration(progress.elapsedMs)
-  const meta = running
-    ? [
-        agent,
-        model,
-        progress.tools === null ? null : t('subagents.tools', { count: progress.tools }),
-        elapsed,
-      ]
-    : [agent, model, t(failed ? 'subagents.failed' : 'subagents.done'), elapsed]
+  const meta = [
+    running
+      ? progress.tools === null
+        ? null
+        : t('subagents.tools', { count: progress.tools })
+      : t(failed ? 'subagents.failed' : 'subagents.done'),
+    elapsed,
+  ]
+    .filter(Boolean)
+    .join(' · ')
 
   return (
     <ContextMenu>
@@ -160,21 +165,26 @@ function SubagentItem({ parent, child }: { parent: SessionSummary; child: Sessio
         render={
           <button
             type="button"
-            onClick={() => revealSubagent(parent.id, child.id)}
+            onClick={() => revealSubagent(parentId, child.id)}
             className="flex min-h-10 w-full items-center gap-[9px] rounded-lg px-2 py-[5px] text-left outline-none focus-ring data-popup-open:bg-selected"
           />
         }
       >
-        <span className="grid size-[calc(22px*var(--ui-scale))] shrink-0 place-items-center rounded-tile bg-subtle text-secondary">
-          <Glyph icon={SUBAGENT_ICON} size={13} />
-        </span>
+        <AgentMark agent={child.agentId} size={16} hostId={hostOfSession(child)} />
         <span className="flex min-w-0 flex-1 flex-col leading-[1.3]">
           <span className="truncate text-[calc(13px*var(--ui-scale))] text-primary">
             {sessionTitle(child)}
             {child.description && <span className="text-tertiary"> · {child.description}</span>}
           </span>
-          <span className="truncate text-caption text-tertiary tabular-nums">
-            {meta.filter(Boolean).join(' · ')}
+          <span className="flex min-w-0 text-caption text-tertiary tabular-nums">
+            <SubagentRanText
+              names={names}
+              className="shrink-0 [&_.kmp-prov>:not(:last-child)]:hidden"
+            />
+            <span className="min-w-0 truncate whitespace-pre">
+              {names.model && meta && ' · '}
+              {meta}
+            </span>
           </span>
         </span>
         <SubagentStatus child={child} />

@@ -1,7 +1,15 @@
 // Marketplace > Installed > Themes: the theme in use as a full-width card, the others in two
 // columns of large cards (never a switch), protected recovery alerts, and Theme Mix.
 
-import { useEffect, useMemo, useState, type CSSProperties, type KeyboardEvent } from 'react'
+import { useInstalledText } from './use-item-text'
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react'
 import {
   Alert02Icon,
   CodeIcon,
@@ -18,7 +26,6 @@ import { isComponentPack, packInUse, readThemeMix } from '@shared/theme-mix'
 import { resolveEffectiveTheme } from '@shared/theme-tweaks'
 import {
   BUILTIN_THEME_ID,
-  resolveThemeLocalizedText,
   THEME_MIX_PARTS,
   THEME_MODES,
   themeHasMixPart,
@@ -42,11 +49,11 @@ import { isCodeTheme } from '@renderer/features/session/markdown/code-themes'
 import { SettingSelect } from '@renderer/features/settings/controls'
 import { themeColors, themeContrast } from '@renderer/features/settings/theme-colors'
 import { useReason } from '@renderer/features/settings/theme-reason'
-import { ReplaceDialog, type Conflict } from '@renderer/features/settings/theme-section'
+import { ReplaceDialog, type Conflict } from '@renderer/features/settings/theme-replace-dialog'
 import { useMarketplaceCatalogOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import { useDark } from '@renderer/hooks/use-dark'
 import { errorMessage } from '@renderer/lib/host'
-import { currentLocale } from '@renderer/lib/i18n'
+import { isWeb } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useSettingsStore } from '@renderer/stores/settings'
 import {
@@ -57,6 +64,7 @@ import {
   useThemesStore,
 } from '@renderer/stores/themes'
 import { openMarketplace, setMarketplaceTab } from '@renderer/stores/view'
+import { useHostName } from '@renderer/stores/window-host'
 import { formatPublisherLabel } from './discover-model'
 import { GetPill } from './discover-views'
 import { PublisherField } from './market-card'
@@ -186,8 +194,8 @@ export function InstalledThemesSection({
 }) {
   const { t } = useTranslation(['marketplace', 'settings', 'common', 'components'])
   const picks = useSettingsStore((s) => s.settings.appearance.themeComponents)
-  const locale = currentLocale()
   const scope = useHostScope()
+  const host = useHostName()(null)
   const catalogOff = useMarketplaceCatalogOffHere()
   const themesState = useThemesStore((s) => s.state)
   const { installed, chosen, failed, failedPlugins } = themesState
@@ -204,6 +212,7 @@ export function InstalledThemesSection({
     )
   }, [])
 
+  const texts = useInstalledText()
   const applyColorTheme = async (id: string) => {
     setNotice(null)
     try {
@@ -272,13 +281,17 @@ export function InstalledThemesSection({
           setConflict(result)
           setReplaceOpen(true)
         } else if (result.status === 'failed') {
-          setNotice({ kind: 'failed', file: item.theme.name, error: result.error })
+          setNotice({ kind: 'failed', file: texts.theme(item).name, error: result.error })
         } else if (result.status === 'installed') {
           await syncLocalThemesAfterMutation(pushVersion)
           void scope.useMarketplaceStore.getState().loadCommunityInstalled(true)
-          toast(t('marketplace:themes.toast.updated', { name: item.theme.name }), undefined, {
-            tone: 'success',
-          })
+          toast(
+            t('marketplace:themes.toast.updated', { name: texts.theme(item).name }),
+            undefined,
+            {
+              tone: 'success',
+            },
+          )
         }
       })
       .catch((error: unknown) => setNotice({ kind: 'error', message: errorMessage(error) }))
@@ -292,6 +305,7 @@ export function InstalledThemesSection({
       if (!q) return true
       return matchesText(
         [
+          texts.theme(item).name,
           item.theme.name,
           item.theme.author,
           item.theme.description,
@@ -301,7 +315,7 @@ export function InstalledThemesSection({
         q,
       )
     })
-  }, [installed, liftedIds, query])
+  }, [installed, liftedIds, query, texts])
 
   const showBuiltIn = !query.trim() || matchesText(['Kettu'], query)
   const visiblePluginFailures = (failedPlugins ?? []).filter((item) => item.id !== failed?.id)
@@ -319,6 +333,17 @@ export function InstalledThemesSection({
 
   return (
     <div className="mx-themes-installed">
+      {!compact && (
+        <div className="mx-hint">
+          <span className="mx-hint__ic" aria-hidden="true">
+            <Icon icon={InformationCircleIcon} size={15} />
+          </span>
+          <span className="mx-hint__text">
+            {t(isWeb ? 'marketplace:themes.listServed' : 'marketplace:themes.listHere', { host })}
+          </span>
+        </div>
+      )}
+
       {!compact && failed && (
         <ProtectedSurface surface="theme-recovery" scope="settings" elevated>
           <ThemeLoadFailureAlert
@@ -389,7 +414,7 @@ export function InstalledThemesSection({
             const publisherVerified = item.marketplace?.official === true
             return {
               id: item.id,
-              name: item.theme.name,
+              name: texts.theme(item).name,
               theme: resolveEffectiveTheme(themesState, item.id) ?? item.theme,
               publisherName: item.plugin
                 ? item.plugin.title
@@ -405,7 +430,7 @@ export function InstalledThemesSection({
                 ? t('components:choose.count', { count: item.components!.length })
                 : undefined,
               version: item.marketplace?.version ?? null,
-              description: resolveThemeLocalizedText(item.theme.description, locale) || null,
+              description: texts.theme(item).description,
               updateVersion:
                 item.marketplace && !catalogOff
                   ? updateFor(standings?.[item.marketplace.listingId], item.marketplace.version)
@@ -602,6 +627,7 @@ export function ThemeCard({
   onOpen,
   onUse,
   onUpdate,
+  action = null,
 }: {
   /** Local installed theme id so `theme.preview` resolves via the theme asset protocol. */
   themeId?: string | null
@@ -620,6 +646,8 @@ export function ThemeCard({
   onOpen: () => void
   onUse?: () => void
   onUpdate?: () => void
+  /** Stands in place of Use. */
+  action?: ReactNode
 }) {
   const { t } = useTranslation(['marketplace', 'settings'])
   const previewImages = useThemePreviewImages(themeId, theme, useListingCover(listingId))
@@ -687,7 +715,9 @@ export function ThemeCard({
               ariaLabel={`${t('marketplace:themes.use')} ${name}`}
               onClick={onUse}
             />
-          ) : null}
+          ) : (
+            action
+          )}
         </div>
       </div>
     </article>

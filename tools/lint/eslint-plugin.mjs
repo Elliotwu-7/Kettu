@@ -15,6 +15,22 @@
 //    It catches a variable, a call, and a template or sum holding one; a function, a written-out
 //    string and a const that holds one pass. It does not see String.raw, or a replace() reached
 //    through a computed name.
+// 7. one-way-out: no request or socket the agent host or the daemon opens by itself, past the one
+//    place that knows the proxy. It sees fetch, WebSocket and EventSource, request() and get() of
+//    Node's http and https, undici, and the parts the network modules are made of.
+//    child-env: no program the agent host starts without the environment that holds the proxy. It
+//    sees Node's child_process called with no `env` or with the process's own, passed on under
+//    another name, and `ownEnv()`, which leaves the system's proxy out. It does not see an options
+//    object made elsewhere. Modules that start only this computer's own tools are left out in
+//    eslint.config.mjs.
+// 8. no-bare-watch: no fs.watch outside the module that ends a watch whose folder was deleted. On
+//    Windows such a watch fires without end and keeps a core busy. It sees watch imported from fs
+//    or fs/promises, and taken from the module as a whole, imported or required.
+// 9. one-beat: nothing in the renderer that moves or counts without end by a clock of its own, which
+//    has the whole window drawn on frames of its own. It sees an animation or transition that repeats
+//    for Infinity, setInterval that sets a component's state, and a function that always asks for its
+//    next animation frame. CSS animations need no rule: lib/loop-beat.ts finds them by itself.
+//    It does not see a frame loop that can end; the GUI smoke test counts the frames of a running turn.
 import { colorLiteralMessage, findColorLiterals } from './color-literals.mjs'
 
 /** @type {import('eslint').Rule.RuleModule} */
@@ -1085,6 +1101,306 @@ const noReplacementText = {
   },
 }
 
+// What only the network modules may import, since each takes a proxy without knowing the settings.
+const PROXY_PARTS = new Set(['proxyFetch', 'createProxyAgent', 'resolveProxyForUrl'])
+const NETWORK_GLOBALS = new Set(['fetch', 'WebSocket', 'EventSource', 'XMLHttpRequest'])
+const HTTP_MODULES = new Set(['node:http', 'node:https', 'node:http2', 'http', 'https', 'http2'])
+const HTTP_CALLS = new Set(['request', 'get', 'connect'])
+
+/** @type {import('eslint').Rule.RuleModule} */
+const oneWayOut = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: {
+      past: '{{ name }} goes out past the proxy. Take a fetch from HostNetwork in src/agent-host/network.ts, hostFetch, or proxiedFetch in the daemon.',
+    },
+  },
+  create(context) {
+    /** @param {any} node @param {string} name */
+    const report = (node, name) => context.report({ node, messageId: 'past', data: { name } })
+    /** @param {any} node */
+    const inType = (node) => /^TS(?:TypeQuery|QualifiedName)$/.test(node.parent?.type ?? '')
+    /** The names this file has for Node's http modules. @type {Set<string>} */
+    const clients = new Set()
+    return {
+      /** @param {any} node */
+      ImportDeclaration(node) {
+        if (node.importKind === 'type') return
+        const from = String(node.source.value)
+        if (from === 'undici') report(node, from)
+        for (const part of node.specifiers) {
+          if (part.importKind === 'type') continue
+          const name = part.type === 'ImportSpecifier' ? part.imported.name : null
+          if (HTTP_MODULES.has(from)) {
+            if (name === null || name === 'default') clients.add(part.local.name)
+            else if (HTTP_CALLS.has(name)) report(part, name)
+          } else if (name !== null && PROXY_PARTS.has(name)) report(part, name)
+          else if (from === 'ws' && (name === null || name === 'WebSocket')) {
+            for (const variable of context.sourceCode.getDeclaredVariables(part)) {
+              for (const { identifier } of variable.references) {
+                const { parent } = /** @type {any} */ (identifier)
+                if (parent.type === 'NewExpression' && parent.callee === identifier) {
+                  report(parent, 'WebSocket')
+                }
+              }
+            }
+          }
+        }
+      },
+      /** @param {any} node */
+      MemberExpression(node) {
+        if (inType(node) || node.object.type !== 'Identifier') return
+        const name = node.computed ? node.property.value : node.property.name
+        const { name: object } = node.object
+        if (clients.has(object) && HTTP_CALLS.has(name)) report(node, `${object}.${name}`)
+        if ((object === 'globalThis' || object === 'global') && NETWORK_GLOBALS.has(name)) {
+          report(node, name)
+        }
+      },
+      'Program:exit'() {
+        // Names no scope of the file declares are globals.
+        const { globalScope } = context.sourceCode.scopeManager ?? {}
+        const uses = [
+          ...(globalScope?.through ?? []),
+          ...(globalScope?.variables ?? [])
+            .filter((variable) => variable.defs.length === 0)
+            .flatMap((variable) => variable.references),
+        ]
+        for (const identifier of new Set(uses.map((use) => use.identifier))) {
+          const { name } = /** @type {any} */ (identifier)
+          if (NETWORK_GLOBALS.has(name) && !inType(identifier)) report(identifier, name)
+        }
+      },
+    }
+  },
+}
+
+const CHILD_MODULES = new Set(['child_process', 'node:child_process'])
+const CHILD_CALLS = new Set([
+  'exec',
+  'execFile',
+  'execFileSync',
+  'execSync',
+  'fork',
+  'spawn',
+  'spawnSync',
+])
+
+/** @type {import('eslint').Rule.RuleModule} */
+const childEnv = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: {
+      bare: 'This program starts without the proxy. Give it `env` from EnvironmentService.agentEnv(), after ready().',
+      own: 'ownEnv() leaves the system proxy out and is only for the requests of HostNetwork. Use agentEnv().',
+    },
+  },
+  create(context) {
+    /** The names this file has for child_process and its functions. @type {Set<string>} */
+    const modules = new Set()
+    /** @type {Set<string>} */
+    const starts = new Set()
+    /** @param {any} node */
+    const nameOf = (node) => (node.computed ? node.property.value : node.property.name)
+    /** @param {any} node @returns {boolean} */
+    const isStart = (node) =>
+      node?.type === 'Identifier'
+        ? starts.has(node.name)
+        : node?.type === 'MemberExpression' &&
+          modules.has(node.object.name) &&
+          CHILD_CALLS.has(nameOf(node))
+    /** Whether a part of an expression is the process's own environment. @param {any} node */
+    const ownProcess = (node) =>
+      /\bprocess\s*(?:\.\s*env\b(?!\s*[.[])|\[)/.test(context.sourceCode.getText(node))
+    return {
+      /** @param {any} node */
+      ImportDeclaration(node) {
+        if (node.importKind === 'type' || !CHILD_MODULES.has(node.source.value)) return
+        for (const part of node.specifiers) {
+          if (part.importKind === 'type') continue
+          if (part.type !== 'ImportSpecifier') modules.add(part.local.name)
+          else if (CHILD_CALLS.has(part.imported.name)) starts.add(part.local.name)
+        }
+      },
+      /** @param {any} node */
+      CallExpression(node) {
+        if (node.callee.type === 'MemberExpression' && nameOf(node.callee) === 'ownEnv') {
+          context.report({ node, messageId: 'own' })
+        }
+        // One handed to promisify() is called where this cannot see it.
+        for (const argument of node.arguments) {
+          if (isStart(argument)) context.report({ node: argument, messageId: 'bare' })
+        }
+        if (!isStart(node.callee)) return
+        const words = node.arguments.slice(1)
+        const options = words.find((/** @type {any} */ part) => part.type === 'ObjectExpression')
+        if (!options) {
+          // Options under a name are made elsewhere; a call with none at all has no environment.
+          const named = words.some(
+            (/** @type {any} */ part, /** @type {number} */ index) =>
+              index > 0 && /^(?:Identifier|MemberExpression|CallExpression)$/.test(part.type),
+          )
+          if (!named) context.report({ node, messageId: 'bare' })
+          return
+        }
+        const env = options.properties.find(
+          (/** @type {any} */ part) => part.type === 'Property' && part.key.name === 'env',
+        )
+        const spread = options.properties.some(
+          (/** @type {any} */ part) => part.type === 'SpreadElement',
+        )
+        if (env ? ownProcess(env.value) : !spread) context.report({ node, messageId: 'bare' })
+      },
+    }
+  },
+}
+
+const FS_MODULES = new Set(['fs', 'node:fs', 'fs/promises', 'node:fs/promises'])
+
+/** @type {import('eslint').Rule.RuleModule} */
+const noBareWatch = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: {
+      bare: 'On Windows fs.watch never stops firing for a deleted folder. Use watchUntilGone from src/agent-host/watch-until-gone.ts.',
+    },
+  },
+  create(context) {
+    /** The names this file has for a whole fs module. @type {Set<string>} */
+    const modules = new Set()
+    /** @param {any} node */
+    const report = (node) => context.report({ node, messageId: 'bare' })
+    /** @param {any} node @returns {boolean} whether it gives an fs module, or its promises */
+    const isModule = (node) => {
+      if (node?.type === 'Identifier') return modules.has(node.name)
+      if (node?.type === 'AwaitExpression') return isModule(node.argument)
+      if (node?.type === 'ImportExpression') return FS_MODULES.has(node.source.value)
+      if (node?.type === 'CallExpression') {
+        return node.callee.name === 'require' && FS_MODULES.has(node.arguments[0]?.value)
+      }
+      return (
+        node?.type === 'MemberExpression' &&
+        (nameOf(node) === 'promises' || nameOf(node) === 'default') &&
+        isModule(node.object)
+      )
+    }
+    /** @param {any} node */
+    const nameOf = (node) => (node.computed ? node.property.value : node.property.name)
+    return {
+      /** @param {any} node */
+      ImportDeclaration(node) {
+        if (node.importKind === 'type' || !FS_MODULES.has(node.source.value)) return
+        for (const part of node.specifiers) {
+          if (part.importKind === 'type') continue
+          const name = part.type === 'ImportSpecifier' ? part.imported.name : null
+          if (name === 'watch') report(part)
+          else if (name === null || name === 'default' || name === 'promises') {
+            modules.add(part.local.name)
+          }
+        }
+      },
+      /** @param {any} node */
+      ExportNamedDeclaration(node) {
+        if (node.exportKind === 'type' || !FS_MODULES.has(node.source?.value)) return
+        for (const part of node.specifiers) if (part.local.name === 'watch') report(part)
+      },
+      /** @param {any} node */
+      VariableDeclarator(node) {
+        if (!isModule(node.init)) return
+        if (node.id.type === 'Identifier') modules.add(node.id.name)
+        if (node.id.type !== 'ObjectPattern') return
+        for (const part of node.id.properties) {
+          if (part.type === 'Property' && part.key.name === 'watch') report(part)
+        }
+      },
+      /** @param {any} node */
+      MemberExpression(node) {
+        if (nameOf(node) === 'watch' && isModule(node.object)) report(node)
+      },
+    }
+  },
+}
+
+/** @type {import('eslint').Rule.RuleModule} */
+const oneBeat = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Keep what moves or counts without end to the shared beat' },
+    schema: [],
+    messages: {
+      endless:
+        'This repeats without end by its own clock. Use a CSS animation, which lib/loop-beat.ts keeps to the beat.',
+      timer:
+        'A clock on screen ticks on the beat: use setBeatInterval from lib/beat, or useSeconds.',
+      frames: "This draws without end at the display's rate. Use nextLoopFrame from lib/beat.",
+    },
+  },
+  create(context) {
+    /** @param {any} callee @param {string} name */
+    const calls = (callee, name) =>
+      callee.name === name ||
+      (callee.type === 'MemberExpression' &&
+        /^(window|globalThis)$/.test(callee.object.name) &&
+        callee.property.name === name)
+    /** Whether a function's own body calls a state setter. @param {any} fn */
+    const setsState = (fn) => {
+      const body = fn.body.type === 'BlockStatement' ? fn.body.body : [fn.body]
+      return body.some((/** @type {any} */ part) => {
+        const call = part.type === 'ExpressionStatement' ? part.expression : part
+        return call.type === 'CallExpression' && SETTER_RE.test(call.callee.name ?? '')
+      })
+    }
+    /** The function an argument is or names. @param {any} node @returns {any} */
+    const functionOf = (node) => {
+      if (/^(Arrow)?FunctionExpression$/.test(node?.type)) return node
+      if (node?.type !== 'Identifier') return null
+      let scope = /** @type {any} */ (context.sourceCode.getScope(node))
+      while (scope && !scope.set.has(node.name)) scope = scope.upper
+      const definition = scope?.set.get(node.name)?.defs[0]?.node
+      if (definition?.type === 'FunctionDeclaration') return definition
+      const init = definition?.init
+      return /^(Arrow)?FunctionExpression$/.test(init?.type) ? init : null
+    }
+    return {
+      /** @param {any} node */
+      Property(node) {
+        const name = node.key.name ?? node.key.value
+        if ((name === 'repeat' || name === 'iterations') && node.value.name === 'Infinity') {
+          context.report({ node, messageId: 'endless' })
+        }
+      },
+      /** @param {any} node */
+      CallExpression(node) {
+        const fn = functionOf(node.arguments[0])
+        if (!fn) return
+        if (calls(node.callee, 'setInterval') && setsState(fn)) {
+          context.report({ node, messageId: 'timer' })
+        }
+        if (!calls(node.callee, 'requestAnimationFrame') || fn.body.type !== 'BlockStatement')
+          return
+        const { body } = fn.body
+        const at = body.findIndex(
+          (/** @type {any} */ part) =>
+            part.range[0] <= node.range[0] && node.range[1] <= part.range[1],
+        )
+        // Inside the function it asks for, in a plain statement no return can come before.
+        if (
+          at >= 0 &&
+          body[at].type === 'ExpressionStatement' &&
+          !body
+            .slice(0, at)
+            .some((/** @type {any} */ part) => /\breturn\b/.test(context.sourceCode.getText(part)))
+        ) {
+          context.report({ node, messageId: 'frames' })
+        }
+      },
+    }
+  },
+}
+
 export const rules = {
   'no-color-literals': noColorLiterals,
   'no-unstable-store-selector': noUnstableStoreSelector,
@@ -1093,6 +1409,10 @@ export const rules = {
   'no-raw-error-text': noRawErrorText,
   'shared-parts': sharedParts,
   'no-replacement-text': noReplacementText,
+  'one-way-out': oneWayOut,
+  'child-env': childEnv,
+  'no-bare-watch': noBareWatch,
+  'one-beat': oneBeat,
 }
 
 export default { meta: { name: 'kettu' }, rules }

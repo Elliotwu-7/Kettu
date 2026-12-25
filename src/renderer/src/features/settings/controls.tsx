@@ -22,7 +22,6 @@ import {
 import { useTranslation } from 'react-i18next'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Button, css as buttonCss, type ButtonProps } from '@renderer/components/affect/button'
-import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { css as securityCss } from '@renderer/components/affect/settings-security'
 import { ThemedBadge } from '@renderer/components/ui/badge'
 import { Bar } from '@renderer/components/ui/bar'
@@ -31,6 +30,8 @@ import { ThemedLabelButton } from '@renderer/components/ui/themed-button'
 import { SheetInput } from '@renderer/components/ui/themed-field'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { useUiPart } from '@renderer/components/ui/ui-part'
+import { OriginWords } from '@renderer/features/agents/model-words'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { errorMessage, reloadAppWindow } from '@renderer/lib/host'
 import { usePersistentStyles, type PersistentStyleSheet } from '@renderer/lib/persistent-styles'
 import { LIMIT_TEXT, type LimitLevel } from '@renderer/lib/plan-limit'
@@ -41,6 +42,7 @@ import { useSettingsStore } from '@renderer/stores/settings'
 import { LoadingDots } from './loading'
 
 export { LoadingDots, Skel, type SkelShape } from './loading'
+export { Segmented } from './segmented'
 
 /** A field's label above it, as the Cloudflare account and a custom proxy take them. */
 export const FIELD_LABEL = 'k-field'
@@ -145,49 +147,6 @@ export function SettingSwitch({
       disabled={disabled}
       render={<button {...control} data-checked={checked ? '' : undefined} />}
       fallback={drawn}
-    />
-  )
-}
-
-/** affectUI's Segmented Control; defaults to `lg` (32 px) like the selects beside it. */
-export function Segmented<T extends string | number>({
-  label,
-  value,
-  options,
-  onChange,
-  disabled,
-  size = 'lg',
-  fullWidth,
-  className,
-}: {
-  label: string
-  value: T
-  options: { value: T; label: string; icon?: ReactNode; disabled?: boolean }[]
-  onChange: (value: T) => void
-  disabled?: boolean
-  size?: 'sm' | 'md' | 'lg'
-  fullWidth?: boolean
-  className?: string
-}) {
-  return (
-    <SegmentedControl
-      size={size}
-      variant="tray"
-      fullWidth={fullWidth}
-      className={className}
-      aria-label={label}
-      disabled={disabled}
-      value={String(value)}
-      options={options.map((o) => ({
-        value: String(o.value),
-        label: o.label,
-        icon: o.icon,
-        disabled: o.disabled,
-      }))}
-      onChange={(next) => {
-        const picked = options.find((o) => String(o.value) === next)
-        if (picked && picked.value !== value) onChange(picked.value)
-      }}
     />
   )
 }
@@ -355,11 +314,22 @@ export function Meter({
   )
 }
 
-/** A command as it runs, in the code face on the settings' gray, which can be copied. */
-export function CommandLine({ command, label }: { command: string; label?: string }) {
+/**
+ * A command as it runs, in the code face on the settings' gray, which can be copied. `wrap` shows
+ * all of it, for one that a button beside it runs.
+ */
+export function CommandLine({
+  command,
+  label,
+  wrap = false,
+}: {
+  command: string
+  label?: string
+  wrap?: boolean
+}) {
   const { t } = useTranslation('common')
   return (
-    <span className="k-cmd">
+    <span className={cn('k-cmd', wrap && 'k-cmd--wrap')}>
       <code data-selectable="" title={command}>
         {command}
       </code>
@@ -498,6 +468,8 @@ export function SettingSelect<T extends string>({
     icon?: ReactNode
     /** Quiet inline badge shown next to the chosen value on the trigger (such as a version). */
     meta?: string
+    /** Muted words before the chosen value on the trigger, such as where a model comes from. */
+    lead?: string
     hint?: string
     divider?: boolean
     disabled?: boolean
@@ -523,6 +495,7 @@ export function SettingSelect<T extends string>({
 }) {
   const chosen = options.find((o) => o.value === value)
   const shown = chosen ?? selected
+  const lead = chosen?.lead
   const isPlaceholder = !shown && Boolean(placeholder)
   const isFull = fullWidth || !!className?.split(/\s+/).includes('k-select--full')
   return (
@@ -555,6 +528,7 @@ export function SettingSelect<T extends string>({
           >
             <SelectFace
               mark={shown?.icon}
+              {...(lead ? { lead } : {})}
               value={shown?.label ?? placeholder ?? ''}
               meta={shown?.meta}
               danger={shown?.danger}
@@ -574,14 +548,20 @@ export function SettingSelect<T extends string>({
  */
 export function SelectFace({
   mark,
+  lead,
   value,
+  title,
   meta,
   danger,
   placeholder,
   chevrons,
 }: {
   mark?: ReactNode
+  /** Muted words before the value, such as where a model comes from; cut before the value is. */
+  lead?: string
   value: string
+  /** The whole of it, for a field too narrow to show both. */
+  title?: string
   meta?: string
   danger?: boolean
   /** 仅展示未选占位提示文案时使用较浅文字色。 */
@@ -593,7 +573,9 @@ export function SelectFace({
     <>
       <SecurityStyles />
       {mark && <span className="k-select__lead">{mark}</span>}
+      {lead && <OriginWords origin={lead} title={title} />}
       <span
+        title={title}
         className={cn(
           'k-select__value',
           danger && 'text-danger',
@@ -663,7 +645,7 @@ export function CopyAction({ text, label }: { text: string | (() => string); lab
       label={label}
       icon={copied ? Tick02Icon : Copy01Icon}
       onClick={() => {
-        void navigator.clipboard.writeText(typeof text === 'function' ? text() : text).then(() => {
+        void copyOrTell(typeof text === 'function' ? text() : text, () => {
           setCopied(true)
           setTimeout(() => setCopied(false), 1500)
         })

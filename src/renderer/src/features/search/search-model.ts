@@ -18,6 +18,7 @@ import {
   type GlobalSearchKind,
   type GlobalSearchResults,
   type GlobalSearchScope,
+  type SearchParent,
 } from '@shared/global-search'
 import type { PluginIcon } from '@shared/plugin-slots'
 import type { AgentId } from '@shared/thread'
@@ -47,6 +48,16 @@ export type SearchAction =
   | 'showShortcuts'
   | 'toggleSidebar'
   | 'starKettu'
+  | 'gitCommit'
+  | 'gitCommitAndPush'
+  | 'gitFetch'
+  | 'gitPull'
+  | 'gitPush'
+  | 'gitSwitchBranch'
+  | 'gitNewBranch'
+  | 'gitNextChange'
+  | 'gitPreviousChange'
+  | 'gitInit'
 
 export const SEARCH_ACTIONS: readonly SearchAction[] = [
   'newSession',
@@ -67,6 +78,16 @@ export const SEARCH_ACTIONS: readonly SearchAction[] = [
   'showShortcuts',
   'toggleSidebar',
   'starKettu',
+  'gitCommit',
+  'gitCommitAndPush',
+  'gitFetch',
+  'gitPull',
+  'gitPush',
+  'gitSwitchBranch',
+  'gitNewBranch',
+  'gitNextChange',
+  'gitPreviousChange',
+  'gitInit',
 ]
 
 export type SearchScope = GlobalSearchScope
@@ -108,6 +129,8 @@ export type SearchEntry = EntryBase &
         agentId: AgentId
         hostId: string | null
         archived?: boolean
+        /** The parent an archived sub-session is found by too. */
+        parent?: SearchParent
         /** Summary preloaded from lazy archived search for instant hydration on open. */
         summary?: SessionSummary
       }
@@ -165,6 +188,8 @@ export type SearchEntry = EntryBase &
         kind: 'action'
         action: SearchAction
         shortcut: string | null
+        /** Keeps the row visible while skipping it when the command cannot run right now. */
+        disabled?: boolean
         /** What it does, for an action on what the window shows. */
         run?: () => void
       }

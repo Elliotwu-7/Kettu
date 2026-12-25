@@ -533,10 +533,11 @@
       "legacyDockPinTitle": "Re-pin Kettu to the Dock to keep this icon after quitting",
       "legacyDockPinHint": "Your current Dock pin was created by an older version before the icon plug-in was added. Right-click Kettu in the Dock, uncheck Options › Keep in Dock, then pin it again.",
       "recheckDockPin": "Re-check",
-      "keywords": "app icon dock taskbar window logo kettu ink paper orange flat sheets origami warm night sage indigo rose",
+      "keywords": "app icon dock taskbar window logo kettu ink paper orange flat sheets origami warm night sage indigo rose curled fox tail snow",
       "groups": {
         "classic": "Classic",
-        "origami": "Origami"
+        "origami": "Origami",
+        "curled": "Curled Fox"
       },
       "options": {
         "kettu": "Kettu",
@@ -553,7 +554,11 @@
         "origami-night": "Origami Night",
         "origami-sage": "Origami Sage",
         "origami-indigo": "Origami Indigo",
-        "origami-rose": "Origami Rose"
+        "origami-rose": "Origami Rose",
+        "curled-warm": "Curled Warm",
+        "curled-night": "Curled Night",
+        "curled-snow": "Curled Snow",
+        "curled-ink": "Curled Ink"
       }
     },
     "trayIcon": {
@@ -805,7 +810,7 @@
       "leftNote": "Beside the traffic lights; stays shown when the sidebar is collapsed",
       "leftNoteBand": "At the left edge; stays shown when the sidebar is collapsed",
       "right": "Right",
-      "rightNote": "At the sidebar’s right edge; stays in place when the sidebar is collapsed",
+      "rightNote": "At the sidebar’s right edge; moves beside the left buttons when the sidebar is collapsed",
       "alwaysShown": "Always shown",
       "alwaysShownDescription": "Always shown in the toolbar.",
       "rowDescription": "Shown in the title bar toolbar. Drag in Settings to reorder or move between sides.",
@@ -1026,6 +1031,11 @@
       "name": "Errors",
       "description": "A session failed or an agent stopped."
     },
+    "subSessions": {
+      "name": "Sub-sessions",
+      "description": "A sub-session an agent started finished a turn or failed. Off by default, as its main session gets the result; approvals still notify you.",
+      "keywords": "sub-session subagent child session main silent mute subtask"
+    },
     "botWork": {
       "name": "Bot work sessions",
       "description": "A Bot’s background work session finished a turn or failed. Off by default; Bot chats still notify as usual.",
@@ -1189,15 +1199,10 @@
       "local": "Kettu couldn’t open the sign-in page in your browser."
     },
     "plainText": "This system has no keyring, so the sign-in is stored without the system’s encryption.",
-    "plan": {
-      "name": "Plan",
-      "description": "It sets how many devices can be signed in at once and how much cloud storage the account has.",
-      "keywords": "plan free pro tier limit"
-    },
     "devices": {
       "name": "Devices",
       "description": "Apps and daemons signed in to this account. Sign one out on the website to sign in somewhere else.",
-      "keywords": "devices clients computers signed in limit",
+      "keywords": "devices clients computers signed in plan limit",
       "used": "{{used}} of {{limit}}",
       "manage": "Manage devices"
     },
@@ -1364,7 +1369,7 @@
       "allowedSites": "Always-allowed sites"
     },
     "proxy": {
-      "name": "Proxy",
+      "name": "Browser proxy",
       "description": "Applies only to Kettu’s built-in browser; agents, npx, and updates are unaffected.",
       "catalogDescription": "Configure a proxy for Kettu’s built-in browser independently from agents, npx, and updates. Accepts \"follow\" (follow global), \"direct\" (no proxy), or a custom proxy URL such as http://127.0.0.1:8899.",
       "keywords": "proxy http https socks5 network built-in browser direct bypass whistle charles mitmproxy",
@@ -1596,18 +1601,19 @@
       "custom": "Custom",
       "url": "URL",
       "noProxyFor": "No proxy for",
+      "wrongRanges": "These are not valid address ranges and have no effect: {{entries}}",
       "applyToBrowser": {
         "name": "Apply to built-in browser",
-        "description": "Route Kettu’s built-in browser through this proxy and its bypass list. Local dev servers stay direct. For a separate browser proxy, go to <link>Browser › Proxy</link>.",
-        "overriddenDirect": "The built-in browser is currently set to “No proxy”, so this toggle is overridden. Manage in <link>Browser › Proxy</link>.",
-        "overriddenCustom": "The built-in browser currently uses its own custom proxy ({{url}}), so this toggle is overridden. Manage in <link>Browser › Proxy</link>."
+        "description": "Route Kettu’s built-in browser through this proxy and its bypass list. Local dev servers stay direct. For a separate one, use <link>Browser proxy</link> below.",
+        "overriddenDirect": "The built-in browser is currently set to “No proxy”, so this toggle is overridden. Change it in <link>Browser proxy</link> below.",
+        "overriddenCustom": "The built-in browser currently uses its own custom proxy ({{url}}), so this toggle is overridden. Change it in <link>Browser proxy</link> below."
       },
       "invalid": "Enter a URL such as http://proxy.example.com:8080",
       "socksCredentials": "SOCKS proxies with a username or password are not supported by Electron and break account refresh and remote relay connections. Use Environment & system, an HTTP/HTTPS proxy, or a local unauthenticated SOCKS bridge instead.",
       "environmentNote": "Uses environment proxy variables first, falling back to the system proxy until a URL is in.",
-      "browserFollowNote": "The built-in browser follows the system proxy by default. To set or disable a proxy just for the browser, go to <link>Browser › Proxy</link>.",
-      "browserOverriddenDirectNote": "The built-in browser is currently set to “No proxy” and ignores both this setting and the system proxy. Manage in <link>Browser › Proxy</link>.",
-      "browserOverriddenCustomNote": "The built-in browser currently uses its own custom proxy ({{url}}) and ignores both this setting and the system proxy. Manage in <link>Browser › Proxy</link>.",
+      "browserFollowNote": "The built-in browser follows the system proxy by default. To set or disable a proxy just for the browser, use <link>Browser proxy</link> below.",
+      "browserOverriddenDirectNote": "The built-in browser is currently set to “No proxy” and ignores both this setting and the system proxy. Change it in <link>Browser proxy</link> below.",
+      "browserOverriddenCustomNote": "The built-in browser currently uses its own custom proxy ({{url}}) and ignores both this setting and the system proxy. Change it in <link>Browser proxy</link> below.",
       "test": {
         "button": "Test connection",
         "testing": "Testing proxy connection…",
@@ -1651,6 +1657,12 @@
       "left_other": "{{count}} hours left",
       "delete": "Delete records",
       "deleted": "Detailed records deleted"
+    },
+    "hardwareAcceleration": {
+      "name": "Hardware acceleration",
+      "description": "Draws Kettu with the graphics card. Turn it off if the window flickers, goes blank or Kettu closes by itself. Takes effect after a restart.",
+      "keywords": "gpu graphics card hardware acceleration flicker blank black screen crash rendering",
+      "restart": "Restart"
     },
     "debugMode": {
       "name": "Debug mode",
@@ -1761,6 +1773,7 @@
     },
     "groups": {
       "network": "Network",
+      "graphics": "Graphics",
       "data": "Diagnostics and data",
       "storage": "Storage",
       "danger": "Danger zone"
@@ -1792,6 +1805,7 @@
       "inherited": "Inherited from how Kettu was started.",
       "fallback": "Using a fallback PATH.",
       "reload": "Reload environment",
+      "reloaded": "Environment reloaded",
       "keywords": "PATH shell node npm environment variables"
     },
     "cli": {
@@ -1902,8 +1916,8 @@
     },
     "proxy": {
       "name": "Proxy",
-      "description": "Applies only to this agent. Does not affect Kettu, other agents, npx, or updates.",
-      "catalogDescription": "Override the proxy for this agent without affecting Kettu, other agents, npx, or updates. Set \"follow\" (follow global), \"direct\" (no proxy), or a custom proxy URL such as http://proxy.example.com:8080.",
+      "description": "Applies only to this agent, including installing and updating it. Does not affect Kettu, other agents, or npx.",
+      "catalogDescription": "Override the proxy for this agent, including installing and updating it, without affecting Kettu, other agents, or npx. Set \"follow\" (follow global), \"direct\" (no proxy), or a custom proxy URL such as http://proxy.example.com:8080.",
       "keywords": "proxy network http https socks5 direct bypass agent no proxy",
       "follow": "Follow global",
       "direct": "No proxy",
@@ -2033,11 +2047,14 @@
       "progressBody": "Running sessions keep going.",
       "failedTitle": "Update failed",
       "failedBody": "The current version still works. Check Advanced › Proxy if the network is the problem, then retry.",
+      "failedBroken": "The update did not finish and {{name}} cannot run now. Reinstall it as this page offers, or retry the update.",
       "doneTitle": "{{name}} is updated",
       "doneBody": "{{name}} uses the new version from its next start."
     },
     "task": {
-      "dismiss": "Dismiss"
+      "dismiss": "Dismiss",
+      "tryAgain": "Try again",
+      "proxySettings": "Proxy settings"
     },
     "install": {
       "button": "Install",
@@ -2063,6 +2080,11 @@
     "onHarness": "on {{harness}}",
     "openHarness": "Open {{harness}} in Harnesses",
     "mcpServers": {
+      "limit": {
+        "copy": " {{agent}} may also run the servers in its own configuration, which Kettu cannot turn off: tools you turn off in the Marketplace stay usable through a copy there.",
+        "alias": " If {{agent}}’s own configuration has one of them under another name, Kettu cannot turn that copy off, and tools you turn off in the Marketplace stay usable through it.",
+        "extension": " If another MCP extension is installed in {{agent}}, Kettu cannot turn off the servers in its own configuration, and tools you turn off in the Marketplace stay usable through a copy there."
+      },
       "name": "MCP servers",
       "description": "Kettu’s own server and the ones you install. Manage them in Marketplace.",
       "open": "Open Marketplace"
@@ -2624,7 +2646,7 @@
       "unread": "Shows once {{name}} has started.",
       "hint": "{{name}} signs in to each provider itself: Add provider opens {{name}} in a terminal, where /login signs in to a subscription or an API key is set. Kettu never sees the credentials.",
       "title": "Model providers",
-      "sectionSubtitle": "All on by default. Turn off what you do not want in {{agent}}",
+      "sectionSubtitle": "Turn on the ones to use in {{agent}}",
       "pickButton": "Choose providers",
       "emptyTitle": "No model providers selected",
       "emptyCatalogLead": "No model providers added yet. Pick one to add and enable it right here:",
@@ -2980,12 +3002,13 @@
     "browser": "The built-in browser, the desktop browser connection, sign-ins, how links open and site data.",
     "browserWeb": "Links in agents’ replies open in a new tab.",
     "harnesses": "The programs agents run on: Claude Code, Codex and the rest. Kettu uses what is already on your computer, and installs a copy only when there is none.",
-    "providers": "Ready once added: the models of every provider that is on show up in each agent’s model menu.",
-    "providers_web": "Ready once added: the models of every provider that is on show up in each agent’s model menu on {{host}}. API keys stay encrypted on {{host}}.",
+    "providers": "Third-party APIs and local proxies. Choose which agents show each one’s models.",
+    "providers_web": "Third-party APIs and local proxies on {{host}}. Choose which agents show each one’s models. API keys stay encrypted on {{host}}.",
     "memory": "What agents learn about you and about each project, kept on this computer and handed to every agent.",
     "memory_web": "What agents learn about you and about each project, kept on {{host}} and handed to every agent there.",
     "hosts": "Other computers running Kettu that this one connects to. Their sessions show up in your sidebar.",
     "hostsWeb": "The computer this page connects to. Its sessions, projects and agents stay on it; here is only how this browser reaches it.",
+    "hostsWebSeveral": "The computers this page connects to, shown together in the sidebar. Their sessions, projects and agents stay on them; here is only how this browser reaches them.",
     "devices": "Simulators and phones agents may use without asking.",
     "ssh-servers": "Servers your agents can sign in to and run commands on.",
     "computer-use": "Lets agents read and drive the desktop apps of this computer, one app and one session at a time.",
@@ -3237,11 +3260,20 @@
       "otherKettuUnnamed": "Published with another Kettu account. Sign in with that account to change it.",
       "signedOut": "Sign in to Kettu with the account that published it to change it.",
       "cloudOff": "Kettu cloud is off on this computer. Unpublish this page at kettu.sh.",
-      "otherAccountBadge": "Another account"
+      "otherAccountBadge": "Another account",
+      "unanswered": "No page is confirmed. A publish got no answer: check it in that artifact’s Share panel."
     },
     "none": {
       "title": "Sharing needs the desktop app",
       "body": "Kettu’s desktop app publishes artifacts, and {{host}} runs Kettu without it."
+    },
+    "unlinked": {
+      "title": "Not linked to an artifact",
+      "description": "Pages in your Kettu account that don’t belong to any artifact on this computer. They may be from another computer or an earlier version.",
+      "description_web": "Pages in your Kettu account that don’t belong to any artifact on {{host}}. They may be from another computer or an earlier version.",
+      "published": "Published {{ago}}",
+      "open": "Open",
+      "stopBody": "The link stops opening for everyone, also if another computer published the page. This can’t be undone."
     }
   },
   "hosts": {
@@ -3273,7 +3305,6 @@
     },
     "hostname": "Hostname: {{hostname}}",
     "version": "Kettu {{version}}",
-    "versionOlder": "Kettu {{version}} (older)",
     "via": {
       "direct": "Direct",
       "directAt": "Direct · {{address}}",
@@ -3300,7 +3331,6 @@
       "communityAt": "Sponsor Relay Pool · {{region}}",
       "communityShort": "Sponsor Pool · {{region}}",
       "ownRelayShort": "Self-hosted · {{name}}",
-      "multiRelayBadge": "{{count}} relays",
       "multiRelayCount": "{{count}} relays configured"
     },
     "relayNodes": {
@@ -3407,7 +3437,7 @@
         "stopped_externally": "Stopped externally"
       }
     },
-    "note": "To reach this computer from a phone or another computer, click “Connect phone…” above or open <link>Remote control</link>. “Add computer…” is for pairing links and SSH.",
+    "note": "To reach this computer from a phone or another computer, open <link>Remote control</link>. “Add computer…” is for pairing links and SSH.",
     "plainTextKey": "The key this computer connects to other hosts with is kept in a file only you can read, because the system has no keyring.",
     "otherAccount": {
       "title_one": "{{count}} computer of another account",
@@ -3439,7 +3469,7 @@
       "signed_out": "This code reaches its host through the Kettu relay, which needs a Kettu account. Sign in here in Settings › Account, then try again.",
       "self": "This is this computer’s own pairing code. To connect another device to this computer, scan or paste it on that device.",
       "other_host": "This pairing link is for a different computer, not {{name}}. Open Add device on {{name}} and paste that link instead.",
-      "device_limit": "Your account has reached its device limit. Sign out an existing device or upgrade your plan, then try again.",
+      "device_limit": "Your account has reached its device limit. Sign out a device you no longer use, then try again.",
       "update_client": "Kettu on this computer is too old for this host. Update it and try again.",
       "update_host": "Kettu on the host is too old for this computer. Update it there and try again.",
       "retry": "Retry",
@@ -3587,7 +3617,6 @@
         "name": "Relay preference",
         "description": "This computer has both the Kettu relay and its own relay. Choose how to route connections.",
         "auto": "Auto",
-        "own": "Prefer own",
         "official": "Kettu relay only",
         "noteAuto": "Direct LAN is always tried first. Otherwise Kettu picks the fastest path between Kettu relay and own relays with automatic failover.",
         "noteOwn": "Prefer {{name}}’s own relay; automatically falls back to the Kettu relay if unreachable (direct LAN always comes first).",
@@ -3596,7 +3625,6 @@
         "follow": "Follow host",
         "prefer": "Prefer",
         "preferList": "Preferred relay for this computer",
-        "preferTarget": "Prefer {{target}}",
         "noteFollow": "Follows {{name}}’s configured relay priority and failover order (Direct LAN always comes first).",
         "notePrefer": "Prioritizes {{target}} when relaying to {{name}}, automatically failing over to other configured relays if unavailable (Direct LAN always comes first)."
       },
@@ -3775,24 +3803,31 @@
       "self": "This browser on {{name}}",
       "nameDescription": "{{name}} lists this browser under this name.",
       "nameOffline": "{{name}} lists this browser under this name, which can be changed while this page is connected.",
+      "relayAway": "Offline · cannot reach the relay",
+      "outdated": {
+        "state": "Reload this page",
+        "title": "Reload this page",
+        "body": "Kettu on {{name}} no longer takes this page’s version. Reload the page for the newest one.",
+        "action": "Reload"
+      },
       "forget": {
         "name": "Remove {{name}} from this browser",
         "description": "Clears what this browser keeps to connect to {{name}} and goes back to pairing; the sessions and projects on {{name}} stay as they are.",
+        "descriptionSeveral": "Clears what this browser keeps to connect to {{name}} and goes on with the other computers; the sessions and projects on {{name}} stay as they are.",
         "keywords": "forget remove disconnect pair again",
         "button": "Remove…",
         "title": "Remove {{name}} from this browser?",
         "body": "Clears this browser’s connection data for {{name}} and returns to the pairing page.",
+        "bodySeveral": "Clears this browser’s connection data for {{name}}. The page goes on with the other computers.",
         "confirm": "Remove",
         "keepsList": "This browser in {{name}}’s device list, until removed there"
       },
       "others": {
         "name": "Other computers",
-        "description": "The other computers this browser is paired with for this account. Open one to use it here in place of {{name}}.",
+        "description": "The other computers this browser is paired with, shown beside {{name}} in the sidebar.",
         "keywords": "computers hosts switch open other add pair",
-        "open": "Open",
         "add": "Add a computer…",
         "addDescription": "Pair this browser with another computer signed in to this account.",
-        "descriptionRelay": "The other computers this browser is paired with through this relay. Open one to use it here in place of {{name}}.",
         "addDescriptionRelay": "Pair this browser with another computer that uses this relay."
       }
     },
@@ -4105,20 +4140,48 @@
       "description": "What your devices show for it."
     },
     "remoteDesktop": {
-      "name": "Remote Desktop",
-      "description": "View and control this computer’s screen from your paired devices over an end-to-end encrypted stream.",
-      "keywords": "remote desktop screen share control vnc rdp stream marketplace plugin",
-      "manage": "Manage in Marketplace",
-      "install": "Install in Marketplace",
-      "openAria": "Manage Remote Desktop in Marketplace",
-      "installAria": "Open Marketplace to install Remote Desktop",
-      "status": {
-        "notInstalled": "Not installed · Available in Marketplace › Discover › Plugins",
-        "permissionsRequired": "Permissions required · Grant Screen Recording & Accessibility in Marketplace",
-        "off": "Off · Enable in Marketplace to allow paired devices to view or control this screen",
-        "ready": "Ready · Paired devices can view and control this screen",
-        "connected_one": "Connected · {{count}} viewer active",
-        "connected_other": "Connected · {{count}} viewers active"
+      "group": "Remote Desktop",
+      "name": "Allow remote control of this computer",
+      "description": "Your paired devices can see this screen and control it. Only you can turn this on, at this computer.",
+      "keywords": "remote desktop screen share control view vnc rdp phone",
+      "connected_one": "{{count}} device is connected.",
+      "connected_other": "{{count}} devices are connected.",
+      "stop": "Stop from anywhere:",
+      "noProgram": "This build of Kettu cannot share this computer’s screen.",
+      "needsRemote": "Remote access is off, so your devices cannot reach this computer yet.",
+      "screenRecording": {
+        "name": "Screen Recording",
+        "description": "Shows this screen on your devices. macOS asks for it for Kettu.",
+        "keywords": "remote desktop permission screen recording macos privacy"
+      },
+      "accessibility": {
+        "name": "Accessibility",
+        "description": "Lets your devices move the pointer and type. macOS asks for it for Kettu.",
+        "keywords": "remote desktop permission accessibility macos privacy keyboard mouse"
+      },
+      "quality": {
+        "name": "Picture quality",
+        "description": "What a new connection starts with. It can be changed while connected.",
+        "keywords": "remote desktop quality smooth sharp resolution",
+        "smooth": "Smooth",
+        "auto": "Auto",
+        "crisp": "Crisp",
+        "native": "Native"
+      },
+      "lock": {
+        "name": "Lock the screen when a session ends",
+        "description": "Locks this computer once the last device that controlled it disconnects.",
+        "keywords": "remote desktop lock screen disconnect"
+      },
+      "clipboard": {
+        "name": "Share the clipboard",
+        "description": "Text copied here or on the device that controls this computer can be pasted on the other. Text a password manager marks as private stays where it is.",
+        "keywords": "remote desktop clipboard copy paste text sync"
+      },
+      "modifiers": {
+        "name": "Match shortcut keys between systems",
+        "description": "Command on a Mac works as Ctrl on Windows, and the other way round.",
+        "keywords": "remote desktop modifier keys command control ctrl shortcut"
       }
     },
     "devices": {
@@ -4712,6 +4775,11 @@
       "check": "Check that {{name}} shows the same code.",
       "reject": "Don’t add",
       "waiting": "Waiting for {{name}} to confirm the code…",
+      "adding": "Adding {{name}}…",
+      "addedAnyway": "“{{name}}” had already been added",
+      "lost": "Lost the connection to {{host}}, which may still add {{name}}",
+      "mayAdd": "Couldn’t take that back. This computer may still add {{name}}",
+      "mayAddOn": "Couldn’t take that back. {{host}} may still add {{name}}",
       "ended": {
         "cancelled": "{{name}} stopped asking to connect",
         "expired": "The request from {{name}} expired",
@@ -4756,9 +4824,9 @@
       "twoRelays": "{{first}}, {{second}}",
       "relaysAndMore_one": "{{name}} and {{count}} more",
       "relaysAndMore_other": "{{name}} and {{count}} more",
-      "zoneIn": "Devices connected to this computer",
-      "zoneInOther": "Devices connected to <name>{{name}}</name>",
-      "zoneOut": "Your other computers",
+      "zoneIn": "Connected to this computer",
+      "zoneInOther": "Connected to <name>{{name}}</name>",
+      "zoneOut": "Connected from this computer",
       "accountComputer": "Computer of the same account",
       "account": {
         "available": "Not connected yet",
@@ -4859,6 +4927,8 @@
         "in": "Connects to this computer",
         "to": "Connects to {{name}}",
         "both": "Connected both ways",
+        "alsoIn": "Also connects to this computer",
+        "alsoOut": "Also connected from this computer",
         "e2e": "End-to-end encrypted",
         "relayLinks_one": "{{count}} connection through it",
         "relayLinks_other": "{{count}} connections through it",
@@ -4988,6 +5058,14 @@
     "cleared": "Kettu’s record is cleared"
   },
   "harnesses": {
+    "broken": {
+      "reinstall": "Reinstall",
+      "tryAgain": "Try again",
+      "output": "Full output",
+      "copyOutput": "Copy the full output",
+      "incomplete": "Files of this install of {{name}} are missing. Reinstall it, then try again.",
+      "node": "{{name}} may not run on this version of Node.js. Install the version it asks for, or reinstall {{name}}, then try again."
+    },
     "groups": {
       "installed": "Installed",
       "notInstalled": "Not installed"
@@ -5147,9 +5225,8 @@
     "updateAvailable": "Update available {{version}}",
     "updateAvailableGeneric": "Update available",
     "checkUpdates": {
-      "group": "Updates",
       "name": "Check for agent updates",
-      "description": "Kettu looks for new versions of your agents once a day and tells you when there is one. Turned off, it does not check, notify you or show badges, and the copies it installed stay on their version. You can still check here yourself.",
+      "description": "Kettu looks for new versions of your agents once a day and tells you when there is one. Turned off, it does not check, notify you or show badges, and the copies it installed stay on their version. You can still check on the Harness page yourself.",
       "keywords": "update version check notify badge reminder harness agent"
     }
   },
@@ -5474,6 +5551,12 @@
       "changePassword": "Change password…",
       "changeSignIn": "Change sign-in…"
     },
+    "syncedKey": {
+      "title": "Host key differs on another computer",
+      "body": "This computer trusts <code1>{{here}}</code1>, {{device}} trusts <code2>{{there}}</code2>. Both stay as they are, and this server is not synced until you choose. Check with the server which one is right.",
+      "keep": "Keep this computer’s",
+      "take": "Use the other one"
+    },
     "edit": {
       "hostKeyUnchecked": "Not checked yet.",
       "trustedInKnownHosts": "Trusted in {{path}}.",
@@ -5797,9 +5880,6 @@
       "notConnected": "No agent uses it yet",
       "localStopped": "Not running",
       "noBalance": "—",
-      "turnedOn_one": "No agent used {{names}} before. It is in the model menu now.",
-      "turnedOn_other": "No agent used {{names}} before. They are in the model menu now.",
-      "turnedOnRead": "Got it",
       "switchedOff": "Off",
       "noneInMenu": "No models in the menu",
       "modelsNamed_one": "{{model}}",
@@ -5809,7 +5889,7 @@
       "newCount_one": "{{count}} new",
       "newCount_other": "{{count}} new",
       "colInMenu": "Models in the menu",
-      "emptySubtitle": "Use your own API keys or a local proxy. Once added, the models show up in every agent’s model menu."
+      "emptySubtitle": "Use your own API keys or a local proxy, and choose the agents that show its models in their menus."
     },
     "catalog": {
       "searchPlaceholder": "Search {{count}} providers or model names (e.g. deepseek, claude, gemini)…",
@@ -5885,12 +5965,23 @@
       "gone": "No longer offered",
       "show": "Show",
       "showPrice": "Price",
-      "showPriceHint": "Input / output, per million tokens",
+      "showPriceHint": "Input / output, per million tokens; ≈ is the maker’s list price",
       "showContext": "Context length",
-      "perMillion": "{{amount}} / 1M tokens",
       "context": "Context",
       "inputPrice": "Input",
       "outputPrice": "Output",
+      "maxOutput": "Max output",
+      "reasoning": "Reasoning",
+      "levelSeparator": ", ",
+      "images": "Image input",
+      "supported": "Yes",
+      "notSupported": "No",
+      "price": "Price",
+      "listPrice": "Maker’s list price",
+      "perMillionTokens": "per 1M tokens",
+      "listPriceHint": "This provider may charge a different price.",
+      "cacheReadPrice": "Cache read",
+      "cacheWritePrice": "Cache write",
       "editNamed": "Edit {{model}}",
       "otherMakers": "Other",
       "matches_one": "{{count}} match",
@@ -6027,12 +6118,6 @@
         "sourceCustom": "Custom",
         "reasoning": "Reasoning"
       },
-      "usedBy": {
-        "group": "Used in",
-        "description": "Choose which agents use this provider on each agent’s page; click a row to open it.",
-        "empty": "No agents use this provider yet.",
-        "allEnabledModels": "All enabled models available"
-      },
       "remove": {
         "group": "Remove",
         "label": "Remove this provider",
@@ -6044,6 +6129,17 @@
       "offEverywhere": "Off, in no menu",
       "rename": "Rename",
       "pluginNote": "Its key and address are set in the plugin. An agent uses it once you turn it on for that agent."
+    },
+    "agents": {
+      "title": "Used in",
+      "count_one": "{{selected}} of {{count}} agent",
+      "count_other": "{{selected}} of {{count}} agents",
+      "turnOnAll": "Turn on for all",
+      "turnOffAll": "Turn off for all",
+      "none": "No agent here can use it yet.",
+      "addHint": "Optional, change it any time",
+      "turnOnFailed": "Couldn’t turn it on for {{agents}}: {{error}}",
+      "turnOffFailed": "Couldn’t turn it off for {{agents}}: {{error}}"
     },
     "add": {
       "title": "Add provider",
@@ -6246,7 +6342,10 @@
       "providerRemoved": "{{name}} removed",
       "providerAdded_one": "{{name}} added. {{count}} model is in the menu.",
       "providerAdded_other": "{{name}} added. {{count}} models are in the menu.",
-      "chooseModel": "Choose a model"
+      "chooseModel": "Choose a model",
+      "addedOff": "{{name}} added. Choose the agents that use it.",
+      "addedNotOn": "{{name}} added, but it couldn’t be turned on for {{agents}}: {{error}}",
+      "chooseAgent": "Choose agents"
     },
     "newModels": {
       "title": "When new models come out",
@@ -6283,9 +6382,6 @@
   },
   "sync": {
     "keywords": "cloud sync e2ee encryption recovery key master gate approval conflict snapshot rollback settings themes skills mcp workflows commands roles plugins bot routines ssh providers vault",
-    "badges": {
-      "pro": "Pro"
-    },
     "age": {
       "justNow": "just now",
       "minutesAgo": "{{count}} min ago",
@@ -6330,6 +6426,10 @@
       "conflictSummary": "{{title}} was edited both here and on “{{remote}}”",
       "unnamedComputer": "another computer",
       "compareConflicts": "Compare",
+      "pausedTitle_one": "{{count}} item is no longer synced automatically: {{names}}",
+      "pausedTitle_other": "{{count}} items are no longer synced automatically: {{names}}",
+      "badgePaused": "Paused",
+      "pausedDesc": "It kept changing back and forth between your computers. Set it as you want it on one of them, then sync now. The rest syncs as usual.",
       "handoffTitle": "Key transfer request from another device",
       "handoffSummary": "From {{device}} · Security code {{code}}",
       "verifyHandoff": "Verify code"
@@ -6438,9 +6538,9 @@
     },
     "backend": {
       "group": "Storage backend & live relay push",
-      "description": "Uses Kettu’s official zero-knowledge vault (included on Free 1 GB & Pro 20 GB), your own self-hosted relay, or a community storage backend plugin.",
+      "description": "Uses Kettu’s official zero-knowledge vault (included with every account), your own self-hosted relay, or a community storage backend plugin.",
       "storageName": "Offline encrypted vault backend",
-      "storageDesc": "Official zero-knowledge R2 storage included on both Free (1 GB) and Pro (20 GB) accounts.",
+      "storageDesc": "Official zero-knowledge R2 storage, included with every account.",
       "ownRelayStorageDesc": "Stores end-to-end encrypted ciphertext on your own self-hosted kettu-relay without requiring a Kettu account.",
       "manageRelay": "Relay settings",
       "pluginStorageDesc": "Stores end-to-end encrypted ciphertext in the selected third-party backend plugin—works offline from official cloud storage.",
@@ -6498,10 +6598,8 @@
     },
     "free": {
       "heroGroup": "Sign in or pick a backend",
-      "proTitle": "End-to-end encrypted cloud sync is free for every account",
-      "proDesc": "Sign in to enable Kettu Cloud zero-knowledge sync (Free 1 GB / Pro 20 GB), or use your self-hosted relay or a third-party storage plugin below.",
       "signedOutTitle": "Sign in for free Kettu Cloud E2EE sync, or use your own backend",
-      "signedOutDesc": "Config sync requires a storage backend. Sign in to use Kettu Cloud zero-knowledge sync (Free 1 GB / Pro 20 GB), or configure a self-hosted relay or third-party storage plugin (Git / WebDAV / S3) below.",
+      "signedOutDesc": "Config sync requires a storage backend. Sign in to use Kettu Cloud zero-knowledge sync, or configure a self-hosted relay or third-party storage plugin (Git / WebDAV / S3) below.",
       "signInAction": "Sign in to Kettu",
       "useOwnRelay": "Use self-hosted relay",
       "upgradePro": "Manage storage",
@@ -6645,6 +6743,7 @@
       "sessions": "Sessions",
       "composer": "Composer",
       "terminal": "Terminal",
+      "git": "Git",
       "inApp": "In app"
     },
     "global": {
@@ -6743,6 +6842,22 @@
       "toggleTerminal": {
         "name": "Show or hide terminal",
         "description": "Toggle the built-in terminal for the current workspace."
+      },
+      "gitCommit": {
+        "name": "Commit",
+        "description": "Commit ticked changes while the Git pane has focus."
+      },
+      "gitCommitAndPush": {
+        "name": "Commit and push",
+        "description": "Commit ticked changes and push while the Git pane has focus."
+      },
+      "gitNextChange": {
+        "name": "Next change",
+        "description": "Jump to the next change in the open diff tab, continuing to the next file at the end."
+      },
+      "gitPreviousChange": {
+        "name": "Previous change",
+        "description": "Jump to the previous change in the open diff tab, continuing to the previous file at the start."
       }
     },
     "builtin": {
@@ -6954,6 +7069,14 @@
     "notDetected": "Not detected",
     "migrateButton": "Migrate…",
     "chooseFolderButton": "Choose folder…",
+    "checkFailed": "Couldn’t check whether migration is available.",
+    "unavailable": {
+      "pill": "Not available yet",
+      "source": "This version of Kettu can’t migrate from {{tool}} yet.",
+      "source_web": "The version of Kettu on {{host}} can’t migrate from {{tool}} yet.",
+      "instead": "Migrating from other tools is not available yet. For now, open a project folder from the sidebar, or import a migration folder, a Bot export or local CLI sessions here.",
+      "instead_web": "Migrating from other tools is not available on {{host}} yet. For now, open a project folder from the sidebar, or import a migration folder, a Bot export or local CLI sessions here."
+    },
     "sources": {
       "orca": {
         "name": "Orca",
@@ -6992,6 +7115,7 @@
       "cachedDescription": "Downloaded on demand and verified before execution. Automatically cleared after migration finishes.",
       "emptyTitle": "No cached migrator",
       "emptyDescription": "Downloaded on demand (~30 KB) when you start a migration and cleared automatically when finished.",
+      "unavailableDescription": "Nothing is downloaded while migration is not available.",
       "clearButton": "Clear cache",
       "clearedToast": "Migrator cache cleared"
     },

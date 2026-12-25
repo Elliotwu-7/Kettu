@@ -1271,6 +1271,36 @@ describe('AgentProviderManager 纯静态直连与 OpenCode 进程注入', () => 
     )
     expect(recovered).toBe('ok')
     expect(seenModels).toEqual([undefined, 'gpt-6.2-sol'])
+
+    // A refused fast model gives way to the main one, and is not asked first again.
+    persisted.codex = {
+      bindings: [
+        { providerId: 'custom-codex', mainModel: 'gpt-6.2-sol', fastModel: 'gpt-6.2-mini' },
+      ],
+    }
+    const task = {
+      agentId: 'codex' as const,
+      model: { small: true, model: null },
+      missingOfficialSignIn: true,
+    }
+    const run = async (error: Error, on = 'gpt-6.2-mini'): Promise<string[]> => {
+      const asked: string[] = []
+      await manager
+        .runLightTaskWithProvider(task, async (launch) => {
+          const model = launch?.codexThreadConfig?.model ?? ''
+          asked.push(model)
+          if (model === on) throw error
+        })
+        .catch((thrown: unknown) => expect(thrown).toBe(error))
+      return asked
+    }
+    const quota = new AgentRequestError('agent_error', '429 {"code":"insufficient_quota"}')
+    expect(await run(quota)).toEqual(['gpt-6.2-mini'])
+    const refused = new AgentRequestError('agent_error', '404 {"code":"model_not_found"}')
+    expect(await run(refused)).toEqual(['gpt-6.2-mini', 'gpt-6.2-sol'])
+    expect(await run(refused)).toEqual(['gpt-6.2-sol'])
+    codexProvider.modelsCheckedAt = 5
+    expect(await run(refused)).toEqual(['gpt-6.2-mini', 'gpt-6.2-sol'])
   })
 
   it('auto-injects and maintains config.toml for added Codex agents while keeping default Codex untouched (#5779)', async () => {
@@ -1371,16 +1401,6 @@ describe('AgentProviderManager 纯静态直连与 OpenCode 进程注入', () => 
         terminalEvents.push({ agentId, cleared })
       },
     })
-
-    // 0. A provider the agent was given by default never reaches its config.toml.
-    await manager.bindByDefault('codex~acct1', ['acct-a', 'acct-b'])
-    expect(persisted['codex~acct1']?.bindings).toEqual([
-      { providerId: 'acct-a', terminal: { enabled: false }, auto: true },
-      { providerId: 'acct-b', terminal: { enabled: false }, auto: true },
-    ])
-    await expect(readFile(path.join(addedDir, 'config.toml'), 'utf8')).rejects.toThrow()
-    await manager.setSelectedProviders('codex~acct1', [])
-    terminalEvents.length = 0
 
     // 1. Binding a provider to an added Codex agent injects config.toml into its configDir.
     await manager.setSelectedProviders('codex~acct1', [{ providerId: 'acct-a' }])
@@ -1711,13 +1731,6 @@ describe('AgentProviderManager 纯静态直连与 OpenCode 进程注入', () => 
       ],
       defaultSelection: { kind: 'provider', providerId: 'new', model: 'model-a' },
     })
-
-    // One that is gone is never given to an agent.
-    await manager.bindByDefault('claude-code', ['gone'])
-    expect(persisted['claude-code']?.bindings.map((b) => b.providerId)).toEqual([
-      'new',
-      'same-name',
-    ])
 
     // With the list unread, changing one provider does not take the others away.
     listed.delete('new')
@@ -2241,7 +2254,6 @@ describe('AgentProviderManager 纯静态直连与 OpenCode 进程注入', () => 
 
     const turnOn: Record<string, () => Promise<unknown>> = {
       switch: () => manager.setSelectedProviders('claude-code', [{ providerId: 'magpie' }]),
-      default: () => manager.bindByDefault('claude-code', ['magpie']),
       import: async () => {
         const [found] = await manager.discoverForAgent('claude-code')
         return manager.importDiscoveredProvider({

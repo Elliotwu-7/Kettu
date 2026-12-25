@@ -9,11 +9,11 @@ import {
   encodeProviderModelChoice,
   isKettuManagedModelChoice,
   providerEffortOptionId,
-  providerModelEffortLevels,
   resolveProviderRoute,
   supportsModelProviders,
   type AgentProvidersConfig,
 } from '@shared/agent-providers'
+import { providerLevelsUnknown, providerStartLevels } from '@shared/provider-start-levels'
 import { harnessOf } from '@shared/agents'
 import { carriedLevel, modelHasNoLevels } from '@shared/effort'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
@@ -28,6 +28,7 @@ import { findSpeedOption, modelHasNoSpeeds, speedValueForOption } from '@shared/
 import type { CustomModelTier, StepPick } from '@shared/workflow'
 import {
   applyFastOption,
+  applyStepTier,
   explicitFastFromValues,
   fallbackFastOptionId,
   fastValueFromConfig,
@@ -178,14 +179,22 @@ export function workflowAgents(sources: WorkflowAgentSources): WorkflowAgent[] {
             seenProviderChoices.add(encoded)
             const rawName = entry.name?.trim()
             const display = rawName && rawName !== entry.id ? rawName : entry.id
-            const levels = providerModelEffortLevels(status.harnessId, entry)
+            const view = { providerId: provider.id, model: entry.id }
+            const unknown = providerLevelsUnknown(
+              status.harnessId,
+              view,
+              provider,
+              options ?? undefined,
+            )
             const tier = tiers[`${status.id}:${encoded}`] ?? tiers[`${status.id}:${entry.id}`]
             providerModels.push({
               value: encoded,
               name: `${provider.name} · ${display}`,
               modelId: entry.id,
               note: null,
-              efforts: levels,
+              efforts: unknown
+                ? null
+                : providerStartLevels(status.harnessId, view, provider, options?.levels),
               ...(tier ? { tier } : {}),
               ...(binding.auto && hasOwnModels ? { byDefault: true } : {}),
             })
@@ -389,7 +398,12 @@ export function optionsOfPick(
       }
     }
   }
-  if (typeof pick.fast === 'boolean') {
+  if (pick.serviceTier) {
+    for (const key of ['fast-mode', 'service-tier', 'fast'] as const) delete out[key]
+    if (!isProviderModel) {
+      applyStepTier(out, options, targetModel, pick.serviceTier, fallback.fast)
+    }
+  } else if (typeof pick.fast === 'boolean') {
     const speedOpt = isProviderModel ? undefined : ownSpeedOption(options, targetModel)
     const speedConfig = speedOpt ? [speedOpt] : options?.config
     // Clear any peer speed key copied by configuredFallbackOptions before writing the explicit pin.

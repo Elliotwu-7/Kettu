@@ -41,6 +41,7 @@ import { SystemLogo } from '@renderer/components/system-logo'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { openLinkIn } from '@renderer/features/session/open-link'
 import {
   canOpenForwardInBuiltInBrowser,
@@ -73,6 +74,8 @@ import {
 } from './ssh-format'
 import type { SshConfigDiscovery } from './ssh-import-tab'
 import { SshPasswordDialog } from './ssh-password-dialog'
+import { SshSyncedKeyNotice } from './ssh-synced-key'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
 import './ssh-servers.css'
 
 const CHECK_CONCURRENCY = 4
@@ -207,8 +210,8 @@ export function SshServersBody() {
 
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
-    return () => window.clearInterval(timer)
+    const timer = setBeatInterval(() => setNow(Date.now()), 30_000)
+    return () => clearBeat(timer)
   }, [])
 
   const loadDiscovery = useCallback(() => {
@@ -467,9 +470,8 @@ export function SshServersBody() {
       openLinkIn(forward.previewUrl, 'session', forward.sessionId)
       return
     }
-    void navigator.clipboard?.writeText(forward.previewUrl).then(
-      () => toast(t('sshServers.toast.forwardCopied', { url: forward.previewUrl })),
-      (err: unknown) => toast(formatSshDialogError(err)),
+    void copyOrTell(forward.previewUrl, () =>
+      toast(t('sshServers.toast.forwardCopied', { url: forward.previewUrl })),
     )
   }
   const handleStopForward = async (forward?: SshPortForward): Promise<void> => {
@@ -1025,10 +1027,7 @@ function ServerRow({
       expected ? `${t('sshServers.fingerprint.expected')}: ${expected.fingerprint}` : null,
       offered ? `${t('sshServers.fingerprint.received')}: ${offered.fingerprint}` : null,
     ].filter(Boolean)
-    void navigator.clipboard.writeText(lines.join('\n')).then(
-      () => toast(t('sshServers.toast.copiedBoth')),
-      (err: unknown) => toast(formatSshDialogError(err)),
-    )
+    void copyOrTell(lines.join('\n'), () => toast(t('sshServers.toast.copiedBoth')))
   }
 
   const trustEntry = offered
@@ -1217,6 +1216,8 @@ function ServerRow({
           {rawPanel}
         </div>
       )}
+
+      <SshSyncedKeyNotice server={server} />
     </div>
   )
 }

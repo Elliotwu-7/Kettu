@@ -2,7 +2,14 @@
 // 仅直连上游（或用户自用的本地反代如 Magpie / CLIProxy），不包含内置本地网关概念。
 
 import { canonicalClaudeModel, harnessOf } from './agents'
+import { documentedClaudeEfforts } from './claude-efforts'
 import { carriedEffort, modelHasNoLevels } from './effort'
+import {
+  hasOwnLevels,
+  listedByOpenCode,
+  providerStartLevels,
+  type EffortProvider,
+} from './provider-start-levels'
 import {
   defaultProviderModelId,
   isLoopbackUrl,
@@ -48,7 +55,10 @@ export interface AgentProviderBinding {
   terminal?: AgentProviderTerminalConfig
   /** Whether Kettu converts protocols locally when agent and provider differ; defaults to true when absent. */
   convert?: boolean
-  /** Turned on with the provider rather than by the user, so nothing automatic picks from it. */
+  /**
+   * Turned on by a version that did so for every provider, not by the user, so nothing automatic
+   * picks from it. No longer set.
+   */
   auto?: boolean
 }
 
@@ -107,6 +117,8 @@ export interface PendingProviderSwitch {
   target: SessionProviderTarget
   targetProviderName: string
   targetModel: string
+  /** Chosen model option value sent to the host on handoff to the agent's own account. */
+  targetModelValue?: string
   mode: 'same-protocol' | 'handoff'
   reason?: 'protocol' | 'thinking-format' | 'official-boundary'
   /** 切换前的目标，便于用户在发出下一轮前撤销。 */
@@ -964,7 +976,7 @@ export function decodeProviderModelChoice(
 
 /**
  * Points every reference to a model provider in stored data at its new id: `providerId` fields and
- * encoded model choices. Returns `value` itself when it holds none.
+ * encoded model choices, also those that are keys. Returns `value` itself when it holds none.
  */
 export function moveProviderRefs<T>(value: T, fromId: string, toId: string): T {
   const fromPrefix = encodeProviderModelChoice(fromId, '')
@@ -982,8 +994,9 @@ export function moveProviderRefs<T>(value: T, fromId: string, toId: string): T {
     let changed = false
     const next: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(node)) {
-      next[key] = key === 'providerId' && item === fromId ? toId : visit(item)
-      if (next[key] !== item) changed = true
+      const at = visit(key) as string
+      next[at] = key === 'providerId' && item === fromId ? toId : visit(item)
+      if (at !== key || next[at] !== item) changed = true
     }
     return changed ? next : node
   }
@@ -1260,7 +1273,9 @@ export function providerModelEffortLevels(
         const levels = normalize(model.reasoningLevels, CLAUDE_EFFORT_LEVELS)
         if (levels.length > 0) return levels
       }
-      return [...CLAUDE_DEFAULT_EFFORT_LEVELS]
+      // A gateway lists Claude's own models by their names, mostly without their levels.
+      const documented = documentedClaudeEfforts(model?.id)
+      return documented?.length ? documented : [...CLAUDE_DEFAULT_EFFORT_LEVELS]
     }
     case 'pi':
     case 'omp': {
@@ -1270,7 +1285,7 @@ export function providerModelEffortLevels(
         })
         if (levels.length > 0) return levels
       }
-      return [...PI_DEFAULT_EFFORT_LEVELS]
+      return [...(harnessId === 'omp' ? PI_EFFORT_LEVELS : PI_DEFAULT_EFFORT_LEVELS)]
     }
     case 'opencode':
     case 'kilo': {
@@ -1432,11 +1447,15 @@ const CLAUDE_PROVIDER_DEFAULT_EFFORT: readonly [pattern: RegExp, level: string][
   [/opus-4-7/, 'xhigh'],
 ]
 
+/** The choice of an agent that picks the level itself while none is chosen. */
+const UNSET_EFFORT = 'default'
+
 function defaultProviderEffort(
   harnessId: HarnessId,
   model: Pick<ProviderModel, 'id'> | null | undefined,
   levels: readonly string[],
 ): string {
+  if (levels.includes(UNSET_EFFORT)) return UNSET_EFFORT
   if (harnessId === 'claude-code') {
     const normalized = model?.id ? canonicalClaudeModel(model.id).replace(/[\s.]+/g, '-') : ''
     const documented =
@@ -1453,48 +1472,59 @@ function defaultProviderEffort(
 
 /**
  * Builds a `thought_level` `ConfigOption` for a third-party provider model on `harnessId`,
- * carrying `currentValue` when supported (or lowering to the nearest supported tier).
+ * carrying `currentValue` when supported (or lowering to the nearest supported tier). OpenCode is
+ * sent no level until one is chosen and then runs at its own, which only its session can tell, so
+ * its option has a choice for that, as the ones its sessions report do.
  */
 export function buildProviderEffortOption(
   harnessId: HarnessId,
   model?: Pick<ProviderModel, 'id' | 'reasoning' | 'reasoningLevels'> | null,
   currentValue?: string | null,
+  levels: readonly string[] = providerModelEffortLevels(harnessId, model),
 ): ConfigOption | null {
   const optionId = providerEffortOptionId(harnessId)
   if (!optionId) return null
-  const levels = providerModelEffortLevels(harnessId, model)
   if (levels.length === 0) return null
-  const carried = currentValue ? carriedEffort(levels, currentValue) : null
-  const value = carried ?? defaultProviderEffort(harnessId, model, levels)
+  const offered =
+    harnessId === 'opencode' && !levels.includes(UNSET_EFFORT) ? [UNSET_EFFORT, ...levels] : levels
+  const carried = currentValue ? carriedEffort(offered, currentValue) : null
+  const value = carried ?? defaultProviderEffort(harnessId, model, offered)
   return {
     id: optionId,
     name: harnessId === 'codex' ? 'Reasoning effort' : harnessId === 'pi' ? 'Thinking' : 'Effort',
     category: 'thought_level',
     type: 'select',
     value,
-    choices: levels.map((level) => ({ value: level, name: capitalizeEffort(level) })),
+    choices: offered.map((level) => ({ value: level, name: capitalizeEffort(level) })),
   }
 }
 
 export interface ResolveProviderEffortParams {
   harnessId: HarnessId | null
   providerView: SessionProviderView | null
-  providerRecord: Pick<ModelProvider, 'models'> | undefined
+  providerRecord: EffortProvider | undefined
   knownLevels: Readonly<Record<string, ConfigOption>> | undefined
   fallbackOption: SelectConfigOption | undefined
   pickedValue: string | undefined
+  /**
+   * The options an open session reported, when the levels are for that session as it runs. It takes
+   * no other levels, so its own show whatever the provider or another session lists for the model.
+   */
+  sessionConfig?: readonly ConfigOption[]
 }
 
 /**
  * Resolves the effective `thought_level` select option for a model:
  * - Official/built-in models (`providerView === null`) return `fallbackOption` untouched.
+ * - An open session that reported its options (`sessionConfig`) shows its own levels.
  * - Custom provider models with `reasoning: false` return `undefined`.
  * - Custom provider models with explicit `reasoningLevels` always synthesize from those levels.
+ * - Pi's come from what its launch sets, OpenCode's from its earlier session on the same model.
  * - Otherwise reuses cached `knownLevels[model]` only when it exposes usable tunable levels
  *   (ignoring empty or single-choice `none`/`off`/`default` placeholders), falling back to
  *   `buildProviderEffortOption`.
  */
-function stripHermesKettuPrefix(modelId: string): string {
+export function stripHermesKettuPrefix(modelId: string): string {
   return modelId.toLowerCase().startsWith(HERMES_KETTU_MODEL_PREFIX)
     ? modelId.slice(HERMES_KETTU_MODEL_PREFIX.length)
     : modelId
@@ -1532,8 +1562,12 @@ export function resolveProviderEffortOption({
   knownLevels,
   fallbackOption,
   pickedValue,
+  sessionConfig,
 }: ResolveProviderEffortParams): SelectConfigOption | undefined {
   if (!harnessId || !providerView) return fallbackOption
+  if (sessionConfig?.some((o) => o.category === 'model' || o.category === 'thought_level')) {
+    return findSelectByCategory(sessionConfig, 'thought_level')
+  }
   const lookupModel =
     harnessId === 'hermes' ? stripHermesKettuPrefix(providerView.model) : providerView.model
   const modelMeta =
@@ -1544,12 +1578,19 @@ export function resolveProviderEffortOption({
       ? String(fallbackOption.value)
       : undefined
   const effectivePicked = pickedValue ?? fallbackValue
+  // These take the levels Kettu starts them with, so what they listed for an official model of the
+  // same name never applies.
   if (
+    harnessId !== 'claude-code' &&
     harnessId !== 'deepseek' &&
     harnessId !== 'antigravity' &&
-    !modelMeta?.reasoningLevels?.length
+    harnessId !== 'pi' &&
+    !hasOwnLevels(modelMeta)
   ) {
-    const known = findKnownProviderLevels(knownLevels, harnessId, providerView.model)
+    const known =
+      harnessId === 'opencode'
+        ? listedByOpenCode(providerView, knownLevels)
+        : findKnownProviderLevels(knownLevels, harnessId, providerView.model)
     if (hasUsableEffortChoices(known)) {
       const levels = known.choices.map((c) => c.value)
       const carried = effectivePicked ? carriedEffort(levels, effectivePicked) : null
@@ -1559,9 +1600,15 @@ export function resolveProviderEffortOption({
       }
     }
   }
-  const effectiveModelMeta =
-    modelMeta ?? (harnessId === 'antigravity' ? { id: providerView.model } : null)
-  const built = buildProviderEffortOption(harnessId, effectiveModelMeta, effectivePicked)
+  const effectiveModelMeta = modelMeta ?? { id: providerView.model }
+  const built = buildProviderEffortOption(
+    harnessId,
+    effectiveModelMeta,
+    effectivePicked,
+    harnessId === 'pi'
+      ? providerStartLevels(harnessId, providerView, providerRecord, undefined)
+      : undefined,
+  )
   return built && built.type === 'select' && built.choices
     ? (built as SelectConfigOption)
     : undefined
@@ -1585,6 +1632,7 @@ export function resolvePickerEffortOption({
   knownLevels,
   fallbackOption,
   pickedValue,
+  sessionConfig,
   officialDisabled = false,
 }: ResolvePickerEffortParams): SelectConfigOption | undefined {
   const effectiveFallback =
@@ -1596,6 +1644,7 @@ export function resolvePickerEffortOption({
     knownLevels,
     fallbackOption: effectiveFallback,
     pickedValue,
+    sessionConfig,
   })
 }
 
@@ -1773,6 +1822,7 @@ export function resolveSideChatEffort({
       knownLevels: targetCached?.levels,
       fallbackOption: isOwnAgent ? liveEffortOpt : undefined,
       pickedValue: undefined,
+      ...(isOwnAgent && providerTarget === sessionProvider ? { sessionConfig } : {}),
     })
     if (!resolved) {
       return { option: null, followsSession: false, effectiveOverride: null }

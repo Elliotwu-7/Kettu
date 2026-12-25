@@ -3,6 +3,7 @@
 // row shows its state, next step and switch; managing an item happens on its page. Kettu's own
 // tools are the first MCP row.
 
+import { useInstalledListings, useInstalledText } from './use-item-text'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Alert02Icon,
@@ -18,6 +19,7 @@ import type { ComputerFacts, OtherComputerItem } from '@shared/marketplace-compu
 import { summarizeListDescription } from '@shared/marketplace-discover'
 import { partitionNeedsYou, type NeedsYouCandidate } from '@shared/marketplace-installed'
 import type { MarketServer } from '@shared/marketplace'
+import { changedCount } from '@shared/mcp-insight'
 import { MCP_TERMINAL_APPS, terminalApp, type McpTerminalRow } from '@shared/mcp-terminal'
 import {
   nativePluginLocaleText,
@@ -25,7 +27,6 @@ import {
   type NativePluginRecord,
 } from '@shared/native-plugins'
 import { missingSettings, pluginState, type InstalledKettuPlugin } from '@shared/plugins'
-import type { InstalledTheme } from '@shared/themes'
 import type { AgentId } from '@shared/thread'
 import type { WireWorkflowEntry } from '@shared/workflow'
 import { settledVersion } from '@shared/marketplace-updates'
@@ -47,7 +48,7 @@ import {
   EMPTY_AVATAR_PACKS,
   useAvatarPacksStore,
 } from '@renderer/stores/avatar-packs'
-import { installMarketplaceThemeOnHost, useHostScope } from '@renderer/stores/host-scope'
+import { useHostScope } from '@renderer/stores/host-scope'
 import { useThemesStore } from '@renderer/stores/themes'
 import {
   openMarketplace,
@@ -69,25 +70,20 @@ import { useAgentName, useKeptServers, useMcpState } from './hooks'
 import { HostInline } from './host-tile'
 import { formatSourceList } from './import-model'
 import { cardKeyDown, INSTALLED_PANEL_ID, installedTabId } from './installed-common'
+import { isForChosenBots } from '@shared/bot-tools'
+import { BotsWhoUse } from './bot-access'
 import { InstalledRow, InstalledTable, NoSwitch, RowStatus, WhoCanUse } from './installed-rows'
 import { InstalledSkillsTab } from './installed-skills'
 import { useEnrichedInstalledSkills } from './installed-skills-model'
 import { InstalledTabs, type InstalledTabItem } from './installed-tabs'
-import { InstalledThemesSection, ThemeCard } from './installed-themes'
+import { InstalledThemesSection } from './installed-themes'
+import { RemoteInstalledThemesSection } from './installed-themes-remote'
 import { collectUpdateCandidates, runUpdates, type UpdateCandidate } from './installed-updates'
 import { MarketPageHead } from './market-rail'
 import { McpSignIn } from './mcp-sign-in'
 import { DriftDialog } from './mcp-terminal'
 import { McpToolChangesDialog } from './mcp-tool-changes'
-import {
-  asksFirst,
-  itemKey,
-  keptItemKey,
-  matchesText,
-  oauthFlow,
-  updateFor,
-  type Listing,
-} from './model'
+import { asksFirst, itemKey, keptItemKey, oauthFlow, updateFor, type Listing } from './model'
 import { useChosenComputerFacts, useMarketplaceScopeInfo } from './multi-host'
 import { nativePluginItemKey, useNativePlugins } from './native-plugin-hooks'
 import { NativePluginIcon } from './native-plugin-icon'
@@ -104,8 +100,6 @@ import {
   holdsProgramOnly,
   missingWords,
   waitingSecrets,
-  pluginDescription,
-  pluginTitle,
   programDown,
 } from './plugin-model'
 import { TurnOnRecalledDialog } from './plugin-recall'
@@ -122,13 +116,7 @@ import {
   useNewWorkflowVersion,
   useWorkflows,
 } from './workflow-actions'
-import {
-  awaitsApproval,
-  listingOrigin,
-  waitsForYou,
-  workflowName,
-  workflowState,
-} from './workflow-model'
+import { awaitsApproval, listingOrigin, waitsForYou, workflowState } from './workflow-model'
 
 const glideRows = pageGlide('.mk4-r, .mk4-card-more')
 
@@ -410,6 +398,8 @@ function HostInstalledView({
     if (!store.discovery && !store.discoveryLoading) void store.loadDiscovery()
   }, [useMarketplaceStore])
 
+  useInstalledListings()
+  const texts = useInstalledText()
   const allKeptServers = useKeptServers('')
   const keptSkills = useSettingsStore((s) => s.settings.marketplace.skills)
   const {
@@ -460,6 +450,7 @@ function HostInstalledView({
         skills: keptSkills,
         skillUpdates,
         servers: allKeptServers.map((entry) => entry.server),
+        texts,
         workflows: allWorkflows,
         themes: installedThemes,
         cloudOff: catalogOff,
@@ -479,6 +470,7 @@ function HostInstalledView({
       locale,
       themeReason,
       t,
+      texts,
     ],
   )
 
@@ -513,7 +505,7 @@ function HostInstalledView({
                 note: t('marketplace:redesign.installed.waitingNote', {
                   name: server.title,
                   what,
-                  plugin: pluginTitle(waiting.plugin.contents, locale),
+                  plugin: texts.plugin(waiting.plugin).name,
                 }),
                 action: <WaitingStep waiting={waiting} />,
                 onOpen: openServer,
@@ -592,7 +584,7 @@ function HostInstalledView({
 
       const changes = toolChangesMap[server.id]
       if (changes) {
-        const count = changes.added.length + changes.changed.length + changes.removed.length
+        const count = changedCount(changes)
         candidates.push({
           itemKey: `mcp:${server.id}`,
           kind: 'mcp',
@@ -617,8 +609,7 @@ function HostInstalledView({
     }
 
     for (const plugin of installedPlugins ?? []) {
-      const title = pluginTitle(plugin.contents, locale)
-      const desc = pluginDescription(plugin.contents, locale)
+      const { name: title, description: desc } = texts.plugin(plugin)
       const state = pluginState(plugin)
       const openPlugin = () => openPluginPage(plugin.id)
       const tile = (
@@ -814,7 +805,7 @@ function HostInstalledView({
 
     for (const entry of allWorkflows) {
       const wfState = workflowState(entry)
-      const name = workflowName(entry, locale)
+      const { name } = texts.workflow(entry)
       const openWorkflow = () =>
         openMarketplace({
           item: itemKey({ kind: 'workflow', id: entry.id }),
@@ -960,6 +951,7 @@ function HostInstalledView({
     pluginPublisher,
     scope,
     t,
+    texts,
   ])
 
   const attentionByKey = useMemo(
@@ -1345,130 +1337,6 @@ function HostInstalledView({
   )
 }
 
-/** Remote computer's installed themes rendered with the same 3-up gallery cards. */
-function RemoteInstalledThemesSection({
-  themes,
-  query,
-}: {
-  themes: readonly InstalledTheme[]
-  query: string
-}) {
-  const { t } = useTranslation(['marketplace', 'settings'])
-  const scope = useHostScope()
-  const [busyId, setBusyId] = useState<string | null>(null)
-  const communityInstalled = scope.useMarketplaceStore((s) => s.communityInstalled)
-  const themeReason = useReason()
-  const standings = communityInstalled?.standings
-
-  const catalogOff = useMarketplaceCatalogOffHere()
-  const filtered = useMemo(() => {
-    const q = query.trim()
-    return themes.filter((item) => {
-      if (!q) return true
-      return matchesText(
-        [
-          item.theme.name,
-          item.theme.author,
-          item.theme.description,
-          item.plugin?.title,
-          item.marketplace?.handle,
-        ],
-        q,
-      )
-    })
-  }, [themes, query])
-
-  if (filtered.length === 0) {
-    if (query.trim()) return null
-    return (
-      <section className="mx-igroup">
-        <div className="mx-igroup__head">
-          <h2>{t('marketplace:appearance.subThemes')}</h2>
-          <span className="mx-igroup__n">0</span>
-        </div>
-        <div className="mx-host-group__empty">{t('marketplace:multiHost.remoteThemes.empty')}</div>
-      </section>
-    )
-  }
-
-  return (
-    <section className="mx-igroup">
-      <div className="mx-igroup__head">
-        <h2>{t('marketplace:appearance.subThemes')}</h2>
-        <span className="mx-igroup__n">{filtered.length}</span>
-      </div>
-      <div className="mk4-themes mk4-themes--installed">
-        {filtered.map((item) => {
-          const listingId = item.marketplace?.listingId
-          const updateVer =
-            !catalogOff && listingId
-              ? updateFor(standings?.[listingId], item.marketplace?.version ?? null)
-              : null
-          const publisherVerified = item.marketplace?.official === true
-          const publisherName = item.plugin
-            ? item.plugin.title
-            : item.marketplace?.handle
-              ? formatPublisherLabel(item.marketplace.handle, publisherVerified)
-              : item.github
-                ? 'GitHub'
-                : t('settings:appearance.theme.file')
-          const open = () => {
-            if (listingId) {
-              openMarketplace({
-                item: itemKey({ kind: 'community', id: listingId }),
-                tab: 'installed',
-                subtab: 'themes',
-                hostId: scope.hostId,
-              })
-            }
-          }
-          const handleUpdate = () => {
-            if (!listingId || busyId) return
-            setBusyId(item.id)
-            void installMarketplaceThemeOnHost(scope.hostId, listingId, { update: true })
-              .then((result) => {
-                if (result.status === 'installed') {
-                  void scope.useMarketplaceStore.getState().loadCommunityInstalled(true)
-                  toast(
-                    t('marketplace:themes.toast.updated', { name: item.theme.name }),
-                    undefined,
-                    { tone: 'success' },
-                  )
-                } else if (result.status === 'failed') {
-                  toast(
-                    t('marketplace:toast.updateFailed', {
-                      name: item.theme.name,
-                      error: themeReason(result.error),
-                    }),
-                    undefined,
-                    { tone: 'warning' },
-                  )
-                }
-              })
-              .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
-              .finally(() => setBusyId(null))
-          }
-          return (
-            <ThemeCard
-              key={item.id}
-              listingId={listingId}
-              name={item.theme.name}
-              theme={item.theme}
-              publisherName={publisherName}
-              publisherVerified={publisherVerified}
-              active={false}
-              updateVersion={updateVer}
-              updating={busyId === item.id}
-              onOpen={open}
-              onUpdate={listingId ? handleUpdate : undefined}
-            />
-          )
-        })}
-      </div>
-    </section>
-  )
-}
-
 /** The "needs you" strip above Installed's tabs: one card per thing with the button that fixes it. */
 function NeedsYouStrip({
   entries,
@@ -1562,10 +1430,10 @@ function InstalledPluginRow({
 }) {
   const { t } = useTranslation('marketplace')
   const { setOn, dialog } = usePluginSwitch(plugin)
-  const locale = currentLocale()
   const pluginPublisher = usePluginPublisher()
-  const title = pluginTitle(plugin.contents, locale)
-  const desc = summarizeListDescription(pluginDescription(plugin.contents, locale))
+  const text = useInstalledText().plugin(plugin)
+  const title = text.name
+  const desc = summarizeListDescription(text.description)
   const open = () => openPluginPage(plugin.id)
   const publisher = pluginPublisher(plugin)
 
@@ -1862,7 +1730,13 @@ function InstalledMcpRow({
       tile={<ItemTile subject={serverSubject({ ...listing, spec: server.spec })} />}
       name={server.title}
       author={listing.publisher}
-      middle={<WhoCanUse agents={server.agents} />}
+      middle={
+        isForChosenBots(server) ? (
+          <BotsWhoUse kind="mcp" item={server} />
+        ) : (
+          <WhoCanUse agents={server.agents} />
+        )
+      }
       status={status}
       step={step}
       end={
@@ -1888,8 +1762,7 @@ function InstalledWorkflowRow({
 }) {
   const { t } = useTranslation('marketplace')
   const scope = useHostScope()
-  const locale = currentLocale()
-  const name = workflowName(entry, locale)
+  const { name } = useInstalledText().workflow(entry)
   const state = workflowState(entry)
   const origin = listingOrigin(entry)
   const next = useNewWorkflowVersion(entry)

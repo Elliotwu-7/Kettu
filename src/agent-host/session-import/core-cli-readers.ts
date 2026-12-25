@@ -14,10 +14,12 @@ import { HostError } from '../errors'
 import { getEnv } from '../find-command'
 import { t } from '../i18n'
 import { mapLimit } from '../map-limit'
+import { cleanAgyUserPrompt } from '../model-requests/antigravity'
 import { findHolder, readLastRequest } from '../outside-sessions'
 import { normalizeLocalPath } from '../paths'
 import { piSessionsDir } from '../pi/session-files'
 import { parsePiSessionHeader, piModelName, sessionIdFromPiFile } from '../pi/usage'
+import { zstdSource } from '../usage/lines'
 import { readWorkspaceMap } from '../usage/readers/antigravity'
 import { ompSessionsFolder, opensWithOmpTitleSlot } from '../usage/readers/omp'
 import {
@@ -31,7 +33,6 @@ import {
   parseTimestampMs,
   PREVIEW_SLICE_BYTES,
   readBoundedHeadTail,
-  readTextBounded,
   sanitizePreviewText,
   sanitizeSnippet,
   tailLines,
@@ -44,10 +45,10 @@ import {
   newestRollout,
   readRolloutHead,
   readRolloutHeadTail,
-  readRolloutText,
 } from './codex-rollouts'
 import { codexPromptOfLine, readCodexFirstPrompt, readCodexThreadNames } from './codex-titles'
 import { groupClaudeTranscripts, type ClaudeTranscript } from './claude-versions'
+import { readNewestTurns, streamNewestTurns } from './newest-lines'
 import { firstPromptText, takeNewestTurns, withOlderTurns, type NewestTurns } from './newest-turns'
 import type {
   DiskListResult,
@@ -468,21 +469,7 @@ export const claudeDiskReader: DiskSessionReader = {
       )
     }
     if (!file) return []
-    const content = await readTextBounded(file)
-    if (!content) return []
-    const turns: DiskReplicaTurn[] = []
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) continue
-      const parsed = parseClaudeTurnLine(line)
-      if (parsed?.role && parsed.text) {
-        turns.push({
-          role: parsed.role,
-          text: parsed.text,
-          ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-        })
-      }
-    }
-    return turns
+    return readNewestTurns(file, parseClaudeTurnLine)
   },
 }
 
@@ -805,27 +792,14 @@ export const codexDiskReader: DiskSessionReader = {
   ): Promise<DiskReplicaTurn[]> {
     const file = await findCodexFile(ctx, nativeSessionId, hintFile)
     if (!file) return []
-    const content = await readRolloutText(file)
-    // An import without the history would look like a session that had none.
-    if (content === null && isCompressedRollout(file)) {
+    const options = { skipRepeats: true }
+    if (!isCompressedRollout(file)) return readNewestTurns(file, parseCodexLine, options)
+    try {
+      return await streamNewestTurns(zstdSource(file), parseCodexLine, options)
+    } catch {
+      // An import without the history would look like a session that had none.
       throw new HostError('internal', t('session.importUnreadable'))
     }
-    if (!content) return []
-    const turns: DiskReplicaTurn[] = []
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) continue
-      const parsed = parseCodexLine(line)
-      if (parsed?.role && parsed.text) {
-        const prev = turns[turns.length - 1]
-        if (prev && prev.role === parsed.role && prev.text === parsed.text) continue
-        turns.push({
-          role: parsed.role,
-          text: parsed.text,
-          ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-        })
-      }
-    }
-    return turns
   },
 }
 
@@ -1210,21 +1184,7 @@ function createPiLikeReader(harnessId: 'pi' | 'omp'): DiskSessionReader {
         )
       }
       if (!file) return []
-      const content = await readTextBounded(file)
-      if (!content) return []
-      const turns: DiskReplicaTurn[] = []
-      for (const line of content.split(/\r?\n/)) {
-        if (!line.trim()) continue
-        const parsed = parsePiLikeLine(line)
-        if (parsed?.role && parsed.text) {
-          turns.push({
-            role: parsed.role,
-            text: parsed.text,
-            ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-          })
-        }
-      }
-      return turns
+      return readNewestTurns(file, parsePiLikeLine)
     },
   }
 }
@@ -1252,6 +1212,7 @@ function agyIndexedFolders(ctx: DiskReaderContext): Promise<Map<string, string>>
 async function listAgyTranscripts(
   configDir: string,
   platform: Platform,
+  only?: string,
 ): Promise<{ sessionId: string; file: string }[]> {
   const p = pathApi(platform)
   const geminiDir = agyGeminiDir(configDir, platform)
@@ -1267,6 +1228,7 @@ async function listAgyTranscripts(
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
       if (!UUID_RE.test(entry.name)) continue
+      if (only !== undefined && entry.name !== only) continue
       const transcript = p.join(
         brainRoot,
         entry.name,
@@ -1286,6 +1248,21 @@ async function listAgyTranscripts(
   return out
 }
 
+/** The user's words of a prompt record, which the CLI wraps in a tag, with its own notes after it. */
+function agyPromptText(raw: string): string {
+  const open = raw.indexOf('<USER_REQUEST>')
+  if (open < 0) return cleanAgyUserPrompt(raw)
+  const start = open + '<USER_REQUEST>'.length
+  // The last one, since the prompt may name the tag itself.
+  const end = raw.lastIndexOf('</USER_REQUEST>')
+  return cleanAgyUserPrompt(raw.slice(start, end < start ? undefined : end))
+}
+
+/**
+ * One record of a transcript. The CLI writes steps with a `type`: `USER_INPUT` is the user's prompt,
+ * `PLANNER_RESPONSE` a reply, and others, as a tool's output in `GENERIC`, no message. Older files
+ * have a `role` instead.
+ */
 function parseAgyLine(line: string): {
   cwd?: string
   title?: string
@@ -1310,11 +1287,16 @@ function parseAgyLine(line: string): {
   const title = nonEmptyString(rec.title) ?? nonEmptyString(rec.summary) ?? undefined
   const model = nonEmptyString(rec.model) ?? nonEmptyString(rec.model_id) ?? undefined
   const roleRaw = (nonEmptyString(rec.role) ?? nonEmptyString(rec.type))?.toLowerCase()
-  if (roleRaw === 'user' || roleRaw === 'human') {
-    const text = extractBlockText(rec.content ?? rec.text ?? rec.prompt).trim()
+  if (roleRaw === 'user' || roleRaw === 'human' || roleRaw === 'user_input') {
+    const text = agyPromptText(extractBlockText(rec.content ?? rec.text ?? rec.prompt))
     return { cwd, title, model, ...(text ? { role: 'user' as const, text } : {}), at }
   }
-  if (roleRaw === 'assistant' || roleRaw === 'model' || roleRaw === 'response') {
+  if (
+    roleRaw === 'assistant' ||
+    roleRaw === 'model' ||
+    roleRaw === 'response' ||
+    roleRaw === 'planner_response'
+  ) {
     const text = extractBlockText(rec.content ?? rec.text ?? rec.response).trim()
     return { cwd, title, model, ...(text ? { role: 'assistant' as const, text } : {}), at }
   }
@@ -1381,8 +1363,8 @@ export const antigravityDiskReader: DiskSessionReader = {
   async preview(ctx, nativeSessionId, hintFile): Promise<DiskPreviewData | null> {
     let file = hintFile
     if (!file) {
-      const items = await listAgyTranscripts(ctx.configDir, ctx.platform)
-      file = items.find((i) => i.sessionId === nativeSessionId)?.file
+      const items = await listAgyTranscripts(ctx.configDir, ctx.platform, nativeSessionId)
+      file = items[0]?.file
     }
     if (!file) return null
     const slice = await readBoundedHeadTail(file, PREVIEW_SLICE_BYTES, PREVIEW_SLICE_BYTES)
@@ -1428,25 +1410,11 @@ export const antigravityDiskReader: DiskSessionReader = {
   async extractTurns(ctx, nativeSessionId, hintFile): Promise<DiskReplicaTurn[]> {
     let file = hintFile
     if (!file) {
-      const items = await listAgyTranscripts(ctx.configDir, ctx.platform)
-      file = items.find((i) => i.sessionId === nativeSessionId)?.file
+      const items = await listAgyTranscripts(ctx.configDir, ctx.platform, nativeSessionId)
+      file = items[0]?.file
     }
     if (!file) return []
-    const content = await readTextBounded(file)
-    if (!content) return []
-    const turns: DiskReplicaTurn[] = []
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) continue
-      const parsed = parseAgyLine(line)
-      if (parsed?.role && parsed.text) {
-        turns.push({
-          role: parsed.role,
-          text: parsed.text,
-          ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-        })
-      }
-    }
-    return turns
+    return readNewestTurns(file, parseAgyLine)
   },
 }
 

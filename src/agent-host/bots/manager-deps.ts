@@ -24,6 +24,7 @@ import type {
   BotWorkSessionState,
   BotWorkVisibility,
 } from '@shared/bots'
+import type { BotToolFields, BotToolItem } from '@shared/bot-tools'
 import type { ModeRank } from '@shared/permission-modes'
 import type { ComputerApp, ComputerSetupStep } from '@shared/computer-use'
 import type { MediaFile, MediaGrant } from '@shared/media'
@@ -43,10 +44,12 @@ import type {
   FromDevice,
   FromSession,
   SlashCommand,
+  ThreadState,
   ToolEntry,
   UserContent,
 } from '@shared/thread'
 import type { RenderedTurn } from '../carried-context'
+import type { Exec } from '../git/exec'
 import type { BotWorkActivitySnapshot } from '../sessions/thread-activity'
 import type { BotWorkPermissionSnapshot } from '../sessions/deps'
 import type { LeavingBotChats, MovedBotChats } from '../sessions/moved-bot-chats'
@@ -57,9 +60,11 @@ import type {
   BotChannelPluginTransport,
   LegacyChannelSettings,
 } from './channels/manager'
-import type { ChatTurnOrigin } from './channel-chats'
+import type { TurnOrigin } from '../turn-origin'
+import type { ChatTurn } from './channel-chats'
 import type { BotWorkChange } from './delivery'
 import type { BotDeliveredWorkMemoryRecord } from './project-memory-sync'
+import type { ExternalAccounts } from '../external/accounts'
 import type { BotRecordStore } from './records/calls'
 
 /** Narrow interface over local SessionManager for clean unit testing. */
@@ -152,6 +157,10 @@ export interface BotSessionBridge {
   sessionWorkDir?(sessionId: string): string | null
   /** 同步重命名本地会话标题。 */
   renameSession?(sessionId: string, title: string | null): void
+  /** Gives an open session its agent, so that it takes in what its conversation gained. */
+  attach?(sessionId: string): Promise<void>
+  /** The session the agent knows by `id`; null when there is none. */
+  sessionOfAgent?(agentId: AgentId, id: string): string | null
   /** Creates a local Bot work session (optionally in a git worktree). */
   createWorkSession(params: {
     projectPath: string
@@ -186,6 +195,10 @@ export interface BotSessionBridge {
     worktree?: boolean
     baseBranch?: string | null
   }>
+  /** Work was asked for in `sessionId`, whose desktop app its session opens pages in. */
+  workAsked?(requestId: string, sessionId: string): void
+  /** A Bot's own skills and servers, or its switch, changed: its open sessions take the new set. */
+  botToolsChanged?(): void
   /** Sends user or Kettu system content to a local session. */
   sendMessage(
     sessionId: string,
@@ -208,12 +221,21 @@ export interface BotSessionBridge {
   /** Reads the latest assistant reply text from a local session. */
   readLatestReply(sessionId: string): Promise<string | null>
   /** What started a chat session's latest turn and its reply, read before the next turn starts. */
-  chatTurn?(sessionId: string): { origin: ChatTurnOrigin; reply: string | null } | null
+  chatTurn?(sessionId: string): ChatTurn | null
+  /** The thread of an open session as it stands; null for one that is closed. */
+  openThread?(sessionId: string): ThreadState | null
+  /** The agent of a session and its name, for what the session hands to a Bot. */
+  sessionAgent?(sessionId: string): AgentId | null
+  sessionAgentName?(sessionId: string): string | null
+  /** Whether the agent gave nothing in a local session's latest ended turn. */
+  endedEmpty?(sessionId: string): Promise<boolean>
   /**
    * The level a message from outside runs at in a session now; `own` in a turn of the owner's in a
    * chat other people write in, and null where nothing tells.
    */
   turnLevel?(sessionId: string): BotGrantLevel | 'own' | null
+  /** Who set off the session's turn, or what a plugin does right now. */
+  turnOrigin?(sessionId: string): TurnOrigin
   /** The role of whoever that turn answers, also where its thread no longer tells. */
   turnRole?(sessionId: string): string | undefined
   /** Adds a channel chat's reply line or waiting card to its thread. */
@@ -304,6 +326,8 @@ export interface BotSessionBridge {
   isWorkSessionActive?(sessionId: string): boolean
   /** Whether a local work session or any descendant currently has running background/scheduled work or waiting cards. */
   hasRunningWork?(sessionId: string): boolean
+  /** Why a session still needs the files of the Bot's space, which is at `folders`; null for none. */
+  spaceHold?(botId: string, folders: readonly string[]): string | null
   /**
    * Lets go of a deleted Bot's local sessions: removes its chats and its work in `spaceDir`, and
    * turns its work sessions in projects into the user's own; returns the removed ids.
@@ -420,10 +444,14 @@ export interface BotSessionBridge {
   countWorkingSessions?(): number
   /** Puts a job a chat handed out on that chat's receipt card. */
   upsertReceiptJob(sessionId: string, botId: string, job: BotReceiptJob): void
-  /** Adds or updates a request's notice or delivery card in a chat, reviving a closed chat. */
+  /**
+   * Updates a request's notice or delivery card in a chat, reviving a closed chat; adds one that is
+   * not there yet when `adds`.
+   */
   upsertRequestCard?(
     sessionId: string,
     draft: Omit<BotNoticeEntry, 'id' | 'after'> | Omit<BotDeliveryEntry, 'id' | 'after'>,
+    adds: boolean,
   ): Promise<void>
   /** The grant cards still waiting in a Bot's live sessions. */
   pendingTargetAsks?(botId: string): BotGrantAsk[]
@@ -444,6 +472,8 @@ export interface BotSessionBridge {
       stillWanted?: () => boolean
       workEndedAt?: number
       explain?: boolean
+      /** Called when the worktree could not be looked at, which says nothing of what it holds. */
+      onUnread?: () => void
       expected?: WorktreeInspection
     },
   ): Promise<'removed' | 'merged_kept' | 'kept' | 'gone'>
@@ -494,12 +524,16 @@ export interface BotWebhookDeps {
 }
 
 export interface BotManagerDeps {
+  /** The accounts external Bots stand for; without them there are no such Bots. */
+  external?: ExternalAccounts
   /** Whether no work may start now, as while a project's folder is changed; it then queues. */
   runsHeld?(): boolean
   userDataPath: string
   /** The Bots' database in the thread worker; one in this process when absent. */
   records?: BotRecordStore
   platform: Platform
+  /** Runs git, to check the repositories in a Bot's temporary folder; they all stay without it. */
+  git?: Exec
   /** Optional home directory override for extra-folder safety checks (defaults to os.homedir()). */
   homeDir?: string
   hostName(): string
@@ -574,6 +608,10 @@ export interface BotManagerDeps {
   memoryDir?(botId: string): string
   /** Turns off the Routines that name a deleted or moved Bot; they stay until the user picks another. */
   disableRoutines?(botId: string): Promise<void>
+  /** A Bot was given these: those switched off come on, for the Bots that have them alone. */
+  toolsGiven?(items: readonly BotToolItem[]): Promise<void>
+  /** A Bot let go of these: those nobody else has leave the computer. */
+  releaseTools?(items: readonly BotToolItem[], others: readonly BotToolFields[]): Promise<void>
   /** Resolves a Routine's current completion report policy, or null when it does not exist. */
   routineReportPolicy?(routineId: string): RoutineReportPolicy | null
   /** Shows a system notification about a Bot's work, opening its main conversation. */
@@ -626,6 +664,8 @@ export interface DispatchParams {
   retryOf?: string
   /** Earlier work of this Bot that must be done before this work starts. */
   after?: string
+  /** Wake the chat only when the work fails, expires or needs an answer. */
+  report?: false
 }
 
 export interface BotHandoffParams {
@@ -639,8 +679,10 @@ export interface BotHandoffParams {
   mode?: string
   /** The user's own @handle, which goes to the main chat; an agent's hand-off is a job of its own. */
   byUser?: boolean
-  /** The owner said yes to the card of an agent's hand-off of work that may only read. */
+  /** The owner said yes to the card of an agent's hand-off. */
   allowedByOwner?: true
+  /** The owner said yes for good to this Bot's jobs for an external Bot. */
+  allowedAlways?: true
 }
 
 export interface BotHandoffStarted {

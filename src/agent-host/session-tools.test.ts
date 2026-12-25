@@ -2610,6 +2610,7 @@ describe('stop_session', () => {
     })
     const finishStop = vi.fn(async () => {
       order.push('finishStop')
+      return { stopped: [], failed: [] }
     })
     const cancelStop = vi.fn(() => {
       order.push('cancelStop')
@@ -4070,7 +4071,7 @@ describe("a Bot's reach into the user's sessions", () => {
     expect(stop).not.toHaveBeenCalled()
     const own = await t.call(botCaller, 'stop_session', { id: 'sub' })
     expect(own.isError).toBeUndefined()
-    expect(stop).toHaveBeenCalledWith('sub', expect.any(Boolean))
+    expect(stop).toHaveBeenCalledWith('sub', expect.any(Boolean), expect.any(Function))
     const ownRead = await t.call(botCaller, 'mark_session_read', { id: 'sub' })
     expect(ownRead.isError).toBeUndefined()
     expect(ownRead.structuredContent).toMatchObject({
@@ -5733,18 +5734,7 @@ describe('get_session and send_message failure reason surfacing (#4623)', () => 
     })
 
     // 4. Rejects unsafe/malformed refs, non-string values, and invalid combinations.
-    for (const bad of [
-      '',
-      '   ',
-      ' dev ',
-      '--all',
-      '-b',
-      'main..dev',
-      'dev@{0}',
-      'HEAD~1',
-      'dev:file',
-      123,
-    ]) {
+    for (const bad of [' dev ', '--all', '-b', 'main..dev', 'dev@{0}', 'HEAD~1', 'dev:file', 123]) {
       const res = await tools.call(caller, 'start_session', {
         prompt: 'Bad ref',
         baseBranch: bad,
@@ -7654,7 +7644,7 @@ describe('Modules 1 & 2: Bot work visibility, unified authorized Project session
     expect(
       (await h.tools.call(botCaller, 'stop_session', { id: 'user-rw' })).isError,
     ).toBeUndefined()
-    expect(h.stop).toHaveBeenCalledWith('user-rw', true)
+    expect(h.stop).toHaveBeenCalledWith('user-rw', true, expect.any(Function))
 
     expect(
       (await h.tools.call(botCaller, 'rename_session', { id: 'user-rw', title: 'Renamed By Bot' }))
@@ -7928,13 +7918,14 @@ describe('Modules 1 & 2: Bot work visibility, unified authorized Project session
       projects: [{ path: '/srv/api', name: 'api' }],
     })
 
-    // 2. Bridge timeout preserves cached paired hosts marked offline with preserved projects.
+    // 2. A bridge that does not answer keeps what was known of the paired hosts, marked stale.
     bridgeMode = 'timeout'
     const degraded = await dispatcher.listTargets()
     expect(degraded.find((t) => t.hostId === 'host-linux')).toMatchObject({
       hostId: 'host-linux',
       name: 'Office Linux',
-      online: false,
+      online: true,
+      stale: true,
       projects: [{ path: '/srv/api', name: 'api' }],
       load: null,
     })
@@ -7944,7 +7935,8 @@ describe('Modules 1 & 2: Bot work visibility, unified authorized Project session
     expect(resolvedByName).toMatchObject({
       hostId: 'host-linux',
       name: 'Office Linux',
-      online: false,
+      online: true,
+      stale: true,
       projects: [{ path: '/srv/api', name: 'api' }],
     })
 

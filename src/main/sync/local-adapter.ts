@@ -43,6 +43,7 @@ import { THEME_ID } from '@shared/themes'
 import { USER_COMMANDS_DIR } from '../../agent-host/commands/service'
 import { USER_ROLES_DIR } from '../../agent-host/roles/service'
 import { writeFileAtomic } from '../json-file'
+import { unreadFiles } from '../unread-files'
 import type { MarketKeys } from '../market-keys'
 import type { SettingsStore } from '../settings'
 import type { SshSecretsStore } from '../ssh-secrets'
@@ -90,6 +91,7 @@ import {
   type PortableWorkflowItem,
 } from './provider'
 import { splitSetting } from './split-settings'
+import { withoutLocalChoices } from './local-agents'
 
 const FILE_MODE = 0o600
 const SAFE_NAME_RE = /^[a-zA-Z0-9._-]+$/
@@ -576,12 +578,21 @@ function isSyncItemScopeUnavailable(
   return false
 }
 
+/** The files whose contents sync takes from the stores that hold them, which cannot tell. */
+const SYNCED_FILES = new Set([
+  'settings.json',
+  'ssh-servers.json',
+  'published-artifacts.json',
+  'theme-sources.json',
+])
+
 export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
   private readonly commandsDir: string
   private readonly rolesDir: string
   private readonly workflowsDir: string
   private readonly workflowsStateFile: string
   private botSyncContext: DesktopBotSyncContext | null = null
+  private loggedFailedThemes = ''
 
   constructor(private readonly deps: DesktopLocalSyncAdapterDeps) {
     this.commandsDir = join(deps.userDataPath, USER_COMMANDS_DIR)
@@ -665,15 +676,21 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
   }
 
   async readLocalInput(): Promise<LocalSyncInput> {
+    // What stands in for a file that could not be read would go to the other computers as changes.
+    const unread = unreadFiles().filter((name) => SYNCED_FILES.has(name))
+    if (unread.length > 0) throw new Error(`Could not read ${unread.join(', ')}`)
     const file = this.deps.settings.get()
     const themes: LocalThemeInput[] = this.deps.themes ? await this.deps.themes.syncInputs() : []
     const themeTweaks: LocalThemeTweakInput[] = this.deps.themes
       ? await this.deps.themes.syncTweakInputs()
       : []
     const failedThemeIds = this.deps.themes?.failedThemeIds?.() ?? []
-    if (failedThemeIds.length > 0) {
+    const failedThemes = failedThemeIds.join(', ')
+    const loggedBefore = failedThemes === this.loggedFailedThemes
+    this.loggedFailedThemes = failedThemes
+    if (failedThemeIds.length > 0 && !loggedBefore) {
       this.deps.log?.warn(
-        `Skipping deletion check for ${failedThemeIds.length} theme(s) that failed to load: ${failedThemeIds.join(', ')}`,
+        `Skipping deletion check for ${failedThemeIds.length} theme(s) that failed to load: ${failedThemes}`,
       )
     }
 
@@ -874,13 +891,15 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     ]
   }
 
-  async applyRemoteChanges(batch: SyncApplyBatch): Promise<SyncApplyResult> {
+  async applyRemoteChanges(batch: SyncApplyBatch, restoring = false): Promise<SyncApplyResult> {
     const upsertOutcomes: SyncApplyItemOutcome[] = []
     const deleteOutcomes: SyncApplyItemOutcome[] = []
     const current = this.deps.settings.get()
-    const settingsPatch: Record<string, unknown> = buildPortableSettingsPatch(
-      current as unknown as Record<string, unknown>,
-      batch.settings,
+    const local = current as unknown as Record<string, unknown>
+    // A snapshot the user restores also takes the place of an account chosen here.
+    const settingsPatch = buildPortableSettingsPatch(
+      local,
+      restoring ? batch.settings : withoutLocalChoices(local, batch.settings),
     ) as Record<string, unknown>
 
     let nextMcpServers: MarketServer[] | null = null
@@ -970,6 +989,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       domain: 'optional' | 'hosts-network'
       itemId: string
       item: PortableSshBookmarkItem
+      replaces?: boolean
     }> = []
     const sshCredentialDeletes: Array<{
       domain: 'optional' | 'hosts-network'
@@ -1191,7 +1211,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         if (opt.kind === 'ssh_credential') {
           sshCredentialUpserts.push({ domain: 'optional', itemId: upsert.itemId, item: opt })
         } else if (opt.kind === 'ssh_bookmark') {
-          sshBookmarkUpserts.push({ domain: 'optional', itemId: upsert.itemId, item: opt })
+          sshBookmarkUpserts.push({ ...upsert, domain: 'optional', item: opt })
         } else if (opt.kind === 'bot_persona') {
           const item = structuredClone(opt) as HostSyncBotPersonaItem
           const localMatch = localBotMap?.get(item.id)
@@ -1370,7 +1390,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         if (item.kind === 'ssh_credential') {
           sshCredentialUpserts.push({ domain: 'hosts-network', itemId: upsert.itemId, item })
         } else if (item.kind === 'ssh_bookmark') {
-          sshBookmarkUpserts.push({ domain: 'hosts-network', itemId: upsert.itemId, item })
+          sshBookmarkUpserts.push({ ...upsert, domain: 'hosts-network', item })
         } else if (item.kind === 'own_relay') {
           ownRelayUpserts.push({ itemId: upsert.itemId, item })
         } else if (item.kind === 'relay_prefs') {
@@ -1463,8 +1483,8 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         const prefs = upsert.value as PortableClientPrefsItem
         if (prefs && prefs.kind === 'client_prefs' && isRecord(prefs.fields)) {
           const merged = buildPortableSettingsPatch(
-            current as unknown as Record<string, unknown>,
-            prefs.fields,
+            local,
+            restoring ? prefs.fields : withoutLocalChoices(local, prefs.fields),
           ) as Record<string, unknown>
           mergeMissingSettingsPatch(settingsPatch, merged)
         }
@@ -2285,7 +2305,16 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           }
         }
         const deletedCredIds = new Set(sshCredentialDeletes.map((entry) => entry.id))
-        for (const { domain, itemId, item } of orderedBookmarks) {
+        const applied = new Map<string, { checksum: string; outcome: SyncApplyItemOutcome }>()
+        for (const { domain, itemId, item, replaces } of orderedBookmarks) {
+          // A bookmark is synced in two domains. Written again, the change of its address would be
+          // past, and a host key that came along with it would be taken.
+          const checksum = computeSyncChecksum(item)
+          const same = applied.get(itemId)
+          if (same?.checksum === checksum) {
+            upsertOutcomes.push({ ...same.outcome, domain })
+            continue
+          }
           try {
             const snap = this.deps.sshVault.snapshot()
             const existingServer = snap.servers.find((s) => s.id === item.id)
@@ -2333,13 +2362,16 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
                   : {}),
                 jumpServerId: item.jumpServerId ?? null,
               },
-              { preserveId: true, ...(item.hostKey ? { hostKey: item.hostKey } : {}) },
+              {
+                preserveId: true,
+                ...(item.hostKey ? { hostKey: item.hostKey, replaceHostKey: replaces } : {}),
+              },
             )
-            upsertOutcomes.push(
-              missingCredential
-                ? { domain, itemId, status: 'deferred', reason: 'missing_ssh_credential' }
-                : { domain, itemId, status: 'applied' },
-            )
+            const outcome: SyncApplyItemOutcome = missingCredential
+              ? { domain, itemId, status: 'deferred', reason: 'missing_ssh_credential' }
+              : { domain, itemId, status: 'applied' }
+            applied.set(itemId, { checksum, outcome })
+            upsertOutcomes.push(outcome)
           } catch (error: unknown) {
             this.deps.log?.warn(
               `Failed to apply synced SSH bookmark "${item.id}": ${errorMessage(error)}`,
@@ -3004,7 +3036,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       return
     }
 
-    const applyResult = await this.applyRemoteChanges(batch)
+    const applyResult = await this.applyRemoteChanges(batch, true)
     assertSyncRollbackSucceeded(applyResult, { batch })
   }
 }

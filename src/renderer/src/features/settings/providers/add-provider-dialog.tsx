@@ -73,6 +73,8 @@ import {
 import { Dialog } from '@renderer/components/ui/dialog'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { PANEL } from '@renderer/features/session/entries/helpers'
+import { tellPasteBlocked } from '@renderer/lib/clipboard'
+import { ClipboardBlocked, readClipboardText } from '@renderer/lib/clipboard-access'
 import { errorMessage } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
 import { agentName } from '@renderer/stores/agents'
@@ -119,6 +121,8 @@ import { BalanceSpecFields, QuotaSpecFields } from './balance-fields'
 import { ModelFactsMenu } from './model-facts-menu'
 import { ModelMakerPicker } from './model-maker-picker'
 import { protocolSummary } from './protocol-summary'
+import { useAgentsFor } from './provider-agents'
+import { ProviderAgentsField } from './provider-agents-section'
 import { ProviderCatalog, ProviderSearchResults } from './provider-catalog'
 import { attachProviderCatalogGlide } from './providers-glide'
 import { EndpointHintTooltip, ProtocolTestTable, ProviderErrorAlert } from './provider-alert'
@@ -139,6 +143,8 @@ export interface AddProviderCreateOptions {
   disableOfficial?: boolean
   /** Reused when retrying binding after global provider creation already succeeded. */
   createdProvider?: { provider: ModelProvider; bound: boolean }
+  /** The agents to turn it on for, when it is not added from one's page. */
+  agentIds?: readonly AgentId[]
 }
 
 type ScreenState =
@@ -259,6 +265,7 @@ export function AddProviderDialog({
     start.kind === 'preset' ? presetModels(start.preset) : [],
   )
   const [modelsPicked, setModelsPicked] = useState(false)
+  const [chosenAgents, setChosenAgents] = useState<readonly AgentId[]>([])
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [pendingBind, setPendingBind] = useState<PendingCreatedProvider | null>(null)
@@ -312,6 +319,7 @@ export function AddProviderDialog({
     setTestResult(null)
     setModels(next.kind === 'preset' ? presetModels(next.preset) : [])
     setModelsPicked(false)
+    setChosenAgents([])
     setSaveError(null)
     setPendingBind(null)
     setDisableOfficial(Boolean(fromAgentId && fromAgentOfficialOption?.defaultChecked))
@@ -711,12 +719,13 @@ export function AddProviderDialog({
   const handlePasteKey = async () => {
     const context = liveContextRef.current
     try {
-      const text = (await navigator.clipboard.readText()).trim()
+      const text = (await readClipboardText()).trim()
       // The provider may have changed meanwhile, and `runTest` here still has the one before.
       if (!text || liveContextRef.current !== context) return
       setApiKey(text)
       if (!asksToConnect) void runTest(text)
-    } catch {
+    } catch (error) {
+      if (error instanceof ClipboardBlocked) tellPasteBlocked()
       keyInputRef.current?.focus()
     }
   }
@@ -840,6 +849,8 @@ export function AddProviderDialog({
       ? null
       : failedEndpointsWithModels(testResult)
   const canAddAnyway = Boolean(unverified) && fieldsValid && !saving
+  const usableBy = useAgentsFor(effectiveEndpoints)
+  const offeredAgents = fromAgentId === null ? usableBy : []
 
   const handleSave = async () => {
     if ((!canSubmit && !canAddAnyway) || screen.kind === 'pick') return
@@ -906,11 +917,14 @@ export function AddProviderDialog({
         canOfferDisableOfficial &&
         (Boolean(pendingBind) || testPassed || canSubmit) &&
         disableOfficial
+      // Another address may have left out an agent chosen before.
+      const agentIds = offeredAgents.flatMap(({ id }) => (chosenAgents.includes(id) ? [id] : []))
       const createOptions: AddProviderCreateOptions = {
         ...(canOfferDisableOfficial ? { disableOfficial: shouldDisableOfficial } : {}),
         ...(pendingBind
           ? { createdProvider: { provider: pendingBind.provider, bound: pendingBind.bound } }
           : {}),
+        ...(agentIds.length > 0 ? { agentIds } : {}),
       }
       if (Object.keys(createOptions).length > 0) {
         await onCreate(input, createOptions)
@@ -1450,6 +1464,15 @@ export function AddProviderDialog({
                 )}
               </div>
 
+              {(connectionAccepted || unverified) && (
+                <ProviderAgentsField
+                  agents={offeredAgents}
+                  chosen={chosenAgents}
+                  disabled={saving}
+                  onChange={setChosenAgents}
+                />
+              )}
+
               {(canSaveAfterTest || unverified) && models.length > 0 && (
                 <section className="kmp-m5-sec">
                   <div className="kmp-m5-h">
@@ -1706,8 +1729,8 @@ export function AddProviderDialog({
                   {t('providers.catalog.importFromLink')}
                 </button>
               </span>
-            ) : canSubmit && !creationLocked ? (
-              <WhereItGoes hostId={hostId} endpoints={effectiveEndpoints} />
+            ) : fromAgentId && canSubmit && !creationLocked ? (
+              <WhereItGoes hostId={hostId} agentId={fromAgentId} />
             ) : undefined
           }
         >

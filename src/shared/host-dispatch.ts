@@ -11,6 +11,7 @@ import type {
 } from './agent-host'
 import { supportsModelProviders } from './agent-providers'
 import { harnessOf, type AgentId, type HarnessId } from './agents'
+import type { BotToolSet } from './bot-tools'
 import type { BotGrantLevel, BotWorkVisibility } from './bots'
 import type { PermissionScope } from './routines'
 import type {
@@ -22,6 +23,7 @@ import type {
 import { WORKTREE_DEFAULT_REPO_LIMIT, type ProjectWorktreeSettings } from './git'
 import type { Platform } from './platform'
 import type { PortErrorCode } from './port-rpc'
+import type { HostReach } from './host-reach'
 import type { ModeRank, WorkflowPermissionMode } from './permission-modes'
 import type { FromSession, SessionStatus, UserContent } from './thread'
 import { MAX_OUTSIDE_LISTED } from './workflow'
@@ -31,6 +33,8 @@ export interface RemoteStarterRef {
   hostId: string
   hostName?: string
   sessionId: string
+  /** The skills and servers of the Bot whose session it is; older computers ignore them. */
+  tools?: BotToolSet
 }
 
 /**
@@ -420,12 +424,11 @@ export interface HostTargetAgent {
 }
 
 /** The local host or a paired host as a dispatch target; paired hosts are open to each other. */
-export interface HostBridgeTarget {
+export interface HostBridgeTarget extends HostReach {
   /** Null for the local host. */
   hostId: string | null
   name: string
   platform: Platform
-  online: boolean
   self: boolean
   projects: HostTargetProject[]
   agents: HostTargetAgent[]
@@ -439,7 +442,7 @@ export interface HostBridgeTarget {
 /** Which computer a call goes to, without what runs there, so none has to be asked to name one. */
 export type HostBridgeRef = Pick<
   HostBridgeTarget,
-  'hostId' | 'name' | 'platform' | 'online' | 'self'
+  'hostId' | 'name' | 'platform' | 'online' | 'stale' | 'paused' | 'self'
 >
 
 /** A remote host's agent with its cached options, for cross-host list_agents and start_session. */
@@ -676,10 +679,33 @@ export interface RemoteHistoryTurn {
   text: string
 }
 
+/** A message to a session from another one's tool. */
+export interface ToolSendParams {
+  sessionId: string
+  text: string
+  from?: FromSession
+  now?: boolean
+  /** The same for a call repeated because its answer was lost, which runs once. */
+  requestId?: string
+}
+
 /** How a cross-session message was delivered, from `sessions.toolSend`. */
 export interface RemoteToolDelivery {
   delivered: 'sent' | 'queued' | 'steered' | 'interrupted'
   reason?: string
+}
+
+/** A session a stop reached on another computer than the one it stopped. */
+export interface RemoteStoppedSession {
+  id: string
+  title: string
+  hostId: string
+  hostName: string
+}
+
+/** One it could not stop there, which may still run. */
+export interface RemoteStopFailure extends RemoteStoppedSession {
+  reason: string
 }
 
 /** What `sessions.toolStop` stopped, cascade included. */
@@ -689,6 +715,9 @@ export interface RemoteToolStopResult {
   stoppedSubagents: { id: string; title: string }[]
   stoppedSessions: { id: string; title: string }[]
   stoppedTasks: string[]
+  /** What the stopped sessions had started on further computers; absent before 0.1.100. */
+  remoteStopped?: RemoteStoppedSession[]
+  remoteFailed?: RemoteStopFailure[]
   alreadyIdle: boolean
 }
 
@@ -739,6 +768,8 @@ export interface RemoteDispatchParams {
   worktree?: boolean
   /** The client's interface language tag. */
   language?: string
+  /** The client's id of this delegation: a retry with it goes on with the session it started. */
+  requestId?: string
 }
 
 /** Result of `sessions.dispatchRemote`. */
@@ -779,7 +810,13 @@ export type HostBridgeCall =
   | { kind: 'record_step_paths'; hostId: string; sessionId: string }
   | { kind: 'check_step_paths'; hostId: string; sessionId: string; allowedPaths: string[] }
   | { kind: 'read_history'; hostId: string; sessionId: string }
-  | { kind: 'create_session'; hostId: string; params: HostBridgeCreateSessionParams }
+  | {
+      kind: 'create_session'
+      hostId: string
+      params: HostBridgeCreateSessionParams
+      /** The same for a call repeated because its answer was lost, which runs once. */
+      requestId?: string
+    }
   | {
       kind: 'send_session'
       hostId: string
@@ -789,6 +826,8 @@ export type HostBridgeCall =
       now?: boolean
       /** True when attributing a Bot's follow-up to its own `bot_work` session via `sessions.toolSend`. */
       ownBotWork?: boolean
+      /** The same for a call repeated because its answer was lost, which runs once. */
+      requestId?: string
     }
   | { kind: 'stop_session'; hostId: string; sessionId: string; cascade: boolean }
   | { kind: 'archive_session'; hostId: string; sessionId: string; byAgent?: string }
@@ -851,6 +890,8 @@ export type HostBridgeAnswer =
       ok: false
       code: 'offline' | 'not_found' | 'conflict' | 'invalid' | 'failed'
       message: string
+      /** No answer came because macOS paused the app that holds the connections. */
+      paused?: true
       /** Original remote RPC / PortError code when the failure came from a peer host. */
       remoteCode?: PortErrorCode
       /** Optional structured error metadata forwarded from the remote RPC error. */

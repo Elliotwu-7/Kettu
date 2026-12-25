@@ -1,10 +1,10 @@
 // A card about a folder that nobody answered (#10180): who shows it, that it outlives its session's
 // time in memory and the app, and that nothing but the user's own answer trusts the folder.
 
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ProjectMcpEntry } from '@shared/thread'
 import type { AgentManager } from '../agents'
 import type { SessionOptions, SessionTarget } from '../connection'
@@ -26,6 +26,8 @@ let dir = ''
 let home = ''
 let repo = ''
 let digest = 'd-1'
+/** Whether the repository asks for the harness's trust in it, declaring nothing itself. */
+let asksTrust = false
 let acpIds = 0
 let replies = 0
 const stops: (() => Promise<void>)[] = []
@@ -37,6 +39,7 @@ beforeEach(async () => {
   await mkdir(repo)
   await mkdir(home)
   digest = 'd-1'
+  asksTrust = false
   acpIds = 0
 })
 
@@ -47,6 +50,13 @@ afterEach(async () => {
 
 /** The app on the test's data folder; `stop` ends it as a quit does. */
 async function launch() {
+  /** Every summary and removal; a summary with the windows it went to, undefined for all. */
+  const told: {
+    kind: 'summary' | 'removed'
+    id: string
+    ports?: readonly string[]
+    prepared?: boolean
+  }[] = []
   const targets = new Map<string, SessionTarget>()
   /** Whether each start in the repository was told that the folder is trusted. */
   const trusted: boolean[] = []
@@ -138,7 +148,13 @@ async function launch() {
     reportsDir: path.join(dir, 'reports'),
     diagnostics: new Diagnostics(),
     git: () => null,
-    events: new Proxy({} as SessionEvents, { get: () => () => {} }),
+    events: new Proxy(
+      {
+        summary: ({ id }, ports) => told.push({ kind: 'summary', id, ports }),
+        removed: (id, _rev, prepared) => told.push({ kind: 'removed', id, prepared }),
+      } as Partial<SessionEvents> as SessionEvents,
+      { get: (own, name) => Reflect.get(own, name) ?? (() => {}) },
+    ),
     settings: () =>
       ({
         startModes: {},
@@ -153,9 +169,13 @@ async function launch() {
           ? {
               harness: 'codex',
               digest,
-              items: [{ kind: 'setting', target: 'AGENTS.md' }],
-              files: ['AGENTS.md'],
-              instructionsOnly: true,
+              ...(asksTrust
+                ? { items: [], files: [], folderTrust: true }
+                : {
+                    items: [{ kind: 'setting', target: 'AGENTS.md' }],
+                    files: ['AGENTS.md'],
+                    instructionsOnly: true,
+                  }),
             }
           : null,
       harnessServers: [],
@@ -188,14 +208,41 @@ async function launch() {
   const cards = async (id: string): Promise<ProjectMcpEntry[]> =>
     (await sessions.open(id)).entries.filter((entry) => entry.kind === 'project_mcp')
   const asks = (...ids: string[]): boolean[] =>
-    ids.map((id) => sessions.summary(id).folderAsk === true)
-  return { sessions, projectHooks, trusted, stop, start, cards, asks }
+    ids.map((id) => sessions.summary(id).folderAsk !== undefined)
+  const exit = () => agents.hooks?.agentExited('codex', { code: 1, signal: null })
+  return { sessions, told, projectHooks, trusted, stop, start, cards, asks, exit }
 }
 
 async function withStarter() {
   const app = await launch()
   return { ...app, starter: await app.start(undefined, home) }
 }
+
+describe('a prepared session whose folder has a card nobody answered', () => {
+  const prepare = (app: Awaited<ReturnType<typeof launch>>, replace = false) =>
+    app.sessions.prepare({ agentId: 'codex', projectPath: repo, replace }, 'win-1')
+
+  it('is listed for no client when it is discarded, and every client hears it went', async () => {
+    const app = await launch()
+    const { id } = await prepare(app)
+    await app.sessions.discard(id)
+    const all = app.told.filter((event) => event.id === id && event.ports === undefined)
+    expect(all).toEqual([{ kind: 'removed', id, prepared: true }])
+    expect(app.sessions.list()).toEqual([])
+    await expect(app.sessions.open(id)).rejects.toMatchObject({ code: 'not_found' })
+  })
+
+  it('is listed for no client when another one takes its place', async () => {
+    const app = await launch()
+    const first = await prepare(app)
+    const second = await prepare(app, true)
+    expect(second.id).not.toBe(first.id)
+    await expect.poll(() => app.sessions.has(first.id)).toBe(false)
+    const all = app.told.filter((event) => event.ports === undefined)
+    expect(all).toEqual([{ kind: 'removed', id: first.id, prepared: true }])
+    expect(app.sessions.list()).toEqual([])
+  })
+})
 
 describe('a card about a folder that waits for an answer', () => {
   it('shows on its session and on those above it, and holds nothing up', async () => {
@@ -210,6 +257,24 @@ describe('a card about a folder that waits for an answer', () => {
     sessions.markUnread(child, false)
     expect(sessions.summary(child)).toMatchObject({ attention: 'permission', permissionCount: 0 })
     expect((await sessions.requests(child)).entries).toMatchObject([{ kind: 'project_mcp' }])
+    expect([child, middle, starter].map((id) => sessions.summary(id).folderAsk)).toEqual([
+      'here',
+      'below',
+      'below',
+    ])
+  })
+
+  it('waits on when the session is stopped or its agent exits', async () => {
+    const { sessions, projectHooks, starter, start, cards, asks, exit } = await withStarter()
+    const child = await start(starter)
+    await sessions.cancel(child)
+    expect(asks(child, starter)).toEqual([true, true])
+    exit()
+    await expect.poll(() => sessions.summary(child).status).toBe('closed')
+    expect(asks(child, starter)).toEqual([true, true])
+    expect((await sessions.requests(child)).entries).toMatchObject([{ kind: 'project_mcp' }])
+    expect(await cards(child)).toMatchObject([{ decision: null }])
+    expect(projectHooks.snapshot()).toEqual({})
   })
 
   it('is answered after its session left memory, for the next session of the folder', async () => {
@@ -256,6 +321,33 @@ describe('a card about a folder that waits for an answer', () => {
     expect(await cards(next)).toEqual([])
     expect(asks(next, before.starter)).toEqual([false, false])
     expect(trusted.includes(true)).toBe(false)
+  })
+
+  it('no longer waits after a restart in an import that was never used', async () => {
+    const before = await launch()
+    const { id } = await before.sessions.create({ agentId: 'codex', projectPath: repo })
+    await before.sessions.prompt(id, [{ type: 'text', text: 'Go' }])
+    expect(before.sessions.summary(id).folderAsk).toBe('here')
+    await before.stop()
+    const file = path.join(dir, 'state', 'sessions.json')
+    const restart = async (change: (record: Record<string, unknown>) => void) => {
+      const index = JSON.parse(await readFile(file, 'utf8'))
+      change(index.sessions[0])
+      await writeFile(file, JSON.stringify(index))
+      const { sessions, stop } = await launch()
+      const { folderAsk, attention, updatedAt } = sessions.summary(id)
+      await stop()
+      return { folderAsk, attention, updatedAt, kept: index.sessions[0].updatedAt }
+    }
+    const used = await restart((record) => (record.imported = true))
+    expect(used.folderAsk).toBe('here')
+    const unused = await restart((record) => {
+      delete record.lastTurn
+      delete record.turnOrigin
+    })
+    expect(unused.folderAsk).toBeUndefined()
+    expect(unused.attention).not.toBe('permission')
+    expect(unused.updatedAt).toBe(unused.kept)
   })
 
   it('asks once for the sessions started in a folder, and in each one the user opens', async () => {
@@ -334,4 +426,59 @@ it('drops a stored question it cannot read whole', () => {
       },
     }),
   ).toEqual({ version: 1, sessions: { kept: question } })
+})
+
+describe("the harness's trust in a folder that declares nothing", () => {
+  beforeEach(() => {
+    asksTrust = true
+  })
+
+  it('waits for the user in every mode, untrusted until then', async () => {
+    const { sessions, projectHooks, start, cards, trusted } = await launch()
+    vi.spyOn(sessions, 'gate').mockReturnValue('allow')
+    const id = await start()
+    expect(await cards(id)).toMatchObject([
+      { decision: null, folderTrust: true, servers: [], items: [], files: [] },
+    ])
+    expect(projectHooks.snapshot()).toEqual({})
+    expect(trusted).toEqual([false])
+  })
+
+  it('holds once given, until the folder changes or it is taken back', async () => {
+    const { sessions, start, cards, trusted } = await launch()
+    const first = await start()
+    const [card] = await cards(first)
+    // A client that does not know the card may offer to use all, later ones too.
+    await sessions.answerProjectMcp(first, card!.id, 'all')
+    expect(await cards(first)).toMatchObject([{ decision: 'use' }])
+    expect(await cards(await start())).toEqual([])
+    expect(trusted.at(-1)).toBe(true)
+
+    digest = 'd-2'
+    const changed = await start()
+    const [again] = await cards(changed)
+    expect(again).toMatchObject({ decision: null, folderTrust: true })
+    expect(trusted.at(-1)).toBe(false)
+    await sessions.answerProjectMcp(changed, again!.id, 'use')
+
+    const [row] = sessions.listProjectConfigConsents([])
+    sessions.resetProjectConfigFolder(row!.folder)
+    expect(await cards(await start())).toMatchObject([{ decision: null }])
+    expect(trusted.at(-1)).toBe(false)
+  })
+
+  it('stays out after a no, which the session says and the user can take back', async () => {
+    const { sessions, start, cards, trusted } = await launch()
+    const id = await start()
+    const [card] = await cards(id)
+    await sessions.answerProjectMcp(id, card!.id, 'skip')
+    await expect
+      .poll(async () => (await sessions.snapshot(id)).session.projectConfigSkipped)
+      .toMatchObject({ folderTrust: true })
+    expect(await cards(await start())).toEqual([])
+    expect(trusted.includes(true)).toBe(false)
+    await sessions.allowSessionProjectConfig(id)
+    await start()
+    expect(trusted.at(-1)).toBe(true)
+  })
 })

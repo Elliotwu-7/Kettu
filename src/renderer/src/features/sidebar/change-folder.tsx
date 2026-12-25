@@ -12,6 +12,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
+import { Button } from '@renderer/components/ui/button'
 import {
   DialogCode,
   DialogLedger,
@@ -23,15 +24,18 @@ import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { bytes } from '@renderer/lib/format'
 import { hostPath } from '@renderer/lib/host-paths'
+import { cn } from '@renderer/lib/utils'
 import {
   cancelFolderChange,
   changeProjectFolder,
   closeFolderDialog,
   confirmFolderChange,
+  openFolderAsNew,
   retryStuckFolder,
   useProjectFolderStore,
   type ProjectFolderDialog,
 } from '@renderer/stores/project-folder'
+import { useHomeHost } from '@renderer/stores/hosts'
 import { useHostLabel } from './host-label'
 
 /** The worktrees named in the dialog, which stays readable for a project with many. */
@@ -122,14 +126,30 @@ function Checking({ dialog }: { dialog: Of<'checking'> }) {
 function Refused({ dialog }: { dialog: Of<'confirm'> }) {
   const { t } = useTranslation(['sidebar', 'common'])
   const refusal = dialog.check.refusal ?? { reason: 'missing' as const }
+  const why = t(`project.folder.refused.${refusal.reason}`, {
+    name: 'name' in refusal ? refusal.name : '',
+    size: refusal.reason === 'space' ? bytes(refusal.missing) : '',
+  })
+  if (dialog.opening) {
+    return (
+      <>
+        <Header title={t('project.folder.open.title', { name: dialog.name })}>
+          {t('project.folder.open.refused')}
+        </Header>
+        <DialogCode>{hostPath(dialog.check.to)}</DialogCode>
+        <DialogNote tone="warn">{why}</DialogNote>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
+          <AlertDialogAction onClick={openFolderAsNew}>
+            {t('project.folder.open.asNew')}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </>
+    )
+  }
   return (
     <>
-      <Header title={t('project.folder.refusedTitle')}>
-        {t(`project.folder.refused.${refusal.reason}`, {
-          name: 'name' in refusal ? refusal.name : '',
-          size: refusal.reason === 'space' ? bytes(refusal.missing) : '',
-        })}
-      </Header>
+      <Header title={t('project.folder.refusedTitle')}>{why}</Header>
       <DialogCode>{hostPath(dialog.check.to)}</DialogCode>
       <AlertDialogFooter>
         <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
@@ -144,7 +164,8 @@ function Refused({ dialog }: { dialog: Of<'confirm'> }) {
 function Confirm({ dialog, counts }: { dialog: Of<'confirm'>; counts: ProjectMoveCounts }) {
   const { t, i18n } = useTranslation(['sidebar', 'common'])
   const label = useHostLabel(dialog.hostId)
-  const host = dialog.hostId === null ? t('project.folder.thisComputer') : label
+  const home = useHomeHost()
+  const host = dialog.hostId === null && !home ? t('project.folder.thisComputer') : label
   const follows: ReactNode[] = [
     ...(counts.sessions > 0
       ? [
@@ -174,13 +195,25 @@ function Confirm({ dialog, counts }: { dialog: Of<'confirm'>; counts: ProjectMov
     t('project.folder.settings'),
   ]
   const { worktrees, agentsUnsure } = counts
+  const { opening } = dialog
+  const names = new Intl.ListFormat(i18n.language)
   const more = worktrees.length - WORKTREES_SHOWN
   return (
     <>
-      <Header title={t('project.folder.title', { name: dialog.name })}>
-        {t('project.folder.body')}
+      <Header
+        title={t(opening ? 'project.folder.open.title' : 'project.folder.title', {
+          name: dialog.name,
+        })}
+      >
+        {t(opening ? 'project.folder.open.body' : 'project.folder.body')}
       </Header>
-      <div className="flex max-h-[45vh] flex-col gap-2.5 overflow-y-auto">
+      {opening && <DialogNote tone="warn">{t('project.folder.open.away')}</DialogNote>}
+      <div
+        className={cn(
+          'flex flex-col gap-2.5 overflow-y-auto',
+          opening ? 'max-h-[32vh]' : 'max-h-[45vh]',
+        )}
+      >
         <DialogLedger
           rows={[
             { label: t('project.folder.from'), items: [<Path key="from">{dialog.path}</Path>] },
@@ -196,10 +229,16 @@ function Confirm({ dialog, counts }: { dialog: Of<'confirm'>; counts: ProjectMov
                 t('project.folder.files'),
                 t('project.folder.messages'),
                 t('project.folder.paired'),
+                t('project.folder.trust'),
               ],
             },
           ]}
         />
+        {opening && opening.others.length > 0 && (
+          <DialogNote tone="info">
+            {t('project.folder.open.others', { names: names.format(opening.others) })}
+          </DialogNote>
+        )}
         {worktrees.length > 0 && (
           <DialogNote tone="warn">
             <Trans
@@ -223,7 +262,7 @@ function Confirm({ dialog, counts }: { dialog: Of<'confirm'>; counts: ProjectMov
         {agentsUnsure.length > 0 && (
           <DialogNote tone="info">
             {t('project.folder.agents', {
-              agents: new Intl.ListFormat(i18n.language).format(agentsUnsure),
+              agents: names.format(agentsUnsure),
             })}
           </DialogNote>
         )}
@@ -231,8 +270,20 @@ function Confirm({ dialog, counts }: { dialog: Of<'confirm'>; counts: ProjectMov
       <DialogNote tone="info">{t('project.folder.restart', { host })}</DialogNote>
       <AlertDialogFooter>
         <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
+        {/* No action of the dialog's, as the first of those has the focus. */}
+        {opening && (
+          <Button size="md" variant="outline" disabled={dialog.starting} onClick={openFolderAsNew}>
+            {t('project.folder.open.asNew')}
+          </Button>
+        )}
         <AlertDialogAction disabled={dialog.starting} onClick={() => void confirmFolderChange()}>
-          {t(dialog.starting ? 'project.folder.starting' : 'project.folder.confirm')}
+          {t(
+            dialog.starting
+              ? 'project.folder.starting'
+              : opening
+                ? 'project.folder.open.move'
+                : 'project.folder.confirm',
+          )}
         </AlertDialogAction>
       </AlertDialogFooter>
     </>

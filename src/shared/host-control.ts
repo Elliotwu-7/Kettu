@@ -1,4 +1,5 @@
 import type { AttentionReminder } from './attention'
+import type { AttentionParts } from './attention-parts'
 import type { McpInstallEntry } from './mcp-discovery'
 // Messages between main and the hosts: over `utilityProcess` messaging in the desktop app, or the
 // IPC of `child_process.fork` when a host runs under Node.js.
@@ -44,6 +45,7 @@ import type { NewDevice, PairedDevice, PortDevice } from './remote/device'
 import type { DeviceSessionReport } from './remote/sessions'
 import type {
   DiscoveredHosts,
+  DiscoveryApprover,
   DiscoveryRequestEvent,
   PairGroup,
   ReverseGrant,
@@ -174,6 +176,8 @@ export type MainToHost =
       clineHostPath: string
       // The MCP bridge among the helpers, where the build has one; absent from older mains.
       mcpBridgePath?: string | null
+      // The macOS addon that tells whether the system suspended main, this host's parent.
+      processControlPath?: string | null
       // The daemon's own `kettu`, which its entries in agents' files run; absent in the desktop app.
       mcpCommandPath?: string | null
       // The AppImage the desktop app runs from, whose own files move at every start.
@@ -390,6 +394,8 @@ export type MainToHost =
   | { type: 'host:sync-snapshot-request'; requestId: number }
   // 主进程下发 5 个配置同步域的远端增量落盘与内存态刷新请求，由 host:sync-apply 应答。
   | { type: 'host:sync-apply-request'; requestId: number; request: HostSyncApplyRequest }
+  // Before a quit: a synced change the host still holds back is told now, then host:sync-changes.
+  | { type: 'host:sync-changes-request'; requestId: number }
   // 主进程调用 agent-host 执行已启用第三方同步后端插件的 `sync.*` 事件，由 host:sync-backend-result 应答。
   | { type: 'host:sync-backend-call'; requestId: number; call: PluginSyncBackendCall }
   // 主进程向 agent-host 返回插件远程数据原语调用结果。
@@ -587,6 +593,8 @@ export interface HostActivityRunning {
   activityKind?: string
   plan?: { done: number; total: number; current?: string; lastCompleted?: string }
   parentId?: string | null
+  /** The turn is only held open for background work: a device that can say so does not count it. */
+  waitsOnBackground?: true
 }
 
 export interface HostActivityRecent {
@@ -602,6 +610,14 @@ export interface HostActivityRecent {
   changedFiles?: number
   /** Exit code for a failed turn when available. */
   exitCode?: number
+}
+
+/** A session whose reply is in while background tasks it started still run. */
+export interface HostActivityBackground extends HostActivityRecent {
+  /** How many, without scheduled wake-ups; absent when the agent names none. */
+  backgroundTasks?: number
+  /** The agent holds its turn open meanwhile, so the session has not ended a turn yet. */
+  turnOpen?: true
 }
 
 export interface HostActivityLimit {
@@ -625,6 +641,7 @@ export interface HostActivitySnapshot {
   running: HostActivityRunning[]
   error: HostActivityRecent[]
   ended: HostActivityRecent[]
+  background?: HostActivityBackground[]
   limit: HostActivityLimit | null
   waitingMeta: Record<string, HostActivityWaitingMeta>
 }
@@ -673,6 +690,8 @@ export type HostToMain =
       reminder?: AttentionReminder
       title: string
       body: string
+      /** What the title and body are made of, for a device that writes them in its own language. */
+      parts?: AttentionParts
       // A request the notification may allow once itself, without opening the session.
       allowOnce?: { requestId: string; optionId: string }
       request?: AttentionRequest
@@ -893,6 +912,7 @@ export type HostToMain =
     }
   // Something cloud sync covers may have changed in the agent host's stores.
   | { type: 'host:sync-local-changed' }
+  | { type: 'host:sync-changes'; requestId: number }
   // agent-host 推送当前已启用插件的同步后端列表与权限快照（插件启停/增删或语言变化时触发）。
   | {
       type: 'host:plugin-state'
@@ -1222,15 +1242,16 @@ export type MainToRemoteHost =
   // Whether devices of the account find this host on the relay; off ends the open request.
   | { type: 'remote-host:discoverable'; enabled: boolean }
   // An answer to the discovery request `discoveryId`, with the name to add the device under and
-  // the paired device's name that gave it, null for the host's own; answered by
-  // remote-host:discovery-answer under the same id, which says whether it was the first.
+  // the paired device that gave it, null for the host's own; a no from the one whose yes counted
+  // takes that back until the device is stored; answered by
+  // remote-host:discovery-answer under the same id, which says whether it counted.
   | {
       type: 'remote-host:discovery-answer'
       requestId: number
       discoveryId: number
       add: boolean
       name: string
-      by: string | null
+      by: DiscoveryApprover | null
     }
   | {
       type: 'remote-host:cross-account-request'

@@ -5,6 +5,7 @@ import { Copy01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { errorMessage } from '@renderer/lib/host'
 import { useHostPlatform } from '@renderer/lib/host-platform'
 import { isWeb } from '@renderer/lib/platform'
@@ -18,6 +19,7 @@ import { ControlError, CopyAction, RevealButton, SetButton, SettingSwitch, Skel 
 import { RowLine } from './rows'
 import { useApply } from './use-apply'
 import { useSettings } from './use-settings'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
 
 /** Opens the report dialog for the host the sections show. */
 export function ReportProblem() {
@@ -43,8 +45,8 @@ export function RecordSteps() {
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
     if (!recording) return
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
+    const timer = setBeatInterval(() => setNow(Date.now()), 1000)
+    return () => clearBeat(timer)
   }, [recording])
   const toggle = () => {
     setError(null)
@@ -110,7 +112,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
     <SetButton
       icon={<Icon icon={copied ? Tick02Icon : Copy01Icon} size={14} />}
       onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
+        void copyOrTell(text, () => {
           setCopied(true)
           setTimeout(() => setCopied(false), 1500)
         })
@@ -133,8 +135,8 @@ export function DetailedRecords({ label }: { label: string }) {
   const canClearVerbose = diagnostics?.canClearVerbose ?? (!isWeb && scope.hostId === null)
   useEffect(() => {
     if (!on) return
-    const timer = setInterval(() => setNow(Date.now()), 60_000)
-    return () => clearInterval(timer)
+    const timer = setBeatInterval(() => setNow(Date.now()), 60_000)
+    return () => clearBeat(timer)
   }, [on])
   const remove = () => {
     setDeleteError(null)

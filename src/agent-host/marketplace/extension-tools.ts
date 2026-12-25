@@ -27,6 +27,7 @@ import {
   type InstalledKettuPlugin,
   type PluginSource,
 } from '@shared/plugins'
+import { allowanceRows, allowanceText } from '@shared/plugin-allowances'
 import { pluginOfCaller } from '@shared/plugin-caller'
 import type { ThemeMarketplaceInstallResult } from '@shared/themes'
 import type {
@@ -42,6 +43,16 @@ import type {
 import type { Caller } from '../artifacts/tools'
 import type { GateAction, GateDecision } from '../permission-gates'
 import type { AgentApproval, AgentCall } from '../workflow/agent-approval'
+import { botToolOf } from '@shared/bot-tools'
+import { EVERYONE_ARG, givenText, type BotAdds, type BotAddTarget } from './bot-adds'
+import {
+  type SearchResultItem,
+  communityKindToSearch,
+  searchKindToCommunity,
+  communityRiskSummary,
+  UNKNOWN_RISK_NOTE,
+  communityTrust,
+} from './extension-search'
 import {
   AUTHORING_TOOL_NAMES,
   AUTHORING_TOOLS,
@@ -93,7 +104,8 @@ export const EXTENSION_TOOLS: Tool[] = [
     description:
       'Searches Kettu Marketplace listings (plugins, skills, themes, and MCP servers) and the ' +
       'built-in Skill repositories. Read-only; never asks. Returns item ids, publishers, trust ' +
-      'badges, installed state, and risk summaries. Falls back to built-in/cached catalogs when ' +
+      'badges, installed state, and risk summaries, `unknown` where a listing does not say what it ' +
+      'runs. Falls back to built-in/cached catalogs when ' +
       'cloud services are off or unreachable. For MCP server hits, use add_mcp_server to add them.',
     inputSchema: {
       type: 'object',
@@ -152,9 +164,9 @@ export const EXTENSION_TOOLS: Tool[] = [
       'Installs one Kettu Plugin, Skill, or Theme per call. ' +
       `${PROMPT_INJECTION_GUARD} ` +
       'Low-risk Marketplace items (themes, skills from a trusted source without allowed-tools, and ' +
-      'content-only Tier 1 plugins) install directly with inline Undo in interactive sessions when ' +
+      'content-only Tier 1 plugins that let agents do nothing without asking) install directly with inline Undo in interactive sessions when ' +
       'Strict permissions is off. Skills with allowed-tools or from the community, plugins with a ' +
-      'script or MCP servers, Tier 3 native binaries, external GitHub/local sources, or calls under ' +
+      'script, MCP servers or skills with allowed-tools, Tier 3 native binaries, external GitHub/local sources, or calls under ' +
       'Strict permissions / read-only / plan / delegated sessions always wait for a confirmation ' +
       `card. Never passes secrets. ${WAITS}`,
     inputSchema: {
@@ -193,6 +205,7 @@ export const EXTENSION_TOOLS: Tool[] = [
           description:
             'Skill only: agent ids from list_agents to receive it; omit for every agent.',
         },
+        everyone: EVERYONE_ARG,
       },
       required: ['kind'],
       additionalProperties: false,
@@ -273,7 +286,7 @@ export function isExtensionToolName(name: string): boolean {
 }
 
 /** What an extension card asks when added to the thread. */
-export type ExtensionAsk = Pick<ExtensionChangeEntry, 'action' | 'install' | 'items'>
+export type ExtensionAsk = Pick<ExtensionChangeEntry, 'action' | 'install' | 'items' | 'bot'>
 
 /** The user's answer to an extension confirmation card, or how it ended. */
 export type ExtensionAnswer =
@@ -339,6 +352,10 @@ export interface ExtensionToolsDeps extends PluginAuthoringDeps {
    * allows `workflow.approve`; `default` keeps the rules of `directAccess`.
    */
   gate?(sessionId: string, action: GateAction): GateDecision
+  /** Installs in a Bot's session, which are for that Bot alone. */
+  bots?: BotAdds
+  /** Whether a folder is of the session's own making, so a skill in it is one its Bot wrote. */
+  wroteIn?(sessionId: string, folder: string): boolean
   /** True when the caller is a Bot work session (write tools are refused). */
   isBotWork?(sessionId: string): boolean
   /**
@@ -485,71 +502,6 @@ function agentsEqual(a: 'all' | readonly AgentId[], b: 'all' | readonly AgentId[
   const sortedA = [...a].sort()
   const sortedB = [...b].sort()
   return sortedA.every((id, idx) => id === sortedB[idx])
-}
-
-type SearchRiskSummary =
-  'theme' | 'content-only' | 'includes-mcp' | 'sandbox-script' | 'native-tier3'
-
-interface SearchResultItem {
-  id: string
-  kind: 'plugin' | 'skill' | 'theme' | 'mcp'
-  title: string
-  publisher: string
-  trust: 'official' | 'verified' | 'community' | 'private'
-  summary: string
-  installed: boolean
-  riskSummary: SearchRiskSummary
-  note?: string
-}
-
-function communityKindToSearch(kind: CommunityItem['kind']): SearchResultItem['kind'] | null {
-  switch (kind) {
-    case 'agent-plugin':
-      return 'plugin'
-    case 'skill':
-      return 'skill'
-    case 'theme':
-      return 'theme'
-    case 'mcp-server':
-      return 'mcp'
-    default:
-      return null
-  }
-}
-
-function searchKindToCommunity(kind: SearchResultItem['kind']): PublishableKind {
-  switch (kind) {
-    case 'plugin':
-      return 'agent-plugin'
-    case 'skill':
-      return 'skill'
-    case 'theme':
-      return 'theme'
-    case 'mcp':
-      return 'mcp-server'
-  }
-}
-
-function communityRiskSummary(item: CommunityItem): SearchRiskSummary {
-  if (item.kind === 'theme') return 'theme'
-  if (item.kind === 'skill') return 'content-only'
-  if (item.kind === 'mcp-server') return 'includes-mcp'
-  if (item.runtimeTier === 3) return 'native-tier3'
-  if (item.runtimeTier === 2) return 'sandbox-script'
-  const hasMcp = item.adds?.some(
-    (group) =>
-      group.label.toLowerCase() === 'mcp' ||
-      group.label.toLowerCase() === 'servers' ||
-      group.label.toLowerCase() === 'mcp servers',
-  )
-  return hasMcp ? 'includes-mcp' : 'content-only'
-}
-
-function communityTrust(
-  item: Pick<CommunityItem, 'official' | 'visibility'>,
-): SearchResultItem['trust'] {
-  if (item.visibility === 'private') return 'private'
-  return item.official ? 'official' : 'community'
 }
 
 function formatThemeInstallError(code: string): string {
@@ -897,7 +849,7 @@ export class ExtensionTools {
 
   private formatAgents(agents: 'all' | readonly AgentId[]): string {
     if (agents === 'all') return 'every agent'
-    if (agents.length === 0) return 'no agent'
+    if (agents.length === 0) return 'only the Bots that have it on their list'
     return agents.map((id) => this.agentName(id)).join(', ')
   }
 
@@ -1000,6 +952,7 @@ export class ExtensionTools {
               : mappedKind === 'theme'
                 ? installedThemeListings.has(entry.id)
                 : installedMcpIds.has(kettuId(entry.id))
+        const riskSummary = communityRiskSummary(entry)
         push({
           id: entry.id,
           kind: mappedKind,
@@ -1008,7 +961,8 @@ export class ExtensionTools {
           trust,
           summary: entry.description,
           installed,
-          riskSummary: communityRiskSummary(entry),
+          riskSummary,
+          ...(riskSummary === 'unknown' ? { note: UNKNOWN_RISK_NOTE } : {}),
           ...(mappedKind === 'mcp' ? { note: 'Use add_mcp_server to add this MCP server.' } : {}),
         })
       }
@@ -1279,7 +1233,7 @@ export class ExtensionTools {
     sessionId: string,
     input: unknown,
   ): Promise<Plan | { result: CallToolResult }> {
-    const o = fields(input, ['kind', 'id', 'source', 'activate', 'agents'])
+    const o = fields(input, ['kind', 'id', 'source', 'activate', 'agents', 'everyone'])
     const kind = o.kind
     if (kind !== 'plugin' && kind !== 'skill' && kind !== 'theme') {
       throw new Refusal('kind must be one of plugin, skill, or theme.')
@@ -1303,7 +1257,7 @@ export class ExtensionTools {
       return await this.planInstallPlugin(sessionId, id, source)
     }
     if (kind === 'skill') {
-      return await this.planInstallSkill(sessionId, id, source, o.agents)
+      return await this.planInstallSkill(sessionId, id, source, o.agents, o.everyone === true)
     }
     return await this.planInstallTheme(
       sessionId,
@@ -1402,6 +1356,7 @@ export class ExtensionTools {
     const hasHighPerm = permissions.some((p) => p.risk === 'high')
     const hasElevatedPerm = permissions.some((p) => p.risk !== 'normal')
     const isExternal = pluginSource.kind !== 'kettu'
+    const allowed = allowanceRows(contents.allows)
 
     const alwaysAsk = asksBeforeGetting({
       kind: 'plugin',
@@ -1409,6 +1364,7 @@ export class ExtensionTools {
       native: isNative,
       script: hasScript,
       mcp: hasMcp,
+      allowances: allowed.length,
     })
     // The session's mode when the tool was called decides, even if it changes while a card waits.
     const approvesWorkflows = this.deps.gate?.(sessionId, 'workflow.approve') === 'allow'
@@ -1422,9 +1378,9 @@ export class ExtensionTools {
           ? 'official'
           : 'community'
     const risk: ExtensionRiskLevel =
-      isNative || hasMcp || hasHighPerm || isExternal
+      isNative || hasMcp || hasHighPerm || isExternal || allowed.some((row) => row.high)
         ? 'high'
-        : hasScript && (!listingOfficial || hasElevatedPerm)
+        : allowed.length > 0 || (hasScript && (!listingOfficial || hasElevatedPerm))
           ? 'caution'
           : 'low'
     const sourceLabel =
@@ -1470,6 +1426,7 @@ export class ExtensionTools {
       hasScript,
       ...(permissions.length > 0 ? { permissions } : {}),
       ...(contents.hooks ? { hasHooks: true } : {}),
+      ...(allowed.length > 0 ? { allowedTools: allowed.map(allowanceText) } : {}),
     }
 
     let consumed = false
@@ -1555,8 +1512,10 @@ export class ExtensionTools {
     id: string | undefined,
     source: string | undefined,
     rawAgents: unknown,
+    everyone: boolean,
   ): Promise<Plan> {
-    const agents = this.agentsArg(rawAgents)
+    const bot = this.botTarget(sessionId, everyone)
+    const agents = bot ? [] : this.agentsArg(rawAgents)
     const installed = this.deps.listSkills()
 
     let skillSource: SkillSource
@@ -1568,12 +1527,7 @@ export class ExtensionTools {
       const cat = catalogSkillId(id)
       if (cat) {
         const existing = installed.find((s) => s.id === id)
-        if (existing) {
-          throw new Refusal(
-            `Nothing was done: skill "${existing.name}" is already installed (id ${existing.id}). ` +
-              `Use ${SWITCH_EXTENSION} to turn it on or change its agents.`,
-          )
-        }
+        if (existing) return this.planKeptSkill(sessionId, bot, existing)
         const { catalog } = await this.deps.skillCatalog()
         const entry = catalog.find((item) => item.id === id)
         if (!entry) {
@@ -1626,12 +1580,7 @@ export class ExtensionTools {
         }
         const expectedId = kettuId(listingId)
         const existing = installed.find((s) => s.id === expectedId)
-        if (existing) {
-          throw new Refusal(
-            `Nothing was done: skill "${existing.name}" is already installed (id ${existing.id}). ` +
-              `Use ${SWITCH_EXTENSION} to turn it on or change its agents.`,
-          )
-        }
+        if (existing) return this.planKeptSkill(sessionId, bot, existing)
         const found = await this.deps.getListing(listingId)
         if (found.state !== 'listed') {
           throw new Refusal(
@@ -1676,12 +1625,7 @@ export class ExtensionTools {
       if (gh) {
         const expectedId = `github:${gh.owner}/${gh.repo}${gh.path ? `/${gh.path}` : ''}`
         const existing = installed.find((s) => s.id.toLowerCase() === expectedId.toLowerCase())
-        if (existing) {
-          throw new Refusal(
-            `Nothing was done: skill "${existing.name}" is already installed (id ${existing.id}). ` +
-              `Use ${SWITCH_EXTENSION} to turn it on or change its agents.`,
-          )
-        }
+        if (existing) return this.planKeptSkill(sessionId, bot, existing)
         const fallbackName = gh.path.split('/').filter(Boolean).pop() ?? gh.repo
         skillSource = { kind: 'github', url: source! }
         alwaysAsk = true
@@ -1749,7 +1693,7 @@ export class ExtensionTools {
     }
     const canDirect = this.passes(sessionId) || (!alwaysAsk && this.deps.directAccess(sessionId))
     return {
-      ask: { action: 'install', install: preview, items: [] },
+      ask: { action: 'install', install: preview, items: [], ...(bot ? { bot } : {}) },
       what: `install skill "${preview.title}"`,
       canDirect,
       ...(discard ? { discard } : {}),
@@ -1761,6 +1705,8 @@ export class ExtensionTools {
           on: true,
         }
         await this.deps.putSkills([finalSkill])
+        const own = bot && botToolOf('skill', finalSkill, this.writtenBy(sessionId, skillSource))
+        if (bot && own) await this.deps.bots!.give(bot, own)
         const settledPreview: ExtensionInstallPreview = {
           ...preview,
           installedId: finalSkill.id,
@@ -1770,9 +1716,11 @@ export class ExtensionTools {
               ? preview.title
               : (finalSkill.displayName ?? finalSkill.name),
         }
-        const text = asked
-          ? `Installed skill "${finalSkill.name}" (id ${finalSkill.id}) for ${this.formatAgents(finalSkill.agents)}.`
-          : `Installed skill "${finalSkill.name}" (id ${finalSkill.id}) for ${this.formatAgents(finalSkill.agents)}; the user can undo this from the thread.`
+        const text = own
+          ? givenText(bot, own, false)
+          : asked
+            ? `Installed skill "${finalSkill.name}" (id ${finalSkill.id}) for ${this.formatAgents(finalSkill.agents)}.`
+            : `Installed skill "${finalSkill.name}" (id ${finalSkill.id}) for ${this.formatAgents(finalSkill.agents)}; the user can undo this from the thread.`
         return {
           text,
           data: {
@@ -1782,15 +1730,72 @@ export class ExtensionTools {
             agents: finalSkill.agents,
           },
           outcome: { kind: 'done' },
-          restore: [
-            {
-              kind: 'uninstall_skill',
-              skillId: finalSkill.id,
-              skillName: finalSkill.name,
-              agents: finalSkill.agents,
-            },
-          ],
+          // One for a Bot is undone by its entry's `bot`, which older clients do not know.
+          restore: own
+            ? []
+            : [
+                {
+                  kind: 'uninstall_skill',
+                  skillId: finalSkill.id,
+                  skillName: finalSkill.name,
+                  agents: finalSkill.agents,
+                },
+              ],
           install: settledPreview,
+        }
+      },
+    }
+  }
+
+  private botTarget(sessionId: string, everyone: boolean): BotAddTarget | null {
+    try {
+      return this.deps.bots?.targetOf(sessionId, everyone) ?? null
+    } catch (error) {
+      throw new Refusal(`Nothing was done: ${(error as Error).message}.`)
+    }
+  }
+
+  private writtenBy(sessionId: string, source: SkillSource): 'self' | undefined {
+    const wrote = source.kind === 'local' && this.deps.wroteIn?.(sessionId, source.path)
+    return wrote ? 'self' : undefined
+  }
+
+  /** A skill that is here already: a Bot's session puts it on the Bot's list, any other refuses. */
+  private planKeptSkill(sessionId: string, bot: BotAddTarget | null, skill: MarketSkill): Plan {
+    if (!bot) {
+      throw new Refusal(
+        `Nothing was done: skill "${skill.name}" is already installed (id ${skill.id}). ` +
+          `Use ${SWITCH_EXTENSION} to turn it on or change its agents.`,
+      )
+    }
+    const item = botToolOf('skill', skill, 'computer')
+    if (this.deps.bots!.has(bot, item)) {
+      throw new Refusal(`Nothing was done: ${bot.name} already has skill "${skill.name}".`)
+    }
+    const install: ExtensionInstallPreview = {
+      kind: 'skill',
+      installedId: skill.id,
+      listingId: extractListingId(skill.id) ?? (catalogSkillId(skill.id) ? skill.id : null),
+      name: skill.name,
+      title: skill.displayName ?? skill.name,
+      publisher: null,
+      trust: 'community',
+      sourceKind: skill.source === 'plugin' ? 'local' : skill.source,
+      sourceLabel: skill.origin,
+      risk: 'low',
+      agents: [],
+    }
+    return {
+      ask: { action: 'install', install, items: [], bot: { ...bot, had: true } },
+      what: `give skill "${install.title}" to ${bot.name}`,
+      canDirect: this.passes(sessionId) || this.deps.directAccess(sessionId),
+      apply: async () => {
+        await this.deps.bots!.give(bot, item)
+        return {
+          text: givenText(bot, item, true),
+          data: { kind: 'skill', id: skill.id, name: skill.name, bot: bot.id },
+          outcome: { kind: 'done' },
+          restore: [],
         }
       },
     }

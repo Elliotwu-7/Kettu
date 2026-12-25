@@ -17,7 +17,6 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { formatCatalogPublisher } from '@shared/marketplace-discover'
-import { cleanItemCopy } from '@shared/marketplace-item'
 import { specInputs, specRuns, type MarketServer, type McpSpec } from '@shared/marketplace'
 import { thingKey } from '@shared/marketplace-computers'
 import { authorLinks } from '@shared/listing-links'
@@ -26,6 +25,7 @@ import { backTo } from '@renderer/app/history'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { SettingSwitch } from '@renderer/features/settings/controls'
 import { i18n } from '@renderer/lib/i18n'
 import { scopeOfHost, useHostScope } from '@renderer/stores/host-scope'
@@ -253,7 +253,7 @@ function McpListing({ id, tab, back }: { id: string; tab: MarketplaceTab; back: 
     t,
   )
   const prompts = mcpExamplePrompts(listing.id, listing.title, t)
-  const aboutText = cleanItemCopy(listing.description)
+  const aboutText = listing.description?.trim() ?? ''
   const sectionLabel = related.sectionId
     ? t(`sections.${related.sectionId as 'development'}`).toLowerCase()
     : null
@@ -283,7 +283,7 @@ function McpListing({ id, tab, back }: { id: string; tab: MarketplaceTab; back: 
       label: t('redesign.item.copyEndpoint'),
       icon: Copy01Icon,
       onSelect: () => {
-        void navigator.clipboard.writeText(specRuns(listing.spec)).then(() => {
+        void copyOrTell(specRuns(listing.spec), () => {
           toast(t('connect.copied'), undefined, { tone: 'success' })
         })
       },
@@ -340,16 +340,7 @@ function McpListing({ id, tab, back }: { id: string; tab: MarketplaceTab; back: 
         <TryAskingSection prompts={prompts} />
 
         {aboutText && (
-          <ListingReadme
-            original={{ lang: guessLanguage(aboutText), text: aboutText }}
-            render={(text) => (
-              <div className="mx-prose">
-                {text.split(/\n{2,}/).map((paragraph, idx) => (
-                  <p key={idx}>{paragraph}</p>
-                ))}
-              </div>
-            )}
-          />
+          <ListingReadme original={{ lang: guessLanguage(aboutText), text: aboutText }} />
         )}
 
         {listing.source === 'manual' && (

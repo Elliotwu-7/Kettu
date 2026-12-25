@@ -4,6 +4,7 @@ import {
   Archive03Icon,
   BubbleChatIcon,
   Cancel01Icon,
+  Clock01Icon,
   Delete02Icon,
   Download04Icon,
   FolderOpenIcon,
@@ -12,6 +13,7 @@ import {
   PencilEdit01Icon,
   PencilEdit02Icon,
   PlayIcon,
+  RoboticIcon,
   Settings02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
@@ -24,6 +26,9 @@ import {
   type BotChat,
   type BotView,
 } from '@shared/bots'
+import { canStartChat } from '@shared/external-bots'
+import { hostPinScope } from '@shared/session-pin'
+import { planPinMenu } from '@shared/sidebar-pin-model'
 import { mapWslPathToWindows } from '@shared/wsl-path'
 import {
   DropdownMenuGroup,
@@ -31,14 +36,17 @@ import {
   DropdownMenuSeparator,
 } from '@renderer/components/ui/dropdown-menu'
 import { toast } from '@renderer/components/ui/toast'
+import { chatTitleText } from '@renderer/features/bots/chat-titles'
 import { BotChatDeleteDialog, BotChatRenameDialog } from '@renderer/features/bots/bot-chat-dialogs'
 import { useLocalWslDistroForHost } from '@renderer/features/files/wsl-local'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { errorMessage } from '@renderer/lib/host'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
+import { sortBotChatsByActivity, useBotChatListStore } from '@renderer/stores/bot-chat-list'
+import { botPinOf, useBotGroupsStore } from '@renderer/stores/bot-groups'
 import { useBotsStore } from '@renderer/stores/bots'
-import { sessionTitle } from '@renderer/stores/sessions'
-import { openBotEditor, toggleBotExpanded } from '@renderer/stores/view'
+import { hostSupportsSidebarPins, useProjectsStore } from '@renderer/stores/projects'
+import { openBot, openBotEditor, toggleBotExpanded } from '@renderer/stores/view'
 import {
   botMenuGroups,
   botSubChatMenuGroups,
@@ -49,6 +57,9 @@ import {
   type BotSubChatMenuItem,
 } from './bot-menu-model'
 import { BotGroupSubMenu } from './bot-group-menu'
+import { useHostLabel } from './host-label'
+import { runPinBot, useHasHostLayer } from './pin-actions'
+import { PinMenuEntry } from './pin-menu'
 import { MenuWhat } from './sidebar-menu-parts'
 
 /**
@@ -59,14 +70,14 @@ export function BotMenuItems({
   bot,
   home,
   away,
-  hasMultipleChats,
+  expandable,
   expanded,
   onRequestDelete,
 }: {
   bot: BotView
   home: string | null
   away: boolean
-  hasMultipleChats: boolean
+  expandable: boolean
   expanded: boolean
   onRequestDelete: () => void
 }) {
@@ -74,7 +85,26 @@ export function BotMenuItems({
   const wslDistro = useLocalWslDistroForHost(home)
   // Local (and same-machine WSL 2 on Windows) Bots can reveal their workspace in the file manager.
   const revealable = !isWeb && (home === null || wslDistro !== null)
-  const groups = botMenuGroups({ hasMultipleChats, revealable, away })
+  const ordered = useBotChatListStore((s) => bot.id in s.order)
+  const hasHostLayer = useHasHostLayer()
+  const hostName = useHostLabel(home)
+  const supportsSidebarPins = useProjectsStore((s) => hostSupportsSidebarPins(s.noProjects, home))
+  const botPin = useBotGroupsStore((s) => botPinOf(s.byHost, home, bot.id))
+  const pinPlan = planPinMenu({
+    kind: 'bot',
+    scope: botPin ? hostPinScope(botPin) : null,
+    hasHostLayer,
+    hostSupportsSidebarPins: supportsSidebarPins,
+    away,
+  })
+  const groups = botMenuGroups({
+    expandable,
+    ordered,
+    revealable,
+    away,
+    external: bot.external !== undefined,
+    noNewChat: !canStartChat(bot),
+  })
 
   const handleTogglePause = () => {
     void useBotsStore
@@ -118,12 +148,28 @@ export function BotMenuItems({
   const renderItem = (item: BotMenuItem) => {
     const disabled = isBotMenuItemDisabled(item, { away })
     switch (item) {
+      case 'openPage':
+        return (
+          <DropdownMenuItem key={item} disabled={disabled} onClick={() => openBot(bot.id)}>
+            <MenuGlyph icon={RoboticIcon} />
+            {t('sidebar.menu.openBotPage')}
+          </DropdownMenuItem>
+        )
       case 'newChat':
         return (
           <DropdownMenuItem key={item} disabled={disabled} onClick={() => startNewBotChat(bot.id)}>
             <MenuGlyph icon={PencilEdit02Icon} />
             {t('newChat')}
           </DropdownMenuItem>
+        )
+      case 'pin':
+        return (
+          <PinMenuEntry
+            key={item}
+            plan={pinPlan}
+            hostName={hostName}
+            onChoose={(place) => void runPinBot(bot, home, place, hasHostLayer)}
+          />
         )
       case 'edit':
         return (
@@ -143,6 +189,17 @@ export function BotMenuItems({
           >
             <MenuGlyph icon={BubbleChatIcon} />
             {expanded ? t('sidebar.collapseChats') : t('sidebar.expandChats')}
+          </DropdownMenuItem>
+        )
+      case 'sortChats':
+        return (
+          <DropdownMenuItem
+            key={item}
+            disabled={disabled}
+            onClick={() => sortBotChatsByActivity(bot.id)}
+          >
+            <MenuGlyph icon={Clock01Icon} />
+            {t('sidebar.menu.sortChatsByActivity')}
           </DropdownMenuItem>
         )
       case 'showInFileManager':
@@ -175,7 +232,7 @@ export function BotMenuItems({
             onClick={onRequestDelete}
           >
             <Glyph icon={Delete02Icon} size={15} />
-            {t('sidebar.menu.delete')}
+            {t(bot.external ? 'external.disconnect.menu' : 'sidebar.menu.delete')}
           </DropdownMenuItem>
         )
     }
@@ -200,6 +257,7 @@ export function BotSubChatMenuItems({
   isDefault,
   openChatCount,
   away,
+  external,
   onRename,
   onSetDefault,
   onArchive,
@@ -209,6 +267,7 @@ export function BotSubChatMenuItems({
   isDefault: boolean
   openChatCount: number
   away: boolean
+  external?: 'main' | 'other'
   onRename: () => void
   onSetDefault: () => void
   onArchive: () => void
@@ -218,7 +277,7 @@ export function BotSubChatMenuItems({
   const isEmpty = chat.sessionId === null
   const canDismiss = !isEmpty || openChatCount > 1
   const canSetDefault = !isDefault && isBotDefaultCandidate(chat)
-  const groups = botSubChatMenuGroups({ isEmpty, canSetDefault, canDismiss, away })
+  const groups = botSubChatMenuGroups({ isEmpty, canSetDefault, canDismiss, away, external })
 
   const renderItem = (item: BotSubChatMenuItem) => {
     const disabled = isBotSubChatMenuItemDisabled(item, { away, canDismiss })
@@ -302,7 +361,7 @@ export function BotSubChatDialogs({
 
   const titleOf = (target: BotChat) => {
     const summary = target.sessionId ? chatSummaries[target.sessionId] : undefined
-    return target.title || (summary ? sessionTitle(summary) : t('chats.untitled'))
+    return chatTitleText(target, summary, t)
   }
 
   const submitRename = (target: BotChat, nextTitle: string): Promise<boolean> =>

@@ -1,3 +1,8 @@
+/* What opens from the account row is a bare box around a rounded card. A theme's blur is on the box,
+   so it takes the card's corners; under reduce-transparency the card is filled (globals.css). */
+.ui-as-popover.ui-as-user-pop {
+  border-radius: var(--radius-card);
+}
 /* The account menu on Profile Menu (features/account/account-menu.tsx), as wide as the sidebar and
    at least 260 px. */
 .kettu-account .ui-pmc.kettu-account__card {
@@ -59,25 +64,6 @@
   place-items: center;
   background: var(--shell-accent-soft);
   font-weight: var(--weight-medium);
-  color: var(--control-on);
-}
-/* The plan, right after the account's name. */
-.kettu-account__plan {
-  flex: none;
-  max-width: 50%;
-  overflow: hidden;
-  padding: 0 6px;
-  border-radius: 5px;
-  background: var(--bg-selected);
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  line-height: calc(17px * var(--ui-scale));
-  color: var(--text-secondary);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.kettu-account__plan[data-paid] {
-  background: var(--shell-accent-soft);
   color: var(--control-on);
 }
 /* What the account uses: quieter than the labels, darker than the shortcuts. */

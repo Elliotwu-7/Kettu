@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import { SlidersHorizontalIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { PageParam, ParamValue } from '@shared/artifact-params'
 import { createArtifactTweakCoordinator, TWEAK_PARAMS_SAVE_MS } from '@shared/artifact-tweak-saver'
@@ -13,6 +12,7 @@ import { ColorInput } from './edit-panel'
 import type { EditorFrame } from './editor'
 import { CardHead, KeptNote, Notice, SaveChip, UndoButton } from './tool-parts'
 import { useUnsaved } from './unsaved'
+import { CLIENT, trackEdits, useViewerEdits } from './viewer-edits'
 import { useEditRun } from './use-edit-run'
 
 const tweakCoordinator = createArtifactTweakCoordinator()
@@ -58,7 +58,7 @@ export function TweakCard({
         />
       ) : (
         <>
-          <CardHead icon={SlidersHorizontalIcon} title={t('tweak.title')} />
+          <CardHead title={t('tweak.title')} />
           <div className="k-vt-body">
             <Notice>{t('tweak.none')}</Notice>
           </div>
@@ -131,7 +131,7 @@ function TweakBody({
       keptValues: kept?.values ?? null,
       keptBaseVersion: kept?.version ?? null,
       delayMs: TWEAK_PARAMS_SAVE_MS,
-      save: (input) => host('artifacts.setParams', input),
+      save: (input) => host('artifacts.setParams', { ...input, client: CLIENT }),
       isConflict: (reason) => errorCode(reason) === 'conflict',
       onPending: run.pending,
       onWrote: run.wrote,
@@ -196,9 +196,10 @@ function TweakBody({
     return () => {
       mountedRef.current = false
       window.removeEventListener('pagehide', onPageHide)
+      if (saver.hasPending()) trackEdits(artifactId, saver.flushIfScheduled())
       saver.dispose()
     }
-  }, [saver])
+  }, [saver, artifactId])
 
   const runUndo = async (): Promise<boolean> => {
     if (readOnly || !run.undo) return false
@@ -245,6 +246,11 @@ function TweakBody({
     discard,
   })
 
+  useViewerEdits(artifactId, {
+    pending: () => saver.hasPending() || run.isFailed(),
+    save: async () => (await saveNow()) && !run.isFailed(),
+  })
+
   const write = () => {
     void saveNow()
   }
@@ -267,9 +273,8 @@ function TweakBody({
   return (
     <>
       <CardHead
-        icon={SlidersHorizontalIcon}
         title={t('tweak.title')}
-        sub={page.name}
+        line={page.name}
         status={<SaveChip save={run.save} onRetry={write} />}
       >
         <UndoButton onUndo={undo} />

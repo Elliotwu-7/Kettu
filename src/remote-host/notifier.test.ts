@@ -1213,6 +1213,45 @@ describe('Notifier foreground and background suppression', () => {
     notifier.stop()
   })
 
+  it('says a turn that left background tasks has replied, not that it is done (#9931)', () => {
+    const ended = { kind: 'turn-ended', sessionId: 's-1', title: 'Build', body: 'Started it.' }
+    expect(parseAttention({ ...ended, backgroundTasks: 2 })?.body).toBe(
+      'Replied, 2 background tasks still running \u00b7 Started it.',
+    )
+    expect(parseAttention(ended)?.body).toBe('Started it.')
+  })
+
+  it('takes what a text is made of only as it knows it, and only for its own kind', () => {
+    const parsed = (kind: string, parts: unknown) =>
+      parseAttention({ kind, sessionId: 's-1', title: 'Build', body: 'Text', parts })?.parts
+    const run = { kind: 'run', command: 'ls', moreLines: 2 }
+    const ended = {
+      kind: 'turn-ended',
+      session: 'Build',
+      done: true,
+      reply: 'Started it.',
+      changedFiles: 3,
+      backgroundTasks: 1,
+    }
+    expect(parsed('permission', run)).toEqual(run)
+    expect(parsed('turn-ended', ended)).toEqual(ended)
+    expect(parsed('turn-ended', { ...ended, reply: undefined, reason: 'refusal' })).toMatchObject({
+      reason: 'refusal',
+    })
+    expect(parsed('permission', ended)).toBeUndefined()
+    expect(parsed('turn-ended', run)).toBeUndefined()
+    expect(parsed('error', run)).toBeUndefined()
+    expect(parsed('permission', { ...run, moreLines: -1, extra: 'x' })).toEqual({
+      kind: 'run',
+      command: 'ls',
+    })
+    expect(parsed('permission', { kind: 'run', command: 'x'.repeat(401) })).toEqual({ kind: 'run' })
+    for (const bad of [null, 'run', [], { kind: 'other' }, { kind: 'use' }, { kind: 'ask' }]) {
+      expect(parsed('permission', bad)).toBeUndefined()
+    }
+    expect(parsed('turn-ended', { kind: 'turn-ended', reason: 'toString' })).toBeUndefined()
+  })
+
   it('parses front.local into Attention.localInFront (#5024)', () => {
     const withLocalFalse = parseAttention({
       kind: 'turn-ended',

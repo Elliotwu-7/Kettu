@@ -182,6 +182,11 @@ describe('provider preset manifest signing and merging', () => {
             endpointHint: '  Official dedicated API domain.  ',
             zhEndpointHint: '  官方专用 API 域名。  ',
             iconSvg: safeSvg,
+            banner: {
+              text: ' Leading models in one place ',
+              zhOffer: '最高省 80%',
+              facts: [{ value: '97%', label: 'Uptime' }, { value: '1:1' }],
+            },
           },
         ],
       }),
@@ -195,6 +200,11 @@ describe('provider preset manifest signing and merging', () => {
       expect(withSafeIcon.manifest.presets[0]?.endpointHint).toBe('Official dedicated API domain.')
       expect(withSafeIcon.manifest.presets[0]?.zhEndpointHint).toBe('官方专用 API 域名。')
       expect(withSafeIcon.manifest.presets[0]?.iconSvg).toBe(safeSvg)
+      expect(withSafeIcon.manifest.presets[0]?.banner).toEqual({
+        text: 'Leading models in one place',
+        zhOffer: '最高省 80%',
+        facts: [{ value: '97%', label: 'Uptime' }],
+      })
     }
 
     const withUnsafeIcon = verifyProviderManifest(
@@ -207,6 +217,7 @@ describe('provider preset manifest signing and merging', () => {
             endpointHint: 'x'.repeat(257),
             zhEndpointHint: '   ',
             iconSvg: '<svg onload="alert(1)"><rect width="64" height="64"/></svg>',
+            banner: { text: 'x'.repeat(97), offer: 'Save up to 80%' },
           },
         ],
       }),
@@ -216,6 +227,7 @@ describe('provider preset manifest signing and merging', () => {
     expect(withUnsafeIcon.ok).toBe(true)
     if (withUnsafeIcon.ok) {
       expect(withUnsafeIcon.manifest.presets[0]?.iconSvg).toBeUndefined()
+      expect(withUnsafeIcon.manifest.presets[0]?.banner).toBeUndefined()
       expect(withUnsafeIcon.manifest.presets[0]?.endpointHint).toBeUndefined()
       expect(withUnsafeIcon.manifest.presets[0]?.zhEndpointHint).toBeUndefined()
     }
@@ -787,6 +799,34 @@ describe('ProviderLibrary security, persistence, local gateways, and sync', () =
     expect(probe.outcome).toBe('unreachable')
     expect(probe.isLocal).toBe(true)
     expect(library.get(local.id)?.status.state).toBe('unreachable')
+  })
+
+  it('no longer calls a local gateway unreachable once it answers, even without models (#10582)', async () => {
+    let status = 0
+    const library = new ProviderLibrary({
+      userDataPath: await makeTempDir(),
+      saveSecretKey: async () => {},
+      fetch: async () => {
+        if (status === 0) throw new Error('connect ECONNREFUSED 127.0.0.1:4000')
+        return new Response('{}', { status })
+      },
+    })
+    await library.load()
+    const { id } = await library.create({
+      name: 'Local Gateway',
+      endpoints: { chat: 'http://127.0.0.1:4000/v1' },
+    })
+    const check = () => library.refreshModels({ providerIds: [id], force: true })
+
+    for (const answered of [401, 404, 500]) {
+      status = 0
+      await check()
+      expect(library.get(id)?.status.state).toBe('unreachable')
+      expect(await check()).toEqual({ updatedIds: [], failedIds: [id] })
+      status = answered
+      expect((await check()).updatedIds).toEqual([id])
+      expect(library.get(id)?.status).toMatchObject({ state: 'unknown', error: null })
+    }
   })
 
   it('preserves API key and authKind on loopback proxies (e.g. Magpie / CLIProxy)', async () => {
@@ -1457,10 +1497,28 @@ describe('a saved key and the addresses it was entered for (#9003, #9080)', () =
   })
 })
 
-describe('bundled 48-provider catalog, single-address detection, and protocol error kinds', () => {
-  it('loads the bundled 48-entry catalog across all five groups including partner and local loopback presets', () => {
+describe('bundled 49-provider catalog, single-address detection, and protocol error kinds', () => {
+  it('loads the bundled 49-entry catalog across all five groups including partner and local loopback presets', () => {
     const manifest = loadBundledProviderManifest()
-    expect(manifest.presets.length).toBe(48)
+    expect(manifest.presets.length).toBe(49)
+    const packycode = manifest.presets.find((p) => p.id === 'packycode')
+    expect(packycode?.category).toBe('partner')
+    expect(packycode?.iconSvg).toBeTruthy()
+    expect(packycode?.balance).toEqual({ reader: 'new-api' })
+    expect(packycode?.keyUrl).toBe('https://www.kettu.sh/go/packycode/app-provider')
+    expect(packycode?.endpoints).toEqual({
+      anthropic: 'https://cf.api.fan',
+      chat: 'https://cf.api.fan/v1',
+      responses: 'https://cf.api.fan/v1',
+      gemini: 'https://cf.api.fan/v1beta',
+    })
+    expect(packycode?.routes?.map((r) => r.endpoints.anthropic)).toEqual([
+      'https://cf.api.fan',
+      'https://slb-v1.api.fan',
+      'https://www.packyapi.ai',
+    ])
+    expect(packycode?.banner).toMatchObject({ zhOffer: '最高省 80%', facts: [{}, {}] })
+    expect(manifest.presets.filter((p) => p.banner).map((p) => p.id)).toEqual(['packycode'])
     const yuyu = manifest.presets.find((p) => p.id === 'yuyu')
     expect(yuyu?.category).toBe('partner')
     expect(yuyu?.badge).toBe('Dual-route')
@@ -2722,9 +2780,9 @@ describe('bundled 48-provider catalog, single-address detection, and protocol er
       }),
     ).toThrow(/scale/)
 
-    const switches = { disabled: true, newModels: 'series', turnedOn: false }
+    const switches = { disabled: true, newModels: 'series' }
     expect(validateProviderUpdate({ providerId: 'relay', patch: switches }).patch).toEqual(switches)
-    for (const patch of [{ disabled: 'yes' }, { newModels: 'some' }, { turnedOn: true }]) {
+    for (const patch of [{ disabled: 'yes' }, { newModels: 'some' }]) {
       expect(() => validateProviderUpdate({ providerId: 'relay', patch })).toThrow()
     }
 
@@ -3138,7 +3196,7 @@ describe('bundled 48-provider catalog, single-address detection, and protocol er
       fetch: async (input) => {
         const url = String(input)
         if (url === 'https://chat.example.com/v1/models') return chatResponse()
-        if (url === 'https://messages.example.com/v1/models') return anthropicResponse()
+        if (url === 'https://messages.example.com/v1/models?limit=1000') return anthropicResponse()
         return new Response('not found', { status: 404 })
       },
     })
@@ -3316,7 +3374,7 @@ describe('bundled 48-provider catalog, single-address detection, and protocol er
     let sharedRequests = 0
     const sharedFetch: typeof fetch = async (input) => {
       sharedRequests++
-      expect(String(input)).toBe('https://shared.example.com/v1/models')
+      expect(String(input)).toBe('https://shared.example.com/v1/models?limit=1000')
       return new Response(JSON.stringify({ data: [{ id: 'kept-model' }] }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
@@ -4002,7 +4060,7 @@ describe('bundled 48-provider catalog, single-address detection, and protocol er
           headers: { 'content-type': 'application/json' },
         })
       }
-      if (url === 'https://messages.example.com/v1/models') {
+      if (url === 'https://messages.example.com/v1/models?limit=1000') {
         return new Response(JSON.stringify(anthropicBody), {
           status: 200,
           headers: { 'content-type': 'application/json' },

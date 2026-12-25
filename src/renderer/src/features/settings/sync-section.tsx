@@ -116,10 +116,7 @@ export function SyncMasterStatusRow() {
   return (
     <div className="ui-sg-row">
       <span className="ui-sg-label">
-        <b>
-          {t('sync.status.masterName')}{' '}
-          {state.plan === 'pro' && <Pill className="ks-badge-pro">{t('sync.badges.pro')}</Pill>}
-        </b>
+        <b>{t('sync.status.masterName')}</b>
         <small>
           <span className="ks-meta-line ks-meta-line--status">
             <span data-kettu-slot="status-dot" className="ks-dot" data-tone={dotTone} aria-hidden />
@@ -253,6 +250,41 @@ export function SyncPendingConflictsRow() {
       <span className="ui-sg-control">
         <SetButton variant="secondary" size="sm" onClick={openConflict}>
           {t('sync.pending.compareConflicts')}
+        </SetButton>
+      </span>
+    </div>
+  )
+}
+
+/** The items automatic sync leaves out for having gone back and forth between computers. */
+export function SyncPausedItemsRow() {
+  const { t } = useTranslation('settings')
+  const items = useConfigSyncStore((s) => s.state?.pausedItems) ?? []
+  const busy = useConfigSyncStore((s) => s.busy)
+  const syncing = useConfigSyncStore((s) => s.state?.status === 'syncing')
+  const syncNow = useConfigSyncStore((s) => s.syncNow)
+  if (items.length === 0) return null
+
+  return (
+    <div className="ui-sg-row">
+      <span className="ui-sg-label">
+        <b>
+          {t('sync.pending.pausedTitle', {
+            count: items.length,
+            names: items.slice(0, 3).join(', '),
+          })}{' '}
+          <Pill className="ks-badge-warn">{t('sync.pending.badgePaused')}</Pill>
+        </b>
+        <small>{t('sync.pending.pausedDesc')}</small>
+      </span>
+      <span className="ui-sg-control">
+        <SetButton
+          variant="secondary"
+          size="sm"
+          disabled={syncing || busy !== null}
+          onClick={() => void syncNow().catch(() => {})}
+        >
+          {t('sync.status.syncNow')}
         </SetButton>
       </span>
     </div>

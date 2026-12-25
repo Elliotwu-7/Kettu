@@ -204,6 +204,15 @@
   touch-action: none;
   pointer-events: auto;
 }
+.ctl-dock:is([data-side='top'], [data-side='top-end']) {
+  top: var(--ctl-dock-top, 2px);
+  bottom: auto;
+}
+.ctl-dock[data-side='top-end'] {
+  right: 0;
+  left: auto;
+  translate: none;
+}
 .ctl-dock [data-slot='button'] {
   cursor: pointer;
 }
@@ -337,6 +346,8 @@
   z-index: 5;
   container-type: normal;
   pointer-events: none;
+  font-family: var(--font-sans);
+  letter-spacing: 0;
   --ui-agc-glide: 620ms;
   --ui-agc-flag: var(--pane-fox);
   --ui-agc-flag-ink: var(--on-fill);

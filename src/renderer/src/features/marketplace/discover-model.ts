@@ -209,12 +209,12 @@ function installedWorkflowByListing(
   return map
 }
 
-/** 若该社区工作流已在本地安装且自带 workflow.yaml 多语言字段，合并补充到 item.locales 缺失项。 */
+/** A workflow listing with the text its installed file gives, for its name in lists and search. */
 function withInstalledWorkflowLocales(
   item: CommunityItem,
   installed: WireWorkflowEntry | undefined,
 ): CommunityItem {
-  const wf = item.kind === 'workflow' ? installed?.workflow : null
+  const wf = item.kind === 'workflow' && !installed?.edited ? installed?.workflow : null
   if (!wf) return item
   return mergeCommunityLocales(item, workflowLocalesToMarket(wf.locales))
 }
@@ -1068,6 +1068,8 @@ export interface SearchBuckets {
   communityScope: { q: string } | null
   /** Whether the MCP Registry's answer is among these: it takes no query under 3 characters. */
   registry: 'searched' | 'short' | 'pending' | 'failed'
+  /** Why the Kettu Marketplace's own answer is missing, or null. */
+  communityError: string | null
 }
 
 function entryScore(entry: DiscoverEntry, query: string, locale: string): number {
@@ -1319,6 +1321,7 @@ export function buildSearchBuckets(
 
   return {
     registry: registryState,
+    communityError: allCommunitySearch?.error ?? null,
     byKind: { plugins, skills, mcp, workflow, themes },
     remainingByKind,
     bestMatches,
@@ -1337,6 +1340,16 @@ export function buildSearchBuckets(
     moreError: comm.moreError,
     communityScope,
   }
+}
+
+/** Whether a search ended with nothing to show because a place it asks did not answer. */
+export function searchFailedEmpty(buckets: SearchBuckets, installed: number): boolean {
+  return (
+    !buckets.pending &&
+    buckets.all.length === 0 &&
+    installed === 0 &&
+    (buckets.registry === 'failed' || buckets.communityError !== null)
+  )
 }
 
 /** Description text of any DiscoverEntry, localized when applicable. */

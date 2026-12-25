@@ -4,6 +4,7 @@
 // Memory, Routines, and ProjectScripts — without ever mutating external tool directories or
 // executing repo init scripts.
 
+import { append } from '@shared/append'
 import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
@@ -50,11 +51,7 @@ import {
   type ProjectScript,
 } from '@shared/project-scripts'
 import type { RoutineDraft, RoutineView } from '@shared/routines'
-import type {
-  ImportReplicaTurn,
-  SessionImportParams,
-  SessionImportTier,
-} from '@shared/session-import'
+import type { SessionImportTier } from '@shared/session-import'
 import type { Project, SessionSummary } from '@shared/agent-host'
 import { configLocations } from '../agent-details'
 import { notFound } from '../errors'
@@ -63,6 +60,8 @@ import { t } from '../i18n'
 import { cut, hasEntryHeader, parseEntry } from '../memory/entry-file'
 import { canonicalPath, normalizeLocalPath, pathKey } from '../paths'
 import { canonicalizeConfigDir, primaryConfigDirFor } from '../session-import/config-dirs'
+import type { DiskReplicaTurn } from '../session-import/reader-types'
+import type { TitledImportParams } from '../sessions/imports'
 import { detectExternalWorkbenches } from './detect'
 import { MigratorRunner } from './migrator-runner'
 import {
@@ -100,13 +99,13 @@ export interface MigrationServiceDeps {
     nativeSessionId: string
     remoteSessionId?: string | null
   }) => { sessionId: string; projectPath: string } | null
-  importSession: (params: SessionImportParams) => Promise<SessionSummary>
+  importSession: (params: TitledImportParams) => Promise<SessionSummary>
   /** Reads a session's turns, read-only, from the files its harness keeps in `configDir`. */
   readSessionTurns?: (source: {
     harnessId: HarnessId
     configDir: string | null
     nativeSessionId: string
-  }) => Promise<ImportReplicaTurn[]>
+  }) => Promise<DiskReplicaTurn[]>
   listBots: () => Promise<BotView[]>
   createBot: (draft: BotDraft) => Promise<BotView>
   writeBotWorkspaceFiles?: (botId: string, files: readonly BotMoveFile[]) => Promise<void>
@@ -286,7 +285,7 @@ export class MigrationService {
       }),
       this.deps.runner.getCacheStatus(),
     ])
-    return { sources, cache }
+    return { sources, cache, canMigrate: this.deps.runner.canMigrate() }
   }
 
   cacheStatus(): Promise<MigrationCacheStatus> {
@@ -739,7 +738,7 @@ export class MigrationService {
           ? 'replica'
           : mapTier(session.tier)
 
-        let turns: ImportReplicaTurn[] = (session.transcript ?? []).map((turn) => {
+        let turns: DiskReplicaTurn[] = (session.transcript ?? []).map((turn) => {
           const parsedTs = turn.timestamp ? Date.parse(turn.timestamp) : NaN
           return {
             role: turn.role,
@@ -779,6 +778,9 @@ export class MigrationService {
                   .catch(() => [])
               : undefined
           turns = (stored ?? []).filter((turn) => !scanMigrationTextForSecrets(turn.text))
+          if (stored?.[0]?.olderOmitted && turns[0]) {
+            turns = [{ ...turns[0], olderOmitted: true }, ...turns.slice(1)]
+          }
           if (turns.length === 0) {
             // An empty copy would only keep a later run from bringing the real session.
             failSession(t('migration.isolatedHistoryMissing', { path: target.sourceDir }))
@@ -786,7 +788,7 @@ export class MigrationService {
           }
         }
 
-        const importParams: SessionImportParams = {
+        const importParams: TitledImportParams = {
           agentId: target.agentId,
           acpSessionId: target.importId,
           projectPath: rootExists ? session.projectRoot : session.cwd,
@@ -794,6 +796,7 @@ export class MigrationService {
           ...(target.sourceHarness ? { sourceHarnessId: target.sourceHarness } : {}),
           ...(target.configDir !== null ? { configDir: target.configDir } : {}),
           tier: effectiveTier,
+          ...(session.title ? { title: session.title } : {}),
           autoAddProject: options.importProjects,
           ...(session.externalWorktree ? { externalWorktree: true } : {}),
           ...(effectiveTier === 'replica'
@@ -936,7 +939,7 @@ export class MigrationService {
             createdBotIds.push(created.id)
             if (workspace) {
               offlinePackage?.onRestored()
-              skippedItems.push(...workspace.skipped)
+              append(skippedItems, workspace.skipped)
             }
 
             if (workspace && workspace.files.length > 0) {

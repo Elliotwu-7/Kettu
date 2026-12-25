@@ -5,8 +5,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Cancel01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
+import { flushSync } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import {
+  shownSheetIndex,
   CHART_HEIGHT,
   CHART_WIDTH,
   chartLegend,
@@ -21,11 +23,9 @@ import {
   type Workbook,
 } from '@shared/artifact-sheet'
 import { createSheetSaveController, SHEET_SAVE_AFTER_MS } from '@shared/artifact-sheet-saver'
-import { MESSAGE_BYTES } from '@shared/artifact-runtime/page-messages'
 import {
   fitBookLayout,
   type BookKept,
-  type BookReport,
   type BookSaveState,
   type BookState,
 } from '@shared/artifact-runtime/workbook-sheet'
@@ -35,23 +35,21 @@ import { Spinner } from '@renderer/components/ui/spinner'
 import { normalizeCssColor } from '@renderer/lib/css-color'
 import { cn } from '@renderer/lib/utils'
 import { markReady } from '../common/boot'
+import { createSaveReports, REPORT_BYTES, reportBytes } from '../common/save-reports'
 import { useContent } from '../common/use-content'
 import { useSource } from '../common/use-source'
+import type { Overlong } from './cell-limit'
 import { SheetChartView } from './chart'
 import type { Grid, GridEvents, ShownChart } from './grid'
 import { COLUMN_HEADER_HEIGHT, ROW_HEADER_WIDTH } from './metrics'
-import { report, useDrive, type BookAsk } from './use-drive'
+import { copyThroughWindow, report, useDrive, type BookAsk } from './use-drive'
 
 /** The longest a print waits for the formula engine's results. */
 const SETTLE_MS = 5_000
+/** How long the notice of a paste that was not written stays. */
+const PASTE_NOTICE_MS = 8_000
 /** How long a page in a frame waits for the window to drive it before it shows its own tabs. */
 const DRIVE_WAIT_MS = 800
-/** Maximum UTF-8 bytes for a report, so a kept span or a long cell never exceeds MESSAGE_BYTES. */
-const REPORT_BYTES = MESSAGE_BYTES - 2_048
-
-function reportBytes(value: BookReport): number {
-  return new TextEncoder().encode(JSON.stringify(value)).length
-}
 
 function bookOf(text: string | null | undefined): Workbook | null | 'invalid' {
   if (text === null || text === undefined) return null
@@ -116,6 +114,31 @@ function Loading() {
   )
 }
 
+/** Over the grid while a long cell's text is laid out for an edit, which holds the page still. */
+function Opening() {
+  const { t } = useTranslation('viewers')
+  return (
+    <div role="status" className="sheet-opening">
+      {t('sheet.opening')}
+    </div>
+  )
+}
+
+/** Over the grid while a cell is open with more than it holds, or after a paste of such a cell. */
+function TooLong({ over }: { over: Overlong }) {
+  const { t, i18n } = useTranslation('viewers')
+  const number = new Intl.NumberFormat(i18n.language)
+  return (
+    <div role="alert" className="sheet-opening sheet-too-long">
+      {t(over.pasted ? 'sheet.pasteTooLong' : 'sheet.typedTooLong', {
+        cell: over.cell,
+        length: number.format(over.length),
+        max: number.format(over.max),
+      })}
+    </div>
+  )
+}
+
 /** The grid in `container`, made once the page has the room for it. */
 function useGrid(
   container: React.RefObject<HTMLDivElement | null>,
@@ -135,8 +158,12 @@ function useGrid(
         Grid.create(el, darkAtStart.current, {
           moved: () => events.current.moved(),
           edited: () => events.current.edited(),
+          typing: (open) => events.current.typing(open),
           released: () => events.current.released(),
           hovered: (at) => events.current.hovered(at),
+          opening: (now) => events.current.opening(now),
+          overlong: (over) => events.current.overlong(over),
+          copied: (text, html) => events.current.copied(text, html),
         }),
       )
       .then((created) => {
@@ -266,29 +293,10 @@ function changedTint(): string {
   )
 }
 
-function sendSaveReport(
-  state: BookSaveState,
-  version: number | null,
-  undo: boolean,
-  kept?: BookKept | null,
-): void {
-  if (kept !== undefined && kept !== null) {
-    const payload = { t: 'save', state, version, undo, kept } as const
-    if (reportBytes(payload) <= REPORT_BYTES) {
-      report(payload)
-      return
-    }
-    report({ t: 'save', state, version, undo })
-    return
-  }
-  report({
-    t: 'save',
-    state,
-    version,
-    undo,
-    ...(kept === null && { kept: null }),
-  })
-}
+const sendSave = createSaveReports<
+  { state: BookSaveState; version: number | null; undo: boolean },
+  BookKept
+>(report, (seq, kept) => report({ t: 'kept', seq, kept }))
 
 function sameWorkbookText(a: string, b: string): boolean {
   if (a === b) return true
@@ -308,14 +316,18 @@ function DrivenBook({
   state: BookState
   asksRef: React.RefObject<(ask: BookAsk) => void>
 }) {
-  const source = useSource(config, state.version)
+  const source = useSource(config, state.version, state.client)
   const parsed = useMemo(() => bookOf(source.loaded?.text), [source.loaded?.text])
   const container = useRef<HTMLDivElement>(null)
   const events = useRef<GridEvents>({
     moved: () => {},
     edited: () => {},
+    typing: () => {},
     released: () => {},
     hovered: () => {},
+    opening: () => {},
+    overlong: () => {},
+    copied: () => false,
   })
   const [saver] = useState(() =>
     createSheetSaveController({
@@ -323,7 +335,7 @@ function DrivenBook({
       readSnapshot: () => null,
       write: async () => ({ ok: false, code: 'failed' }),
       sameText: sameWorkbookText,
-      onSaveState: sendSaveReport,
+      onSaveState: (state, version, undo, kept) => sendSave({ state, version, undo }, kept),
     }),
   )
   // Flush pending edits before `useGrid` disposes the Univer workbook on unmount.
@@ -331,6 +343,13 @@ function DrivenBook({
     void saver.flushUrgent()
   }, [saver])
   const grid = useGrid(container, events, flushBeforeDispose)
+  const [opening, setOpening] = useState(false)
+  const [overlong, setOverlong] = useState<Overlong | null>(null)
+  useEffect(() => {
+    if (!overlong?.pasted) return
+    const timer = setTimeout(() => setOverlong(null), PASTE_NOTICE_MS)
+    return () => clearTimeout(timer)
+  }, [overlong])
   const stateRef = useRef(state)
 
   const sendLayout = useRef(0)
@@ -350,6 +369,7 @@ function DrivenBook({
             t: 'layout',
             version: current.version,
             sheets: grid.sheetNames(),
+            hidden: grid.hiddenSheets(),
             sheet: grid.sheetIndex(),
             selection: grid.selection(),
             places,
@@ -374,6 +394,7 @@ function DrivenBook({
       },
       write: (baseVersion, text) => source.write(baseVersion, text),
       readLatest: () => source.latest(),
+      readVersion: (version) => source.textOf(version),
       onRestored: (loaded) => {
         const book = bookOf(loaded.text)
         if (grid && book && book !== 'invalid') {
@@ -426,6 +447,9 @@ function DrivenBook({
   useEffect(() => {
     events.current = {
       hovered: hover,
+      // At once, as the page stands still from the frame after next.
+      opening: (now) => flushSync(() => setOpening(now)),
+      overlong: setOverlong,
       moved: () => {
         hover(null)
         layout()
@@ -434,6 +458,8 @@ function DrivenBook({
         saver.markEdited(stateRef.current.mode === 'edit')
         layout()
       },
+      typing: (open) => saver.markTyping(open),
+      copied: copyThroughWindow,
       released: () => {
         if (!grid || stateRef.current.mode !== 'comment') return
         const picked = grid.selection()
@@ -465,6 +491,14 @@ function DrivenBook({
     grid.setEditable(stateRef.current.mode === 'edit' && loaded.version === source.head)
     layout()
   }, [grid, saver, source.loaded, source.head, parsed, layout])
+
+  // Outside Edit nothing is typed in the grid, so the keys that switch the mode go on to the window
+  // even while the grid's hidden editor has the focus.
+  const readOnly = state.mode !== 'edit'
+  useEffect(() => {
+    document.body.toggleAttribute('data-kettu-mode-keys', readOnly)
+    return () => document.body.removeAttribute('data-kettu-mode-keys')
+  }, [readOnly])
 
   // Leaving Edit saves any pending debounced edits immediately.
   const prevMode = useRef(state.mode)
@@ -498,6 +532,26 @@ function DrivenBook({
     if (outcome !== 'deferred') restoredKey.current = key
   }, [keptAsked, grid, saver, source.loaded, source.head, state.mode, layout])
 
+  // Copy and Cut of a menu, which the grid does not hear: it only knows their keys. The browser
+  // itself writes what its event is given, however long ago the user last pressed something in the
+  // page. A field keeps its own, as does a cell open for typing.
+  useEffect(() => {
+    if (!grid) return
+    const onCopy = (event: ClipboardEvent) => {
+      if (!event.isTrusted || !stateRef.current.copies) return
+      if (event.target instanceof HTMLInputElement) return
+      if (event.target instanceof HTMLTextAreaElement) return
+      if (!event.clipboardData) return
+      if (grid.copySelection(event.type === 'cut', event.clipboardData)) event.preventDefault()
+    }
+    document.addEventListener('copy', onCopy)
+    document.addEventListener('cut', onCopy)
+    return () => {
+      document.removeEventListener('copy', onCopy)
+      document.removeEventListener('cut', onCopy)
+    }
+  }, [grid])
+
   // The window's state: the sheet, the mode, the cells to find, tint and land on.
   useEffect(() => {
     const current = saver.shown()
@@ -520,7 +574,10 @@ function DrivenBook({
       if (!grid) return
       switch (ask.do) {
         case 'retry':
-          void saver.retry()
+          void grid
+            .finishTyping()
+            .catch(() => {})
+            .then(() => saver.retry())
           return
         case 'undo':
           void saver.undo()
@@ -575,6 +632,8 @@ function DrivenBook({
       {source.failed && <Problem reason={null} />}
       {parsed === 'invalid' && <Problem reason={null} />}
       {!grid && !source.failed && <Loading />}
+      {opening && <Opening />}
+      {overlong && <TooLong over={overlong} />}
     </div>
   )
 }
@@ -587,11 +646,16 @@ function PlainBook({ config, view }: { config: ViewerConfig; view: ViewerView })
   const events = useRef<GridEvents>({
     moved: () => {},
     edited: () => {},
+    typing: () => {},
     released: () => {},
     hovered: () => {},
+    opening: () => {},
+    overlong: () => {},
+    copied: () => false,
   })
   const grid = useGrid(container, events)
-  const [sheet, setSheet] = useState(view === 'thumbnail' ? askedSheet() : 0)
+  const [asked, setSheet] = useState(view === 'thumbnail' ? askedSheet() : 0)
+  const sheet = parsed && parsed !== 'invalid' ? shownSheetIndex(parsed.sheets, asked) : asked
   const [settled, setSettled] = useState(false)
   const [drawn, setDrawn] = useState(0)
   useEffect(() => {
@@ -621,21 +685,23 @@ function PlainBook({ config, view }: { config: ViewerConfig; view: ViewerView })
         <ChartLayer grid={grid} container={container} editable={false} onDrawn={setDrawn} />
         {(!grid || !book) && <Loading />}
       </div>
-      {view === 'normal' && book && book.sheets.length > 1 && (
+      {view === 'normal' && book && book.sheets.filter((s) => !s.hidden).length > 1 && (
         <div role="tablist" className="sheet-tabs">
-          {book.sheets.map((s, i) => (
-            <button
-              key={s.name}
-              type="button"
-              role="tab"
-              aria-selected={i === sheet}
-              data-on={i === sheet || undefined}
-              className="sheet-tab"
-              onClick={() => setSheet(i)}
-            >
-              {s.name}
-            </button>
-          ))}
+          {book.sheets.map((s, i) =>
+            s.hidden ? null : (
+              <button
+                key={s.name}
+                type="button"
+                role="tab"
+                aria-selected={i === sheet}
+                data-on={i === sheet || undefined}
+                className="sheet-tab"
+                onClick={() => setSheet(i)}
+              >
+                {s.name}
+              </button>
+            ),
+          )}
         </div>
       )}
     </div>
@@ -650,8 +716,12 @@ function PrintBook({ config }: { config: ViewerConfig }) {
   const events = useRef<GridEvents>({
     moved: () => {},
     edited: () => {},
+    typing: () => {},
     released: () => {},
     hovered: () => {},
+    opening: () => {},
+    overlong: () => {},
+    copied: () => false,
   })
   const grid = useGrid(container, events)
   const [sheets, setSheets] = useState<ReturnType<Grid['shownSheets']> | null>(null)
@@ -679,9 +749,9 @@ function PrintBook({ config }: { config: ViewerConfig }) {
       <div ref={container} className="sheet-grid sheet-grid--hidden" aria-hidden />
       {sheets && parsed && (
         <div className="sheet-print">
-          {sheets.map((sheet, index) => {
+          {sheets.map((sheet) => {
             const styles = new Map(
-              resolveCells(parsed, parsed.sheets[index]!).map((cell) => [
+              resolveCells(parsed, parsed.sheets[sheet.index]!).map((cell) => [
                 `${cell.row},${cell.col}`,
                 cell.style,
               ]),
@@ -691,15 +761,15 @@ function PrintBook({ config }: { config: ViewerConfig }) {
                 <h2>{sheet.name}</h2>
                 <table>
                   <tbody>
-                    {sheet.rows.map((row, r) => (
-                      <tr key={r}>
-                        {row.map((text, c) => {
-                          const style = styles.get(`${r},${c}`) ?? {}
+                    {sheet.rows.map(({ row, cells }) => (
+                      <tr key={row}>
+                        {cells.map(({ col, text }) => {
+                          const style = styles.get(`${row},${col}`) ?? {}
                           const numeric =
                             text !== '' && !Number.isNaN(Number(text.replace(/[$,%\s]/g, '')))
                           return (
                             <td
-                              key={c}
+                              key={col}
                               style={{
                                 fontWeight: style.bold ? 600 : undefined,
                                 fontStyle: style.italic ? 'italic' : undefined,

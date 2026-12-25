@@ -1,12 +1,14 @@
 // The workflow library's reads and changes the Marketplace makes: reading it again, adding a workflow
 // from a .yaml file picked on this computer, and adding or updating one from the Kettu Marketplace.
 
+import { installedTextOf } from './installed-text'
 import { communityName } from '@shared/market-community'
 import type { MarketLocaleText } from '@shared/market-publish'
 import { compareVersions } from '@shared/market-publish'
 import { settledVersion, type BatchUpdateOutcome } from '@shared/marketplace-updates'
 import { WORKFLOW_FILE_BYTES, type WireWorkflowEntry } from '@shared/workflow'
 import { toast } from '@renderer/components/ui/toast'
+import { downloadToastActions } from '@renderer/features/settings/proxy-action'
 import { errorMessage } from '@renderer/lib/host'
 import { currentLocale, i18n } from '@renderer/lib/i18n'
 import { useHostScope, type HostScope } from '@renderer/stores/host-scope'
@@ -15,12 +17,7 @@ import { busyKey, setBusy } from '@renderer/stores/marketplace'
 import { useHostWorkflows, useWorkflowsStore } from '@renderer/stores/workflows'
 import { openMarketplace, type MarketplaceTab } from '@renderer/stores/view'
 import { itemKey, updateFor } from './model'
-import {
-  choosesVersion,
-  communityWorkflowName,
-  listingOrigin,
-  WORKFLOW_FILE_KB,
-} from './workflow-model'
+import { choosesVersion, listingOrigin, WORKFLOW_FILE_KB } from './workflow-model'
 import { workflowReady } from './ready'
 
 // Bound to the namespace only: each call reads the language shown at the time.
@@ -223,11 +220,7 @@ export async function addCommunityWorkflow(
     await retryWorkflows(scope)
     void market.getState().loadCommunityInstalled(true)
     const version = listingOrigin(entry)?.version ?? ''
-    const displayName = communityWorkflowName(
-      { name: entry.name || listing.name, locales: listing.locales },
-      entry.workflow,
-      currentLocale(),
-    )
+    const displayName = installedTextOf(scope, currentLocale()).workflow(entry).name
     if (!how.silentSuccess) {
       const targetHost =
         scope.hostId !== null || otherHosts(useHostsStore.getState()).length > 0
@@ -282,16 +275,17 @@ export async function addCommunityWorkflow(
     how.onError?.(errorMessage(error))
     if (!how.silentError) {
       const retryHow = how.silentSuccess ? { ...how, silentSuccess: false } : how
+      const { retry, proxy } = downloadToastActions(
+        error,
+        () => void addCommunityWorkflow(scope, listing, retryHow),
+      )
       toast(
         tm(how.update ? 'toast.updateFailed' : 'toast.installFailed', {
           name: communityName(listing, currentLocale()),
           error: errorMessage(error),
         }),
-        {
-          label: i18n.t('common:actions.retry'),
-          onClick: () => void addCommunityWorkflow(scope, listing, retryHow),
-        },
-        { tone: 'warning' },
+        retry,
+        { tone: 'warning', secondaryAction: proxy },
       )
     }
     return 'failed'

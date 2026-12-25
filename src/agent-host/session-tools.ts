@@ -23,12 +23,20 @@ import {
 import {
   summarizeReportPendingWork,
   type HostBridgeRef,
+  type RemoteStoppedSession,
   type HostBridgeTarget,
   type RemoteAgentCatalogEntry,
   type RemoteHistoryTurn,
   type RemoteToolUnarchiveResult,
   type ReportPendingWork,
 } from '@shared/host-dispatch'
+import {
+  hostReachable,
+  hostsUnansweredText,
+  hostStateText,
+  reachFields,
+  unreachableText,
+} from '@shared/host-reach'
 import type { Platform } from '@shared/platform'
 import { formatPortErrorMessage } from '@shared/port-rpc'
 import { workflowPermissionForRank, type WorkflowPermissionMode } from '@shared/permission-modes'
@@ -92,6 +100,7 @@ import type {
   ToolStopResult,
   ToolSessionStatus,
 } from './session-tools/types'
+import { botChatRefusal, botWorkStarted, followUpReport } from './session-tools/bot-replies'
 import {
   SessionToolError,
   isStartupStormFailure,
@@ -139,6 +148,7 @@ import {
   titleOf,
   formatStructuredTargetProject,
   formatTargetProjectText,
+  targetLine,
   result,
   sessionActiveWork,
   infoOf,
@@ -192,6 +202,7 @@ import {
   repositoriesArg,
   baseBranchArg,
   worktreeArg,
+  omitted,
   retryOfArg,
   afterArg,
   replacesArg,
@@ -200,6 +211,7 @@ import {
   cascadeArg,
 } from './session-tools/args'
 import { sliceReply } from './session-tools/reply'
+import { withRemoteStops } from './sessions/remote-cascade'
 
 export class SessionTools {
   private readonly now: () => number
@@ -529,7 +541,7 @@ export class SessionTools {
         botId &&
         this.deps.botTargets &&
         error instanceof HostError &&
-        error.code === 'not_found'
+        (error.code === 'not_found' || error.code === 'unavailable')
       ) {
         const botTargets = await this.deps.botTargets(botId, caller!.sessionId).catch(() => null)
         const matched =
@@ -541,7 +553,7 @@ export class SessionTools {
             hostId: matched.hostId,
             name: matched.name,
             platform: matched.platform,
-            online: matched.online,
+            ...reachFields(matched),
             self: false,
             projects: matched.projects,
             agents: matched.agents.map((a) => ({
@@ -563,11 +575,10 @@ export class SessionTools {
       }
     }
     if (resolved.self) return null
-    if (requireOnline && !resolved.online) {
-      throw new SessionToolError(
-        'not_allowed',
-        `Host "${resolved.name}" (${resolved.hostId}) is currently offline.`,
-      )
+    if (requireOnline && !hostReachable(resolved)) {
+      const offline = `Host "${resolved.name}" (${resolved.hostId}) is currently offline.`
+      const code = resolved.stale ? 'unavailable' : 'not_allowed'
+      throw new SessionToolError(code, unreachableText(resolved, offline))
     }
     return resolved
   }
@@ -904,7 +915,7 @@ export class SessionTools {
         host_id: t.hostId,
         name: t.name,
         platform: t.platform,
-        online: t.online,
+        ...reachFields(t),
         self: t.self,
         working_sessions: t.load?.workingSessions ?? null,
         projects: t.projects.map(formatStructuredTargetProject),
@@ -943,7 +954,7 @@ export class SessionTools {
             ? t.agents.map((a) => `${a.id}${a.ready ? '' : ' [not ready]'}`).join(', ')
             : '(none)'
         return (
-          `- ${t.name} [host: ${idLabel}, ${tag}, ${t.platform}, ${t.online ? 'online' : 'offline'}${load}]\n` +
+          `- ${t.name} [host: ${idLabel}, ${tag}, ${t.platform}, ${hostStateText(t)}${load}]\n` +
           `  projects: ${projects}${extraLine}\n` +
           `  agents: ${agents}`
         )
@@ -995,7 +1006,7 @@ export class SessionTools {
       host_id: t.hostId,
       name: t.name,
       platform: t.platform,
-      online: t.online,
+      ...reachFields(t),
       self: t.self,
       working_sessions: t.load?.workingSessions ?? null,
       projects: t.projects.map(formatStructuredTargetProject),
@@ -1006,22 +1017,9 @@ export class SessionTools {
         status: a.status,
       })),
     }))
-    const lines = targets.map((t) => {
-      const idLabel = t.hostId ?? 'local'
-      const tag = t.self ? 'this computer' : 'paired remote'
-      const load = t.load ? `, working: ${t.load.workingSessions}` : ''
-      const projects =
-        t.projects.length > 0 ? t.projects.map(formatTargetProjectText).join(', ') : '(none)'
-      const agents =
-        t.agents.length > 0
-          ? t.agents.map((a) => `${a.id}${a.status === 'ready' ? '' : ` [${a.status}]`}`).join(', ')
-          : '(none)'
-      return (
-        `- ${t.name} [host: ${idLabel}, ${tag}, ${t.platform}, ${t.online ? 'online' : 'offline'}${load}]\n` +
-        `  projects: ${projects}\n` +
-        `  agents: ${agents}`
-      )
-    })
+    const lines = targets.map(targetLine)
+    const { dispatcher } = this.deps
+    if (dispatcher?.targetsUnanswered) lines.push(hostsUnansweredText(dispatcher.appPaused))
     return result(lines.join('\n'), { targets: structured })
   }
 
@@ -1306,8 +1304,7 @@ export class SessionTools {
       reasons.push(
         callingPlugin(caller) === null
           ? 'your own mode allows no wider'
-          : `the user lets this plugin set modes up to "${workflowPermissionForRank(starter)}", ` +
-              "which they can change on the plugin's page",
+          : `the mode ${pastCeiling(caller, starter)}`,
       )
     }
     const inherits = scope === 'same-scope'
@@ -2747,7 +2744,7 @@ export class SessionTools {
     const ownerId = this.ownerId(caller)
     const external = caller.external !== undefined
     const prompt = text(o, 'prompt')
-    const value = o.title === undefined || o.title === null ? undefined : title(o)
+    const value = omitted(o.title) ? undefined : title(o)
     const asked = agent(o)
     const pick: StartPick = {
       model: option(o, 'model'),
@@ -2874,6 +2871,7 @@ export class SessionTools {
         ...(retryOf ? { retryOf } : {}),
         ...(after ? { after } : {}),
         ...(replaces ? { replaces } : {}),
+        report: explicitReport !== false,
       })
     }
     if (retryOf) {
@@ -3263,6 +3261,7 @@ export class SessionTools {
       retryOf?: string
       after?: string
       replaces?: string[]
+      report: boolean
     },
   ): Promise<CallToolResult> {
     let targetHost: HostBridgeTarget
@@ -3320,7 +3319,7 @@ export class SessionTools {
       projectPath = ''
     } else if (matchedExtraFolder !== null) {
       projectPath = matchedExtraFolder
-    } else if (targetHost.hostId !== null && !targetHost.online) {
+    } else if (targetHost.hostId !== null && !hostReachable(targetHost)) {
       // An offline computer lists no projects, so a name resolves against what the Bot knows there.
       const known = resolveOfflineBotProject(
         cleanParam,
@@ -3400,7 +3399,7 @@ export class SessionTools {
           roleLeft.push(...wished.left)
         }
       } else if (
-        targetHost.online &&
+        hostReachable(targetHost) &&
         this.deps.dispatcher &&
         typeof this.deps.dispatcher.listRemoteAgents === 'function'
       ) {
@@ -3503,6 +3502,7 @@ export class SessionTools {
       ...(params.fromFolderWork ? { fromFolderWork: true as const } : {}),
       ...(params.retryOf ? { retryOf: params.retryOf } : {}),
       ...(params.after ? { after: params.after } : {}),
+      ...(params.report ? {} : { report: false as const }),
     })
     if (outcome.status === 'failed') {
       throw new SessionToolError(
@@ -3527,14 +3527,7 @@ export class SessionTools {
         ` The user can allow it on "${outcome.targetHostName}" with the switch "Let Bots work on the current branch" in Project settings > Worktree settings (off by default; a computer that is offline or runs an older Kettu counts as off).` +
         ' Otherwise, to run directly in the project folder, use a read-only grant, an authorized extra folder, or a regular user session.'
       : ''
-    const baseMessage =
-      outcome.status === 'waiting_host'
-        ? `Target computer "${outcome.targetHostName}" is offline. Saved request ${outcome.requestId} for "${dispatchTitle}" on ${targetPlace} as waiting for the computer: it starts by itself once the computer is back online, or expires if it is not back within 24 hours, and the user is notified once at each. Kettu will report back when it finishes.`
-        : outcome.status === 'queued' && outcome.waitsFor
-          ? `Queued request ${outcome.requestId} for "${dispatchTitle}" on ${outcome.targetHostName} / ${targetPlace}; it starts once request ${outcome.waitsFor} is done, and fails if that is not done. Kettu will report back when it finishes.`
-          : outcome.status === 'queued'
-            ? `Concurrency limit reached. Queued request ${outcome.requestId} for "${dispatchTitle}" on ${outcome.targetHostName} / ${targetPlace}.`
-            : `Started "${dispatchTitle}" (id: ${sessionId}, request: ${outcome.requestId}) on "${outcome.targetHostName}" / ${targetPlace}. Kettu will report back when it finishes.`
+    const baseMessage = botWorkStarted(outcome, dispatchTitle, targetPlace, params.report)
     const replaced = await this.archiveReplacedSubsessions(
       caller,
       this.ownerId(caller),
@@ -4078,8 +4071,14 @@ export class SessionTools {
         !bot && (!botId || remoteOrigin === 'bot_work' || remoteOrigin === undefined)
       const sendTo = async (sid: string, activeBot?: FromBot): Promise<ToolDelivery> => {
         const rearmed = shouldRearm ? await this.deps.rearmBotWork?.(remoteHost.hostId, sid) : null
-        const reportFlag =
-          this.deps.botReportsWorkTo?.(remoteHost.hostId, sid, ownerId) === true ? false : reported
+        const reportFlag = followUpReport(
+          this.deps,
+          remoteHost.hostId,
+          sid,
+          ownerId,
+          reported,
+          rearmed,
+        )
         const useNow = activeBot ? urgent && ownerDirect && activeBot.level !== 'read' : urgent
         const attributedBot = activeBot ?? ownWorkBot
         try {
@@ -4165,7 +4164,7 @@ export class SessionTools {
       throw notAllowed('You cannot send a message to your own session.')
     }
     if (session.origin === 'bot_main') {
-      throw notAllowed('Use handoff_to_bot instead of sending directly to a Bot main conversation.')
+      throw notAllowed(botChatRefusal(this.deps.canHandOff?.(caller.sessionId) === true))
     }
     if (session.origin === 'bot_work' && this.deps.handoffFollowUp) {
       let delivery: ToolDelivery | null
@@ -4215,11 +4214,9 @@ export class SessionTools {
         const rearmed = isCollaborativeOwnWork
           ? await this.deps.rearmBotWork?.(null, session.id)
           : null
-        const botReportFlag =
-          isCollaborativeOwnWork &&
-          this.deps.botReportsWorkTo?.(null, session.id, caller.sessionId) === true
-            ? false
-            : reported
+        const botReportFlag = isCollaborativeOwnWork
+          ? followUpReport(this.deps, null, session.id, caller.sessionId, reported, rearmed)
+          : reported
         const sendBotMessage = async (activeLevel: BotGrantLevel) => {
           const bot = this.fromBot(botId, activeLevel)
           const from: FromSession = {
@@ -4278,9 +4275,8 @@ export class SessionTools {
     const rearmed =
       session.origin === 'bot_work' ? await this.deps.rearmBotWork?.(null, session.id) : null
     const localReportFlag =
-      session.origin === 'bot_work' &&
-      this.deps.botReportsWorkTo?.(null, session.id, ownerId) === true
-        ? false
+      session.origin === 'bot_work'
+        ? followUpReport(this.deps, null, session.id, ownerId, reported, rearmed)
         : reported
     const ownWorkBot =
       botId && session.origin === 'bot_work' && session.botId === botId
@@ -4335,7 +4331,7 @@ export class SessionTools {
     }
     const rawWantedMode = mode(o)
     const summarize = summarizeArg(o)
-    const followUpText = o.text === undefined || o.text === null ? undefined : text(o, 'text')
+    const followUpText = omitted(o.text) ? undefined : text(o, 'text')
     const reported = external ? false : report(o)
 
     if (
@@ -4594,9 +4590,8 @@ export class SessionTools {
         rearmed = (await this.deps.rearmBotWork?.(null, session.id)) ?? null
       }
       const localReportFlag =
-        session.origin === 'bot_work' &&
-        this.deps.botReportsWorkTo?.(null, session.id, ownerId) === true
-          ? false
+        session.origin === 'bot_work'
+          ? followUpReport(this.deps, null, session.id, ownerId, reported, rearmed)
           : reported
       ownWorkBot =
         botId && session.origin === 'bot_work' && session.botId === botId
@@ -5138,7 +5133,7 @@ export class SessionTools {
         mapHostError(error)
       }
       const stoppedIds = [targetId, ...outcome.stoppedSessions.map((item) => item.id)]
-      await this.deps.finishStop?.({
+      const work = await this.deps.finishStop?.({
         ...(stopId !== undefined ? { stopId } : {}),
         callerSessionId: ownerId,
         targetHostId: remoteHost.hostId,
@@ -5158,7 +5153,7 @@ export class SessionTools {
         updatedTitle,
         updatedStatus,
         cascade,
-        outcome,
+        work ? withRemoteStops(outcome, work) : outcome,
         remoteHost.name,
       )
     }
@@ -5183,13 +5178,17 @@ export class SessionTools {
     })
     let outcome: ToolStopResult
     try {
-      outcome = await this.deps.stop(session.id, cascade)
+      outcome = botId
+        ? await this.deps.stop(session.id, cascade, (item) =>
+            this.remoteStopRefusal(caller, botId, item),
+          )
+        : await this.deps.stop(session.id, cascade)
     } catch (error) {
       if (stopId !== undefined) this.deps.cancelStop?.(stopId)
       throw error
     }
     const stoppedIds = [session.id, ...outcome.stoppedSessions.map((item) => item.id)]
-    await this.deps.finishStop?.({
+    const work = await this.deps.finishStop?.({
       ...(stopId !== undefined ? { stopId } : {}),
       callerSessionId: ownerId,
       targetHostId: null,
@@ -5203,8 +5202,30 @@ export class SessionTools {
       titleOf(updated),
       toolStatus(updated.status),
       cascade,
-      outcome,
+      work ? withRemoteStops(outcome, work) : outcome,
     )
+  }
+
+  /**
+   * Why a Bot may not stop a session on another computer along with the one that started it: it
+   * needs the same access there as to stop it by itself, but a cascade never asks the user for it.
+   */
+  private async remoteStopRefusal(
+    caller: Caller,
+    botId: string,
+    item: RemoteStoppedSession,
+  ): Promise<string | null> {
+    const host = await this.deps.dispatcher!.resolveHost(item.hostId)
+    const { session } = await this.inspectForBot(host, item.id, caller)
+    const reach = botReach(session, botId)
+    if (reach === 'own') return null
+    const level =
+      reach === 'user' && this.isOwnerDirectBot(caller)
+        ? this.botLevelFor(caller, session, host)
+        : null
+    return level === null || level === 'read'
+      ? 'This Bot has no access to manage sessions in that project.'
+      : null
   }
 
   private formatStopResult(
@@ -5216,6 +5237,8 @@ export class SessionTools {
     hostName?: string,
   ): CallToolResult {
     const label = hostName ? `"${title}" (id: ${id} on "${hostName}")` : `"${title}" (id: ${id})`
+    const remoteStopped = outcome.remoteStopped ?? []
+    const remoteFailed = outcome.remoteFailed ?? []
     const summaryParts: string[] = []
     if (outcome.stoppedTurn) summaryParts.push('stopped its active turn')
     if (outcome.clearedQueue > 0) {
@@ -5239,11 +5262,29 @@ export class SessionTools {
           `(${outcome.stoppedTasks.map((name) => `"${name}"`).join(', ')})`,
       )
     }
+    if (remoteStopped.length > 0) {
+      summaryParts.push(
+        `stopped ${count(remoteStopped.length, 'session', 'sessions')} on other computers ` +
+          `(${remoteStopped.map((item) => `"${item.title}" [${item.id} on "${item.hostName}"]`).join(', ')})`,
+      )
+    }
+    const failed =
+      remoteFailed.length > 0
+        ? ` NOT stopped, and Kettu will not try again: ${remoteFailed
+            .map((item) => `"${item.title}" [${item.id} on "${item.hostName}"]: ${item.reason}`)
+            .join('; ')}`
+        : ''
     const message =
       outcome.alreadyIdle || summaryParts.length === 0
         ? `${label} was already idle (status: ${status}; cascade: ${cascade ? 'on' : 'off'}).`
         : `Stopped ${label} (status: ${status}; cascade: ${cascade ? 'on' : 'off'}): ${summaryParts.join('; ')}.`
-    return result(message, {
+    const elsewhere = ({ id, title, hostId, hostName }: RemoteStoppedSession) => ({
+      id,
+      title,
+      host_id: hostId,
+      host_name: hostName,
+    })
+    return result(`${message}${failed}`, {
       id,
       title,
       status,
@@ -5251,7 +5292,15 @@ export class SessionTools {
       stopped_turn: outcome.stoppedTurn,
       cleared_queue: outcome.clearedQueue,
       stopped_subagents: outcome.stoppedSubagents,
-      stopped_sessions: outcome.stoppedSessions,
+      stopped_sessions: [...outcome.stoppedSessions, ...remoteStopped.map(elsewhere)],
+      ...(remoteFailed.length > 0
+        ? {
+            failed_sessions: remoteFailed.map((item) => ({
+              ...elsewhere(item),
+              reason: item.reason,
+            })),
+          }
+        : {}),
       stopped_tasks: outcome.stoppedTasks,
       already_idle: outcome.alreadyIdle,
     })

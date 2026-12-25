@@ -65,7 +65,8 @@ export function CommandBar({
   platform: Platform
 }) {
   const { t } = useTranslation('session')
-  const command = blockCommand(code, language)
+  const { copy, run: whole } = blockCommand(code, language)
+  const command = whole ?? ''
   const transcript = isTranscript(language)
   const projectPath = useSessionsStore((s) => s.byId[sessionId]?.projectPath)
   const agentId = useSessionsStore((s) => s.byId[sessionId]?.agentId)
@@ -125,7 +126,7 @@ export function CommandBar({
           />
         </div>
         <div className="command-bar-actions">
-          <BlockCopy text={command} label={t('block.copy')} />
+          <BlockCopy text={copy} label={t('block.copy')} />
           {runnable && !run && (
             <RunButton
               agent={agent}
@@ -149,6 +150,7 @@ export function CommandBar({
       {problem && (
         <p className="command-bar-problem" role="alert">
           {problem}
+          {!run && <BlockCopy text={command} label={t('block.copy')} />}
         </p>
       )}
     </div>
@@ -261,7 +263,7 @@ function MenuEntry({
   )
 }
 
-type RunState = 'running' | 'password' | 'ended' | 'gone'
+type RunState = 'running' | 'held' | 'password' | 'ended' | 'gone'
 
 /** Under the bar once it ran: one line of state with its actions, and the terminal's last lines. */
 function RunArea({
@@ -282,7 +284,9 @@ function RunArea({
         ? 'password'
         : run.endedAt !== null || terminal.exitCode !== null
           ? 'ended'
-          : 'running'
+          : terminal.commandHeld
+            ? 'held'
+            : 'running'
   const name = terminal ? (terminal.name ?? (terminal.title || terminal.shell)) : ''
   const exitCode = terminal?.exitCode ?? null
   const took = run.endedAt === null ? null : duration(run.endedAt - run.startedAt)
@@ -310,6 +314,17 @@ function RunArea({
           <RunAction icon={LinkSquare02Icon} label={t('command.openTerminal')} onClick={open} />
           <RunAction icon={StopCircleIcon} label={t('command.stop')} onClick={stop} danger />
         </>
+      )
+      break
+    case 'held':
+      line = (
+        <>
+          <HugeiconsIcon icon={KeyboardIcon} strokeWidth={1.9} aria-hidden />
+          <b>{t('command.state.held')}</b>
+        </>
+      )
+      actions = (
+        <RunAction icon={LinkSquare02Icon} label={t('command.openTerminal')} onClick={open} ask />
       )
       break
     case 'password':
@@ -359,7 +374,8 @@ function RunArea({
       actions = again
   }
 
-  const tail = (state === 'running' || state === 'password') && run.tail !== '' ? run.tail : null
+  const live = state === 'running' || state === 'held' || state === 'password'
+  const tail = live && run.tail !== '' ? run.tail : null
   return (
     <div
       className="command-run"

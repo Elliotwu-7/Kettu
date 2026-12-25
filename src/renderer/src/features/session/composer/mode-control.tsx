@@ -5,14 +5,13 @@ import { formatShortcut } from '@renderer/lib/platform'
 import { Glyph } from '@renderer/features/shell/glyph'
 import type { SelectOption } from './levels'
 import { MODE_GLYPH, modeLook, nextMode } from './modes'
+import { useOptionNames } from './option-names'
 import { useSelectPick, type Select } from './use-pick'
 
 /** Optional extensions for the permission mode dropdown (e.g. Bot ceiling gating and footer note). */
 export interface ModeControlOptions {
   /** Returns true when a mode choice is disabled and excluded from Shift+Tab cycling. */
   isDisabled?: (value: string) => boolean
-  /** What a mode lets the agent do, under the modes; follows the mode shown, a pick at once. */
-  explain?: (mode: string) => ReactNode
   /** Optional footer note or settings link rendered at the bottom of the mode menu. */
   foot?: ReactNode
   /** Owner scope key isolating optimistic picks across host, agent, and session switches. */
@@ -41,6 +40,7 @@ export function useModeControl(
   options?: ModeControlOptions,
 ): ModeControlProps {
   const { t } = useTranslation('composer')
+  const names = useOptionNames()
   const scopeKey = options?.scopeKey
   const [value, pick] = useSelectPick(option, onSelect, { scopeKey })
   // Tracks rapid Shift+Tab presses before React commits the updated selection value.
@@ -79,7 +79,7 @@ export function useModeControl(
     const note = pending && choice.value === pending.value && pendingHint ? pendingHint : undefined
     return {
       id: choice.value,
-      label: choice.name,
+      label: names.choice(choice.name),
       icon: <Glyph icon={MODE_GLYPH[look]} />,
       ...(note ? { note } : {}),
       ...(look === 'full' ? { tone: 'alert' as const } : {}),
@@ -108,11 +108,10 @@ export function useModeControl(
           return true
         }
       : undefined
-  const explained = options?.explain && reported !== undefined ? options.explain(reported) : null
   return {
     approval: value,
     approvalModes,
-    approvalMinWidth: explained ? 380 : 240,
+    approvalMinWidth: 240,
     approvalHead: (
       <>
         <span className="kettu-mode-title">{t('controls.permissionMode')}</span>
@@ -123,16 +122,7 @@ export function useModeControl(
         )}
       </>
     ),
-    ...(explained || options?.foot
-      ? {
-          approvalFoot: (
-            <>
-              {explained}
-              {options?.foot}
-            </>
-          ),
-        }
-      : {}),
+    ...(options?.foot ? { approvalFoot: options.foot } : {}),
     onApprovalChange,
     onApprovalCycle,
   }

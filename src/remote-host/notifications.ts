@@ -3,16 +3,19 @@
 // senders between them, the push gateway's for APNs and Web Push's for browsers. Only a host with
 // its Ed25519 key has them, since every push is signed.
 
+import { attentionBackgroundTasks } from '@shared/attention'
+import { parseAttentionParts } from '@shared/attention-parts'
 import { t } from '@shared/hosts-text'
 import type {
+  HostActivityBackground,
   HostActivityLimit,
-  HostActivityRecent,
   HostActivityRunning,
   HostActivitySnapshot,
   HostActivityWaitingMeta,
 } from '@shared/host-control'
 import { addLogSecret } from '@shared/log/process-log'
 import type { PairedDevice } from '@shared/remote/device'
+import type { HostAttention } from '@shared/remote/host-admin'
 import type { DiscoveryRequestEvent } from '@shared/remote/discovery'
 import {
   DEFAULT_CHOICES,
@@ -145,6 +148,7 @@ export function parseAttention(value: unknown): Attention | null {
     request,
     front,
     reminder,
+    parts,
   } = value as Record<string, unknown>
   if (typeof kind !== 'string' || !KINDS.includes(kind)) return null
   if (typeof title !== 'string' || typeof body !== 'string') return null
@@ -178,6 +182,12 @@ export function parseAttention(value: unknown): Attention | null {
       changedFiles <= 10_000
     ) {
       attention.changedFiles = changedFiles
+    }
+    const background = attentionBackgroundTasks(value as HostAttention)
+    if (background > 0) attention.body = t('push.stillRunning', { count: background, body })
+    const made = parseAttentionParts(parts)
+    if (made && (made.kind === 'turn-ended' ? kind === 'turn-ended' : kind === 'permission')) {
+      attention.parts = made
     }
   }
   if (kind === 'permission' && typeof request === 'object' && request !== null) {
@@ -278,10 +288,11 @@ export function parseHostActivity(value: unknown): HostActivitySnapshot | null {
         : {}),
       ...(plan ? { plan } : {}),
       ...(typeof r.parentId === 'string' || r.parentId === null ? { parentId: r.parentId } : {}),
+      ...(r.waitsOnBackground === true ? { waitsOnBackground: true as const } : {}),
     })
   }
-  const parseRecent = (arr: unknown[]): HostActivityRecent[] => {
-    const out: HostActivityRecent[] = []
+  const parseRecent = (arr: unknown[]): HostActivityBackground[] => {
+    const out: HostActivityBackground[] = []
     for (const item of arr.slice(0, 10)) {
       if (typeof item !== 'object' || item === null) continue
       const r = item as Record<string, unknown>
@@ -311,6 +322,12 @@ export function parseHostActivity(value: unknown): HostActivitySnapshot | null {
         ...(typeof r.exitCode === 'number' && Number.isInteger(r.exitCode)
           ? { exitCode: r.exitCode }
           : {}),
+        ...(typeof r.backgroundTasks === 'number' &&
+        Number.isInteger(r.backgroundTasks) &&
+        r.backgroundTasks > 0
+          ? { backgroundTasks: r.backgroundTasks }
+          : {}),
+        ...(r.turnOpen === true ? { turnOpen: true as const } : {}),
       })
     }
     return out
@@ -357,6 +374,7 @@ export function parseHostActivity(value: unknown): HostActivitySnapshot | null {
     running,
     error: parseRecent(raw.error),
     ended: parseRecent(raw.ended),
+    ...(Array.isArray(raw.background) ? { background: parseRecent(raw.background) } : {}),
     limit,
     waitingMeta,
   }

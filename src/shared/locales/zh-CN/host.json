@@ -91,7 +91,7 @@
     "importedResumableDescription": "更早的对话正文保存在 {{agent}} 内部。发送下一条消息即可原地续接该会话。",
     "importedReplicaTitle": "已导入 {{agent}} 历史对话副本",
     "importedReplicaDescription": "历史对话已导入为只读副本。发送消息即可由所选智能体携带上下文继续对话。",
-    "importedOlderOmittedTitle": "未导入更早的消息",
+    "importedOlderOmittedTitle": "更早的内容没有导入",
     "importedOlderOmittedDescription": "仅导入了最近 {{count}} 条消息，完整对话仍保存在 {{agent}} 中。",
     "untitled": "未命名会话",
     "title": {
@@ -255,6 +255,9 @@
       "unsupported": "{{agent}} 不能关闭并恢复会话，因此无法重启",
       "subagent": "子代理会随启动它的会话一起重启",
       "stillExiting": "{{agent}} 的旧进程还没有退出，请稍后再试。"
+    },
+    "external": {
+      "keepsAgent": "这段对话是外部账号里的，不能换给别的智能体。"
     }
   },
   "notice": {
@@ -270,6 +273,10 @@
       "unpushed": "{{path}} 里有既没推送也没合并的提交，Kettu 没有清理它。",
       "unknown": "Kettu 无法确认 {{path}} 里是否还有未保存的工作，没有清理它。",
       "turn": "这项工作结束后会话又继续了，Kettu 没有清理 {{path}}。"
+    },
+    "sessionGone": {
+      "title": "{{agent}} 里已经没有这个会话了",
+      "description": "Kettu 新开了一个 {{agent}} 会话，并带上这里保存的对话继续。"
     },
     "historyUnavailable": {
       "title": "更早的历史记录不可用",
@@ -353,6 +360,15 @@
       "description": "{{agent}} 触发并发或瞬时频率限制，已保留在原账号，未自动切换账号。请等待其他进行中的请求完成后重试。\n{{detail}}",
       "descriptionNoDetail": "{{agent}} 触发并发或瞬时频率限制，已保留在原账号，未自动切换账号。请等待其他进行中的请求完成后重试。"
     },
+    "providerChanged": {
+      "provider": "从这里起使用 {{provider}}",
+      "own": "从这里起使用 {{agent}} 自己的登录"
+    },
+    "choiceRefused": {
+      "title": "未能把{{option}}切换为 {{value}}",
+      "description": "{{reason}} 会话继续使用 {{current}}。",
+      "notOffered": "智能体不提供这个选项。"
+    },
     "pendingModelSwitchFailed": {
       "title": "未能切换到预约的模型",
       "description": "{{detail}}。为避免按旧模型继续发送，排队消息已暂停。"
@@ -426,6 +442,20 @@
       "next": "可以在输入框中修改。",
       "held": "你的消息没有发送，会留在队列中，点击「继续」后才会发出。"
     },
+    "mcp": {
+      "copy": {
+        "title": "{{agent}} 还在运行它自己的 {{server}}",
+        "description": "你在市场里对 {{server}} 的设置（比如关掉的工具）管不到 {{agent}} 自己配置里的那一份（{{names}}），Kettu 也关不掉它。想只用 Kettu 的，请在 {{agent}} 的配置里删掉它。"
+      },
+      "missing": "这个会话里没有 {{server}}",
+      "key": "它需要的值还没有填。在市场里打开这个服务器的页面填好，然后重启会话。",
+      "signIn": "它需要你登录。在市场里打开这个服务器的页面登录，然后重启会话。",
+      "failed": "{{server}} 没有连上",
+      "held": {
+        "title_other": "{{server}} 有 {{count}} 个工具被拦下",
+        "description": "你接受它的工具以后，服务器改动或新增了 {{names}}，所以智能体暂时用不了。在市场里打开这个服务器的页面，看过改动后接受即可。"
+      }
+    },
     "computerStopped": {
       "title": "已停止使用电脑",
       "description": "你发下一条消息后，智能体才能再用。"
@@ -467,6 +497,7 @@
       "title": "已批准工作流「{{name}}」{{version}}",
       "description": "这个会话是完全访问，智能体带来的这一版没有问你就批准了。"
     },
+    "backgroundEnded": "后台任务结束",
     "restarted": {
       "title": "会话已重启",
       "fewer_other": "少了 {{count}} 个工具",
@@ -506,6 +537,10 @@
       "refusal": "智能体拒绝了请求"
     },
     "wantsToRun": "想运行 {{command}}",
+    "wantsToRunUnsaid": "想运行一条命令。智能体的说明：{{title}}",
+    "wantsToRunUnknown": "想运行一条命令",
+    "moreLines_other": "{{line}} …（后面还有 {{count}} 行）",
+    "moreFiles_other": "{{file}} 和另外 {{count}} 个文件",
     "wantsToEdit": "想修改 {{target}}",
     "wantsToDelete": "想删除 {{target}}",
     "wantsToMove": "想移动 {{target}}",
@@ -548,6 +583,8 @@
     "ended": "已完成",
     "failed": "{{name}} 失败了",
     "timedOut": "运行达到了时间上限",
+    "runAt": "运行时间：{{time}}",
+    "chatBlocked": "这个渠道不能把结果发到这个会话，请重新选择。",
     "chatGone": "Bot 已经不能往这个会话发消息，请重新选择。",
     "resultCut": "后面的内容已截断，请在 Kettu 里打开会话查看完整结果。",
     "needsApproval": "{{name}} 需要批准",
@@ -682,6 +719,7 @@
       "noNpm": "检查更新需要 npm，但在 PATH 中找不到 npm。",
       "checkFailed": "无法检查更新。{{reason}}",
       "offline": "无法连接 npm 仓库。",
+      "lookupFailed": "查不到 {{name}} 的最新版本：{{reason}}",
       "timeout": "npm 没有在 {{seconds}} 秒内响应。",
       "noVersion": "npm 没有给出 {{package}} 的版本。",
       "registryOffline": "无法连接 ACP Registry。",
@@ -822,6 +860,7 @@
     "cliWindowsShimBoth": "{{agent}} 找到的 {{path}} 是 Windows 脚本垫片，无法直接运行。Windows 下需要原生版 `{{exe}}`，请通过 `{{winget}}` 或官方 PowerShell 安装脚本（`{{script}}`）安装，或在「设置 › Harness」中手动指定 `{{exe}}`。",
     "cliWindowsShimWinget": "{{agent}} 找到的 {{path}} 是 Windows 脚本垫片，无法直接运行。Windows 下需要原生版 `{{exe}}`，请通过 `{{winget}}` 安装，或在「设置 › Harness」中手动指定 `{{exe}}`。",
     "cliWindowsShimScript": "{{agent}} 找到的 {{path}} 是 Windows 脚本垫片，无法直接运行。Windows 下需要原生版 `{{exe}}`，请通过官方 PowerShell 安装脚本（`{{script}}`）安装，或在「设置 › Harness」中手动指定 `{{exe}}`。",
+    "cliWindowsShimNpm": "{{detail}}这一份是用 npm 装的，也可以运行 `{{command}}` 更新，新版自带原生程序。",
     "cliFailed": "{{agent}} 无法读取它的程序的版本：{{reason}}",
     "cliOutdated": "{{agent}} 需要 {{command}} {{required}} 或更高版本，当前安装的是 {{installed}}。请在「设置 › Harness」中更新。",
     "notInstalledByKettu": "{{agent}} 不由 Kettu 安装。",
@@ -852,6 +891,7 @@
     "ghSignedOut": "GitHub CLI 尚未登录，请在终端中运行 \"gh auth login\"",
     "busy": "此项目正在执行另一个 git 操作，请等它结束后再试",
     "notRepository": "此文件夹不是 git 仓库",
+    "alreadyRepository": "此文件夹已经是 git 仓库",
     "operationInProgress": "请先完成正在进行的合并或变基",
     "conflicts": "请先解决冲突",
     "notAChange": "{{path}} 没有未提交的更改",
@@ -897,6 +937,12 @@
       "running": "这个 PR 正在合并",
       "notUser": "只有你本人能在 Kettu 窗口或已配对的设备上合并 PR"
     },
+    "discussions": {
+      "notUser": "只有你本人能在 Kettu 窗口或已配对的设备上回复或解决讨论",
+      "notFound": "这条讨论不属于当前 PR",
+      "stale": "PR 在你查看之后有变化，请刷新后再试",
+      "failed": "没能更新这条 PR 讨论"
+    },
     "failure": {
       "timeout": "超时",
       "notFound": "找不到命令",
@@ -908,11 +954,15 @@
     },
     "unusableRemote": "远程名 {{remote}} 不能使用",
     "unusableBranch": "分支名 {{branch}} 不能使用",
+    "branchAlreadyExists": "分支 {{branch}} 已存在",
+    "remoteBranchNotFound": "找不到远端分支 {{remote}}/{{branch}}",
+    "createWithRemote": "不能同时新建分支并检出远端分支",
+    "switchStashedThenFailed": "未提交的更改已保存在储藏里（{{stash}}），但切换到 {{branch}} 失败：{{detail}}",
     "unusableTag": "标签名 {{tag}} 不能使用",
-    "unusableStashRef": "暂存引用 {{ref}} 不能使用",
-    "unusableStashMessage": "暂存备注过长或包含非法字符",
-    "stashNothingToSave": "没有可暂存的本地更改",
-    "stashNoCommits": "请先完成首次提交，再使用 Stash 暂存更改",
+    "unusableStashRef": "储藏引用 {{ref}} 不能使用",
+    "unusableStashMessage": "储藏备注过长或包含非法字符",
+    "stashNothingToSave": "没有可储藏的本地更改",
+    "stashNoCommits": "请先完成首次提交，再储藏更改",
     "discardConflicted": "不会丢弃有冲突的文件：{{path}}",
     "commitRenameOldPathOccupied": "无法单独提交 {{path}}：原路径 {{oldPath}} 已被未选中的文件或文件夹占用。请一并选中，或先移走后再重试。",
     "commitRenameAncestorOccupied": "无法单独提交 {{path}}：未选中的 {{blockingPath}} 占用了原路径 {{oldPath}} 的上级路径。请一并选中 {{blockingPath}}，或先移走后再重试。",
@@ -920,6 +970,31 @@
     "discardRenameAncestorOccupied": "无法单独丢弃 {{path}}：恢复 {{oldPath}} 会覆盖未选中的 {{blockingPath}}。请一并选中 {{blockingPath}}，或先移走后再重试。",
     "discardPathOccupied": "无法单独丢弃 {{path}}：恢复 {{path}} 会覆盖或删除未选中的文件或文件夹。请一并选中，或先移走后再重试。",
     "discardAncestorOccupied": "无法单独丢弃 {{path}}：恢复 {{path}} 会覆盖未选中的 {{blockingPath}}。请一并选中 {{blockingPath}}，或先移走后再重试。",
+    "amendNoCommit": "还没有可以并入的提交",
+    "amendHeadChanged": "HEAD 在你查看之后发生了变化，这次没有并入。请核对最新提交后再试",
+    "amendAlreadyPushed": "上一次提交已经推送到远端，不能再并入修改",
+    "amendMergeCommit": "上一次提交是合并提交，不能再并入修改",
+    "revertChange": {
+      "stale": "{{path}} 在查看对比后已变动，未写入；已重新加载对比。",
+      "undoStale": "{{path}} 在还原后又被改动过，无法撤销。",
+      "symlink": "不能还原符号链接或经过符号链接的路径：{{path}}",
+      "invalidPath": "不是可写的仓库内文件路径：{{path}}",
+      "notRegularFile": "{{path}} 不是普通文件",
+      "binary": "二进制文件不能逐处还原：{{path}}",
+      "tooLarge": "{{path}} 太大，不能逐处还原",
+      "encodingMismatch": "上次提交和工作区的编码不同，不能逐处还原：{{path}}"
+    },
+    "partialCommit": {
+      "stale": "{{path}} 在查看对比后已变动，这次没有提交。请重新核对后再试。",
+      "invalidPath": "不是有效的仓库内文件路径：{{path}}",
+      "symlink": "符号链接或经过符号链接的路径不能部分提交：{{path}}",
+      "notRegularFile": "{{path}} 不是普通文件，只能整体提交",
+      "tooLarge": "{{path}} 太大，不能只提交其中一部分",
+      "binary": "二进制文件只能整体提交：{{path}}",
+      "encodingMismatch": "上次提交和工作区的编码不同，不能只提交 {{path}} 的一部分",
+      "noChanges": "请至少勾选 {{path}} 中的一处改动",
+      "duplicatePath": "{{path}} 存在重复的部分提交项"
+    },
     "notRepositoryName": "{{name}} 不是有效的仓库名",
     "noPullRequestUrl": "gh 没有输出新 PR 的链接",
     "notPullRequestUrl": "不是 GitHub PR 的链接：{{url}}",
@@ -927,6 +1002,21 @@
     "noIssue": "GitHub 上没有这个地址对应的 issue，或者读不到它",
     "referenceNotFound": "此仓库中未找到 #{{number}}",
     "notStackUrl": "不是 GitHub PR 栈的链接",
+    "unusableCommitId": "提交哈希 {{oid}} 不能使用",
+    "unusableTagMessage": "标签说明过长或包含非法字符",
+    "commitNotFound": "此仓库中找不到提交 {{oid}}",
+    "tagAlreadyExists": "标签 {{tag}} 已存在",
+    "noCommits": "此分支还没有提交",
+    "mergeCommitNoCherryPick": "合并提交不能拣选",
+    "mergeCommitNoRevert": "合并提交不能还原",
+    "commitAlreadyOnBranch": "当前分支已有这个提交",
+    "wouldOverwrite": "以下文件的未提交更改会被覆盖：{{files}}",
+    "emptyCherryPick": "没有可拣选的更改：当前分支已有这些改动",
+    "emptyRevert": "没有可还原的更改：此提交没有需要撤回的改动",
+    "noOperationInProgress": "当前没有进行中的拣选或还原",
+    "unsupportedOperation": "这里不能继续或放弃正在进行的 {{operation}}",
+    "operationChanged": "进行中的 Git 操作已发生变化，请刷新后重试",
+    "operationEmptyContinue": "解决冲突后没有可提交的更改，可选择放弃以回到操作前的状态",
     "unexpected": {
       "pullRequestObject": "gh 的输出不符合预期：不是一个 PR 对象",
       "pullRequestUrl": "PR 的链接不符合预期：{{url}}",
@@ -980,6 +1070,7 @@
       "tooLong": "它超过了 {{max}} 个字符",
       "dash": "它以“-”开头",
       "reserved": "它是保留名",
+      "space": "它含有空格",
       "special": "它含有空格、控制字符或特殊字符",
       "dots": "它含有“..”",
       "atBrace": "它含有“@{”",
@@ -1138,6 +1229,10 @@
     "mcpBlocked": {
       "title": "{{agent}} 未加载任何 MCP 工具",
       "description": "Kettu 已向 {{agent}} 传入 MCP 服务，但 {{agent}} 未建立任何 MCP 连接。如果该账号属于 Google Workspace 组织，可能是管理员策略禁用了 MCP——请在 Gemini 管理控制台（gemini.admin.google.com › Browser and MCP）开启 MCP Servers 后重启会话。"
+    },
+    "agentsLinked": {
+      "title": "这个项目自己的规则、插件和技能在此工作树中不生效",
+      "description": "{{agent}} 不会读取以链接方式放进来的 .agents 文件夹。新建工作树时，Kettu 会把 .agents 复制过去，除非它超过 500 个文件或 10 MB，或者本身是指向项目外的链接。可以直接在项目文件夹中开始会话，或精简 .agents 后在新的工作树中开始会话。"
     }
   },
   "grok": {
@@ -1245,6 +1340,7 @@
     "turnFailed": "这一轮失败了",
     "noForkPoint": "Codex 在它的历史里找不到这条回复",
     "heldElsewhere": "这个会话还开在另一个 Codex 程序里，比如 Codex 应用、终端或编辑器。在那边关掉它，过一分钟再试。",
+    "threadNotFound": "Codex 暂时找不到这个会话，但它的记录还在这台电脑上。过一会儿再试。",
     "option": {
       "mode": "模式",
       "modeDescription": "这个会话的授权和沙箱预设",
@@ -1371,7 +1467,8 @@
     },
     "notice": {
       "rerouted": "Codex 从 {{from}} 换到了 {{to}}",
-      "configWarning": "Codex 配置警告"
+      "configWarning": "Codex 配置警告",
+      "contextWindow": "Codex 实际给这个模型用的上下文窗口是 {{reported}}，不是设置的 {{configured}}。"
     },
     "command": {
       "plan": {
@@ -1719,6 +1816,7 @@
       "script": "运行脚本"
     },
     "notice": {
+      "mcpServers": "有 MCP 服务器需要处理",
       "extensionError": "Pi 的一个扩展出错了"
     },
     "auth": {
@@ -1905,6 +2003,7 @@
     "fileTooLarge": "文件太大",
     "noArtifact": "没有产物 {{id}}",
     "noVersion": "{{id}} 没有版本 {{version}}",
+    "newerType": "{{id}} 由更新版本的 Kettu 制作，更新 Kettu 后才能打开。",
     "notDeleted": "{{id}} 不在最近删除中",
     "noThread": "{{id}} 里没有评论 {{thread}}",
     "noComment": "评论 {{thread}} 里没有第 {{comment}} 条消息",
@@ -1982,6 +2081,7 @@
     "cannotPin": "这一步已经开始了，现在不能固定",
     "needsYou": "{{title}} 等你处理",
     "needsYouBody": "{{step}} · {{workflow}}",
+    "waitsBody": "{{step}} 在问：{{question}}",
     "done": "{{title}} 做完了",
     "dropped": "{{title}} 结束了，没有做",
     "cancelled": "{{title}} 已取消",
@@ -1998,7 +2098,11 @@
     "liveMergeFailed": "分支合并冲突",
     "notWritten": "只有用智能体为它现写的工作流、并且已经做完的需求，才能存下或发布这个工作流",
     "noOrigin": "这条需求开始的那段对话已经不在了",
-    "noCommit": "用作起点的分支还没有任何提交"
+    "noCommit": "用作起点的分支还没有任何提交",
+    "crossReviewSwitched": "交叉审查已自动切换为 {{agent}}，避免使用同一模型审查",
+    "crossReviewSwitchedModel": "交叉审查已自动切换为 {{agent}}（{{model}}），避免使用同一模型审查",
+    "crossReviewNoOtherInPool": "Auto 候选池中没有其他可用模型，继续由同一模型审查",
+    "crossReviewNoOtherInAuto": "Auto 允许的智能体中没有其他可用模型，继续由同一模型审查"
   },
   "marketPublish": {
     "writeNoAgent": "没有可用来写条目文字的智能体。请先开启可用智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置。",
@@ -2132,6 +2236,7 @@
     }
   },
   "marketCommunity": {
+    "timeout": "Kettu 市场在 {{seconds}} 秒内没有响应",
     "signedOut": "登录 Kettu 账号并开着 Kettu 的服务，才能从 Kettu 市场安装。",
     "reportSignedOut": "登录 Kettu 账号并开着 Kettu 的服务，才能发送报告。",
     "takenDown": "它已从 Kettu 市场下架。",
@@ -2186,6 +2291,9 @@
     "nativeTwice": "它给 {{pair}} 带了两个程序。",
     "nativePermission": "它带了自己的程序，却没有申请 native 权限。",
     "nativeMissing": "它申请了 native 权限，却没有在 native.programs 里写任何程序。",
+    "zipNested": "plugin.json 在文件夹 {{folder}} 里。请单独压缩这个文件夹，再选择新的 .zip。",
+    "zipSeveral": "里面有 {{total}} 个插件：{{folders}}。请选择只含一个插件的 .zip。",
+    "zipEmpty": "这个 .zip 里没有 Kettu 能添加的内容。插件的 plugin.json 要在 .zip 的顶层，或者在顶层唯一的文件夹里。",
     "nativePathPublished": "它的程序用 path 指向作者文件夹里的文件。发布的插件只能用 Release 里的文件。",
     "unsafePath": "它写了一个包外面的路径：{{path}}。",
     "link": "{{path}} 是一个链接，插件里不能有链接。",
@@ -2232,7 +2340,7 @@
     "program": {
       "notFetched": "没能装好这个插件的程序：{{reason}}",
       "stalled": "下载停住了。检查网络后再试一次。",
-      "unreachable": "下载失败（{{reason}}）。检查网络，或在「设置 › 高级」里检查代理。",
+      "unreachable": "下载失败：{{reason}}检查网络，或在「设置 › 高级」里检查代理。",
       "missing": "{{url}} 已经没有这个文件了。请告诉插件的作者。",
       "status": "GitHub 返回了 {{status}}，请稍后再试。",
       "moved": "它的 GitHub 仓库改了名或搬了家，插件里写的地址不再算数。要由作者用新地址发布一个版本。",
@@ -2413,8 +2521,13 @@
     "changed": "下载时这个条目有了新版本，请再点一次安装。",
     "notHttps": "不是 https 连接"
   },
+  "replaceFolder": {
+    "notPutBack": "替换 {{name}} 失败：{{error}} 原来的版本也没能放回去：{{reason}}。它保留在 {{path}}。"
+  },
   "marketSkills": {
     "cancelled": "下载已取消，什么都没有安装。",
+    "noSpace": "磁盘空间不够装这个技能：需要 {{needed}}，只剩 {{free}}。什么都没有安装。",
+    "diskFull": "下载途中磁盘满了。请腾出一些空间后重试。什么都没有安装。",
     "nameTaken": "已经添加过名为 {{name}} 的技能，来自 {{from}}。先移除那一个：同名的两个技能，智能体只会保留一个。",
     "badName": "“{{name}}”不能做技能名：只能用小写字母、数字和连字符",
     "needsName": "“{{name}}”和它的文件夹名都转换不出技能标识。请在市场里添加，那里可以自己填写。",
@@ -2422,7 +2535,7 @@
     "sameName": "技能名 {{name}} 已被 {{path}} 使用",
     "notInCatalog": "{{id}} 不在技能目录里",
     "noRestore": "这个技能留着的那一份已经没了，恢复不了。",
-    "notPutBack": "更改技能 {{name}} 失败：{{error}} 原来的文件也没能放回去：{{reason}}。请重试，以便把它们放回去。",
+    "notPutBack": "更改技能 {{name}} 失败：{{error}} 原来的文件也没能放回去：{{reason}}。它们保留在 {{path}}。请重试，以便把它们放回去。",
     "noSuchSkill": "目录里没有技能 {{name}}",
     "needsGithub": "请提供 github.com 上的仓库，或仓库里的某个文件夹",
     "noSkillFile": "{{url}} 里没有 {{file}}",
@@ -2493,7 +2606,8 @@
     "tooManyRequests": "这台设备等待处理的请求太多了",
     "agentStopping": "智能体正在停止",
     "noticeNotFound": "这条提示已不存在",
-    "noticeCannotDismiss": "只有已恢复的本轮失败提示可以关闭"
+    "noticeCannotDismiss": "只有已恢复的本轮失败提示可以关闭",
+    "mcpToolsChangedAgain": "服务器刚才又改了工具，请看过新的内容再接受。"
   },
   "agentFile": {
     "foreign": "{{file}} 不属于这个会话的智能体",
@@ -2721,6 +2835,11 @@
       "refused": "读取 Kilo 资料时返回了 {{status}}",
       "timedOut": "读取 Kilo 资料超时"
     },
+    "kiro": {
+      "notSignedIn": "没有找到 Kiro CLI 的登录。请先运行一次 Kiro CLI 完成登录，再重新读取",
+      "expired": "Kiro CLI 的登录已过期。请先运行一次 Kiro CLI 更新登录，再重新读取",
+      "refused": "Kiro 没有接受这个登录。请先运行一次 Kiro CLI 更新登录，再重新读取"
+    },
     "auggieFailed": "读取 Auggie 账号状态失败",
     "rpc": {
       "badFrame": "JSON-RPC 帧无效",
@@ -2867,7 +2986,8 @@
     "copyCount": "要复制的文件最多 {{max}} 个",
     "copyPaths": "要复制的文件必须写成路径",
     "copyEntry": "复制 {{entry}}：{{reason}}",
-    "setupCommand": "初始化命令最多 {{max}} 个字符"
+    "setupCommand": "初始化命令最多 {{max}} 个字符",
+    "setupMinutes": "初始化命令的时限只能是这些分钟数之一：{{choices}}"
   },
   "migration": {
     "helperNotTrusted": "当前版本的 Kettu 没有内置可信的迁移脚本（kettu-migrate.mjs）校验值，因此不会下载或运行它。你仍可以导入标准迁移文件夹或 Bot 导出包（.zip）。",
@@ -2886,10 +3006,37 @@
     "scriptInvalid": "Kettu 无法保存这个脚本：{{reason}}"
   },
   "bot": {
+    "external": {
+      "noWork": "{{name}} 是另一个服务里的账号，不能在这里跑任务。可以给它发消息，或者把活交给它。",
+      "staysHere": "{{name}} 只能在这台电脑上连着它自己的账号。想用别的账号，再连一个就行。",
+      "noNewChat": "这个账号没有别的对话能从 Kettu 里打开。",
+      "job": {
+        "paused": "{{name}} 已暂停，现在不收消息。",
+        "signedOut": "{{name}} 要重新登录后才能收消息，请在 Kettu 里重新登录。",
+        "unreachable": "现在连不上 {{name}}，过一会儿再试。",
+        "textOnly": "目前只能把文字交给 {{name}}。",
+        "files": "它做好的文件留在账号里：{{names}}",
+        "takenBack": "还没发出去就被撤回了。",
+        "stopped": "用户停止了它。",
+        "wentOn": "用户在那段对话里接着聊了，回复留在那边。",
+        "closed": "还没等到回复，那段对话就关掉了。",
+        "noAnswer": "一直没有等到回复。"
+      },
+      "subtask": {
+        "in_progress": "子任务在做：{{title}}",
+        "completed": "子任务做完了：{{title}}",
+        "failed": "子任务没做成：{{title}}"
+      }
+    },
     "mainChat": "主对话",
+    "handoff": {
+      "chatClosed": "{{name}} 的对话在消息送达前已关闭，消息没有发出。请重新发送。"
+    },
     "groups": {
       "tooMany": "每台电脑最多创建 {{max}} 个 Bot 分组",
-      "missing": "未找到该 Bot 分组"
+      "missing": "未找到该 Bot 分组",
+      "newer": "这些 Bot 分组由更新版本的 Kettu 保存。请在分组所在的电脑上更新 Kettu 后再修改。",
+      "notSaved": "无法保存更改，Bot 分组已恢复原样。"
     },
     "export": {
       "chat": "对话",
@@ -2904,6 +3051,8 @@
       "startedBody": "{{host}} 上线了，「{{title}}」已开始。",
       "deliveryStuckTitle": "{{bot}} 的交付等你处理",
       "deliveryStuckBody": "“{{title}}”没交付完，改动还在工作树里。",
+      "stillRunning": "会话还在运行，没有丢弃这次改动。工作树和分支都没有动。",
+      "wentOn": "这次交付之后已经继续处理，这张卡片不再适用。工作树和分支都没有动。",
       "expiredTitle": "{{bot}} 的活过期了",
       "expiredBody": "{{host}} 24 小时内没有上线，「{{title}}」已过期。",
       "approvalExpiredBody": "「{{title}}」24 小时没人回答，已过期。",
@@ -2962,6 +3111,10 @@
         "hostOffline": "对方电脑不在线",
         "grantGone": "这项工作不能再在原来的地方继续了",
         "notHandled": "这次没能处理。",
+        "late": {
+          "offline": "对方电脑不在线，你的消息还在等。等它回来就继续。",
+          "unchecked": "你的消息还在等：暂时查不到它接着的那项工作，会继续再试。"
+        },
         "waitingOwner": "在等主人在 Kettu 里决定",
         "more": "放不下的部分在 Kettu 里看全文。",
         "failed": "没做完，到 Kettu 里看看。",
@@ -2969,6 +3122,7 @@
         "interrupted": "这次没做完：处理期间 Kettu 重启了好几次。再发一条消息就会重新开始。",
         "failedTitle": "{{chat}} 里有一条没做完",
         "done": "做完了。",
+        "nothing": "智能体没有返回内容。",
         "notSent": "没发出去。",
         "answered": "这条回帖已经处理过了。",
         "filesUnsent_other": "有 {{count}} 个文件没能发出去。",
@@ -3008,6 +3162,7 @@
     "late": "原定 {{time}}",
     "notFound": "这条提醒已经没了",
     "handled": "这条提醒已经处理过了",
+    "changed": "这条提醒在别的设备上改过",
     "past": "这个时间已经过了",
     "tooFar": "这个时间太远了",
     "archived": "先恢复会话，再设提醒"

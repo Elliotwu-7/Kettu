@@ -1,3 +1,5 @@
+import { lazySoon } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { useMemo, useState } from 'react'
 import { Combobox as ComboboxPrimitive } from '@base-ui/react/combobox'
 import {
@@ -36,7 +38,7 @@ import { NO_PROJECT_ICON } from '@renderer/features/shell/no-project-icon'
 import { ProjectMark } from '@renderer/features/shell/project-icon'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useConfigSyncStore } from '@renderer/stores/config-sync'
-import { isAway, useOtherHost, useOtherHosts } from '@renderer/stores/hosts'
+import { isAway, useLocalHostLabel, useOtherHost, useOtherHosts } from '@renderer/stores/hosts'
 import { isProjectRepository } from '@renderer/stores/project-repos'
 import {
   activeProjects,
@@ -49,7 +51,6 @@ import { chooseNewSessionProject } from '@renderer/stores/view'
 import { useActiveHostWorkspace, useWindowHosts } from '@renderer/stores/window-host'
 import { projectNameHints } from '../project-names'
 import { CloneProjectDialog } from './clone-project-dialog'
-import { HostFolderDialog } from './host-folder-dialog'
 import {
   BOT_COLLAPSED_LIMIT,
   BOT_ITEM,
@@ -66,6 +67,10 @@ import {
   type NewSessionBotTarget,
   type ProjectGroup,
 } from './project-menu-model'
+
+const HostFolderDialog = lazySoon(() =>
+  import('./host-folder-dialog').then((module) => ({ default: module.HostFolderDialog })),
+)
 
 const EMPTY_BOTS: Readonly<Record<string, BotView>> = {}
 const EMPTY_HOMES: Readonly<Record<string, string | null>> = {}
@@ -177,10 +182,9 @@ export function ProjectMenu({
   const [browsing, setBrowsing] = useState<{ hostId: string; open: boolean } | null>(null)
   const [cloning, setCloning] = useState(false)
   if (disabled && browsing?.open) setBrowsing((b) => (b ? { ...b, open: false } : b))
+  const selfName = useLocalHostLabel(t('newSession.thisComputer'))
   const hostName = (hostId: string | null) =>
-    hostId === null
-      ? t('newSession.thisComputer')
-      : (hosts.find((h) => h.id === hostId)?.name ?? hostId)
+    hostId === null ? selfName : (hosts.find((h) => h.id === hostId)?.name ?? hostId)
   const projectHost = project ? hostOfPath(project.path) : null
   const openProjectShortcut = useFormattedShortcut('openProject')
   const label = (value: string) => {
@@ -596,26 +600,28 @@ export function ProjectMenu({
           ))}
         </div>
       </ComboboxContent>
-      <HostFolderDialog
-        hostId={browsing?.hostId ?? null}
-        open={!disabled && (browsing?.open ?? false)}
-        onOpenChange={(nextOpen) =>
-          setBrowsing((b) => (b ? { ...b, open: !disabled && nextOpen } : b))
-        }
-        onOpened={(path) => {
-          setBrowsing((b) => (b ? { ...b, open: false } : b))
-          if (!disabled) choose(path)
-        }}
-        onNoProject={
-          !onChoose || host !== undefined
-            ? () => {
-                const targetHost = browsing?.hostId ?? host ?? null
-                setBrowsing((b) => (b ? { ...b, open: false } : b))
-                if (!disabled) selectNoProject(targetHost)
-              }
-            : undefined
-        }
-      />
+      <PartBoundary>
+        <HostFolderDialog
+          hostId={browsing?.hostId ?? null}
+          open={!disabled && (browsing?.open ?? false)}
+          onOpenChange={(nextOpen) =>
+            setBrowsing((b) => (b ? { ...b, open: !disabled && nextOpen } : b))
+          }
+          onOpened={(path) => {
+            setBrowsing((b) => (b ? { ...b, open: false } : b))
+            if (!disabled) choose(path)
+          }}
+          onNoProject={
+            !onChoose || host !== undefined
+              ? () => {
+                  const targetHost = browsing?.hostId ?? host ?? null
+                  setBrowsing((b) => (b ? { ...b, open: false } : b))
+                  if (!disabled) selectNoProject(targetHost)
+                }
+              : undefined
+          }
+        />
+      </PartBoundary>
       <CloneProjectDialog
         open={cloning}
         onOpenChange={setCloning}
@@ -643,8 +649,9 @@ function HostProjects({
 }) {
   const { t } = useTranslation('session')
   const host = useOtherHost(group.hostId ?? null)
+  const selfName = useLocalHostLabel(t('newSession.thisComputer'))
   const away = isAway(host?.connection ?? null)
-  const name = group.hostId === null ? t('newSession.thisComputer') : (host?.name ?? '')
+  const name = group.hostId === null ? selfName : (host?.name ?? '')
   return (
     <ComboboxGroup items={group.items} className="flex min-h-0 flex-col">
       {showSeparator && <ComboboxSeparator className="shrink-0" />}

@@ -105,7 +105,9 @@ export class BotTargetCards {
       const expiresAt = openEntry?.expiresAt ?? wait?.expiresAt
       const expired = expiresAt !== undefined && now >= expiresAt
 
-      if (!force && wait && openEntry && !expired) continue
+      // While a replay goes in, the card is out of the thread until its end.
+      const aside = !entry && live.replaying
+      if (!force && wait && (openEntry || aside) && !expired) continue
 
       const decision: 'ended' | 'expired' =
         force === 'expired' || expired ? 'expired' : (force ?? 'ended')
@@ -326,7 +328,8 @@ export class BotTargetCards {
       return
     }
     if (entry.handoff) {
-      if (decision !== 'allow_once') {
+      const always = entry.handoff.external?.always === true && decision === 'allow_permanent'
+      if (decision !== 'allow_once' && !always) {
         throw invalidParams('Handing on a job can only be allowed once or declined.')
       }
       this.settleBotTargetAccess(

@@ -53,7 +53,8 @@ import type {
 import { USER_COMMANDS_DIR } from '../../agent-host/commands/service'
 import { USER_ROLES_DIR } from '../../agent-host/roles/service'
 import { computeHandoffSasCode } from '../../remote-host/sync-relay'
-import { readJsonFile, writeFileAtomic } from '../json-file'
+import { readJsonFile, UnreadFileError, writeFileAtomic } from '../json-file'
+import { noteUnread } from '../unread-files'
 import type { IdentityCipher } from '../remote-identity'
 import { AutoSync, type AutoSyncEnvironment, type AutoSyncOutcome } from './auto-sync'
 import { KettuCloudSyncBackend } from './cloud-backend'
@@ -72,6 +73,7 @@ import {
 } from './manager'
 import type { DesktopBotSyncContext } from './local-adapter'
 import type { LocalBotOwnerIdentity } from './provider'
+import { differingHostKeys } from './ssh-bookmarks'
 
 const CONFIG_FILE_VERSION = 1
 const CONFIG_FILE_MODE = 0o600
@@ -250,6 +252,8 @@ export interface ConfigSyncServiceDeps {
   getAccessToken: () => Promise<string | null>
   /** 账号服务基地址（默认 `https://www.kettu.sh`）。 */
   accountBaseUrl?: string
+  /** Why the official backend cannot be used in this run; absent when it can. */
+  officialUnavailable?: string
   /** 桌面端安全钥匙串加密器（未注入自定义 `keyStore` 时必填）。 */
   identityCipher?: IdentityCipher
   /** 可选自定义密钥存储（用于测试注入内存存储）。 */
@@ -365,14 +369,22 @@ function extractConflictPreview(value: unknown): string {
   return value === null || value === undefined ? '' : String(value)
 }
 
-/** The name of an item, or the title of a memory. */
+/** The name of an item, the title of a memory, or the alias of an SSH server. */
 function nameIn(value: unknown): unknown {
   if (!value || typeof value !== 'object') return undefined
-  const { name, title } = value as Record<string, unknown>
-  return name ?? title
+  const { kind, name, title, alias } = value as Record<string, unknown>
+  return name ?? title ?? (kind === 'ssh_bookmark' ? alias : undefined)
 }
 
-function conflictTitleOf(conflict: SyncConflictCopy): string {
+function hostKeysOf(conflict: SyncConflictCopy): Pick<ConfigSyncConflictItem, 'hostKeys'> {
+  const keys = differingHostKeys(conflict.localValue, conflict.remoteValue)
+  if (!keys) return {}
+  return { hostKeys: { local: keys.local.fingerprint, remote: keys.remote.fingerprint } }
+}
+
+function conflictTitleOf(
+  conflict: Pick<SyncConflictCopy, 'domain' | 'itemId' | 'localValue' | 'remoteValue'>,
+): string {
   const candidate = nameIn(conflict.localValue) ?? nameIn(conflict.remoteValue)
   if (typeof candidate === 'string' && candidate.trim().length > 0) {
     if (conflict.domain === 'commands-roles') {
@@ -466,7 +478,13 @@ export class ConfigSyncService {
 
   /** 启动时加载持久化配置并初始化当前账号上下文的同步管理器（未登录/Free 均安全降级）。 */
   async start(): Promise<void> {
-    await this.ensureLoaded()
+    try {
+      await this.ensureLoaded()
+    } catch (error) {
+      if (!(error instanceof UnreadFileError)) throw error
+      this.deps.log?.warn(`Config sync waits for its settings: ${error.message}`)
+      return
+    }
     await this.reconcileManager()
     await this.emitChanged()
   }
@@ -802,7 +820,8 @@ export class ConfigSyncService {
       const plan = resolveConfigSyncPlan(this.deps.getAccountStatus(), this.deps.isCloudEnabled())
       if (this.config.backendId === OFFICIAL_BACKEND_ID && plan === 'signedOut') {
         throw new Error(
-          'Sign in to your Kettu account or choose a self-hosted / plugin sync backend',
+          this.deps.officialUnavailable ??
+            'Sign in to your Kettu account or choose a self-hosted / plugin sync backend',
         )
       }
       if (await this.keyStore.hasKey(this.storageAccountId())) {
@@ -1177,6 +1196,9 @@ export class ConfigSyncService {
     if (!target) {
       throw new Error(`Unknown sync storage backend: ${backendId}`)
     }
+    if (target.id === OFFICIAL_BACKEND_ID && this.deps.officialUnavailable !== undefined) {
+      throw new Error(this.deps.officialUnavailable)
+    }
     if (target.disabled) {
       throw new Error(unavailableBackendErrorMessage(target))
     }
@@ -1292,6 +1314,15 @@ export class ConfigSyncService {
 
   private async loadConfigInternal(): Promise<void> {
     const read = await readJsonFile(this.configPath)
+    if (read.kind === 'failed') {
+      noteUnread(this.configPath, async () => {
+        await this.ensureLoaded()
+        await this.start()
+        this.auto?.update()
+        return true
+      })
+      throw new UnreadFileError(this.configPath, read.reason)
+    }
     if (read.kind === 'ok' && read.value && typeof read.value === 'object') {
       const parsed = read.value as Partial<PersistedSyncConfig>
       if (parsed.version === CONFIG_FILE_VERSION) {
@@ -1355,6 +1386,7 @@ export class ConfigSyncService {
       name: 'Kettu Cloud',
       kind: 'official',
       requiresPro: false,
+      ...(this.deps.officialUnavailable !== undefined ? { disabled: true } : {}),
     }
     const out: ConfigSyncBackendOption[] = [official]
     const seen = new Set<string>([official.id])
@@ -1483,7 +1515,7 @@ export class ConfigSyncService {
     availableBackends?: readonly ConfigSyncBackendOption[],
   ): string | null {
     const backendId = this.config.backendId
-    if (backendId === OFFICIAL_BACKEND_ID) return null
+    if (backendId === OFFICIAL_BACKEND_ID) return this.deps.officialUnavailable ?? null
     if (isOwnRelaySyncBackendId(backendId)) {
       if (!this.deps.listOwnRelaySyncConfigs && !this.deps.getOwnRelaySyncConfig) {
         return null
@@ -1725,6 +1757,7 @@ export class ConfigSyncService {
     }))
 
     const conflicts: ConfigSyncConflictItem[] = rawConflicts.map((c) => ({
+      ...hostKeysOf(c),
       id: c.id,
       domain: c.domain,
       itemId: c.itemId,
@@ -1800,6 +1833,14 @@ export class ConfigSyncService {
       requireExecutableGate: this.config.requireExecutableGate,
       pendingApprovals,
       conflicts,
+      pausedItems: [
+        ...new Map(
+          (summary?.pausedItems ?? []).map(({ domain, itemId, value }) => [
+            itemId,
+            conflictTitleOf({ domain, itemId, localValue: value, remoteValue: null }),
+          ]),
+        ).values(),
+      ],
       snapshots,
       maxSnapshots: SYNC_MAX_BACKUPS,
       handoff: this.activeHandoff ? { ...this.activeHandoff } : null,
@@ -1807,6 +1848,7 @@ export class ConfigSyncService {
       managePlanUrl,
       error:
         (this.config.enabled ? backendUnavailableError : null) ??
+        (this.config.backendId === OFFICIAL_BACKEND_ID ? this.deps.officialUnavailable : null) ??
         this.lastError ??
         summary?.error ??
         backupListError ??

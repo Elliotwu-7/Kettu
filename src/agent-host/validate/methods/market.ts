@@ -25,6 +25,7 @@ import {
   mcpCallQuery,
   skillSource,
   publishListingText,
+  screenshotUpload,
   listingId,
   listingVersion,
   publisherHandle,
@@ -53,10 +54,11 @@ import {
   pluginSlotSearch,
   pluginsPlaced,
   refId,
+  asker,
 } from '../marketplace'
 import { invalidParams } from '../../errors'
 import { terminalTarget } from '../sessions'
-import { MAX_TOOLS_OFF } from '@shared/mcp-insight'
+import { MAX_TOOLS_OFF, type McpShownTool } from '@shared/mcp-insight'
 import {
   skillRepositoryId,
   skillNameProblem,
@@ -77,7 +79,6 @@ import {
   type MarketRuntimeTier,
   MARKET_ICON_TYPES,
   type MarketIconType,
-  LISTING_SCREENSHOTS,
   LOCALE_CODE,
   PIN_PATH,
   CATEGORY_SLUG,
@@ -107,6 +108,19 @@ const MARKET_QUERY_MAX = 100
 const BUNDLE_VALUES = 64
 const BUNDLE_KEY = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
 const BUNDLE_VALUE_CHARS = 16_384
+
+/** The changed tools a review window showed, each with the digest the host gave it. */
+function shownTools(value: unknown): McpShownTool[] {
+  if (!Array.isArray(value) || value.length > MAX_TOOLS_OFF) {
+    throw invalidParams(`shown must be a list of at most ${MAX_TOOLS_OFF} tools`)
+  }
+  return value.map((item) => {
+    const tool = fields(item)
+    const digest = string(tool, 'digest', 64)
+    if (!/^[0-9a-f]{64}$/.test(digest)) throw invalidParams('digest is not one of a tool')
+    return { name: string(tool, 'name', 128), digest }
+  })
+}
 
 /** Checks the parameters of the `mcp.*`, `market.*`, `avatarPacks.*`, `plugins.*`, `star.*` methods. */
 export function marketValidators(
@@ -217,7 +231,8 @@ export function marketValidators(
           throw invalidParams('names must hold tool names of 1 to 128 characters')
         }
       }
-      return { serverId: libraryServerId(o), names: [...new Set(names as string[])] }
+      const accepted = { serverId: libraryServerId(o), names: [...new Set(names as string[])] }
+      return o.shown === undefined ? accepted : { ...accepted, shown: shownTools(o.shown) }
     },
     'market.mcpStop': (params) => {
       const o = fields(params)
@@ -561,12 +576,7 @@ export function marketValidators(
     },
     'market.uploadScreenshot': (params) => {
       const o = fields(params)
-      if (!MARKET_ICON_TYPES.includes(o.type as MarketIconType)) {
-        throw invalidParams('type must be image/png, image/jpeg or image/webp')
-      }
-      const data = string(o, 'data', Math.ceil((LISTING_SCREENSHOTS.bytes * 4) / 3) + 4)
-      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data)) throw invalidParams('data must be base64')
-      return { id: listingId(o), type: o.type as MarketIconType, data }
+      return { id: listingId(o), ...screenshotUpload(o) }
     },
     'market.screenshot': (params) => {
       const shot = fields(fields(params).shot)
@@ -871,7 +881,12 @@ export function marketValidators(
       if (typeof query !== 'string' || query.length > PLUGIN_REF_LIMITS.query) {
         throw invalidParams(`query must be text of at most ${PLUGIN_REF_LIMITS.query} characters`)
       }
-      return { ...installedPlugin(params), source: refId(o, 'source'), query }
+      return {
+        ...installedPlugin(params),
+        source: refId(o, 'source'),
+        query,
+        ...asker(params),
+      }
     },
     'plugins.linkCard': (params) => {
       const o = fields(params)
@@ -879,6 +894,7 @@ export function marketValidators(
         ...installedPlugin(params),
         link: refId(o, 'link'),
         url: string(o, 'url', URL_CHARS),
+        ...asker(params),
       }
     },
     'plugins.resources': (params) => {

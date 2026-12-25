@@ -9,6 +9,7 @@ import { openPluginHome } from '@renderer/features/slots/plugin-home'
 import { openLead } from '@renderer/features/slots/slot-items'
 import { useShownWindowEntries } from '@renderer/features/slots/use-entries'
 import { errorMessage, hostAt } from '@renderer/lib/host'
+import { currentLocale } from '@renderer/lib/i18n'
 import { haystackOf, type SearchEntry } from './search-model'
 
 const DEBOUNCE_MS = 200
@@ -19,6 +20,9 @@ interface Answer {
 }
 
 const NONE: Record<string, Answer> = {}
+
+/** A source on one computer: the same one on another finds other things. */
+const nameOf = ({ key, plugin }: PluginEntry): string => `${plugin.hostId ?? ''}|${key}`
 
 function rowsOf(entry: PluginEntry, { query, result }: Answer, failed: string): SearchEntry[] {
   const { hostId, title, surface } = entry.plugin
@@ -61,11 +65,14 @@ function rowsOf(entry: PluginEntry, { query, result }: Answer, failed: string): 
 export function usePluginResults(query: string): { rows: SearchEntry[]; searching: boolean } {
   const { t } = useTranslation('plugin-views')
   const sources = useShownWindowEntries('search.source')
-  const asked = query.trim().slice(0, PLUGIN_SEARCH_LIMITS.query)
+  const asked = useMemo(() => query.trim().slice(0, PLUGIN_SEARCH_LIMITS.query), [query])
   const [answers, setAnswers] = useState(NONE)
-  const ready = sources.filter(({ plugin }) => plugin.surface.missing.length === 0)
+  const ready = useMemo(
+    () => sources.filter(({ plugin }) => plugin.surface.missing.length === 0),
+    [sources],
+  )
   // The entries are made again on every render; what they are is in their names.
-  const names = ready.map(({ key, plugin }) => `${plugin.hostId ?? ''}|${key}`).join(',')
+  const names = ready.map(nameOf).join(',')
   useEffect(() => {
     if (!asked || !names) return
     let on = true
@@ -73,13 +80,18 @@ export function usePluginResults(query: string): { rows: SearchEntry[]; searchin
       for (const name of names.split(',')) {
         const [hostId, entry] = name.split('|') as [string, string]
         const [pluginId, entryId] = entry.split('/') as [string, string]
-        void hostAt(hostId || null, 'plugins.slotSearch', { pluginId, entryId, query: asked })
+        void hostAt(hostId || null, 'plugins.slotSearch', {
+          pluginId,
+          entryId,
+          query: asked,
+          locale: currentLocale(),
+        })
           .catch((error: unknown): PluginSlotSearchResult => ({
             ok: false,
             error: { code: 'request_failed', detail: errorMessage(error) },
           }))
           .then((result) => {
-            if (on) setAnswers((now) => ({ ...now, [entry]: { query: asked, result } }))
+            if (on) setAnswers((now) => ({ ...now, [name]: { query: asked, result } }))
           })
       }
     }, DEBOUNCE_MS)
@@ -90,17 +102,19 @@ export function usePluginResults(query: string): { rows: SearchEntry[]; searchin
   }, [asked, names])
   const rows = useMemo(
     () =>
-      query.trim()
-        ? sources.flatMap((entry) => {
-            const answer = answers[entry.key]
+      asked
+        ? ready.flatMap((entry) => {
+            const answer = answers[nameOf(entry)]
+            // An answer to the query before is no result of this one, and must not be run.
+            if (answer?.query !== asked) return []
             const failed = t('slots.failed', { plugin: entry.plugin.title })
-            return answer ? rowsOf(entry, answer, failed) : []
+            return rowsOf(entry, answer, failed)
           })
         : [],
-    [sources, answers, query, t],
+    [ready, answers, asked, t],
   )
   return {
     rows,
-    searching: asked !== '' && ready.some(({ key }) => answers[key]?.query !== asked),
+    searching: asked !== '' && ready.some((entry) => answers[nameOf(entry)]?.query !== asked),
   }
 }

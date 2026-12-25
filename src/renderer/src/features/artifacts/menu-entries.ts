@@ -1,5 +1,4 @@
 import {
-  ArrowRight01Icon,
   Clock01Icon,
   Copy01Icon,
   Delete02Icon,
@@ -7,6 +6,7 @@ import {
   FolderOpenIcon,
   Image01Icon,
   LinkSquare02Icon,
+  Message01Icon,
   MessageAdd01Icon,
   MessageEdit01Icon,
   PencilEdit02Icon,
@@ -20,7 +20,7 @@ import { useTranslation } from 'react-i18next'
 import { NO_SESSION } from '@shared/artifacts'
 import type { ArtifactOfficeFile } from '@shared/artifact-office-file'
 import { EXPORT_FORMATS, type ArtifactTypeName } from '@shared/artifact-types'
-import { copyText } from '@renderer/features/settings/remote-web-admin'
+import { copyText } from '@renderer/lib/copy-text'
 import { basename } from '@renderer/lib/format'
 import { useArtifactFormats } from '@renderer/features/slots/export-slot'
 import { artifactHost, artifactRefOf, errorMessage } from '@renderer/lib/host'
@@ -33,7 +33,7 @@ import { useHostHas } from '@renderer/lib/host-features'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { openSessionWithArtifact } from '@renderer/stores/view'
 import { useArtifactPublished } from './artifact-host'
-import { savedVersion, takeVersion } from './canvas-unsaved'
+import { savedVersion, takeVersion } from './saved-version'
 import { removeCard } from './card-dust'
 import type { ArtifactKind } from './model'
 import { saveBack, saveBackBlocked, stopSaveBackSync } from './save-back'
@@ -147,6 +147,8 @@ export interface MenuOptions {
   onDeleted?: () => void
   /** Saves the page as an image, where it is a single page a host can render. */
   onDownloadPng?: () => void
+  /** In the viewer, whose Export already offers every format. */
+  exportsApart?: boolean
   /** On a card, which has no Share button of its own. */
   onShare?: () => void
   /** Shown in its own session, so Open the session is left out. */
@@ -191,9 +193,10 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
   const { onOpen, onReload, onVersionHistory, historyOpen, onDeleted, onDownloadPng, onShare } =
     options
 
+  const taken = { ...target, canvas: target.kind === 'canvas' }
   const formats = useArtifactFormats(
     target.deletedAt === null
-      ? { ...target, type: typed ?? (target.kind === 'web' ? 'page' : null) }
+      ? { ...taken, type: typed ?? (target.kind === 'web' ? 'page' : null) }
       : null,
   )
 
@@ -223,7 +226,6 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
     ]
   }
 
-  const taken = { ...target, canvas: target.kind === 'canvas' }
   const noFolder = target.files > 1 && !canSaveFolders()
   const exports: Entry[] = typed
     ? EXPORT_FORMATS[typed]
@@ -238,12 +240,12 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
             icon: Download04Icon,
             disabled: blocked,
             run: () =>
-              exportWith(target.title, () =>
+              exportWith(target.title, async () =>
                 window.kettu.artifacts.exportAs(
                   artifactRefOf(target.id),
-                  target.version,
+                  await savedVersion(taken),
                   format,
-                  format === 'csv' ? target.sheet : undefined,
+                  typed === 'diagram' || format === 'csv' ? target.sheet : undefined,
                 ),
               ),
           }
@@ -281,7 +283,12 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
         divider: true,
         disabled: blocked !== undefined,
         note: blocked,
-        run: () => saveBack(target.id, target.version, office, office.sync),
+        run: () =>
+          takeVersion(
+            taken,
+            (version) => saveBack(target.id, version, office, office.sync),
+            failed,
+          ),
       },
       {
         key: 'save-back-sync',
@@ -294,7 +301,7 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
         run: () =>
           office.sync
             ? stopSaveBackSync(target.id, office)
-            : saveBack(target.id, target.version, office, true),
+            : takeVersion(taken, (version) => saveBack(target.id, version, office, true), failed),
       },
     )
   }
@@ -350,28 +357,31 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
           : toast(t('menu.referenceCopyFailed'), undefined, { tone: 'warning' }),
       ),
   })
-  entries.push(
-    exports.length > 1
-      ? {
-          key: 'export',
-          label: t('menu.exportTo'),
-          icon: Download04Icon,
-          divider: true,
-          submenu: exports,
-        }
-      : { ...exports[0]!, divider: true },
-  )
-  if (onDownloadPng && !typed) {
-    entries.push({
-      key: 'png',
-      label: t('canvas.downloadPng'),
-      icon: Image01Icon,
-      run: onDownloadPng,
-    })
+  if (!options.exportsApart) {
+    entries.push(
+      exports.length > 1
+        ? {
+            key: 'export',
+            label: t('menu.exportTo'),
+            icon: Download04Icon,
+            divider: true,
+            submenu: exports,
+          }
+        : { ...exports[0]!, divider: true },
+    )
+    if (onDownloadPng && !typed) {
+      entries.push({
+        key: 'png',
+        label: t('canvas.downloadPng'),
+        icon: Image01Icon,
+        run: onDownloadPng,
+      })
+    }
   }
   entries.push(
     {
       key: 'rename',
+      divider: options.exportsApart,
       label: t('menu.rename'),
       icon: PencilEdit02Icon,
       run: () => askArtifactDialog({ kind: 'rename', id: target.id, title: target.title }),
@@ -388,7 +398,7 @@ export function useEntries(target: MenuTarget, options: MenuOptions): Entry[] {
     entries.push({
       key: 'session',
       label: t('menu.openSession'),
-      icon: ArrowRight01Icon,
+      icon: Message01Icon,
       run: () => openSessionWithArtifact(session.id, session.projectPath, target.id),
     })
   }

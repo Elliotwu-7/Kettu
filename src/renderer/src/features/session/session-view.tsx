@@ -17,6 +17,7 @@ import { useBotWorkReadOnly } from '@renderer/stores/bots'
 import { retrySession } from '@renderer/app/actions'
 import { onAppEvent } from '@renderer/app/events'
 import { SurfaceLight } from '@renderer/components/control/surface-light'
+import { PausedTitle } from '@renderer/components/paused-title'
 import { useToastFloor } from '@renderer/components/ui/toast'
 import {
   BotGrantedFoldersContext,
@@ -32,7 +33,7 @@ import { FloatingBoardStage } from '@renderer/features/board/floating-board-stag
 import { ClosePaneButton } from '@renderer/features/shell/header-tools'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { SHEET_INSIDE_RADIUS } from '@renderer/features/shell/sheet'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
 import { usePane } from '@renderer/features/split/pane-context'
 import { StepSentBack } from '@renderer/features/tasks/step-crumb'
 import { ProjectConfigSkippedBanner } from './project-config-banner'
@@ -106,6 +107,7 @@ import { Thread } from './thread'
 import { ThreadWidthGrips } from './thread-width-grips'
 import { awaitsAnswer } from './turn-phase'
 import { useSessionView } from './use-thread'
+import { useWaitingPause } from './use-waiting-pause'
 import { firstWaiting, pressWaitingCard } from './waiting-card'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import { WorktreeGoneComposer, WorktreeState } from './worktree/worktree-state'
@@ -117,6 +119,7 @@ export function SessionView({
   archivedBar,
   awayBar,
   lockedBar,
+  composer,
   embedded = false,
 }: {
   sessionId: string
@@ -128,6 +131,8 @@ export function SessionView({
   awayBar?: ReactNode
   /** The composer's place while the page holding the session takes no messages, such as a paused Bot's. */
   lockedBar?: ReactNode
+  /** A composer of the page that holds the session, such as an external Bot's, in place of its own. */
+  composer?: ReactNode
   /** Compact mode when embedded inside a secondary workbench pane (e.g. TaskInspector). */
   embedded?: boolean
 }) {
@@ -178,10 +183,10 @@ export function SessionView({
           header
         ) : embedded ? null : (
           <TopBar cornered={pane?.cornered}>
-            <span className="flex-1" />
-            <NoDrag className="kp-bar-tools">
+            <BarRoom />
+            <BarGroup className="kp-bar-tools">
               <ClosePaneButton />
-            </NoDrag>
+            </BarGroup>
           </TopBar>
         )}
         <ColumnScroller>
@@ -217,6 +222,7 @@ export function SessionView({
       archivedBar={archivedBar}
       awayBar={awayBar}
       lockedBar={lockedBar}
+      composer={composer}
       embedded={embedded}
     />
   )
@@ -228,6 +234,7 @@ function SessionBody({
   archivedBar,
   awayBar,
   lockedBar,
+  composer,
   embedded,
 }: {
   summary: SessionSummary
@@ -235,6 +242,7 @@ function SessionBody({
   archivedBar?: ReactNode
   awayBar?: ReactNode
   lockedBar?: ReactNode
+  composer?: ReactNode
   embedded: boolean
 }) {
   const { t } = useTranslation(['session', 'common', 'control'])
@@ -373,6 +381,7 @@ function SessionBody({
   const composerGutterRef = useRef<HTMLDivElement>(null)
   useToastFloor('composer', composerGutterRef, focused)
   usePermissionKeys(sessionId, focused, sessionRootRef)
+  const waitingPause = useWaitingPause(sessionId, sessionRootRef)
   useEffect(
     () =>
       onAppEvent((event) => {
@@ -578,11 +587,14 @@ function SessionBody({
           agentName={name}
           working={running}
           commenting={
-            !!session && !away && !archived && (!isSubagent || swarmDirect) && !unreadableWorktree
+            !!session &&
+            !away &&
+            !archived &&
+            (!isSubagent || swarmDirect) &&
+            !unreadableWorktree &&
+            composer === undefined
           }
           locked={Boolean(lockedBar)}
-          continuable={takesMessages && !lockedBar}
-          mustSwitch={agentRemoved || agentOff}
         />
         {!embedded && <ThreadWidthGrips gutter={gutter} />}
       </>
@@ -596,10 +608,14 @@ function SessionBody({
 
   return (
     <LinkSessionContext value={sessionId}>
+      {/* Its size never comes from what it holds, so a change in the thread is laid out from here and
+          not from the window down. Once the board's width had been read in container units, that
+          restyled the whole thread for every word that changed. */}
       <div
         ref={sessionRootRef}
-        className="ks-session relative flex h-full min-h-0 flex-col"
+        className="ks-session relative flex h-full min-h-0 flex-col [contain:size_layout]"
         {...drop.handlers}
+        {...waitingPause.handlers}
       >
         {header !== undefined ? (
           header
@@ -708,18 +724,20 @@ function SessionBody({
                       // Its menus and its tray, grown upward, open over the thread above it.
                       <div className="relative z-10 flex min-h-0 flex-col has-aria-expanded:z-20">
                         {/* An agent removed or turned off: the session goes on with another one. */}
-                        <Composer
-                          key={sessionId}
-                          sessionId={sessionId}
-                          agentName={name}
-                          mustSwitch={agentRemoved || agentOff}
-                          swarmWorker={swarmDirect && swarmMember ? swarmMember : undefined}
-                          trayState={stateRow}
-                          trayAgentId={summary.agentId}
-                          trayHostId={hostId}
-                          trayShowComputer={computer}
-                          trayShowBackground={!showFloatingBoard && !swarmDirect}
-                        />
+                        {composer ?? (
+                          <Composer
+                            key={sessionId}
+                            sessionId={sessionId}
+                            agentName={name}
+                            mustSwitch={agentRemoved || agentOff}
+                            swarmWorker={swarmDirect && swarmMember ? swarmMember : undefined}
+                            trayState={stateRow}
+                            trayAgentId={summary.agentId}
+                            trayHostId={hostId}
+                            trayShowComputer={computer}
+                            trayShowBackground={!showFloatingBoard && !swarmDirect}
+                          />
+                        )}
                       </div>
                     ) : (
                       <ComposerPlaceholder agentId={summary.agentId} hostId={hostId} />
@@ -750,6 +768,7 @@ function SessionBody({
           )}
         </AnimatePresence>
         <Announcer summary={summary} name={name} />
+        <PausedTitle pause={waitingPause.keys} />
       </div>
     </LinkSessionContext>
   )
@@ -831,7 +850,7 @@ function usePermissionKeys(
       ) {
         return
       }
-      if (pressWaitingCard(sessionId, confirm ? 'confirm' : enter ? 'enter' : n)) {
+      if (pressWaitingCard(sessionId, confirm ? 'confirm' : enter ? 'enter' : n, false)) {
         event.preventDefault()
       }
     }
@@ -875,7 +894,7 @@ function useEscapeToCancel({
       if (isEditable(target)) return
       if (firstWaiting(sessionId)) {
         event.preventDefault()
-        pressWaitingCard(sessionId, 'escape')
+        pressWaitingCard(sessionId, 'escape', event.repeat)
         return
       }
       // One Escape does one thing: this one is not also taken as leaving the sidebar's Activity.

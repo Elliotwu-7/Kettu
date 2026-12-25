@@ -10,7 +10,9 @@ import {
 } from '@renderer/stores/reply-comments'
 import type { ThreadJumps } from './thread'
 import { useJumpToMessage } from './outline/use-jump'
+import { holdWhole } from './markdown/chunk-window'
 import { findPassage } from './passage-range'
+import { letSmoothScroll } from './scroll-steady'
 
 // Painted over the passages of comments waiting in the composer, and more strongly over the one
 // whose row is pointed at. Highlights are named once for the document, so every thread on screen
@@ -108,11 +110,18 @@ export function ReplyMarks({
   if (!hasComments && badges.length > 0) setBadges([])
   const [layer, setLayer] = useState<HTMLDivElement | null>(null)
   const revealTimer = useRef<number | undefined>(undefined)
+  const shown = useRef<(() => void) | null>(null)
+  const shownTimer = useRef<number | undefined>(undefined)
+  const releaseShown = (): void => {
+    shown.current?.()
+    shown.current = null
+  }
   const { jumpTo } = useJumpToMessage(sessionId, viewport, content, jumps)
 
   useEffect(
     () => () => {
       window.clearTimeout(revealTimer.current)
+      window.clearTimeout(shownTimer.current)
       if (typeof CSS !== 'undefined' && 'highlights' in CSS) {
         CSS.highlights.delete(QUOTE_REVEAL)
       }
@@ -128,14 +137,22 @@ export function ReplyMarks({
     const column = layer?.parentElement
     if (!layer || !column) return
     let frame = 0
+    // A passage is found by its offsets in the message's whole text.
+    const held = new Map<HTMLElement, () => void>()
     const place = (): void => {
       frame = 0
+      for (const [message, release] of held) {
+        if (message.isConnected) continue
+        release()
+        held.delete(message)
+      }
       const all: Range[] = []
       const hover: Range[] = []
       const next: Badge[] = []
       const origin = column.getBoundingClientRect()
       comments.forEach((comment, index) => {
         const message = messageOf(column, comment.entryId)
+        if (message && !held.has(message)) held.set(message, holdWhole(message))
         const range = message && findPassage(message, comment)
         if (!range) return
         all.push(range)
@@ -178,6 +195,7 @@ export function ReplyMarks({
     sizes.observe(column)
     return () => {
       cancelAnimationFrame(frame)
+      for (const release of held.values()) release()
       resizeDefer.dispose()
       mutations.disconnect()
       sizes.disconnect()
@@ -196,6 +214,11 @@ export function ReplyMarks({
       const show = (): boolean => {
         const message = messageOf(column, target.entryId)
         if (!message) return false
+        // Whole until the scroll there has ended, for the text above to keep its height.
+        releaseShown()
+        shown.current = holdWhole(message)
+        window.clearTimeout(shownTimer.current)
+        shownTimer.current = window.setTimeout(releaseShown, QUOTE_REVEAL_MS)
         const range = findPassage(message, target)
         const rect =
           range?.getBoundingClientRect() ??
@@ -203,6 +226,7 @@ export function ReplyMarks({
         if (!rect) return false
         const bounds = view.getBoundingClientRect()
         const top = view.scrollTop + rect.top - bounds.top - view.clientHeight / 3
+        letSmoothScroll(view)
         view.scrollTo({ top, behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
         if (
           options?.flash &&

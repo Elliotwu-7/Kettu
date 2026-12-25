@@ -7,13 +7,14 @@ import {
   LaptopPhoneSyncIcon,
   Logout01Icon,
   News01Icon,
+  PieChartIcon,
   SquareLock02Icon,
   UserIcon,
 } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
-import type { AccountPlan, AccountStatus } from '@shared/account'
-import { accountValues, isPaidPlan, UNLIMITED, type UsageValue } from '@shared/account-usage'
+import type { AccountStatus } from '@shared/account'
+import { accountValues, UNLIMITED, type UsageValue } from '@shared/account-usage'
 import { RELEASES_URL, resolveUpdateStatusReleaseNotesTarget } from '@shared/updates'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { ProfileMenu } from '@renderer/components/affect/profile-menu'
@@ -36,7 +37,7 @@ import {
 import { useOverlayPresence } from '@renderer/stores/overlays'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openReleaseNotes, useUpdatesStore } from '@renderer/stores/updates'
-import { openSettingsRow, showShortcuts } from '@renderer/stores/view'
+import { openSettingsRow, openUsage, showShortcuts } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import { triggerWebLock, useWebLockStore } from '@renderer/stores/web-lock'
 import { systemName, type Identity } from './model'
@@ -162,7 +163,6 @@ export function AccountMenu({ identity, close }: { identity: Identity; close: ()
       <ProfileMenu
         className="kettu-account__card"
         name={name}
-        tag={signedIn?.plan ? <PlanTag plan={signedIn.plan} /> : undefined}
         email={line}
         avatar={picture}
         items={inGroups(...groups)}
@@ -190,7 +190,6 @@ export function AccountMenu({ identity, close }: { identity: Identity; close: ()
                 ? 'signed-in'
                 : 'signed-out'
       }
-      plan={signedIn?.plan ?? null}
       groups={groups}
       picture={picture}
       profile={editProfile && { label: t('account.editProfile'), onPress: editProfile }}
@@ -209,14 +208,6 @@ function inGroups(...groups: AccountEntry[][]): AccountEntry[] {
     .flatMap((group, at) =>
       group.map((item, i) => (at > 0 && i === 0 ? { ...item, divider: true } : item)),
     )
-}
-
-function PlanTag({ plan }: { plan: AccountPlan }) {
-  return (
-    <span className="kettu-account__plan" data-paid={isPaidPlan(plan) ? '' : undefined}>
-      {plan.name}
-    </span>
-  )
 }
 
 /** Devices, cloud storage and points; a row stays with a dash until its value is read. */
@@ -300,9 +291,9 @@ function Avatar({ identity, hidden }: { identity: Identity; hidden: boolean }) {
   )
 }
 
-/** Help, laid open: what's new with the version, the keyboard shortcuts, the docs and the star. */
+/** Usage, which the sidebar may hide, then help, laid open: what's new with the version, the keyboard shortcuts, the docs and the star. */
 function useHelpItems(close: () => void): AccountEntry[] {
-  const { t } = useTranslation('sidebar')
+  const { t } = useTranslation(['sidebar', 'usage'])
   const status = useUpdatesStore((s) => s.status)
   const info = useAppInfo()
   const state = status?.state
@@ -312,8 +303,17 @@ function useHelpItems(close: () => void): AccountEntry[] {
   const showShortcutsKey = useFormattedShortcut('showShortcuts')
   return [
     {
+      id: 'usage',
+      label: t('usage:nav.usage'),
+      icon: <MenuIcon icon={PieChartIcon} />,
+      onSelect: () => {
+        close()
+        openUsage()
+      },
+    },
+    {
       id: 'whats-new',
-      label: t('account.whatsNew'),
+      label: t('sidebar:account.whatsNew'),
       icon: <MenuIcon icon={News01Icon} />,
       // Not a shortcut, which phones hide.
       note: latest ?? undefined,
@@ -329,7 +329,7 @@ function useHelpItems(close: () => void): AccountEntry[] {
     },
     {
       id: 'shortcuts',
-      label: t('account.shortcuts'),
+      label: t('sidebar:account.shortcuts'),
       icon: <MenuIcon icon={KeyboardIcon} />,
       shortcut: showShortcutsKey,
       onSelect: () => {
@@ -339,7 +339,7 @@ function useHelpItems(close: () => void): AccountEntry[] {
     },
     {
       id: 'docs',
-      label: t('account.docs'),
+      label: t('sidebar:account.docs'),
       icon: <MenuIcon icon={Book02Icon} />,
       note: '↗',
       onSelect: () => {

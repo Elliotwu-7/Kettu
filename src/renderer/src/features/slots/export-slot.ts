@@ -2,9 +2,12 @@
 // plugin's script, what it gives becomes one file, and the user says where that is saved.
 
 import type { PluginSlotExportResult } from '@shared/plugin-slot-content'
+import { safeName } from '@shared/file-name'
+import { savedVersion, type VersionTaken } from '@renderer/features/artifacts/saved-version'
 import { exportWith } from '@renderer/features/artifacts/menu-entries'
 import { openPluginPage } from '@renderer/features/marketplace/plugin-landing'
 import { artifactHost, hostAt } from '@renderer/lib/host'
+import { currentLocale } from '@renderer/lib/i18n'
 import { clickFailed } from './answer'
 import type { PluginEntry, SlotEntry } from './entry'
 import { usePluginEntries } from './use-entries'
@@ -15,6 +18,14 @@ export interface Exported {
   title: string
   type?: string
   text: () => Promise<string>
+}
+
+/** A name of 100 characters, the most `safeName` keeps, has room for `.txt`. */
+const STEM_CHARS = 96
+
+/** The file's name when the plugin gives none. */
+function titleName(title: string): string {
+  return `${safeName(Array.from(title).slice(0, STEM_CHARS).join(''), 'export')}.txt`
 }
 
 /** The pieces of a file in one buffer. */
@@ -43,19 +54,21 @@ export function exportInFormat(entry: PluginEntry, { of, title, type, text }: Ex
       title,
       ...(type === undefined ? {} : { type }),
       text: await text(),
+      locale: currentLocale(),
     })
     if (!made.ok) {
       clickFailed({ hostId, pluginId, label: entry.label }, made.error)
       return false
     }
-    return window.kettu.dialogs.exportFile(made.name ?? `${title}.txt`, await joined(made.content))
+    return window.kettu.dialogs.exportFile(
+      made.name ?? titleName(title),
+      await joined(made.content),
+    )
   })
 }
 
-interface ExportedArtifact {
-  id: string
+interface ExportedArtifact extends VersionTaken {
   title: string
-  version: number
   /** `document`, `sheet` or `page`; any other, and null, has no text to make a file of. */
   type: string | null
   /** The workbook's sheet shown, from 0. */
@@ -67,8 +80,10 @@ const EXPORTED_AS: Record<string, 'md' | 'csv'> = { document: 'md', sheet: 'csv'
 /** An artifact as text: a document's Markdown, a sheet's CSV, a page's HTML. */
 async function artifactText(
   hostId: string | null,
-  { id, version, type, sheet }: ExportedArtifact,
+  { type, sheet, ...taken }: ExportedArtifact,
 ): Promise<string> {
+  const { id } = taken
+  const version = await savedVersion(taken)
   const format = EXPORTED_AS[type ?? '']
   if (!format) return (await hostAt(hostId, 'artifacts.read', { id, version })).html
   const { files } = await hostAt(hostId, 'artifacts.export', {

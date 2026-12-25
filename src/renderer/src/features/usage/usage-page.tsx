@@ -65,7 +65,6 @@ import { basename, bytes, clockTime, longAgo, tokens, usd } from '@renderer/lib/
 import { errorMessage } from '@renderer/lib/host'
 import { useHostContext } from '@renderer/lib/host-features'
 import { currentLocale } from '@renderer/lib/i18n'
-import { isWeb } from '@renderer/lib/platform'
 import { useClock, useNow } from '@renderer/lib/use-now'
 import { useBackLayer } from '@renderer/stores/back-layers'
 import {
@@ -109,6 +108,7 @@ import { BreakdownCard } from './breakdown'
 import type { UsageExportFormat } from './export'
 import { FigureCards, type HourTotals } from './figures'
 import { pageOfPlaces } from './merge'
+import { MissingHosts } from './missing-hosts'
 import {
   addDays,
   clocksChange,
@@ -437,7 +437,8 @@ function Page() {
         {page && importing && <ImportProgress alone={false} />}
         {page && <ExternalLogsBanner />}
         <AwayContent away={away}>
-          {shownPage ? (
+          {shownPage && <MissingHosts page={shownPage} />}
+          {shownPage?.unread ? null : shownPage ? (
             <Body
               page={shownPage}
               allDays={allDays}
@@ -1105,7 +1106,7 @@ function ComputerPicker() {
   const hosts = useOtherHosts()
   const filter = useUsageStore((s) => s.hostFilter)
   const hostName = useHostName()
-  if (!names || isWeb) return null
+  if (!names) return null
   const value =
     chosenHost(
       filter,
@@ -1391,7 +1392,7 @@ function ExportMenu({ page, waiting }: { page: PageData | null; waiting: boolean
   const disabled = stale || waiting
 
   const hostLabel = useMemo(() => {
-    if (isWeb || hosts.length === 0) return hostName(null)
+    if (hosts.length === 0) return hostName(null)
     const chosen = chosenHost(
       hostFilter,
       hosts.map((host) => host.id),
@@ -1414,6 +1415,7 @@ function ExportMenu({ page, waiting }: { page: PageData | null; waiting: boolean
           unknownModel: t('breakdown.unknownModel'),
           noProject: t('breakdown.noProject'),
           agentName: usageAgentName,
+          hostName,
         },
       }),
     )

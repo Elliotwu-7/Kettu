@@ -3,6 +3,7 @@
 // its settings, the notices it is sent, its own views and actions, where else it shows up, what
 // its script may do and what it did, and Uninstall.
 
+import { useInstalledText } from './use-item-text'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Alert02Icon,
@@ -62,6 +63,7 @@ import { formatMemoryLayerNames } from '@renderer/features/settings/memory-provi
 import { FlashContext } from '@renderer/features/settings/model'
 import { PlaceAction } from '@renderer/features/settings/places'
 import { focusedPane } from '@renderer/features/split/layout'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { errorMessage } from '@renderer/lib/host'
 import { currentLocale, i18n } from '@renderer/lib/i18n'
@@ -94,6 +96,7 @@ import {
   restoreSkippedUpdate,
   setPluginOn,
 } from './plugin-actions'
+import { AllowanceSection } from './plugin-allowances'
 import { PluginBackgroundSection } from './plugin-background'
 import { useInstalledPlugins, usePluginPublisher } from './plugin-hooks'
 import { Line, PermissionLine, PluginUpdateDialog } from './plugin-install'
@@ -106,7 +109,6 @@ import {
   mergeTemplateRows,
   missingWords,
   permissionRows,
-  pluginDescription,
   pluginTitle,
   SCRIPT_ICON,
   scriptPermissions,
@@ -695,12 +697,9 @@ function PluginDiagnosticsSection({
     const lines = logs.map(
       (entry) => `[${formatLogTime(entry.at)}] ${logLevelTag(entry.level)} ${entry.text}`,
     )
-    try {
-      await navigator.clipboard.writeText([...header, ...lines].join('\n'))
-      toast(t('plugin.diagnostics.copied'), undefined, { tone: 'success' })
-    } catch (error) {
-      toast(errorMessage(error), undefined, { tone: 'warning' })
-    }
+    await copyOrTell([...header, ...lines].join('\n'), () =>
+      toast(t('plugin.diagnostics.copied'), undefined, { tone: 'success' }),
+    )
   }
 
   return (
@@ -926,6 +925,7 @@ function PluginBody({
           rows={added.filter((row) => row.kind !== 'command')}
           resolveOpen={resolveOpenItem}
         />
+        <AllowanceSection allows={contents.allows} />
         {contents.script && (
           <section className="k-plug-sec">
             <h3>
@@ -1180,6 +1180,7 @@ export function PluginHome({
   const plugins = useInstalledPlugins()
   const error = useMarketplaceStore((s) => s.pluginsError)
   const publisher = usePluginPublisher()
+  const texts = useInstalledText()
   const [updating, setUpdating] = useState(false)
   const plugin = plugins?.find((item) => item.id === id) ?? null
   const pluginUpdating = useBusy(plugin ? pluginBusy(plugin.id) : '')
@@ -1196,10 +1197,10 @@ export function PluginHome({
       </ListingFrame>
     )
   }
-  const locale = currentLocale()
   const { contents } = plugin
-  const title = pluginTitle(contents, locale)
-  const description = cleanItemCopy(pluginDescription(contents, locale))
+  const text = texts.plugin(plugin)
+  const title = text.name
+  const description = cleanItemCopy(text.description)
   const state = pluginState(plugin)
   const crashSummary = state === 'error' ? latestErrorSummary(logsHandle.logs) : null
   const icon = (

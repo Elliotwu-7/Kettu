@@ -12,7 +12,6 @@ import {
   readFile,
   readlink,
   realpath,
-  rename,
   rm,
   stat,
   symlink,
@@ -33,7 +32,6 @@ import {
   MAX_SKILL_DISPLAY_NAME,
   catalogSkillId,
   skillNameProblem,
-  skillRepositoryId,
   type AgentOwnSkill,
   type BuiltinSkillInfo,
   type BuiltinSkillsResult,
@@ -56,6 +54,12 @@ import {
   type SkillUpdateInfo,
   type SkillUpdatesResult,
 } from '@shared/marketplace'
+import { carriesTool, isForChosenBots, type BotCarry } from '@shared/bot-tools'
+import {
+  cleanSyncedSkillDescription,
+  isSyncBinaryFile,
+  validateSyncSkillRelativePath,
+} from './skill-sync-files'
 import type { MarketInspectLocalResult } from '@shared/market-inspect'
 import { RECENT_UPDATE_WINDOW_MS } from '@shared/skill-usage'
 import type { Platform } from '@shared/platform'
@@ -74,7 +78,8 @@ import {
 import { kettuSkillDirs, kettuSkillRoot, writeKettuSkills } from '../guide/skill-files'
 import { t, translate } from '../i18n'
 import { limiter } from '../map-limit'
-import { JsonFile, type LogFn } from '../storage'
+import { replacedName, replacedPath } from '../replace-folder'
+import { JsonFile, renameWithRetry, type LogFn } from '../storage'
 import { kettuId, listingIdOf } from '@shared/market-community'
 import type { MarketListing } from '@shared/market-publish'
 import { skillRoute, type SessionSkill } from './skill-tools'
@@ -84,11 +89,14 @@ import { isIgnoredSkillEntry, SKILL_IGNORED_DIRS } from './ignored-entries'
 import { logText } from '../localized-error'
 import {
   SKILL_FILE,
+  SKILL_LIMITS,
   SKILL_MD_BYTES,
   SKILL_REPOSITORIES,
+  TREE_SKILL_LIMITS,
   allowedTools,
   importedSkillFields,
   inferSkillCategory,
+  limitsOf,
   repositoryId,
   repositorySkills,
   repositoryUrl,
@@ -96,22 +104,30 @@ import {
   skillLicense,
   treeFolder,
   treeSkills,
-  type CatalogEntry,
   type NamesBefore,
   type ImportedSkillFields,
   type RepositorySkills,
   type SkillRepositorySpec,
 } from './skill-catalog'
-import { SkillCopies, type CopiedSkill, type KeepArchive } from './skill-copies'
 import {
-  GithubLimitError,
-  blobSha,
-  commitAt,
-  filesAt,
-  treeAt,
-  type FilesReading,
-  type TreeFile,
-} from './github-tree'
+  isRecord,
+  isText,
+  namingOf,
+  type RepositoryCopy,
+  type SkillsCatalogFile,
+} from './skill-catalog-file'
+import { recoverSkillFolders, writeSyncedFiles } from './skill-folders'
+import {
+  SkillDownloads,
+  copyFolder,
+  folderList,
+  readPending,
+  writePending,
+  type DiskSpace,
+  type WriteSkill,
+} from './skill-download'
+import { SkillCopies, type CopiedSkill, type KeepArchive } from './skill-copies'
+import { GithubLimitError, commitAt, filesAt, treeAt, type TreeFile } from './github-tree'
 import {
   DEFAULT_GITHUB_REF,
   archiveTooLarge,
@@ -122,15 +138,16 @@ import {
   githubOriginUrl,
   githubSource,
   limitMessage,
+  overLimit,
   readTarball,
   tarballUrl,
-  type FolderLimits,
   type GithubSource,
   type TarFile,
   type TarLimits,
 } from './tarball'
 
 export { SKILL_NAME }
+export { skillsCatalogFile, type RepositoryCopy } from './skill-catalog-file'
 
 /** A copied skill's folder stays this long without an entry, which the settings add after it. */
 export const PRUNE_GRACE_MS = 10 * 60_000
@@ -150,206 +167,17 @@ const COPY_RANDOM_BYTES = 2
 const ARCHIVE_ORIGIN = /\.zip(?:[\\/]|$)/i
 /** Claude Code's plugins that link synced copies, by the copies they link. */
 const COPIES_PLUGIN = /-v[0-9a-f]{12}(-kettu)?$/
-const SKILL_LIMITS: FolderLimits = { files: 1_000, bytes: 50 * 1024 * 1024 }
-/** Those of a skill read file by file from GitHub, where no archive of all of them is unpacked. */
-const TREE_SKILL_LIMITS: FolderLimits = { ...SKILL_LIMITS, files: 5_000 }
-const limitsOf = (spec: SkillRepositorySpec) => (spec.byFolder ? TREE_SKILL_LIMITS : SKILL_LIMITS)
-/** How often the reading of a skill's files says how far it is. */
-const PROGRESS_MS = 250
+/** A plugin of what a Bot's sessions get, written again when one starts. */
+const BOT_PLUGIN = /-bot-[0-9a-f]{12}(-v[0-9a-f]{12})?$/
 const MAX_CHILD_SKILL_SCAN = 256
 const PARTIAL = '.partial-'
-/**
- * Ends the name of the list a skill read by folder has beside it in the catalog until all its files
- * are there. No skill's name holds a dot.
- */
-const PENDING = '.files.json'
+const RM_ASIDE = { recursive: true, force: true, maxRetries: 4, retryDelay: 50 } as const
 /** An update check reads a repository's commit from GitHub's API at most this often. */
 const FOLDER_CHECK_MS = 60 * 60_000
-const MAX_PATH = 512
-const MAX_LICENSE = 512
-const MAX_TOOLS = 64
-const MAX_TOOL = 200
 /** 自建纯文本 Skill 云同步单文件体积上限（与主进程 provider.ts 对齐：128 KB）。 */
 const SYNC_CUSTOM_SKILL_MAX_FILE_BYTES = 128 * 1024
 /** 自建纯文本 Skill 云同步单目录总体积上限（与主进程 provider.ts 对齐：512 KB）。 */
 const SYNC_CUSTOM_SKILL_MAX_TOTAL_BYTES = 512 * 1024
-/** 自建 Skill 同步拒绝的二进制文件扩展名集合。 */
-const SYNC_BINARY_EXTENSIONS = new Set([
-  '.exe',
-  '.dll',
-  '.so',
-  '.dylib',
-  '.bin',
-  '.wasm',
-  '.node',
-  '.zip',
-  '.tar',
-  '.gz',
-  '.tgz',
-  '.7z',
-  '.rar',
-  '.dmg',
-  '.pkg',
-  '.msi',
-  '.app',
-  '.elf',
-  '.class',
-  '.jar',
-  '.pyc',
-  '.o',
-  '.a',
-  '.lib',
-])
-
-/** 校验自建 Skill 同步文件的相对路径是否绝对安全（严禁 `..`、绝对路径、盘符、反斜杠、空字节与控制字符）。 */
-function validateSyncSkillRelativePath(rawPath: string): string | null {
-  if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.length > MAX_PATH) return null
-  // eslint-disable-next-line no-control-regex
-  if (rawPath.includes('\0') || rawPath.includes('\\') || /[\u0000-\u001f\u007f]/.test(rawPath)) {
-    return null
-  }
-  if (rawPath.startsWith('/') || /^[A-Za-z]:/.test(rawPath)) return null
-  const segments = rawPath.split('/')
-  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) return null
-  return segments.join('/')
-}
-
-/** 检测相对路径扩展名或字节流是否属于二进制文件。 */
-function isSyncBinaryFile(relativePath: string, bytes: Buffer): boolean {
-  const lower = relativePath.toLowerCase()
-  const dot = lower.lastIndexOf('.')
-  if (dot >= 0 && SYNC_BINARY_EXTENSIONS.has(lower.slice(dot))) return true
-  return bytes.includes(0)
-}
-
-/** 清理用于写入 settings.marketplace.skills 的单行描述文本（无控制字符，长度 1..1024）。 */
-function cleanSyncedSkillDescription(raw: string, fallback: string): string {
-  // eslint-disable-next-line no-control-regex
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
-  return (cleaned || fallback).slice(0, 1024)
-}
-
-const NAMING = 3
-
-/** A repository's copy as last unpacked: its skills at one commit. */
-export interface RepositoryCopy {
-  /** When the copy was last known to be its branch's: read, or the branch found where it was. */
-  fetchedAt: number | null
-  commit: string | null
-  /**
-   * The ETag the copy's tarball came with, sent back with the next check. What a version of Kettu
-   * before kept here is the API's for the commit: it matches no tarball, so the first check reads
-   * the repository once more, over the copy that stays listed meanwhile.
-   */
-  etag: string | null
-  /** The folder under the repository's catalog folder that holds the copy. */
-  dir: string | null
-  skills: CatalogEntry[]
-  /**
-   * How its skills were read. A copy without this one left out skills over the limits, or whose
-   * names are not valid as they stand, so the next check reads the repository whole though nothing
-   * in it changed.
-   */
-  naming?: typeof NAMING
-}
-
-/** The catalog as last read: each repository's copy, by `<owner>/<repo>`. */
-export interface SkillsCatalogFile {
-  version: 2
-  repositories: Record<string, RepositoryCopy>
-}
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const isText = (value: unknown, max: number): value is string =>
-  typeof value === 'string' && value.length <= max && !/\p{Cc}/u.test(value)
-
-export const SKILLS_CATALOG_MIGRATIONS = {
-  // Version 1 kept Anthropic's repository alone, without licenses or tools: its copy stays listed,
-  // and with no commit the next read downloads it again.
-  1: (data: Record<string, unknown>): Record<string, unknown> => ({
-    repositories: {
-      'anthropics/skills': {
-        fetchedAt: null,
-        commit: null,
-        etag: null,
-        dir: data.dir ?? null,
-        skills: Array.isArray(data.skills)
-          ? data.skills.map((item: unknown) =>
-              isRecord(item)
-                ? { ...item, path: `skills/${String(item.name)}`, license: null, allowedTools: [] }
-                : item,
-            )
-          : data.skills,
-      },
-    },
-  }),
-}
-
-function parseCopy(raw: unknown): RepositoryCopy | string {
-  if (!isRecord(raw)) return 'is not an object'
-  const { fetchedAt, commit, etag, dir, skills, naming } = raw
-  if (fetchedAt !== null && typeof fetchedAt !== 'number') return 'fetchedAt is not a time'
-  if (commit !== null && typeof commit !== 'string') return 'commit is not a string'
-  if (etag !== null && !isText(etag, MAX_PATH)) return 'etag is not a string'
-  if (dir !== null && (typeof dir !== 'string' || !/^[A-Za-z0-9-]+$/.test(dir))) {
-    return 'dir is not a folder name'
-  }
-  if (!Array.isArray(skills)) return 'skills is not a list'
-  const kept = skills.flatMap((item: unknown): CatalogEntry[] => {
-    if (!isRecord(item)) return []
-    const { name, description, path: folder, license, allowedTools, over } = item
-    if (typeof name !== 'string' || !SKILL_NAME.test(name) || typeof description !== 'string') {
-      return []
-    }
-    if (!isText(folder, MAX_PATH) || (license !== null && !isText(license, MAX_LICENSE))) return []
-    if (!Array.isArray(allowedTools) || allowedTools.length > MAX_TOOLS) return []
-    if (!allowedTools.every((tool) => isText(tool, MAX_TOOL))) return []
-    return [
-      {
-        name,
-        description,
-        path: folder,
-        license,
-        allowedTools: allowedTools as string[],
-        ...((over === 'files' || over === 'bytes') && { over }),
-      },
-    ]
-  })
-  return {
-    fetchedAt,
-    commit,
-    etag,
-    dir,
-    skills: kept,
-    ...(naming === NAMING && { naming: NAMING }),
-  }
-}
-
-export function parseSkillsCatalogFile(data: Record<string, unknown>): SkillsCatalogFile | string {
-  if (!isRecord(data.repositories)) return 'repositories is not an object'
-  const repositories: Record<string, RepositoryCopy> = {}
-  for (const [id, raw] of Object.entries(data.repositories)) {
-    if (!skillRepositoryId(id)) return `${id} is not a repository`
-    const copy = parseCopy(raw)
-    if (typeof copy === 'string') return `${id} ${copy}`
-    repositories[id] = copy
-  }
-  return { version: 2, repositories }
-}
-
-export function skillsCatalogFile(userDataPath: string, log: LogFn): JsonFile<SkillsCatalogFile> {
-  return new JsonFile<SkillsCatalogFile>({
-    file: path.join(userDataPath, 'state', 'market-skills.json'),
-    version: 2,
-    migrations: SKILLS_CATALOG_MIGRATIONS,
-    parse: parseSkillsCatalogFile,
-    empty: () => ({ version: 2, repositories: {} }),
-    log,
-  })
-}
-
 /** Saves a changed skill in the settings; a rejection puts its folders back. */
 export type SaveSkill = (skill: MarketSkill) => Promise<unknown>
 
@@ -371,6 +199,8 @@ interface UnrestoredChange {
   moves: FolderMove[]
   /** Every folder the change holds, those already back too. */
   folders: string[]
+  /** Where the skill's own files are until they are back. */
+  kept: string
   error: string
 }
 
@@ -495,7 +325,7 @@ function keptFolder(skill: Pick<MarketSkill, 'id' | 'copy'>): string {
 
 /** Whether a kept skill goes to an agent. */
 export function skillFor(skill: MarketSkill, agentId: AgentId): boolean {
-  return skill.on && (skill.agents === 'all' || skill.agents.includes(agentId))
+  return carriesTool('skill', skill, null, agentId)
 }
 
 /**
@@ -511,6 +341,9 @@ export function prunable(
     .filter((folder) => !kept.has(folder.name) && now - folder.modifiedAt >= PRUNE_GRACE_MS)
     .map((folder) => folder.name)
 }
+
+const githubSkillId = ({ owner, repo }: GithubSource, folder: string): string =>
+  `github:${owner}/${repo}${folder ? `/${folder}` : ''}`
 
 /** The folders of an archive that hold a SKILL.md, under `under`, deepest last. */
 export function skillDirs(
@@ -568,7 +401,7 @@ function sameName(kept: readonly MarketSkill[], id: string, name: string): Marke
 /** Moves folders back, last first; what is back leaves `moves`, so a retry goes on from there. */
 async function undoMoves(moves: FolderMove[]): Promise<void> {
   for (let move = moves.at(-1); move; move = moves.at(-1)) {
-    await rename(move.to, move.from)
+    await renameWithRetry(move.to, move.from)
     moves.pop()
   }
 }
@@ -620,6 +453,8 @@ export function opencodeEnv(env: Env, roots: readonly string[], log?: LogFn): En
 }
 
 export interface SkillsDeps {
+  /** The settings could not be read, so what they do not name is not gone. */
+  settingsUnread?(): boolean
   userDataPath: string
   file: JsonFile<SkillsCatalogFile>
   log: LogFn
@@ -650,6 +485,7 @@ export interface SkillsDeps {
   repositories?: readonly SkillRepositorySpec[]
   fetch?: typeof fetch
   now?: () => number
+  space?: DiskSpace
   /** How many of the files of a catalog skill are read, while they are. */
   progress?(id: string, done: number, total: number): void
 }
@@ -666,12 +502,10 @@ interface RepositoryRead extends RepositorySkills {
   etag: string | null
 }
 
-/** The part of an archive a skill added from GitHub is taken from. */
-interface FoundSkill {
-  commit: string | null
-  folder: string
-  files: SkillFiles
-}
+/** A skill found in a GitHub repository: its files from the archive, or the list to read them by. */
+type FoundSkill = { folder: string } & (
+  { commit: string | null; files: SkillFiles } | { commit: string; tree: TreeFile[] }
+)
 
 /** A copied skill's files, each by its path inside the skill's folder. */
 type SkillFiles = Pick<TarFile, 'path' | 'data' | 'mode'>[]
@@ -703,7 +537,10 @@ export class MarketSkillsService {
   /** When GitHub answers again, for each repository whose last read was over its limit. */
   private readonly retries = new Map<string, number>()
   /** The skills whose other files are being read, by the list of them. */
-  private readonly completing = new Map<string, { task: Promise<SkillFiles>; stop: () => void }>()
+  private readonly completing = new Map<string, { task: Promise<void>; abort: AbortController }>()
+  /** The installs of skills read by folder that are under way, by the skill's folder. */
+  private readonly adding = new Map<string, AbortController>()
+  private readonly downloads: SkillDownloads
   /** Repositories added by hand whose archive was over the limit, so it is not tried again. */
   private readonly oversized = new Set<string>()
   /** The kept skills' folders on disk, by folder name. */
@@ -737,6 +574,8 @@ export class MarketSkillsService {
   private readonly rollbackFile: JsonFile<SkillRollbacksFile>
   private rollbacks: SkillRollbacksFile | null = null
   private loadingRollbacks: Promise<SkillRollbacksFile> | null = null
+  /** What a crash left of a change to the folders, settled once before the first change. */
+  private recovering: Promise<void> | null = null
   /** The changes to kept skills' folders, one at a time. */
   private changing: Promise<unknown> = Promise.resolve()
   /** Folders a change still moves or may put back, which a sync leaves alone. */
@@ -748,6 +587,12 @@ export class MarketSkillsService {
 
   constructor(private readonly deps: SkillsDeps) {
     this.copies = new SkillCopies(path.join(this.root, 'unpacked'), deps.log)
+    this.downloads = new SkillDownloads({
+      root: path.join(this.root, 'downloads'),
+      log: deps.log,
+      fetch: deps.fetch,
+      space: deps.space,
+    })
     this.now = deps.now ?? Date.now
     this.rollbackFile = skillRollbacksFile(deps.userDataPath, deps.log)
   }
@@ -927,35 +772,9 @@ export class MarketSkillsService {
 
     const parsedInfo = skillInfo(skillText(skillFiles), item.name)
     const localId = normalizeLocalCustomSkillId(item.id)
-    const current = this.deps.settings().find((skill) => skill.id === localId)
-    const folderName = keptFolder(current ?? { id: localId })
-    await mkdir(this.store, { recursive: true })
-    const storeReal = await realpath(this.store)
-    const partial = path.join(storeReal, `${PARTIAL}${randomUUID()}`)
-    const skillRoot = path.resolve(partial, item.name)
-
-    try {
-      await mkdir(skillRoot, { recursive: true })
-      for (const file of skillFiles) {
-        const target = path.resolve(skillRoot, ...file.path.split('/'))
-        if (!target.startsWith(skillRoot + path.sep)) {
-          throw new HostError('invalid_params', t('marketSkills.outside', { path: file.path }))
-        }
-        await mkdir(path.dirname(target), { recursive: true })
-        const parentReal = await realpath(path.dirname(target))
-        if (parentReal !== skillRoot && !parentReal.startsWith(skillRoot + path.sep)) {
-          throw new HostError('invalid_params', t('marketSkills.outside', { path: file.path }))
-        }
-        await writeFile(target, file.data, { mode: 0o644 })
-      }
-      const finalFolder = path.join(storeReal, folderName)
-      await rm(finalFolder, { recursive: true, force: true })
-      await rename(partial, finalFolder)
-    } catch (error) {
-      await rm(partial, { recursive: true, force: true }).catch(() => {})
-      throw error
-    }
-
+    const folderName = await this.changeSkill(localId, () =>
+      this.writeSynced(localId, item.name, skillFiles),
+    )
     this.present.add(folderName)
     return {
       originalId: item.id,
@@ -971,19 +790,47 @@ export class MarketSkillsService {
     }
   }
 
+  /** Writes a synced skill's files in place of the copy before, and gives its folder's name. */
+  private async writeSynced(id: string, name: string, files: SkillFiles): Promise<string> {
+    const folderName = keptFolder(this.deps.settings().find((skill) => skill.id === id) ?? { id })
+    await mkdir(this.store, { recursive: true })
+    const partial = path.join(await realpath(this.store), `${PARTIAL}${randomUUID()}`)
+    const target = path.join(this.store, folderName)
+    const aside = replacedPath(target)
+    try {
+      await writeSyncedFiles(path.join(partial, name), files)
+      const there = await lstat(target).catch(() => null)
+      const moves = [...(there ? [{ from: target, to: aside }] : []), { from: partial, to: target }]
+      await this.moveFolders(id, name, moves, async () => {})
+    } catch (error) {
+      await rm(partial, { recursive: true, force: true }).catch(() => {})
+      throw error
+    }
+    await rm(aside, RM_ASIDE).catch(() => {})
+    return folderName
+  }
+
   /** 安全清理远端已删除的自建 Skill 托管目录。 */
-  async syncDeleteCustomSkill(rawId: string): Promise<boolean> {
+  syncDeleteCustomSkill(rawId: string): Promise<boolean> {
     const localId = normalizeLocalCustomSkillId(rawId)
     const folderName = skillFolder(localId)
-    const entries = await readdir(this.store).catch(() => [])
-    const folders = entries.filter(
-      (name) => name === folderName || name.startsWith(`${folderName}-`),
-    )
-    for (const name of folders) {
-      await rm(path.join(this.store, name), { recursive: true, force: true })
-      this.present.delete(name)
-    }
-    return folders.length > 0
+    return this.inTurn(async () => {
+      await this.recovered()
+      const entries = await readdir(this.store).catch(() => [])
+      const own = (name: string) => name === folderName || name.startsWith(`${folderName}-`)
+      // The old copies go first, so that none is put back for a skill that is gone.
+      const folders = [
+        ...entries.filter((name) => own(replacedName(name) ?? '')),
+        ...entries.filter(own),
+      ]
+      for (const name of folders) {
+        await rm(path.join(this.store, name), { recursive: true, force: true })
+        this.present.delete(name)
+      }
+      for (const folder of this.unrestored.get(localId)?.folders ?? []) this.held.delete(folder)
+      this.unrestored.delete(localId)
+      return folders.length > 0
+    })
   }
 
   /** Where Kettu's own skills are kept. */
@@ -1114,12 +961,13 @@ export class MarketSkillsService {
     const parsed = catalogSkillId(params.id)
     if (parsed) {
       const spec = this.specs.find((item) => repositoryId(item) === parsed.repository)
-      const copy = (await this.load()).repositories[parsed.repository]
+      const copy = spec && (await this.wholeCopy(spec, parsed.name))
       if (spec && copy?.dir) {
         const dir = path.join(this.catalogDir(spec, copy.dir), parsed.name)
         const exists = await stat(dir).catch(() => null)
         if (exists?.isDirectory()) {
           const pending = await readPending(dir)
+          if (pending === 'damaged') return readSkillTree(dir)
           // The list says what the folder holds, though not all of it is read.
           const listed = async (all: TreeFile[]): Promise<SkillFilesResult> => {
             const files = all.map((file) => ({ path: file.path, size: file.size }))
@@ -1131,8 +979,9 @@ export class MarketSkillsService {
               ...(cut && { truncated: true }),
             }
           }
-          // Looking at a page never downloads thousands of files; the install does.
-          if (pending && pending.length > SKILL_LIMITS.files) return listed(pending)
+          // Looking at a page never downloads a large skill; the install does.
+          if (pending && overLimit(pending, SKILL_LIMITS, (file) => file.size))
+            return listed(pending)
           try {
             await this.otherFiles(spec, copy, parsed.name)
           } catch (error) {
@@ -1151,6 +1000,11 @@ export class MarketSkillsService {
   inspectLocal(target: string): Promise<MarketInspectLocalResult> {
     if (!this.deps.inspect) throw new HostError('internal', 'Local files cannot be checked')
     return this.deps.inspect(target, this.copies.keep)
+  }
+
+  /** The unpacked copies of archives, which plugins are installed from too. */
+  get unpacked(): SkillCopies {
+    return this.copies
   }
 
   /** Removes the copy of an archive a skill's folder is in, when the user adds none of it. */
@@ -1266,6 +1120,15 @@ export class MarketSkillsService {
     }
     const folder = storedDir
     await ensureSkillRoot(folder)
+    if (current.source === 'catalog' || current.source === 'github') {
+      // It may be larger than what is held in memory, so its files are copied on the disk.
+      const files = await folderList(folder, TREE_SKILL_LIMITS, { own: true })
+      const info = skillInfo((await readText(path.join(folder, SKILL_FILE))) ?? '', current.name)
+      const next = { ...current, name: info.name, description: info.description }
+      const write: WriteSkill = (to) => copyFolder(folder, to, files)
+      await this.keep(current.id, next.name, write, { save: () => save?.(next) })
+      return next
+    }
     const files = await readFolder(folder)
     if (!files.some((file) => file.path === SKILL_FILE)) {
       throw new HostError('invalid_params', t('marketSkills.noFile', { file: SKILL_FILE }))
@@ -1441,7 +1304,7 @@ export class MarketSkillsService {
       if (filesDigest(await readFolder(current.origin)) !== source.digest) {
         throw new HostError('conflict', t('marketSkills.sourceMoving', { folder: current.origin }))
       }
-      await rename(partial, path.join(this.store, keptFolder(next)))
+      await renameWithRetry(partial, path.join(this.store, keptFolder(next)))
     } catch (error) {
       await rm(partial, { recursive: true, force: true }).catch(() => {})
       throw error
@@ -1734,6 +1597,7 @@ export class MarketSkillsService {
       license: skill.license,
       allowedTools: skill.allowedTools,
       ...(skill.over && { blocked: translate(limitMessage(skill.over, limitsOf(spec))) }),
+      ...(skill.size && { size: skill.size }),
     }))
   }
 
@@ -1758,11 +1622,16 @@ export class MarketSkillsService {
   }
 
   /** The skill folders the agent gets, each holding one skill, in the settings' order. */
-  roots(agentId: AgentId): string[] {
+  roots(agentId: AgentId, carry: BotCarry | null = null): string[] {
     return this.deps
       .settings()
-      .filter((skill) => skillFor(skill, agentId) && this.present.has(keptFolder(skill)))
+      .filter((skill) => this.gives(skill, agentId, carry))
       .map((skill) => this.hand(skill))
+  }
+
+  /** Whether a session gets a skill whose files are here; `carry` is its Bot's, if any. */
+  private gives(skill: MarketSkill, agentId: AgentId, carry: BotCarry | null): boolean {
+    return carriesTool('skill', skill, carry, agentId) && this.present.has(keptFolder(skill))
   }
 
   /** The folder of a skill for an agent to read, kept from then on until the next start. */
@@ -1798,12 +1667,14 @@ export class MarketSkillsService {
    * The skills a session of the agent reads with Kettu's skill tools, those a workflow step names
    * in `step` with them; null for an agent that loads skill folders itself.
    */
-  sessionSkills(agentId: AgentId, step: readonly string[] = []): SessionSkill[] | null {
+  sessionSkills(
+    agentId: AgentId,
+    step: readonly string[] = [],
+    carry: BotCarry | null = null,
+  ): SessionSkill[] | null {
     if (skillRoute(agentId) === 'folder') return null
-    const given = this.deps
-      .settings()
-      .filter((skill) => skillFor(skill, agentId) && this.present.has(keptFolder(skill)))
-    return [...given, ...this.stepSkills(agentId, step)].map((skill) => ({
+    const given = this.deps.settings().filter((skill) => this.gives(skill, agentId, carry))
+    return [...given, ...this.stepSkills(agentId, step, carry)].map((skill) => ({
       name: skill.name,
       description: skill.description,
       dir: path.join(this.hand(skill), skill.name),
@@ -1814,7 +1685,7 @@ export class MarketSkillsService {
   externalSkills(): SessionSkill[] {
     return this.deps
       .settings()
-      .filter((skill) => skill.on && this.present.has(keptFolder(skill)))
+      .filter((skill) => skill.on && !isForChosenBots(skill) && this.present.has(keptFolder(skill)))
       .map((skill) => ({
         name: skill.name,
         description: skill.description,
@@ -1832,15 +1703,16 @@ export class MarketSkillsService {
     agentId: AgentId,
     kettu: boolean,
     step: readonly string[] = [],
+    carry: BotCarry | null = null,
   ): Promise<Pick<SessionOptions, 'skillRoots' | 'localPlugins'>> {
     await this.syncing
     const harness = harnessOf(agentId)
-    const added = this.stepSkills(agentId, step)
+    const added = this.stepSkills(agentId, step, carry)
     if (harness === 'codex' || harness === 'pi') {
       return {
         skillRoots: [
           ...(kettu ? this.kettuRoots() : []),
-          ...this.roots(agentId),
+          ...this.roots(agentId, carry),
           ...added.map((skill) => this.hand(skill)),
         ],
       }
@@ -1848,12 +1720,14 @@ export class MarketSkillsService {
     if (harness === 'claude-code') {
       // An agent added since the last sync, as one found on a first start is.
       if (!this.written.has(agentId)) await this.queued(() => this.writePlugins(agentId))
-      if (added.length > 0) {
-        const plugin = await this.stepPlugin(agentId, kettu, added)
+      if (carry || added.length > 0) {
+        const plugin = await this.sessionPlugin(agentId, kettu, added, carry)
         if (plugin) {
           this.handed.add(path.basename(plugin))
           return { localPlugins: [plugin] }
         }
+        // The agent's own plugin holds skills this Bot may not carry.
+        if (carry) return {}
       }
       const plugin = (kettu ? this.kettuPlugins : this.plugins).get(agentId)
       if (plugin) {
@@ -1867,7 +1741,11 @@ export class MarketSkillsService {
   }
 
   /** The skills a step names that are on and on disk, and that the agent does not get anyway. */
-  private stepSkills(agentId: AgentId, names: readonly string[]): MarketSkill[] {
+  private stepSkills(
+    agentId: AgentId,
+    names: readonly string[],
+    carry: BotCarry | null,
+  ): MarketSkill[] {
     if (names.length === 0) return []
     return this.deps
       .settings()
@@ -1875,36 +1753,42 @@ export class MarketSkillsService {
         (skill) =>
           skill.on &&
           (names.includes(skill.name) || names.includes(skill.id)) &&
-          !skillFor(skill, agentId) &&
+          !carriesTool('skill', skill, carry, agentId) &&
           this.present.has(keptFolder(skill)),
       )
   }
 
   /**
-   * Claude Code's plugin for a step's session: the agent's own skills, Kettu's first when `kettu`,
-   * and the step's. Its folder is named by what it adds, so the step's sessions share it.
+   * Claude Code's plugin for the session of a step or a Bot: the skills it gets, Kettu's first when
+   * `kettu`, and the step's. Its folder is named by what sets it apart, so sessions that get the
+   * same share it and a Bot whose list changes never touches the links of a running session.
    */
-  private async stepPlugin(
+  private async sessionPlugin(
     agentId: AgentId,
     kettu: boolean,
     added: readonly MarketSkill[],
+    carry: BotCarry | null,
   ): Promise<string | null> {
     const ids = new Set(added.map((skill) => skill.id))
+    const given = this.deps
+      .settings()
+      .filter((skill) => this.gives(skill, agentId, carry) || ids.has(skill.id))
     const key = createHash('sha256')
-      .update(JSON.stringify([kettu, [...ids].sort()]))
+      .update(
+        JSON.stringify([kettu, [...ids].sort(), ...(carry ? [given.map((s) => s.id).sort()] : [])]),
+      )
       .digest('hex')
       .slice(0, 12)
     const folder = path.join(
       this.root,
       'claude',
-      `${skillFolder(agentId)}-step-${key}${this.copiesKey()}`,
+      `${skillFolder(agentId)}-${carry ? 'bot' : 'step'}-${key}${this.copiesKey()}`,
     )
     const made = new Map<AgentId, string>()
+    this.handed.add(path.basename(folder))
     await this.queued(async () => {
       const market: [string, string][] = []
-      for (const skill of this.deps.settings()) {
-        if (!this.present.has(keptFolder(skill))) continue
-        if (!skillFor(skill, agentId) && !ids.has(skill.id)) continue
+      for (const skill of given) {
         market.push([skill.name, path.join(this.hand(skill), skill.name)])
       }
       const own = kettu ? this.deps.ownSkills?.() : undefined
@@ -1912,7 +1796,7 @@ export class MarketSkillsService {
       try {
         await this.writeClaudePlugin(made, agentId, folder, linkNames(first, market))
       } catch (error) {
-        this.deps.log('warn', `Could not write a step's skills: ${(error as Error).message}`)
+        this.deps.log('warn', `Could not write a session's skills: ${(error as Error).message}`)
       }
     })
     return made.get(agentId) ?? null
@@ -2033,7 +1917,7 @@ export class MarketSkillsService {
 
     const dir = skillFolder(id)
     const target = path.join(this.store, dir)
-    const staged = path.join(this.store, `${PARTIAL}${randomUUID()}`)
+    const staged = replacedPath(target)
     const restored = { ...entry.previous, agents: current.agents, on: current.on }
     await mkdir(this.store, { recursive: true })
     const hasCurrent = (await stat(target).catch(() => null))?.isDirectory() === true
@@ -2048,13 +1932,33 @@ export class MarketSkillsService {
       },
     )
     this.present.add(dir)
-    await rm(staged, { recursive: true, force: true }).catch(() => {})
+    await rm(staged, RM_ASIDE).catch(() => {})
     return restored
+  }
+
+  private recovered(): Promise<void> {
+    if (this.deps.settingsUnread?.()) return Promise.resolve()
+    const settle = async (): Promise<void> => {
+      const kept = this.deps.settings().map((skill) => ({ ...skill, dir: keptFolder(skill) }))
+      const { entries } = await this.loadRollbacks()
+      await recoverSkillFolders(this.store, this.rollbackStore, kept, entries)
+    }
+    return (this.recovering ??= settle().catch((error: unknown) => {
+      this.deps.log('warn', `Could not settle the skills' folders: ${logText(error)}`)
+    }))
+  }
+
+  /** Runs a change to the skills' folders once those asked for before it are done. */
+  private inTurn<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.changing.then(run)
+    this.changing = next.catch(() => {})
+    return next
   }
 
   /** Runs one change to a kept skill's folders, after undoing what a failed one left. */
   private changeSkill<T>(id: string, run: () => Promise<T>): Promise<T> {
-    const next = this.changing.then(async () => {
+    return this.inTurn(async () => {
+      await this.recovered()
       const left = this.unrestored.get(id)
       if (left) {
         await this.putBack(left)
@@ -2063,8 +1967,6 @@ export class MarketSkillsService {
       }
       return run()
     })
-    this.changing = next.catch(() => {})
-    return next
   }
 
   /**
@@ -2082,12 +1984,14 @@ export class MarketSkillsService {
     const done: FolderMove[] = []
     try {
       for (const move of moves) {
-        await rename(move.from, move.to)
+        await renameWithRetry(move.from, move.to)
         done.push(move)
       }
       await commit()
     } catch (error) {
-      const change = { name, moves: done, folders: paths, error: (error as Error).message }
+      const target = moves.at(-1)!.to
+      const kept = done.find((move) => move.from === target)?.to ?? target
+      const change = { name, moves: done, folders: paths, error: (error as Error).message, kept }
       this.unrestored.set(id, change)
       await this.putBack(change)
       this.unrestored.delete(id)
@@ -2098,13 +2002,16 @@ export class MarketSkillsService {
   }
 
   /** Undoes a failed change; what did not go back stays in it for the next try. */
-  private async putBack({ name, moves, error }: UnrestoredChange): Promise<void> {
+  private async putBack({ name, moves, error, kept }: UnrestoredChange): Promise<void> {
     try {
       await undoMoves(moves)
     } catch (undoError) {
       this.deps.log('error', `Could not put back the skill ${name}: ${logText(undoError)}`)
       const reason = (undoError as Error).message
-      throw new HostError('internal', t('marketSkills.notPutBack', { name, error, reason }))
+      throw new HostError(
+        'internal',
+        t('marketSkills.notPutBack', { name, error, reason, path: kept }),
+      )
     }
   }
 
@@ -2127,6 +2034,7 @@ export class MarketSkillsService {
     }
     try {
       await mkdir(this.store, { recursive: true })
+      await this.recovered()
       const entries = await readdir(this.store, { withFileTypes: true })
       const folders = await Promise.all(
         entries
@@ -2136,6 +2044,12 @@ export class MarketSkillsService {
             modifiedAt: (await stat(path.join(this.store, entry.name))).mtimeMs,
           })),
       )
+      if (this.deps.settingsUnread?.()) {
+        for (const agentId of this.deps.agents()) {
+          if (harnessOf(agentId) === 'claude-code') await this.writeClaudePlugins(agentId)
+        }
+        return
+      }
       const settings = this.deps.settings()
       const now = this.now()
       this.noteRemoved(settings, now)
@@ -2148,6 +2062,9 @@ export class MarketSkillsService {
       }
       for (const name of prunable(folders, kept, now)) {
         if (held.has(name) || this.held.has(path.join(this.store, name))) continue
+        // The copy before of a skill that is still there, which the next start settles.
+        const of = replacedName(name)
+        if (of !== null && (kept.has(of) || held.has(of))) continue
         await rm(path.join(this.store, name), { recursive: true, force: true })
       }
       this.present = new Set(
@@ -2196,9 +2113,11 @@ export class MarketSkillsService {
     const root = path.join(this.root, 'claude')
     const current = this.copiesKey()
     for (const name of await readdir(root).catch(() => [])) {
+      if (this.handed.has(name)) continue
       const match = COPIES_PLUGIN.exec(name)
-      if (!match || this.handed.has(name)) continue
-      if (current !== '' && match[0].startsWith(current)) continue
+      if (!BOT_PLUGIN.test(name)) {
+        if (!match || (current !== '' && match[0].startsWith(current))) continue
+      }
       await rm(path.join(root, name), { recursive: true, force: true })
     }
   }
@@ -2272,7 +2191,7 @@ export class MarketSkillsService {
       throw new HostError('invalid_params', t('marketSkills.notInCatalog', { id }))
     }
     const state = await this.readRepository(spec, false, false)
-    const copy = (await this.load()).repositories[parsed.repository]
+    const copy = await this.wholeCopy(spec, parsed.name)
     const listed = state.read ? copy?.skills.find((skill) => skill.name === parsed.name) : undefined
     if (!copy?.dir || !listed) {
       const failure = this.failures.get(parsed.repository)
@@ -2284,11 +2203,6 @@ export class MarketSkillsService {
     if (listed.over) {
       throw new HostError('invalid_params', translate(limitMessage(listed.over, limitsOf(spec))))
     }
-    const files =
-      (await this.within(() => this.otherFiles(spec, copy, listed.name))) ??
-      (await readFolder(path.join(this.catalogDir(spec, copy.dir), listed.name), limitsOf(spec)))
-    // Refuses a copy that lost its SKILL.md.
-    skillText(files)
     const skill: MarketSkill = {
       id,
       name: listed.name,
@@ -2299,8 +2213,50 @@ export class MarketSkillsService {
       agents: 'all',
       on: true,
     }
+    if (spec.byFolder) {
+      await this.addByFolder(spec, copy, skill, save)
+      return skill
+    }
+    const files = await readFolder(path.join(this.catalogDir(spec, copy.dir), listed.name))
+    // Refuses a copy that lost its SKILL.md.
+    skillText(files)
     await this.keepAdded(skill, files, save)
     return skill
+  }
+
+  /** Completes the catalog's copy of a skill read by folder and keeps the skill from there. */
+  private addByFolder(
+    spec: SkillRepositorySpec,
+    copy: RepositoryCopy,
+    skill: MarketSkill,
+    save?: SaveSkill,
+  ): Promise<void> {
+    const root = this.catalogDir(spec, copy.dir!)
+    const dir = path.join(root, skill.name)
+    return this.downloads.using(root, async () => {
+      const abort = new AbortController()
+      this.adding.set(dir, abort)
+      const pending = await readPending(dir)
+      try {
+        await this.within(() => this.otherFiles(spec, copy, skill.name, true))
+        abort.signal.throwIfAborted()
+        const files = await folderList(dir, TREE_SKILL_LIMITS)
+        if (!files.some((file) => file.path === SKILL_FILE)) {
+          throw new HostError('invalid_params', t('marketSkills.noFile', { file: SKILL_FILE }))
+        }
+        await this.downloads.checkRoom(
+          root,
+          files.map((file) => file.size),
+        )
+        await this.keepAdded(skill, (to) => copyFolder(dir, to, files, abort.signal), save)
+      } catch (error) {
+        // What was downloaded for an install the user stopped goes too.
+        if (abort.signal.aborted && Array.isArray(pending)) await this.downloads.reset(dir, pending)
+        throw error
+      } finally {
+        if (this.adding.get(dir) === abort) this.adding.delete(dir)
+      }
+    })
   }
 
   private async addFromGithub(url: string, save?: SaveSkill): Promise<MarketSkill> {
@@ -2308,13 +2264,37 @@ export class MarketSkillsService {
     if (!source) {
       throw new HostError('invalid_params', t('marketSkills.needsGithub'))
     }
-    const { commit, folder, files } = await this.within(() => this.findInGithub(source, url))
+    const found = await this.within(() => this.findInGithub(source, url))
+    if ('files' in found) return this.keepFromGithub(source, found, found.files, save)
+    const { commit, folder, tree } = found
+    const id = githubSkillId(source, folder)
+    const download = { repository: source, commit, folder, files: tree, before: this.keptDir(id) }
+    return this.within(() =>
+      this.downloads.staged(download, async (dir) => {
+        const data = await readFile(path.join(dir, SKILL_FILE))
+        const { mode } = tree.find((file) => file.path === SKILL_FILE)!
+        return this.keepFromGithub(source, found, [{ path: SKILL_FILE, data, mode }], save, dir)
+      }),
+    )
+  }
+
+  /**
+   * Keeps a skill found on GitHub. Of one that was downloaded to `staged`, which is then moved,
+   * `files` holds its SKILL.md alone.
+   */
+  private async keepFromGithub(
+    source: GithubSource,
+    { commit, folder }: FoundSkill,
+    files: SkillFiles,
+    save?: SaveSkill,
+    staged?: string,
+  ): Promise<MarketSkill> {
     const info = importedInfo(skillText(files), folder.split('/').pop() || source.repo)
     const { name } = info
     if (name === null) {
       throw new HostError('invalid_params', t('marketSkills.badName', { name: info.declared }))
     }
-    const id = `github:${source.owner}/${source.repo}${folder ? `/${folder}` : ''}`
+    const id = githubSkillId(source, folder)
     const nextVersion =
       commit ?? (source.ref && source.ref !== DEFAULT_GITHUB_REF ? source.ref : null)
     const skill: MarketSkill = {
@@ -2328,8 +2308,20 @@ export class MarketSkillsService {
       agents: 'all',
       on: true,
     }
-    await this.keepAdded(skill, filesNamed(files, info, name), save)
+    const named = filesNamed(files, info, name)
+    const move: WriteSkill = async (to) => {
+      await mkdir(path.dirname(to), { recursive: true })
+      await renameWithRetry(staged!, to)
+      await writeFiles(to, named)
+    }
+    await this.keepAdded(skill, staged === undefined ? named : move, save)
     return skill
+  }
+
+  /** The folder of the skill as it is kept now, if it is. */
+  private keptDir(id: string): string | undefined {
+    const kept = this.deps.settings().find((skill) => skill.id === id)
+    return kept && this.managedSkillDir(kept)
   }
 
   /** The one skill a GitHub address names, by folder when the repository's archive is too large. */
@@ -2366,106 +2358,69 @@ export class MarketSkillsService {
     const commit = await commitAt(source, source.ref ?? DEFAULT_GITHUB_REF, this.deps.fetch)
     const tree = await treeAt(source, commit, this.deps.fetch)
     const folder = only(tree)
-    const files = treeFolder(tree, folder, TREE_SKILL_LIMITS)
-    return { commit, folder, files: await this.readFiles(source, commit, folder, files) }
-  }
-
-  /** The files of a skill's folder at a commit, but for those `have` holds the content of. */
-  private async readFiles(
-    source: { owner: string; repo: string },
-    commit: string,
-    folder: string,
-    files: readonly TreeFile[],
-    have: ReadonlyMap<string, Buffer> = new Map(),
-    reading: FilesReading = {},
-  ): Promise<SkillFiles> {
-    const missing = files
-      .filter((file) => !have.has(file.sha))
-      .map((file) => ({ ...file, path: folder === '' ? file.path : `${folder}/${file.path}` }))
-    const data = await filesAt(source, commit, missing, this.deps.fetch, reading)
-    return files.map(({ path: file, sha, mode }) => ({
-      path: file,
-      mode,
-      data: have.get(sha) ?? data.get(sha)!,
-    }))
+    return { commit, folder, tree: treeFolder(tree, folder, TREE_SKILL_LIMITS) }
   }
 
   /**
    * Reads what the catalog's copy lacks of a skill read by folder, at the copy's own commit, and
-   * keeps it there; null when it lacks nothing. What came before a failure or a cancel is kept too,
-   * with the list of all, so the next try reads only the rest.
+   * keeps it there. What came before a failure is kept too, with the list of all, so the next try
+   * reads only the rest. `copied` when the files are then copied to where the skill is kept.
    */
   private async otherFiles(
     spec: SkillRepositorySpec,
     copy: RepositoryCopy,
     name: string,
-  ): Promise<SkillFiles | null> {
+    copied = false,
+  ): Promise<void> {
     const listed = copy.skills.find((skill) => skill.name === name)
-    if (!copy.dir || !copy.commit || !listed) return null
+    if (!copy.dir || !copy.commit || !listed) return
     const { commit } = copy
     const root = this.catalogDir(spec, copy.dir)
     const dir = path.join(root, name)
-    const under = this.completing.get(dir)
-    if (under) return under.task
-    const pending = await readPending(dir)
-    if (!pending) return null
-    const abort = new AbortController()
-    const id = `${repositoryId(spec)}:${name}`
-    const read = async (): Promise<SkillFiles> => {
-      const have = new Map<string, Buffer>()
-      for (const file of pending) {
-        const data = await readFile(path.join(dir, ...file.path.split('/'))).catch(() => null)
-        if (data && blobSha(data) === file.sha) have.set(file.sha, data)
+    await this.downloads.using(root, async () => {
+      const files = await readPending(dir)
+      const under = this.completing.get(dir)
+      if (under) return under.task
+      if (!files) return
+      if (files === 'damaged') {
+        const failure = this.failures.get(repositoryId(spec))
+        throw new HostError('unavailable', failure ?? `The list of ${name}'s files is damaged`)
       }
-      const current = () => this.kept?.repositories[repositoryId(spec)]?.dir === copy.dir
-      const total = new Set(pending.map((file) => file.sha)).size
-      const came = new Map<string, Buffer>()
-      let said = Date.now()
-      const onRead = (sha: string, data: Buffer): void => {
-        came.set(sha, data)
-        if (Date.now() - said < PROGRESS_MS) return
-        said = Date.now()
-        this.deps.progress?.(id, have.size + came.size, total)
-      }
-      const reading = { stop: abort.signal, onRead }
-      const files = await this.readFiles(spec, commit, listed.path, pending, have, reading).catch(
-        async (error: unknown) => {
-          const some = pending.flatMap(({ path: file, sha, mode }) =>
-            came.has(sha) ? [{ path: file, mode, data: came.get(sha)! }] : [],
-          )
-          if (current()) {
-            await writeFiles(dir, some).catch(() => {})
-            if (!current()) await rm(root, { recursive: true, force: true })
-          }
-          throw error
-        },
-      )
-      if (current()) {
-        await writeFiles(dir, files)
-        await rm(`${dir}${PENDING}`, { force: true })
-        // A newer copy that came meanwhile has removed this one.
-        if (!current()) await rm(root, { recursive: true, force: true })
-      }
-      return files
-    }
-    const started = this.completing.get(dir)
-    if (started) return started.task
-    const task = read().finally(() => this.completing.delete(dir))
-    const stop = () =>
-      abort.abort(
-        new HostError('unavailable', t('marketSkills.cancelled'), { reason: ADD_CANCELLED }),
-      )
-    this.completing.set(dir, { task, stop })
-    return task
+      const abort = new AbortController()
+      const id = `${repositoryId(spec)}:${name}`
+      const task = this.downloads
+        .complete({
+          repository: spec,
+          commit,
+          folder: listed.path,
+          files,
+          dir,
+          before: this.keptDir(id),
+          copied,
+          stop: abort.signal,
+          progress: (done, total) => this.deps.progress?.(id, done, total),
+        })
+        .finally(() => this.completing.delete(dir))
+      this.completing.set(dir, { task, abort })
+      // The install that asks for it may have been stopped while the list was read.
+      const install = this.adding.get(dir)?.signal
+      if (install?.aborted) abort.abort(install.reason)
+      return task
+    })
   }
 
-  /** Stops the download a catalog skill's install waits on; nothing is installed then. */
+  /** Stops the install of a catalog skill read by folder; nothing is installed then. */
   async cancelAdd(id: string): Promise<void> {
     const parsed = catalogSkillId(id)
     const spec = parsed && this.specs.find((item) => repositoryId(item) === parsed.repository)
     const copy = parsed && (await this.load()).repositories[parsed.repository]
     if (!spec || !copy?.dir) return
-    this.completing.get(path.join(this.catalogDir(spec, copy.dir), parsed.name))?.stop()
+    const dir = path.join(this.catalogDir(spec, copy.dir), parsed.name)
+    const reason = new HostError('unavailable', t('marketSkills.cancelled'), {
+      reason: ADD_CANCELLED,
+    })
+    this.adding.get(dir)?.abort(reason)
+    this.completing.get(dir)?.abort.abort(reason)
   }
 
   /** Nothing is written unless every file of the version matched what the service listed. */
@@ -2507,7 +2462,11 @@ export class MarketSkillsService {
     }
   }
 
-  private keepAdded(skill: MarketSkill, files: SkillFiles, save?: SaveSkill): Promise<void> {
+  private keepAdded(
+    skill: MarketSkill,
+    files: SkillFiles | WriteSkill,
+    save?: SaveSkill,
+  ): Promise<void> {
     return this.keep(skill.id, skill.name, files, {
       nextVersion: skill.version,
       save: async () => {
@@ -2526,7 +2485,7 @@ export class MarketSkillsService {
   private keep(
     id: string,
     name: string,
-    files: SkillFiles,
+    files: SkillFiles | WriteSkill,
     options: KeepOptions = {},
   ): Promise<void> {
     return this.changeSkill(id, () => this.keepNow(id, name, files, options))
@@ -2535,14 +2494,13 @@ export class MarketSkillsService {
   private async keepNow(
     id: string,
     name: string,
-    files: SkillFiles,
+    files: SkillFiles | WriteSkill,
     { nextVersion, automatic, save }: KeepOptions,
   ): Promise<void> {
     this.checkName(id, name)
     const dir = skillFolder(id)
     const target = path.join(this.store, dir)
     const partial = path.join(this.store, `${PARTIAL}${randomUUID()}`)
-    const aside = path.join(this.store, `${PARTIAL}${randomUUID()}`)
     const existing = this.deps.settings().find((skill) => skill.id === id)
     const hasCurrent = (await stat(target).catch(() => null))?.isDirectory() === true
     const previous =
@@ -2550,6 +2508,7 @@ export class MarketSkillsService {
         ? { ...existing }
         : null
     const backupDir = path.join(this.rollbackStore, dir)
+    const aside = replacedPath(previous ? backupDir : target)
     const data = previous ? await this.loadRollbacks() : null
     const moves: FolderMove[] = []
     if (previous) {
@@ -2561,7 +2520,8 @@ export class MarketSkillsService {
     }
     moves.push({ from: partial, to: target })
     try {
-      await writeFiles(path.join(partial, name), files)
+      const folder = path.join(partial, name)
+      await (typeof files === 'function' ? files(folder) : writeFiles(folder, files))
       if (previous) await mkdir(this.rollbackStore, { recursive: true })
       await this.moveFolders(id, existing?.name ?? name, moves, async () => {
         await save?.()
@@ -2581,7 +2541,7 @@ export class MarketSkillsService {
       throw error
     }
     this.present.add(dir)
-    await rm(aside, { recursive: true, force: true }).catch(() => {})
+    await rm(aside, RM_ASIDE).catch(() => {})
   }
 
   private async pruneRollbacks(): Promise<void> {
@@ -2640,6 +2600,8 @@ export class MarketSkillsService {
     const old =
       retryAt !== undefined ||
       !copy?.fetchedAt ||
+      // What it says of the limits is from before they changed.
+      (spec.byFolder === true && copy.naming !== namingOf(spec)) ||
       this.now() - copy.fetchedAt >= MARKET_KEPT_MS.skills
     if (cached || (there && !refresh && !old)) return { read: there, stale: there && old }
     let reading = this.reading.get(id)
@@ -2649,6 +2611,33 @@ export class MarketSkillsService {
     }
     await reading
     return { read: await this.hasCopy(spec, (await this.load()).repositories[id]), stale: false }
+  }
+
+  /** The catalog's copy to take a skill from, read again first when the skill's list is damaged. */
+  private async wholeCopy(
+    spec: SkillRepositorySpec,
+    name: string,
+  ): Promise<RepositoryCopy | undefined> {
+    const id = repositoryId(spec)
+    const copy = (await this.load()).repositories[id]
+    if (!copy?.dir) return copy
+    if ((await readPending(path.join(this.catalogDir(spec, copy.dir), name))) !== 'damaged') {
+      return copy
+    }
+    await this.readRepository(spec, true, false)
+    return (await this.load()).repositories[id]
+  }
+
+  /** Whether no list of files in the copy is damaged; one that is leaves a warning. */
+  private async listsWhole(spec: SkillRepositorySpec, copy: RepositoryCopy): Promise<boolean> {
+    for (const { name } of spec.byFolder ? copy.skills : []) {
+      const list = await readPending(path.join(this.catalogDir(spec, copy.dir!), name))
+      if (list !== 'damaged') continue
+      const skill = `${repositoryId(spec)}:${name}`
+      this.deps.log('warn', `The list of files of ${skill} is damaged; reading it again`)
+      return false
+    }
+    return true
   }
 
   private async hasCopy(spec: SkillRepositorySpec, copy: RepositoryCopy | undefined) {
@@ -2702,7 +2691,12 @@ export class MarketSkillsService {
     const copy = (await this.load()).repositories[id]
     const partial = this.catalogDir(spec, `${PARTIAL.slice(1)}${randomUUID()}`)
     try {
-      const known = copy?.naming === NAMING && (await this.hasCopy(spec, copy)) ? copy : null
+      const known =
+        copy?.naming === namingOf(spec) &&
+        (await this.hasCopy(spec, copy)) &&
+        (await this.listsWhole(spec, copy))
+          ? copy
+          : null
       const before = new Map(copy?.skills.map((skill) => [skill.path, skill.name]))
       const answer = await (spec.byFolder
         ? this.readTree(spec, known, before)
@@ -2720,29 +2714,27 @@ export class MarketSkillsService {
       for (const skill of skills) {
         const dir = path.join(partial, skill.entry.name)
         await writeFiles(dir, skill.files)
-        if (skill.pending) await writeFile(`${dir}${PENDING}`, JSON.stringify(skill.pending))
+        if (skill.pending) await writePending(dir, skill.pending)
       }
       await mkdir(partial, { recursive: true })
       const name = commit ?? `at-${this.now()}`
       // The same commit read again goes beside the copy too, which is there until it is replaced.
-      const dir = copy?.dir === name ? `${name}-${this.now()}` : name
+      const taken = copy?.dir === name || this.downloads.inUse(this.catalogDir(spec, name))
+      const dir = taken ? `${name}-${this.now()}` : name
       await rm(this.catalogDir(spec, dir), { recursive: true, force: true })
-      await rename(partial, this.catalogDir(spec, dir))
+      await renameWithRetry(partial, this.catalogDir(spec, dir))
       this.saveCopy(id, {
         fetchedAt: this.now(),
         commit,
         etag: answer.etag,
         dir,
         skills: skills.map((skill) => skill.entry),
-        naming: NAMING,
+        naming: namingOf(spec),
       })
       this.failures.delete(id)
       this.retries.delete(id)
       if (copy?.dir) {
-        await rm(this.catalogDir(spec, copy.dir), { recursive: true, force: true }).catch(
-          (error: unknown) =>
-            this.deps.log('warn', `Could not remove the copy before of ${id}: ${logText(error)}`),
-        )
+        await this.downloads.drop(this.catalogDir(spec, copy.dir))
       }
     } catch (error) {
       await rm(partial, { recursive: true, force: true })
@@ -2869,12 +2861,6 @@ function skillText(files: SkillFiles): string {
 }
 
 const MAX_TREE_FILES = 500
-
-/** The files of a catalog skill's folder that is not all there yet; null when it is. */
-async function readPending(dir: string): Promise<TreeFile[] | null> {
-  const text = await readFile(`${dir}${PENDING}`, 'utf8').catch(() => null)
-  return text === null ? null : (JSON.parse(text) as TreeFile[])
-}
 
 /** 若传入路径指向 SKILL.md 文件，则自动解析其父目录；校验目录必须存在。 */
 async function resolveSkillFolder(inputPath: string): Promise<string> {

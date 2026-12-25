@@ -5,6 +5,7 @@ import {
   isKettuManagedModelChoice,
   providerEffortOptionId,
 } from '@shared/agent-providers'
+import { providerStartLevels } from '@shared/provider-start-levels'
 import { harnessOf, isStartMode } from '@shared/agents'
 import { carriedLevel, modelHasNoLevels } from '@shared/effort'
 import { shouldFillModelPickerList } from '@shared/model-picker-fill'
@@ -18,6 +19,7 @@ import {
 } from '@shared/speed-option'
 import { isConfigValue, type AgentId, type ConfigOption, type HarnessId } from '@shared/thread'
 import { harnessReason, programHere, sharedReason } from '@renderer/features/agents/harness-problem'
+import { providerModelOrigin, type ListedOrigin } from '@renderer/features/agents/model-origins'
 import { cliOutdated, listedInstalled, readiness } from '@renderer/features/agents/readiness'
 import {
   modelLists,
@@ -73,6 +75,12 @@ function listable(status: AgentStatus): boolean {
 export function canStart(status: AgentStatus): boolean {
   const need = agentNeed(status)
   return listable(status) && need !== 'update' && need !== 'blocked'
+}
+
+/** Whether every agent New session could start failed to, so it has none to choose by itself. */
+export function allFailed(statuses: AgentStatus[]): boolean {
+  const startable = statuses.filter(canStart)
+  return startable.length > 0 && startable.every((status) => status.state === 'failed')
 }
 
 /** What stops every agent New session could start: the reason, and the agents and harnesses. */
@@ -608,6 +616,8 @@ export function resolveProviderChoiceLabel(
   providerName: string | null
   modelId: string
   modelName: string
+  /** Its source and upstream, as every one-line name puts them before the model. */
+  origin: string
   fullName: string
 } | null {
   if (!value) return null
@@ -616,12 +626,14 @@ export function resolveProviderChoiceLabel(
   const provider = providers.find((p) => p.id === decoded.providerId)
   const entry = provider?.models.find((m) => m.id === decoded.modelId)
   const modelName = resolveProviderModelName(decoded.modelId, entry?.name, officialReads)
+  const origin = providerModelOrigin(providers, decoded)
   return {
     providerId: decoded.providerId,
     providerName: provider?.name ?? null,
     modelId: decoded.modelId,
     modelName,
-    fullName: provider ? `${provider.name} · ${modelName}` : modelName,
+    origin,
+    fullName: [origin, modelName].filter(Boolean).join(' · '),
   }
 }
 
@@ -639,7 +651,14 @@ export function resolveProviderChoiceEffortLabel(
   const modelMeta = provider?.models.find((m) => m.id === decoded.modelId) ?? {
     id: decoded.modelId,
   }
-  const opt = buildProviderEffortOption(harnessOf(agentId), modelMeta, effortValue)
+  const harnessId = harnessOf(agentId)
+  const levels = providerStartLevels(
+    harnessId,
+    { providerId: decoded.providerId, model: decoded.modelId },
+    provider,
+    undefined,
+  )
+  const opt = buildProviderEffortOption(harnessId, modelMeta, effortValue, levels)
   return opt?.choices?.find((c) => c.value === effortValue)?.name ?? effortValue
 }
 
@@ -683,6 +702,8 @@ export interface MenuAgent {
   model: ConfigOption | null
   /** The models the user pinned for it and used last. */
   kept?: KeptModels
+  /** Where each of its models comes from. */
+  origins?: ReadonlyMap<string, ListedOrigin>
   /** Whether it can be chosen: see `canStart`. */
   choosable: boolean
 }

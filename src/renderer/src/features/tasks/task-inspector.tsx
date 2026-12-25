@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import {
   ArrowDown01Icon,
   Cancel01Icon,
@@ -42,21 +42,30 @@ import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui
 import { MODE_GLYPH, modeLook } from '@renderer/features/session/composer/modes'
 import { Markdown } from '@renderer/features/session/markdown'
 import { useAutoPoolCatalog } from '@renderer/features/session/new-session/workflow-auto-pool'
+import { ModelWords } from '@renderer/features/agents/model-words'
 import { AutoModelPoolPicker } from '@renderer/features/session/new-session/workflow-auto-pool-picker'
 import { SessionView } from '@renderer/features/session/session-view'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
 import { runningFor } from '@renderer/lib/format'
 import { errorMessage, host, taskHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { agentName } from '@renderer/stores/agents'
+import {
+  clearHandoffNote,
+  readHandoffNote,
+  setHandoffNote,
+  useHandoffNote,
+} from '@renderer/stores/handoff-notes'
+import { useLocalHostLabel } from '@renderer/stores/hosts'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { taskPanel } from '@renderer/stores/view'
 import { updateTask } from './actions'
+import { CardRoomContext, useZoneRoom } from './card-room'
 import { DeliverableRows } from './deliverables'
 import {
   latestRound,
@@ -136,7 +145,7 @@ export function TaskInspector({
     <aside aria-label={t('inspector.label')} className="flex h-full min-h-0 flex-col">
       {/* In the title row beside the left sheet's TopBar */}
       <TopBar cornered={overlay} className="gap-1 px-2.5">
-        <NoDrag className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
+        <BarGroup className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
           {tabs.map((item) => {
             const active = tab === item.id
             return (
@@ -167,8 +176,9 @@ export function TaskInspector({
               </button>
             )
           })}
-        </NoDrag>
-        <NoDrag className="shrink-0">
+        </BarGroup>
+        <BarRoom fixed />
+        <BarGroup className="shrink-0">
           <Button
             variant="quiet"
             size="icon-sm"
@@ -178,7 +188,7 @@ export function TaskInspector({
           >
             <Glyph icon={Cancel01Icon} size={14} />
           </Button>
-        </NoDrag>
+        </BarGroup>
       </TopBar>
 
       {tab === 'step' && selectedStep && selectedSummary && (
@@ -310,9 +320,23 @@ function StepActionZone({
       round.state === 'queued')
   if (!hasStepNeed && !isLiveCollab) return null
   return (
-    <div className="flex max-h-[46%] shrink-0 flex-col gap-2.5 overflow-y-auto border-b border-(--border-subtle) bg-(--bg-app) px-3 py-2.5">
+    <PinnedCards>
       {hasStepNeed && <StepNeedCards view={view} stepId={step.id} />}
       {isLiveCollab && <CollabCompleteBar view={view} step={step} round={round} />}
+    </PinnedCards>
+  )
+}
+
+/** The cards above the conversation, each fitted to the zone; several scroll past one another. */
+function PinnedCards({ children }: { children: ReactNode }) {
+  const { ref, max, room } = useZoneRoom()
+  return (
+    <div
+      ref={ref}
+      style={{ maxHeight: max }}
+      className="flex shrink-0 flex-col gap-2.5 overflow-y-auto border-b border-(--border-subtle) bg-(--bg-app) px-3 py-2.5"
+    >
+      <CardRoomContext value={room}>{children}</CardRoomContext>
     </div>
   )
 }
@@ -328,15 +352,12 @@ function CollabCompleteBar({
   round: RoundView
 }) {
   const { t } = useTranslation('tasks')
-  const [note, setNote] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const { note, busy, error } = useHandoffNote(view.id, round.id)
   const multiOutcome = step.outcomes.length > 1
 
   const complete = async (outcome?: string) => {
-    if (busy) return
-    setBusy(true)
-    setError(null)
+    if (readHandoffNote(view.id, round.id).busy) return
+    setHandoffNote(view.id, round.id, { busy: true, error: null })
     try {
       await useTasksStore.getState().request(taskHost(view.id), () =>
         host('tasks.completeStep', {
@@ -347,11 +368,9 @@ function CollabCompleteBar({
           ...(note.trim() ? { note: note.trim() } : {}),
         }),
       )
-      setNote('')
+      clearHandoffNote(view.id, round.id)
     } catch (reason) {
-      setError(errorMessage(reason))
-    } finally {
-      setBusy(false)
+      setHandoffNote(view.id, round.id, { busy: false, error: errorMessage(reason) })
     }
   }
 
@@ -367,7 +386,7 @@ function CollabCompleteBar({
         value={note}
         disabled={busy}
         placeholder={t('workbench.collabNotePlaceholder')}
-        onChange={(e) => setNote(e.target.value)}
+        onChange={(e) => setHandoffNote(view.id, round.id, { note: e.target.value })}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return
           if (e.key === 'Enter' && !multiOutcome) {
@@ -444,6 +463,7 @@ function StepDetailBody({
     round?.by ??
     null
   const models = useModelText(effectiveHostId, pick)
+  const homeLabel = useLocalHostLabel(t('pin.thisComputer'))
   const session = useSessionsStore((s) => (round?.sessionId ? s.byId[round.sessionId] : undefined))
 
   if (!step || !summary) return null
@@ -574,7 +594,9 @@ function StepDetailBody({
               {step.by === 'you'
                 ? t('flow.yourCall')
                 : pick
-                  ? (models.model ?? pickLine(pick, effectiveHostId, models))
+                  ? models.model
+                    ? [models.origin, models.model].filter(Boolean).join(' · ')
+                    : pickLine(pick, effectiveHostId, models)
                   : t('flow.picksAtStart')}
             </div>
           </div>
@@ -589,7 +611,7 @@ function StepDetailBody({
                 size={12}
                 className={cn('shrink-0', remoteHost ? 'text-(--control-on)' : 'text-icon')}
               />
-              <span className="truncate">{remoteHost ?? t('pin.thisComputer')}</span>
+              <span className="truncate">{remoteHost ?? homeLabel}</span>
             </div>
           </div>
 
@@ -821,9 +843,10 @@ function StepDetailBody({
                       {agentName(candidate.agentId, taskHostId)}
                     </span>
                     <span className="text-tertiary">·</span>
-                    <span className="max-w-28 truncate text-secondary">
-                      {modelLabel(candidate.agentId, candidate.model)}
-                    </span>
+                    <ModelWords
+                      {...modelLabel(candidate.agentId, candidate.model)}
+                      className="max-w-48 text-secondary"
+                    />
                   </span>
                 ))}
               </div>

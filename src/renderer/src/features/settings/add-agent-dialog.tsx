@@ -34,6 +34,7 @@ import {
   type AgentProxyMode,
   type AgentProxySettings,
 } from '@shared/settings'
+import { wrongBypassRanges } from '@shared/proxy-bypass'
 import { redactProxyCredentials } from '@shared/proxy-text'
 import { MULTI_AGENT_HARNESSES, type AgentId, type HarnessId } from '@shared/thread'
 import { AgentMark, AgentTile } from '@renderer/components/agents/agent-mark'
@@ -148,8 +149,7 @@ export function AddAgentDialog({
   const [folderProbe, setFolderProbe] = useState<AgyFolderProbe | null>(null)
   const [probingFolder, setProbingFolder] = useState(false)
   const [officialEnabled, setOfficialEnabled] = useState(true)
-  // On unless switched off here, as for every agent.
-  const [offProviderIds, setOffProviderIds] = useState<readonly string[]>([])
+  const [selectedProviderIds, setSelectedProviderIds] = useState<readonly string[]>([])
   const [flowState, setFlowState] = useState<AddAgentFlowState>(INITIAL_ADD_AGENT_FLOW_STATE)
   const [busy, setBusy] = useState(false)
   const [rollingBack, setRollingBack] = useState(false)
@@ -211,7 +211,7 @@ export function AddAgentDialog({
     ? hostProviders
         .filter(
           (provider) =>
-            !offProviderIds.includes(provider.id) &&
+            selectedProviderIds.includes(provider.id) &&
             resolveProviderRoute(chosen.harnessId, provider, null).kind !== 'unavailable',
         )
         .map((provider) => provider.id)
@@ -227,6 +227,7 @@ export function AddAgentDialog({
     !useDefault && (takesKey || keyOnly) && (!supportsProviders || officialEnabled)
   const trimmedProxyUrl = proxyUrl.trim()
   const proxyUrlIssue = proxyMode === 'custom' ? checkCustomProxyUrl(trimmedProxyUrl) : null
+  const wrongRanges = wrongBypassRanges(proxyNoProxy)
   const shownProxyIssue =
     proxyUrlIssue === 'socks-credentials'
       ? 'socks-credentials'
@@ -264,7 +265,7 @@ export function AddAgentDialog({
     setFolderProbe(null)
     setProbingFolder(false)
     setOfficialEnabled(true)
-    setOffProviderIds([])
+    setSelectedProviderIds([])
     setFlowState(INITIAL_ADD_AGENT_FLOW_STATE)
     setRollingBack(false)
     setError(null)
@@ -337,9 +338,9 @@ export function AddAgentDialog({
   }
 
   const toggleProviderSelection = (providerId: string, nextOn: boolean): void => {
-    setOffProviderIds((prev) => {
+    setSelectedProviderIds((prev) => {
       const others = prev.filter((id) => id !== providerId)
-      return nextOn ? others : [...others, providerId]
+      return nextOn ? [...others, providerId] : others
     })
   }
 
@@ -389,7 +390,6 @@ export function AddAgentDialog({
           color: !identity.useDefault && colorTouched ? pickedColor : null,
           supportsProviders,
           selectedProviderIds: usableSelectedProviderIds,
-          providersDecided: offProviderIds.length > 0,
           officialEnabled,
           codebuddySite: keyOnly ? site : null,
           apiKey:
@@ -612,7 +612,6 @@ export function AddAgentDialog({
                   setFolder('default')
                   setAgyConfigMode('isolated')
                   setFolderProbe(null)
-                  setOffProviderIds([])
                   if (!supportsModelProviders(next)) setOfficialEnabled(true)
                   setError(null)
                 }}
@@ -1128,6 +1127,10 @@ export function AddAgentDialog({
                           : 'agents.proxy.invalid',
                       )}
                     </span>
+                  ) : proxyMode === 'custom' && wrongRanges.length > 0 ? (
+                    <span className="kettu-sd__error">
+                      {t('advanced.proxy.wrongRanges', { entries: wrongRanges.join(', ') })}
+                    </span>
                   ) : proxyMode === 'follow' ? (
                     globalProxy.mode === 'custom' ? (
                       t('agents.proxy.addFollowCustomHint', {
@@ -1178,6 +1181,7 @@ export function AddAgentDialog({
                         spellCheck={false}
                         disabled={controlsBusy}
                         aria-label={t('agents.proxy.noProxyFor')}
+                        aria-invalid={wrongRanges.length > 0 || undefined}
                         placeholder="localhost, 127.0.0.1, .internal"
                         className={DIALOG_MONO_FIELD}
                         onChange={(event) => setProxyNoProxy(event.target.value)}

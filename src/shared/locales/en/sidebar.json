@@ -1,4 +1,18 @@
 {
+  "sessionChange": {
+    "archive": {
+      "running": "Archiving…",
+      "notFound": "{{agent}} didn’t have this conversation, so it was archived in Kettu only."
+    },
+    "unarchive": {
+      "running": "Restoring…",
+      "notFound": "{{agent}} didn’t have this conversation, so it was restored in Kettu only."
+    },
+    "delete": {
+      "running": "Deleting…",
+      "notFound": "{{agent}} didn’t have this conversation, so it was deleted in Kettu only."
+    }
+  },
   "nav": {
     "label": "Projects and sessions",
     "newSession": "New session",
@@ -132,7 +146,23 @@
       "openSettings": "Open Settings",
       "showShortcuts": "Show keyboard shortcuts",
       "toggleSidebar": "Toggle sidebar",
-      "starKettu": "Star Kettu on GitHub"
+      "starKettu": "Star Kettu on GitHub",
+      "gitCommit": "Commit…",
+      "gitCommitAndPush": "Commit and push…",
+      "gitFetch": "Fetch",
+      "gitPull": "Pull",
+      "gitPullCount_one": "Pull {{count}} commit",
+      "gitPullCount_other": "Pull {{count}} commits",
+      "gitPush": "Push",
+      "gitPushCount_one": "Push {{count}} commit",
+      "gitPushCount_other": "Push {{count}} commits",
+      "gitPublishBranch": "Publish branch",
+      "gitPublishRepo": "Publish repository…",
+      "gitSwitchBranch": "Switch branch…",
+      "gitNewBranch": "New branch…",
+      "gitNextChange": "Next change",
+      "gitPreviousChange": "Previous change",
+      "gitInit": "Initialize Git"
     },
     "showAll": "Show all {{count}}",
     "sessionCount_one": "{{count}} session",
@@ -145,6 +175,7 @@
     "searchedScope": "Searched {{scope}} only. Press Tab to search more.",
     "includeArchived": "Include archived",
     "archivedTag": "Archived",
+    "subSessionOf": "Sub-session of “{{title}}”",
     "tryIncludeArchived": "Search archived sessions",
     "archivedMatches_one": "{{count}} match in archived sessions",
     "archivedMatches_other": "{{count}} matches in archived sessions",
@@ -163,6 +194,7 @@
     "loading": "Loading…",
     "loadingArchived": "Loading archived sessions…",
     "searching": "Searching conversations…",
+    "searchingPlugins": "Plugins are searching…",
     "minChars": "Type at least 2 characters to search conversations.",
     "failed": "Could not search conversations",
     "failedOnHosts": "Could not search conversations on {{hosts}}",
@@ -450,6 +482,7 @@
       "files": "The files in both folders",
       "messages": "The old path where messages and prompts mention it",
       "paired": "What other computers hold about this project, such as access of their Bots; choose it again there",
+      "trust": "What you allowed the hooks and MCP servers of the old folder; Kettu asks again",
       "worktrees_one": "1 session uses a git worktree. If the repository was moved to the new folder, the worktree may have lost it; run <code>git worktree repair</code> in the new folder, followed by the worktree's path. Kettu does not run it for you.",
       "worktrees_other": "{{count}} sessions use git worktrees. If the repository was moved to the new folder, they may have lost it; run <code>git worktree repair</code> in the new folder, followed by the worktrees' paths. Kettu does not run it for you.",
       "worktreesMore_one": "and 1 more",
@@ -459,6 +492,15 @@
       "thisComputer": "this computer",
       "confirm": "Change folder",
       "starting": "Starting…",
+      "open": {
+        "title": "The folder of “{{name}}” is gone",
+        "body": "The folder you opened is an extra folder of this project. Move the project here to keep its sessions and settings, or open the folder as a new project and leave this one as it is. No file on disk is moved or deleted.",
+        "away": "If the old folder is on a disk or share that isn't connected, cancel and connect it first.",
+        "others": "It is also an extra folder of {{names}}, whose own folder is gone too. If you move the project here, it leaves that list.",
+        "refused": "The folder you opened is an extra folder of this project, but the project can't be moved here. You can open it as a new project, which leaves this one as it is.",
+        "move": "Move project here",
+        "asNew": "Open as new project"
+      },
       "refusedTitle": "The project can't use this folder",
       "refused": {
         "space": "The disk is {{size}} short. Kettu keeps a copy of the files it replaces until the change is done, and its databases need some room to change.",
@@ -705,7 +747,8 @@
     "video": "Video",
     "subagent": "Sub-agent",
     "startedSession": "Started {{title}}",
-    "startedSessionMissing": "Started a session"
+    "startedSessionMissing": "Started a session",
+    "emptyReply": "The agent returned nothing."
   },
   "work": {
     "turn": "Current turn",
@@ -756,6 +799,7 @@
     "emptyProjectTitle": "No new CLI sessions found in {{project}}",
     "emptyDescription": "If you previously managed projects and history in Orca, T3 Code, or Paseo, you can migrate them in one step.",
     "migrateFromAnotherTool": "Migrate from another tool",
+    "migrationUnavailable": "Migrating from Orca, T3 Code or Paseo is not available yet. For now, you can open their project folders from the sidebar.",
     "discoveryErrorTitle": "Could not scan local CLI sessions",
     "noSessionsAll": "{{agent}} has no sessions to import.",
     "noSessionsAllYet": "{{agent}} has no sessions in the pages checked so far.",
@@ -980,7 +1024,29 @@
   },
   "pinned": {
     "label": "Pinned",
-    "sortLabel": "Sort pinned items"
+    "sortLabel": "Sort pinned items",
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "pinInProject": "Pin in project",
+    "pinOnComputer": "Pin on this computer",
+    "pinGlobally": "Pin globally",
+    "updateHostFirst": "Update {{name}} first",
+    "sortProjects": "Sort projects",
+    "sortProjectsMode": {
+      "custom": "Manual",
+      "activity": "Recent activity",
+      "name": "Name"
+    },
+    "sortSessions": "Sort sessions",
+    "collapse": "Collapse",
+    "expand": "Expand",
+    "dropSlot": "Drop here to pin globally",
+    "toast": {
+      "sidebar": "Pinned globally",
+      "host": "Pinned on this computer",
+      "project": "Pinned in project",
+      "unpinned": "Unpinned"
+    }
   },
   "sort": {
     "pin": "Pin order",
@@ -1069,6 +1135,10 @@
     "thisComputer": "This computer",
     "unknown": "Another host",
     "empty": "No sessions on this host yet.",
+    "allInPinned": "Everything here is in Pinned above.",
+    "away": "Its sessions show here once it is connected.",
+    "unread": "Could not load the sessions and projects of {{name}}.",
+    "unreadAgents": "Could not load the agents of {{name}}.",
     "new": "New",
     "newOn": "On {{name}}",
     "settings": "Host settings…"
@@ -1234,7 +1304,7 @@
     "lostCommits_other": "<files>{{count}} commits</files> will be on no branch any more:",
     "moreCommits_one": "and {{count}} more",
     "moreCommits_other": "and {{count}} more",
-    "unknownState": "Part of it could not be read, so there may be more in it than this.",
+    "unknownState": "Part of it could not be checked. Uncommitted files and commits in it may be lost.",
     "recoverable": "They stay in the repository under {{refs}} for {{days}} days, so you can get them back.",
     "copyRecover": "Copy restore command",
     "savedToast_one": "{{count}} commit can be restored for {{days}} days",
@@ -1254,6 +1324,9 @@
     "copyHint": "Paths relative to the project, one per line, copied into each new worktree. The project’s .worktreeinclude is read too.",
     "setup": "Setup command",
     "setupHint": "Runs in each new worktree, such as to install dependencies. Leave it empty to run none.",
+    "limit": "Time limit for the setup command",
+    "limitMinutes": "{{minutes}} minutes",
+    "limitHint": "A command that runs longer is stopped, along with everything it started.",
     "wait": "First message waits for setup",
     "waitHint": "The agent starts once the files are copied and the command has finished.",
     "botsOnBranch": "Let Bots work on the current branch",
@@ -1455,6 +1528,14 @@
     "note": "Note (optional)",
     "notePlaceholder": "What to look at then",
     "hint": "It only reminds you. It wakes no agent and uses no tokens.",
-    "confirm": "Set reminder"
+    "confirm": "Set reminder",
+    "changed": {
+      "title": "Changed on another device",
+      "now": "Now set for {{time}}. Pick again to replace it.",
+      "below": "The new time and note are below. Set the reminder again to save.",
+      "replaces": "It is now set for {{time}}. Setting the reminder replaces that.",
+      "mine": "You entered: {{time}}",
+      "useMine": "Use mine"
+    }
   }
 }

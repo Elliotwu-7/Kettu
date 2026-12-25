@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef } from 'react'
 import { ArrowTurnBackwardIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { ATTACHMENT_LIMIT } from '@shared/attachments'
 import { referencedModelMentions } from '@shared/model-mentions'
 import { referencedDraftSessionMentions } from '@shared/prompt-stash'
 import { emitAppEvent, onAppEvent } from '@renderer/app/events'
@@ -43,6 +44,7 @@ import {
 } from '@renderer/stores/reply-comments'
 import { draftArtifactAttachments, setDraftArtifactAttachments } from './artifact-attachments'
 import {
+  attachmentsOverMessage,
   releaseUnusedSavedAttachments,
   restoreSavedAttachments,
   savedAttachmentsOf,
@@ -54,7 +56,7 @@ import { flushDraft, hasMessage } from './drafts'
 import { draftModelMentions, setDraftModelMentions } from './model-mentions'
 import { draftMentions, setDraftMentions } from './plugin-mentions'
 import { draftSessionMentions, setDraftSessionMentions } from './session-mentions'
-import { useBoxText, type PromptBoxState } from './use-prompt-box'
+import type { PromptBoxState, StashDraft } from './use-prompt-box'
 
 const STASH_UNDO_WINDOW_MS = 6_000
 
@@ -227,7 +229,8 @@ export function restoreStashedPromptInScope(scopeKey: string, entryId: string): 
 export interface PromptStashController {
   scopeKey: string
   items: readonly StashedPrompt[]
-  canStash: boolean
+  /** What the box holds, for the parts that show whether there is something to stash. */
+  draft: StashDraft
   disabled: boolean
   stashCurrent: () => boolean
   restoreEntry: (id: string) => void
@@ -258,10 +261,15 @@ export function usePromptStash({
   )
   const effectiveDisabled = disabled || box.disabled
   const comments = useReplyComments(box.draft)
-  const canStash =
-    useBoxText(box, (text) =>
-      hasMessage(text, box.attachments, box.artifacts, box.browserAnnotations),
-    ) || comments.length > 0
+  const { source, attachments, artifacts, browserAnnotations } = box
+  const commented = comments.length > 0
+  const draft = useMemo<StashDraft>(
+    () => ({
+      source,
+      holds: (text) => commented || hasMessage(text, attachments, artifacts, browserAnnotations),
+    }),
+    [source, commented, attachments, artifacts, browserAnnotations],
+  )
 
   const pane = usePane()
   const paneFocused = pane?.focused ?? true
@@ -299,6 +307,11 @@ export function usePromptStash({
     }
     if (held.some((item) => item.status === 'failed')) {
       box.setError(t('attachments.removeFailed'))
+      return 'blocked'
+    }
+    // The stash keeps no more than a message takes.
+    if (held.length > ATTACHMENT_LIMIT) {
+      box.setError(attachmentsOverMessage(held.length - ATTACHMENT_LIMIT))
       return 'blocked'
     }
     const text = box.editor.current?.text() ?? box.source.text
@@ -485,7 +498,7 @@ export function usePromptStash({
   return {
     scopeKey,
     items,
-    canStash,
+    draft,
     disabled: effectiveDisabled,
     stashCurrent,
     restoreEntry,

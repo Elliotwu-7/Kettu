@@ -1,6 +1,6 @@
 // What an .xlsx file holds that a workbook has no place for, counted from the file's own parts, so
 // a file that would come back without it is not written over. Only what is content counts: theme
-// colors, print settings, protection and the like change how the file looks or prints.
+// colors, print settings and the like change how the file looks or prints.
 
 import JSZip from 'jszip'
 import { readText } from '@shared/office-xml'
@@ -92,7 +92,7 @@ export async function xlsxLosses(
       if (count(await entry.async('string'), PLOT) > 1) mixed++
     } else if (folder === 'threadedComments') {
       threads += count(await entry.async('string'), tag('threadedComment'))
-    } else if (/comments\d*\.xml$/i.test(entry.name)) {
+    } else if (folder === 'comments' || /comments\d*\.xml$/i.test(entry.name)) {
       add('comments', count(await entry.async('string'), tag('comment')))
     } else if (folder === 'tables') add('tables', 1)
     else if (folder === 'pivotTables') add('pivots', 1)

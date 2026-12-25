@@ -40,6 +40,7 @@ import type {
 import type { ProxyHealthMonitor } from '../proxy-health'
 import type { RegistryAgents, RegistryFetchOptions } from '../registry'
 import { QUIT_AGENT_STOP_MS } from '../quit'
+import type { HostNetwork } from '../network'
 import type { EnvironmentService } from '../shell-env'
 import { DEFAULT_SPAWN_BUSY_RETRY_DELAYS_MS } from '../spawn-retry'
 import type {
@@ -192,6 +193,13 @@ export interface AgentRuntime {
   readonly kettu: boolean
   /** Counts what a hidden session of Kettu's own used, for a caller that does not itself. */
   used?(turn: CollectedTurn, sessionId: string): void
+  /** Its models refused to the account signed in now, for lightweight tasks to leave out. */
+  refusedModels?(): Set<string>
+  /**
+   * Marks a hidden session as active on this runtime until the returned release callback runs, so
+   * idle stops and idle restarts wait for it.
+   */
+  beginHiddenSession?(): () => void
 }
 
 /** What the session layer tells the agents, and hears back. */
@@ -237,8 +245,10 @@ export interface AgentSessionHooks {
     folder: string,
     modelLevels?: Record<string, ConfigOption | null>,
     modelSpeeds?: Record<string, ConfigOption | null>,
-    options?: { allowAgyShrink?: boolean; externalConfigChanged?: boolean },
+    options?: { allowAgyShrink?: boolean; externalConfigChanged?: boolean; keepChoices?: boolean },
   ): void
+  /** The ids of all models the agent's program names, while the kept options are a session's. */
+  modelsNamed?(agentId: AgentId, ids: readonly string[]): void
   /** Drops un-adopted prepared draft sessions for `agentId` before restarting an idle runtime. */
   dropPrepared?(agentId: AgentId): Promise<void>
   /** The agent's configuration folder was changed in Settings; it applies from its next start. */
@@ -257,6 +267,8 @@ export interface AgentManagerDeps extends DriverOverrides {
   nodeRuntime: NodeRuntime
   appVersion: string
   env: EnvironmentService
+  /** The host's way out to the internet; without one, only the environment's proxies are known. */
+  network?: HostNetwork
   diagnostics: Diagnostics
   /** Keeps an ACP agent's messages by session, for the Requests pane. */
   acpMessages?: { add(agentId: AgentId, direction: 'in' | 'out', message: unknown): void }

@@ -79,6 +79,7 @@ import {
   uninstallPlugin,
 } from './plugin-actions'
 import { useMarketplaceScopeInfo } from './multi-host'
+import { AllowanceGroup, AllowanceLines } from './plugin-allowances'
 import { landOnPlugin } from './plugin-landing'
 import { RecallWarning } from './plugin-recall'
 import { pluginReady } from './ready'
@@ -524,6 +525,7 @@ function PackageLines({ plan }: { plan: PluginPlan }) {
           {t('plugin.install.skipsSkill', { name: skill.name, from: skill.from })}
         </p>
       ))}
+      <AllowanceGroup allows={contents.allows} />
       <ConnectsLines contents={contents} />
       {contents.script && (
         <Group heading={t('installSheet.plugin.itsScriptCan')}>
@@ -619,12 +621,12 @@ function useByline(plan: PluginPlan, meta: PluginMeta, where: string | null): st
       ? (meta.publisher ?? t('community.source'))
       : source.kind === 'github'
         ? githubShort(source.url)
-        : t('plugin.install.fromFolder')
+        : t(source.zip ? 'plugin.install.fromZip' : 'plugin.install.fromFolder')
   return [
     from,
     t('kind.plugin'),
     contents.version,
-    source.kind === 'local' ? t('plugin.install.dev') : null,
+    source.kind === 'local' && !source.zip ? t('plugin.install.dev') : null,
     where,
   ]
     .filter(Boolean)
@@ -946,7 +948,12 @@ export function PluginUpdateDialog({
   const newProgram = holdsProgram(plugin)
   const addedNative = held.native === true && !newProgram
   const hasAddedDetails =
-    addedRows.length > 0 || nowScript || addedServers.length > 0 || addedNative || newProgram
+    addedRows.length > 0 ||
+    nowScript ||
+    addedServers.length > 0 ||
+    addedNative ||
+    newProgram ||
+    (held.allows ?? []).length > 0
   const onlyProgram = holdsProgramOnly(plugin)
   const run = async (which: 'apply' | 'skip') => {
     setBusy(which)
@@ -1048,6 +1055,7 @@ export function PluginUpdateDialog({
                 note={t('plugin.update.programNote')}
               />
             )}
+            <AllowanceLines allows={held.allows} added />
             {addedRows.map((row) => (
               <PermissionLine key={row.permission} row={row} />
             ))}

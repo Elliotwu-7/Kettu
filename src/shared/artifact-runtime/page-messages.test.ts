@@ -16,7 +16,16 @@ import {
   type BookReport,
 } from './workbook-sheet'
 import { MAX_ARTIFACT_SCROLL_PX } from '../artifact-scroll'
-import { MESSAGE_BYTES, MAX_MULTI_SELECT, SNIPPET_CHARS, parseSelectMessage } from './page-messages'
+import {
+  COPY_MESSAGE_BYTES,
+  pageMessageLimit,
+  MESSAGE_BYTES,
+  MAX_MULTI_SELECT,
+  SNIPPET_CHARS,
+  parseSelectMessage,
+  selectRate,
+  isModeKey,
+} from './page-messages'
 
 const keyMessage = (extra: Record<string, unknown>) => ({
   v: RUNTIME_VERSION,
@@ -31,6 +40,15 @@ describe('a key a page passes on', () => {
   it('reads one of the keys the viewer steps with', () => {
     expect(parseSelectMessage(keyMessage({ key: 'ArrowRight' }))?.key).toBe('ArrowRight')
     expect(parseSelectMessage(keyMessage({ key: 'g' }))?.key).toBe('g')
+  })
+
+  it('reads the keys that change the mode', () => {
+    for (const key of ['v', 'c', 'e']) {
+      expect(parseSelectMessage(keyMessage({ key }))?.key).toBe(key)
+      expect(isModeKey(key)).toBe(true)
+    }
+    expect(isModeKey('g')).toBe(false)
+    expect(parseSelectMessage(keyMessage({ key: 'V' }))).toBeNull()
   })
 
   it('drops any other key', () => {
@@ -351,6 +369,30 @@ describe('document viewer diagram and image preview reports', () => {
   })
 })
 
+describe('cells a sheet viewer reports as copied', () => {
+  const copied = (book: unknown) => parseSelectMessage(keyMessage({ book }))?.book
+
+  it('takes text with a table, text alone and neither, and only text', () => {
+    for (const book of [
+      { t: 'copy', text: 'a\tb', html: '<table></table>' },
+      { t: 'copy', text: 'a\tb', html: null },
+      { t: 'copy', text: null, html: null },
+    ]) {
+      expect(copied({ ...book, more: 1 })).toEqual(book)
+    }
+    expect(copied({ t: 'copy', text: null, html: '<table></table>' })).toBeUndefined()
+    expect(copied({ t: 'copy', text: 'a', html: 1 })).toBeUndefined()
+    expect(copied({ t: 'copy', text: ['a'], html: null })).toBeUndefined()
+  })
+
+  it('gives only them more room than another message', () => {
+    expect(pageMessageLimit(keyMessage({ book: { t: 'copy' } }))).toBe(COPY_MESSAGE_BYTES)
+    expect(pageMessageLimit(keyMessage({ book: { t: 'save' } }))).toBe(MESSAGE_BYTES)
+    expect(pageMessageLimit(keyMessage({ doc: { t: 'copy' } }))).toBe(MESSAGE_BYTES)
+    expect(pageMessageLimit(null)).toBe(MESSAGE_BYTES)
+  })
+})
+
 describe('sheet viewer save reports with kept spans', () => {
   const validKept = {
     version: 3,
@@ -658,5 +700,18 @@ describe('document scroll reports', () => {
         }),
       ),
     ).toBeNull()
+  })
+})
+
+describe('how a frame may flood the window', () => {
+  it("counts an editor's save reports apart from what typing reports besides", () => {
+    const rate = (extra: Record<string, unknown>) =>
+      selectRate(parseSelectMessage(keyMessage(extra))!)
+    const save = { t: 'save', state: 'saved', version: 2, undo: true }
+    expect(rate({ doc: save })).toBe('save')
+    expect(rate({ deck: save })).toBe('save')
+    expect(rate({ book: save })).toBe('save')
+    expect(rate({ key: 'Escape' })).toBe('pick')
+    expect(rate({ scroll: { path: 'index.html', x: 0, y: 1 } })).toBe('anchor')
   })
 })

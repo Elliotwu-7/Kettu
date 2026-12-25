@@ -109,10 +109,10 @@ When `blur-surface`, `blur-sidebar`, or `blur-overlay` is greater than `0px`, Ke
 | `line-height-heading`    | `number` | `1.05` .. `1.7`   | `1.4`    | Section and Markdown heading line height                              |
 | `line-height-title`      | `number` | `1.05` .. `1.6`   | `1.2`    | Display and page title line height                                    |
 | `line-height-tight`      | `number` | `1` .. `1.6`      | `1.35`   | Compact dialog and card title line height                             |
-| `letter-spacing-ui`      | `number` | `-0.04` .. `0.08` | `-0.003` | UI text tracking in `em`                                              |
+| `letter-spacing-ui`      | `number` | `-0.04` .. `0.08` | `0`      | UI text tracking in `em`                                              |
 | `letter-spacing-prose`   | `number` | `-0.04` .. `0.08` | `0`      | Prose tracking in `em`                                                |
-| `letter-spacing-heading` | `number` | `-0.05` .. `0.08` | `-0.008` | Heading tracking in `em`                                              |
-| `letter-spacing-title`   | `number` | `-0.06` .. `0.08` | `-0.015` | Page title tracking in `em`                                           |
+| `letter-spacing-heading` | `number` | `-0.05` .. `0.08` | `0`      | Heading tracking in `em`                                              |
+| `letter-spacing-title`   | `number` | `-0.06` .. `0.08` | `0`      | Page title tracking in `em`                                           |
 | `letter-spacing-code`    | `number` | `-0.04` .. `0.1`  | `0`      | Code tracking in `em`                                                 |
 | `weight-normal`          | `number` | `300` .. `500`    | `400`    | Normal font weight                                                    |
 | `weight-medium`          | `number` | `400` .. `650`    | `500`    | Medium font weight                                                    |
@@ -363,6 +363,26 @@ Each kind's `-tint` and `-glow` variables derive automatically from its primary 
 | `kind-document` | `#2f6bd1`     | `#7fa9f2`    | `ansi-blue`                   |
 | `kind-slides`   | `#c65a14`     | `#f2a066`    | `attention`                   |
 | `kind-sheet`    | `#1f7a4d`     | `#74cf9c`    | `success`                     |
+| `kind-diagram`  | `#a8386b`     | `#ef93b8`    | `ansi-red`                    |
+
+#### Diagram Artifacts
+
+The colors a diagram's nodes, lanes and edges are named by. The defaults are those of an exported picture, in `src/shared/diagram/palette.ts`. Other parts of a diagram take the Mermaid tokens above.
+
+| Token                 | Light Default | Dark Default | Palette Fallback when Omitted                                     |
+| --------------------- | ------------- | ------------ | ----------------------------------------------------------------- |
+| `diagram-gray-fill`   | `#f1f2f4`     | `#2b2c30`    | `color-mix(in srgb, var(--text-tertiary) 13%, var(--bg-surface))` |
+| `diagram-gray-line`   | `#a4a8b0`     | `#6c6f77`    | `color-mix(in srgb, var(--text-tertiary) 62%, var(--bg-surface))` |
+| `diagram-blue-fill`   | `#e8effb`     | `#1d2a40`    | `color-mix(in srgb, var(--ansi-blue) 13%, var(--bg-surface))`     |
+| `diagram-blue-line`   | `#7fa5e6`     | `#4f78bd`    | `color-mix(in srgb, var(--ansi-blue) 62%, var(--bg-surface))`     |
+| `diagram-green-fill`  | `#e6f2eb`     | `#1b3126`    | `color-mix(in srgb, var(--ansi-green) 13%, var(--bg-surface))`    |
+| `diagram-green-line`  | `#74b494`     | `#458a67`    | `color-mix(in srgb, var(--ansi-green) 62%, var(--bg-surface))`    |
+| `diagram-amber-fill`  | `#faf1dd`     | `#352b17`    | `color-mix(in srgb, var(--ansi-yellow) 13%, var(--bg-surface))`   |
+| `diagram-amber-line`  | `#d3a94c`     | `#957431`    | `color-mix(in srgb, var(--ansi-yellow) 62%, var(--bg-surface))`   |
+| `diagram-red-fill`    | `#f9e9e6`     | `#3a2320`    | `color-mix(in srgb, var(--ansi-red) 13%, var(--bg-surface))`      |
+| `diagram-red-line`    | `#d98c80`     | `#a85d52`    | `color-mix(in srgb, var(--ansi-red) 62%, var(--bg-surface))`      |
+| `diagram-violet-fill` | `#f0ebfa`     | `#2b2440`    | `color-mix(in srgb, var(--ansi-magenta) 13%, var(--bg-surface))`  |
+| `diagram-violet-line` | `#a78fdd`     | `#7a62b5`    | `color-mix(in srgb, var(--ansi-magenta) 62%, var(--bg-surface))`  |
 
 #### Bot Avatar Palettes
 
@@ -549,6 +569,14 @@ In addition to `data-kettu-*`, these scoped attributes identify named sections a
 [data-kettu-slot='subagent-result'][data-state='failed'] {
   border-left: 2px solid var(--subagent-failed);
 }
+```
+
+## Measuring a Theme
+
+[`tools/theme-bench`](../tools/theme-bench/README.md) runs the same work in an installed Kettu with the built-in theme and with yours, and shows what yours adds at rest, while typing, opening sessions, streaming and scrolling. It names the slowest selectors and lists the usual causes. It is one file without dependencies:
+
+```sh
+node tools/theme-bench/run.mjs path/to/my-theme
 ```
 
 ## Selector Renames and Changelog

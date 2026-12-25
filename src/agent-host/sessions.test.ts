@@ -57,6 +57,7 @@ import {
   type RequeuedMessage,
   type SessionOptions,
   type SessionTarget,
+  type UpstreamSync,
 } from './connection'
 import { Diagnostics } from './diagnostics'
 import { createExec } from './git/exec'
@@ -87,6 +88,7 @@ import {
   CONTINUE_COLD_CACHE_MIN_CONTEXT_TOKENS,
   CONTINUE_STAGGER_MS,
 } from './sessions/constants'
+import { withMissingUpstream } from './sessions/missing-upstream'
 import { entryHolds } from './sessions/thread-activity'
 import { fallbackTitle } from './sessions/titles'
 import { opensWithCommand } from './sessions/prompt-queue'
@@ -155,6 +157,7 @@ function manager(
   projects: Partial<Projects> = {},
   extra: {
     dataDir?: string
+    userDataPath?: string
     platform?: Platform
     appVersion?: string
     hostId?: string
@@ -247,6 +250,7 @@ function manager(
     ...(extra.runningSessions ? { runningSessions: extra.runningSessions } : {}),
     returned: returnedFile(rootDir, log),
     portOpen: () => false,
+    ...(extra.userDataPath ? { userDataPath: extra.userDataPath } : {}),
     ...(extra.portDevice ? { portDevice: extra.portDevice } : {}),
     ...(extra.hasLocalPort ? { hasLocalPort: extra.hasLocalPort } : {}),
     ...(extra.computerUseEnabled ? { computerUseEnabled: extra.computerUseEnabled } : {}),
@@ -1338,24 +1342,42 @@ describe('archiving a session without its sub-sessions', () => {
     expect(savedProj?.pinnedAt).toBeUndefined()
     expect(savedProj?.pinScope).toBeUndefined()
 
-    // Scratch sessions normalize project pin requests to global pin.
+    // Scratch (No project) user sessions can be pinned inside No project or globally in sidebar.
     reloaded.pin('scratch', true, 'project')
     expect(reloaded.summary('scratch')).toMatchObject({
       pinnedAt: expect.any(Number),
-      pinScope: 'global',
+      pinScope: 'project',
     })
     await reloaded.flush()
-    expect(
-      (await index())?.sessions.find((item) => item.id === 'scratch')?.pinScope,
-    ).toBeUndefined()
+    expect((await index())?.sessions.find((item) => item.id === 'scratch')?.pinScope).toBe(
+      'project',
+    )
 
-    // Archiving a project-pinned session clears both pinnedAt and pinScope.
-    reloaded.pin('proj', true, 'project')
-    await reloaded.archive('proj')
-    expect(reloaded.summary('proj').pinnedAt).toBeNull()
-    expect(reloaded.sessionInfo('proj')).toMatchObject({ archived: true, pinned: false })
-    expect(reloaded.summary('proj').pinScope).toBeUndefined()
+    reloaded.pin('scratch', true, 'sidebar')
+    expect(reloaded.summary('scratch')).toMatchObject({
+      pinnedAt: expect.any(Number),
+      pinScope: 'sidebar',
+    })
     await reloaded.flush()
+    expect((await index())?.sessions.find((item) => item.id === 'scratch')?.pinScope).toBe(
+      'sidebar',
+    )
+
+    // Reloading preserves sidebar pinScope, and archiving clears both pinnedAt and pinScope.
+    const { sessions: reloaded2 } = manager()
+    await reloaded2.load()
+    expect(reloaded2.summary('scratch')).toMatchObject({
+      pinnedAt: expect.any(Number),
+      pinScope: 'sidebar',
+    })
+
+    // Archiving a project-pinned or sidebar-pinned session clears both pinnedAt and pinScope.
+    reloaded2.pin('proj', true, 'sidebar')
+    await reloaded2.archive('proj')
+    expect(reloaded2.summary('proj').pinnedAt).toBeNull()
+    expect(reloaded2.sessionInfo('proj')).toMatchObject({ archived: true, pinned: false })
+    expect(reloaded2.summary('proj').pinScope).toBeUndefined()
+    await reloaded2.flush()
     const archivedProj = (await index())?.sessions.find((item) => item.id === 'proj')
     expect(archivedProj?.pinnedAt).toBeUndefined()
     expect(archivedProj?.pinScope).toBeUndefined()
@@ -1698,6 +1720,41 @@ describe('storing a thread again', () => {
   }
 
   const storedIds = (db: ThreadDb) => db.load('s1')?.entries.map(({ entry }) => entry.id)
+
+  it('finds the install a Bot can undo in a session that left memory', async () => {
+    const { sessions, db } = await stored(() => null)
+    const line: ThreadEntry = {
+      kind: 'extension_change',
+      id: 'e:5',
+      action: 'install',
+      install: {
+        kind: 'skill',
+        installedId: 'notes',
+        listingId: null,
+        name: 'notes',
+        title: 'Notes',
+        publisher: null,
+        trust: 'official',
+        sourceKind: 'catalog',
+        sourceLabel: 'skills',
+        risk: 'low',
+        agents: [],
+      },
+      items: [],
+      bot: { id: 'bot-1', name: 'Ops' },
+      restore: null,
+      expiresAt: 0,
+      outcome: { kind: 'done' },
+      after: null,
+    }
+    db.write('s1', { head, entries: [{ pos: 4, entry: line }] })
+    expect(await sessions.botToolOn('s1', 'e:5')).toEqual({
+      bot: { id: 'bot-1', name: 'Ops' },
+      tool: { kind: 'skill', id: 'notes' },
+    })
+    expect(await sessions.botToolOn('s1', 'e:4')).toBeNull()
+    db.close()
+  })
 
   it('stores the head of a session its agent renewed, not its whole thread again', async () => {
     const newSession = vi.fn(async () => ({ sessionId: 'acp-2', config: [] }))
@@ -3293,7 +3350,8 @@ describe('agent-given session titles', () => {
     expect(sessions.summary(startedId).title).toBe('Keep this title')
     expect(sessions.sessionInfo(startedId)?.title).toBe('Keep this title')
 
-    // Post-turn updates keep non-title fields (like updatedAt) while stripping generated titles.
+    // A title after the turn is stripped, and is no activity: the session keeps its time.
+    const { updatedAt } = sessions.summary(startedId)
     const target = agent.targets.get('acp-2')!
     target.apply({
       patches: [
@@ -3305,7 +3363,7 @@ describe('agent-given session titles', () => {
       effects: [{ kind: 'title', title: 'Late generated title' }],
     })
     expect(sessions.summary(startedId).title).toBe('Keep this title')
-    expect(sessions.summary(startedId).updatedAt).toBe(999_999)
+    expect(sessions.summary(startedId).updatedAt).toBe(updatedAt)
 
     await sessions.flush()
     const saved = (await index())?.sessions.find((record) => record.id === startedId)
@@ -3830,7 +3888,9 @@ describe('agent-given session titles', () => {
     expect(antigravity.collect).not.toHaveBeenCalled()
     expect(pi.collect).toHaveBeenCalledTimes(1)
 
-    // Late session_info_update from upstream must not overwrite the localized Chinese title.
+    // Late session_info_update from upstream must not overwrite the localized Chinese title, nor
+    // count as activity.
+    const { updatedAt } = sessions.summary(created.id)
     const target = antigravity.targets.get('acp-1')!
     target.apply({
       patches: [
@@ -3842,7 +3902,7 @@ describe('agent-given session titles', () => {
       effects: [{ kind: 'title', title: 'Friendly Casual Greeting' }],
     })
     expect(sessions.summary(created.id).title).toBe('友好日常问候')
-    expect(sessions.summary(created.id).updatedAt).toBe(888_888)
+    expect(sessions.summary(created.id).updatedAt).toBe(updatedAt)
 
     await sessions.flush()
     const saved = (await index())?.sessions.find((record) => record.id === created.id)
@@ -4334,6 +4394,40 @@ describe('agent-given session titles', () => {
       expect(reloaded.sessions.summary(id).title).toBe(upstream)
       expect(again.collect).not.toHaveBeenCalled()
       await reloaded.sessions.flush()
+    })
+
+    it("corrects a title an earlier version took for the user's when it is opened (#9861)", async () => {
+      for (const renamed of [false, true, null]) {
+        const first = await start({}, { sessionTitleConstraints: '' })
+        await vi.waitFor(() => expect(first.sessions.summary(first.id).title).toBe(upstream))
+        await first.sessions.flush()
+
+        const again = titleAgent({ ownTitles: 'sent', writtenTitle: rewritten })
+        const titleRenamed = vi.fn(async () => renamed)
+        Object.assign(again.agents.runtime().connection, { titleRenamed })
+        const { sessions } = manager(
+          {},
+          {
+            agents: again.agents,
+            settings: { ...titleSettings, locale: 'zh-CN', sessionTitleConstraints: constraint },
+          },
+        )
+        const stored = JSON.parse(await readFile(path.join(dir, 'state', 'sessions.json'), 'utf8'))
+        const entry = stored.sessions.find((item: { id: string }) => item.id === first.id)
+        expect(entry.titleSource).toBe('agent')
+        entry.titleConstrained = true
+        await writeFile(path.join(dir, 'state', 'sessions.json'), JSON.stringify(stored))
+        await sessions.load()
+        await sessions.open(first.id)
+        await sessions.prompt(first.id, [{ type: 'text', text: '继续' }])
+        await vi.waitFor(() => expect(titleRenamed).toHaveBeenCalledWith('acp-1', upstream))
+        await vi.waitFor(() =>
+          expect(sessions.summary(first.id).title).toBe(renamed === false ? rewritten : upstream),
+        )
+        await settle()
+        expect(again.collect).toHaveBeenCalledTimes(renamed === false ? 1 : 0)
+        await sessions.flush()
+      }
     })
 
     it('leaves a title the user gave, in Kettu or in the agent, over a rewrite under way', async () => {
@@ -20762,6 +20856,7 @@ describe('sub-session permission inheritance and per-agent mode memory (#3400)',
               },
             },
           ],
+          effects: [],
         })
         return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
       },
@@ -24693,6 +24788,89 @@ describe('registerProject: false for Bot extra folders (#3472)', () => {
     })
     expect(added).toEqual([normalProject])
   })
+
+  it('keeps the own folder of a Bot out of the projects for what its work starts there', async () => {
+    const root = await realpath(dir)
+    const workspace = path.join(root, 'bots', 'bot-own', 'workspace')
+    const elsewhere = path.join(root, 'elsewhere')
+    await mkdir(workspace, { recursive: true })
+    let opened = 0
+    const config: ConfigOption[] = [
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        value: 'default',
+        choices: [{ value: 'default', name: 'Default' }],
+      },
+    ]
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-own-${++opened}`, config }),
+      setConfigOption: async () => config,
+      cancel: async () => {},
+      closeSession: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null }),
+    }
+    const runtime = {
+      init: { capabilities: { resumeSession: false, loadSession: false, prompt: {} } },
+      connection,
+    }
+    const { sessions, added } = manager(
+      {},
+      {
+        userDataPath: dir,
+        agents: {
+          name: () => 'Claude Code',
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+        },
+      },
+    )
+    await sessions.load()
+    const work = await sessions.createBotWorkSession({
+      projectPath: workspace,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Look into it',
+      title: 'Research',
+      level: 'full',
+      worktree: false,
+      registerProject: false,
+      bot: { botId: 'bot-own', role: 'work', requestId: 'req-own', homeHostId: null },
+    })
+    const start = (from: string, projectPath?: string) =>
+      sessions.startFromTool(from, {
+        prompt: 'Do a part of it',
+        options: {},
+        report: false,
+        ...(projectPath === undefined ? {} : { projectPath }),
+      })
+    const child = await start(work.sessionId)
+    expect(added).toEqual([])
+    expect(sessions.summary(child)).toMatchObject({
+      projectPath: workspace,
+      parentId: work.sessionId,
+    })
+    await sessions.archive(child)
+    await sessions.unarchive(child)
+    expect(added).toEqual([])
+
+    // A project that is named, or a session of the user's own, is added as before.
+    await start(work.sessionId, elsewhere)
+    expect(added).toEqual([elsewhere])
+    const own = await sessions.create({ agentId: 'claude-code', projectPath: elsewhere })
+    await start(own.id)
+    expect(added).toEqual([elsewhere, elsewhere, elsewhere])
+  })
 })
 
 describe('implicit adoption of in-flight prepared sessions (#3736)', () => {
@@ -27754,7 +27932,8 @@ describe('bot_target_access 卡片在关闭、超时与重启加载后的终态�
       const shortAsked = sessions.botTargetAccessAsked(
         sessionId,
         fixture.makeAsk('bot-exp', repo),
-        150,
+        // Long enough to outlive the end of the turn on a busy computer.
+        2_000,
       )!
       await fixture.finishTurn(sessions.summary(sessionId).acpSessionId!)
       await vi.waitFor(() => expect(sessions.summary(sessionId).status).toBe('ready'))
@@ -37390,7 +37569,6 @@ describe('toolSkills and dsh slash commands', () => {
     const { sessions } = manager(
       {},
       {
-        timings: { botPreparedIdleMs: 40 },
         botMainContext: async (botId) => `<kettu-bot-context>bot=${botId}</kettu-bot-context>`,
         agents: {
           has: (id: AgentId) => id === 'antigravity',
@@ -37528,6 +37706,10 @@ describe('toolSkills and dsh slash commands', () => {
       agentId: 'antigravity',
       projectPath: botAWorkspace,
     })
+    const adopt = vi.spyOn(
+      sessions as unknown as { adoptBotPrepared(): Promise<unknown> },
+      'adoptBotPrepared',
+    )
     const inFlightAdopt = sessions.createBotMainSession({
       bot: botA,
       workspaceDir: botAWorkspace,
@@ -37539,7 +37721,8 @@ describe('toolSkills and dsh slash commands', () => {
       portId: 'port-1',
     })
     // Wait until createBotMainSession finishes mkdir and registers its adopting lock before releasing newSession.
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await vi.waitFor(() => expect(adopt).toHaveBeenCalledTimes(1))
+    adopt.mockRestore()
     releaseNewSession!()
     const [prepSummary, adoptedInFlight, listedCommands] = await Promise.all([
       inFlightPrepare,
@@ -37653,7 +37836,10 @@ describe('toolSkills and dsh slash commands', () => {
     expect(newSessionCalls.at(-1)?.options?.fullAccess).toBe(true)
     expect(fullAccessFallback.sessionId).toBeTruthy()
 
-    // 6. Idle expiry (`botPreparedIdleMs: 40`) drops unused Bot prepared session with zero leaks.
+    // 6. Idle expiry drops unused Bot prepared session with zero leaks. Short from here on only, so
+    // none of the sessions above expires before it is used.
+    const { timings } = sessions as unknown as { timings: { botPreparedIdleMs: number } }
+    timings.botPreparedIdleMs = 40
     const removedBeforeIdle = removedHidden.length
     await sessions.prepareBotMainSession(
       {
@@ -42613,11 +42799,12 @@ describe('detached Codex model catalog sync and shared refresh (#5520)', () => {
     expect(effortB?.value).toBe('high')
     expect(readConfig).not.toHaveBeenCalled()
 
-    // Selecting the new model in B succeeds immediately without a prior per-session refresh.
+    // Selecting the new model in B succeeds immediately without a prior per-session refresh. The
+    // agent gets it as the next message opens the session (#10157).
     await sessions.setConfigOption('codex-b', 'model', 'gpt-5-new')
-    expect(setConfigCalls).toEqual([
-      { acpId: 'acp-codex-b', optionId: 'model', value: 'gpt-5-new' },
-    ])
+    const pickedB = await sessions.open('codex-b')
+    expect(pickedB.session.config.find((o) => o.category === 'model')?.value).toBe('gpt-5-new')
+    expect(setConfigCalls).toEqual([])
 
     // Custom-provider session keeps its own model list untouched.
     const snapCustom = await sessions.open('codex-custom')
@@ -43136,7 +43323,11 @@ describe('waitingBackground completion notification and unread state (#5478)', (
     const repo = path.join(dir, 'repo-workflow-count')
     await mkdir(repo, { recursive: true })
 
-    const attentions: Array<{ kind: string; backgroundTasks: number | undefined }> = []
+    const attentions: Array<{
+      kind: string
+      title: string
+      backgroundTasks: number | undefined
+    }> = []
     const hold = makeHoldAgent()
     const clock = 1_764_400_300_000
     const { sessions } = manager(
@@ -43145,8 +43336,8 @@ describe('waitingBackground completion notification and unread state (#5478)', (
         agents: hold.agents,
         now: () => clock,
         events: {
-          attention: (_sessionId, kind, _title, _body, _request, _facts, meta) => {
-            attentions.push({ kind, backgroundTasks: meta?.backgroundTasks })
+          attention: (_sessionId, kind, title, _body, _request, _facts, meta) => {
+            attentions.push({ kind, title, backgroundTasks: meta?.backgroundTasks })
           },
         },
       },
@@ -43195,7 +43386,9 @@ describe('waitingBackground completion notification and unread state (#5478)', (
 
     hold.prompts[0]!.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
     await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
-    expect(attentions).toEqual([{ kind: 'turn-ended', backgroundTasks: 3 }])
+    // The title names the session alone: it is not done.
+    const { title } = sessions.summary(created.id)
+    expect(attentions).toEqual([{ kind: 'turn-ended', title, backgroundTasks: 3 }])
     await sessions.flush()
   })
 
@@ -47239,18 +47432,20 @@ describe('Codex lifecycle sync, root title protection, and OMP model fallback (#
         ).toBe(true)
         expect(diagLogs.some((line) => line.includes('skipping empty thread cache'))).toBe(false)
 
-        // 2. Picking another active model while detached (in both load and resume modes) passes
-        //    allowDetachedModelFallback: true + fallbackModel and renews on the chosen model
-        //    with carried history instead of failing with "Could not restore model" (#6530).
+        // 2. Picking another active model while detached (in both load and resume modes) is kept
+        //    (#10157). The next message passes allowDetachedModelFallback: true + fallbackModel and
+        //    renews on the chosen model with carried history instead of failing with
+        //    "Could not restore model" (#6530).
         await sessions.setConfigOption(sessionId, 'model', altModel)
+        expect(resumeOptionsSeen).toEqual([])
+        await sessions.queue(sessionId, [{ type: 'text', text: 'Follow-up after model deletion' }])
+        await vi.waitFor(() => expect(prompted).toHaveLength(1), { timeout: 10_000 })
         if (mode === 'resume') {
-          expect(resumeOptionsSeen.at(-1)).toMatchObject({
+          expect(resumeOptionsSeen[0]).toMatchObject({
             allowDetachedModelFallback: true,
             fallbackModel: altModel,
           })
         }
-        await sessions.queue(sessionId, [{ type: 'text', text: 'Follow-up after model deletion' }])
-        await vi.waitFor(() => expect(prompted).toHaveLength(1), { timeout: 10_000 })
         await vi.waitFor(() => expect(sessions.summary(sessionId).status).toBe('ready'), {
           timeout: 10_000,
         })
@@ -47440,8 +47635,8 @@ describe('session lifecycle transition serialization (#6331, #6332, #6333)', () 
         point?: { messageId: string; text: string; occurrence: number },
       ) => Promise<{ sessionId: string; config: ConfigOption[] }>
       closeSessionImpl?: (acpId: string) => Promise<void>
-      deleteSessionImpl?: (acpId: string) => Promise<void>
-      archiveSessionImpl?: (acpId: string) => Promise<void>
+      deleteSessionImpl?: (acpId: string) => Promise<UpstreamSync>
+      archiveSessionImpl?: (acpId: string) => Promise<UpstreamSync>
       onPrompt?: (acpId: string, text: string, target: SessionTarget | null, seq: number) => void
     } = {},
   ) {
@@ -47478,7 +47673,7 @@ describe('session lifecycle transition serialization (#6331, #6332, #6333)', () 
       },
       deleteSession: async (acpId: string) => {
         deletedSessions.push(acpId)
-        await options.deleteSessionImpl?.(acpId)
+        return options.deleteSessionImpl?.(acpId)
       },
       ...(options.archiveSessionImpl
         ? { archiveSession: options.archiveSessionImpl, unarchiveSession: async () => {} }
@@ -49125,6 +49320,25 @@ describe('session lifecycle transition serialization (#6331, #6332, #6333)', () 
     )
     await sessions.shutdown()
   })
+
+  it.each(['archive', 'delete'] as const)(
+    'goes through with %s, and says so, when the agent has nothing of the session (#10640)',
+    async (action) => {
+      const missing = async () => 'missing' as const
+      const harness = makeFakeLifecycleHarness({
+        deleteSessionImpl: missing,
+        archiveSessionImpl: missing,
+      })
+      const { sessions } = manager({}, { agents: harness.agents })
+      await sessions.load()
+      const { id } = await sessions.create({ agentId: 'pi', projectPath: dir })
+      const outcome = await withMissingUpstream(() => sessions[action](id))
+      expect(outcome).toEqual({ notFoundIn: ['Pi'] })
+      if (action === 'delete') expect(sessions.has(id)).toBe(false)
+      else expect(sessions.summary(id).archivedAt).not.toBeNull()
+      await sessions.shutdown()
+    },
+  )
 
   it('still takes messages for a sub-session the archive leaves in the list (#9258)', async () => {
     const gate = deferred()
@@ -53751,6 +53965,7 @@ describe('Codex compaction failure model switch recovery (#7200)', () => {
     const agentProviders = {
       getConfig: () => ({ bindings: [{ providerId: 'magpie', mainModel: 'gpt-6.3-astra' }] }),
       getProvider: async (id: string) => (id === 'magpie' ? magpieProvider : null),
+      library: {},
       prepareSessionLaunch: async (input: {
         agentId: AgentId
         providerId: string

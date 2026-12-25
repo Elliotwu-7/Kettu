@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { create } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import { BoundedMap } from '@renderer/lib/bounded-map'
-import { CONTEXT_REFRESH_MS, type ContextReport } from '@shared/context'
+import { CONTEXT_REFRESH_MS, contextKey, type ContextReport } from '@shared/context'
 export type { ContextReport } from '@shared/context'
 import type { ResetSpendCode } from '@shared/agent-host'
 import type { AgentId } from '@shared/thread'
@@ -106,6 +106,10 @@ export interface UsagePage {
   sameTime: UsageSummary | null
   /** The answers it adds up, for narrowing it to one account's computers. */
   byHost: HostSummaries
+  /** The computers whose usage it should hold but does not: away, or without a full answer. */
+  missing: (string | null)[]
+  /** None of its computers answered, so its figures are unknown rather than nothing. */
+  unread: boolean
 }
 
 /** Days the hours of the day cover when the range is one day, whose trend is by hour already. */
@@ -164,9 +168,15 @@ function readUsageView(): UsageViewMode {
   return readJson<unknown>(USAGE_VIEW_STORAGE, 'usage') === 'quota' ? 'quota' : 'usage'
 }
 
+/** A report read on demand. */
+export interface ReadContextReport extends ContextReport {
+  /** The usage the last finished read was for, which the count it gave need not equal. */
+  asked?: string
+}
+
 interface UsageStore {
   /** Each session's last context breakdown. */
-  context: Record<string, ContextReport>
+  context: Record<string, ReadContextReport>
   status: UsageStatus | null
   /** Today's tokens on the window's hosts, for the sidebar; null until read. */
   today: number | null
@@ -301,14 +311,17 @@ export function setUsageHostFilter(hostFilter: string | null): void {
 
 let nextContextRequest = 0
 const contextInFlight = new Map<string, number>()
+/** When each session's last read began, then ended. */
+const contextReadAt = new Map<string, number>()
 
-function setReport(sessionId: string, report: ContextReport): void {
+function setReport(sessionId: string, report: ReadContextReport): void {
   useUsageStore.setState((s) => ({ context: { ...s.context, [sessionId]: report } }))
 }
 
 /** Drops a session's cached context breakdown and invalidates any in-flight context read. */
 export function clearSessionContext(sessionId: string): void {
   contextInFlight.delete(sessionId)
+  contextReadAt.delete(sessionId)
   useUsageStore.setState((s) => {
     if (!(sessionId in s.context)) return s
     const context = { ...s.context }
@@ -317,26 +330,41 @@ export function clearSessionContext(sessionId: string): void {
   })
 }
 
+/** Whether a finished read was for `key`, whatever count it gave. */
+export const answersContext = (report: ReadContextReport | undefined, key: string): boolean =>
+  report !== undefined && (report.key === key || report.asked === key)
+
+/** How long until a session's context may be read again without someone asking for it. */
+export function contextReadWait(sessionId: string): number {
+  const at = contextReadAt.get(sessionId)
+  return at === undefined ? 0 : Math.max(0, at + CONTEXT_REFRESH_MS - Date.now())
+}
+
 /** Reads a report on demand for hosts without a pushed snapshot, or retries a stale snapshot. */
 export function loadContext(sessionId: string, key: string, force = false): void {
   const current = useUsageStore.getState().context[sessionId]
-  const fresh = current?.breakdown && Date.now() - current.breakdown.observedAt < CONTEXT_REFRESH_MS
-  if (current && (current.loading || (!force && fresh && current.key === key && !current.error)))
+  const fresh = contextReadWait(sessionId) > 0
+  if (
+    current &&
+    (current.loading || (!force && fresh && answersContext(current, key) && !current.error))
+  )
     return
+  contextReadAt.set(sessionId, Date.now())
   const requestId = ++nextContextRequest
   contextInFlight.set(sessionId, requestId)
+  // What the last read gave stays as it was until this one ends, its failure included.
   setReport(sessionId, {
-    key,
-    breakdown: current?.breakdown ?? null,
+    ...(current ?? { key: '', breakdown: null, error: null }),
     loading: true,
-    error: null,
   })
   host('sessions.context', { sessionId })
     .then((breakdown) => {
       if (contextInFlight.get(sessionId) !== requestId) return
       contextInFlight.delete(sessionId)
+      contextReadAt.set(sessionId, Date.now())
       setReport(sessionId, {
-        key: breakdown ? `${breakdown.used}/${breakdown.size}` : key,
+        key: breakdown ? contextKey(breakdown) : key,
+        asked: key,
         breakdown,
         loading: false,
         error: null,
@@ -345,8 +373,10 @@ export function loadContext(sessionId: string, key: string, force = false): void
     .catch((error: unknown) => {
       if (contextInFlight.get(sessionId) !== requestId) return
       contextInFlight.delete(sessionId)
+      contextReadAt.set(sessionId, Date.now())
       setReport(sessionId, {
         key,
+        asked: key,
         breakdown: current?.breakdown ?? null,
         loading: false,
         error: errorMessage(error),
@@ -686,10 +716,7 @@ export function setUsageFilters(patch: Partial<UsageFilters>): void {
  * Asks each host and adds up those that answer; only when none does is it a failure, so a host
  * that drops mid-read leaves the rest of All hosts.
  */
-async function readEach<T>(
-  hosts: readonly (string | null)[],
-  read: (hostId: string | null) => Promise<T>,
-): Promise<T[]> {
+async function readEach<H, T>(hosts: readonly H[], read: (host: H) => Promise<T>): Promise<T[]> {
   const settled = await Promise.allSettled(hosts.map(read))
   const answers = settled.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []))
   if (answers.length === 0) {
@@ -708,6 +735,7 @@ export async function loadUsagePage(): Promise<void> {
   const hosts = usageHosts()
   const key = usageKey(hosts)
   const targets = hosts.filter(reachable)
+  let answering = targets
   if (targets.length === 0) {
     pageReadAt = 0
     useUsageStore.setState({
@@ -724,7 +752,7 @@ export async function loadUsagePage(): Promise<void> {
   useUsageStore.setState({ loading: true })
   try {
     let first = page?.key === key ? page.summary.first : null
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; ; pass++) {
       const range = rangeOf(filters.range, today, first)
       const heat = heatmapRange(today, firstDay)
       const compare = comparison(filters.range, range, today, Date.now())
@@ -746,44 +774,51 @@ export async function loadUsagePage(): Promise<void> {
       const clockEnd = window ? addDays(today, 1) : range.to
       const clock = unit === 'hour' ? { from: addDays(clockEnd, -CLOCK_DAYS), to: clockEnd } : range
       const sameTime = compare.kind === 'sameTime' ? compare.range : null
-      const read = async (span: DayRange, boundaries: number[], byHour = false) =>
-        new Map(
-          await readEach(
-            targets,
-            async (hostId) =>
-              [
-                hostId,
-                await hostAt(
-                  hostId,
-                  'usage.summary',
-                  summaryParams(
-                    span,
-                    filters.scope,
-                    boundaries,
-                    byHour ? clock : null,
-                    filters.model,
-                    filters.project,
-                  ),
-                ),
-              ] as const,
-          ),
+      const ask = (
+        hostId: string | null,
+        span: DayRange,
+        boundaries: number[],
+        clock: DayRange | null = null,
+      ) =>
+        hostAt(
+          hostId,
+          'usage.summary',
+          summaryParams(span, filters.scope, boundaries, clock, filters.model, filters.project),
         )
       // All time starts at the first day with usage of this scope, known only from the answer, so
       // its hours are read after it; any other range's along with it.
       const settled = filters.range.kind !== 'all'
-      const [summaries, early, before] = await Promise.all([
-        read(range, starts, true),
-        settled && hourly ? read(range, hourly) : null,
-        sameTime ? read(sameTime, [sameTime.from, sameTime.to]) : null,
-      ])
+      // A computer that fails one of its reads is left out of all: every figure adds up the same.
+      let answers = await readEach(answering, async (hostId) => {
+        const [summary, hours, before] = await Promise.all([
+          ask(hostId, range, starts, clock),
+          settled && hourly ? ask(hostId, range, hourly) : null,
+          sameTime ? ask(hostId, sameTime, [sameTime.from, sameTime.to]) : null,
+        ])
+        return { hostId, summary, hours, before }
+      })
       if (id !== request) return
-      const summary = mergeSummaries([...summaries.values()])
-      if (pass === 0 && rangeOf(filters.range, today, summary.first).from !== range.from) {
-        first = summary.first
+      answering = answers.map((answer) => answer.hostId)
+      const earliest = mergeSummaries(answers.map((answer) => answer.summary)).first
+      if (pass === 0 && rangeOf(filters.range, today, earliest).from !== range.from) {
+        first = earliest
         continue
       }
-      const hours = hourly && (early ?? (await read(range, hourly)))
-      if (id !== request) return
+      if (hourly && !settled) {
+        answers = await readEach(answers, async (answer) => ({
+          ...answer,
+          hours: await ask(answer.hostId, range, hourly),
+        }))
+        if (id !== request) return
+      }
+      const byHost: HostSummaries = {
+        summaries: new Map(answers.map((answer) => [answer.hostId, answer.summary])),
+        hours: new Map(answers.flatMap(({ hostId, hours }) => (hours ? [[hostId, hours]] : []))),
+        sameTime: new Map(
+          answers.flatMap(({ hostId, before }) => (before ? [[hostId, before]] : [])),
+        ),
+      }
+      const summary = mergeSummaries([...byHost.summaries.values()])
       const next: UsagePage = {
         key,
         filters: {
@@ -798,19 +833,23 @@ export async function loadUsagePage(): Promise<void> {
         starts,
         range,
         summary,
-        used: usedBy(summaries),
+        used: usedBy(byHost.summaries),
         hours:
-          unit && hourly && hours
-            ? { unit, starts: hourly, summary: mergeSummaries([...hours.values()]) }
+          unit && hourly
+            ? { unit, starts: hourly, summary: mergeSummaries([...byHost.hours.values()]) }
             : null,
         clock,
         compare,
-        sameTime: before ? mergeSummaries([...before.values()]) : null,
-        byHost: { summaries, hours: hours ?? new Map(), sameTime: before ?? new Map() },
+        sameTime: sameTime ? mergeSummaries([...byHost.sameTime.values()]) : null,
+        byHost,
+        missing: missingFrom(hosts, byHost),
+        unread: false,
       }
       parts = { request: id, page: next }
       keptPages.set(key, next)
-      pageReadAt = startedDirty === dirtyEpoch ? Date.now() : 0
+      // One that could not be read is asked again on the next visit.
+      const whole = targets.every((hostId) => byHost.summaries.has(hostId))
+      pageReadAt = whole && startedDirty === dirtyEpoch ? Date.now() : 0
       if (isUnfilteredTilePage(next.filters)) {
         const snapshot = tileFromSummary(key, next.summary, next.starts, next.today)
         keptTiles.set(key, snapshot)
@@ -832,6 +871,14 @@ export async function loadUsagePage(): Promise<void> {
   } catch (error) {
     if (id === request) useUsageStore.setState({ loading: false, error: errorMessage(error) })
   }
+}
+
+/** The hosts shown whose usage is not among the answers. */
+function missingFrom(
+  hosts: readonly (string | null)[],
+  { summaries }: HostSummaries,
+): (string | null)[] {
+  return hosts.filter((hostId) => !summaries.has(hostId))
 }
 
 /** Each answering host's agents with usage in the range, as `UsagePage.used` holds them. */
@@ -927,6 +974,7 @@ async function readHostPart(hostId: string | null): Promise<void> {
   const shown = base.page
   const moved = rangeOf(shown.filters.range, shown.today, merged.first).from !== shown.range.from
   if (moved || (shown.hours && byHour.size === 0)) return readPage()
+  const answers: HostSummaries = { summaries, hours: byHour, sameTime: sameTimes }
   const next: UsagePage = {
     ...shown,
     summary: merged,
@@ -936,11 +984,12 @@ async function readHostPart(hostId: string | null): Promise<void> {
       summary: mergeSummaries([...byHour.values()]),
     },
     sameTime: shown.sameTime && mergeSummaries([...sameTimes.values()]),
-    byHost: { summaries, hours: byHour, sameTime: sameTimes },
+    byHost: answers,
+    missing: missingFrom(usageHosts(), answers),
   }
   base.page = next
   keptPages.set(next.key, next)
-  if (startedDirty === dirtyEpoch) pageReadAt = Date.now()
+  if (startedDirty === dirtyEpoch && !next.missing.some(reachable)) pageReadAt = Date.now()
   if (isUnfilteredTilePage(next.filters)) {
     const snapshot = tileFromSummary(next.key, next.summary, next.starts, next.today)
     keptTiles.set(next.key, snapshot)

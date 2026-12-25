@@ -125,6 +125,8 @@ export type RelayReport =
     }
   | {
       state: 'signed_out'
+      /** Why the host can use no account at all; absent when signing in is all it takes. */
+      accountProblem?: string
       own?: OwnRelayReport
       ownRelays?: OwnRelayReport[]
       mode?: RelayRoutingMode
@@ -186,6 +188,8 @@ export function relayReport(options: {
   /** The Kettu relay may be used here: Kettu's services are on. */
   cloud: boolean
   signedIn: boolean
+  /** Why the host can use no account at all, or null. */
+  accountProblem?: string | null
   relays: RelayStatus[]
   officialRelays?: RelayStatus[]
   communityRelays?: RelayStatus[]
@@ -235,7 +239,8 @@ export function relayReport(options: {
     return { state: 'off', ...meta }
   }
   if (!options.signedIn) {
-    return { state: 'signed_out', ...meta }
+    const { accountProblem } = options
+    return { state: 'signed_out', ...(accountProblem ? { accountProblem } : {}), ...meta }
   }
   const officialConnected = options.relays.some((r) => r.connection.state === 'connected')
   const authProblem = !officialConnected && options.authProblem ? options.authProblem : undefined

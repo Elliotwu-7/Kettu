@@ -104,6 +104,7 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'sessions.trustGeminiFolder',
   'control.answerAsk',
   'browser.answerOrigin',
+  'artifacts.edits',
   'browser.tabs',
   'browser.reportTabs',
   'browser.bind',
@@ -138,6 +139,7 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'ssh.revokeLease',
   'ssh.stopForward',
   'ssh.cancelDraftProbe',
+  'git.cancelGraph',
   'ssh.claimSignIn',
   'ssh.answerSignIn',
 ])

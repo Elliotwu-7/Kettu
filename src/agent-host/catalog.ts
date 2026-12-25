@@ -69,7 +69,7 @@ import { TRAE } from './agents/trae'
 import { VTCODE } from './agents/vtcode'
 import { ZCODE } from './agents/zcode'
 import { listArchiveInstalls, programPath, type InstalledArchive } from './archive-install'
-import type { BinaryInstalls } from './binary-install'
+import { npmShimUpdateCommand, type BinaryInstalls } from './binary-install'
 import {
   commandOf,
   fileState,
@@ -78,7 +78,9 @@ import {
   type InstalledPackage,
 } from './chosen-program'
 import type { AdapterLookup } from './codex-binary'
+import type { AgentConnection } from './connection'
 import { isDesktopAppBinary } from './desktop-app-binary'
+import type { HostedContext } from './driver'
 import { findCommand, findCommands, needsShell, type Env } from './find-command'
 import { inNpmRange, usable, type HarnessRule } from './harness-manifest'
 import { t, type HostKey } from './i18n'
@@ -89,6 +91,8 @@ import {
   isNodeScriptFile,
   packageCli,
   resolveNodeScriptCli,
+  SHIM_LIMIT,
+  shimTarget,
   type AdapterCli,
   type CliFiles,
   type CliProbe,
@@ -193,6 +197,12 @@ export interface AgentDefinition {
   registryId: string
   /** The plugin that added it, for one that is not Kettu's own. */
   plugin?: NonNullable<AgentStatus['plugin']>
+  /** The account elsewhere an external Bot stands for; no list of agents shows one. */
+  external?: {
+    connect(context: HostedContext): AgentConnection
+    /** It listens for what the assistant sends on its own, so it does not stop while idle. */
+    keepRunning(): boolean
+  }
   /** Variables its process gets and no command line shows, since they may hold secrets. */
   launchEnv?: Readonly<Record<string, string>>
   /** The protocol it speaks; ACP when not given. */
@@ -995,6 +1005,8 @@ function cliProblem(
         reason: {
           kind: 'cannot-run',
           why: t('detect.why.versionUnread', { command: cli.command, reason: problem.reason }),
+          ...(problem.output ? { output: problem.output } : {}),
+          ...(problem.cause ? { cause: problem.cause } : {}),
         },
       }
     case 'too-old':
@@ -1069,6 +1081,22 @@ function checkUserCli(
     }
   }
   return { found: { ...found, installed } }
+}
+
+/** `missing`, naming the npm command that replaces a Windows shim with the native program. */
+async function withNpmUpdate(
+  def: AgentDefinition,
+  missing: Detection,
+  files: CliFiles,
+): Promise<Detection> {
+  if (missing.state === 'available' || !def.installs) return missing
+  const { path: shim, problem } = missing.cli ?? {}
+  if (!shim || problem?.kind !== 'unsupported' || problem.reason !== 'windows-shim') return missing
+  const text = await files.readText(shim, SHIM_LIMIT).catch(() => null)
+  const target = text === null ? null : shimTarget(text, shim)
+  const command = target && npmShimUpdateCommand(def.installs, shim, target)
+  if (!command) return missing
+  return { ...missing, detail: t('detect.cliWindowsShimNpm', { detail: missing.detail, command }) }
 }
 
 /** What every launch of the harness's own program adds. */
@@ -1430,7 +1458,7 @@ async function detectInstall(def: AgentDefinition, ctx: DetectContext): Promise<
         if ('missing' in found) return found.missing
         const { runs, result } = await check(found.found)
         current = runs.current
-        if ('missing' in result) return result.missing
+        if ('missing' in result) return withNpmUpdate(def, result.missing, files)
         cli = result.found
       }
       // A library runs in the host, so the user's Node.js only runs npm, to install it.

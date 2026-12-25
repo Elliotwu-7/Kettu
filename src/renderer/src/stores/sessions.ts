@@ -30,6 +30,7 @@ import {
   compareSortableSidebarRows,
   isGloballyPinned,
   isProjectPinned,
+  isSidebarPinned,
   latestActivityOf,
   type SortableSidebarRow,
 } from '@shared/session-pin'
@@ -993,6 +994,18 @@ export function childSummaries(
   parentId: string,
 ): readonly SessionSummary[] {
   return indexOf(byId as Record<string, SessionSummary>).byParent.get(parentId) ?? EMPTY_SUMMARIES
+}
+
+/** A session's sub-agents with those they started, which belong to it too; no archived ones. */
+export function sessionSubagents(
+  childrenOf: (parentId: string) => readonly SessionSummary[],
+  sessionId: string,
+): SessionSummary[] {
+  return childrenOf(sessionId).flatMap((child) =>
+    child.origin === 'subagent' && !child.archivedAt
+      ? [child, ...sessionSubagents(childrenOf, child.id)]
+      : [],
+  )
 }
 
 /** O(1) 获取各主机当前运行中（非归档、非子 Agent）的会话计数映射。 */
@@ -2762,7 +2775,7 @@ export interface SessionNode {
    * too, by when they were created.
    */
   children: SessionNode[]
-  /** The agent's sub-agents of this session, which its row shows as a badge rather than as rows. */
+  /** The agent's sub-agents of this session, theirs included, shown as a badge, not as rows. */
   subagents: SessionSummary[]
   /** Pending permission requests here, in its sub-agents and in its sub-sessions. */
   permissionCount: number
@@ -3228,7 +3241,7 @@ function buildTree(
     return {
       summary,
       children: nested,
-      subagents: kids(summary.id).filter((child) => child.origin === 'subagent'),
+      subagents: sessionSubagents(kids, summary.id),
       permissionCount: own.permissionCount + nested.reduce((n, k) => n + k.permissionCount, 0),
       running: own.running || nested.some((k) => k.running),
       own,
@@ -3404,7 +3417,12 @@ function foldBotWork(rows: SidebarRow[], projectKey: string): SidebarRow[] {
 function toSortableRow(row: SidebarRow, needTitle = true): SortableSidebarRow {
   return {
     id: row.id,
-    projectPinned: row.kind === 'session' && isProjectPinned(row.node.summary),
+    projectPinned:
+      (row.kind === 'session' && isProjectPinned(row.node.summary)) ||
+      (row.kind === 'task' && isProjectPinned(row.task)),
+    sidebarPinned:
+      (row.kind === 'session' && isSidebarPinned(row.node.summary)) ||
+      (row.kind === 'task' && isSidebarPinned(row.task)),
     pinnedAt: rowPinnedAt(row),
     updatedAt: rowUpdatedAt(row),
     createdAt: rowCreatedAt(row),
@@ -4319,7 +4337,8 @@ function isFrontVisibleInSidebar(
 
 /**
  * The list's one Tab stop: the row in front while the list shows it, a session's, a task's or a
- * step's; otherwise the first group header, then no stop at all while the list has no rows.
+ * step's; otherwise the first pinned row or group header, then no stop at all while the list has
+ * no rows.
  */
 export function sidebarTabStop(
   view: SidebarView,
@@ -4423,7 +4442,7 @@ export function sidebarTabStop(
           })),
     )
   // With per-host pins under host headings, each host's heading takes the stop for its pins;
-  // otherwise the pins have no heading, so their first folder takes it.
+  // otherwise the pins have no heading, so their first folder takes it, or without one their first row.
   if (!pinsUnderHost(view) && hasPins(hosts)) {
     const folder = pinnedFolders(visibleProjects, noProjects, hosts).find((entry) =>
       entry.project ? !hasFilters || projectHasRows(entry.project) : noProjectHasRows(entry.hostId),
@@ -4431,6 +4450,24 @@ export function sidebarTabStop(
     if (folder) {
       return { kind: 'group', key: folder.project?.path ?? noProjectGroup(folder.hostId) }
     }
+    const row = sortedSidebarRows(
+      pinnedTree(byId).filter(shown),
+      pinnedTasks(tasks).filter(shownTask),
+      pinnedSessionSort(noProjects),
+      pinnedSessionOrder(noProjects),
+      'bottom',
+    ).find((entry) => {
+      const host =
+        entry.kind === 'session'
+          ? hostOfSession(entry.node.summary)
+          : entry.kind === 'task'
+            ? hostOfPath(entry.task.projectPath)
+            : null
+      return (
+        !hasFilters || matchesSidebarStatusFilters(entry, statusFilters, { away: isHostAway(host) })
+      )
+    })
+    if (row) return { kind: 'session', id: row.id }
   }
   let firstStopKey: string | undefined
   for (const hostId of hosts) {

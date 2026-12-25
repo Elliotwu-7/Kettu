@@ -1,6 +1,7 @@
 // 计算侧边栏 Bot 卡片的展示内容：实时状态行、空闲摘要（最新回复/职责）、活跃时间、未读对话与模型短名。
 
 import type { SessionSummary } from '@shared/agent-host'
+import { orderBotChats, type BotChatOrder } from '@shared/bot-chat-order'
 import { botDeliveryWaits } from '@shared/bot-delivery'
 import {
   resolveBotWorkingHost,
@@ -26,7 +27,7 @@ import {
   splitQualifier,
 } from '@renderer/features/session/composer/model-list'
 import { folderStatusCounts } from './folder-status'
-import type { RowStatus } from './row-status'
+import type { Background, RowStatus } from './row-status'
 
 /** 跨主机任务正在执行或等待的目标电脑信息。 */
 export type BotLineHost = BotSidebarWorkingHost
@@ -46,6 +47,8 @@ export type BotLine =
   | { kind: 'done'; title: string }
   /** 已暂停：不再接收新活，待当前进行中的收尾。 */
   | { kind: 'paused'; finishing: number }
+  /** An external Bot whose account cannot be talked to now. */
+  | { kind: 'external'; state: 'signed_out' | 'unreachable' }
   | { kind: 'idle' }
 
 /** 空闲态展示的高可读摘要，告别单调的「Idle」。 */
@@ -141,6 +144,8 @@ export function botRowLine(
 
   const working = activeRows.filter((r) => r.status === 'running' || r.status === 'received')
   if (bot.paused) return { kind: 'paused', finishing: working.length }
+  const account = bot.externalState?.state
+  if (account && account !== 'ready') return { kind: 'external', state: account }
   const queued = activeRows.filter((r) => r.status === 'queued')
   if (working.length > 0 || queued.length > 0 || bot.status === 'running' || live?.isLiveWorking) {
     // 仅当全部进行中的任务都跨机落在同一台非所属电脑上时才附带电脑名。
@@ -283,18 +288,13 @@ export function sortBotSidebarChats(
   bot: BotView,
   openChats: readonly BotChat[],
   sessionsById: Record<string, SessionSummary>,
+  order?: BotChatOrder,
 ): BotChat[] {
-  const defaultChat = botDefaultChat(bot)
-  const defaultId = defaultChat?.id ?? null
   const atOf = (chat: BotChat) => {
     const summary = chat.sessionId ? sessionsById[chat.sessionId] : undefined
     return Math.max(chat.updatedAt, summary?.lastTurn?.endedAt ?? summary?.updatedAt ?? 0)
   }
-  return [...openChats].sort((a, b) => {
-    if (a.id === defaultId && b.id !== defaultId) return -1
-    if (b.id === defaultId && a.id !== defaultId) return 1
-    return atOf(b) - atOf(a)
-  })
+  return orderBotChats(openChats, botDefaultChat(bot)?.id ?? null, order, atOf)
 }
 
 const AGENT_PREFIX: Partial<Record<AgentId, RegExp>> = {
@@ -338,7 +338,7 @@ export function formatBotModelShort(
 /**
  * 聚合 Bot 卡片顶栏状态标：
  * 等待审批/失败/运行聚合 Bot 及其工作树，但未读严格以 `unreadState`（Bot 自身 + 开放对话）
- * 为唯一事实源，彻底避免隐藏的 `bot_work` 幽灵未读锁死蓝点。
+ * 为唯一事实源，彻底避免隐藏的 `bot_work` 幽灵未读锁死蓝点。`background` 为本行代表的对话与工作仍在后台进行的部分。
  */
 export function botStatus(
   bot: BotView,
@@ -346,6 +346,7 @@ export function botStatus(
   unreadState: Pick<BotUnreadState, 'hasUnread'>,
   away: boolean,
   live?: BotLiveSidebarState,
+  background: Background | null = null,
 ): RowStatus {
   const counts = folderStatusCounts(tree, { away })
   if (away) {
@@ -359,16 +360,21 @@ export function botStatus(
       unread: false,
     }
   }
+  // Work left behind by a turn shows as such, unless something else runs too.
+  const onlyPending =
+    live !== undefined && live.liveWorkingCount > 0 && live.liveForegroundCount === 0
   const running =
     !bot.paused &&
-    ((counts?.running ?? 0) > 0 || bot.status === 'running' || Boolean(live?.isLiveWorking))
+    ((counts?.running ?? 0) > 0 ||
+      (!onlyPending && (bot.status === 'running' || Boolean(live?.isLiveWorking))))
   return {
     waiting: Math.max(counts?.waiting ?? 0, bot.needsYouCount, live?.liveWaitingCount ?? 0),
-    failed: !running && (counts?.failed ?? 0) > 0,
+    // Older hosts do not say, so there the work sessions still open do.
+    failed: !running && (bot.workFailed ?? (counts?.failed ?? 0) > 0),
     // Paused Bot avatars show their own paused state; the primary slot does not show running.
     running,
     interrupted: !running && (counts?.interrupted ?? 0) > 0,
-    background: null,
+    background: running || bot.paused ? null : background,
     starting: (counts?.starting ?? 0) > 0,
     unread: unreadState.hasUnread,
   }

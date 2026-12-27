@@ -18,9 +18,10 @@ import { uiScale } from '@renderer/lib/ui-scale'
 import { useFindMatches, useFindRevealGroupNonce, useFindRevealedId } from '@renderer/stores/find'
 import { useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { isFresh, useThreadsStore } from '@renderer/stores/threads'
+import { coveredMs } from '../tool-times'
 import { useEntryAnimation } from '../use-thread'
 import { NoticeEntry } from './basic'
-import { GeneratedImageGallery } from './generated-images'
+import { DrawnGallery } from './generated-images'
 import {
   labelText,
   runLabels,
@@ -152,11 +153,13 @@ const OpenedStep = memo(function OpenedStep({
   glyph: IconSvgElement
   projectPath: string
   labels: Partial<ToolCallLabels>
+  note?: string
   rail: boolean
   /** Mounted after the run's first open, below the window, so it takes no entrance. */
   late: boolean
   /** A step just arrived after it, which its rail draws down to. */
   leads: boolean
+  asked: number
 }) {
   const entry = useThreadsStore((s) => s.replicas[sessionId]?.state?.byId[entryId])
   if (!entry) return null
@@ -184,6 +187,7 @@ export const RunGroup = memo(function RunGroup({
   sessionId,
   entryIds,
   projectPath,
+  agentName,
   latest,
   fold,
 }: RunGroupProps) {
@@ -252,6 +256,14 @@ export const RunGroup = memo(function RunGroup({
     }
   }, [shownSteps])
 
+  // The step whose error was asked for from its picture's place, and how often one was.
+  const [asked, setAsked] = useState<{ id: string | null; times: number }>({ id: null, times: 0 })
+  const showError = (id: string): void => {
+    const hide = groupOpen && asked.id === id
+    open(!hide)
+    setAsked({ id: hide ? null : id, times: asked.times + 1 })
+  }
+
   const [windowed, setWindowed] = useState(false)
   const [wasOpened, setWasOpened] = useState(false)
   if (opened && !wasOpened) {
@@ -295,6 +307,9 @@ export const RunGroup = memo(function RunGroup({
     // The time the run took, when this window saw each of its steps start and end.
     let total = 0
     let known = true
+    // Pictures are mostly made side by side.
+    const drawn: { startedAt: number; durationMs: number }[] = []
+    const draws = new Set(snapshot.drawn.map((tile) => tile.entryId))
     for (const item of snapshot.items) {
       if (
         item.kind === 'thought' &&
@@ -305,12 +320,17 @@ export const RunGroup = memo(function RunGroup({
       } else if (item.kind === 'tool') {
         const duration = item.facts?.duration
         const startedAt = item.facts?.startedAt
-        if (duration !== undefined) total += duration
+        if (duration !== undefined && draws.size > 1 && draws.has(item.id)) {
+          if (startedAt === undefined) known = false
+          else drawn.push({ startedAt, durationMs: duration })
+        } else if (duration !== undefined) total += duration
         else if (!summary.running || startedAt === undefined) known = false
       } else if (item.kind !== 'memory' && item.kind !== 'notice') {
         known = false
       }
     }
+
+    total += coveredMs(drawn)
 
     const icons: { key: string; icon: ReactNode }[] = []
     const seenGlyphs: IconSvgElement[] = []
@@ -340,6 +360,25 @@ export const RunGroup = memo(function RunGroup({
       ) : undefined,
     [sessionId, snapshot.pictures],
   )
+
+  // Where one run draws with several tools, each row says which it used.
+  const servers = useMemo(
+    () => new Map(snapshot.drawn.map((tile) => [tile.entryId, tile.server])),
+    [snapshot.drawn],
+  )
+  const mixed = new Set(servers.values()).size > 1
+  const toolNote = (id: string): string | undefined =>
+    mixed && servers.has(id)
+      ? (servers.get(id) ?? t('drawing.own', { agent: agentName }))
+      : undefined
+  const drawnLabels = useMemo(
+    () => ({ ...labels, failedCount: (count: number) => t('drawing.failedCount', { count }) }),
+    [labels, t],
+  )
+  const failedSteps = snapshot.items.filter((item) => item.facts?.status === 'error')
+  const onlyDrawingsFailed =
+    failedSteps.length > 0 &&
+    failedSteps.every(({ step }) => step?.kind === 'tool' && step.drawn !== undefined)
 
   const card = (index: number, folded: boolean, late = false) => {
     const item = snapshot.items[index]!
@@ -372,8 +411,10 @@ export const RunGroup = memo(function RunGroup({
         entryId={item.id}
         projectPath={projectPath}
         labels={labels}
+        note={toolNote(item.id)}
         rail={grouped}
         late={late}
+        asked={asked.id === item.id ? asked.times : 0}
         leads={
           index + 1 < snapshot.items.length && isFresh(sessionId, snapshot.items[index + 1]!.id)
         }
@@ -401,11 +442,21 @@ export const RunGroup = memo(function RunGroup({
     ongoing && !progress.running && snapshot.items.at(-1)?.kind === 'thought'
       ? snapshot.lastThoughtTitle
       : null
+  const pending = snapshot.drawn.filter((tile) => tile.state === 'drawing').length
+  const drawing =
+    pending > 0 && snapshot.drawn.some((tile) => tile.entryId === progress?.entryId)
+      ? { count: snapshot.drawn.length, ready: snapshot.drawn.length - pending }
+      : null
+  const runningNote = drawing
+    ? drawing.ready > 0 && t('drawing.ready', { count: drawing.ready })
+    : ongoing && progress.done > 0 && t('summary.done', { done: progress.done })
   const runningLabel = !ongoing
     ? label
-    : thinking
-      ? `${callText}${t('summary.separator')}${thinking}`
-      : callText
+    : drawing && drawing.count > 1
+      ? t('drawing.makingMany', { count: drawing.count })
+      : thinking
+        ? `${callText}${t('summary.separator')}${thinking}`
+        : callText
 
   // The fold's rows go before the step they came before; one whose step is gone goes last.
   const rowsBefore = new Map<string | null, ReactNode[]>()
@@ -439,7 +490,7 @@ export const RunGroup = memo(function RunGroup({
           steps.at(-1) === snapshot.items.length - 1 ||
           steps.some((index) => {
             const { id } = snapshot.items[index]!
-            return id === revealedId || matched.has(id)
+            return id === revealedId || id === asked.id || matched.has(id)
           })
         }
       >
@@ -466,21 +517,22 @@ export const RunGroup = memo(function RunGroup({
   endBlock()
   children.push(...(rowsBefore.get(null) ?? []))
 
-  const showGeneratedGallery = !groupOpen && snapshot.generatedPictures.length > 0
-
   return (
     <>
       <ToolCallGroup
-        className={cn('min-w-0', animation, opening && 'ks-run-opening')}
+        className={cn(
+          'min-w-0',
+          animation,
+          opening && 'ks-run-opening',
+          drawing !== null && 'ks-drawn-run',
+        )}
         label={label}
         runningLabel={runningLabel}
-        runningNote={
-          ongoing && progress.done > 0 ? t('summary.done', { done: progress.done }) : undefined
-        }
+        runningNote={runningNote || undefined}
         runningAnnouncement={labels.usingTools}
         ongoing={ongoing}
         chevron="before"
-        labels={labels}
+        labels={onlyDrawingsFailed ? drawnLabels : labels}
         time={computed.known}
         duration={computed.summary.running ? undefined : computed.total}
         icons={computed.icons}
@@ -490,11 +542,12 @@ export const RunGroup = memo(function RunGroup({
       >
         {children}
       </ToolCallGroup>
-      {showGeneratedGallery && (
-        <GeneratedImageGallery
+      {snapshot.drawn.length > 0 && (
+        <DrawnGallery
           sessionId={sessionId}
-          pictures={snapshot.generatedPictures}
+          tiles={snapshot.drawn}
           className={animation}
+          onShowError={showError}
         />
       )}
     </>

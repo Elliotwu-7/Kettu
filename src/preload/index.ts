@@ -9,7 +9,7 @@ import { REMOTE_DESKTOP_METHODS, type RemoteDesktopEvent } from '@shared/remote-
 import { hostRequestLimit } from '@shared/host-request-limits'
 import { filePaths } from './attachments'
 import { HostsClient } from './hosts-client'
-import { hostTransport, invoke, send, subscribe } from './ipc'
+import { followSilentHost, hostTransport, invoke, send, subscribe } from './ipc'
 import { PortClient, type ClientPort } from './port-client'
 import { openRemoteDesktopBinaryViewer, ownClipboard } from './rd-viewer'
 
@@ -20,6 +20,8 @@ const agents = new PortClient<HostEvent>({
   lazy: false,
   limitMs: hostRequestLimit,
 })
+
+const onSilentHost = followSilentHost()
 
 const requestHost = agents.request.bind(agents) as AgentsApi['request']
 
@@ -75,6 +77,7 @@ ipcRenderer.on('app:confirm-quit', (_, request: QuitRequest) => {
     return
   }
   for (const listener of quitListeners) listener(request)
+  send('app:confirm-quit-shown', request.id)
 })
 
 // A command can arrive before the page subscribes, for example from a notification that
@@ -183,6 +186,7 @@ const api: KettuApi = {
     bundleIconStatus: () => invoke('app:bundle-icon-status'),
     captureRect: (rect) => invoke('app:capture-rect', rect),
     respondQuit: (id, answer) => invoke('app:respond-quit', id, answer),
+    restart: () => invoke('app:restart'),
     onConfirmQuit: (listener) => {
       quitListeners.add(listener)
       return () => {
@@ -254,7 +258,8 @@ const api: KettuApi = {
     status: () => invoke('remote:status'),
     pair: () => invoke('remote:pair'),
     closePairing: (codeId) => invoke('remote:pair-close', codeId),
-    answerPairing: (codeId, add, name) => invoke('remote:pair-answer', codeId, add, name),
+    answerPairing: (codeId, add, name, attempt) =>
+      invoke('remote:pair-answer', codeId, add, name, attempt),
     createShortCode: (link, expiresAt) => invoke('remote:short-code-create', link, expiresAt),
     redeemShortCode: (code) => invoke('remote:short-code-redeem', code),
     revokeShortCode: (code) => invoke('remote:short-code-revoke', code),
@@ -363,6 +368,8 @@ const api: KettuApi = {
     updateSsh: (id) => invoke('hosts:update-ssh', id),
     changeSsh: (id, address) => invoke('hosts:change-ssh', id, address),
     reconnect: (id) => invoke('hosts:reconnect', id),
+    setSshStartup: (id, startup) => invoke('hosts:set-ssh-startup', id, startup),
+    setSshIdleTimeout: (id, minutes) => invoke('hosts:set-ssh-idle-timeout', id, minutes),
     uninstall: (id, data) => invoke('hosts:uninstall', id, data),
     wslDistros: () => invoke('hosts:wsl-distros'),
     addWsl: (distro, startup) => invoke('hosts:add-wsl', distro, startup ?? 'on_launch'),
@@ -490,6 +497,8 @@ const api: KettuApi = {
     chooseAgentFolder: () => invoke('dialog:choose-agent-folder'),
     chooseMcpbFile: () => invoke('dialog:choose-mcpb-file'),
     chooseExtensionFile: () => invoke('dialog:choose-extension-file'),
+    // Only a drop yields a File with a path, so a page names none itself.
+    droppedPath: (file) => filePaths([file], pathOf)[0] || null,
     choosePublishZip: () => invoke('dialog:choose-publish-zip'),
     choosePath: (kind, current = null) => invoke('dialog:choose-path', kind, current),
     chooseMigrationFolder: (defaultPath = null) =>
@@ -585,6 +594,7 @@ const api: KettuApi = {
     status: () => invoke('computer:status'),
     requestPermission: (kind) => invoke('computer:request-permission', kind),
     appIcon: (path) => invoke('computer:app-icon', path),
+    pickApp: () => invoke('computer:pick-app'),
   },
   fileAccess: {
     status: () => invoke('file-access:status'),
@@ -663,6 +673,7 @@ const api: KettuApi = {
     externalRevokeTab: (id, targetId) => invoke('browser:external-revoke-tab', id, targetId),
     externalFocusTab: (targetId) => invoke('browser:external-focus-tab', targetId),
     externalCloseTab: (id, targetId) => invoke('browser:external-close-tab', id, targetId),
+    externalCloseAllTabs: (id) => invoke('browser:external-close-all-tabs', id),
     externalRegisterHost: () => invoke('browser:external-register-host'),
     externalSetDefaultInstance: (instanceId) =>
       invoke('browser:external-set-default-instance', instanceId),
@@ -730,6 +741,7 @@ const api: KettuApi = {
     request: (method, params) => agents.request(method, params),
     onEvent: (listener) => agents.onEvent(listener),
     onConnection: (listener) => agents.onConnection(listener),
+    onSilent: onSilentHost,
     restart: () => invoke('agent-host:restart'),
   } as AgentsApi,
   providers: {

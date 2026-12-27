@@ -4,6 +4,7 @@
 
 import {
   findDocumentHeadTarget,
+  findForbiddenSandboxedResourceTag,
   injectSandboxedHtmlHead,
   safeInlineJson,
 } from './sandbox-html-inject'
@@ -86,8 +87,11 @@ export const GENUI_SANDBOX_CSP =
   "img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; " +
   "base-uri 'none'; frame-src 'none'; object-src 'none'"
 
-/** Upper bound in UTF-8 bytes for an assembled Tier-2 GenUI HTML document registered with main. */
-export const GENUI_FRAME_MAX_HTML_BYTES = 512 * 1024
+/**
+ * Upper bound in UTF-8 bytes for the assembled document of a card registered with main: a page of
+ * an agent's own, or one from the Marketplace with its pictures and fonts in it.
+ */
+export const GENUI_FRAME_MAX_HTML_BYTES = 4 * 1024 * 1024
 
 export type GenUiScalar = string | number | boolean | null
 export type GenUiValue = GenUiScalar | string[]
@@ -1828,11 +1832,19 @@ export function validateGenUiHtml(input: unknown): GenUiValidationResult<string>
       error: `html exceeds ${GENUI_LIMITS.maxHtmlBytes} bytes (use create_artifact for larger pages).`,
     }
   }
-  if (/<script\b[^>]*\bsrc\s*=/i.test(input)) {
+  const forbidden = findForbiddenSandboxedResourceTag(input)
+  if (forbidden === 'script') {
     return {
       ok: false,
       error:
         'External <script src="..."> tags are blocked in inline GenUI sandboxes; inline your JS/SVG/Canvas or use create_artifact.',
+    }
+  }
+  if (forbidden === 'frame_or_object') {
+    return {
+      ok: false,
+      error:
+        'External frames, embeds, and objects (<iframe/frame/embed src>, <object data>) stay empty in offline sandboxes. Draw it inline with HTML/SVG/Canvas, or share the link in your reply.',
     }
   }
   return { ok: true, value: input }

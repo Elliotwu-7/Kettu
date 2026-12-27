@@ -6,6 +6,7 @@ import {
   type WindowKind,
   type WindowParts,
 } from '@shared/plan-limits'
+import { formatExactMessageTime } from '@shared/message-time'
 import type { TokenUnit } from '@shared/settings'
 import { formatCompactAgo } from '@shared/sidebar-activity-time'
 import { formatCostAxis, USD_FORMAT } from '@shared/usage-trend-layout'
@@ -177,6 +178,15 @@ export function resetTime(at: number, now = Date.now()): string {
   return days > 0 && days <= 6 ? format().weekdayClock.format(at) : format().monthDay.format(at)
 }
 
+/** When a scheduled job next triggers: clock time today, weekday+time within six days, date+time beyond. */
+export function scheduledTime(at: number, now = Date.now()): string {
+  const days = daysAhead(at, now)
+  if (days === 0) return format().clock.format(at)
+  return days > 0 && days <= 6
+    ? format().weekdayClock.format(at)
+    : format().monthDayClock.format(at)
+}
+
 /** `resetTime` for a tag that has little room: the weekday alone within six days. */
 export function resetDay(at: number, now = Date.now()): string {
   const days = daysAhead(at, now)
@@ -185,7 +195,7 @@ export function resetDay(at: number, now = Date.now()): string {
 }
 
 export function fullTime(at: number): string {
-  return format().full.format(at)
+  return formatExactMessageTime(at, currentLocale())
 }
 
 /** The calendar date with the year: "Dec 31, 2026", "2026年12月31日". */
@@ -231,6 +241,18 @@ export function shortDuration(ms: number): string {
   const m = Math.floor(s / 60)
   if (m < 60) return i18n.t('time.minutesSecondsShort', { m, s: s % 60 })
   return i18n.t('time.hoursMinutesShort', { h: Math.floor(m / 60), m: m % 60 })
+}
+
+/** Seconds under a minute, then whole minutes, then hours and minutes: "22s", "4m", "1h 5m". */
+export function compactDuration(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 1000) return ''
+  const s = Math.floor(ms / 1000)
+  if (s < 60) return i18n.t('time.secondsShort', { s })
+  const totalMinutes = Math.round(s / 60)
+  if (totalMinutes < 60) return i18n.t('time.minutesCompact', { m: totalMinutes })
+  const h = Math.floor(totalMinutes / 60)
+  const m = totalMinutes % 60
+  return m === 0 ? i18n.t('time.hoursCompact', { h }) : i18n.t('time.hoursMinutesShort', { h, m })
 }
 
 /**

@@ -6,8 +6,12 @@ import {
   showsFailure,
   type SessionSummary,
 } from '@shared/agent-host'
+import { shownModelParts, type ModelLine } from '@shared/model-line'
+import type { ModelOrigin } from '@shared/provider-model-display'
 import type { ModelProvider } from '@shared/providers'
 import type { TokenUnit } from '@shared/settings'
+import { sessionKey } from '@shared/session-keys'
+import { taskNeedKey } from '@shared/task-workbench'
 import {
   canRunWorkflowSteps,
   isLocalHostAlias,
@@ -21,12 +25,12 @@ import {
   type Workflow,
   type StepPick,
   type StuckReason,
-  type TaskNeed,
   type TaskStepSummary,
   type TaskSummary,
   type TaskView,
 } from '@shared/workflow'
 import type { AgentId } from '@shared/thread'
+import { lineOrigin } from '@renderer/features/agents/model-origins'
 import { resolveProviderChoiceLabel } from '@renderer/features/session/new-session/start-options'
 import { pickNames, type PickNames } from '@renderer/features/session/new-session/workflow-picks'
 import { joinBackground, type RowStatus } from '@renderer/features/sidebar/row-status'
@@ -184,13 +188,15 @@ export function modelTextOf(
 
 const NO_MODEL: PickNames = { model: null, origin: null, effort: null }
 
-/** "Claude Code · Sonnet 5.5 · Medium", as far as each is known. */
+/** "Claude Code · Sonnet 5.5 · Medium", as the user arranged the model, as far as each is known. */
 export function pickLine(
+  line: ModelLine,
   pick: StepPick,
   hostId: string | null,
-  text: { model: string | null; origin?: string | null; effort: string | null },
+  text: { model: string | null; origin?: ModelOrigin | null; effort: string | null },
 ): string {
-  return [agentName(pick.agentId, hostId), text.origin, text.model, text.effort]
+  const known = { model: text.model, effort: text.effort, source: lineOrigin(line, text.origin) }
+  return [agentName(pick.agentId, hostId), ...shownModelParts(line).map((part) => known[part])]
     .filter(Boolean)
     .join(t('separator'))
 }
@@ -380,7 +386,9 @@ export function openStepSession(
   stepHostId?: string | null,
   stepProjectPath?: string | null,
 ): void {
-  const existing = useSessionsStore.getState().byId[sessionId]
+  const targetId = stepHostId ? sessionKey(stepHostId, sessionId) : sessionId
+  const byId = useSessionsStore.getState().byId
+  const existing = byId[targetId] ?? byId[sessionId]
   if (existing) {
     openSession(existing.id, existing.projectPath)
     return
@@ -388,27 +396,14 @@ export function openStepSession(
   if (stepHostId) {
     learnSessionHosts(stepHostId, [sessionId])
     const rawPath = stepProjectPath ? hostPath(stepProjectPath) : ''
-    openSession(sessionId, onHost(stepHostId, rawPath))
+    openSession(targetId, onHost(stepHostId, rawPath))
     return
   }
-  openSession(sessionId, fallbackProjectPath)
+  openSession(targetId, fallbackProjectPath)
 }
 
 /** A key for a need, stable while it waits. */
-export function needKey(need: TaskNeed): string {
-  switch (need.kind) {
-    case 'person':
-    case 'review':
-    case 'asking':
-    case 'stuck':
-      return `${need.kind}:${need.roundId}`
-    case 'blocked':
-    case 'end_merge':
-      return `${need.kind}:${need.stepId}`
-    case 'circuit_breaker':
-      return `circuit_breaker:${need.reason}`
-  }
-}
+export const needKey = taskNeedKey
 
 /** Where the steps after `stepId` lead, by name, for an Approve button: the next steps or the end. */
 export function nextAfter(view: TaskView, round: RoundView): string | null {

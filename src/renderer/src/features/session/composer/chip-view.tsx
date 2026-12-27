@@ -4,6 +4,7 @@ import {
   Alert02Icon,
   BrowserIcon,
   BubbleChatIcon,
+  BubbleChatQuestionIcon,
   Cancel01Icon,
   ComputerTerminal01Icon,
   SmartPhone01Icon,
@@ -17,6 +18,8 @@ import { isSameSessionProject } from '@shared/bot-session-mentions'
 import { githubReferenceFromLink, type GitHubReference } from '@shared/git'
 import { AgentDotWrap, AgentMark } from '@renderer/components/agents/agent-mark'
 import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
+import { originIn } from '@renderer/features/agents/model-origins'
+import { ModelParts } from '@renderer/features/agents/model-words'
 import { SiteIconImage } from '@renderer/components/site-icon-image'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { ProjectPathContext } from '@renderer/features/files/file-refs'
@@ -30,6 +33,7 @@ import {
   useProjectRepository,
   useReferenceData,
 } from '@renderer/features/git/gh-reference-data'
+import { sessionKeyForHost } from '@renderer/lib/host'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
 import { loadReference, referenceSummaryOf, useGitStore } from '@renderer/stores/git'
@@ -38,7 +42,7 @@ import { useSessionsStore } from '@renderer/stores/sessions'
 import { loadSiteIcons, useSiteIcon } from '@renderer/stores/site-icons'
 import { shortLinkPath, type Chip } from './chips'
 import { MODE_GLYPH, modeLook } from './modes'
-import { useSessionMentionDeleted } from './session-mentions'
+import { sessionMentionHost, useSessionMentionDeleted } from './session-mentions'
 import { useLevelName } from './level-name'
 import { Glyph } from '@renderer/features/shell/glyph'
 
@@ -90,14 +94,14 @@ export function ChipView({
           : chip.kind === 'quote'
             ? cn(
                 'mx-0.5 mb-0.5 h-6 max-w-62 gap-1.25 rounded-md border pr-1.25 pl-1.75 text-[calc(12.5px*var(--ui-scale))] leading-5',
-                chip.quote.entryId ? 'cursor-pointer' : 'cursor-default',
+                chip.quote.entryId || chip.quote.side ? 'cursor-pointer' : 'cursor-default',
                 state === 'selected'
                   ? 'border-transparent bg-[color-mix(in_srgb,var(--control-on)_6%,var(--bg-subtle))] shadow-[inset_0_0_0_1.5px_var(--control-on)]'
                   : 'border-default bg-subtle hover:border-strong hover:bg-hover',
               )
             : cn(
                 'mx-0.5 mb-0.5 gap-1.5 rounded-[7px]',
-                chip.kind === 'model' ? 'max-w-110 pr-1.5 pl-1.25' : 'max-w-80',
+                chip.kind === 'model' ? 'max-w-120 pr-1.5 pl-1.25' : 'max-w-80',
                 chip.kind === 'bot'
                   ? 'pr-2 pl-1'
                   : chip.kind === 'model'
@@ -182,7 +186,10 @@ function QuoteBody({ chip }: { chip: Extract<Chip, { kind: 'quote' }> }) {
   const { t } = useTranslation('composer')
   return (
     <>
-      <Glyph icon={QuoteDownIcon} className="size-3 shrink-0 text-tertiary" />
+      <Glyph
+        icon={chip.quote.side ? BubbleChatQuestionIcon : QuoteDownIcon}
+        className="size-3 shrink-0 text-tertiary"
+      />
       <span className="min-w-0 truncate">{chip.label}</span>
       <button
         type="button"
@@ -230,7 +237,8 @@ function SessionBody({
   const { t } = useTranslation('composer')
   const currentProjectPath = useContext(ProjectPathContext)
   const projects = useProjectsStore((s) => (currentProjectPath ? s.projects : null))
-  const liveSummary = useSessionsStore((s) => s.byId[chip.session.sessionId])
+  const liveSessionId = sessionKeyForHost(chip.session.sessionId, sessionMentionHost(chip.session))
+  const liveSummary = useSessionsStore((s) => (liveSessionId ? s.byId[liveSessionId] : undefined))
 
   const showProject = useMemo(() => {
     if (!chip.session.projectName) return false
@@ -325,13 +333,18 @@ function ModelBody({
         <span aria-hidden className="shrink-0 text-tertiary">
           ·
         </span>
-        {chip.model.providerName && (
-          <span className="min-w-0 shrink-9999 truncate text-small text-tertiary">
-            {chip.model.providerName}
-          </span>
-        )}
-        <span className="min-w-0 truncate font-medium text-control-on">{chip.model.modelName}</span>
-        {effortLabel && <span className="shrink-0 text-small text-secondary">{effortLabel}</span>}
+        <ModelParts
+          model={
+            <span className="min-w-0 truncate font-medium text-control-on">
+              {chip.model.modelName}
+            </span>
+          }
+          effort={
+            effortLabel && <span className="shrink-0 text-small text-secondary">{effortLabel}</span>
+          }
+          origin={chip.model.providerName ? originIn(chip.model.providerName) : null}
+          originClass="text-small"
+        />
       </span>
       {modeId && modeLabel && look && (
         <>

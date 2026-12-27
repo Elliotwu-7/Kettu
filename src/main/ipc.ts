@@ -26,7 +26,8 @@ import {
 } from '@shared/remote/discovery'
 import {
   isHostRelayRoute,
-  isWslStartupMode,
+  isHostStartupMode,
+  isSshIdleTimeoutMinutes,
   MAX_HOST_ADDRESSES,
   normalizeHostDisplayName,
   parseIdentityFile,
@@ -40,7 +41,7 @@ import {
   type WslManageAction,
   type WslManageResult,
 } from '@shared/remote/hosts'
-import { parsePairingLink } from '@shared/remote/pairing'
+import { isPairingAttempt, parsePairingLink } from '@shared/remote/pairing'
 import {
   createShortPairingCode,
   redeemShortPairingCode,
@@ -88,8 +89,7 @@ import {
   type NotificationSoundPreset,
   type NotificationSoundScenario,
 } from '@shared/notification-sounds'
-import { isAgentColor } from '@shared/settings'
-import { isComputerPermissionKind } from '@shared/computer-use'
+import { effectiveDesktopCloudEnabled, isAgentColor } from '@shared/settings'
 import type {
   AppInfo,
   DiscoveredPairOptions,
@@ -161,7 +161,7 @@ import { registerCaretIpc } from './caret-ipc'
 import { registerUnreadFilesIpc } from './unread-files-ipc'
 import { notifyTest, previewNotificationSound } from './notifications'
 import { locateOutsideItem, openLocalFile, showLocalItem } from './open-file'
-import type { QuitFlow } from './quit'
+import { registerQuitConfirmationIpc, type QuitFlow } from './quit'
 import type { HostMedia } from './host-media'
 import type { HostSessions } from './host-sessions'
 import {
@@ -202,7 +202,7 @@ import {
   type GlobalShortcutStatus,
 } from '@shared/shortcuts'
 import type { MarketKeys } from './market-keys'
-import { computerAppIcon, computerUseStatus, requestComputerPermission } from './computer-use'
+import { registerComputerIpc } from './computer-ipc'
 import {
   fullDiskAccessStatus,
   openFullDiskAccessSettings,
@@ -411,6 +411,7 @@ const PANEL_CHANNELS = new Set<string>([
   'agent-host:connect',
   'agent-host:restart',
   'tray:open',
+  'tray:restart',
   'tray:quit',
   'tray:hide',
   'tray:resize',
@@ -927,6 +928,17 @@ export function chooseProgramDialogOptions(
   }
 }
 
+/** The path the user picks in a system dialog, over the window that asked; null when they pick none. */
+async function pickPath(
+  window: BrowserWindow | null,
+  options: Electron.OpenDialogOptions,
+): Promise<string | null> {
+  const result = window
+    ? await dialog.showOpenDialog(window, options)
+    : await dialog.showOpenDialog(options)
+  return result.canceled ? null : (result.filePaths[0] ?? null)
+}
+
 async function chooseProgram(
   window: BrowserWindow | null,
   title: string,
@@ -1124,6 +1136,10 @@ export function registerIpcHandlers({
     quit.respond(id as number, answer)
   })
 
+  handle('app:restart', 0, () => {
+    quit.restart(() => prepareRelaunch(isDebugRun()))
+  })
+
   handle('settings:get', 0, () => settings.get())
   handle('settings:update', 1, async (_, patch) => {
     const validated = validateSettingsPatch(patch)
@@ -1245,10 +1261,7 @@ export function registerIpcHandlers({
       title: t('dialogs.openProject'),
       properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'],
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
 
   handle('gitee:sign-in', 0, ({ window }) => {
@@ -1266,10 +1279,7 @@ export function registerIpcHandlers({
       ...(defaultPath ? { defaultPath } : {}),
       properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'],
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
   handle('dialog:choose-repository', 1, async ({ window }, defaultPath) => {
     if (defaultPath !== null && typeof defaultPath !== 'string') {
@@ -1280,10 +1290,7 @@ export function registerIpcHandlers({
       ...(defaultPath ? { defaultPath } : {}),
       properties: ['openDirectory', 'dontAddToRecent'],
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
 
   handle('dialog:choose-agent-binary', 1, async ({ window }, id) => {
@@ -1322,10 +1329,7 @@ export function registerIpcHandlers({
       filters: [{ name: 'MCP Bundle', extensions: ['mcpb'] }],
       properties: ['openFile', 'dontAddToRecent'],
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
 
   handle('dialog:choose-extension-file', 0, async ({ window }) => {
@@ -1337,12 +1341,14 @@ export function registerIpcHandlers({
           extensions: ['zip', 'json', 'yaml', 'yml', 'mcpb'],
         },
       ],
-      properties: ['openFile', 'dontAddToRecent'],
+      // One dialog of macOS takes both; elsewhere a folder has one of its own.
+      properties: [
+        'openFile',
+        ...(process.platform === 'darwin' ? (['openDirectory'] as const) : []),
+        'dontAddToRecent',
+      ],
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
 
   handle('dialog:choose-publish-zip', 0, async ({ window }) => {
@@ -1351,10 +1357,7 @@ export function registerIpcHandlers({
       filters: [{ name: 'Archive (.zip)', extensions: ['zip'] }],
       properties: ['openFile', 'dontAddToRecent'],
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
 
   handle('dialog:choose-path', 2, async ({ window }, kind, current) => {
@@ -1370,10 +1373,7 @@ export function registerIpcHandlers({
           ? ['openDirectory', 'createDirectory', 'dontAddToRecent']
           : ['openFile', 'dontAddToRecent'],
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
 
   handle('dialog:choose-migration-folder', 1, async ({ window }, defaultPath) => {
@@ -1385,10 +1385,7 @@ export function registerIpcHandlers({
       ...(defaultPath ? { defaultPath } : {}),
       properties: ['openDirectory', 'showHiddenFiles', 'dontAddToRecent'],
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
 
   handle('dialog:choose-migration-package', 1, async ({ window }, mode) => {
@@ -1417,10 +1414,7 @@ export function registerIpcHandlers({
         : {}),
       properties,
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
 
   handle('dialog:choose-shell', 0, async ({ window }) => {
@@ -1793,10 +1787,7 @@ export function registerIpcHandlers({
       defaultPath,
       properties: ['openFile', 'showHiddenFiles', 'dontAddToRecent'],
     }
-    const result = window
-      ? await dialog.showOpenDialog(window, options)
-      : await dialog.showOpenDialog(options)
-    return result.canceled ? null : (result.filePaths[0] ?? null)
+    return pickPath(window, options)
   })
   handle('ssh-vault:inspect-key-file', 1, (_, filePath) => {
     if (typeof filePath !== 'string') {
@@ -1828,13 +1819,16 @@ export function registerIpcHandlers({
     codeOwners.release(owned)
     remoteHost.closePairing(owned)
   })
-  handle('remote:pair-answer', 3, ({ event }, codeId, add, name) => {
+  handle('remote:pair-answer', 4, ({ event }, codeId, add, name, attempt) => {
     if (typeof add !== 'boolean') throw new Error('"remote:pair-answer" takes whether to add')
+    if (attempt !== undefined && !isPairingAttempt(attempt)) {
+      throw new Error('"remote:pair-answer" takes a valid attempt id')
+    }
     const owned = ownCode(event.sender, codeId)
-    if (owned !== null) remoteHost.answerPairing(owned, add, add ? deviceName(name) : '')
+    if (owned !== null) remoteHost.answerPairing(owned, add, add ? deviceName(name) : '', attempt)
   })
   handle('remote:short-code-create', 2, async (_, value, expiresAt) => {
-    if (!settings.get().cloud.enabled) return null
+    if (!effectiveDesktopCloudEnabled(settings.get())) return null
     const link = typeof value === 'string' && value.length <= MAX_PAIRING_LINK ? value.trim() : ''
     if (!parsePairingLink(link)) return null
     if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) return null
@@ -1851,7 +1845,7 @@ export function registerIpcHandlers({
     })
   })
   handle('remote:short-code-redeem', 1, async (_, code) => {
-    if (!settings.get().cloud.enabled) return { ok: false, reason: 'unreachable' }
+    if (!effectiveDesktopCloudEnabled(settings.get())) return { ok: false, reason: 'unreachable' }
     if (typeof code !== 'string') return { ok: false, reason: 'invalid' }
     return redeemShortPairingCode({
       base: accountBase,
@@ -1860,7 +1854,7 @@ export function registerIpcHandlers({
     })
   })
   handle('remote:short-code-revoke', 1, async (_, code) => {
-    if (!settings.get().cloud.enabled || typeof code !== 'string') return
+    if (!effectiveDesktopCloudEnabled(settings.get()) || typeof code !== 'string') return
     await revokeShortPairingCode({
       base: accountBase,
       code,
@@ -2213,14 +2207,10 @@ export function registerIpcHandlers({
     if (target !== null && target !== undefined) hostIdArg(target)
     const hostId = typeof target === 'string' ? target : undefined
     const publicKey = Buffer.from(payload.hostKey).toString('base64')
-    if (publicKey === remoteHost.publicKey) {
-      return { kind: 'self' }
-    }
+    if (publicKey === remoteHost.publicKey) return { kind: 'self' }
     if (hostId !== undefined) {
       const existing = remoteHost.knownHosts.find((entry) => entry.id === hostId)
-      if (!existing || existing.publicKey !== publicKey) {
-        return { kind: 'other_host' }
-      }
+      if (!existing || existing.publicKey !== publicKey) return { kind: 'other_host' }
     }
     const model = await computerModel()
     return pairFor(event.sender, (listener) => remoteHost.pairHost(link, model, listener, hostId))
@@ -2245,7 +2235,7 @@ export function registerIpcHandlers({
   })
   // 同时支持官方中继（需开启云服务并登录）与自建中继（本地模式或未登录也可免账号发现）。
   handle('hosts:discover', 0, async (): Promise<DiscoveredHosts> => {
-    const cloudEnabled = settings.get().cloud.enabled
+    const cloudEnabled = effectiveDesktopCloudEnabled(settings.get())
     const status = cloudEnabled ? account.status() : null
     const [discovered, clients] = await Promise.all([
       remoteHost.discover(),
@@ -2308,7 +2298,7 @@ export function registerIpcHandlers({
   handle('hosts:disconnect', 1, (_, id) =>
     remoteHost.disconnectHost(hostIdArg(id)) ? null : 'unknown_host',
   )
-  handle('hosts:retry', 0, () => remoteHost.resume())
+  handle('hosts:retry', 0, () => remoteHost.resume({ retry: true }))
   handle('hosts:measure-relays', 0, () => remoteHost.measureClientRelays())
   const manageSsh = (id: unknown, action: SshManageAction): Promise<SshManageResult> =>
     remoteHost.manageSshHost(hostIdArg(id), action)
@@ -2319,6 +2309,14 @@ export function registerIpcHandlers({
     return manageSsh(id, { kind: 'address', address })
   })
   handle('hosts:reconnect', 1, (_, id) => manageSsh(id, { kind: 'reconnect' }))
+  handle('hosts:set-ssh-startup', 2, (_, id, startup) => {
+    if (!isHostStartupMode(startup)) throw new Error('"hosts:set-ssh-startup" takes a startup mode')
+    return manageSsh(id, { kind: 'startup', startup })
+  })
+  handle('hosts:set-ssh-idle-timeout', 2, (_, id, minutes) => {
+    if (!isSshIdleTimeoutMinutes(minutes)) throw new Error('"hosts:set-ssh-idle-timeout" invalid')
+    return manageSsh(id, { kind: 'idle_timeout', minutes })
+  })
   handle('hosts:uninstall', 2, (_, id, data) => {
     if (typeof data !== 'boolean') throw new Error('"hosts:uninstall" takes whether to delete data')
     return manageSsh(id, { kind: 'uninstall', data })
@@ -2330,7 +2328,7 @@ export function registerIpcHandlers({
     async ({ event }, distroValue, startupValue): Promise<HostPairStart> => {
       const distro = parseWslDistroName(distroValue)
       if (!distro) return { kind: 'invalid' }
-      const startup = isWslStartupMode(startupValue) ? startupValue : 'on_launch'
+      const startup = isHostStartupMode(startupValue) ? startupValue : 'on_launch'
       const model = await computerModel()
       return pairFor(event.sender, (listener) =>
         remoteHost.addWslHost(distro, startup, model, listener),
@@ -2343,15 +2341,11 @@ export function registerIpcHandlers({
   handle('hosts:wake-wsl', 1, (_, id) => manageWsl(id, { kind: 'wake' }))
   handle('hosts:disconnect-wsl', 1, (_, id) => manageWsl(id, { kind: 'disconnect' }))
   handle('hosts:set-wsl-startup', 2, (_, id, startup) => {
-    if (!isWslStartupMode(startup)) {
-      throw new Error('"hosts:set-wsl-startup" takes a WSL startup mode')
-    }
+    if (!isHostStartupMode(startup)) throw new Error('"hosts:set-wsl-startup" takes a startup mode')
     return manageWsl(id, { kind: 'startup', startup })
   })
   handle('hosts:uninstall-wsl', 2, (_, id, data) => {
-    if (typeof data !== 'boolean') {
-      throw new Error('"hosts:uninstall-wsl" takes whether to delete data')
-    }
+    if (typeof data !== 'boolean') throw new Error('"hosts:uninstall-wsl" takes a boolean')
     return manageWsl(id, { kind: 'uninstall', data })
   })
 
@@ -2520,7 +2514,7 @@ export function registerIpcHandlers({
     if (browserViews.isReadOnly(page)) return false
     return browserViews.revokeCertException(page, target)
   })
-  handle('computer:status', 0, () => computerUseStatus())
+  registerComputerIpc(handle, absolutePath)
   const globalShortcut = (id: unknown) => {
     if (!isGlobalShortcutId(id)) throw new Error('The shortcut must be a global one')
     return globalShortcuts[id]
@@ -2532,13 +2526,6 @@ export function registerIpcHandlers({
     void areaCapture.start()
   })
   handle('area-capture:take', 0, () => areaCapture.take())
-  handle('computer:request-permission', 1, (_, kind) => {
-    if (!isComputerPermissionKind(kind)) {
-      throw new Error('The permission must be accessibility or screen-recording')
-    }
-    return requestComputerPermission(kind)
-  })
-  handle('computer:app-icon', 1, (_, path) => computerAppIcon(absolutePath(path)))
   handle('file-access:status', 0, () => fullDiskAccessStatus())
   handle('file-access:start-recovery', 1, (_, error) => {
     if (typeof error !== 'string') throw new Error('The error must be a string')
@@ -2615,6 +2602,11 @@ export function registerIpcHandlers({
     const page = sessionId(id)
     if (browserViews.isReadOnly(page)) return externalBrowser.sessionState(page)
     return externalBrowser.closeSessionTab(page, externalTargetId(targetId))
+  })
+  handle('browser:external-close-all-tabs', 1, (_, id) => {
+    const page = sessionId(id)
+    if (browserViews.isReadOnly(page)) return externalBrowser.sessionState(page)
+    return externalBrowser.closeAllSessionTabs(page)
   })
   handle('browser:external-register-host', 0, () => externalBrowser.registerNativeHost())
   handle('browser:external-set-default-instance', 1, (_, instanceId) =>
@@ -2698,9 +2690,7 @@ export function registerIpcHandlers({
     remoteHost.connectWindowEvents(event.sender)
   })
 
-  on('app:confirm-quit-unhandled', (event, id) => {
-    if (Number.isSafeInteger(id)) quit.unhandled(id as number, event.sender)
-  })
+  registerQuitConfirmationIpc(on, quit)
 
   on('app:set-unsaved', (event, files) => {
     const valid = unsavedFiles(files)
@@ -2814,6 +2804,9 @@ export function registerIpcHandlers({
 export function registerTrayIpc(panel: TrayPanel, hostAgents: TrayHostAgentsFeed): void {
   on('tray:open', (event, target) => {
     if (panel.owns(event.sender) && isTrayTarget(target)) panel.open(target)
+  })
+  on('tray:restart', (event) => {
+    if (panel.owns(event.sender)) panel.restart()
   })
   on('tray:quit', (event) => {
     if (panel.owns(event.sender)) panel.quit()

@@ -2,8 +2,10 @@ import type { TFunction } from 'i18next'
 import type { AgentAccount } from '@shared/agent-host'
 import type { AgentId } from '@shared/thread'
 import type { PickerModel } from '@renderer/components/affect/model-picker'
+import type { MenuGateway } from '@renderer/features/agents/menu-gateway'
 import {
   VIA_GATEWAY,
+  gatewayContext,
   ownModelEnds,
   ownModelItem,
   ownSourceName,
@@ -14,6 +16,7 @@ import {
   defaultUses,
   moreInOrder,
   nameParts,
+  nameWithUpstream,
   rawChoiceModelId,
   visibleMainModels,
   type ModelLists,
@@ -33,31 +36,36 @@ const withoutPrices = (description: string | undefined): string =>
  * The Model Picker's rows for an agent's lists: keeps all pinned favorites in order and appends an
  * unpinned active model as a temporary trailing row, or caps auto mode, with the rest in More
  * models. `facts` tells where each comes from: a provider of the agent's own when the models come
- * from several, else the account or the gateway in the agent's settings.
+ * from several, else the account or the gateway in the agent's settings. The models of a gateway
+ * that is down stay listed and cannot be picked.
  */
 export function pickerModels(
   lists: ModelLists,
   agentId: AgentId,
   t: TFunction<'composer'>,
   account: AgentAccount | null | undefined,
+  gateway: MenuGateway | null = null,
 ): {
   models: PickerModel[]
   more: PickerModel[]
   byValue: Map<string, ModelRead>
   facts: Map<string, RowFacts>
 } {
-  const viaGateway = account?.kind === 'gateway'
+  const viaGateway = gateway !== null || account?.kind === 'gateway'
   const ownName = ownSourceName(lists, account, t('providers.officialGroup'))
   const usesOf = (read: ModelRead) => (read.isDefault ? defaultUses(read, lists.all) : null)
   const factsOf = (read: ModelRead): RowFacts => {
-    const { modelId, sourceId, sourceName } = ownModelItem(read, lists, account, ownName)
     const uses = usesOf(read)
     return {
-      modelId,
-      sourceId,
-      sourceName,
+      ...ownModelItem(read, lists, account, ownName),
       ends: ownModelEnds(read, account),
-      ...(uses ? { line: t('controls.defaultUses', { model: uses }) } : {}),
+      ...(uses
+        ? {
+            line: t('controls.defaultUses', {
+              model: nameWithUpstream({ ...read, name: uses }),
+            }),
+          }
+        : {}),
     }
   }
   const row = (read: ModelRead): PickerModel => {
@@ -69,6 +77,7 @@ export function pickerModels(
       : about || modelId
     // The agent's Default takes the bars of the model it runs, when the agent says which.
     const runs = read.choice.modelId
+    const context = gateway ? gatewayContext(read, account) : ''
     const rating = read.isDefault
       ? runs
         ? modelRating({ value: runs, name: usesOf(read) ?? runs })
@@ -80,6 +89,9 @@ export function pickerModels(
       // A row's name keeps the model alone, so a long one is not cut; its qualifier is on the line under it.
       ...(short !== name ? { short } : {}),
       ...(caption ? { caption } : {}),
+      ...(gateway && read.choice.isNew ? { mark: gateway.newLabel } : {}),
+      ...(gateway?.down ? { disabled: true } : {}),
+      ...(context ? { flyDetail: context } : {}),
       icon: <ModelMark read={read} agentId={agentId} />,
       ...(rating ?? {}),
     }

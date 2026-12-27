@@ -2,6 +2,7 @@
 // connected, followed through its events and written there. The rest is this browser's own and
 // stays in its localStorage, as a window's would stay with that window.
 
+import { isInAppToastDuration } from '@shared/attention-toast'
 import { sanitizeHostWorkspaces } from '@shared/host-workspaces'
 import { isNotificationSoundTiming, normalizeNotificationSounds } from '@shared/notification-sounds'
 import { readProjectSortMode } from '@shared/project-sort'
@@ -20,6 +21,7 @@ import {
   isEffortStyle,
   isTerminalFontSize,
   isTokenUnit,
+  isTurnUsageDisplay,
   migrateCodeSize,
   normalizeAppIcon,
   normalizeTextSize,
@@ -36,6 +38,7 @@ import {
   type SettingsFile,
   type SettingsPatch,
 } from '@shared/settings'
+import { readModelLine } from '@shared/model-line'
 import { readPluginNoticeChoices } from '@shared/plugin-notice-choices'
 import { readPluginSlotChoices } from '@shared/plugin-slot-key'
 import { readTrayWidgets } from '@shared/tray-widgets'
@@ -299,6 +302,7 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     effortStyle: isEffortStyle(next.appearance.effortStyle)
       ? next.appearance.effortStyle
       : DEFAULT_SETTINGS.appearance.effortStyle,
+    modelLine: readModelLine(next.appearance.modelLine),
     uiSize: normalizeUiSize(next.appearance.uiSize) ?? DEFAULT_SETTINGS.appearance.uiSize,
     textSize:
       normalizeTextSize(
@@ -339,6 +343,9 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     tokenUnit: isTokenUnit(next.usage.tokenUnit)
       ? next.usage.tokenUnit
       : DEFAULT_SETTINGS.usage.tokenUnit,
+    turnDisplay: isTurnUsageDisplay(next.usage.turnDisplay)
+      ? next.usage.turnDisplay
+      : DEFAULT_SETTINGS.usage.turnDisplay,
     indicators: readUsageIndicators(next.usage.indicators),
   }
   const givenSounds =
@@ -352,6 +359,9 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     soundTiming: isNotificationSoundTiming(next.notifications.soundTiming)
       ? next.notifications.soundTiming
       : DEFAULT_SETTINGS.notifications.soundTiming,
+    toastDuration: isInAppToastDuration(next.notifications.toastDuration)
+      ? next.notifications.toastDuration
+      : DEFAULT_SETTINGS.notifications.toastDuration,
     pluginKinds: readPluginNoticeChoices(next.notifications.pluginKinds),
     sounds: normalizeNotificationSounds(
       givenSounds

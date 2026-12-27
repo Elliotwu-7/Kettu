@@ -4,7 +4,8 @@ import { BubbleChatIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { localizeUpstreamTitlesState } from '@shared/session-title-settings'
 import { DEFAULT_SETTINGS } from '@shared/settings'
-import { useSettingsStore } from '@renderer/stores/settings'
+import { useHostContext } from '@renderer/lib/host-features'
+import { useHostScope } from '@renderer/stores/host-scope'
 import { useViewStore } from '@renderer/stores/view'
 import { useIdleArchiveChoice } from './idle-archive-choice'
 import { IdleArchive } from './idle-archive-row'
@@ -19,15 +20,19 @@ import {
   BoardPlacement,
   GuidedQuestions,
   NewSessionBoard,
+  ReplyCardsChoice,
   RestoreAttachmentsOnCancel,
   RestorePromptOnCancel,
 } from './conversation-controls'
 import { GeneralSwitch } from './general-controls'
+import { ModelLineChoice, ModelLineSourceChoice } from './model-line-rows'
 import { UsageIndicatorsChoice } from './usage-section'
 import { group } from './section-group'
 
 export function useConversationSection(): SectionDef {
   const { t } = useTranslation('settings')
+  const onHost = useHostContext()
+  const { useSettingsStore } = useHostScope()
   const board = group('board', t('conversation.groups.board'))
   const composer = group('composer', t('conversation.groups.composer'))
   const display = group('display', t('conversation.groups.display'))
@@ -35,6 +40,9 @@ export function useConversationSection(): SectionDef {
   const boardPlacement = useViewStore((s) => s.boardPlacement)
   const restorePromptOnCancel = useSettingsStore(
     (s) => s.settings.thread.restorePromptOnCancel ?? DEFAULT_SETTINGS.thread.restorePromptOnCancel,
+  )
+  const namesSource = useSettingsStore(
+    (s) => !s.settings.appearance.modelLine.hidden.includes('source'),
   )
   const sessionTitles = useSettingsStore(
     (s) => s.settings.general.sessionTitles ?? DEFAULT_SETTINGS.general.sessionTitles,
@@ -44,7 +52,7 @@ export function useConversationSection(): SectionDef {
   return {
     id: 'conversation',
     title: t('sections.conversation'),
-    description: t('pages.conversation'),
+    description: t('pages.conversation', onHost),
     icon: BubbleChatIcon,
     rows: [
       {
@@ -106,6 +114,25 @@ export function useConversationSection(): SectionDef {
         render: () => <UsageIndicatorsChoice />,
       },
       {
+        id: 'model-line',
+        setting: 'conversation.model-line',
+        group: composer,
+        layout: 'block',
+        render: (text) => <ModelLineChoice text={text} />,
+      },
+      ...(namesSource
+        ? [
+            {
+              id: 'model-line-source',
+              setting: 'conversation.model-line-source',
+              group: composer,
+              render: () => (
+                <ModelLineSourceChoice label={t('conversation.modelLineSource.name')} />
+              ),
+            } satisfies RowDef,
+          ]
+        : []),
+      {
         id: 'prompt-suggestions',
         setting: 'general.prompt-suggestions',
         group: composer,
@@ -128,6 +155,12 @@ export function useConversationSection(): SectionDef {
         render: () => (
           <AutoTranslateThoughts label={t('conversation.autoTranslateThoughts.name')} />
         ),
+      },
+      {
+        id: 'reply-cards',
+        setting: 'conversation.reply-cards',
+        group: display,
+        render: () => <ReplyCardsChoice label={t('conversation.replyCards.name')} />,
       },
       {
         id: 'session-titles',
@@ -161,17 +194,6 @@ export function useConversationSection(): SectionDef {
             field="localizeUpstreamTitles"
             label={t('general.localizeUpstreamTitles.name')}
             disabled={localizeUpstreamTitles.disabled}
-          />
-        ),
-      },
-      {
-        id: 'auto-switch-account-on-limit',
-        setting: 'conversation.auto-switch-account-on-limit',
-        group: group('limits', t('conversation.groups.limits')),
-        render: () => (
-          <GeneralSwitch
-            field="autoSwitchAccountOnLimit"
-            label={t('conversation.autoSwitchAccountOnLimit.name')}
           />
         ),
       },

@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
 import { lazyPart } from '@renderer/components/lazy-part'
 import { PartBoundary } from '@renderer/components/part-boundary'
@@ -22,6 +22,7 @@ import { cn } from '@renderer/lib/utils'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useFindRevealNonce } from '@renderer/stores/find'
 import { useSessionsStore } from '@renderer/stores/sessions'
+import { prefersReducedMotion } from '@renderer/stores/settings'
 import {
   thoughtTranslationOf,
   useThoughtTranslationsStore,
@@ -31,10 +32,10 @@ import { useToolCard } from '@renderer/features/slots/tool-card'
 import { ToolCard } from '@renderer/features/slots/tool-slot'
 import { sshExecOfCall } from '../thread-items'
 import { FileAccessDoneBadge } from './file-access-entry'
-import { GeneratedImageGallery } from './generated-images'
+import { DrawingDetails, DrawnGallery } from './generated-images'
 import { thoughtTitle, toolLabel } from './helpers'
 import { MemoryStep } from './memory-entry'
-import { entryPictures, isCompletedImageGenerationTool } from './row-pictures'
+import { drawingOfEntry, drawnTiles, entryPictures, showsDrawn } from './row-pictures'
 import { RowThumbs } from './row-thumbs'
 import { sshNote, sshStepFacts } from './ssh-call'
 import { ThoughtStep, ToolStep } from './themed-step'
@@ -193,13 +194,31 @@ function useFileAccessRowResult(
   return null
 }
 
+// A step is as high as it gets by then, so what scrolls to it lands where it stays.
+const OPENED_MS = 400
+
+/** Brings what it is put on into view each time `asked` counts up, once its step has opened. */
+function useShownWhenAsked(asked: number): RefObject<HTMLDivElement | null> {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (asked === 0) return
+    const timer = window.setTimeout(() => {
+      const behavior = prefersReducedMotion() ? 'auto' : 'smooth'
+      ref.current?.scrollIntoView({ block: 'nearest', behavior })
+    }, OPENED_MS)
+    return () => window.clearTimeout(timer)
+  }, [asked])
+  return ref
+}
+
 /**
  * A step of the thread's work on affectUI's Tool Call Card: a tool call, a thought or a project
  * memory write. Its facts come as props of their own (tool-call-model.ts), which a group reads.
  * `note` follows a tool call's target; a call allowed within a Routine's or a Bot's scope says so
  * by default. Its content renders once the card first opens; until then the body is null, since
  * false would leave the card without one. A step on its own leads with its chevron, as the runs
- * around it do; on a run's `rail` the chevron closes the row.
+ * around it do, so a call always opens, if only to say it printed nothing yet; on a run's `rail`
+ * the chevron closes the row and shows only when there are details.
  */
 export function StepCard({
   sessionId,
@@ -215,6 +234,7 @@ export function StepCard({
   icon,
   late = false,
   leads = false,
+  asked = 0,
 }: Omit<StepFacts, 'glyph'> & {
   sessionId: string
   entry: ThreadEntry
@@ -227,6 +247,8 @@ export function StepCard({
   late?: boolean
   /** A step just arrived after it, which its rail draws down to. */
   leads?: boolean
+  /** Counts the times it was asked to open from elsewhere, as from its picture's place. */
+  asked?: number
 }) {
   const { t } = useTranslation('session')
   const ssh = useThreadsStore((s) => sshExecOfCall(s.replicas[sessionId]?.state, entry.id))
@@ -242,8 +264,10 @@ export function StepCard({
   const { open, opened, onOpenChange, opening } = useAutoExpand(
     autoOpen,
     expandPrefsKey(prefs),
-    revealNonce,
+    revealNonce + asked,
   )
+  const [askedHere, setAskedHere] = useState(0)
+  const error = useShownWhenAsked(asked + askedHere)
   const openOnError = prefs.autoExpandTools !== 'none' && prefs.autoExpandDepth !== 'groups'
   const result = entry.kind === 'tool' ? entry.permissionResult : null
   const answeredBy = typeof result === 'object' && result !== null ? result.by : undefined
@@ -314,10 +338,32 @@ export function StepCard({
     const label = toolLabel(entry, projectPath, entry.status === 'completed')
     const pictures = entryPictures(entry, projectPath)
     const hasBody = toolHasBody(entry, projectPath)
-    const body = <ToolBody sessionId={sessionId} entryId={entry.id} projectPath={projectPath} />
-    const showGeneratedGallery =
-      !rail && !open && pictures.length > 0 && isCompletedImageGenerationTool(entry)
-    if (note === undefined && deniedOnItsOwn) {
+    const draws = showsDrawn(entry)
+    // On its own, a step has its pictures right below it, open or not.
+    const tiles = draws && !rail ? drawnTiles([entry], projectPath) : null
+    const output = <ToolBody sessionId={sessionId} entryId={entry.id} projectPath={projectPath} />
+    const failed = drawingOfEntry(entry)?.state === 'failed'
+    const body = (
+      <>
+        {draws && failed && (
+          <div ref={error} className="ks-drawing__error">
+            {output}
+          </div>
+        )}
+        {draws && (
+          <DrawingDetails
+            sessionId={sessionId}
+            entry={entry}
+            projectPath={projectPath}
+            pictures={rail}
+          />
+        )}
+        {!draws && output}
+      </>
+    )
+    if (note === undefined && scopedBy === 'side') {
+      note = t('side.heldBack')
+    } else if (note === undefined && deniedOnItsOwn) {
       note = t('permission.answer.deniedOutsideScope')
     } else if (note === undefined && scopedBy === 'bot') {
       note = scopeBot?.name
@@ -335,7 +381,12 @@ export function StepCard({
         copied={fileAccessResult.copied}
       />
     ) : label.verb && label.target ? (
-      <ToolSummary entry={entry} target={label.target} files={label.files} note={note} />
+      <ToolSummary
+        entry={entry}
+        target={label.target}
+        files={label.files ?? (drawingOfEntry(entry) ? label.target : undefined)}
+        note={note}
+      />
     ) : (
       note
     )
@@ -343,6 +394,7 @@ export function StepCard({
       <>
         <ToolStep
           {...facts}
+          className={cn(facts.className, draws && !rail && status === 'running' && 'ks-drawn-step')}
           kind={entry.toolKind}
           target={(label.verb && label.target) || undefined}
           note={note}
@@ -351,12 +403,12 @@ export function StepCard({
           name={label.verb ?? label.target ?? entry.title}
           summary={summaryNode}
           trail={
-            pictures.length > 0 && !showGeneratedGallery ? (
+            pictures.length > 0 && !tiles ? (
               <RowThumbs sessionId={sessionId} pictures={pictures} />
             ) : undefined
           }
         >
-          {card || hasBody ? (
+          {card || hasBody || !rail ? (
             opened ? (
               card ? (
                 <ToolCard
@@ -373,8 +425,15 @@ export function StepCard({
             false
           )}
         </ToolStep>
-        {showGeneratedGallery && (
-          <GeneratedImageGallery sessionId={sessionId} pictures={pictures} />
+        {tiles && (
+          <DrawnGallery
+            sessionId={sessionId}
+            tiles={tiles}
+            onShowError={() => {
+              if (!open) setAskedHere((times) => times + 1)
+              onOpenChange(!open)
+            }}
+          />
         )}
       </>
     )

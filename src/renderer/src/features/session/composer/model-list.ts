@@ -8,6 +8,8 @@ type Choices = readonly Choice[]
 
 // The main list holds this many models, each with a number key, before More models.
 export const MAIN_MODELS = 4
+/** New models lead the list, but only this many, so they never push out the usual ones. */
+export const LEADING_NEW_MODELS = 2
 
 /** The value whose row stands for the current model: the one it is shown as, else its own. */
 export function shownValue(choices: Choices, current: string | undefined): string | undefined {
@@ -43,8 +45,10 @@ export function keptAs(choices: Choices, values: readonly string[], row: string)
 export interface ModelRead {
   choice: Choice
   value: string
-  /** The name without a `provider/` prefix. */
+  /** The name without a `provider/` prefix, and without the `upstream` after it. */
   name: string
+  /** Who serves the model, where a gateway writes that after its name. */
+  upstream?: string
   /** The agent's group for it, else the part of its name, or its value, before the last `/`. */
   provider: string
   /** The family within the provider, lower case; a model without a version is one of its own. */
@@ -237,6 +241,49 @@ function sortByFamily<T>(items: readonly T[], readOf: (item: T) => ModelRead): T
   return [...items].sort((a, b) => compareVersions(key(a), key(b)))
 }
 
+const isNewModel = (read: ModelRead): boolean => read.choice.isNew === true
+
+const newFirst = (reads: readonly ModelRead[]): ModelRead[] => [
+  ...reads.filter(isNewModel),
+  ...reads.filter((read) => !isNewModel(read)),
+]
+
+// What a gateway writes after a model's name, up to any part in parentheses.
+const AFTER_NAME = /\s·\s+(.+?)(?=\s+\(|$)/
+
+/**
+ * Takes who serves a model off its name, as in "GPT-6.1 Terra · ChatGPT" of `codex/gpt-6.1-terra`:
+ * the words that all models of one ID prefix have there, or that are the prefix. An alias without
+ * a prefix has the same words as the others, and Default is served by whom the model it runs is.
+ */
+function readUpstreams(reads: readonly ModelRead[]): void {
+  const plain = (text: string): string => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+  const byPrefix = new Map<string, Set<string>>()
+  for (const read of reads) {
+    const prefix = modelIdNamespace(read.choice.modelId ?? read.value)
+    if (read.isDefault || !prefix) continue
+    const key = `${read.provider}\0${prefix}`
+    byPrefix.set(key, (byPrefix.get(key) ?? new Set()).add(AFTER_NAME.exec(read.name)?.[1] ?? ''))
+  }
+  const upstreams = new Set(
+    [...byPrefix].flatMap(([key, said]) => {
+      const prefix = plain(key.slice(key.indexOf('\0')))
+      return said.size === 1 ? [...said] : [...said].filter((words) => plain(words) === prefix)
+    }),
+  )
+  for (const read of reads) {
+    const words = AFTER_NAME.exec(read.name)?.[1]
+    if (read.isDefault || !words || !upstreams.has(words)) continue
+    read.name = read.name.replace(AFTER_NAME, '')
+    read.upstream = words
+  }
+  for (const read of reads) {
+    const id = read.isDefault && read.choice.modelId
+    const runs = id && reads.find((r) => !r.isDefault && (r.choice.modelId ?? r.value) === id)
+    if (runs && runs.upstream) read.upstream = runs.upstream
+  }
+}
+
 /** Marks the models below the newest version of their provider's family as older. */
 function markOlder(reads: ModelRead[]): void {
   const families = new Map<string, ModelRead[]>()
@@ -302,6 +349,7 @@ export function modelLists(
 ): ModelLists {
   const cap = Math.max(1, limit)
   const all = choices.filter((c) => !c.shownAs).map((c, i) => readModel(c, i))
+  readUpstreams(all)
   markOlder(all)
   const byValue = new Map(all.map((r) => [r.value, r]))
   for (const choice of choices) {
@@ -321,6 +369,7 @@ export function modelLists(
     picked.push(...featured)
   } else if (picked.length === 0) {
     const currentModels = all.filter((r) => !r.older)
+    currentModels.filter(isNewModel).slice(0, LEADING_NEW_MODELS).forEach(take)
     if (several)
       for (const value of shownValues(choices, kept.recent ?? [])) take(byValue.get(value))
     else
@@ -333,7 +382,7 @@ export function modelLists(
     if (picked.length === 0) all.forEach(take)
   }
   const hasExplicit = favorites.length > 0 || featured.length > 0
-  const main = hasExplicit ? picked : sortByFamily(picked, self)
+  const main = hasExplicit ? picked : newFirst(sortByFamily(picked, self))
   const chosenValue = shownValue(choices, current)
   const chosen = all.find((r) => r.value === chosenValue) ?? null
   const shownAs = choices.find((c) => c.shownAs && isDefaultChoice(c))?.shownAs ?? null
@@ -411,9 +460,12 @@ export function familyGroups(models: readonly ModelRead[]): ProviderGroup<Family
   }))
 }
 
-/** More models in one list, as their families show them: by provider, each family's newest first. */
+/**
+ * More models in one list, as their families show them: by provider, each family's newest first,
+ * after the models that are new.
+ */
 export function moreInOrder(more: readonly ModelRead[]): ModelRead[] {
-  return familyGroups(more).flatMap((group) => group.items.flatMap((row) => row.models))
+  return newFirst(familyGroups(more).flatMap((group) => group.items.flatMap((row) => row.models)))
 }
 
 /** What a search of the models looks in: the provider, the name and the id. */
@@ -492,16 +544,14 @@ export function resolveProviderModelName(
   return modelId
 }
 
-/**
- * A model's name and what qualifies it, without the upstream a gateway writes after the name:
- * "GLM-5.4 · opencode" of `opencode/glm-5.4` is GLM-5.4.
- */
+/** A model's name and who serves it, for a sentence that says nothing else of where it comes from. */
+export function nameWithUpstream({ name, upstream }: Pick<ModelRead, 'name' | 'upstream'>): string {
+  return upstream ? `${name} · ${upstream}` : name
+}
+
+/** A model's name, and the name and what qualifies it apart. */
 export function nameParts(read: ModelRead): { name: string; short: string; qualifier: string } {
-  if (read.isDefault) return { name: read.name, short: read.name, qualifier: '' }
-  const [short, qualifier] = splitQualifier(read.name)
-  const upstream = modelIdNamespace(rawChoiceModelId(read.choice))?.toLowerCase()
-  const [first = '', ...rest] = qualifier.split(/\s+(?=\()/)
-  if (!upstream || first.toLowerCase() !== upstream) return { name: read.name, short, qualifier }
-  const left = rest.join(' ').replace(/^\((.*)\)$/, '$1')
-  return { name: left ? `${short} (${left})` : short, short, qualifier: left }
+  const { name } = read
+  const [short, qualifier] = read.isDefault ? [name, ''] : splitQualifier(name)
+  return { name, short, qualifier }
 }

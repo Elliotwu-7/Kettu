@@ -1,9 +1,12 @@
-import { Alert02Icon, AlertCircleIcon } from '@hugeicons/core-free-icons'
+import { Alert02Icon, AlertCircleIcon, Clock01Icon } from '@hugeicons/core-free-icons'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
+import { isScheduledOnlyBackground } from '@shared/agent-host'
 import type { KnownExpiry } from '@shared/prompt-cache'
 import { BackgroundDots, TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
+import { resetDay, resetTime, scheduledTime } from '@renderer/lib/format'
+import { agentName } from '@renderer/stores/agents'
 import { cn } from '@renderer/lib/utils'
 import { CacheRing } from './cache-status'
 import type { FolderStatus } from './folder-status'
@@ -68,21 +71,66 @@ export function SessionIndicator({
       </span>
     )
   } else if (status.background) {
-    const text =
-      label ??
-      (hasNamedBackground(status.background)
-        ? t('indicator.background', { work: backgroundText(t, status.background) })
-        : t('indicator.backgroundUnnamed'))
-    mark = (
-      <span role="img" aria-label={text} title={text} className="grid">
-        <BackgroundDots />
-      </span>
-    )
+    if (isScheduledOnlyBackground(status.background)) {
+      const work = backgroundText(t, status.background)
+      const nextAt = status.background.nextScheduledAt
+      const text =
+        label ??
+        (nextAt !== undefined
+          ? t('indicator.scheduledNext', { work, time: scheduledTime(nextAt) })
+          : t('indicator.scheduled', { work }))
+      mark = (
+        <span
+          role="img"
+          aria-label={text}
+          title={text}
+          data-status="scheduled"
+          className="grid text-secondary"
+        >
+          <Glyph icon={Clock01Icon} size={13} />
+        </span>
+      )
+    } else {
+      const text =
+        label ??
+        (hasNamedBackground(status.background)
+          ? t('indicator.background', { work: backgroundText(t, status.background) })
+          : t('indicator.backgroundUnnamed'))
+      mark = (
+        <span role="img" aria-label={text} title={text} className="grid">
+          <BackgroundDots />
+        </span>
+      )
+    }
   } else if (status.starting) {
     const text = label ?? t('indicator.starting')
     mark = (
       <span role="img" aria-label={text} title={label} className="grid">
         <TurnDots phase="thinking" />
+      </span>
+    )
+  } else if (status.limitWait) {
+    const { continuesAt, continuesBy, agentId, hostId } = status.limitWait
+    const time = continuesAt !== null ? resetTime(continuesAt) : null
+    const who = continuesBy && continuesBy !== agentId ? agentName(continuesBy, hostId) : null
+    const text =
+      label ??
+      (time
+        ? who
+          ? t('indicator.limitWaitBy', { time, agent: who })
+          : t('indicator.limitWait', { time })
+        : t('indicator.limitStopped'))
+    return (
+      <span
+        data-status={time ? 'limit-wait' : 'limit-stopped'}
+        aria-label={text}
+        title={text}
+        className={cn(
+          'ml-auto shrink-0 text-[calc(11.5px*var(--type-scale-caption)*var(--ui-scale))] font-normal text-tertiary tabular transition-opacity duration-(--duration-fast)',
+          className,
+        )}
+      >
+        {continuesAt !== null ? resetDay(continuesAt) : t('indicator.limitStoppedShort')}
       </span>
     )
   } else if (expiring) {

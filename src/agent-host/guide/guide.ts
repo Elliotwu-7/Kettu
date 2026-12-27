@@ -222,6 +222,8 @@ export interface GuidePromptOptions {
   hasGatewayTools?: boolean
   /** 当前会话暴露了 `list_skills` 工具。 */
   hasSkillsTool?: boolean
+  /** What to say of the cards an agent can draw in a reply; empty or absent while they are off. */
+  replyCards?: string
 }
 
 /**
@@ -237,7 +239,8 @@ export function guidePrompt(
   listing: ToolListing = 'all',
   options: GuidePromptOptions = {},
 ): string {
-  if (options.hasTools === false) return DIAGRAM_HINT
+  const cards = options.replyCards ? `\n\n${options.replyCards}` : ''
+  if (options.hasTools === false) return `${DIAGRAM_HINT}${cards}`
   const hasGatewayTools = options.hasGatewayTools !== false
   const hasSkillsTool = options.hasSkillsTool !== false
   const disabledTools = flags.disabledTools?.length ? new Set(flags.disabledTools) : null
@@ -340,7 +343,7 @@ export function guidePrompt(
     : list
       ? `${intro}, and its ${GUIDE_TOOL} tool says when and how to use them. Read the matching topic with it before you ${list}.${skillsHint}`
       : `${intro}.${skillsHint}`
-  return [head, reach, check, diagrams].filter(Boolean).join(' ')
+  return `${[head, reach, check, diagrams].filter(Boolean).join(' ')}${cards}`
 }
 
 /** 分级列表折叠在网关后面的能力组清单（仅包含当前有效启用的分组）。 */
@@ -473,7 +476,7 @@ export function serviceInstructions(
     }
     const extras: string[] = []
     if (hasTool('request_decision')) extras.push('request_decision compares 2-4 visual previews')
-    if (hasTool('post_inbox')) extras.push('post_inbox posts non-blocking review items to Overview')
+    if (hasTool('post_inbox')) extras.push('post_inbox posts non-blocking messages to Inbox')
     if (extras.length > 0) parts.push(`${extras.join('; ')}.`)
     const body =
       parts.length > 0
@@ -486,9 +489,9 @@ export function serviceInstructions(
     const tabsOn = hasTool('browser_tabs')
     const tail =
       navOn && tabsOn
-        ? ' Reuse your active tab with browser_navigate, keep user-facing tabs open, and close temporary verification tabs with browser_tabs (action: "close").'
+        ? ' Reuse your active tab; external temporary tabs close at turn end unless keep_open is true (or browser_tabs (action: "close")).'
         : navOn
-          ? ' Reuse your active tab with browser_navigate and keep user-facing tabs open.'
+          ? ' Reuse your active tab; external temporary tabs close at turn end unless keep_open is true.'
           : tabsOn
             ? ' Keep user-facing tabs open, and close temporary verification tabs with browser_tabs (action: "close").'
             : ''
@@ -647,7 +650,7 @@ const GUIDE_TOPIC_DESC: ReadonlyArray<readonly [GuideTopic, string]> = [
   ['routines', 'routines (scheduled prompts)'],
   ['mcp', 'mcp (MCP servers)'],
   ['bots', 'bots (long-lived coordinators)'],
-  ['genui', 'genui (inline UI)'],
+  ['genui', 'genui (inline UI, cards of your own)'],
   ['ssh', 'ssh (managed SSH servers)'],
 ]
 

@@ -12,6 +12,7 @@ import {
   fastTier,
   findModel,
   initialServiceTier,
+  launchEffortLevels,
   modeFromCodexConfig,
   modeFromPolicy,
   modeOf,
@@ -551,6 +552,31 @@ describe('codex speed tiers config', () => {
     expect(applyOption(settings, MODELS, 'reasoning_effort', 'ultra', set).effort).toBe('ultra')
   })
 
+  it("adds Codex's own modes to the levels a provider lists, not to the user's (#11973)", () => {
+    const own = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+    const astra: Model = {
+      ...MODELS[0]!,
+      id: 'gpt-6.3-astra',
+      model: 'gpt-6.3-astra',
+      supportedReasoningEfforts: own.map((level) => ({ reasoningEffort: level, description: '' })),
+    }
+    const levels = (effortLevels: string[], model = astra.id, listedLevels = true) =>
+      launchEffortLevels(
+        {
+          effortLevels,
+          codexThreadConfig: { modelProvider: 'kettu_p', model, config: {}, listedLevels },
+        },
+        [...MODELS, astra],
+      )
+    expect(levels(['low', 'high', 'max'])).toEqual(['low', 'high', 'max', 'ultra', 'persistent'])
+    expect(levels(own)).toEqual(own)
+    // They stand above max, Codex has them for its own models only, and the user's list is final.
+    expect(levels(['low', 'high'])).toEqual(['low', 'high'])
+    expect(levels(['low', 'max'], 'glm-5.4')).toEqual(['low', 'max'])
+    expect(levels(['low', 'max'], astra.id, false)).toEqual(['low', 'max'])
+    expect(launchEffortLevels(undefined, [astra])).toBeUndefined()
+  })
+
   it('respects customEffortLevels in suggestionSettings and sideQuestionSettings (#7680)', () => {
     const base: Settings = {
       mode: 'agent',
@@ -581,7 +607,7 @@ describe('codex speed tiers config', () => {
         'medium',
       ]),
     ).toEqual({
-      mode: 'agent',
+      mode: 'read-only',
       collaboration: 'default',
       model: 'deepseek-chat',
       effort: 'medium',
@@ -595,12 +621,38 @@ describe('codex speed tiers config', () => {
         [],
       ),
     ).toEqual({
-      mode: 'agent',
+      mode: 'read-only',
       collaboration: 'default',
       model: 'deepseek-chat',
       effort: null,
       serviceTier: null,
     })
+  })
+
+  it('forces read-only mode and default collaboration in sideQuestionSettings regardless of parent settings (#12164)', () => {
+    for (const parentMode of [
+      'agent-full-access',
+      'agent',
+      'workspace-write',
+      'danger-full-access-ask',
+    ] as const) {
+      const parent: Settings = {
+        mode: parentMode,
+        collaboration: 'plan',
+        model: MODELS[0]!.id,
+        effort: 'high',
+        serviceTier: 'priority',
+      }
+      const snapshot = { ...parent }
+      expect(sideQuestionSettings(parent, MODELS, {})).toEqual({
+        mode: 'read-only',
+        collaboration: 'default',
+        model: MODELS[0]!.id,
+        effort: 'high',
+        serviceTier: 'priority',
+      })
+      expect(parent).toEqual(snapshot)
+    }
   })
 })
 

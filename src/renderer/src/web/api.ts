@@ -510,19 +510,24 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       notifications: browserNotifications(),
       settings: () => currentSettings,
       inFront,
+      hostId,
+      clickHost: hostId === null ? (context.push?.host ?? null) : (pool?.relayIdOf(hostId) ?? null),
       open: (command) => open(hostId === null ? command : commandOn(hostId, command)),
       // The host pushes a page out of view what it pushes any device.
       pushed: () => isPushed,
     }
     if (attentionBackgroundTasks(attention) > 0 && !inFront()) {
-      void import('@renderer/lib/i18n').then(({ i18n }) =>
-        notifyAttention(attention, {
-          ...deps,
-          stillRunning: (count, body) => i18n.t('web:notifications.stillRunning', { count, body }),
-        }),
-      )
+      void import('@renderer/lib/i18n')
+        .then(({ i18n }) =>
+          notifyAttention(attention, {
+            ...deps,
+            stillRunning: (count, body) =>
+              i18n.t('web:notifications.stillRunning', { count, body }),
+          }),
+        )
+        .catch(() => {})
     } else {
-      notifyAttention(attention, deps)
+      void notifyAttention(attention, deps)
     }
     if (!isPushed && currentSettings.notifications[attentionSetting(attention)]) {
       const scenario = attentionSoundScenario(attention)
@@ -537,7 +542,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       }
     }
     // In front, a session's turn shows in the page in place of the browser's notification.
-    const notice = inFront() ? attentionNotice(attention) : null
+    const notice = inFront() ? attentionNotice(attention, attention.title, hostId) : null
     if (notice && currentSettings.notifications[attentionSetting(attention)]) {
       for (const listener of notices) listener(notice)
     }
@@ -582,6 +587,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       // A page cannot read its own pixels.
       captureRect: async () => null,
       respondQuit: async () => {},
+      restart: async () => {},
       onConfirmQuit: never,
       onConfirmQuitResolved: never,
       setUnsaved: () => {},
@@ -724,8 +730,15 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       },
       pair: () => admin('remote.pair'),
       closePairing: (codeId) => done(admin('remote.closePairing', { codeId })),
-      answerPairing: (codeId, add, name) =>
-        done(admin('remote.answerPairing', { codeId, add, name })),
+      answerPairing: (codeId, add, name, attempt) =>
+        done(
+          admin('remote.answerPairing', {
+            codeId,
+            add,
+            name,
+            ...(attempt !== undefined ? { attempt } : {}),
+          }),
+        ),
       createShortCode: (link, expiresAt) =>
         HOSTED
           ? createShortPairingCode({ base: accountUrl, link, expiresAt })
@@ -943,6 +956,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       chooseAgentFolder: () => askPath('agentFolder', null),
       chooseMcpbFile: () => Promise.resolve(null),
       chooseExtensionFile: () => Promise.resolve(null),
+      droppedPath: () => null,
       choosePublishZip: () => Promise.resolve(null),
       choosePath: (kind, current = null) => askPath(kind, current),
       chooseMigrationFolder: (defaultPath = null) => askPath('folder', defaultPath ?? null),
@@ -1236,6 +1250,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       requestPermission: () => unsupported('use the computer'),
       // The app's icon lies on the host, which the page cannot read; the label shows a generic one.
       appIcon: async () => null,
+      pickApp: () => unsupported('use the computer'),
     },
     fileAccess: {
       status: async () => (await admin('computer.status')).fullDiskAccess ?? 'unknown',
@@ -1337,6 +1352,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       externalRevokeTab: () => unsupported('revoke a Chrome tab'),
       externalFocusTab: () => unsupported('focus a Chrome tab'),
       externalCloseTab: () => unsupported('close a Chrome tab'),
+      externalCloseAllTabs: () => unsupported('close Chrome tabs'),
       externalRegisterHost: () => unsupported('register the browser extension host'),
       externalSetDefaultInstance: () => unsupported('select the default browser profile'),
       externalPingInstance: async () => ({ ok: false, error: 'Unavailable in web client' }),
@@ -1381,6 +1397,11 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         link.request(method, params)) as KettuApi['agents']['request'],
       onEvent: (listener) => link.onHostEvent((event) => listener(event as HostEvent)),
       onConnection: connectionListener,
+      // Only the computer's own windows are told: to a browser a host that hangs is one that is away.
+      onSilent: (listener) => {
+        listener(null)
+        return () => {}
+      },
       // The link connects again by itself; a host that stopped its agent host starts it here.
       restart: async () => {
         link.wake()

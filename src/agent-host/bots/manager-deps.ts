@@ -464,6 +464,11 @@ export interface BotSessionBridge {
   worktreeState?(sessionId: string): 'active' | 'removed' | 'none' | null
   /** Read-only check for whether a local work session's worktree is cleanly merged. */
   isBotWorktreeMerged?(sessionId: string): Promise<boolean>
+  /** Non-destructively marks a local worktree gone when already deleted externally and settled. */
+  recheckExternallyRemovedBotWorktree?(
+    sessionId: string,
+    options?: { workEndedAt?: number; beforeInspect?: () => Promise<void> },
+  ): Promise<'gone' | 'kept'>
   /** Removes a local work session's worktree once merged, or when the user discarded it. */
   removeBotWorktree?(
     sessionId: string,
@@ -616,6 +621,8 @@ export interface BotManagerDeps {
   routineReportPolicy?(routineId: string): RoutineReportPolicy | null
   /** Shows a system notification about a Bot's work, opening its main conversation. */
   notify?(params: { botId: string; mainSessionId: string; title: string; body: string }): void
+  /** Whether this Bot's Inbox sender is muted (suppresses unread dot). */
+  isBotMuted?(botId: string): boolean
   webhooks?: BotWebhookDeps
 }
 

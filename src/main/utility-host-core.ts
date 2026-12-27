@@ -1,7 +1,8 @@
 import type { MessagePortMain, UtilityProcess, WebContents } from 'electron'
 import { STOP_TIMEOUT_MS } from '@shared/host-stop'
-import type { HostResetEvent } from '@shared/ipc'
-import { isInspectorMessage } from '@shared/log/debug-inspector'
+import type { HostResetEvent, HostSilentEvent } from '@shared/ipc'
+import { INSPECT_ENV, isInspectorMessage } from '@shared/log/debug-inspector'
+import { forwardOutputLines } from '@shared/log/forward-output'
 import { logEnvironment } from '@shared/log/process-log'
 import { flowAnswer } from '@shared/paced-port'
 import { createLogger, type Logger } from './log'
@@ -19,7 +20,16 @@ export type UtilityHostState =
 
 export interface UtilityHostEvent {
   at: number
-  event: 'start' | 'ready' | 'exit' | 'crash' | 'restart-scheduled' | 'failed' | 'user-restart'
+  event:
+    | 'start'
+    | 'ready'
+    | 'exit'
+    | 'crash'
+    | 'restart-scheduled'
+    | 'failed'
+    | 'user-restart'
+    | 'silent' // ready, and answering nothing for a while
+    | 'answers' // again, after it was silent
   detail?: string
 }
 
@@ -105,7 +115,11 @@ export interface UtilityHostConfig<ToChild, FromChild extends { type: string }> 
   idleTimeoutMs?: number
   /** Returns whether the host has no active work/sessions preventing idle shutdown. */
   isIdle?(): boolean | Promise<boolean>
-  initMessage(): ToChild
+  /**
+   * `failedStarts` counts the processes before this one that crashed with no healthy run between;
+   * `replacesSilent` says that the user restarted the one before, which did not answer.
+   */
+  initMessage(failedStarts: number, replacesSilent: boolean): ToChild
   /** What follows init at each start, before any other message, as state the process needs first. */
   startMessages?(): ToChild[]
   /** The message that hands the process a page's port; `webContents` is the page's. */
@@ -117,6 +131,18 @@ export interface UtilityHostConfig<ToChild, FromChild extends { type: string }> 
   renewingType?: FromChild['type']
   /** Says that this start does long work first, so it gets `SLOW_START_MS` to be ready. */
   slowStartType?: FromChild['type']
+  /** Says that startup is advancing through steps; extends the ready wait up to `maxStartMs`. */
+  progressType?: FromChild['type']
+  /** Inactivity timeout while starting before the child is killed (default 20 s). */
+  readyTimeoutMs?: number
+  /** Hard total timeout while starting even when progress keeps arriving (default 120 s). */
+  maxStartMs?: number
+  /**
+   * What the process answers at once, asked while it is ready to notice one that hangs. Its pages
+   * are told on `<channel>:silent`; it is never restarted for that by itself, since a restart ends
+   * what runs in it.
+   */
+  alive?: { ask: ToChild; answer: FromChild['type'] }
   /** Carries a `message` for the user on why it cannot run, shown once it stays down. */
   stuckType?: FromChild['type']
   onMessage(message: FromChild): void
@@ -129,10 +155,23 @@ export interface UtilityHostConfig<ToChild, FromChild extends { type: string }> 
 }
 
 const READY_TIMEOUT_MS = 20_000
+/** Hard ceiling for a starting process that reports progress without becoming ready. */
+const MAX_START_MS = 120_000
 /** Long enough to move a very large history, and still an end for one that hangs. */
 const SLOW_START_MS = 30 * 60_000
 const KILL_GRACE_MS = 2000
+/** How often a ready process is asked for a sign of life. */
+export const ALIVE_BEAT_MS = 10_000
+/** How long it may say nothing before its pages are told. */
+export const SILENT_AFTER_MS = 30_000
 const HISTORY_LIMIT = 100
+
+/** Extracts a safe static step label from a startup progress message. */
+function startStepOf(message: unknown): string | null {
+  const step = (message as { step?: unknown }).step
+  if (typeof step !== 'string' || step.length === 0 || step.length > 64) return null
+  return /^[a-z0-9._-]+$/i.test(step) ? step : null
+}
 
 /**
  * Runs one utility process: forks it, hands a MessagePort to every page that asks, restarts it
@@ -141,6 +180,7 @@ const HISTORY_LIMIT = 100
  */
 export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
   private child: UtilityProcess | null = null
+  private failedInitChild: UtilityProcess | null = null
   private status: UtilityHostState = 'idle'
   private readonly policy = new RestartPolicy()
   private readonly clients = new Set<WebContents>()
@@ -152,6 +192,10 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
   private restartTimer: NodeJS.Timeout | null = null
   private readyTimer: NodeJS.Timeout | null = null
   private idleTimer: NodeJS.Timeout | null = null
+  private startBeganAt = 0
+  private startDeadlineAt = 0
+  private slowStart = false
+  private lastStartStep: string | null = null
   private exited: Promise<void> | null = null
   private cleanStop = false
   private renewing = false
@@ -162,6 +206,15 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
   private restartAfterIdleStop = false
   private checkingIdle = false
   private lastActivityAt: number
+  private aliveTimer: NodeJS.Timeout | null = null
+  private aliveBeatAt = 0
+  /** Whether it said anything since the last beat. */
+  private heard = false
+  private quietMs = 0
+  /** Since when it has not answered, once that is long enough to tell its pages. */
+  private silentSince: number | null = null
+  /** The user asked for another process in place of one that does not answer. */
+  private replacing = false
 
   constructor(
     private readonly config: UtilityHostConfig<ToChild, FromChild>,
@@ -202,9 +255,25 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
     this.spawn()
   }
 
-  /** A restart the user asked for after the process failed; ignored in any other state. */
+  /** Ready and answering, so that what only it can do is worth asking for. */
+  get answers(): boolean {
+    return this.status === 'ready' && this.silentSince === null
+  }
+
+  /**
+   * A restart the user asked for, of a process that failed or that does not answer; ignored in any
+   * other state.
+   */
   restart(): boolean {
-    if (this.shutDown || this.status !== 'failed') return false
+    if (this.shutDown) return false
+    if (this.status === 'ready' && this.silentSince !== null) {
+      if (this.replacing) return true
+      this.replacing = true
+      this.record('user-restart')
+      this.kill()
+      return true
+    }
+    if (this.status !== 'failed') return false
     this.lastActivityAt = this.now()
     this.policy.reset()
     this.record('user-restart')
@@ -235,6 +304,7 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
       })
     }
     this.clients.add(webContents)
+    if (this.silentSince !== null) this.sendSilent(webContents)
     if (this.status === 'failed') {
       this.sendReset(webContents, true)
       return
@@ -350,6 +420,57 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
     }
   }
 
+  private watchAlive(): void {
+    this.stopWatchingAlive()
+    if (!this.config.alive) return
+    this.heard = true
+    this.aliveBeatAt = this.now()
+    this.aliveTimer = setInterval(() => this.aliveBeat(), ALIVE_BEAT_MS)
+    this.aliveTimer.unref?.()
+  }
+
+  private stopWatchingAlive(): void {
+    if (this.aliveTimer) clearInterval(this.aliveTimer)
+    this.aliveTimer = null
+    this.quietMs = 0
+    this.setSilent(null)
+  }
+
+  private aliveBeat(): void {
+    const { alive } = this.config
+    if (!this.child || this.status !== 'ready' || !alive) return
+    const now = this.now()
+    // A beat that comes late counts as one: the computer slept, or this process was busy itself.
+    const passed = Math.min(Math.max(0, now - this.aliveBeatAt), ALIVE_BEAT_MS)
+    this.aliveBeatAt = now
+    this.quietMs = this.heard ? 0 : this.quietMs + passed
+    this.heard = false
+    this.child.postMessage(alive.ask)
+    if (this.quietMs >= SILENT_AFTER_MS) this.setSilent(now - this.quietMs)
+  }
+
+  private setSilent(since: number | null): void {
+    if ((this.silentSince === null) === (since === null)) return
+    if (since === null) {
+      // A process that exits instead of answering says so itself.
+      if (this.status === 'ready' && this.child) {
+        this.record('answers')
+        this.log.warn('It answers again')
+      }
+    } else {
+      this.record('silent')
+      this.log.warn(`It has not answered for ${Math.round(this.quietMs / 1000)} s`)
+    }
+    this.silentSince = since
+    for (const webContents of this.clients) this.sendSilent(webContents)
+  }
+
+  private sendSilent(webContents: WebContents): void {
+    if (webContents.isDestroyed() || !this.config.channel) return
+    const event: HostSilentEvent = { since: this.silentSince }
+    webContents.send(`${this.config.channel}:silent`, event)
+  }
+
   private clearIdleTimer(): void {
     if (!this.idleTimer) return
     clearTimeout(this.idleTimer)
@@ -418,9 +539,12 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
 
   private spawn(): void {
     this.clearIdleTimer()
+    const replacesSilent = this.replacing
+    this.replacing = false
     this.cleanStop = false
     this.renewing = false
     this.stuck = null
+    this.failedInitChild = null
     this.idleStopping = false
     this.restartAfterIdleStop = false
     this.status = 'starting'
@@ -428,15 +552,16 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
     this.record('start')
     let child: UtilityProcess
     try {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...this.config.env,
+        ...logEnvironment(),
+      }
+      delete env[INSPECT_ENV]
       child = this.runtime.fork(this.config.modulePath, [], {
         serviceName: this.config.serviceName,
         stdio: 'pipe',
-        env: {
-          ...process.env,
-          ...this.config.env,
-          ...logEnvironment(),
-          ...this.runtime.inspectEnv(),
-        },
+        env: { ...env, ...this.runtime.inspectEnv() },
         ...(this.config.execArgv?.length ? { execArgv: this.config.execArgv } : {}),
       })
     } catch (error) {
@@ -455,22 +580,65 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
         resolve()
       })
     })
-    child.postMessage(this.config.initMessage())
-    for (const message of this.config.startMessages?.() ?? []) child.postMessage(message)
-    this.awaitReady(child, READY_TIMEOUT_MS)
+    const now = this.now()
+    const readyMs = this.config.readyTimeoutMs ?? READY_TIMEOUT_MS
+    const maxStartMs = Math.max(readyMs, this.config.maxStartMs ?? MAX_START_MS)
+    this.startBeganAt = now
+    this.startDeadlineAt = now + maxStartMs
+    this.slowStart = false
+    this.lastStartStep = null
+    this.awaitReady(child, readyMs, false)
+    try {
+      const init = this.config.initMessage(this.policy.failedStarts, replacesSilent)
+      const startMessages = this.config.startMessages?.() ?? []
+      child.postMessage(init)
+      for (const message of startMessages) child.postMessage(message)
+    } catch (error) {
+      this.record('crash', 'init failed')
+      this.log.error('Could not initialize process', error)
+      if (this.child === child) {
+        this.failedInitChild = child
+        if (this.readyTimer) clearTimeout(this.readyTimer)
+        this.readyTimer = null
+        try {
+          child.kill()
+        } catch (killError) {
+          this.log.error('Could not kill process after failed initialization', killError)
+        }
+      }
+      return
+    }
   }
 
-  private awaitReady(child: UtilityProcess, timeoutMs: number): void {
+  private awaitReady(child: UtilityProcess, timeoutMs: number, ceiling: boolean): void {
     if (this.readyTimer) clearTimeout(this.readyTimer)
     this.readyTimer = setTimeout(() => {
-      this.log.error(`No ready message within ${timeoutMs} ms; killing it`)
-      child.kill()
+      this.readyTimer = null
+      if (child !== this.child || this.status !== 'starting') return
+      this.killStalledStart(child, ceiling ? this.now() - this.startBeganAt : timeoutMs, ceiling)
     }, timeoutMs)
   }
 
+  private killStalledStart(child: UtilityProcess, ms: number, ceiling: boolean): void {
+    if (this.readyTimer) clearTimeout(this.readyTimer)
+    this.readyTimer = null
+    const step = this.lastStartStep ? ` (last step: ${this.lastStartStep})` : ''
+    if (ceiling && !this.slowStart) {
+      this.log.error(
+        `No ready message within ${Math.max(0, Math.round(ms))} ms total startup limit${step}; killing it`,
+      )
+    } else {
+      const shownMs = this.slowStart ? SLOW_START_MS : ms
+      this.log.error(`No ready message within ${shownMs} ms${step}; killing it`)
+    }
+    child.kill()
+  }
+
   private receive(child: UtilityProcess, message: unknown): void {
-    if (child !== this.child) return
+    if (child !== this.child || child === this.failedInitChild) return
     if (typeof message !== 'object' || message === null) return
+    this.heard = true
+    if (this.silentSince !== null) this.setSilent(null)
     // Whatever its state, or a process that is stopping would hold back its last messages.
     const confirmed = flowAnswer(message)
     if (confirmed) {
@@ -483,9 +651,12 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
     }
     const typed = message as FromChild
     if (typeof typed.type !== 'string') return
+    if (this.config.alive && typed.type === this.config.alive.answer) return
     if (typed.type === this.config.readyType) {
       if (this.readyTimer) clearTimeout(this.readyTimer)
       this.readyTimer = null
+      this.slowStart = false
+      this.lastStartStep = null
       if (this.status !== 'starting') return
       this.status = 'ready'
       this.lastActivityAt = this.now()
@@ -500,11 +671,30 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
       } catch (error) {
         this.log.error('Ready handler failed', error)
       }
+      this.watchAlive()
       this.scheduleIdleCheck()
       return
     }
     if (typed.type === this.config.slowStartType) {
-      if (this.status === 'starting') this.awaitReady(child, SLOW_START_MS)
+      if (this.status === 'starting') {
+        this.slowStart = true
+        this.startDeadlineAt = this.now() + SLOW_START_MS
+        this.awaitReady(child, SLOW_START_MS, true)
+      }
+      return
+    }
+    if (this.config.progressType && typed.type === this.config.progressType) {
+      if (this.status !== 'starting') return
+      const step = startStepOf(message)
+      if (step) this.lastStartStep = step
+      if (this.slowStart) return
+      const remaining = this.startDeadlineAt - this.now()
+      const readyMs = this.config.readyTimeoutMs ?? READY_TIMEOUT_MS
+      if (remaining <= 0) {
+        this.killStalledStart(child, this.now() - this.startBeganAt, true)
+        return
+      }
+      this.awaitReady(child, Math.min(readyMs, remaining), remaining <= readyMs)
       return
     }
     if (typed.type === this.config.renewingType) {
@@ -529,11 +719,15 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
 
   private handleExit(child: UtilityProcess, code: number): void {
     if (child !== this.child) return
+    if (this.failedInitChild === child) this.failedInitChild = null
     this.clearIdleTimer()
     if (this.readyTimer) clearTimeout(this.readyTimer)
     this.readyTimer = null
+    this.slowStart = false
+    this.lastStartStep = null
     this.child = null
     this.exited = null
+    this.stopWatchingAlive()
     this.runtime.onInspector(this.config.label, null)
     const clean = this.cleanStop
     const wasIdleStop = this.idleStopping && !this.shutDown
@@ -566,6 +760,14 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
     if (this.renewing && clean) {
       this.record('exit', 'renewing')
       this.log.info('Starting it again, as it asked')
+      this.resetClients(false)
+      this.spawn()
+      return
+    }
+    if (this.replacing) {
+      this.record('exit', 'replaced')
+      this.log.info('Starting another in its place, as the user asked')
+      this.policy.reset()
       this.resetClients(false)
       this.spawn()
       return
@@ -626,24 +828,10 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
   }
 
   private forwardOutput(child: UtilityProcess): void {
-    const forward = (stream: NodeJS.ReadableStream | null, write: (line: string) => void): void => {
-      if (!stream) return
-      let partial = ''
-      stream.setEncoding('utf8')
-      stream.on('data', (chunk: string) => {
-        const lines = (partial + chunk).split(/\r?\n/)
-        partial = lines.pop() ?? ''
-        for (const line of lines) if (line.length > 0) write(line)
-      })
-      stream.on('end', () => {
-        if (partial.length > 0) write(partial)
-        partial = ''
-      })
-    }
     // A host writes its own log; its stdout only echoes that in development. Its stderr holds what
     // it could not log, such as a crash before its log opened.
-    forward(child.stdout, (line) => console.log(line))
-    forward(child.stderr, (line) => this.log.warn(line))
+    forwardOutputLines(child.stdout, (line) => console.log(line))
+    forwardOutputLines(child.stderr, (line) => this.log.warn(line))
   }
 
   private record(event: UtilityHostEvent['event'], detail?: string): void {

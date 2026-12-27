@@ -6,14 +6,16 @@ import {
   type SessionSummary,
   type StillRunning,
 } from '@shared/agent-host'
+import { isQuotaLimitLastTurn } from '@shared/at-limit'
+import type { AgentId } from '@shared/thread'
 import type { BotOpenWork } from '@shared/bot-open-work'
 import type { KnownExpiry } from '@shared/prompt-cache'
-import type { SessionNode } from '@renderer/stores/sessions'
+import { hostOfSession, type SessionNode } from '@renderer/stores/sessions'
 
 /** What runs on after a turn: background commands, monitors, workflows, schedules, sub-agents, or unnamed tasks. */
 export type Background = Pick<
   StillRunning,
-  'commands' | 'subagents' | 'monitors' | 'workflows' | 'scheduled' | 'unnamed'
+  'commands' | 'subagents' | 'monitors' | 'workflows' | 'scheduled' | 'nextScheduledAt' | 'unnamed'
 >
 
 /** Whether `background` has named commands, monitors, schedules, or sub-agents to enumerate. */
@@ -38,8 +40,35 @@ export interface RowStatus {
   interrupted: boolean
   /** What runs on after the turn ended, null when nothing does. */
   background: Background | null
+  /** Quota-exhausted wait/stop state on an idle session. */
+  limitWait?: {
+    continuesAt: number | null
+    continuesBy?: AgentId
+    agentId: AgentId
+    hostId: string | null
+  } | null
   starting: boolean
   unread: boolean
+}
+
+function limitWaitOf(summary: SessionSummary): NonNullable<RowStatus['limitWait']> | null {
+  if (summary.status !== 'ready' && summary.status !== 'closed') return null
+  const turn = summary.lastTurn
+  if (!isQuotaLimitLastTurn(turn)) return null
+  if (turn.continuesAt === undefined) return null
+  const continuesAt =
+    typeof turn.continuesAt === 'number' && Number.isFinite(turn.continuesAt)
+      ? turn.continuesAt
+      : null
+  // A session that stays stopped is told apart only while its quota is still used up.
+  const resetsAt = turn.limit?.resetsAt ?? turn.retryAt ?? null
+  if (continuesAt === null && resetsAt !== null && resetsAt <= Date.now()) return null
+  return {
+    continuesAt,
+    ...(turn.continuesBy ? { continuesBy: turn.continuesBy } : {}),
+    agentId: summary.agentId,
+    hostId: hostOfSession(summary),
+  }
 }
 
 const failed = (node: SessionNode): boolean => showsFailure(node.summary)
@@ -55,6 +84,7 @@ export function joinBackground(
   let monitors = 0
   let workflows = 0
   let scheduled = 0
+  let nextScheduledAt: number | undefined
   let unnamed = false
   for (const item of items) {
     commands += item?.commands ?? 0
@@ -62,6 +92,13 @@ export function joinBackground(
     monitors += item?.monitors ?? 0
     workflows += item?.workflows ?? 0
     scheduled += item?.scheduled ?? 0
+    if (
+      typeof item?.nextScheduledAt === 'number' &&
+      Number.isFinite(item.nextScheduledAt) &&
+      (nextScheduledAt === undefined || item.nextScheduledAt < nextScheduledAt)
+    ) {
+      nextScheduledAt = item.nextScheduledAt
+    }
     if (item?.unnamed) unnamed = true
   }
   if (commands + subagents + monitors + workflows + scheduled > 0) {
@@ -71,6 +108,7 @@ export function joinBackground(
       ...(monitors > 0 ? { monitors } : {}),
       ...(workflows > 0 ? { workflows } : {}),
       ...(scheduled > 0 ? { scheduled } : {}),
+      ...(scheduled > 0 && nextScheduledAt !== undefined ? { nextScheduledAt } : {}),
     }
   }
   return unnamed ? { commands: 0, subagents: 0, unnamed: true } : null
@@ -90,6 +128,7 @@ export function rowStatus(node: SessionNode, rolledUp: boolean): RowStatus {
     running: node.own.running,
     interrupted: interrupted(node),
     background: sumBackground([node]),
+    limitWait: limitWaitOf(node.summary),
     starting: node.summary.status === 'starting',
     unread: node.summary.attention === 'unread',
   }
@@ -103,6 +142,10 @@ export function rowStatus(node: SessionNode, rolledUp: boolean): RowStatus {
     running: node.running,
     interrupted: own.interrupted || node.children.some(interrupted),
     background: sumBackground([node, ...node.children]),
+    limitWait:
+      own.limitWait ??
+      node.children.map((child) => limitWaitOf(child.summary)).find((wait) => wait !== null) ??
+      null,
     starting: own.starting,
     unread: own.unread || node.children.some((child) => child.summary.attention === 'unread'),
   }
@@ -169,6 +212,7 @@ export function hasSessionIndicator(status: RowStatus, expiring: KnownExpiry | n
     status.running ||
     status.interrupted ||
     Boolean(status.background) ||
+    Boolean(status.limitWait) ||
     status.starting ||
     Boolean(expiring) ||
     status.unread

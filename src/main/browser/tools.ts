@@ -7,6 +7,7 @@ import type {
   BrowserCallResult,
   BrowserToolError,
   BrowserToolName,
+  SessionBrowserEngine,
 } from '@shared/browser'
 import { BROWSER_NO_WINDOW, BROWSER_TOOL_NAMES, MAX_SESSION_TABS } from '@shared/browser'
 import {
@@ -84,10 +85,12 @@ export class BrowserTools {
   private readonly closeGeneration = new Map<string, number>()
   /** 单次文件上传待审批令牌表（消费即删除，绝不跨次复用）。 */
   private readonly pendingUploads = new Map<string, PendingUploadApproval>()
+  /** Isolated Bot work sessions permanently locked to Kettu built-in browser. */
+  private readonly isolatedSessions = new Set<string>()
 
   constructor(private readonly deps: BrowserToolsDeps) {
-    const useExternal = (sessionId: string): boolean =>
-      this.deps.external !== undefined && this.deps.external.engineOf(sessionId) !== 'builtin'
+    deps.external?.setIsolationCheck((sessionId) => this.isIsolated(sessionId))
+    const useExternal = (sessionId: string): boolean => this.useExternal(sessionId)
     this.controls = new SurfaceControls({
       changed: (sessionId, state) => {
         deps.controlChanged(sessionId, state)
@@ -107,10 +110,10 @@ export class BrowserTools {
           ? (deps.external?.agentTab(sessionId) ?? null)
           : deps.views.agentTab(sessionId),
       tabContents: (tabId) => deps.external?.tabTarget(tabId) ?? deps.views.tabContents(tabId),
-      load: async (sessionId, url) => {
+      load: async (sessionId, url, options) => {
         if (useExternal(sessionId) && deps.external) {
           // External desktop browsers render in their own window; never force-open Kettu's side panel.
-          return deps.external.load(sessionId, url)
+          return deps.external.load(sessionId, url, options)
         }
         const result = await deps.views.load(sessionId, url)
         if (!result.ok) throw refused(result)
@@ -225,10 +228,29 @@ export class BrowserTools {
     return this.controls.answer(sessionId, outcome)
   }
 
+  private isIsolated(sessionId: string, explicitIsolated = false): boolean {
+    return (
+      explicitIsolated ||
+      this.isolatedSessions.has(sessionId) ||
+      this.deps.views.isReadOnly(sessionId)
+    )
+  }
+
+  private effectiveEngine(sessionId: string, explicitIsolated = false): SessionBrowserEngine {
+    const isolated = this.isIsolated(sessionId, explicitIsolated)
+    if (!this.deps.external) return 'builtin'
+    return this.deps.external.engineOf(sessionId, { isolated })
+  }
+
+  private useExternal(sessionId: string, explicitIsolated = false): boolean {
+    return (
+      this.deps.external !== undefined &&
+      this.effectiveEngine(sessionId, explicitIsolated) !== 'builtin'
+    )
+  }
+
   private currentControlledTab(sessionId: string): string | null {
-    const useExternal =
-      this.deps.external !== undefined && this.deps.external.engineOf(sessionId) !== 'builtin'
-    return useExternal
+    return this.useExternal(sessionId)
       ? (this.deps.external?.agentTab(sessionId) ?? null)
       : this.deps.views.agentTab(sessionId)
   }
@@ -236,11 +258,15 @@ export class BrowserTools {
   /** The turn that used the session's page ended: the page is nobody's, and waiting calls end. */
   turnEnded(sessionId: string): void {
     this.controls.turnEnded(sessionId)
+    this.deps.external?.turnEnded(sessionId)
   }
 
   /** The agent host went away: no turn uses any page now. */
   endTurns(sessionIds: readonly string[] = this.controls.keys()): void {
-    for (const sessionId of sessionIds) this.controls.turnEnded(sessionId)
+    for (const sessionId of sessionIds) {
+      this.controls.turnEnded(sessionId)
+      this.deps.external?.turnEnded(sessionId)
+    }
   }
 
   /** Whether an input event a tab's page reports right now is the agent's own. */
@@ -256,6 +282,11 @@ export class BrowserTools {
   /** A tab's page opened a dialog, which views.ts answered at once. */
   dialogOpened(tabId: string, type: string, accepted: boolean): void {
     this.cdp.dialogOpened(tabId, type, accepted)
+  }
+
+  /** A tab's page hit a navigation notice (such as an approved POST needing resubmission). */
+  navigationNotice(tabId: string, message: string): void {
+    this.cdp.navigationNotice(tabId, message)
   }
 
   /** The session's page crashed or stopped responding: its call in flight fails now. */
@@ -294,6 +325,7 @@ export class BrowserTools {
     this.controls.forget(sessionId)
     if (!this.closingByAgent.has(sessionId)) this.cdp.pageClosed(sessionId)
     this.deps.external?.forget(sessionId)
+    this.isolatedSessions.delete(sessionId)
     this.opened.delete(sessionId)
     for (const [id, pending] of this.pendingUploads) {
       if (pending.sessionId === sessionId) this.pendingUploads.delete(id)
@@ -329,7 +361,11 @@ export class BrowserTools {
     if (!isName(tool)) {
       return error('invalid', `Unknown browser tool ${tool}.`)
     }
-    const isolated = options?.isolated === true || this.deps.views.isReadOnly(sessionId)
+    const isolated = this.isIsolated(sessionId, options?.isolated === true)
+    if (isolated) {
+      this.deps.external?.markIsolated(sessionId)
+      this.isolatedSessions.add(sessionId)
+    }
     if (tool === 'browser_targets') {
       return this.inspectTargets(sessionId, isolated)
     }
@@ -342,10 +378,7 @@ export class BrowserTools {
     if (this.deps.external && !isolated && this.deps.external.hasPendingSharedTabs()) {
       await this.deps.external.claimPendingSharedTabs(sessionId)
     }
-    const external =
-      this.deps.external && this.deps.external.engineOf(sessionId) !== 'builtin'
-        ? this.deps.external
-        : null
+    const external = this.useExternal(sessionId, isolated) ? this.deps.external! : null
     if (external) {
       // Read-only / isolated Bot work sessions must never drive the user's real desktop browser.
       if (isolated) {

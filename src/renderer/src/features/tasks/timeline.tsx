@@ -10,6 +10,7 @@ import { useTranslation } from 'react-i18next'
 import { isBackArrow, type RoundView, type TaskView } from '@shared/workflow'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Badge } from '@renderer/components/ui/badge'
+import { useModelLine } from '@renderer/features/agents/model-line'
 import { ProjectPathContext } from '@renderer/features/files/file-refs'
 import { UserContentView } from '@renderer/features/session/entries/user-content'
 import { Markdown } from '@renderer/features/session/markdown'
@@ -163,10 +164,11 @@ function reviewedBack(view: TaskView, round: RoundView) {
 
 /** A round of a step as a card: its head opens the round's session. */
 function RoundCard({ view, round }: { view: TaskView; round: RoundView }) {
-  const { t } = useTranslation('tasks')
+  const { t, i18n } = useTranslation('tasks')
   const now = useNow()
   const hostId = round.hostId ?? hostOfPath(view.projectPath)
   const models = useModelText(hostId, round.by)
+  const line = useModelLine()
   const name = stepTitle(view.workflow, round.stepId)
   const several = view.rounds.filter((r) => r.stepId === round.stepId).length > 1
   const title = several ? t('timeline.round', { step: name, n: round.n }) : name
@@ -179,7 +181,7 @@ function RoundCard({ view, round }: { view: TaskView; round: RoundView }) {
   const time =
     round.startedAt !== null ? runningFor((round.endedAt ?? now) - round.startedAt) : null
   const who = [
-    round.by ? pickLine(round.by, hostId, models) : null,
+    round.by ? pickLine(line, round.by, hostId, models) : null,
     round.hostName ?? null,
     pickedByText(round.pickedBy, view),
   ]
@@ -226,6 +228,17 @@ function RoundCard({ view, round }: { view: TaskView; round: RoundView }) {
       {round.reason && (
         <p className="text-small text-(--thread-muted)" data-selectable="">
           {t('timeline.why', { reason: round.reason })}
+        </p>
+      )}
+      {round.missingTools && round.missingTools.length > 0 && (
+        <p className="text-small text-(--attention)" data-selectable="">
+          {t('inspector.toolsNotCarried', {
+            host: round.hostName ?? round.hostId ?? '',
+            names: new Intl.ListFormat(i18n.language, { type: 'conjunction' }).format(
+              round.missingTools,
+            ),
+            count: round.missingTools.length,
+          })}
         </p>
       )}
       {back ? (

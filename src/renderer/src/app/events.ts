@@ -1,5 +1,7 @@
 // In-app events between parts of the interface that do not share a store.
 
+import type { Incoming } from '@renderer/features/files/upload'
+
 /** What a composer did with a captured area of the screen, or why it could not take it. */
 export type CaptureAnswer = { kind: 'attached' } | { kind: 'refused'; reason: string }
 
@@ -64,10 +66,14 @@ export type AppEvent =
     }
   // Scrolls the thread to a specific entry (e.g. an escalated Bot work request card).
   | { kind: 'reveal-entry'; sessionId: string; entryId: string }
+  // Opens and focuses a specific comment thread inside an artifact viewer.
+  | { kind: 'focus-artifact-thread'; artifactId: string; threadId: string }
   // Written from outside its composer, which reloads it, and with `focus` takes the focus.
   | { kind: 'draft-written'; draft: string; focus?: true }
   // The draft's message had arrived after all, though no answer to it came in time.
   | { kind: 'send-arrived'; draft: string }
+  // The draft's unanswered send changed state (still checking, gave up unconfirmed, or dismissed).
+  | { kind: 'send-state'; draft: string; state: 'checking' | 'unconfirmed' | null }
   | { kind: 'add-attachments' } // Mod+U: the composer's Add files or photos…
   // A captured area of the screen: the composer in use passes `take` what it does with it.
   | { kind: 'attach-capture'; file: File; take: (decide: () => CaptureAnswer) => void }
@@ -88,7 +94,7 @@ export type AppEvent =
   | { kind: 'toggle-browser-devtools'; sessionId?: string | null } // Alt+Cmd+I / Ctrl+Shift+I: built-in browser DevTools
   | { kind: 'focus-files-search'; panel: string } // Mod+P: expand and focus search in the active Files workspace
   | { kind: 'toggle-outline' } // Mod+Shift+J: the message outline's list of the session in focus
-  | { kind: 'drop-attachments'; draft: string; files: File[] } // a session's id, or New session's draft
+  | { kind: 'drop-attachments'; draft: string; files: File[]; items?: Incoming[] } // a session's id, or New session's draft
   // To the side panel `panel` names, a session's or New session's, once it shows.
   | { kind: 'run-in-terminal'; panel: string; command: string }
   // A new terminal starting in `folder`, relative to the side panel's project.

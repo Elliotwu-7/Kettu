@@ -5,6 +5,7 @@ import {
   BubbleChatIcon,
   Cancel01Icon,
   Clock01Icon,
+  Copy01Icon,
   Delete02Icon,
   Download04Icon,
   FolderOpenIcon,
@@ -40,6 +41,7 @@ import { chatTitleText } from '@renderer/features/bots/chat-titles'
 import { BotChatDeleteDialog, BotChatRenameDialog } from '@renderer/features/bots/bot-chat-dialogs'
 import { useLocalWslDistroForHost } from '@renderer/features/files/wsl-local'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
+import { copySessionId } from '@renderer/lib/clipboard'
 import { errorMessage } from '@renderer/lib/host'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { sortBotChatsByActivity, useBotChatListStore } from '@renderer/stores/bot-chat-list'
@@ -72,6 +74,7 @@ export function BotMenuItems({
   away,
   expandable,
   expanded,
+  showsWorkOnly = false,
   onRequestDelete,
 }: {
   bot: BotView
@@ -79,6 +82,8 @@ export function BotMenuItems({
   away: boolean
   expandable: boolean
   expanded: boolean
+  /** True when the Bot has only its main chat and the toggle pill counts unlisted active work. */
+  showsWorkOnly?: boolean
   onRequestDelete: () => void
 }) {
   const { t } = useTranslation('bots')
@@ -188,7 +193,13 @@ export function BotMenuItems({
             onClick={() => toggleBotExpanded(bot.id)}
           >
             <MenuGlyph icon={BubbleChatIcon} />
-            {expanded ? t('sidebar.collapseChats') : t('sidebar.expandChats')}
+            {showsWorkOnly
+              ? expanded
+                ? t('sidebar.collapseWork')
+                : t('sidebar.expandWork')
+              : expanded
+                ? t('sidebar.collapseChats')
+                : t('sidebar.expandChats')}
           </DropdownMenuItem>
         )
       case 'sortChats':
@@ -273,7 +284,7 @@ export function BotSubChatMenuItems({
   onArchive: () => void
   onRequestDelete: () => void
 }) {
-  const { t } = useTranslation('bots')
+  const { t } = useTranslation(['bots', 'sidebar'])
   const isEmpty = chat.sessionId === null
   const canDismiss = !isEmpty || openChatCount > 1
   const canSetDefault = !isDefault && isBotDefaultCandidate(chat)
@@ -301,6 +312,13 @@ export function BotSubChatMenuItems({
           <DropdownMenuItem key={item} disabled={disabled} onClick={onSetDefault}>
             <MenuGlyph icon={Home01Icon} />
             {t('chats.setDefault')}
+          </DropdownMenuItem>
+        )
+      case 'copySessionId':
+        return (
+          <DropdownMenuItem key={item} disabled={disabled} onClick={() => copySessionId(chat)}>
+            <MenuGlyph icon={Copy01Icon} />
+            {t('sidebar:row.copySessionId')}
           </DropdownMenuItem>
         )
       case 'archive':

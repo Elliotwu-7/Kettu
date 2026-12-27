@@ -1,5 +1,7 @@
 import { useCallback, useMemo } from 'react'
 import { subagentModelChoice, subagentRan, type SubagentRan } from '@shared/subagent-model'
+import type { SessionSummary } from '@shared/agent-host'
+import type { ModelOrigin } from '@shared/provider-model-display'
 import type { ConfigOption } from '@shared/thread'
 import {
   namedModelText,
@@ -9,15 +11,17 @@ import {
 import { useAgentProviderConfig } from '@renderer/stores/agent-providers'
 import { agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
-import { useLevelName } from '../composer/level-name'
+import { useLevelName, useSessionLevelName } from '../composer/level-name'
+import { defaultUses, modelLists, shownChoice } from '../composer/model-list'
+import { isSelect } from '../composer/options'
 import { useSessionMenus } from './session-menus'
 
 export { subagentRan, type SubagentRan }
 
-/** What a sub-agent ran on, in words. */
+/** What a sub-agent, or a session without a composer, ran on, in words. */
 export interface SubagentNames {
-  /** Where the model comes from; empty for one of the agent's own account. */
-  origin: string
+  /** Where the model comes from; null for one of the agent's own account. */
+  origin: ModelOrigin | null
   /** The model's name; null when unknown. */
   model: string | null
   /** The effort's name; null when unknown, and never without a model. */
@@ -87,10 +91,39 @@ export function useSubagentNames(
         ? levelName(effortId, levels?.find((choice) => choice.value === effortId)?.name)
         : null
     return {
-      origin: named?.origin ?? '',
+      origin: named?.origin ?? null,
       model,
       effort,
-      label: named && [namedModelText(named), effort].filter(Boolean).join(' '),
+      label: named && namedModelText(named, effort),
     }
   }, [config, waits, nameModel, modelId, effortId, levelName])
+}
+
+/**
+ * What a session runs on now, by the names its own menus give, for a page without a composer to
+ * show them; nothing until those are read.
+ */
+export function useSessionNames(summary: SessionSummary): SubagentNames {
+  const menus = useSessionMenus(summary.id)
+  const nameModel = useRanModelName(summary.id)
+  const effort = useSessionLevelName({ summaryEffort: summary.effort, config: menus?.config })
+  const kept = summary.provider?.model ?? summary.model
+  return useMemo(() => {
+    const option = menus?.config.find((one) => one.category === 'model')
+    const listed = !menus?.provider && isSelect(option) ? option : null
+    const value = listed ? String(listed.value) : undefined
+    const id = menus && (menus.provider?.model ?? value ?? kept)
+    if (!id) return { origin: null, model: null, effort: null, label: null }
+    const lists = listed && modelLists(listed.choices, value)
+    const uses = lists?.chosen?.isDefault ? defaultUses(lists.chosen, lists.all) : null
+    const named = uses
+      ? { origin: { source: '', upstream: lists?.chosen?.upstream ?? '' }, name: uses }
+      : nameModel(id, (listed && shownChoice(listed.choices, value)) ?? null)
+    return {
+      origin: named.origin,
+      model: named.name,
+      effort,
+      label: namedModelText(named, effort),
+    }
+  }, [menus, kept, nameModel, effort])
 }

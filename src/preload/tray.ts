@@ -6,7 +6,7 @@ import type { HostEvent } from '@shared/agent-host'
 import { hostRequestLimit } from '@shared/host-request-limits'
 import { isLocale, type Locale } from '@shared/locale'
 import { TRAY_HOST_METHODS, type TrayPanelApi } from '@shared/tray'
-import { hostTransport, invoke, send, subscribe } from './ipc'
+import { followSilentHost, hostTransport, invoke, send, subscribe } from './ipc'
 import { PortClient } from './port-client'
 
 // The port opens as the page first asks and closes as the panel hides, so the host sends a hidden
@@ -18,6 +18,8 @@ const agents = new PortClient<HostEvent>({
   lazy: true,
   limitMs: hostRequestLimit,
 })
+
+const onSilentHost = followSilentHost()
 
 function systemLocale(): Locale {
   const prefix = '--kettu-system-locale='
@@ -62,10 +64,12 @@ const api: TrayPanelApi = {
     request: (method, params) => agents.request(method, params),
     onEvent: (listener) => agents.onEvent(listener),
     onConnection: (listener) => agents.onConnection(listener),
+    onSilent: onSilentHost,
     restart: () => invoke('agent-host:restart'),
   } as TrayPanelApi['agents'],
   tray: {
     open: (target) => send('tray:open', target),
+    restart: () => send('tray:restart'),
     quit: () => send('tray:quit'),
     hide: () => send('tray:hide'),
     resize: (height) => send('tray:resize', height),

@@ -10,6 +10,7 @@ import type { RuntimeAnswer } from './artifact-capabilities'
 import type { ArtifactImportResult } from './artifacts'
 import type { ArtifactExportFormat, ArtifactTypeInfo, ExportedFile } from './artifact-types'
 import type { SheetResults } from './artifact-sheet'
+import type { DiagramExportPictures, ResolvedEmbeddedDiagrams } from './diagram-embed'
 import type { AttachmentGrant } from './attachments'
 import type { BotRemoteAnswer, BotRemoteCall, BotRemoteEvent } from './bots'
 import type { HostBridgeAnswer, HostBridgeCall, HostBridgeEvent } from './host-dispatch'
@@ -97,7 +98,7 @@ import type {
   TerminalSettings,
 } from './settings'
 import type { ThemeGithubSource, ThemeInstallResult, ThemeMarketplaceInstallResult } from './themes'
-import type { LiveQuickOptions } from './remote/push'
+import type { FollowStepState, LiveQuickOptions } from './remote/push'
 import type { AgentId, HarnessId } from './thread'
 import type { UpdateResumeSession } from './update-resume'
 
@@ -157,6 +158,9 @@ export interface BusyTerminal {
 /** What the floating label and the stop shortcut ask of the session holding the computer. */
 export type ComputerControlAction = 'take-over' | 'hand-back' | 'stop'
 
+/** After this many failed starts in a row, the agent host starts without its workflow tasks. */
+export const HOLD_TASKS_AFTER = 2
+
 export type MainToHost =
   | {
       type: 'host:init'
@@ -199,6 +203,10 @@ export type MainToHost =
       isDesktopApp?: boolean
       /** Whether a consumer (such as remote access) currently reads `host:live-activity` snapshots. */
       liveActivityEnabled?: boolean
+      /** Leaves running workflow tasks paused, after starts in a row that failed with them. */
+      holdTasks?: boolean
+      /** The user restarted the host before this one, which did not answer any more. */
+      replacesSilent?: boolean
     }
   // The port travels in the transfer list. `events` names the only events the port takes, as the
   // menu bar panel's takes its agents and routines alone; without it the port takes every event.
@@ -207,6 +215,8 @@ export type MainToHost =
   // travels in the transfer list; under Node.js this is the first message on the socket's port.
   | { type: 'host:connect'; device: PortDevice }
   | { type: 'host:settings'; settings: HostSettings }
+  /** Asks for a sign of life, which the host gives at once with `host:alive`. */
+  | { type: 'host:alive' }
   // The values of the Marketplace servers' inputs, by server id and input name, all of them each
   // time: right after host:init at every start, and whenever they change.
   // The key store, whole: input values by server id, then input name; and each OAuth server's
@@ -238,7 +248,12 @@ export type MainToHost =
   | { type: 'mcp-backup-key-result'; callId: number; error: string | null }
   | { type: 'host:busy-request'; requestId: number }
   // Daemon CLI 查询对外开放 Kettu MCP 的实时状态，或轮换本地 HTTP 令牌。
-  | { type: 'host:external-mcp-status-request'; requestId: number; rotateToken?: boolean }
+  | {
+      type: 'host:external-mcp-status-request'
+      requestId: number
+      rotateToken?: boolean
+      retry?: boolean
+    }
   // User sessions currently interrupted by an immediate update restart; answered by host:update-resume.
   | { type: 'host:update-resume-request'; requestId: number }
   // A problem report's bundle, answered by host:report. The parent adds its own part; the host
@@ -281,6 +296,15 @@ export type MainToHost =
       sheet?: number
       /** For a workbook, its formula cells' results as a viewer worked them out. */
       results?: SheetResults
+      /** For a document or slide deck, rendered pictures of its embedded diagrams. */
+      diagrams?: DiagramExportPictures
+    }
+  // `artifact.embeddedDiagrams`: resolved embedded diagrams for print, thumbnails, export and publishing.
+  | {
+      type: 'host:artifact-embedded-diagrams-request'
+      requestId: number
+      id: string
+      version: number | null
     }
   | { type: 'host:power'; state: 'suspend' | 'resume' }
   // The window's color mode, right after host:init at every start and whenever it changes.
@@ -535,6 +559,13 @@ export type ArtifactExportResult =
   | { kind: 'not_found' }
   | { kind: 'failed'; message: string }
 
+/** The host's answer to `host:artifact-embedded-diagrams-request`. */
+export type ArtifactEmbeddedDiagramsResult =
+  | { kind: 'resolved'; resolved: ResolvedEmbeddedDiagrams }
+  | { kind: 'unsupported' }
+  | { kind: 'not_found' }
+  | { kind: 'failed'; message: string }
+
 /** What main needs to know of an artifact to publish it: its latest version and when it was made. */
 export interface ArtifactBrief {
   id: string
@@ -637,6 +668,82 @@ export interface HostActivityWaitingMeta {
   project?: string
 }
 
+/**
+ * Ownership and outcome metadata for one session or task entry in `HostActivitySnapshot`, kept
+ * under `HostActivitySnapshot.follow` so older consumers and existing snapshot shapes stay intact.
+ */
+export interface HostActivitySessionMeta {
+  /** Owning local Bot id (omitted for sessions whose Bot lives on another host). */
+  botId?: string
+  /** Owning local Bot display name when known. */
+  botName?: string
+  /** True for a Bot's main chat (`origin === 'bot_main'`), excluded from project coverage. */
+  botMain?: true
+  /** Primary project folder path (omitted for scratch sessions and Bot main chats). */
+  projectPath?: string
+  /** True for a scratch ("No project") session, excluded from project coverage. */
+  scratch?: true
+  /** Parent session id for subagents, used to include children under a followed session. */
+  parentId?: string
+  /** Owning workflow task id for task entries or local step sessions. */
+  taskId?: string
+  /** Ordered workflow step states for a workflow task entry. */
+  steps?: FollowStepState[]
+  /** Open pull request number when known. */
+  pullRequest?: number
+  /** Changed files count on the latest turn when known. */
+  files?: number
+  /** Latest turn summary or error line for a followed subject. */
+  lastLine?: string
+  /** True when the session's latest turn ended in failure (even if already read on desktop). */
+  failed?: true
+  /** Timestamp (ms) when the session's latest turn ended. */
+  endedAt?: number
+  /** Count of waiting scheduled jobs (timers/crons) on this session, when any. */
+  scheduled?: number
+  /** Earliest next trigger time (epoch ms) among waiting scheduled jobs, when known. */
+  nextScheduledAt?: number
+}
+
+/** Workflow task summary carried in `HostActivitySnapshot.follow.tasks`. */
+export interface HostActivityFollowTask {
+  title: string
+  projectPath?: string
+  status: 'running' | 'done'
+  /** True when the task awaits user review, decision, reply, circuit breaker, or blocked step. */
+  needsYou?: true
+  /** True when the task is stuck or merge-failed with no active parallel work. */
+  error?: true
+  steps?: FollowStepState[]
+  done?: number
+  total?: number
+  line?: string
+  since?: number
+  endedAt?: number
+  /** Local session ids (step sessions + task id) associated with this task. */
+  sessionIds?: string[]
+}
+
+/**
+ * Ownership metadata and entity existence catalog for followed Live Activities and v4 grouped
+ * `running` rows. Never forwarded verbatim to older phones.
+ */
+export interface HostActivityFollowData {
+  bySession: Record<string, HostActivitySessionMeta>
+  /** Running entries beyond the general `running` cap so followed subjects stay resolved. */
+  running?: HostActivityRunning[]
+  /** Background-waiting entries omitted from or beyond the general `background` list. */
+  background?: HostActivityBackground[]
+  /** Unarchived, non-prepared public session ids currently on this host. */
+  sessions?: string[]
+  /** Local Bots currently on this host (excluding relocated Bots), keyed by `botId`. */
+  bots?: Record<string, { name: string; mainSessionId?: string | null; paused?: true }>
+  /** Unarchived projects currently registered on this host, keyed by primary `path`. */
+  projects?: Record<string, { name: string }>
+  /** Non-archived, non-cancelled, non-dropped workflow tasks on this host, keyed by `taskId`. */
+  tasks?: Record<string, HostActivityFollowTask>
+}
+
 export interface HostActivitySnapshot {
   running: HostActivityRunning[]
   error: HostActivityRecent[]
@@ -644,6 +751,8 @@ export interface HostActivitySnapshot {
   background?: HostActivityBackground[]
   limit: HostActivityLimit | null
   waitingMeta: Record<string, HostActivityWaitingMeta>
+  /** Ownership metadata and entity catalog for followed cards and v4 grouped `running` rows. */
+  follow?: HostActivityFollowData
 }
 
 /** Who had the session in front when it happened: any window or device, whether a local window, and which devices. */
@@ -662,6 +771,8 @@ export type HostToMain =
   // Makes the key store's backup key if it has none; main pushes host:market-keys with it, then answers.
   | { type: 'host:mcp-backup-key'; callId: number }
   | { type: 'host:ready' }
+  /** The answer to main's own `host:alive`. */
+  | { type: 'host:alive' }
   // The harnesses whose user program the host's first start found, in the order to add them: the
   // settings' owner adds their default agents and records the first start as done.
   | { type: 'host:first-start'; harnesses: HarnessId[] }
@@ -749,6 +860,9 @@ export type HostToMain =
   | { type: 'host:renewing' }
   // It moves stored files before it can be ready, which may take longer than a start does.
   | { type: 'host:slow-start' }
+  // Names the startup phase advancing before host:ready, so the parent keeps waiting up to its
+  // total startup ceiling and can log where a stalled start stopped.
+  | { type: 'host:startup-progress'; step: string }
   // Every change of a project's folder made here, oldest first, sent at each start: what is stored
   // by the old folder outside the host follows. Whoever takes them makes each once, by its id.
   | { type: 'host:project-moves'; moves: ProjectFolderMove[] }
@@ -765,6 +879,11 @@ export type HostToMain =
   | { type: 'host:artifact-import'; requestId: number; result: NonNullable<ArtifactImportResult> }
   | { type: 'host:artifact-runtime-answer'; requestId: number; answer: RuntimeAnswer }
   | { type: 'host:artifact-export'; requestId: number; result: ArtifactExportResult }
+  | {
+      type: 'host:artifact-embedded-diagrams'
+      requestId: number
+      result: ArtifactEmbeddedDiagramsResult
+    }
   | { type: 'host:media-grant'; grant: MediaGrantRecord }
   | { type: 'host:media-revoke'; sessionId: string | null } // null drops them all
   // A window's or device's answer to the new origin main's page asked for, from the session's card.
@@ -1369,8 +1488,9 @@ export type MainToRemoteHost =
   // The session's page is gone: its forwards on that host close.
   | { type: 'remote-host:forward-close'; hostId: string; sessionId: string }
   // The computer woke from sleep, maybe on another network: the direct addresses are read again
-  // and the hosts not connected are tried at once.
-  | { type: 'remote-host:resume' }
+  // and the hosts not connected are tried at once. When `retry` is true, explicit offline retry
+  // aborts any stalled automatic dial and exposes retrying state.
+  | { type: 'remote-host:resume'; retry?: boolean }
   // Renames a paired device; answered by remote-host:device-renamed when requestId is given.
   | { type: 'remote-host:rename-device'; requestId?: number; id: string; name: string }
   // Opens a pairing code for the asker `codeId` names, voiding any code still open; its progress
@@ -1379,7 +1499,13 @@ export type MainToRemoteHost =
   // The asker closed Add device, which voids its code.
   | { type: 'remote-host:pair-close'; codeId: number }
   // The asker's answer to a device whose secret checked out, with the name to add it under.
-  | { type: 'remote-host:pair-answer'; codeId: number; add: boolean; name: string }
+  | {
+      type: 'remote-host:pair-answer'
+      codeId: number
+      add: boolean
+      name: string
+      attempt?: string
+    }
   // A device's activity; answered by remote-host:activity.
   | { type: 'remote-host:activity'; requestId: number; id: string }
   | { type: 'remote-host:host-name'; name: string }

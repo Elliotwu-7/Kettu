@@ -6,6 +6,7 @@ import {
   Globe02Icon,
   HardDriveIcon,
   LayoutLeftIcon,
+  Shield01Icon,
   SquareLock02Icon,
   WorkflowSquare03Icon,
 } from '@hugeicons/core-free-icons'
@@ -197,7 +198,6 @@ export function useClientParts() {
   const cloudOff = useCloudOff()
   const webHasConfigSync = useWebHostStore((s) => s.info?.configSync !== false)
   const general = useGeneralSection()
-  const conversation = useConversationSection()
   const appearance = useAppearanceSection()
   const notifications = useNotificationsSection()
   const shortcuts = useShortcutsSection()
@@ -214,7 +214,6 @@ export function useClientParts() {
       cloudOff,
       showSync,
       general,
-      conversation,
       appearance,
       notifications,
       shortcuts,
@@ -230,7 +229,6 @@ export function useClientParts() {
       cloudOff,
       showSync,
       general,
-      conversation,
       appearance,
       notifications,
       shortcuts,
@@ -277,7 +275,6 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     cloudOff,
     showSync,
     general,
-    conversation,
     appearance,
     notifications,
     shortcuts,
@@ -289,6 +286,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     updates,
     about,
   } = client
+  const conversation = useConversationSection()
   const remote = useRemoteSection()
   const agents = useAgentsSection()
   const roles = useRolesSection()
@@ -398,7 +396,12 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
               ...take(general, ['send-key', 'running-send']),
               ...take(conversation, ['restore-prompt-on-cancel', 'restore-attachments-on-cancel']),
               ...take(general, ['new-session-list']),
-              ...take(conversation, ['indicators', 'prompt-suggestions']),
+              ...take(conversation, [
+                'indicators',
+                'model-line',
+                'model-line-source',
+                'prompt-suggestions',
+              ]),
             ])
           : []),
         ...under(display, [
@@ -409,9 +412,10 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
             'auto-expand-depth',
             'auto-collapse-after-turn',
             'outline-summaries',
-            'web-link-previews',
             'collapse-older-sessions',
           ]),
+          ...take(conversation, ['reply-cards']),
+          ...take(general, ['web-link-previews']),
           ...take(appearance, ['conversation-width', 'code-block-wrap', 'code-block-expand']),
         ]),
         ...take(conversation, [
@@ -482,7 +486,6 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     )
 
     const defaultGroup = group('sessions', t('agents.groups.default'))
-    const limits = group('limits', t('agents.groups.limits'))
     const started = agents.rows.find((r) => r.id === 'started-working')?.group
     const agentListRows = agents.rows.filter((r) => r.group?.id === 'agents')
     const startedRows = agents.rows.filter((r) => r.id.startsWith('started-'))
@@ -501,10 +504,6 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         ...under(defaultGroup, take(agents, ['default-agent', 'light-model'])),
         ...startedRows,
         ...(started ? under(started, take(conversation, ['auto-archive-finished-sessions'])) : []),
-        ...under(limits, [
-          ...take(agents, ['continue-after-limit']),
-          ...take(conversation, ['auto-switch-account-on-limit']),
-        ]),
         ...idleRows,
         ...userCommandsRows,
       ],
@@ -552,6 +551,18 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       description: t('permissions.alwaysAllow.apps.description'),
       icon: Cursor01Icon,
       rows: allowedAppsRows,
+    }
+
+    const blockedAppsRows = computerUse.rows.filter((row) => row.group?.id === 'blocked-apps')
+    const blockedAppsCount = blockedAppsRows.filter((row) =>
+      row.id.startsWith('blocked-app-'),
+    ).length
+    const blockedAppsPage: SectionDef = {
+      id: 'blocked-apps' as SectionDef['id'],
+      title: t('computer.groups.blockedApps'),
+      description: t('computer.blockedApps.pageDescription'),
+      icon: Shield01Icon,
+      rows: blockedAppsRows,
     }
 
     const browserAllowedSiteRows = browser.rows.filter(
@@ -648,11 +659,50 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       ),
     })
 
-    const computerUseMainRows = computerUse.rows.filter(
+    const computerUseBaseRows = computerUse.rows.filter(
       (row) =>
         row.group?.id !== 'allowed-apps' &&
+        row.group?.id !== 'blocked-apps' &&
         !(systemPermissions && (row.id === 'accessibility' || row.id === 'screen-recording')),
     )
+    const computerUseGroup = computerUseBaseRows.find(
+      (row) => row.group?.id === 'computer-use',
+    )?.group
+    const blockedAppsNavRow: RowDef[] =
+      blockedAppsRows.length > 0 && computerUseGroup
+        ? [
+            {
+              id: 'blocked-apps',
+              setting: 'computer-use.blocked-apps',
+              group: computerUseGroup,
+              layout: 'custom',
+              item: {
+                name: blockedAppsPage.title,
+                description: blockedAppsPage.description,
+              },
+              open: () => openSettingsItem('permissions', blockedAppsPage.id),
+              render: () => (
+                <ItemRow
+                  item="blocked-apps"
+                  label={blockedAppsPage.title}
+                  tile={<Icon icon={blockedAppsPage.icon} size={18} />}
+                  name={blockedAppsPage.title}
+                  right={
+                    <span className="k-always-allow-count k-num">
+                      {blockedAppsCount > 0 ? blockedAppsCount : t('permissions.alwaysAllow.none')}
+                    </span>
+                  }
+                  onOpen={() => openSettingsItem('permissions', blockedAppsPage.id)}
+                >
+                  {blockedAppsPage.description && (
+                    <ItemLine wrap>{blockedAppsPage.description}</ItemLine>
+                  )}
+                </ItemRow>
+              ),
+            },
+          ]
+        : []
+    const computerUseMainRows = [...computerUseBaseRows, ...blockedAppsNavRow]
 
     const permissionsPage = joined(
       {
@@ -720,6 +770,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         ...here(pageRows('permissions', allowedSitesPage)),
         ...here(pageRows('permissions', allowedDevicesPage)),
         ...pageRows('permissions', allowedAppsPage),
+        ...pageRows('permissions', blockedAppsPage),
         ...pageRows('permissions', artifactConsentsPage),
         ...pageRows('permissions', projectConfigPage),
       ],
@@ -728,6 +779,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         allowedSitesPage,
         allowedDevicesPage,
         allowedAppsPage,
+        blockedAppsPage,
         artifactConsentsPage,
         projectConfigPage,
       ],
@@ -763,7 +815,10 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         ...pageRows('storage', archived),
         ...under(sessionsGroup, take(advanced, ['scratch-root', 'scratch-session-subdirs'])),
         ...under(importGroup, without(migration, ['migration-cache'])),
-        ...under(usageGroup, take(usage, ['from-computer', 'token-unit', 'sidebar'])),
+        ...under(
+          usageGroup,
+          take(usage, ['from-computer', 'token-unit', 'turn-display', 'sidebar']),
+        ),
         ...usage.rows.filter((r) => r.id.startsWith('logs-')),
         // The space Kettu takes heads itself; the data folder and migrator cache sit under it.
         ...take(advanced, ['storage']),

@@ -15,6 +15,7 @@ import { AgentOptionsStore, hasModelOption, type AgentOptionsFile } from './agen
 import { AgentManager } from './agents'
 import { agentError } from './agent-manager/errors'
 import { processLauncher, type AgentLauncher } from './agent-manager/deps'
+import { signInCommandsIn } from './agent-manager/slot'
 import type { ExitInfo, SpawnedAgent, SpawnImpl } from './agent-process'
 import { sleepWithAbort } from './spawn-retry'
 import {
@@ -125,6 +126,7 @@ async function createManager(options: {
   ) => Promise<CliVersion>
   isOfficialDisabled?: (agentId: AgentId) => boolean
   hasUsableBoundProvider?: (agentId: AgentId) => boolean
+  authCommands?: (commands: string[]) => void
 }) {
   const root = await tempFolder('kettu-agents-remembered-')
   const program = path.join(root, process.platform === 'win32' ? 'agent.cmd' : 'agent')
@@ -168,7 +170,7 @@ async function createManager(options: {
     remember: (file) => rememberedSnapshots.push(file),
     status: (status) => emitted.push(status),
     processes: () => {},
-    authCommands: () => {},
+    authCommands: options.authCommands ?? (() => {}),
     ...(options.isOfficialDisabled ? { isOfficialDisabled: options.isOfficialDisabled } : {}),
     ...(options.hasUsableBoundProvider
       ? { hasUsableBoundProvider: options.hasUsableBoundProvider }
@@ -545,6 +547,69 @@ describe('AgentManager 能力缓存防闪烁与跨目录降级持久化 (#4778)'
       piModes = true
       expect(agents.restoreConfig('pi', storedPiConfig, { origin: 'user' })).toEqual(storedPiConfig)
       expect(await agents.defaultMode('pi', path.dirname(program))).toBe('auto')
+    } finally {
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('sending the state of every agent', () => {
+  const accounts = (['claude-code~a', 'claude-code~b', 'claude-code~c'] as const).map((id) => ({
+    id,
+    name: id,
+    configDir: path.join(os.tmpdir(), 'kettu-no-such-folder', id),
+    created: true,
+  }))
+  const detect = async (def: AgentDefinition): Promise<Detection> => ({
+    state: 'available',
+    spec: null,
+    adapter: null,
+    cli: { path: `/tools/${def.id}`, version: '2.1.347', variable: null, problem: null },
+  })
+
+  it('works each status out once for a change of settings', async () => {
+    let settings = makeSettings({ addedAgents: accounts })
+    const { agents } = await createManager({
+      catalog: [CLAUDE_CODE, OMP],
+      settings: () => settings,
+      detect,
+    })
+    try {
+      await agents.list()
+      const previous = settings
+      settings = { ...settings, sessionTitles: false }
+      const status = vi.spyOn(agents, 'status')
+      await agents.settingsChanged(previous, settings)
+      const asked = status.mock.calls.map(([id]) => id)
+      expect(asked.toSorted()).toEqual(agents.ids(true).toSorted())
+    } finally {
+      await agents.stopAll()
+    }
+  })
+
+  it('keeps the sign-in commands of all agents as accounts come and go', async () => {
+    let settings = makeSettings({ addedAgents: accounts.slice(0, 1) })
+    const sent: string[][] = []
+    const { agents } = await createManager({
+      catalog: [CLAUDE_CODE, OMP],
+      settings: () => settings,
+      detect,
+      authCommands: (commands) => sent.push(commands),
+    })
+    const expected = () => [...new Set(agents.statuses().flatMap(signInCommandsIn))]
+    const change = async (addedAgents: HostSettings['addedAgents']) => {
+      const previous = settings
+      settings = { ...settings, addedAgents }
+      await agents.settingsChanged(previous, settings)
+    }
+    try {
+      await agents.list()
+      expect(expected().length).toBeGreaterThan(0)
+      expect(sent.at(-1)).toEqual(expected())
+      await change(accounts)
+      expect(sent.at(-1)).toEqual(expected())
+      await change([])
+      expect(sent.at(-1)).toEqual(expected())
     } finally {
       await agents.stopAll()
     }
@@ -1598,11 +1663,12 @@ describe('Cursor CLI --list-models empty-cache discovery', () => {
     let config: ConfigOption[] = [model]
     let observedAt = hours(1)
     let program: string | null = null
+    let known = false
     let named = 0
     const { optionsSeen } = h.agents.hooks
     h.agents.hooks = {
       ...h.agents.hooks,
-      optionsKnown: () => true,
+      optionsKnown: () => known,
       optionsMeta: () => ({ observedAt, configFingerprint: null, config, program }),
       optionsProgramSeen: (_id, mark) => {
         program = mark
@@ -1616,9 +1682,13 @@ describe('Cursor CLI --list-models empty-cache discovery', () => {
       },
     }
     try {
+      // Keep the cache unknown until `noteOptionsObserved` records `program`, so `detectAll()`'s
+      // background version probe does not treat the unseeded `program: null` as a legacy stale
+      // cache and race a background `readOptions('cursor')` against test setup.
       await h.agents.detectAll()
       await h.agents.noteOptionsObserved('cursor')
       expect(program).not.toBeNull()
+      known = true
       await h.agents.readOptions('cursor')
       expect(asked).toBe(0)
 
@@ -6163,7 +6233,7 @@ describe('AgentManager officialDisabled limit clearing (#6702)', () => {
     )
 
     // 3. Backend rejecting a turn revokes extraUsage and bumps observedAt.
-    agents.noteCodexLimitRejected('codex', baseNow + 15_000)
+    agents.noteLimitRejected('codex', baseNow + 15_000)
     const afterReject = agents.status('codex').limits.find((l) => l.window === 'seven_day')
     expect(afterReject?.extraUsage).toBeUndefined()
     expect(afterReject?.observedAt).toBe(baseNow + 15_000)
@@ -6262,7 +6332,7 @@ describe('AgentManager officialDisabled limit clearing (#6702)', () => {
     expect(covered()).toEqual(['other_models'])
 
     // Money left covers both; a spent team pool stops a member whose own limit is not reached.
-    agents.noteCursorLimitRejected('cursor', start + 3000)
+    agents.noteLimitRejected('cursor', start + 3000)
     expect(covered()).toEqual([])
     read(start + 4000, {
       individualLimit: 5000,
@@ -6276,7 +6346,7 @@ describe('AgentManager officialDisabled limit clearing (#6702)', () => {
     expect(covered()).toEqual(['auto', 'other_models'])
 
     // After a refusal the same money left proves nothing; more of it does.
-    agents.noteCursorLimitRejected('cursor', start + 7000)
+    agents.noteLimitRejected('cursor', start + 7000)
     read(start + 8000, { individualLimit: 5000, individualRemaining: 900 })
     expect(covered()).toEqual([])
     read(start + 9000, { individualLimit: 9000, individualRemaining: 4900 })

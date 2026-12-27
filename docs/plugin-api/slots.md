@@ -1,6 +1,6 @@
 # Slots: a plugin's places in Kettu's interface
 
-A slot is a place in Kettu's interface that holds a list of like things: the pages of the sidebar, the buttons on a message, the cards of Overview. A plugin adds an entry to a slot in its manifest, and Kettu draws it beside its own, in the same look, in the desktop app and in the web client.
+A slot is a place in Kettu's interface that holds a list of like things: the pages of the sidebar, the buttons on a message, the cards of the Usage page. A plugin adds an entry to a slot in its manifest, and Kettu draws it beside its own, in the same look, in the desktop app and in the web client.
 
 An entry holds one of six things:
 
@@ -15,29 +15,29 @@ Slots need no permission, with two exceptions: `notice.kind` needs `system.notif
 
 ## The slots
 
-| Slot               | Where                                                                   | Holds  | Told                                                              |
-| ------------------ | ----------------------------------------------------------------------- | ------ | ----------------------------------------------------------------- |
-| `sidebar.page`     | A page in the sidebar, among Kettu's own                                | View   | —                                                                 |
-| `overview.card`    | A card of Overview                                                      | View   | —                                                                 |
-| `usage.card`       | A card of the Usage page                                                | View   | —                                                                 |
-| `statusbar.item`   | The row under the composer                                              | Item   | The session                                                       |
-| `board.status`     | A session's board, under Status                                         | Items  | The session                                                       |
-| `tray.widget`      | A tile of the menu bar's panel, on macOS                                | Item   | —                                                                 |
-| `island.item`      | A line of the island, on macOS                                          | Item   | —                                                                 |
-| `topbar.action`    | The window's top bar                                                    | Action | —                                                                 |
-| `message.action`   | A message's toolbar, and the bar over selected text                     | Action | `text`: the selection, or the message's own text from its toolbar |
-| `composer.action`  | The composer                                                            | Action | `text`: the draft                                                 |
-| `artifact.action`  | The toolbar of the artifact viewer                                      | Action | `artifact`: `{ id, title, type }`                                 |
-| `browser.action`   | The bar of Kettu's browser, while it shows a web page                   | Action | `page`: `{ url, title }`                                          |
-| `menu.item`        | The menu of a session, a project or a message, or the composer's + menu | Action | What the menu is of                                               |
-| `thread.tool-card` | A call of one of the plugin's own tools                                 | View   | `tool`: the call and its result                                   |
-| `file.preview`     | The Files panel, for the files it names                                 | View   | `file`: the file's contents                                       |
-| `code.fence`       | A code block of a reply, in the languages it names                      | View   | `code`: the block                                                 |
-| `export.format`    | The export menus of conversations and artifacts                         | Format | What the user exports                                             |
-| `search.source`    | A group of its own in Search                                            | Source | What the user typed                                               |
-| `notice.kind`      | Settings › Notifications, beside Kettu's own                            | Kind   | —                                                                 |
+| Slot               | Where                                                                                               | Holds  | Told                                                                 |
+| ------------------ | --------------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------- |
+| `sidebar.page`     | A page in the sidebar, among Kettu's own                                                            | View   | —                                                                    |
+| `overview.card`    | Overview was replaced by Inbox, so this card is no longer shown; use `usage.card` or `sidebar.page` | View   | —                                                                    |
+| `usage.card`       | A card of the Usage page                                                                            | View   | —                                                                    |
+| `statusbar.item`   | The row under the composer                                                                          | Item   | The session                                                          |
+| `board.status`     | A session's board, under Status                                                                     | Items  | The session                                                          |
+| `tray.widget`      | A tile of the menu bar's panel, on macOS                                                            | Item   | —                                                                    |
+| `island.item`      | A line of the island, on macOS                                                                      | Item   | —                                                                    |
+| `topbar.action`    | The window's top bar                                                                                | Action | —                                                                    |
+| `message.action`   | A message's toolbar, and the bar over selected text                                                 | Action | `text`: the selection, or the message's own text from its toolbar    |
+| `composer.action`  | The composer                                                                                        | Action | `text`: the draft; in New session, also `project` when one is chosen |
+| `artifact.action`  | The toolbar of the artifact viewer                                                                  | Action | `artifact`: `{ id, title, type }`                                    |
+| `browser.action`   | The bar of Kettu's browser, while it shows a web page                                               | Action | `page`: `{ url, title }`                                             |
+| `menu.item`        | The menu of a session, a project or a message, or the composer's + menu                             | Action | What the menu is of                                                  |
+| `thread.tool-card` | A call of one of the plugin's own tools                                                             | View   | `tool`: the call and its result                                      |
+| `file.preview`     | The Files panel, for the files it names                                                             | View   | `file`: the file's contents                                          |
+| `code.fence`       | A code block of a reply, in the languages it names                                                  | View   | `code`: the block                                                    |
+| `export.format`    | The export menus of conversations and artifacts                                                     | Format | What the user exports                                                |
+| `search.source`    | A group of its own in Search                                                                        | Source | What the user typed                                                  |
+| `notice.kind`      | Settings › Notifications, beside Kettu's own                                                        | Kind   | —                                                                    |
 
-Desktop-only slots show nothing in the web client and on other systems. "The session" is told only with the permission `sessions.summary`.
+Desktop-only slots show nothing in the web client and on other systems. "The session" is told only with the permission `sessions.summary`; `project` in New session's composer only with `workspace.read` or `sessions.summary`.
 
 ### Shown, or only offered
 
@@ -159,24 +159,27 @@ An entry for a slot this Kettu does not have is left out, and so is a condition,
 ## `slot.run`: answering a click
 
 ```js
-kettu.on('slot.run', async ({ slot, id, locale, text, cut, artifact, page, session }) => {})
+kettu.on(
+  'slot.run',
+  async ({ slot, id, locale, text, cut, artifact, page, project, session }) => {},
+)
 ```
 
 Sent when the user clicks one of the plugin's actions, or an item or a result that leads nowhere by itself, and at no other time. The script is started for it if it is not running; no entry under `events` is needed.
 
-| Field      | Type                                          | Present                                                                                                                                                                                  |
-| ---------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `slot`     | `string`                                      | Always                                                                                                                                                                                   |
-| `id`       | `string`                                      | Always: the entry's `id`                                                                                                                                                                 |
-| `locale`   | `'en' \| 'zh-CN'`                             | Always: [the language of the app that asks](./views.md#the-language-of-the-app-that-asks)                                                                                                |
-| `in`       | `string`                                      | For `menu.item`: the menu it was picked from, as in [Conditions](#conditions)                                                                                                            |
-| `text`     | `string`                                      | For `message.action` and a message's menu: a selection as it reads on screen, or a whole reply as Markdown. For `composer.action` and the composer's menu: the draft, which may be empty |
-| `cut`      | `true`                                        | When `text` was longer than 150,000 characters and its end is missing                                                                                                                    |
-| `artifact` | `{ id: string, title: string, type: string }` | For `artifact.action`; `type` as in [Conditions](#conditions)                                                                                                                            |
-| `page`     | `{ url: string, title: string }`              | For `browser.action`; `url` is `http` or `https`, with any name and password in it removed                                                                                               |
-| `project`  | `{ projectKey, projectName, projectPath? }`   | For a project's menu; `projectPath` only with the permission `projects.paths`                                                                                                            |
-| `item`     | `string`                                      | For an item or a result: the `id` the script gave it. Missing for an item without one                                                                                                    |
-| `session`  | `SessionInfo`                                 | Only with the permission `sessions.summary`, and when it was clicked in a session or is about one: what [`sessions.get`](./sessions.md) answers for it                                   |
+| Field      | Type                                          | Present                                                                                                                                                                                                                                                                                                                                                                                  |
+| ---------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `slot`     | `string`                                      | Always                                                                                                                                                                                                                                                                                                                                                                                   |
+| `id`       | `string`                                      | Always: the entry's `id`                                                                                                                                                                                                                                                                                                                                                                 |
+| `locale`   | `'en' \| 'zh-CN'`                             | Always: [the language of the app that asks](./views.md#the-language-of-the-app-that-asks)                                                                                                                                                                                                                                                                                                |
+| `in`       | `string`                                      | For `menu.item`: the menu it was picked from, as in [Conditions](#conditions)                                                                                                                                                                                                                                                                                                            |
+| `text`     | `string`                                      | For `message.action` and a message's menu: a selection as it reads on screen, or a whole reply as Markdown. For `composer.action` and the composer's menu: the draft, which may be empty                                                                                                                                                                                                 |
+| `cut`      | `true`                                        | When `text` was longer than 150,000 characters and its end is missing                                                                                                                                                                                                                                                                                                                    |
+| `artifact` | `{ id: string, title: string, type: string }` | For `artifact.action`; `type` as in [Conditions](#conditions)                                                                                                                                                                                                                                                                                                                            |
+| `page`     | `{ url: string, title: string }`              | For `browser.action`; `url` is `http` or `https`, with any name and password in it removed                                                                                                                                                                                                                                                                                               |
+| `project`  | `{ projectKey, projectName, projectPath? }`   | For a project's menu; and from Kettu 0.1.109 for `composer.action` and the composer's menu in New session when a project is chosen and the plugin has `workspace.read` or `sessions.summary`. Missing when no project is chosen, in an open session (use `session` there), or without those permissions — check before using it. `projectPath` only with the permission `projects.paths` |
+| `item`     | `string`                                      | For an item or a result: the `id` the script gave it. Missing for an item without one                                                                                                                                                                                                                                                                                                    |
+| `session`  | `SessionInfo`                                 | Only with the permission `sessions.summary`, and when it was clicked in a session or is about one: what [`sessions.get`](./sessions.md) answers for it                                                                                                                                                                                                                                   |
 
 Nothing else is told: not the messages around the text, not the artifact's contents, not the page's.
 
@@ -299,14 +302,14 @@ kettu.on('slot.run', ({ slot, item }) => {
 
 A card, a tool's call, a file and a code block are each shown by a view of the plugin, of any kind. Its script is asked for it as for any other ([`view.data`](./views.md)), and told what it is shown for as `subject`; `view.action` is told the same, and so is `ui.message` when the view is a [page of the plugin's own](./custom-views.md).
 
-| Slot                          | `subject` holds beside `slot` and `id`                                                                                                                                                                      |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `overview.card`, `usage.card` | Nothing                                                                                                                                                                                                     |
-| `file.preview`                | `file`: `name`, `path` in the folder that is open, `at` for `files.*`, `size`, and `text` for a text file or `base64` for another of up to 600,000 bytes. `cut` when the text was too long to cross         |
-| `code.fence`                  | `code`: `language` and `text`                                                                                                                                                                               |
-| `thread.tool-card`            | `tool`: `name` as in the manifest, `input`, `status` (`running`, `completed`, `failed` or `cancelled`), and once it ended `output`, what the agent got. `input` is empty when it is over 100,000 characters |
+| Slot               | `subject` holds beside `slot` and `id`                                                                                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `usage.card`       | Nothing (`overview.card` is kept for compatibility and is no longer shown)                                                                                                                                  |
+| `file.preview`     | `file`: `name`, `path` in the folder that is open, `at` for `files.*`, `size`, and `text` for a text file or `base64` for another of up to 600,000 bytes. `cut` when the text was too long to cross         |
+| `code.fence`       | `code`: `language` and `text`                                                                                                                                                                               |
+| `thread.tool-card` | `tool`: `name` as in the manifest, `input`, `status` (`running`, `completed`, `failed` or `cancelled`), and once it ended `output`, what the agent got. `input` is empty when it is over 100,000 characters |
 
-Overview shows the cards of the computer picked at its top. With all computers shown, a plugin that is on several has a card for each, with the computer's name on it, and each card is drawn by the script on its own computer.
+Usage shows the cards of the window's computers, each drawn by the first computer that has the plugin.
 
 - **Cards** are as wide as the page gives them, at most 300 pixels high, and scroll past that.
 - **A file** Kettu can show itself opens Kettu's way, and the user picks the plugin's from the panel's bar. One Kettu cannot show, for its kind or because it is too large, opens in the plugin's view. For one over 1 MB, or 10 MB for HTML, `subject` holds neither `text` nor `base64`: read it in parts with [`files.read`](./files.md). `subject.file.at` names the file as `files.*` take it, `{ session, path }` in a session's own worktree and `{ project, path }` in a project, so `kettu.call('files.read', subject.file.at)` reads the very file the user opened, on the computer it is on. `path` alone does not say which folder it is in. The calls still need `files.read` or `files.write`. `at` is there since Kettu 0.1.103, and left out where the plugin has no name for the folder: one that is in no project, or one the user added to a project, unless the plugin has `projects.paths`. Where several plugins show files of a kind, the one the user chose last opens, and Kettu keeps that choice. The view is given the file on disk, read again when it changes, and never what an agent keeps outside the user's projects.

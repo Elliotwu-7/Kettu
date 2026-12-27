@@ -8,8 +8,6 @@ import {
   useRef,
   useState,
 } from 'react'
-import { PartBoundary } from '@renderer/components/part-boundary'
-import { lazyPart } from '@renderer/components/lazy-part'
 import {
   Add01Icon,
   ArrowDown01Icon,
@@ -18,11 +16,13 @@ import {
   FolderAddIcon,
   Gps01Icon,
   InboxDownloadIcon,
+  Link01Icon,
   MoreHorizontalIcon,
   PencilEdit02Icon,
   RoboticIcon,
   Settings02Icon,
   ViewIcon,
+  WifiDisconnected01Icon,
 } from '@hugeicons/core-free-icons'
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
@@ -85,10 +85,13 @@ import { Button } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { HostSwitchBar } from '@renderer/features/account/host-switch'
+import { openProjectSettings } from '@renderer/features/project-settings/project-settings-model'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { NO_PROJECT_ICON } from '@renderer/features/shell/no-project-icon'
 import { ProjectMark } from '@renderer/features/shell/project-icon'
 import { isBetaPromptEligible } from '@shared/updates'
+import { HostNoticeCard } from '@renderer/features/shell/host-notice-card'
+import { useHostNotice } from '@renderer/features/shell/use-host-notice'
 import { BetaVerifyCard } from '@renderer/features/updates/beta-verify-card'
 import { UpdateCardView } from '@renderer/features/updates/update-card'
 import { FleetSidebarCard } from '@renderer/features/updates/fleet-sidebar-card'
@@ -152,7 +155,10 @@ import { shownProjectBotIdsKey, parseShownProjectBotIds, useBotsStore } from '@r
 import { useConfigSyncStore } from '@renderer/stores/config-sync'
 import {
   openAgentSettings,
+  openBot,
   openBotEditor,
+  openNewSession,
+  openSession,
   openSettings,
   PINNED_GROUP,
   showAllRows,
@@ -160,7 +166,12 @@ import {
   toggleOlderRows,
   useViewStore,
 } from '@renderer/stores/view'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
+import { resolveLastViewedSessionTarget } from '@shared/sidebar-activity-signals'
 import { dismissSignIn } from '@renderer/stores/sign-in-notice'
+
+const LazyInboxSenderList = lazyPart(() => import('@renderer/features/inbox/inbox-sidebar-list'))
 import { StarCard } from '@renderer/features/github-star/star-prompts'
 import { IdleBotsCard } from '@renderer/features/bots/idle-bots-card'
 import { useIdleBots } from '@renderer/features/bots/use-idle-bots'
@@ -213,6 +224,7 @@ import {
   useHasNoProjectRow,
 } from './sidebar-group-actions'
 import { ProjectFolderState } from './project-folder-state'
+import { recheckMissingProjects } from '@renderer/app/missing-projects'
 import { RemoveProjectDialog } from './remove-project'
 import { GroupRenameHints } from './rename-hints'
 import { RenameScope } from './rename-scope'
@@ -251,9 +263,6 @@ import { RowHostName } from './row-host-name'
 import { UnreadHosts } from './unread-hosts'
 
 // Not among the code that every start reads.
-const EditProjectDialog = lazyPart(() =>
-  import('./edit-project').then((m) => ({ default: m.EditProjectDialog })),
-)
 
 const EMPTY_DRAFTED_IDS: ReadonlySet<string> = new Set()
 const EMPTY_PROJECT_GROUPS: readonly ProjectGroupModel[] = []
@@ -451,7 +460,6 @@ export function SidebarList() {
     hasAnyMultiHostPinnedRowMatch ||
     hasAnyMultiHostPinnedTaskMatch
   // One dialog each serves every project; they mount the first time a project asks for them.
-  const [editing, setEditing] = useState<{ path: string; open: boolean } | null>(null)
   const [archiving, setArchiving] = useState<{
     project: Project
     initialWork?: ProjectArchiveWorkState
@@ -472,10 +480,6 @@ export function SidebarList() {
       }),
     [],
   )
-  const editProject = useCallback(
-    (project: Project) => setEditing({ path: project.path, open: true }),
-    [],
-  )
   const archiveProject = useCallback((project: Project) => {
     void archiveProjectWithCheck(project, (target, initialWork) =>
       setArchiving({ project: target, initialWork, open: true }),
@@ -493,9 +497,6 @@ export function SidebarList() {
     },
     [hosts],
   )
-  const editingProject = editing
-    ? (projects.find((item) => item.path === editing.path) ?? null)
-    : null
   const renderPinnedProject = useCallback(
     (
       project: Project | null,
@@ -507,7 +508,6 @@ export function SidebarList() {
         project={project}
         hint={project ? nameHints.get(project.path) : undefined}
         shownBotIds={shownBotIds}
-        onEdit={editProject}
         onImport={importSessions}
         onArchive={archiveProject}
         onRemove={removeProject}
@@ -518,16 +518,35 @@ export function SidebarList() {
         handleRef={handleRef}
       />
     ),
-    [
-      nameHints,
-      shownBotIds,
-      editProject,
-      importSessions,
-      archiveProject,
-      removeProject,
-      createGroup,
-    ],
+    [nameHints, shownBotIds, importSessions, archiveProject, removeProject, createGroup],
   )
+
+  const isInboxOpen = useViewStore((s) => s.main.kind === 'overview')
+  const backToSessions = useCallback(() => {
+    const view = useViewStore.getState()
+    const resolved = resolveLastViewedSessionTarget({
+      target: view.lastViewedSession,
+      sessionsById: useSessionsStore.getState().byId,
+      botsById: useBotsStore.getState().byId,
+      isSessionProjectArchived: (session) =>
+        isSessionInArchivedProject(session, useProjectsStore.getState().projects),
+      sessionTitleOf: (s) => s.title?.trim() || s.task?.taskTitle?.trim() || '',
+    })
+    if (resolved) {
+      if (resolved.target.kind === 'bot') openBot(resolved.target.botId)
+      else openSession(resolved.target.sessionId, resolved.target.projectPath)
+    } else {
+      openNewSession(null, null)
+    }
+  }, [])
+
+  if (isInboxOpen) {
+    return (
+      <PartBoundary>
+        <LazyInboxSenderList variant="classic" onBackToSessions={backToSessions} />
+      </PartBoundary>
+    )
+  }
 
   return (
     <div ref={listRef} className="kettu-side-list" role="presentation" onKeyDown={moveRowFocus}>
@@ -596,7 +615,6 @@ export function SidebarList() {
               shownBotIds={shownBotIds}
               statusMatches={statusMatches}
               hasMatches={hasMultiHostStatusMatch}
-              onEdit={editProject}
               onImport={importSessions}
               onArchive={archiveProject}
               onRemove={removeProject}
@@ -633,7 +651,6 @@ export function SidebarList() {
                   nameHints={nameHints}
                   shownBotIds={shownBotIds}
                   statusMatches={statusMatches}
-                  onEdit={editProject}
                   onImport={importSessions}
                   onArchive={archiveProject}
                   onRemove={removeProject}
@@ -666,7 +683,6 @@ export function SidebarList() {
               nameHints={nameHints}
               shownBotIds={shownBotIds}
               statusMatches={statusMatches}
-              onEdit={editProject}
               onImport={importSessions}
               onArchive={archiveProject}
               onRemove={removeProject}
@@ -675,16 +691,6 @@ export function SidebarList() {
           </HostHover>
         )}
       </div>
-      {editing && editingProject && (
-        <PartBoundary>
-          <EditProjectDialog
-            project={editingProject}
-            open={editing.open}
-            onOpenChange={(open) => setEditing(open ? editing : { ...editing, open: false })}
-            onRequestRemove={removeProject}
-          />
-        </PartBoundary>
-      )}
       {archiving && (
         <ArchiveProjectDialog
           project={archiving.project}
@@ -812,7 +818,6 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
   nameHints,
   shownBotIds,
   statusMatches,
-  onEdit,
   onImport,
   onArchive,
   onRemove,
@@ -826,7 +831,6 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
   nameHints: ReadonlyMap<string, string>
   shownBotIds: ReadonlySet<string> | undefined
   statusMatches?: SidebarStatusMatches | null
-  onEdit: (project: Project) => void
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
@@ -892,7 +896,6 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
         project={project}
         hint={nameHints.get(project.path)}
         shownBotIds={shownBotIds}
-        onEdit={onEdit}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
@@ -901,7 +904,7 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
         away={away}
       />
     ),
-    [nameHints, shownBotIds, onEdit, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
+    [nameHints, shownBotIds, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
   )
   const renderNoProject = useCallback(
     () => (
@@ -909,7 +912,6 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
         project={null}
         hint={undefined}
         shownBotIds={shownBotIds}
-        onEdit={onEdit}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
@@ -918,7 +920,7 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
         away={away}
       />
     ),
-    [shownBotIds, onEdit, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
+    [shownBotIds, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
   )
   if (groups.length > 0) {
     return (
@@ -963,7 +965,6 @@ export const ProjectList = memo(function ProjectList({
   nameHints,
   shownBotIds,
   statusMatches,
-  onEdit,
   onImport,
   onArchive,
   onRemove,
@@ -977,7 +978,6 @@ export const ProjectList = memo(function ProjectList({
   nameHints: ReadonlyMap<string, string>
   shownBotIds: ReadonlySet<string> | undefined
   statusMatches?: SidebarStatusMatches | null
-  onEdit: (project: Project) => void
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
@@ -1015,7 +1015,6 @@ export const ProjectList = memo(function ProjectList({
         project={project}
         hint={nameHints.get(project.path)}
         shownBotIds={shownBotIds}
-        onEdit={onEdit}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
@@ -1025,7 +1024,7 @@ export const ProjectList = memo(function ProjectList({
         handleRef={handleRef}
       />
     ),
-    [nameHints, shownBotIds, onEdit, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
+    [nameHints, shownBotIds, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
   )
   const move = useCallback(
     (from: number, to: number) => {
@@ -1052,7 +1051,6 @@ export const ProjectList = memo(function ProjectList({
         nameHints={nameHints}
         shownBotIds={shownBotIds}
         statusMatches={statusMatches}
-        onEdit={onEdit}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
@@ -1068,7 +1066,6 @@ export const ProjectList = memo(function ProjectList({
         project={null}
         hint={undefined}
         shownBotIds={shownBotIds}
-        onEdit={onEdit}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
@@ -1114,7 +1111,6 @@ export const ProjectList = memo(function ProjectList({
                 project={project}
                 hint={nameHints.get(project.path)}
                 shownBotIds={shownBotIds}
-                onEdit={onEdit}
                 onImport={onImport}
                 onArchive={onArchive}
                 onRemove={onRemove}
@@ -1141,7 +1137,6 @@ export const FlatHostProjects = memo(function FlatHostProjects({
   nameHints,
   shownBotIds,
   statusMatches,
-  onEdit,
   onImport,
   onArchive,
   onRemove,
@@ -1152,7 +1147,6 @@ export const FlatHostProjects = memo(function FlatHostProjects({
   nameHints: ReadonlyMap<string, string>
   shownBotIds: ReadonlySet<string> | undefined
   statusMatches?: SidebarStatusMatches | null
-  onEdit: (project: Project) => void
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
@@ -1178,7 +1172,6 @@ export const FlatHostProjects = memo(function FlatHostProjects({
         nameHints={nameHints}
         shownBotIds={shownBotIds}
         statusMatches={statusMatches}
-        onEdit={onEdit}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
@@ -1206,7 +1199,6 @@ const SingleHostProjects = memo(function SingleHostProjects({
   shownBotIds,
   statusMatches,
   hasMatches = true,
-  onEdit,
   onImport,
   onArchive,
   onRemove,
@@ -1222,7 +1214,6 @@ const SingleHostProjects = memo(function SingleHostProjects({
   statusMatches?: SidebarStatusMatches | null
   /** Flat only: whether anything across the shown computers matches the status filters. */
   hasMatches?: boolean
-  onEdit: (project: Project) => void
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
@@ -1370,7 +1361,6 @@ const SingleHostProjects = memo(function SingleHostProjects({
               nameHints={nameHints}
               shownBotIds={shownBotIds}
               statusMatches={statusMatches}
-              onEdit={onEdit}
               onImport={onImport}
               onArchive={onArchive}
               onRemove={onRemove}
@@ -1400,7 +1390,6 @@ const SingleHostProjects = memo(function SingleHostProjects({
               nameHints={nameHints}
               shownBotIds={shownBotIds}
               statusMatches={statusMatches}
-              onEdit={onEdit}
               onImport={onImport}
               onArchive={onArchive}
               onRemove={onRemove}
@@ -1427,7 +1416,6 @@ export const HostSection = memo(function HostSection({
   nameHints,
   shownBotIds,
   statusMatches,
-  onEdit,
   onImport,
   onArchive,
   onRemove,
@@ -1440,7 +1428,6 @@ export const HostSection = memo(function HostSection({
   nameHints: ReadonlyMap<string, string>
   shownBotIds: ReadonlySet<string> | undefined
   statusMatches?: SidebarStatusMatches | null
-  onEdit: (project: Project) => void
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
@@ -1497,6 +1484,7 @@ export const HostSection = memo(function HostSection({
   const botCount = remainingBotCount + (hasUnpinnedBotGroup ? 1 : 0)
   const otherHost = useOtherHost(hostId)
   const wslHost = otherHost?.wsl ? otherHost : null
+  const sshHost = otherHost?.ssh ? otherHost : null
   const key = hostGroup(hostId)
   const open = useViewStore((s) => !s.collapsedProjects[key])
   const label = useHostLabel(hostId)
@@ -1620,10 +1608,32 @@ export const HostSection = memo(function HostSection({
               : window.kettu.hosts.disconnectWsl(wslHost.id))
           }
         >
-          <MenuGlyph icon={Settings02Icon} />
+          <MenuGlyph
+            icon={wslHost.connection.state === 'offline' ? Link01Icon : WifiDisconnected01Icon}
+          />
           {wslHost.connection.state === 'offline'
             ? t('settings:hosts.page.wsl.wake')
             : t('settings:hosts.page.wsl.disconnect')}
+        </DropdownMenuItem>
+      )}
+      {sshHost && sshHost.connection.state !== 'stopped' && (
+        <DropdownMenuItem
+          onClick={() =>
+            void (sshHost.connection.state === 'offline'
+              ? window.kettu.hosts.reconnect(sshHost.id)
+              : window.kettu.hosts.disconnect(sshHost.id))
+          }
+        >
+          <MenuGlyph
+            icon={sshHost.connection.state === 'offline' ? Link01Icon : WifiDisconnected01Icon}
+          />
+          {sshHost.connection.state === 'offline'
+            ? t(
+                sshHost.connection.sshPaused || sshHost.connection.disconnected
+                  ? 'settings:hosts.page.ssh.connect'
+                  : 'settings:hosts.page.ssh.reconnect',
+              )
+            : t('settings:hosts.page.ssh.disconnect')}
         </DropdownMenuItem>
       )}
       {hostId !== null && <RemoteDesktopMenuItem hostId={hostId} hostName={label} online={!away} />}
@@ -1702,7 +1712,6 @@ export const HostSection = memo(function HostSection({
                       project={project}
                       hint={project ? nameHints.get(project.path) : undefined}
                       shownBotIds={shownBotIds}
-                      onEdit={onEdit}
                       onImport={onImport}
                       onArchive={onArchive}
                       onRemove={onRemove}
@@ -1722,7 +1731,6 @@ export const HostSection = memo(function HostSection({
                       nameHints={nameHints}
                       shownBotIds={shownBotIds}
                       statusMatches={statusMatches}
-                      onEdit={onEdit}
                       onImport={onImport}
                       onArchive={onArchive}
                       onRemove={onRemove}
@@ -1792,7 +1800,6 @@ export const ProjectGroup = memo(function ProjectGroup({
   project,
   hint,
   shownBotIds,
-  onEdit,
   onImport,
   onArchive,
   onRemove,
@@ -1806,7 +1813,6 @@ export const ProjectGroup = memo(function ProjectGroup({
   project: Project | null
   hint: string | undefined
   shownBotIds: ReadonlySet<string> | undefined
-  onEdit: (project: Project) => void
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
@@ -2169,7 +2175,10 @@ export const ProjectGroup = memo(function ProjectGroup({
   if (hasStatusFilters ? rows.length === 0 : !project && tree.length === 0 && !hasNewSessionDraft) {
     return null
   }
-  const toggle = () => toggleGroup(key)
+  const toggle = () => {
+    toggleGroup(key)
+    if (project?.missing) void recheckMissingProjects(project.path)
+  }
   const newLabel = project ? t('project.newSessionIn', { name }) : t('project.newSessionNoProject')
   const canStart = !project?.missing && !away
   const hasEndContent = showDraftPill || Boolean(remoteHostPill) || Boolean(folderSummary)
@@ -2284,7 +2293,7 @@ export const ProjectGroup = memo(function ProjectGroup({
           project={project}
           away={away}
           finishedCount={finishedIds.length}
-          onSettings={() => onEdit(project)}
+          onSettings={() => openProjectSettings(project)}
           onAssignGroup={assignGroup}
           onNewGroupForProject={() => onCreateGroup(hostId, project)}
           onImport={() => onImport(project)}
@@ -2566,6 +2575,7 @@ export function SidebarNotices() {
   const insecure = useInsecureState() === 'shown'
   const offer = useRemoteOffer()
   const idleBots = useIdleBots()
+  const hostAway = useHostNotice() !== null
   const beta = useUpdatesStore((s) => s.beta)
   const [betaHolding, setBetaHolding] = useState(false)
   const hasUpdateCard = Boolean(fleet || card)
@@ -2614,10 +2624,12 @@ export function SidebarNotices() {
           signIn.length > 0 ||
           !!offer ||
           idleBots.length > 0 ||
+          hostAway ||
           hasUpdateCard ||
           betaEligible
         }
       />
+      <HostNoticeCard />
     </div>
   )
 }

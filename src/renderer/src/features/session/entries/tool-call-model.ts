@@ -11,6 +11,7 @@ import {
   File01Icon,
   FileEditIcon,
   Globe02Icon,
+  Image01Icon,
   Notebook01Icon,
   RepeatIcon,
   Search01Icon,
@@ -33,8 +34,8 @@ import { SWARM_ICON } from '@renderer/features/swarm/swarm-icon'
 import { isSwarmToolEntry } from '@renderer/features/swarm/swarm-model'
 import { toolMedia } from '../media/named'
 import { toolTime } from '../tool-times'
-import { toolLabel } from './helpers'
-import { entryPictures, type RowPicture } from './row-pictures'
+import { toolLabel, toolStep } from './helpers'
+import { drawingOfEntry, entryPictures, type RowPicture } from './row-pictures'
 import { hasCommandContent } from './shell'
 
 export const KIND_GLYPH: Record<ToolKind, IconSvgElement> = {
@@ -74,14 +75,23 @@ export interface StepFacts {
 
 export function stepFacts(sessionId: string, entry: ThreadEntry): StepFacts | null {
   if (entry.kind === 'tool') {
-    const status = toolCallStatus(entry.status)
-    const liveTime = toolTime(sessionId, entry.id)
-    const startedAt = entry.timing?.startedAt ?? liveTime.startedAt
-    const duration = entry.timing?.durationMs ?? liveTime.durationMs
+    const drawing = drawingOfEntry(entry)
+    const step = drawing ? toolStep(entry) : null
+    const status = toolCallStatus(step?.kind === 'tool' ? step.status : entry.status)
+    const seen = toolTime(sessionId, entry.id)
+    const startedAt = entry.timing?.startedAt ?? seen.startedAt
+    const duration =
+      status === 'running'
+        ? undefined
+        : (drawing?.ms ?? entry.timing?.durationMs ?? seen.durationMs)
     const effectiveKind: ToolKind =
       entry.toolKind === 'execute' && isMcpToolDisplay(entry) ? 'other' : entry.toolKind
     return {
-      glyph: isSwarmToolEntry(entry) ? SWARM_ICON : KIND_GLYPH[effectiveKind],
+      glyph: drawing
+        ? Image01Icon
+        : isSwarmToolEntry(entry)
+          ? SWARM_ICON
+          : KIND_GLYPH[effectiveKind],
       status,
       startedAt,
       duration,
@@ -127,7 +137,7 @@ export function stackedGlyphs(
 const toolHasBodyCache = new WeakMap<ToolEntry, { projectPath: string; value: boolean }>()
 
 function computeToolHasBody(entry: ToolEntry, projectPath: string): boolean {
-  if (hasToolDigest(entry)) return true
+  if (hasToolDigest(entry) || drawingOfEntry(entry)) return true
   if (toolHasExpandableFailureDetail(entry)) return true
   const label = toolLabel(entry, projectPath)
   const command = label.kind === 'command' ? label.target : null

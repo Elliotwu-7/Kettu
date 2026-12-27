@@ -18,6 +18,7 @@ import {
   CopyAction,
   LoadingDots,
   Masked,
+  MiddlePath,
   Pill,
   SetButton,
   SetInput,
@@ -350,9 +351,11 @@ export function WorktreeLocation() {
   return (
     <>
       <ControlError error={error ?? pickError} />
-      <span title={root ?? undefined} className={root ? 'k-value k-mono' : 'k-value'}>
-        {root ?? t('git.worktreeRoot.nextToProject')}
-      </span>
+      {root ? (
+        <MiddlePath path={root} className="k-value k-mono" />
+      ) : (
+        <span className="k-value">{t('git.worktreeRoot.nextToProject')}</span>
+      )}
       <SetButton onClick={() => void choose()}>{t('git.worktreeRoot.choose')}</SetButton>
       {root && (
         <SetButton variant="ghost" onClick={() => apply({ git: { worktreeRoot: null } })}>

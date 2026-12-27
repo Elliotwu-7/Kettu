@@ -49,7 +49,7 @@ import {
   type JoinedVia,
 } from '@shared/remote/host-admin'
 import { isAccountId } from '@shared/remote/protocol'
-import type { PairingState } from '@shared/remote/pairing'
+import { isPairingAttempt, type PairingState } from '@shared/remote/pairing'
 import { parseReportRequest, type ReportRequest, type ReportSubmitResult } from '@shared/report'
 import type { RemoteStatus } from '@shared/remote/status'
 import {
@@ -256,7 +256,7 @@ export interface AdminRemote {
   /** Opens a code, voiding any other, whose progress `listener` hears; null while it is off. */
   pair(listener: (pairing: PairingState) => void): number | null
   closePairing(codeId: number): void
-  answerPairing(codeId: number, add: boolean, name: string): void
+  answerPairing(codeId: number, add: boolean, name: string, attempt?: string): void
   /** The request of a device of the account that waits now, if any. */
   pendingDiscovery(): DiscoveryRequestEvent | null
   /** An answer to it from the paired device named `by`: true when it was the first and counted. */
@@ -839,8 +839,19 @@ export class HostAdmin {
 
   private async run(deviceId: string, method: HostAdminMethod, params: unknown): Promise<unknown> {
     const { settings, agentFolders, platform, remote } = this.deps
-    if (settings.unread && method.startsWith('settings.') && method !== 'settings.get') {
-      throw new AdminError('unavailable', t('hostAdmin.settingsUnread'))
+    const isSettingsWrite =
+      (method.startsWith('settings.') && method !== 'settings.get') ||
+      method === 'remote.useOwnRelay' ||
+      method === 'remote.addOwnRelay' ||
+      method === 'remote.updateOwnRelay' ||
+      method === 'remote.removeOwnRelay' ||
+      method === 'remote.reorderRelays' ||
+      method === 'remote.setRelayMode'
+    if (isSettingsWrite && (settings.unread || settings.cannotSaveReason)) {
+      throw new AdminError(
+        'unavailable',
+        settings.unread ? t('hostAdmin.settingsUnread') : settings.cannotSaveReason!,
+      )
     }
     switch (method) {
       case 'settings.get':
@@ -978,10 +989,13 @@ export class HostAdmin {
         if (!this.canPairDevice(deviceId)) {
           throw new AdminError('forbidden', t('hostAdmin.pairHostOnly'))
         }
-        const { codeId, add, name } = fields(params)
+        const { codeId, add, name, attempt } = fields(params)
         if (typeof add !== 'boolean') throw invalid('"add" must be a boolean')
+        if (attempt !== undefined && !isPairingAttempt(attempt)) {
+          throw invalid('"attempt" must be a valid pairing attempt id')
+        }
         const owned = this.ownCode(deviceId, codeId)
-        if (owned !== null) remote.answerPairing(owned, add, add ? deviceName(name) : '')
+        if (owned !== null) remote.answerPairing(owned, add, add ? deviceName(name) : '', attempt)
         return null
       }
       case 'remote.pendingDiscovery':

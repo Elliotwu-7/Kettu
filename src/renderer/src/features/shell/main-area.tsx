@@ -7,7 +7,7 @@ import { useNarrowWindow, usePhoneWindow } from '@renderer/features/shell/narrow
 import { SHEET } from '@renderer/features/shell/sheet'
 import { SidePanelArea } from '@renderer/features/shell/side-panel-area'
 import { SplitView } from '@renderer/features/split/split-view'
-import { focusedPane } from '@renderer/features/split/layout'
+import { allPanes, focusedPane } from '@renderer/features/split/layout'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
 import { newBotDraftKey } from '@renderer/stores/form-drafts'
@@ -40,7 +40,7 @@ import { useTasksStore } from '@renderer/stores/tasks'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSessionFolder } from '@renderer/lib/session-folder'
 
-const OverviewPage = lazyPart(() => import('@renderer/features/overview/overview-page'))
+const OverviewPage = lazyPart(() => import('@renderer/features/inbox/inbox-page'))
 const UsagePage = lazyPart(() => import('@renderer/features/usage/usage-page'))
 const RoutinesPage = lazyPart(() => import('@renderer/features/routines/routines-page'))
 const RoutinePage = lazyPart(() => import('@renderer/features/routines/routine-page'))
@@ -93,7 +93,7 @@ function mainResetKey(main: MainView): string {
 }
 
 /**
- * What the main area shows: the split of sessions and New session, the Overview, the usage page, the routines
+ * What the main area shows: the split of sessions and New session, Inbox, the usage page, the routines
  * pages, the Artifacts page, an artifact, the Marketplace or a task. A page shows alone, and the
  * split waits as it was.
  */
@@ -137,6 +137,17 @@ function MainAreaContent() {
           return [cwdRepo?.path ?? wt.repositories[0]!.path]
         }
         return [wt.path]
+      })
+      .join('\n'),
+  )
+  // Which project each extra folder in view is worked in from, one `folder\0project` a line.
+  const startedFrom = useSessionsStore((s) =>
+    allPanes(layout)
+      .flatMap(({ view }) => {
+        const place = view.kind === 'session' ? s.byId[view.sessionId] : view
+        return place?.projectPath && place.projectOwner
+          ? [`${place.projectPath}\0${place.projectOwner}`]
+          : []
       })
       .join('\n'),
   )
@@ -241,9 +252,14 @@ function MainAreaContent() {
   useEffect(() => {
     const rawPaths = [paths, worktrees].filter(Boolean).join('\n')
     const rawList = rawPaths ? [...new Set(rawPaths.split('\n'))] : []
+    const places = startedFrom ? startedFrom.split('\n').map((line) => line.split('\0')) : []
+    const worked = rawList.flatMap((folder): [string, string | undefined][] => {
+      const owners = new Set(places.flatMap(([at, owner]) => (at === folder && owner) || []))
+      return owners.size > 0 ? [...owners].map((owner) => [folder, owner]) : [[folder, undefined]]
+    })
     const resolved: string[] = []
-    for (const folder of rawList) {
-      const project = findProjectForRepoPath(projects, folder)
+    for (const [folder, owner] of worked) {
+      const project = findProjectForRepoPath(projects, folder, owner)
       if (!project || isSingleRootRepoProject(project) || !isProjectRepository(project)) {
         resolved.push(folder)
         continue
@@ -257,7 +273,7 @@ function MainAreaContent() {
       if (active) resolved.push(active)
     }
     showProjects([...new Set(resolved)])
-  }, [paths, worktrees, projects, repositories, selectedRepos, focusedFolder])
+  }, [paths, worktrees, startedFrom, projects, repositories, selectedRepos, focusedFolder])
 
   if (main.kind === 'overview') {
     return (

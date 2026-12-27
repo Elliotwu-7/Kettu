@@ -31,6 +31,7 @@ import {
   type AgentProvidersConfig,
 } from '@shared/agent-providers'
 import { harnessOf } from '@shared/agents'
+import type { ModelOrigin } from '@shared/provider-model-display'
 import {
   defaultProviderModelId,
   offeredProviderModels,
@@ -64,7 +65,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@renderer/components/u
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { effortUnavailableNote } from '@renderer/features/agents/effort-note'
 import type { ListedOrigin } from '@renderer/features/agents/model-origins'
-import { ModelsNeedSession } from '@renderer/features/agents/model-refresh'
+import { ModelsNeedSession, ModelsWithheld } from '@renderer/features/agents/model-refresh'
 import { ModelWords, UpstreamWord } from '@renderer/features/agents/model-words'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
 import {
@@ -77,6 +78,7 @@ import {
   modelLists,
   moreInOrder,
   nameParts,
+  nameWithUpstream,
   resolveProviderModelName,
   shownChoice,
   shownValue,
@@ -330,6 +332,7 @@ export function AgentMenu({
             entry?.noLevels,
             entry?.speeds,
             entry?.noSpeeds,
+            entry?.rememberedEfforts,
           )
         } else if (entry) {
           base = startConfig(entry, own)
@@ -525,6 +528,7 @@ export function AgentMenu({
           knownLevels: entries[status.id]?.levels,
           fallbackOption: existingEffort,
           pickedValue: pickedEffort,
+          rememberedEfforts: entries[status.id]?.rememberedEfforts,
         })
         enriched = enriched.filter((o) => o.category !== 'thought_level')
         if (providerEffort) {
@@ -1174,7 +1178,7 @@ function resolveButtonLabels({
   origins: ReadonlyMap<string, ListedOrigin> | undefined
 }): {
   modelName: string | null
-  origin: string | null
+  origin: ModelOrigin | null
   level: { value: string; name: string } | null
 } {
   const activeConfig = config ?? fallbackConfig
@@ -1193,10 +1197,10 @@ function resolveButtonLabels({
 
   const providerLabel = resolveProviderChoiceLabel(rawModelVal, providers)
   let modelName: string | null = null
-  let origin: string | null = null
+  let origin: ModelOrigin | null = null
   if (providerLabel) {
     modelName = providerLabel.modelName
-    origin = origins?.get(rawModelVal ?? '')?.lead ?? providerLabel.origin
+    origin = origins?.get(rawModelVal ?? '')?.named ?? providerLabel.origin
   } else if (rawModelVal) {
     const choices = isSelect(model)
       ? model.choices
@@ -1207,7 +1211,7 @@ function resolveButtonLabels({
       (choices && modelLists(choices, rawModelVal).chosen) ??
       (isSelect(fallbackModel) ? modelLists(fallbackModel.choices, rawModelVal).chosen : null)
     modelName = read ? nameParts(read).name : rawModelVal
-    origin = (read && origins?.get(read.value)?.lead) || null
+    origin = (read && origins?.get(read.value)?.named) ?? null
   }
 
   let level: { value: string; name: string } | null = isSelect(effort)
@@ -1271,9 +1275,14 @@ function AgentButtonLabel({
         {agentName(agentId, hostId)}
       </span>
       {modelName && (
-        <ModelWords origin={origin} name={modelName} className="shrink-100 text-secondary" />
+        <ModelWords
+          origin={origin}
+          name={modelName}
+          effort={level && levelName(level.value, level.name)}
+          className="mr-auto shrink-100 text-secondary"
+        />
       )}
-      {level && (
+      {!modelName && level && (
         <span className="shrink-0 text-secondary">{levelName(level.value, level.name)}</span>
       )}
     </>
@@ -1310,14 +1319,12 @@ function ModelButtonLabel({
     origins,
   })
   return (
-    <>
-      <ModelWords
-        origin={origin}
-        name={modelName ?? t('newSession.modelMenu.model')}
-        className="text-secondary"
-      />
-      {level && <span className="shrink-0">{levelName(level.value, level.name)}</span>}
-    </>
+    <ModelWords
+      origin={origin}
+      name={modelName ?? t('newSession.modelMenu.model')}
+      effort={level && levelName(level.value, level.name)}
+      className="text-secondary"
+    />
   )
 }
 
@@ -1746,12 +1753,20 @@ function Pane({
         </div>
       )}
       {!searching && !officialDisabled && (
-        <ModelsNeedSession
-          hostId={hostId}
-          status={status}
-          onLeave={onLeave}
-          className="mx-0.5 my-1 h-7 px-2 text-small"
-        />
+        <>
+          <ModelsNeedSession
+            hostId={hostId}
+            status={status}
+            onLeave={onLeave}
+            className="mx-0.5 my-1 h-7 px-2 text-small"
+          />
+          <ModelsWithheld
+            hostId={hostId}
+            status={status}
+            onLeave={onLeave}
+            className="mx-0.5 my-1 h-7 px-2 text-small"
+          />
+        </>
       )}
       {!searching && <ChooseModelsRows providers={cleared} hostId={hostId} onLeave={onLeave} />}
       {searching && groups.length === 0 && (
@@ -1919,7 +1934,9 @@ export function ModelGroup({
           const decoded = decodeProviderModelChoice(read.value)
           const provider = decoded ? providerById?.get(decoded.providerId) : undefined
           const uses = read.isDefault ? defaultUses(read, lists.all) : null
-          const tip = uses ? tc('controls.defaultUses', { model: uses }) : read.choice.description
+          const tip = uses
+            ? tc('controls.defaultUses', { model: nameWithUpstream({ ...read, name: uses }) })
+            : read.choice.description
           const origin = agent.origins?.get(read.value)
           const place = places?.get(key)
           const words = place?.headed ? origin?.upstream : origin?.line

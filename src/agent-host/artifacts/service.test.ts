@@ -169,6 +169,7 @@ describe('the servers a session attaches with', () => {
       // Decision cards always wait for the user's explicit choice in Kettu.
       'request_decision',
       // Non-blocking inbox messages never pause the turn or execute side effects.
+      'save_card',
       'post_inbox',
       // File access requests wait for the user's explicit choice in Kettu.
       'request_file_access',
@@ -3266,8 +3267,10 @@ describe('browser and terminal lifecycle guidance (#5907)', () => {
     const { tools } = await rpc<{ tools: Tool[] }>(service, 'tools/list', {})
     const byName = new Map(tools.map((tool) => [tool.name, tool.description ?? '']))
     expect(byName.get('browser_navigate')).toContain('reusing your active tab')
+    expect(byName.get('browser_navigate')).toContain('keep_open')
     expect(byName.get('browser_navigate')).toContain('browser_tabs (action: "close")')
     expect(byName.get('browser_tabs')).toContain('Kettu tab group')
+    expect(byName.get('browser_tabs')).toContain('keep_open: true')
     expect(byName.get('browser_tabs')).toContain('Never close user-shared tabs')
     expect(byName.get('terminal_run')).toContain('ordinary one-shot commands')
     expect(byName.get('terminal_run')).toContain('reusing the previous idle terminal')
